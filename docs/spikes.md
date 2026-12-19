@@ -343,3 +343,53 @@ single-use. Design consequences (all already implemented or required):
 | refresh timeout | 30 000 ms | 20 000 ms (`tokenRefreshTimeoutMs`, line 173) |
 | refresh body | `grant_type, refresh_token, client_id, scope` | `grant_type, refresh_token, client_id` (no scope) |
 | UA | `claude-code/2.1.319` | `claude-code/2.1.207` (stale, line 198) |
+
+---
+
+## Fleet peers: Claude Code 2.1.353 (2026-12-18 to 20)
+
+Recorded for the fleet peers feature (`docs/fleet.md`, "Sessions talking across machines"). Every
+fact was checked against Claude Code 2.1.353 on macOS with a sandbox `CLAUDE_CONFIG_DIR`, never a
+live profile (fact 16 on 2026-12-20, the rest 2026-12-18/19). The feature re-checks facts 2, 3, 5
+and 10 in its first build task. `mini-1` and `uds:<sock>` are placeholders. These are Claude Code
+internals and may change in a release; the agent turns a profile off when it sees a peer protocol
+other than 1 or a version older than 2.1.353 (`pooltime agent doctor` says why).
+
+1. Peers come from `<config>/sessions/<pid>.json` plus `<pid>.<sha256 hex of procStart>.key`
+   (`{peerToken: 32 hex, procStart, pidDomain: "darwin"}`, mode 0600). Only `<pid>.json` is read,
+   so each stand-in needs its own live process.
+2. An entry is listed when its pid is alive and `procStart` equals `ps -o lstart= -p PID` run with
+   `TZ=UTC`. The process name doesn't matter. No `jobs/` folder is needed.
+3. Entry fields: `pid`, `sessionId`, `cwd`, `startedAt`, `procStart`, `version`, `peerProtocol`
+   (1), `peerFeatures` (`["notify_idle","reply_across_default_dirs","artifact_yield"]`), `kind`,
+   `entrypoint`, `pidDomain`, `messagingSocketPath` (under `/tmp/cc-socks/` or
+   `/tmp/cc-socks-N/`), `name`, `nameSince`, `jobId`, `nameSource`, `updatedAt`, `status`
+   ("idle", "busy", ...), `statusUpdatedAt` and `unwatched`. A name may contain spaces and
+   brackets (`remote helper (mini-1)` was listed fine).
+4. `ListAgents` connects to `messagingSocketPath` and closes without sending anything: a liveness
+   probe.
+5. `SendMessage` writes one newline-terminated JSON line, then closes, with no auth token:
+   `{"msgV":1,"msg_id":"<uuid>","type":"user","message":{"role":"user","content":"<cross-session-message from=\"uds:<sock>\" [hop-chain=\"<24 hex>\"] from-name=\"<name>\" from-mode=\"<mode>\">\n<text>\n</cross-session-message>"},"priority":"next","from":"uds:<sock>","config_dir_id":"<64 hex>"}`.
+6. The receiver holds (does not deliver) a message whose `from-mode` class differs from its own
+   permission mode, unless the profile's `settings.json` has `"crossSessionInbound": "accept"`.
+   The class comes from the attribute. With `accept`, a message from a prompting session reached a
+   bypass session, which woke and answered.
+7. The receiver records the connecting process's pid (the "verified pid") next to the claimed
+   `from`.
+8. Replies carry `hop-chain="..."`, Claude Code's own loop guard. Relays keep it byte for byte.
+9. A foreign `config_dir_id` and unknown top-level JSON fields are accepted. `config_dir_id` is
+   opaque (not a hash of the path).
+10. `claude agents --json --all` does not list a stand-in.
+11. A stopped background session's `sessions/<pid>.json` is removed, and it drops out of
+    `ListAgents`.
+12. There is no native session-spawn tool (`Agent` starts subagents or cloud sessions only), which
+    is why `fleet_start` exists.
+13. A delivered peer message is a transcript `user` row with `isMeta: true` and
+    `origin: {kind: "peer", from, verifiedPeerPid, msg_id, name, fromMode, body}`, never
+    `kind: "human"`.
+14. Claude replies first to the `uds:` address in `from`. If that socket is gone the send fails and
+    Claude retries by name, which reaches a restarted stand-in with a new pid.
+15. A stand-in advertising `peerFeatures: []` receives messages and its replies work. With the
+    full feature set, no other line types arrived during a session's life.
+16. A stand-in whose `cwd` doesn't exist locally (and `peerFeatures: []`) is listed and takes
+    `SendMessage`.
