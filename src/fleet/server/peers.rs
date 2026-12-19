@@ -237,6 +237,10 @@ pub const MAX_RUNNING_STARTS: usize = 8;
 /// lists it.
 pub const START_GRACE: Duration = Duration::from_secs(120);
 
+/// A start still in flight after this long lost its request; its slot goes (a backstop to
+/// the request's own release; the longest start wait is the clone's).
+pub const PENDING_FOR: Duration = Duration::from_secs(360);
+
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
 const PENDING: &str = "pending:";
@@ -331,7 +335,8 @@ impl Starts {
         }
     }
 
-    /// Forget sessions no online machine reports as running, once past [`START_GRACE`].
+    /// Forget sessions no online machine reports as running, once past [`START_GRACE`], and
+    /// starts still pending after [`PENDING_FOR`].
     fn prune(&mut self, reg: &Registry, now: Instant) {
         let live: BTreeSet<&str> = reg
             .machine_names()
@@ -342,8 +347,9 @@ impl Starts {
             .map(|s| s.session_id.as_str())
             .collect();
         self.running.retain(|id, at| {
-            id.starts_with(PENDING)
-                || now.saturating_duration_since(*at) < START_GRACE
+            let age = now.saturating_duration_since(*at);
+            (id.starts_with(PENDING) && age < PENDING_FOR)
+                || age < START_GRACE
                 || live.contains(id.as_str())
         });
     }
@@ -538,6 +544,28 @@ mod tests {
             machine: machine.into(),
             entry: entry(profile, session, "x"),
         }
+    }
+
+    #[test]
+    fn a_pending_start_expires_after_the_longest_start_wait() {
+        let mut reg = Registry::new(Duration::from_secs(3 * 3600));
+        let t0 = Instant::now();
+        let mut s = Starts::default();
+        for i in 0..MAX_RUNNING_STARTS {
+            let m = format!("m{i}");
+            reg.report(&m, machine(&[], &["p"], vec![]), t0);
+            s.admit(&reg, &m, t0).unwrap();
+        }
+        reg.report("m9", machine(&[], &["p"], vec![]), t0);
+        let before = t0 + PENDING_FOR - Duration::from_secs(1);
+        assert_eq!(s.admit(&reg, "m9", before), Err(StartRefusal::Running));
+        assert!(PENDING_FOR > crate::fleet::server::routes::CLONE_WAIT);
+        let after = t0 + PENDING_FOR + Duration::from_secs(1);
+        assert!(
+            s.admit(&reg, "m9", after).is_ok(),
+            "lost pending slots expire"
+        );
+        assert_eq!(s.running(), 1);
     }
 
     #[test]

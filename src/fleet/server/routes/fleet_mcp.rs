@@ -232,11 +232,14 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
             ));
         }
     }
-    let key = {
+    let mut slot = {
         let reg = state.registry();
         let mut starts = state.fleet_starts.lock().unwrap_or_else(|e| e.into_inner());
         match starts.admit(&reg, caller, now) {
-            Ok(k) => k,
+            Ok(key) => Slot {
+                state,
+                key: Some(key),
+            },
             Err(r) => return tool_error(r.to_string()),
         }
     };
@@ -255,23 +258,15 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         profile: Some(profile.to_owned()),
         ..StartRequest::default()
     };
+    // Dropped here (an error, or the request itself dropped mid-wait), the slot goes back.
     let out = start_session(state, req, StartOrigin::Fleet).await;
-    let finish = |session: Option<&str>| {
-        state
-            .fleet_starts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .started(&key, session, Instant::now());
-    };
     let out = match out {
         Ok(o) => o,
         Err(e) => {
-            finish(None);
             return tool_error(format!("the session didn't start: {}", e.message()));
         }
     };
     if !out.result.ok {
-        finish(None);
         let why = out
             .result
             .error
@@ -289,7 +284,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         .filter(|s| !s.is_empty())
         .or_else(|| out.result.session_id.clone())
         .unwrap_or_default();
-    finish(Some(&id));
+    slot.started(&id);
     let name = session
         .map(|s| s.name.trim().to_owned())
         .filter(|n| !n.is_empty())
@@ -306,6 +301,36 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         ),
         false,
     )
+}
+
+/// A `fleet_start`'s running slot ([`peers::Starts::admit`]): given back when dropped, unless
+/// [`Slot::started`] handed it to the session it started.
+struct Slot<'a> {
+    state: &'a FleetState,
+    key: Option<String>,
+}
+
+impl Slot<'_> {
+    fn release(&mut self, session: Option<&str>) {
+        if let Some(key) = self.key.take() {
+            self.state
+                .fleet_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .started(&key, session, Instant::now());
+        }
+    }
+
+    /// The start began session `id`: it holds the slot now.
+    fn started(&mut self, id: &str) {
+        self.release(Some(id));
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.release(None);
+    }
 }
 
 fn fleet_machines(state: &FleetState, caller: &str, profile: &str) -> Value {
@@ -723,6 +748,42 @@ mod tests {
         task.abort();
         assert_eq!(r["isError"], true);
         assert!(result_text(&r).contains("try again in"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_fleet_start_frees_its_running_slot() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        // Nobody answers: the call waits for mini-1 until it is dropped.
+        let (s2, t2) = (state.clone(), laptop.clone());
+        let call_task = tokio::spawn(async move {
+            call(
+                &s2,
+                "personal",
+                &t2,
+                json!({"project": "acme/app", "prompt": "go"}),
+            )
+            .await
+        });
+        let mut queued = false;
+        for _ in 0..500 {
+            if state.fleet_starts.lock().unwrap().running() == 1
+                && !state.registry().take_commands("mini-1").is_empty()
+            {
+                queued = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(queued, "the dispatch was queued with a slot held");
+        call_task.abort();
+        let _ = call_task.await;
+        assert_eq!(
+            state.fleet_starts.lock().unwrap().running(),
+            0,
+            "a dropped request gives its slot back"
+        );
     }
 
     #[test]
