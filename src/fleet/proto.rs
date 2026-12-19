@@ -103,6 +103,9 @@ pub struct AttachRequest {
 /// The largest file a view may upload to a session's machine.
 pub const MAX_UPLOAD_BYTES: u64 = 100 << 20;
 
+/// The largest pack a machine may upload when it moves a session to another machine.
+pub const MOVE_PACK_MAX: u64 = 200 << 20;
+
 /// The size of each chunk of an upload but the last (a reverse proxy's body limit must allow it).
 pub const UPLOAD_CHUNK_BYTES: u64 = 4 << 20;
 
@@ -125,6 +128,8 @@ pub enum UploadState {
     Receiving,
     /// Complete and checked; the session's machine is fetching it.
     Fetching,
+    /// Complete and checked, waiting for the machine it is for to fetch it (move packs).
+    Complete,
     /// In the session's folder at `path`.
     Done,
     /// The machine could not take it (`error`); finishing again retries.

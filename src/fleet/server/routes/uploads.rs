@@ -1,5 +1,6 @@
 //! `/fleet/v1/sessions/{id}/uploads` and `/fleet/v1/uploads/*`: a view uploads a file in chunks
 //! for a session's machine, which fetches it into the session's folder ([`super::super::uploads`]).
+//! A machine moving a session uploads its pack through the same chunk and status routes.
 
 use std::convert::Infallible;
 use std::io::Read;
@@ -12,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 
-use super::{authorize, json_body, ApiError, Shared};
+use super::{authenticate, authorize, json_body, ApiError, Shared};
 use crate::fleet::proto::{
     capability, Command, CommandResult, UploadRequest, UploadState, UploadStatus,
 };
@@ -45,9 +46,24 @@ fn uploads(state: &FleetState) -> Result<&Uploads, ApiError> {
     })
 }
 
-/// Who owns an upload: the view (or admin) token's role and name.
+/// Who owns an upload: the view (or admin) token's role and name, or the machine's for a move
+/// pack.
 fn owner(p: &Principal) -> String {
     format!("{}:{}", p.role.as_str(), p.name)
+}
+
+/// Whoever may send an upload's chunks or ask its status: a view (or admin) for its own uploads,
+/// a machine for the move packs it uploads. The store checks the upload is theirs.
+fn uploader(state: &FleetState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    let p = authenticate(state, headers)?;
+    if p.role.allows(Role::View) || p.role == Role::Machine {
+        Ok(p)
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this needs a view or machine token",
+        ))
+    }
 }
 
 /// `POST /fleet/v1/sessions/{id}/uploads`: start one.
@@ -92,7 +108,7 @@ pub(super) async fn put_chunk(
     Path((id, index)): Path<(String, u32)>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let p = authorize(&state, &headers, Role::View)?;
+    let p = uploader(&state, &headers)?;
     uploads(&state)?;
     let st = state.clone();
     tokio::task::spawn_blocking(move || {
@@ -110,7 +126,7 @@ pub(super) async fn status(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<UploadStatus>, ApiError> {
-    let p = authorize(&state, &headers, Role::View)?;
+    let p = uploader(&state, &headers)?;
     Ok(Json(uploads(&state)?.status(
         &owner(&p),
         &id,

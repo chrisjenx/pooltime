@@ -466,7 +466,8 @@ impl FleetState {
         push::spawn(self);
     }
 
-    /// Delete expired uploads now and then (each upload call sweeps too). Needs a tokio runtime.
+    /// Delete expired uploads and move packs now and then (each upload call sweeps too), so a
+    /// pack nobody asks for again still goes its 2 hours after upload. Needs a tokio runtime.
     pub fn start_upload_sweeps(self: &Arc<Self>) {
         if self.uploads.is_none() {
             return;
@@ -474,7 +475,7 @@ impl FleetState {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(300)).await;
+                tokio::time::sleep(UPLOAD_SWEEP).await;
                 let Some(state) = weak.upgrade() else { return };
                 if let Some(u) = &state.uploads {
                     u.sweep(Instant::now());
@@ -715,6 +716,8 @@ pub struct Pool {
 const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
 const REVOKED_SWEEP: Duration = Duration::from_secs(15);
+/// How often a running server deletes expired uploads and move packs.
+const UPLOAD_SWEEP: Duration = Duration::from_secs(60);
 
 /// The fleet server's port when none was ever recorded.
 pub const DEFAULT_PORT: u16 = 3470;

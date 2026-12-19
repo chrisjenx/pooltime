@@ -1,22 +1,29 @@
-//! Files a view uploads for a session's machine, held by the server until that machine fetches
-//! them. A view sends a file in chunks ([`UPLOAD_CHUNK_BYTES`], so a proxy that cuts long
-//! requests or limits bodies lets each through, and a dropped connection costs one chunk); the
-//! server checks the whole file's SHA-256, has the machine fetch it, and deletes it.
+//! Files held by the fleet server until the machine they are for fetches them: a view's upload
+//! for a session's machine ([`UploadKind::Session`]), or the pack a machine uploads when it moves
+//! a session to another machine ([`UploadKind::MovePack`]). A file comes in chunks
+//! ([`UPLOAD_CHUNK_BYTES`], so a proxy that cuts long requests or limits bodies lets each through,
+//! and a dropped connection costs one chunk); the server checks the whole file's SHA-256, has the
+//! machine fetch it, and deletes it.
 //!
-//! Nothing here is persisted: a restart forgets every upload and empties the folder. Uploads are
-//! in memory and on disk under the fleet server's data dir, at most [`UploadSettings::total_cap`]
-//! bytes of them at once; one untouched for [`UploadSettings::ttl`] is deleted.
+//! Uploads live on disk under the fleet server's data dir, at most [`UploadSettings::total_cap`]
+//! bytes of them at once: `<id>.part` (the data), `<id>.chunks` (one byte per chunk, set once it
+//! is in) and `index.json` (everything else, written on create, completion, fetch and delete; not
+//! per chunk). All three are 0600, and survive a restart: an incomplete upload keeps the chunks it
+//! has. One untouched for [`UploadSettings::ttl`] is deleted; a complete move pack is deleted
+//! [`UploadSettings::pack_ttl`] after it was completed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::fleet::proto::{
-    UploadRequest, UploadState, UploadStatus, MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES,
+    UploadRequest, UploadState, UploadStatus, MAX_UPLOAD_BYTES, MOVE_PACK_MAX, UPLOAD_CHUNK_BYTES,
 };
 
 /// Where uploads are kept and how much of them.
@@ -24,7 +31,7 @@ use crate::fleet::proto::{
 pub struct UploadSettings {
     pub dir: PathBuf,
     pub max_file: u64,
-    /// All pending uploads together (their declared sizes).
+    /// All pending uploads together (their declared sizes), move packs included.
     pub total_cap: u64,
     /// An upload untouched (no chunk, no fetch) this long is deleted.
     pub ttl: Duration,
@@ -33,6 +40,10 @@ pub struct UploadSettings {
     pub finish_wait: Duration,
     /// How long the machine has to fetch a complete upload.
     pub fetch_wait: Duration,
+    /// The largest move pack.
+    pub pack_max_file: u64,
+    /// A complete move pack is deleted this long after it was completed.
+    pub pack_ttl: Duration,
 }
 
 impl UploadSettings {
@@ -46,8 +57,21 @@ impl UploadSettings {
             chunk_size: UPLOAD_CHUNK_BYTES,
             finish_wait: Duration::from_secs(20),
             fetch_wait: Duration::from_secs(15 * 60),
+            pack_max_file: MOVE_PACK_MAX,
+            pack_ttl: Duration::from_secs(2 * 3600),
         }
     }
+}
+
+/// What an upload is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadKind {
+    /// A view's file for a session's machine.
+    #[default]
+    Session,
+    /// A machine's pack of a session it moves, for the target machine.
+    MovePack,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,8 +114,14 @@ fn io(e: std::io::Error) -> UploadError {
 }
 
 struct Upload {
+    kind: UploadKind,
+    /// `"<role>:<name>"` of the view (or, for a move pack, the machine) that uploads it.
     owner: String,
+    /// The session it is for (empty for a move pack).
     session_id: String,
+    /// The move a pack belongs to.
+    move_id: Option<String>,
+    /// The machine that fetches it.
     machine: String,
     name: String,
     size: u64,
@@ -104,6 +134,8 @@ struct Upload {
     /// The view has been told of `error` (a finish after that fetches again).
     told: bool,
     touched: Instant,
+    /// When a move pack was checked complete.
+    completed: Option<Instant>,
 }
 
 impl Upload {
@@ -111,6 +143,76 @@ impl Upload {
     fn holds_data(&self) -> bool {
         self.state != UploadState::Done
     }
+
+    fn expired(&self, cfg: &UploadSettings, now: Instant) -> bool {
+        match (self.kind, self.completed) {
+            (UploadKind::MovePack, Some(done)) => {
+                now.saturating_duration_since(done) >= cfg.pack_ttl
+            }
+            _ => now.saturating_duration_since(self.touched) >= cfg.ttl,
+        }
+    }
+}
+
+/// `index.json`: what a restart needs to know of each upload (which chunks are in is in its
+/// `.chunks` file). Times are Unix milliseconds.
+#[derive(Default, Serialize, Deserialize)]
+struct Index {
+    #[serde(default)]
+    uploads: BTreeMap<String, Saved>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    kind: UploadKind,
+    owner: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    move_id: Option<String>,
+    machine: String,
+    name: String,
+    size: u64,
+    sha256: String,
+    #[serde(default)]
+    mime: String,
+    state: UploadState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default)]
+    told: bool,
+    touched_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed_at: Option<u64>,
+}
+
+const INDEX: &str = "index.json";
+
+/// `t`, an instant read against `now`, as Unix milliseconds.
+fn unix_ms(t: Instant, now: Instant) -> u64 {
+    let wall = SystemTime::now();
+    let at = if t <= now {
+        wall.checked_sub(now - t)
+    } else {
+        wall.checked_add(t - now)
+    };
+    at.and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// How long ago Unix milliseconds `ms` was.
+fn age(ms: u64) -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH + Duration::from_millis(ms))
+        .unwrap_or_default()
+}
+
+/// The instant `age` before `now` (`now` when the clock does not reach back that far).
+fn ago(now: Instant, age: Duration) -> Instant {
+    now.checked_sub(age).unwrap_or(now)
 }
 
 /// What the machine is asked to fetch once an upload is complete.
@@ -137,18 +239,179 @@ fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn chunks_of(size: u64, chunk_size: u64) -> usize {
+    size.div_ceil(chunk_size) as usize
+}
+
+/// A new private file of `len` bytes (zeros) at `path`.
+fn new_file(path: &Path, len: u64) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .set_len(len)
+}
+
+/// The id of an upload's data or chunk file named `name`.
+fn file_id(name: &str) -> Option<&str> {
+    name.strip_suffix(".part")
+        .or_else(|| name.strip_suffix(".chunks"))
+        .filter(|id| valid_id(id))
+}
+
 impl Uploads {
-    /// Uploads under `cfg.dir`, emptied first (a restart forgets every upload).
+    /// Uploads under `cfg.dir`: the ones `index.json` lists that are still there and not expired.
+    /// Data files of no listed upload are deleted.
     pub fn new(cfg: UploadSettings) -> std::io::Result<Uploads> {
-        match std::fs::remove_dir_all(&cfg.dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
         crate::fleet::tls::create_private_dir(&cfg.dir).map_err(std::io::Error::other)?;
-        Ok(Uploads {
+        let uploads = Uploads {
+            inner: Mutex::new(Self::load(&cfg)),
             cfg,
-            inner: Mutex::new(HashMap::new()),
+        };
+        let now = Instant::now();
+        let map = uploads.lock();
+        uploads.remove_orphans(&map);
+        uploads.save(&map, now);
+        drop(map);
+        Ok(uploads)
+    }
+
+    /// The uploads `index.json` lists, as far as their files are still there and they have not
+    /// expired.
+    fn load(cfg: &UploadSettings) -> HashMap<String, Upload> {
+        let index: Index = match std::fs::read(cfg.dir.join(INDEX)) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(index) => index,
+                Err(e) => {
+                    tracing::warn!(error = %e, "the uploads index is unreadable; starting empty");
+                    Index::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Index::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "the uploads index can't be read; starting empty");
+                Index::default()
+            }
+        };
+        let now = Instant::now();
+        index
+            .uploads
+            .into_iter()
+            .filter_map(|(id, saved)| Self::restore(cfg, &id, saved, now).map(|u| (id, u)))
+            .collect()
+    }
+
+    fn restore(cfg: &UploadSettings, id: &str, s: Saved, now: Instant) -> Option<Upload> {
+        if !valid_id(id) {
+            return None;
+        }
+        let state = match (s.state, s.kind) {
+            (UploadState::Unknown, _) => return None,
+            // The fetch was under way when the server stopped; its answer is lost.
+            (UploadState::Fetching, UploadKind::Session) => UploadState::Receiving,
+            (UploadState::Fetching, UploadKind::MovePack) => UploadState::Complete,
+            (state, _) => state,
+        };
+        let data = std::fs::metadata(cfg.dir.join(format!("{id}.part"))).ok();
+        if state != UploadState::Done && data.as_ref().map(|m| m.len()) != Some(s.size) {
+            return None;
+        }
+        // A chunk touches it without writing the index: the data file's mtime says when.
+        let written = data
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        let touched = age(s.touched_at.max(written));
+        let completed = s.completed_at.map(age);
+        let expired = match (s.kind, completed) {
+            (UploadKind::MovePack, Some(done)) => done >= cfg.pack_ttl,
+            _ => touched >= cfg.ttl,
+        };
+        if expired {
+            return None;
+        }
+        let chunks = chunks_of(s.size, cfg.chunk_size);
+        let received = if state == UploadState::Receiving {
+            std::fs::read(cfg.dir.join(format!("{id}.chunks")))
+                .ok()
+                .filter(|b| b.len() == chunks)
+                .map(|b| b.iter().map(|&c| c == 1).collect())
+                .unwrap_or_else(|| vec![false; chunks])
+        } else {
+            vec![true; chunks]
+        };
+        Some(Upload {
+            kind: s.kind,
+            owner: s.owner,
+            session_id: s.session_id,
+            move_id: s.move_id,
+            machine: s.machine,
+            name: s.name,
+            size: s.size,
+            sha256: s.sha256,
+            mime: s.mime,
+            received,
+            state,
+            path: s.path,
+            error: s.error,
+            told: s.told,
+            touched: ago(now, touched),
+            completed: completed.map(|c| ago(now, c)),
         })
+    }
+
+    /// Delete data and chunk files that belong to no upload holding data.
+    fn remove_orphans(&self, map: &HashMap<String, Upload>) {
+        let Ok(entries) = std::fs::read_dir(&self.cfg.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(file_id) else {
+                continue;
+            };
+            if !map.get(id).is_some_and(Upload::holds_data) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Write `index.json` (with the lock held, so writes land in order).
+    fn save(&self, map: &HashMap<String, Upload>, now: Instant) {
+        let index = Index {
+            uploads: map
+                .iter()
+                .map(|(id, u)| {
+                    let saved = Saved {
+                        kind: u.kind,
+                        owner: u.owner.clone(),
+                        session_id: u.session_id.clone(),
+                        move_id: u.move_id.clone(),
+                        machine: u.machine.clone(),
+                        name: u.name.clone(),
+                        size: u.size,
+                        sha256: u.sha256.clone(),
+                        mime: u.mime.clone(),
+                        state: u.state,
+                        path: u.path.clone(),
+                        error: u.error.clone(),
+                        told: u.told,
+                        touched_at: unix_ms(u.touched, now),
+                        completed_at: u.completed.map(|c| unix_ms(c, now)),
+                    };
+                    (id.clone(), saved)
+                })
+                .collect(),
+        };
+        let written = serde_json::to_vec_pretty(&index)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                crate::fsutil::atomic_write(&self.cfg.dir.join(INDEX), &bytes, 0o600)
+            });
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "writing the uploads index failed");
+        }
     }
 
     pub fn settings(&self) -> &UploadSettings {
@@ -163,8 +426,8 @@ impl Uploads {
         self.cfg.dir.join(format!("{id}.part"))
     }
 
-    fn chunks_of(&self, size: u64) -> u32 {
-        size.div_ceil(self.cfg.chunk_size) as u32
+    fn chunks_file(&self, id: &str) -> PathBuf {
+        self.cfg.dir.join(format!("{id}.chunks"))
     }
 
     fn status_of(&self, id: &str, u: &Upload) -> UploadStatus {
@@ -185,26 +448,29 @@ impl Uploads {
         }
     }
 
-    /// Delete uploads untouched for the ttl (and the records of fetched ones as old).
+    /// Delete uploads untouched for the ttl (and the records of fetched ones as old), and move
+    /// packs completed longer than the pack ttl ago.
     pub fn sweep(&self, now: Instant) {
-        let ttl = self.cfg.ttl;
         let gone: Vec<String> = self
             .lock()
             .iter()
-            .filter(|(_, u)| now.saturating_duration_since(u.touched) >= ttl)
+            .filter(|(_, u)| u.expired(&self.cfg, now))
             .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
-            self.remove(&id);
+            self.remove(&id, now);
         }
     }
 
-    fn remove(&self, id: &str) {
-        self.lock().remove(id);
+    fn remove(&self, id: &str, now: Instant) {
+        let mut map = self.lock();
+        map.remove(id);
         let _ = std::fs::remove_file(self.file(id));
+        let _ = std::fs::remove_file(self.chunks_file(id));
+        self.save(&map, now);
     }
 
-    /// The upload `id` of view `owner` (sweeping first).
+    /// The upload `id` of `owner` (sweeping first).
     fn with_owned<T>(
         &self,
         owner: &str,
@@ -219,9 +485,10 @@ impl Uploads {
         let mut map = self.lock();
         let u = map.get_mut(id).ok_or(UploadError::NotFound)?;
         if u.owner != owner {
-            return Err(UploadError::Forbidden(
-                "this upload belongs to another view".into(),
-            ));
+            return Err(UploadError::Forbidden(match u.kind {
+                UploadKind::Session => "this upload belongs to another view".into(),
+                UploadKind::MovePack => "this upload belongs to another machine".into(),
+            }));
         }
         f(u)
     }
@@ -235,6 +502,51 @@ impl Uploads {
         req: &UploadRequest,
         now: Instant,
     ) -> Result<UploadStatus, UploadError> {
+        let id = self.start(
+            UploadKind::Session,
+            owner,
+            session_id,
+            None,
+            machine,
+            req,
+            now,
+        )?;
+        self.status(owner, &id, now)
+    }
+
+    /// Start the upload of move `move_id`'s pack by its source machine (`owner`,
+    /// `"machine:<name>"`), for `fetcher`, the move's target machine.
+    pub fn create_pack(
+        &self,
+        owner: &str,
+        move_id: &str,
+        fetcher: &str,
+        req: &UploadRequest,
+        now: Instant,
+    ) -> Result<UploadStatus, UploadError> {
+        let id = self.start(
+            UploadKind::MovePack,
+            owner,
+            "",
+            Some(move_id),
+            fetcher,
+            req,
+            now,
+        )?;
+        self.status(owner, &id, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        &self,
+        kind: UploadKind,
+        owner: &str,
+        session_id: &str,
+        move_id: Option<&str>,
+        machine: &str,
+        req: &UploadRequest,
+        now: Instant,
+    ) -> Result<String, UploadError> {
         let bad = |m: &str| Err(UploadError::BadRequest(m.into()));
         if req.name.trim().is_empty() || req.name.len() > 255 {
             return bad("a file name of 1-255 bytes is needed");
@@ -245,59 +557,64 @@ impl Uploads {
         if req.size == 0 {
             return bad("the file is empty");
         }
-        if req.size > self.cfg.max_file {
+        let max_file = match kind {
+            UploadKind::Session => self.cfg.max_file,
+            UploadKind::MovePack => self.cfg.pack_max_file,
+        };
+        if req.size > max_file {
             return Err(UploadError::TooBig(format!(
                 "the file is {} MB; at most {} MB can be uploaded",
                 mb(req.size),
-                mb(self.cfg.max_file)
+                mb(max_file)
             )));
         }
         self.sweep(now);
         let id = crate::util::random_hex(16);
-        {
-            let mut map = self.lock();
-            let held: u64 = map
-                .values()
-                .filter(|u| u.holds_data())
-                .map(|u| u.size)
-                .sum();
-            if held + req.size > self.cfg.total_cap {
-                return Err(UploadError::Full(format!(
-                    "the server's upload space is full ({} of {} MB held); try again once \
-                     other uploads are fetched or expire",
-                    mb(held),
-                    mb(self.cfg.total_cap)
-                )));
-            }
-            map.insert(
-                id.clone(),
-                Upload {
-                    owner: owner.to_owned(),
-                    session_id: session_id.to_owned(),
-                    machine: machine.to_owned(),
-                    name: req.name.clone(),
-                    size: req.size,
-                    sha256: req.sha256.clone(),
-                    mime: req.mime.chars().take(255).collect(),
-                    received: vec![false; self.chunks_of(req.size) as usize],
-                    state: UploadState::Receiving,
-                    path: None,
-                    error: None,
-                    told: false,
-                    touched: now,
-                },
-            );
+        let chunks = chunks_of(req.size, self.cfg.chunk_size);
+        let mut map = self.lock();
+        let held: u64 = map
+            .values()
+            .filter(|u| u.holds_data())
+            .map(|u| u.size)
+            .sum();
+        if held + req.size > self.cfg.total_cap {
+            return Err(UploadError::Full(format!(
+                "the server's upload space is full ({} of {} MB held); try again once \
+                 other uploads are fetched or expire",
+                mb(held),
+                mb(self.cfg.total_cap)
+            )));
         }
-        let made = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.file(&id))
-            .and_then(|f| f.set_len(req.size));
+        let made = new_file(&self.file(&id), req.size)
+            .and_then(|()| new_file(&self.chunks_file(&id), chunks as u64));
         if let Err(e) = made {
-            self.remove(&id);
+            let _ = std::fs::remove_file(self.file(&id));
+            let _ = std::fs::remove_file(self.chunks_file(&id));
             return Err(io(e));
         }
-        self.status(owner, &id, now)
+        map.insert(
+            id.clone(),
+            Upload {
+                kind,
+                owner: owner.to_owned(),
+                session_id: session_id.to_owned(),
+                move_id: move_id.map(str::to_owned),
+                machine: machine.to_owned(),
+                name: req.name.clone(),
+                size: req.size,
+                sha256: req.sha256.clone(),
+                mime: req.mime.chars().take(255).collect(),
+                received: vec![false; chunks],
+                state: UploadState::Receiving,
+                path: None,
+                error: None,
+                told: false,
+                touched: now,
+                completed: None,
+            },
+        );
+        self.save(&map, now);
+        Ok(id)
     }
 
     pub fn status(&self, owner: &str, id: &str, now: Instant) -> Result<UploadStatus, UploadError> {
@@ -343,15 +660,22 @@ impl Uploads {
                 bytes.len()
             )));
         }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(self.file(id))
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => UploadError::NotFound,
-                _ => io(e),
-            })?;
+        let open = |path: PathBuf| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => UploadError::NotFound,
+                    _ => io(e),
+                })
+        };
+        let mut f = open(self.file(id))?;
         f.seek(SeekFrom::Start(start)).map_err(io)?;
         f.write_all(bytes).map_err(io)?;
+        // Marked in only once its data is written, so a restart never counts a chunk it lacks.
+        let mut marks = open(self.chunks_file(id))?;
+        marks.seek(SeekFrom::Start(index as u64)).map_err(io)?;
+        marks.write_all(&[1]).map_err(io)?;
         let mut map = self.lock();
         let u = map.get_mut(id).ok_or(UploadError::NotFound)?;
         u.received[index as usize] = true;
@@ -360,7 +684,8 @@ impl Uploads {
     }
 
     /// Check that every chunk is in and the file is the one announced (reading it whole: call off
-    /// the async threads). A mismatch deletes the upload.
+    /// the async threads). A mismatch deletes the upload. A move pack is then `Complete`: its
+    /// target machine may fetch it.
     pub fn check(&self, owner: &str, id: &str, now: Instant) -> Result<Complete, UploadError> {
         let (missing, sha) = self.with_owned(owner, id, now, |u| {
             Ok((u.received.iter().filter(|r| !**r).count(), u.sha256.clone()))
@@ -381,11 +706,17 @@ impl Uploads {
             h.update(&buf[..n]);
         }
         if hex::encode(h.finalize()) != sha {
-            self.remove(id);
+            self.remove(id, now);
             return Err(UploadError::Mismatch);
         }
-        self.with_owned(owner, id, now, |u| {
+        let mut completed = false;
+        let complete = self.with_owned(owner, id, now, |u| {
             u.touched = now;
+            if u.kind == UploadKind::MovePack && u.state == UploadState::Receiving {
+                u.state = UploadState::Complete;
+                u.completed = Some(now);
+                completed = true;
+            }
             Ok(Complete {
                 session_id: u.session_id.clone(),
                 machine: u.machine.clone(),
@@ -393,17 +724,24 @@ impl Uploads {
                 size: u.size,
                 sha256: u.sha256.clone(),
             })
-        })
+        })?;
+        if completed {
+            self.save(&self.lock(), now);
+        }
+        Ok(complete)
     }
 
     /// Mark it fetched by `machine` now, unless a fetch is already under way (or done): whether
-    /// the caller should queue the fetch.
+    /// the caller should queue the fetch. A move pack is only ever fetched by its target.
     pub fn fetching(&self, id: &str, machine: &str, now: Instant) -> bool {
         let mut map = self.lock();
         let Some(u) = map.get_mut(id) else {
             return false;
         };
         if matches!(u.state, UploadState::Fetching | UploadState::Done) {
+            return false;
+        }
+        if u.kind == UploadKind::MovePack && u.machine != machine {
             return false;
         }
         u.state = UploadState::Fetching;
@@ -432,38 +770,35 @@ impl Uploads {
     /// The machine's answer: the file's path in the session's folder (its data is deleted), or
     /// why it could not take it (kept, so finishing again retries).
     pub fn fetched(&self, id: &str, outcome: Result<String, String>, now: Instant) {
-        let done = {
-            let mut map = self.lock();
-            let Some(u) = map.get_mut(id) else { return };
-            u.touched = now;
-            match outcome {
-                Ok(path) => {
-                    u.state = UploadState::Done;
-                    u.path = Some(path);
-                    true
-                }
-                Err(e) => {
-                    u.state = UploadState::Failed;
-                    u.error = Some(e);
-                    u.told = false;
-                    false
-                }
+        let mut map = self.lock();
+        let Some(u) = map.get_mut(id) else { return };
+        u.touched = now;
+        match outcome {
+            Ok(path) => {
+                u.state = UploadState::Done;
+                u.path = Some(path);
+                let _ = std::fs::remove_file(self.file(id));
+                let _ = std::fs::remove_file(self.chunks_file(id));
             }
-        };
-        if done {
-            let _ = std::fs::remove_file(self.file(id));
+            Err(e) => {
+                u.state = UploadState::Failed;
+                u.error = Some(e);
+                u.told = false;
+            }
         }
+        self.save(&map, now);
     }
 
     /// Cancel: forget it and delete its data.
     pub fn delete(&self, owner: &str, id: &str, now: Instant) -> Result<(), UploadError> {
         self.with_owned(owner, id, now, |_| Ok(()))?;
-        self.remove(id);
+        self.remove(id, now);
         Ok(())
     }
 
     /// The file for `machine` to fetch, positioned at `from`, with its size. Only the machine
-    /// the upload is for may, and only once it is complete.
+    /// the upload is for may: a view's upload once its fetch has started, a move pack once it is
+    /// complete.
     pub fn content(
         &self,
         machine: &str,
@@ -483,7 +818,13 @@ impl Uploads {
                     "this upload is for another machine".into(),
                 ));
             }
-            if u.state != UploadState::Fetching {
+            let ready = match u.kind {
+                UploadKind::Session => u.state == UploadState::Fetching,
+                UploadKind::MovePack => {
+                    matches!(u.state, UploadState::Complete | UploadState::Fetching)
+                }
+            };
+            if !ready {
                 return Err(UploadError::Conflict("this upload is not ready".into()));
             }
             u.touched = now;
@@ -767,18 +1108,320 @@ mod tests {
         assert!(u.check("phone", &id, now).is_ok());
     }
 
+    fn small(dir: &Path) -> UploadSettings {
+        UploadSettings {
+            max_file: 100,
+            pack_max_file: 200,
+            total_cap: 1000,
+            chunk_size: CHUNK,
+            ..UploadSettings::under(dir.join("uploads"))
+        }
+    }
+
+    const SOURCE: &str = "machine:laptop";
+
+    fn send_pack(u: &Uploads, id: &str, data: &[u8], now: Instant) {
+        for (i, c) in data.chunks(CHUNK as usize).enumerate() {
+            u.put_chunk(SOURCE, id, i as u32, c, now).unwrap();
+        }
+    }
+
+    fn read_all(mut f: std::fs::File) -> Vec<u8> {
+        let mut out = Vec::new();
+        f.read_to_end(&mut out).unwrap();
+        out
+    }
+
     #[test]
-    fn a_restart_empties_the_folder() {
+    fn index_survives_restart() {
         let d = tempfile::tempdir().unwrap();
-        let cfg = UploadSettings::under(d.path().join("uploads"));
+        let now = Instant::now();
+        let data: Vec<u8> = (0..40u8).collect();
+        let id = {
+            let u = Uploads::new(small(d.path())).unwrap();
+            let id = u
+                .create_pack(SOURCE, "mv1", "mini-1", &req(&data), now)
+                .unwrap()
+                .upload_id;
+            send_pack(&u, &id, &data, now);
+            u.check(SOURCE, &id, now).unwrap();
+            assert_eq!(
+                u.status(SOURCE, &id, now).unwrap().state,
+                UploadState::Complete
+            );
+            id
+        };
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        let st = u.status(SOURCE, &id, now).unwrap();
+        assert_eq!(st.state, UploadState::Complete);
+        assert_eq!(st.received, vec![0, 1, 2]);
+        let (f, size) = u.content("mini-1", &id, 0, now).unwrap();
+        assert_eq!((size, read_all(f)), (40, data));
+    }
+
+    #[test]
+    fn incomplete_upload_resumes_after_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let data: Vec<u8> = (0..40u8).collect();
+        let id = {
+            let u = Uploads::new(small(d.path())).unwrap();
+            let id = u
+                .create("phone", "s1", "mini", &req(&data), now)
+                .unwrap()
+                .upload_id;
+            u.put_chunk("phone", &id, 0, &data[..16], now).unwrap();
+            u.put_chunk("phone", &id, 1, &data[16..32], now).unwrap();
+            id
+        };
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        let st = u.status("phone", &id, now).unwrap();
+        assert_eq!((st.state, st.chunks), (UploadState::Receiving, 3));
+        assert_eq!(st.received, vec![0, 1], "chunk 2 is missing");
+        assert!(matches!(
+            u.check("phone", &id, now),
+            Err(UploadError::Conflict(m)) if m.contains("1 chunks")
+        ));
+        u.put_chunk("phone", &id, 2, &data[32..], now).unwrap();
+        let c = u.check("phone", &id, now).unwrap();
+        assert_eq!((c.session_id.as_str(), c.machine.as_str()), ("s1", "mini"));
+    }
+
+    #[test]
+    fn a_fetch_under_way_at_restart_is_fetched_again() {
+        let d = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let data = [4u8; 10];
+        let id = {
+            let u = Uploads::new(small(d.path())).unwrap();
+            let id = u
+                .create("phone", "s", "mini", &req(&data), now)
+                .unwrap()
+                .upload_id;
+            u.put_chunk("phone", &id, 0, &data, now).unwrap();
+            u.check("phone", &id, now).unwrap();
+            assert!(u.fetching(&id, "mini", now));
+            // Another upload's create writes the index with this one fetching.
+            u.create("phone", "s", "mini", &req(&data), now).unwrap();
+            id
+        };
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        let st = u.status("phone", &id, now).unwrap();
+        assert_eq!((st.state, st.received), (UploadState::Receiving, vec![0]));
+        u.check("phone", &id, now).unwrap();
+        assert!(
+            u.fetching(&id, "mini", now),
+            "a finish queues the fetch again"
+        );
+    }
+
+    #[test]
+    fn orphan_parts_removed_on_start() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = small(d.path());
+        let now = Instant::now();
+        let kept = {
+            let u = Uploads::new(cfg.clone()).unwrap();
+            let kept = u
+                .create("phone", "s", "m", &req(&[1; 10]), now)
+                .unwrap()
+                .upload_id;
+            let fetched = u
+                .create("phone", "s", "m", &req(&[2; 10]), now)
+                .unwrap()
+                .upload_id;
+            u.put_chunk("phone", &fetched, 0, &[2; 10], now).unwrap();
+            u.check("phone", &fetched, now).unwrap();
+            u.fetching(&fetched, "m", now);
+            u.fetched(&fetched, Ok("clip.mp4".into()), now);
+            kept
+        };
+        let orphan = "0123456789abcdef0123456789abcdef";
+        for name in [format!("{orphan}.part"), format!("{orphan}.chunks")] {
+            std::fs::write(cfg.dir.join(name), b"left over").unwrap();
+        }
+        std::fs::write(cfg.dir.join("notes.txt"), b"not ours").unwrap();
         let u = Uploads::new(cfg.clone()).unwrap();
-        let id = u
+        assert!(!cfg.dir.join(format!("{orphan}.part")).exists());
+        assert!(!cfg.dir.join(format!("{orphan}.chunks")).exists());
+        assert!(cfg.dir.join("notes.txt").exists(), "only upload files go");
+        assert!(u.exists(&kept));
+        assert!(cfg.dir.join(format!("{kept}.chunks")).exists());
+        assert!(u.status("phone", &kept, Instant::now()).is_ok());
+    }
+
+    #[test]
+    fn an_unreadable_index_starts_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = small(d.path());
+        let id = Uploads::new(cfg.clone())
+            .unwrap()
             .create("phone", "s", "m", &req(&[1; 10]), Instant::now())
             .unwrap()
             .upload_id;
-        assert!(u.exists(&id));
+        std::fs::write(cfg.dir.join(INDEX), b"{not json").unwrap();
         let u = Uploads::new(cfg).unwrap();
         assert!(!u.exists(&id));
-        assert!(d.path().join("uploads").is_dir());
+        assert_eq!(u.held(), 0);
+    }
+
+    #[test]
+    fn expired_uploads_are_dropped_on_start() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = UploadSettings {
+            ttl: Duration::from_millis(1),
+            ..small(d.path())
+        };
+        let id = Uploads::new(cfg.clone())
+            .unwrap()
+            .create("phone", "s", "m", &req(&[1; 10]), Instant::now())
+            .unwrap()
+            .upload_id;
+        std::thread::sleep(Duration::from_millis(20));
+        let u = Uploads::new(cfg).unwrap();
+        assert!(!u.exists(&id));
+        assert_eq!(u.held(), 0);
+    }
+
+    #[test]
+    fn pack_over_200_mib_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = UploadSettings::under(d.path().join("uploads"));
+        assert_eq!(cfg.pack_max_file, 200 << 20);
+        assert_eq!(cfg.pack_ttl, Duration::from_secs(2 * 3600));
+        let u = Uploads::new(cfg).unwrap();
+        let mut big = req(&[0; 10]);
+        big.size = MOVE_PACK_MAX + 1;
+        assert!(matches!(
+            u.create_pack(SOURCE, "mv1", "mini-1", &big, Instant::now()),
+            Err(UploadError::TooBig(_))
+        ));
+        // A pack's limit is its own: bigger than a view's file may be.
+        let u = Uploads::new(small(d.path())).unwrap();
+        let mut mid = req(&[0; 10]);
+        mid.size = 150;
+        let now = Instant::now();
+        assert!(u.create_pack(SOURCE, "mv1", "mini-1", &mid, now).is_ok());
+        assert!(matches!(
+            u.create("phone", "s", "m", &mid, now),
+            Err(UploadError::TooBig(_))
+        ));
+        mid.size = 201;
+        assert!(matches!(
+            u.create_pack(SOURCE, "mv2", "mini-1", &mid, now),
+            Err(UploadError::TooBig(_))
+        ));
+    }
+
+    #[test]
+    fn pack_files_are_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let cfg = small(d.path());
+        let u = Uploads::new(cfg.clone()).unwrap();
+        let data = [6u8; 20];
+        let id = u
+            .create_pack(SOURCE, "mv1", "mini-1", &req(&data), Instant::now())
+            .unwrap()
+            .upload_id;
+        send_pack(&u, &id, &data, Instant::now());
+        for name in [format!("{id}.part"), format!("{id}.chunks"), INDEX.into()] {
+            let mode = std::fs::metadata(cfg.dir.join(&name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        let mode = std::fs::metadata(&cfg.dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn pack_fetchable_only_by_target() {
+        let d = tempfile::tempdir().unwrap();
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        let data = [8u8; 20];
+        let id = u
+            .create_pack(SOURCE, "mv1", "mini-1", &req(&data), now)
+            .unwrap()
+            .upload_id;
+        let forbidden = |r: Result<(), UploadError>| matches!(r, Err(UploadError::Forbidden(_)));
+        assert!(forbidden(u.put_chunk(
+            "view:phone",
+            &id,
+            0,
+            &data[..16],
+            now
+        )));
+        assert!(forbidden(u.put_chunk(
+            "machine:mini-1",
+            &id,
+            0,
+            &data[..16],
+            now
+        )));
+        assert!(forbidden(u.status("view:phone", &id, now).map(drop)));
+        send_pack(&u, &id, &data, now);
+        assert!(matches!(
+            u.content("mini-1", &id, 0, now),
+            Err(UploadError::Conflict(_))
+        ));
+        u.check(SOURCE, &id, now).unwrap();
+        assert!(matches!(
+            u.put_chunk(SOURCE, &id, 0, &data[..16], now),
+            Err(UploadError::Conflict(_))
+        ));
+        assert!(forbidden(u.content("laptop", &id, 0, now).map(drop)));
+        let (f, _) = u.content("mini-1", &id, 4, now).unwrap();
+        assert_eq!(read_all(f), data[4..]);
+        assert!(
+            !u.fetching(&id, "laptop", now),
+            "nobody else fetches a pack"
+        );
+        assert!(u.fetching(&id, "mini-1", now));
+        assert!(u.content("mini-1", &id, 0, now).is_ok());
+        u.delete(SOURCE, &id, now).unwrap();
+        assert!(!u.exists(&id));
+    }
+
+    #[test]
+    fn pack_swept_two_hours_after_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let u = Uploads::new(small(d.path())).unwrap();
+        let t0 = Instant::now();
+        let data = [2u8; 20];
+        let id = u
+            .create_pack(SOURCE, "mv1", "mini-1", &req(&data), t0)
+            .unwrap()
+            .upload_id;
+        let done = t0 + Duration::from_secs(600);
+        send_pack(&u, &id, &data, done);
+        u.check(SOURCE, &id, done).unwrap();
+        let min = |m: u64| done + Duration::from_secs(m * 60);
+        // Fetching it does not keep it longer.
+        assert!(u.content("mini-1", &id, 0, min(110)).is_ok());
+        u.sweep(min(119));
+        assert!(u.exists(&id));
+        u.sweep(min(120));
+        assert!(!u.exists(&id));
+        assert_eq!(u.status(SOURCE, &id, min(120)), Err(UploadError::NotFound));
+        assert_eq!(u.held(), 0);
+    }
+
+    #[test]
+    fn an_unfinished_pack_expires_like_any_upload() {
+        let d = tempfile::tempdir().unwrap();
+        let u = Uploads::new(small(d.path())).unwrap();
+        let t0 = Instant::now();
+        let id = u
+            .create_pack(SOURCE, "mv1", "mini-1", &req(&[2; 20]), t0)
+            .unwrap()
+            .upload_id;
+        u.sweep(t0 + Duration::from_secs(3600));
+        assert!(!u.exists(&id));
     }
 }
