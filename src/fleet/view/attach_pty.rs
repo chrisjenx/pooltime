@@ -21,10 +21,14 @@ use super::client::{Client, ViewConfig};
 use crate::fleet::attach::frame::{plain_session_id, plain_term, Control};
 use crate::fleet::tunnel::client::{Dialer, Ws};
 
-/// The server pings every 5 s: nothing at all for this long means the link is gone.
+/// The server pings every 5 s once the stream is paired: nothing at all for this long then
+/// means the link is gone.
 const SILENT: Duration = Duration::from_secs(15);
+/// Before pairing nothing comes: the server waits up to 30 s for the agent's half
+/// (`PAIR_WITHIN`) and closes the view's with its reason. A little over that.
+const PAIRING: Duration = Duration::from_secs(35);
 /// Reconnecting is given up this long after the link went.
-const GIVE_UP: Duration = Duration::from_secs(60);
+pub const GIVE_UP: Duration = Duration::from_secs(60);
 /// Bytes read from stdin at once.
 const CHUNK: usize = 16 << 10;
 /// A spare's line longer than this is not a session id.
@@ -65,9 +69,15 @@ fn colorterm(env: Option<&str>) -> Option<String> {
 }
 
 /// Open `session` (`None`: a spare, which connects first and then reads the session id as one
-/// line from stdin) on `machine`. The session's exit code; 1 when it could not be opened or the
-/// link could not be got back.
-pub async fn run(cfg: ViewConfig, machine: &str, session: Option<&str>) -> anyhow::Result<i32> {
+/// line from stdin) on `machine`. The session's exit code; 1 when it could not be opened, the
+/// link could not be got back within `give_up` ([`GIVE_UP`]), or the terminal went (stdin
+/// ended, SIGHUP, SIGTERM).
+pub async fn run(
+    cfg: ViewConfig,
+    machine: &str,
+    session: Option<&str>,
+    give_up: Duration,
+) -> anyhow::Result<i32> {
     // First: a spare's line must not be echoed.
     let _tty = RawTty::enter();
     let link = Link {
@@ -77,25 +87,40 @@ pub async fn run(cfg: ViewConfig, machine: &str, session: Option<&str>) -> anyho
     };
     let mut h = Helper {
         link,
-        input: Input::stdin(),
-        winch: signal(SignalKind::window_change())?,
+        tty: Tty {
+            rx: read_stdin(),
+            closed: false,
+            winch: signal(SignalKind::window_change())?,
+            hup: signal(SignalKind::hangup())?,
+            term: signal(SignalKind::terminate())?,
+        },
         term: plain_term(&std::env::var("TERM").unwrap_or_default()).to_owned(),
         colorterm: colorterm(std::env::var("COLORTERM").ok().as_deref()),
         session: session.map(str::to_owned),
         line: Vec::new(),
         wrote: false,
+        give_up,
     };
     Ok(h.run().await)
+    // `_tty` restores the terminal here, on every way out.
 }
 
 /// How a connection ended.
 enum End {
-    /// The session ended with this code.
+    /// The helper ends with this code (the session's, or 1 when the terminal went).
     Exit(i32),
     /// It cannot go on, for this reason.
     Error(String),
-    /// The link went before the session ended.
-    Lost,
+    /// The link went before the session ended. `live`: the stream had got going (the agent
+    /// had sent something); `reason`: the server's, when it closed it with one.
+    Lost { live: bool, reason: Option<String> },
+}
+
+/// Since the link went: until when to try, the attempts so far and the last reason heard.
+struct Outage {
+    deadline: Instant,
+    attempt: u32,
+    reason: Option<String>,
 }
 
 /// The way to the agent: a grant, then the view's websocket.
@@ -114,10 +139,56 @@ impl Link<'_> {
     }
 }
 
+/// This terminal: its keys (read by a thread of its own, each read one message) and signals.
+struct Tty {
+    rx: mpsc::Receiver<Vec<u8>>,
+    /// Stdin has ended.
+    closed: bool,
+    winch: Signal,
+    hup: Signal,
+    term: Signal,
+}
+
+/// SIGHUP or SIGTERM: the terminal (or whoever runs this) is done with it.
+async fn quit(hup: &mut Signal, term: &mut Signal) {
+    tokio::select! {
+        _ = hup.recv() => {}
+        _ = term.recv() => {}
+    }
+}
+
+impl Tty {
+    /// Await `f`, dropping whatever is typed (and resizes: the size is read again at `start`)
+    /// meanwhile. `None` when the terminal goes first (stdin ends, SIGHUP, SIGTERM).
+    async fn dropping<F: Future>(&mut self, f: F) -> Option<F::Output> {
+        tokio::pin!(f);
+        loop {
+            tokio::select! {
+                out = &mut f => return Some(out),
+                keys = self.rx.recv(), if !self.closed => {
+                    if keys.is_none() {
+                        self.closed = true;
+                        return None;
+                    }
+                }
+                _ = self.winch.recv() => {}
+                _ = quit(&mut self.hup, &mut self.term) => return None,
+            }
+        }
+    }
+
+    /// Await `f`, keeping what is typed meanwhile for later. `None` on SIGHUP or SIGTERM.
+    async fn keeping<F: Future>(&mut self, f: F) -> Option<F::Output> {
+        tokio::select! {
+            out = f => Some(out),
+            _ = quit(&mut self.hup, &mut self.term) => None,
+        }
+    }
+}
+
 struct Helper<'a> {
     link: Link<'a>,
-    input: Input,
-    winch: Signal,
+    tty: Tty,
     term: String,
     colorterm: Option<String>,
     /// The session, once known (a spare's comes from its first line).
@@ -126,25 +197,52 @@ struct Helper<'a> {
     line: Vec<u8>,
     /// Whether anything was written to the terminal.
     wrote: bool,
+    give_up: Duration,
 }
 
 impl Helper<'_> {
     async fn run(&mut self) -> i32 {
-        let mut ws = match self.link.connect().await {
-            Ok(ws) => ws,
-            Err(e) => return self.fail(&format!("{e:#}")),
+        let mut ws = match self.tty.keeping(self.link.connect()).await {
+            None => return 1,
+            Some(Ok(ws)) => ws,
+            Some(Err(e)) => return self.fail(&format!("{e:#}")),
         };
         // Keys go through at once on the first connection: they are for this session.
         let mut live = true;
+        let mut outage: Option<Outage> = None;
         loop {
             match self.pump(ws, live).await {
                 End::Exit(code) => return code,
                 End::Error(message) => return self.fail(&message),
-                End::Lost => {}
+                End::Lost { live, reason } => {
+                    // The budget runs from the loss of a stream that had got going; one that
+                    // never did (refused, or never joined by the agent) spends the same one.
+                    let o = match outage.take() {
+                        Some(o) if !live => o,
+                        _ => Outage {
+                            deadline: Instant::now() + self.give_up,
+                            attempt: 0,
+                            reason: None,
+                        },
+                    };
+                    outage = Some(Outage {
+                        reason: reason.or(o.reason),
+                        ..o
+                    });
+                }
             }
-            ws = match self.reconnect().await {
-                Some(ws) => ws,
-                None => return self.fail(&format!("lost the connection to {}", self.link.machine)),
+            let o = outage.as_mut().expect("set above");
+            ws = match self.reconnect(o).await {
+                Ok(ws) => ws,
+                Err(None) => return 1,
+                Err(Some(())) => {
+                    let why = o.reason.as_deref().map(|r| format!(": {r}"));
+                    let machine = self.link.machine;
+                    return self.fail(&format!(
+                        "lost the connection to {machine}{}",
+                        why.unwrap_or_default()
+                    ));
+                }
             };
             // Keys typed at a dead screen are dropped until the new attach shows something:
             // the new stream holds what it is sent until the agent joins, and none of it may
@@ -153,44 +251,59 @@ impl Helper<'_> {
         }
     }
 
-    /// Get the link back: a fresh grant and websocket, tried on [`backoff`] for up to
-    /// [`GIVE_UP`]; keys typed meanwhile are dropped. `None` when it could not.
-    async fn reconnect(&mut self) -> Option<Ws> {
-        let deadline = Instant::now() + GIVE_UP;
-        for attempt in 0.. {
-            let wait = backoff(attempt);
-            if Instant::now() + wait >= deadline {
-                break;
+    /// Get the link back: a fresh grant and websocket, tried on [`backoff`] until `o`'s
+    /// deadline; keys typed meanwhile are dropped. `Err(Some(()))` when out of time,
+    /// `Err(None)` when the terminal went.
+    async fn reconnect(&mut self, o: &mut Outage) -> Result<Ws, Option<()>> {
+        loop {
+            let wait = backoff(o.attempt);
+            if Instant::now() + wait >= o.deadline {
+                return Err(Some(()));
             }
-            self.input
-                .dropping(&mut self.winch, tokio::time::sleep(wait))
-                .await;
-            let left = deadline.saturating_duration_since(Instant::now());
+            o.attempt += 1;
+            self.tty
+                .dropping(tokio::time::sleep(wait))
+                .await
+                .ok_or(None)?;
+            let left = o.deadline.saturating_duration_since(Instant::now());
             let tried = tokio::time::timeout(left, self.link.connect());
-            if let Ok(Ok(ws)) = self.input.dropping(&mut self.winch, tried).await {
-                return Some(ws);
+            match self.tty.dropping(tried).await.ok_or(None)? {
+                Ok(Ok(ws)) => return Ok(ws),
+                Ok(Err(e)) => o.reason = Some(format!("{e:#}")),
+                Err(_) => {}
             }
         }
-        None
     }
 
     /// Run one connection until it ends. `live`: whether keys go through before the agent has
     /// sent anything.
     async fn pump(&mut self, ws: Ws, mut live: bool) -> End {
         let (mut tx, mut rx) = ws.split();
+        // Whether the stream got going: the agent sent output, or (a spare, nothing asked of
+        // it yet) the server pinged it, which it does once the agent's half has joined.
+        let mut going = false;
+        // Anything heard: the server pings only once the stream is paired.
+        let mut paired = false;
+        let lost = |going: bool, reason: Option<String>| End::Lost {
+            live: going,
+            reason,
+        };
         if let Some(session) = self.session.clone() {
             if !self.start(&mut tx, session).await {
-                return End::Lost;
+                return lost(going, None);
             }
         }
         let mut heard = Instant::now();
         loop {
+            let limit = if paired { SILENT } else { PAIRING };
             tokio::select! {
                 msg = rx.next() => {
                     heard = Instant::now();
+                    paired = true;
                     match msg {
                         Some(Ok(Message::Binary(b))) => {
                             live = true;
+                            going = true;
                             if self.out(&b).is_err() {
                                 // Nobody is reading this terminal any more.
                                 close(tx, rx).await;
@@ -202,20 +315,27 @@ impl Helper<'_> {
                             Some(Control::Error { message }) => return End::Error(message),
                             _ => {}
                         },
-                        Some(Ok(Message::Close(_)) | Err(_)) | None => return End::Lost,
+                        Some(Ok(Message::Close(frame))) => {
+                            let reason = frame
+                                .map(|f| f.reason.to_string())
+                                .filter(|r| !r.is_empty());
+                            return lost(going, reason);
+                        }
+                        Some(Err(_)) | None => return lost(going, None),
                         // Pings are answered by the websocket itself.
-                        Some(Ok(_)) => {}
+                        Some(Ok(_)) => going |= self.session.is_none(),
                     }
                 }
-                keys = self.input.rx.recv(), if !self.input.closed => {
+                keys = self.tty.rx.recv(), if !self.tty.closed => {
                     let Some(keys) = keys else {
                         // The terminal is gone (hung up).
+                        self.tty.closed = true;
                         close(tx, rx).await;
                         return End::Exit(1);
                     };
                     if self.session.is_some() {
                         if live && !send(&mut tx, Message::Binary(keys.into())).await {
-                            return End::Lost;
+                            return lost(going, None);
                         }
                         continue;
                     }
@@ -230,27 +350,31 @@ impl Helper<'_> {
                             self.line.clear();
                             self.session = Some(session.clone());
                             if !self.start(&mut tx, session).await {
-                                return End::Lost;
+                                return lost(going, None);
                             }
                             if live
                                 && !rest.is_empty()
                                 && !send(&mut tx, Message::Binary(rest.into())).await
                             {
-                                return End::Lost;
+                                return lost(going, None);
                             }
                         }
                     }
                 }
-                _ = self.winch.recv() => {
+                _ = self.tty.winch.recv() => {
                     if self.session.is_some() {
                         let (cols, rows) = tty_size();
                         let size = Control::Size { cols, rows }.to_text();
                         if !send(&mut tx, Message::Text(size.into())).await {
-                            return End::Lost;
+                            return lost(going, None);
                         }
                     }
                 }
-                _ = tokio::time::sleep_until(heard + SILENT) => return End::Lost,
+                _ = quit(&mut self.tty.hup, &mut self.tty.term) => {
+                    close(tx, rx).await;
+                    return End::Exit(1);
+                }
+                _ = tokio::time::sleep_until(heard + limit) => return lost(going, None),
             }
         }
     }
@@ -299,47 +423,26 @@ async fn close(tx: Tx, rx: SplitStream<Ws>) {
 }
 
 /// Stdin, read by a thread of its own: each read is one message.
-struct Input {
-    rx: mpsc::Receiver<Vec<u8>>,
-    /// Stdin has ended.
-    closed: bool,
-}
-
-impl Input {
-    fn stdin() -> Input {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-        // A plain thread, not the runtime's: it stays blocked in a read when the helper ends.
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin();
-            let mut buf = vec![0u8; CHUNK];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
-        });
-        Input { rx, closed: false }
-    }
-
-    /// Await `f`, dropping whatever is typed (and resizes: the size is read again at `start`)
-    /// meanwhile.
-    async fn dropping<F: Future>(&mut self, winch: &mut Signal, f: F) -> F::Output {
-        tokio::pin!(f);
+fn read_stdin() -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+    // A plain thread, not the runtime's: it stays blocked in a read when the helper ends.
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = vec![0u8; CHUNK];
         loop {
-            tokio::select! {
-                out = &mut f => return out,
-                keys = self.rx.recv(), if !self.closed => self.closed = keys.is_none(),
-                _ = winch.recv() => {}
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
         }
-    }
+    });
+    rx
 }
 
 /// The terminal's size (columns, rows); 80x24 when it says none.

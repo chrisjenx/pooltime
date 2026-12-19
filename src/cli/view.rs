@@ -111,6 +111,9 @@ pub enum ViewCmd {
         /// Connect first, then read the session id as one line from stdin.
         #[arg(long)]
         spare: bool,
+        /// Give up reconnecting after this many seconds.
+        #[arg(long, hide = true, default_value_t = view::attach_pty::GIVE_UP.as_secs())]
+        give_up_secs: u64,
     },
 }
 
@@ -172,10 +175,14 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
     }
     let cfg = ViewConfig::load(&dir)?;
     if let Some(ViewCmd::AttachPty {
-        machine, session, ..
+        machine,
+        session,
+        give_up_secs,
+        ..
     }) = &args.cmd
     {
-        return view::attach_pty::run(cfg, machine, session.as_deref()).await;
+        let give_up = std::time::Duration::from_secs(*give_up_secs);
+        return view::attach_pty::run(cfg, machine, session.as_deref(), give_up).await;
     }
     match args.cmd {
         Some(ViewCmd::Status { json }) => {
@@ -695,7 +702,7 @@ mod tests {
         .view;
         assert!(matches!(
             v.cmd,
-            Some(ViewCmd::AttachPty { ref machine, session: Some(ref s), spare: false })
+            Some(ViewCmd::AttachPty { ref machine, session: Some(ref s), spare: false, give_up_secs: 60 })
                 if machine == "mini-1" && s == "abc-1"
         ));
         let v = Cli::try_parse_from(["pooltime", "attach-pty", "--machine", "m", "--spare"])

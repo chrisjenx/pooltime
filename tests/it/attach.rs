@@ -443,23 +443,23 @@ esac
         _home: tempfile::TempDir,
     }
 
-    async fn helper(r: &Rig, args: &[&str], env: &[(&str, &str)]) -> Helper {
+    async fn helper(f: &Fleet, args: &[&str], env: &[(&str, &str)]) -> Helper {
         use pooltime::fleet::attach::pty;
         use pooltime::fleet::server::auth::{CodeTrust, JOIN_TTL};
         use std::io::Read;
 
         let home = tempfile::tempdir().unwrap();
-        let code =
-            r.f.auth
-                .auth
-                .create_join_code(
-                    Role::View,
-                    "desk",
-                    JOIN_TTL,
-                    &r.f.base,
-                    CodeTrust::Pinned(&r.f.fingerprint),
-                )
-                .unwrap();
+        let code = f
+            .auth
+            .auth
+            .create_join_code(
+                Role::View,
+                "desk",
+                JOIN_TTL,
+                &f.base,
+                CodeTrust::Pinned(&f.fingerprint),
+            )
+            .unwrap();
         pooltime::fleet::view::client::join(&home.path().join("fleet"), &code)
             .await
             .unwrap();
@@ -553,7 +553,7 @@ esac
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn helper_relays_a_session() {
         let r = rig(true).await;
-        let mut h = helper(&r, &["--session", SESSION], &[("COLORTERM", "24bit")]).await;
+        let mut h = helper(&r.f, &["--session", SESSION], &[("COLORTERM", "24bit")]).await;
         let out = h.shows("size=30 100").await;
         assert!(out.contains("argv=attach aaaa1111 "), "{out}");
         assert!(out.contains("term=screen-256color "), "{out}");
@@ -579,7 +579,7 @@ esac
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn helper_spare_waits_for_its_session() {
         let r = rig(true).await;
-        let mut h = helper(&r, &["--spare"], &[]).await;
+        let mut h = helper(&r.f, &["--spare"], &[]).await;
         crate::support::eventually("the spare is connected", || async {
             r.f.auth.tunnel_count() == 1
         })
@@ -602,7 +602,7 @@ esac
     async fn helper_shows_an_error_and_exits_1() {
         let r = rig(true).await;
         let mut h = helper(
-            &r,
+            &r.f,
             &["--session", "bbbb2222-0000-0000-0000-000000000002"],
             &[],
         )
@@ -618,7 +618,7 @@ esac
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconnects_after_the_agent_restarts() {
         let mut r = rig(true).await;
-        let mut h = helper(&r, &["--session", SESSION], &[]).await;
+        let mut h = helper(&r.f, &["--session", SESSION], &[]).await;
         h.shows("size=30 100").await;
         // As an agent restart does: its process (here its runtime) ends, and with it the
         // attach and its websocket.
@@ -641,5 +641,89 @@ esac
         assert_eq!(h.exit_code().await, Some(3));
         let out = h.output();
         assert!(!out.contains("gone"), "{out}");
+    }
+
+    /// An agent that refuses every attach it is asked for: the server closes each new stream
+    /// with its reason before anything starts. The helper must not take that for a link it got
+    /// back: one budget runs over all of them, and it gives up saying why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helper_gives_up_when_every_new_stream_is_refused() {
+        use pooltime::fleet::proto::{Command as FleetCommand, CommandResult, QueuedCommand};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let f = start(Settings::default()).await;
+        let laptop = f.join(Role::Machine, "laptop").await;
+        f.report(&laptop, &with_caps(&["attach"])).await;
+        let asked = AtomicUsize::new(0);
+        let refuse = async {
+            loop {
+                let cmds: Vec<QueuedCommand> = f
+                    .req("GET", "/fleet/v1/commands?wait=5", Some(&laptop), None)
+                    .await
+                    .json()
+                    .await
+                    .unwrap_or_default();
+                for c in cmds {
+                    if matches!(c.command, FleetCommand::OpenAttach { .. }) {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        let no = CommandResult {
+                            ok: false,
+                            error: Some("too many attach streams here".into()),
+                            ..Default::default()
+                        };
+                        let path = format!("/fleet/v1/commands/{}/result", c.id);
+                        f.req("POST", &path, Some(&laptop), Some(json!(no))).await;
+                    }
+                }
+            }
+        };
+        let t0 = std::time::Instant::now();
+        let check = async {
+            let mut h = helper(&f, &["--session", SESSION, "--give-up-secs", "3"], &[]).await;
+            assert_eq!(h.exit_code().await, Some(1));
+            h.output()
+        };
+        let out = tokio::select! {
+            out = check => out,
+            _ = refuse => unreachable!(),
+        };
+        let last = out.trim_end().lines().last().unwrap_or_default().to_owned();
+        assert!(
+            last.contains("lost the connection to laptop: too many attach streams here"),
+            "{out:?}"
+        );
+        // 3 s: the first stream, then tries after 0.2, 0.5 and 1 s (2 s more would pass it).
+        let n = asked.load(Ordering::SeqCst);
+        assert!((2..=5).contains(&n), "{n} grants");
+        assert!(t0.elapsed() < Duration::from_secs(12), "{:?}", t0.elapsed());
+    }
+
+    /// Idle for longer than the server lets a silent half live: its pings are answered, so the
+    /// stream stays as it is (no reconnect) and keys still go through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_session_stays_open() {
+        let r = rig(true).await;
+        let mut h = helper(&r.f, &["--session", SESSION], &[]).await;
+        h.shows("size=30 100").await;
+        let dead = pooltime::fleet::server::tunnel::ATTACH_DEAD_AFTER;
+        tokio::time::sleep(dead + Duration::from_secs(2)).await;
+        h.keys(b"hi\r");
+        h.shows("got:hi").await;
+        assert_eq!(h.output().matches("argv=attach").count(), 1);
+        h.keys(b"q\r");
+        assert_eq!(h.exit_code().await, Some(3));
+    }
+
+    /// SIGHUP (its terminal went) or SIGTERM ends it with 1, not by the signal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helper_ends_on_hangup_or_term() {
+        let r = rig(true).await;
+        for sig in [libc::SIGHUP, libc::SIGTERM] {
+            let mut h = helper(&r.f, &["--session", SESSION], &[]).await;
+            h.shows("size=30 100").await;
+            // SAFETY: plain kill of our own child.
+            unsafe { libc::kill(h.child.id() as libc::pid_t, sig) };
+            assert_eq!(h.exit_code().await, Some(1), "signal {sig}");
+        }
     }
 }
