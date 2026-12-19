@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 
 use crate::cli::update::{Method, FORMULA};
 use crate::config::Paths;
@@ -35,17 +34,8 @@ pub const TIMER_UNIT: &str = "pooltime-self-update";
 /// How often the timer runs it.
 pub const TIMER_EVERY_SECS: u64 = 6 * 60 * 60;
 
-/// What the last self-update did.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Attempt {
-    pub at_ms: u64,
-    pub from: String,
-    pub to: String,
-    /// `updated`, or why not.
-    pub result: String,
-    pub ok: bool,
-}
+/// What the last self-update did (the same shape the fleet server reports).
+pub type Attempt = crate::fleet::proto::SelfUpdateAttempt;
 
 /// What happened to the fleet server's service.
 #[derive(Debug, PartialEq, Eq)]
@@ -267,7 +257,10 @@ pub async fn self_update(
             false
         }
         Err(e) if !install => {
-            writeln!(out, "pool: not moved ({e:#}); nothing was installed or changed")?;
+            writeln!(
+                out,
+                "pool: not moved ({e:#}); nothing was installed or changed"
+            )?;
             done(&mut attempt, false, format!("pool not moved: {e:#}"));
             return Ok(1);
         }

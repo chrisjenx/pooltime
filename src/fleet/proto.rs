@@ -1074,6 +1074,60 @@ pub struct FleetUpdate {
     /// The newest Claude Code any online machine reports, to compare this machine's with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_code_newest: Option<String>,
+    /// When an admin last ran `pooltime fleet update` (unix ms), sent for 30 minutes after it:
+    /// update now, without waiting for session turns, and retry soon. Older agents ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudge_ms: Option<u64>,
+}
+
+/// The fleet server's own update, for `pooltime fleet update` (`GET`/`POST /fleet/v1/update`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerUpdate {
+    /// This server process's version.
+    pub running: String,
+    /// The binary installed on its host now, when it can tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+    /// Where the host goes: the pin, else the newest release. `None`: GitHub couldn't be asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// What machines' agents are told to run (`FleetUpdate.version`; `None` under `latest`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_target: Option<String>,
+    pub policy: TargetPolicy,
+    /// The host's last self-update (`self-update.json`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<SelfUpdateAttempt>,
+    /// The nudge agents are being sent, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nudge_ms: Option<u64>,
+    /// A `POST`'s outcome: `current`, `updating`, `restarting`, `blocked` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Why, for `blocked` and `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One self-update of the server's host, as `self-update.json` keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfUpdateAttempt {
+    pub at_ms: u64,
+    pub from: String,
+    pub to: String,
+    /// `updated`, or why not.
+    pub result: String,
+    pub ok: bool,
+}
+
+/// `POST /fleet/v1/update`'s body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateRequest {
+    /// Say what would happen; start nothing, nudge nobody.
+    pub check: bool,
 }
 
 /// Where a machine's pooltime updates stand ([`MachineReport::update`]).

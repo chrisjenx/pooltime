@@ -3165,3 +3165,97 @@ async fn default_watch_never_runs_claude_p() {
     assert_eq!(o["handled"], json!([]));
     agent.stop().await;
 }
+
+/// A host that is one release behind and can update itself; records each start.
+#[derive(Default)]
+struct BehindHost {
+    started: std::sync::Mutex<Vec<bool>>,
+}
+
+#[async_trait::async_trait]
+impl server::remote_update::Starter for BehindHost {
+    async fn latest(&self) -> anyhow::Result<pooltime::version::Version> {
+        Ok(pooltime::version::Version::parse("999.0.0").unwrap())
+    }
+    fn installed(&self) -> Option<pooltime::version::Version> {
+        pooltime::version::Version::parse(env!("CARGO_PKG_VERSION"))
+    }
+    fn blocked(&self) -> Option<String> {
+        None
+    }
+    fn start(&self, stale: bool) -> anyhow::Result<()> {
+        self.started.lock().unwrap().push(stale);
+        Ok(())
+    }
+    fn attempt(&self) -> Option<pooltime::fleet::selfupdate::Attempt> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn an_admin_view_updates_the_fleet_and_agents_hear_the_nudge() {
+    let host = std::sync::Arc::new(BehindHost::default());
+    let starter = server::remote_update::StarterRef(host.clone());
+    let f = start_in(|dir| Settings {
+        update_dir: Some(dir.to_path_buf()),
+        update_starter: Some(starter),
+        ..Settings::default()
+    })
+    .await;
+    let view = f.join(Role::View, "laptop").await;
+    let admin = f.join(Role::Admin, "boss").await;
+    let m = f.join(Role::Machine, "mini").await;
+    let path = "/fleet/v1/update";
+    // Only admin views, for both reading and asking.
+    for token in [&view, &m] {
+        assert_eq!(f.req("GET", path, Some(token), None).await.status(), 403);
+        let r = f.req("POST", path, Some(token), Some(json!({}))).await;
+        assert_eq!(r.status(), 403);
+    }
+    // A check starts nothing and nudges nobody.
+    let st: Value = f
+        .req("POST", path, Some(&admin), Some(json!({"check": true})))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["action"], "updating");
+    assert_eq!(st["target"], "999.0.0");
+    assert_eq!(st["running"], env!("CARGO_PKG_VERSION"));
+    assert!(host.started.lock().unwrap().is_empty());
+    let answer: Value = f
+        .report(&m, &machine("mini", &[], 0))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["update"].get("nudge_ms"), None);
+    // The real one starts the host's update and the agents hear the nudge.
+    let st: Value = f
+        .req("POST", path, Some(&admin), Some(json!({})))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(*host.started.lock().unwrap(), [false]);
+    let nudge = st["nudge_ms"].as_u64().unwrap();
+    let answer: Value = f
+        .report(&m, &machine("mini", &[], 0))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["update"]["nudge_ms"].as_u64(), Some(nudge));
+    let got: Value = f
+        .req("GET", path, Some(&admin), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["nudge_ms"].as_u64(), Some(nudge));
+    assert!(f
+        .dir
+        .path()
+        .join(server::remote_update::NUDGE_FILE)
+        .exists());
+}
