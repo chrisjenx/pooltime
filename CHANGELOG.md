@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.26.0](https://github.com/chrisjenx/pooltime/compare/v1.25.0...v1.26.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** move a session between machines ([#171](https://github.com/chrisjenx/pooltime/issues/171)) ([aece64c](https://github.com/chrisjenx/pooltime/commit/aece64cc670e436fb70a73014b1af604ded072bc))
+
 ## [1.25.0](https://github.com/chrisjenx/pooltime/compare/v1.24.0...v1.25.0) (2026-12-19)
 
 
