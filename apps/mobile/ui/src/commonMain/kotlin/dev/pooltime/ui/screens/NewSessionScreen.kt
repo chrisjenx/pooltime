@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.pooltime.core.sessions.NO_PROJECT
 import dev.pooltime.core.vm.NewSessionViewModel
 import dev.pooltime.ui.components.Gap
 import dev.pooltime.ui.components.rememberHaptics
@@ -77,7 +78,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                "Tip: @machine (or @remote, @local) and @repo/sub/folder in the prompt pick where it runs.",
+                "Tip: @machine (or @remote, @local) and @repo/sub/folder (or @home for no project) in the prompt pick where it runs.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp, start = 4.dp),
@@ -85,26 +86,38 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
             Gap(16)
             Picker(
                 label = "Repo",
-                value = ui.repos.firstOrNull { it.target == ui.repo }?.label ?: if (ui.repos.size == 1) ui.repos[0].label else "Choose…",
-                options = ui.repos.map { it.label + "  ·  " + it.machines.joinToString(", ") to it.target },
+                value = if (ui.folder) NO_PROJECT_LABEL else ui.repos.firstOrNull { it.target == ui.repo }?.label
+                    ?: if (ui.repos.size == 1) ui.repos[0].label else "Choose…",
+                options = ui.repos.map { PickerOption(it.label + "  ·  " + it.machines.joinToString(", "), it.target) } +
+                    // Only where an online machine (of the one chosen) can start a session without one.
+                    if (ui.noProject) {
+                        listOf(PickerOption(NO_PROJECT_LABEL, NO_PROJECT, "a new folder on the machine, deleted 7 days after the session finishes"))
+                    } else {
+                        emptyList()
+                    },
                 onPick = vm::setRepo,
             )
-            Gap(12)
-            OutlinedTextField(
-                value = ui.subdir,
-                onValueChange = vm::setSubdir,
-                label = { Text("Folder in the repo (optional)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            // No project: no repo to pick a folder in.
+            if (!ui.folder) {
+                Gap(12)
+                OutlinedTextField(
+                    value = ui.subdir,
+                    onValueChange = vm::setSubdir,
+                    label = { Text("Folder in the repo (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             Gap(12)
             Picker(
                 label = "Machine",
                 value = ui.machine?.let { m -> if (m in ui.locations) "Any ${m.removePrefix("@")} machine" else m }
                     ?: "Automatic (most headroom)",
-                options = listOf("Automatic (most headroom)" to null) +
-                    ui.locations.map { "Any ${it.removePrefix("@")} machine" to it } +
-                    ui.machines.filter { it.online && it.canDispatch }.map { it.name to it.name },
+                options = (
+                    listOf("Automatic (most headroom)" to null) +
+                        ui.locations.map { "Any ${it.removePrefix("@")} machine" to it } +
+                        ui.machines.filter { it.online && it.canDispatch }.map { it.name to it.name }
+                    ).map { (text, v) -> PickerOption(text, v) },
                 onPick = vm::setMachine,
             )
             // Only where the server and the machine's agent take a profile, and there is a choice.
@@ -114,7 +127,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
                 Picker(
                     label = "Claude profile",
                     value = ui.profiles.firstOrNull { it.id == ui.profile }?.let(::label) ?: "Default",
-                    options = ui.profiles.map { label(it) to it.id },
+                    options = ui.profiles.map { PickerOption(label(it), it.id) },
                     onPick = vm::setProfile,
                 )
             }
@@ -152,8 +165,13 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
     }
 }
 
+private const val NO_PROJECT_LABEL = "No project"
+
+/** A picker entry: what it shows (with an optional line under it) and what picking it sets. */
+private data class PickerOption<T>(val text: String, val value: T, val secondary: String? = null)
+
 @Composable
-private fun <T> Picker(label: String, value: String, options: List<Pair<String, T>>, onPick: (T) -> Unit) {
+private fun <T> Picker(label: String, value: String, options: List<PickerOption<T>>, onPick: (T) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth()) {
         OutlinedTextField(
@@ -167,11 +185,21 @@ private fun <T> Picker(label: String, value: String, options: List<Pair<String, 
         // A transparent layer over the read-only field opens the menu (a read-only field eats taps).
         Box(Modifier.matchParentSize().clickable { open = true })
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            options.forEach { (text, v) ->
-                DropdownMenuItem(text = { Text(text) }, onClick = {
-                    open = false
-                    onPick(v)
-                })
+            options.forEach { o ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(o.text)
+                            o.secondary?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    },
+                    onClick = {
+                        open = false
+                        onPick(o.value)
+                    },
+                )
             }
         }
     }

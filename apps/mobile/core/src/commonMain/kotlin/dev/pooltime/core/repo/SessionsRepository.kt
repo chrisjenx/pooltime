@@ -239,7 +239,8 @@ class SessionsRepository(
         subdir: String?,
         images: List<PastedImage> = emptyList(),
         profile: String? = null,
-    ): CommandOutcome = optimistic(null, null) { it.dispatch(repo, name, prompt, machine, subdir, images, profile) }
+        folder: Boolean = false,
+    ): CommandOutcome = optimistic(null, null) { it.dispatch(repo, name, prompt, machine, subdir, images, profile, folder) }
 
     private companion object {
         const val CACHE = "snapshot.json"

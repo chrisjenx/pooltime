@@ -208,6 +208,13 @@ data class FleetSession(
      * Null for live sessions and from older servers.
      */
     @SerialName("offline_since") val offlineSince: Long? = null,
+    /**
+     * Bytes on disk of the folder of its own a session with no project runs in, once measured;
+     * null for sessions in a repo and from older agents.
+     */
+    @SerialName("folder_bytes") val folderBytes: Long? = null,
+    /** What the agent's cleanup did to its folder after it finished (`worktree removed (PR #42 merged)`). */
+    val cleaned: String? = null,
 )
 
 /** Where a move of a session between machines is (`proto::MoveStep`). */
@@ -489,6 +496,12 @@ object Capability {
 
     /** Moves its sessions to other machines and takes sessions moved to it. */
     const val MOVE = "move"
+
+    /**
+     * Starts a session with no project, in a new folder of its own (deleted a week after the
+     * session finishes): a dispatch with `folder`.
+     */
+    const val HOME_FOLDER = "home_folder"
 }
 
 /** Where an upload stands on the server (`/fleet/v1/uploads/{id}`). */

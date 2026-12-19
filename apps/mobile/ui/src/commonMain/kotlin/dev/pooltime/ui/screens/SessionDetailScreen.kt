@@ -593,13 +593,18 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
     Gap(6)
     Detail("Machine", s.machine + (ui.machine?.let { if (it.online) "" else " (offline)" } ?: ""))
     profileLabelOf(s, emptyList())?.let { Detail("Claude profile", it) }
-    Detail("Folder", tilde(startDir(s)))
+    // A session with no project runs in a folder of its own: its size, once measured.
+    Detail("Folder", tilde(startDir(s)) + (s.folderBytes?.let { " · " + sizeOf(it) } ?: ""))
     if (s.cwd != startDir(s)) Detail("Runs in", tilde(s.cwd))
     s.worktreeBranch?.let { Detail("Branch", it) }
     s.movedFrom?.let { Detail("Moved from", it) }
     if (s.project.isNotEmpty()) Detail("Project", s.project)
     Detail("Session", s.sessionId, mono = true)
     // Why the server put it there (sessions it placed lately; older servers say nothing).
+    // What the agent's cleanup did to its folder after it finished.
+    s.cleaned?.takeIf { it.isNotBlank() }?.let {
+        Text("Cleaned up: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = Spacing.xs))
+    }
     s.placement?.summary?.takeIf { it.isNotBlank() }?.let { Detail("Placed", it) }
     s.placement?.warning?.takeIf { it.isNotBlank() }?.let {
         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = Spacing.xs))
