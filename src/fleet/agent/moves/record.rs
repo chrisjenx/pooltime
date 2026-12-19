@@ -277,7 +277,10 @@ pub(super) fn load_all(dir: &Path) -> Vec<AgentMove> {
     let mut out = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
-        if path.extension().is_none_or(|x| x != "json") {
+        // The homes file beside the records is not one.
+        if path.extension().is_none_or(|x| x != "json")
+            || path.file_name() == Some(std::ffi::OsStr::new(super::home::FILE))
+        {
             continue;
         }
         let read = std::fs::read(&path)

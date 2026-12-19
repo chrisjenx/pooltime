@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::git::Home;
 
-const FILE: &str = "homes.json";
+pub(super) const FILE: &str = "homes.json";
 /// Older records are dropped: a checkout left that long ago is the owner's again.
 const KEEP_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 /// At most this many records, the newest kept.
