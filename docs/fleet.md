@@ -627,7 +627,8 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
   owner/repo first`. When no machine has a GitHub copy, it asks for one: add `@owner/repo` (an
   owner some machine already has projects from) or `@github.com/owner/repo` (any owner). The
   clone goes into the agent's `clone_root` (default: its first `repo_roots` folder, else
-  `~/git`). An older agent can't clone: the hint line names the machines that have the repo,
+  `~/git`), and is trusted in Claude Code for the profile the session starts in (the agent's own
+  grant, never synced as yours: nobody is at the machine to accept the trust prompt). An older agent can't clone: the hint line names the machines that have the repo,
   and `Enter` keeps the prompt.
 - `/command` starts the session with a slash command or skill. Completions list the target repo's
   commands and skills first, then the target machine's own (for the profile new sessions start

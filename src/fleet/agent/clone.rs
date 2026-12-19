@@ -65,6 +65,33 @@ async fn clone_from(root: &Path, project: &str, urls: &[String]) -> anyhow::Resu
     bail!("could not clone {project}: {}", errors.join("; "))
 }
 
+/// The record of the repos this agent cloned for sessions (absolute paths), in its state dir.
+fn record_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("cloned-repos.json")
+}
+
+fn recorded(state_dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read(record_file(state_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Remember that the agent cloned `dir` for a session ([`is_ours`]).
+pub fn remember(state_dir: &Path, dir: &Path) -> anyhow::Result<()> {
+    let mut all = recorded(state_dir);
+    if all.insert(dir.to_string_lossy().into_owned()) {
+        crate::fsutil::create_private_dir(state_dir)?;
+        crate::fsutil::atomic_write(&record_file(state_dir), &serde_json::to_vec(&all)?, 0o600)?;
+    }
+    Ok(())
+}
+
+/// The agent cloned `dir` because a session was asked for in it (and it is still there).
+pub fn is_ours(state_dir: &Path, dir: &Path) -> bool {
+    dir.is_dir() && recorded(state_dir).contains(dir.to_string_lossy().as_ref())
+}
+
 async fn git_clone(url: &str, into: &Path) -> anyhow::Result<()> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(["clone", "--quiet", "--", url])
@@ -207,6 +234,22 @@ mod tests {
             &["remote", "add", "origin", "git@github.com:acme/app.git"],
         );
         assert_eq!(clone_from(&root, "acme/app", &urls).await.unwrap(), app);
+    }
+
+    #[test]
+    fn a_clone_is_remembered_as_the_agents_own() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("fleet");
+        let (dir, other) = (t.path().join("app"), t.path().join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!is_ours(&state, &dir));
+        remember(&state, &dir).unwrap();
+        remember(&state, &dir).unwrap();
+        assert!(is_ours(&state, &dir));
+        assert!(!is_ours(&state, &other));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!is_ours(&state, &dir), "gone: nothing to trust");
     }
 
     #[tokio::test]
