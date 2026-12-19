@@ -343,13 +343,15 @@ async fn wind_down(
         })
         .await
         .unwrap_or(0);
+        // Kept before it is sent: a restart right after never sends it twice. (A send that
+        // fails costs at most a needless "cancelled" message.)
+        rec.wind_down_sent = true;
+        rec.wind_down_mark = mark;
+        ctx.save(rec)?;
         prof.cli
             .reply_session(sid, WIND_DOWN)
             .await
             .context("telling the session to wind down")?;
-        rec.wind_down_sent = true;
-        rec.wind_down_mark = mark;
-        ctx.save(rec)?;
     }
     let mark = rec.wind_down_mark;
     let deadline = tokio::time::Instant::now() + ctx.timing.wind_down;
@@ -378,12 +380,20 @@ async fn wind_down(
     }
 }
 
-/// Whether the transcript row `v` is the user's message holding the wind-down text.
+/// Whether the transcript row `v` is the user's message holding the wind-down text: a user
+/// row, or the `queued_command` attachment row of one sent while the session was working.
 fn is_wind_down(v: &serde_json::Value) -> bool {
-    if v.get("type").and_then(|t| t.as_str()) != Some("user") {
-        return false;
-    }
-    let content = v.get("message").and_then(|m| m.get("content"));
+    let content = match v.get("type").and_then(|t| t.as_str()) {
+        Some("user") => v.get("message").and_then(|m| m.get("content")),
+        // Delivered while it was working: Claude Code records the message as a queued command
+        // handed to it mid-turn (see `crate::fleet::claude::transcript`).
+        Some("attachment") => v.get("attachment").and_then(|a| {
+            (a.get("type").and_then(|t| t.as_str()) == Some("queued_command"))
+                .then(|| a.get("prompt"))
+                .flatten()
+        }),
+        _ => None,
+    };
     match content {
         Some(serde_json::Value::String(t)) => t.contains(WIND_DOWN_START),
         Some(serde_json::Value::Array(blocks)) => blocks.iter().any(|b| {
@@ -520,8 +530,10 @@ fn snapshot(cfg: &Path, sid: &str, job: Option<&str>, cwd: &Path, top: &Path) ->
     }
 }
 
-/// The crons of `before` (the snapshot's) that are gone from `now`: the session cancelled them
-/// while it wound down.
+/// The recurring crons of `before` (the snapshot's) that are gone from `now`: the session
+/// cancelled them while it wound down. A one-shot is never listed: one that fired meanwhile is
+/// gone from a durable file by itself (the transcript's tracker, which only reads `CronCreate`
+/// and `CronDelete`, keeps it either way).
 fn cancelled(before: &[LiveCron], now: &[LiveCron]) -> Vec<LiveCron> {
     let same = |a: &LiveCron, b: &LiveCron| match (&a.id, &b.id) {
         (Some(x), Some(y)) => x == y,
@@ -529,7 +541,7 @@ fn cancelled(before: &[LiveCron], now: &[LiveCron]) -> Vec<LiveCron> {
     };
     before
         .iter()
-        .filter(|b| !now.iter().any(|n| same(b, n)))
+        .filter(|b| b.recurring && !now.iter().any(|n| same(b, n)))
         .cloned()
         .collect()
 }
@@ -1449,6 +1461,26 @@ mod tests {
     }
 
     #[test]
+    fn a_wind_down_queued_mid_turn_counts_as_asked() {
+        let queued = |prompt: serde_json::Value| {
+            serde_json::json!({"type": "attachment", "attachment": {
+                "type": "queued_command", "commandMode": "prompt", "prompt": prompt
+            }})
+        };
+        assert!(is_wind_down(&queued(serde_json::json!(WIND_DOWN))));
+        assert!(is_wind_down(&queued(
+            serde_json::json!([{"type": "text", "text": WIND_DOWN}])
+        )));
+        assert!(!is_wind_down(&queued(serde_json::json!("carry on"))));
+        // Another kind of attachment holding the text is not the message.
+        assert!(!is_wind_down(
+            &serde_json::json!({"type": "attachment", "attachment": {
+                "type": "edited_text_file", "prompt": WIND_DOWN
+            }})
+        ));
+    }
+
+    #[test]
     fn a_pending_loop_wake_up_is_seen() {
         let cfg = tempfile::tempdir().unwrap();
         let job = cfg.path().join("jobs/abcd1234");
@@ -1482,6 +1514,10 @@ mod tests {
             c(None, "0 9 * * *", false),
             c(Some("d1"), "0 10 * * *", true),
             c(Some("a2"), "*/5 * * * *", false),
+            LiveCron {
+                recurring: false,
+                ..c(Some("o1"), "30 14 19 12 *", true)
+            },
         ];
         let now = [
             c(Some("a2"), "*/5 * * * *", false),

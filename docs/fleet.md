@@ -1060,8 +1060,8 @@ source's cleanup is still pending (the laptop may be asleep); it then prints the
 It exits 1 when the move fails or is aborted. A failed or aborted move keeps its error on the row
 for 30 minutes, and so does a warning on a finished one (`schedule not restored`). The app sends a
 push, "Moved to mini-1" or "Move failed". When the session can't start on the target after the
-commit, it pushes "Move stuck" ("could not start on mini-1: <error>") at once, then again every 30
-minutes while it keeps failing.
+commit, it pushes "Move stuck" ("could not start on mini-1", with the error when pushes include
+names) at once, then again every 30 minutes while it keeps failing.
 
 **What happens.** The server coordinates; each agent step is a command that is allowed to take
 minutes, and progress comes back in the agents' reports. Move state is kept on the server and in a
@@ -1213,7 +1213,8 @@ session is told to schedule it again.
 app, until the move is committed. The target stops and deletes what it made, the source respawns
 the session, and the pack is deleted. A move older than 15 minutes since its upload without the
 target reporting `prepared` aborts by itself, unless the target is still downloading, cloning or
-unpacking and has reported in the last 5 minutes. Aborting while the source has been offline for
+unpacking and has reported in the last 5 minutes. Even then, an unpack whose step hasn't changed
+for 15 minutes counts as hung, and no move waits more than 2 hours after its upload. Aborting while the source has been offline for
 over 10 minutes ends the move at once; the source is told when it returns. After the commit an abort is refused (`409`); the
 session is the target's.
 

@@ -543,6 +543,17 @@ impl World {
         std::fs::write(self.src.fake.join("answer"), body).unwrap();
     }
 
+    /// The session, working when the wind-down message comes, gets it mid-turn (a queued
+    /// command attachment row), then answers.
+    fn will_answer_queued(&self, text: &str) {
+        let asked = json!({"type": "attachment", "uuid": "q2", "attachment": {
+            "type": "queued_command", "commandMode": "prompt",
+            "prompt": [{"type": "text", "text": source::WIND_DOWN}]
+        }});
+        let said = json!({"type": "assistant", "uuid": "a2", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}});
+        std::fs::write(self.src.fake.join("answer"), format!("{asked}\n{said}\n")).unwrap();
+    }
+
     /// The session's transcript on the source.
     fn transcript(&self) -> PathBuf {
         self.src
@@ -1826,5 +1837,48 @@ async fn a_round_trip_keeps_the_branch_and_an_abort_moves_it_back() {
     abort(&w.tgt.ctx, &w.move_id()).unwrap();
     assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Aborted);
     assert_eq!(git(&w.tgt_repo, &["rev-parse", "worktree-feat"]), base);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_wind_down_queued_mid_turn_is_recognised() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.will_answer_queued("Handover: CI watch on run 123");
+    w.start(false);
+    let id = w.move_id();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    assert_eq!(
+        rec.handover.as_deref(),
+        Some("Handover: CI watch on run 123")
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn cancelled_crons_alone_are_not_waited_for() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let id = w.move_id();
+    let mpath = w.tgt.ctx.file(&id, "manifest.json");
+    let mut m = target_manifest(&w.tgt, &id);
+    m.session_crons.clear();
+    m.extra.cancelled_crons = vec![crate::fleet::claude::activity::LiveCron {
+        id: Some("8570e969".into()),
+        cron: "*/5 * * * *".into(),
+        prompt: "check CI".into(),
+        recurring: true,
+        durable: false,
+    }];
+    std::fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    // Asked for in the note only: no flag, no second message.
+    assert_eq!(rec.detail, None);
+    let calls = w.tgt.calls();
+    let resume = &calls[index_of(&calls, "--bg --resume")];
+    assert!(resume.contains("You cancelled these schedules"), "{resume}");
+    assert!(!calls.iter().any(|c| c.starts_with("respawn")), "{calls:?}");
     lock::clear_moving(&w.sid);
 }

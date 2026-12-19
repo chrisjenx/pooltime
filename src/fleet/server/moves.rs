@@ -32,6 +32,12 @@ pub const STUCK_REMIND: Duration = Duration::from_secs(30 * 60);
 pub const RESEND_EVERY: Duration = Duration::from_secs(2 * 60);
 /// A move that ended with an error or a warning shows it on the session's row this long.
 pub const SHOW_FAILED: Duration = Duration::from_secs(30 * 60);
+/// A target unpacking (no transfer, only local work) without a change of its step or detail
+/// this long is taken as hung, however alive its agent is.
+pub const UNPACK_STALL: Duration = Duration::from_secs(15 * 60);
+/// However alive and busy its target, a move not prepared this long after its upload is given
+/// up.
+pub const PREPARE_CAP: Duration = Duration::from_secs(2 * 3600);
 /// An owner's abort of a move whose source has been unheard of this long ends it at once.
 pub const SOURCE_AWAY: Duration = Duration::from_secs(10 * 60);
 /// [`MoveRecord::detail`] of a move aborted while its source was away.
@@ -705,7 +711,13 @@ fn tick(r: &mut MoveRecord, (now, resend): (SystemTime, Duration), out: &mut Vec
     };
     // Not heard from since a restart: taken as just seen.
     let seen = *r.target_seen_at.get_or_insert(now);
-    let progressing = target_progress(r.state) && since(seen, now) <= PROGRESS_FRESH;
+    // Heard from only says its agent is alive: an unpack that changed nothing for a while is
+    // hung (git runs there without timeouts), and nothing goes on for ever.
+    let stalled = r.state == MoveStep::Unpacking && since(r.updated_at, now) > UNPACK_STALL;
+    let progressing = target_progress(r.state)
+        && since(seen, now) <= PROGRESS_FRESH
+        && !stalled
+        && since(uploaded, now) <= PREPARE_CAP;
     if since(uploaded, now) > PREPARE_TIMEOUT && !progressing {
         let error = format!(
             "machine {} did not get the session ready within {} minutes",
@@ -1538,8 +1550,11 @@ mod tests {
         let (r, a) = advance(&r, failed(), t0() + 2 * MIN);
         assert_eq!(notifies(&a), 1);
         assert_eq!(r.stuck_notified_at, Some(t0() + 2 * MIN));
+        // The error (it may name folders) only with names on.
         let n = crate::fleet::server::push::move_notice(&r, false);
         assert_eq!(n.title, "Move stuck");
+        assert_eq!(n.body, "could not start on mini-1");
+        let n = crate::fleet::server::push::move_notice(&r, true);
         assert_eq!(n.body, "could not start on mini-1: claude did not start");
         // Failing again (each retry, each report) within 30 minutes: no more pushes.
         let (r, a) = advance(&r, failed(), t0() + 5 * MIN);
@@ -1600,6 +1615,49 @@ mod tests {
         );
         let json = serde_json::to_string(&r).unwrap();
         assert!(!json.contains("target_seen_at"), "{json}");
+    }
+
+    #[test]
+    fn a_hung_unpack_on_a_live_target_is_cut_off() {
+        // Unpacking says the same thing for long while its agent keeps reporting.
+        let p = progress(MoveSide::Target, MoveStep::Unpacking);
+        let (mut r, _) = advance(
+            &uploaded(),
+            MoveEvent::TargetReport(p.clone()),
+            t0() + 2 * MIN,
+        );
+        for m in (4..=16).step_by(2) {
+            (r, _) = advance(&r, MoveEvent::TargetReport(p.clone()), t0() + m * MIN);
+            let (next, a) = advance(&r, MoveEvent::Tick, t0() + m * MIN);
+            assert_eq!(next.state, MoveStep::Unpacking, "{m} min: {a:?}");
+            r = next;
+        }
+        // Past the deadline and 15 minutes without a change: given up, alive or not.
+        (r, _) = advance(&r, MoveEvent::TargetReport(p), t0() + 18 * MIN);
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + 18 * MIN);
+        assert_eq!(r.state, MoveStep::Aborting, "{a:?}");
+        assert!(a.contains(&MoveAction::Notify));
+    }
+
+    #[test]
+    fn a_move_is_given_up_two_hours_after_its_upload() {
+        // A clone that keeps saying how long it has run, with its agent alive throughout.
+        let mut r = uploaded();
+        let mut m = 1;
+        while m <= 120 {
+            let mut p = progress(MoveSide::Target, MoveStep::Cloning);
+            p.detail = Some(format!("cloning o/repo ({m}m)"));
+            (r, _) = advance(&r, MoveEvent::TargetReport(p), t0() + m * MIN);
+            let (next, a) = advance(&r, MoveEvent::Tick, t0() + m * MIN);
+            assert_eq!(next.state, MoveStep::Cloning, "{m} min: {a:?}");
+            r = next;
+            m += 3;
+        }
+        let mut p = progress(MoveSide::Target, MoveStep::Cloning);
+        p.detail = Some("cloning o/repo (121m)".into());
+        (r, _) = advance(&r, MoveEvent::TargetReport(p), t0() + 121 * MIN);
+        let (r, _) = advance(&r, MoveEvent::Tick, t0() + 121 * MIN);
+        assert_eq!(r.state, MoveStep::Aborting);
     }
 
     #[test]

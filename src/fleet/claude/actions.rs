@@ -357,7 +357,7 @@ impl ClaudeCli {
         let key = self.canonical_id(session_id).await;
         // Not once a move stopped it: waking it would leave two copies.
         super::lock::refuse_reply_if_stopped(&[session_id, &key])?;
-        let _turn = super::lock::wait_for(&key, super::lock::WAIT.min(left())).await?;
+        let turn = super::lock::wait_for(&key, super::lock::WAIT.min(left())).await?;
         // Again with the lock: a move may have stopped it while this reply waited its turn.
         super::lock::refuse_reply_if_stopped(&[session_id, &key])?;
         timing.lock = Some(step.elapsed());
@@ -413,8 +413,13 @@ impl ClaudeCli {
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
                 tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
                     .await??;
-                self.restart_to_deliver(&job_id, &format!("{missed:?}"), RESTART_WAIT.min(left()))
-                    .await
+                self.restart_to_deliver(
+                    &job_id,
+                    &format!("{missed:?}"),
+                    RESTART_WAIT.min(left()),
+                    turn,
+                )
+                .await
             }
         }
     }
@@ -429,15 +434,21 @@ impl ClaudeCli {
     /// Restart a session so it sends its queued prompt. A session with a long conversation can
     /// take a while to come back, so after [`RESTART_WAIT`] the restart carries on in the
     /// background (up to [`RESTART_TIMEOUT`]) and the reply counts as sent.
+    ///
+    /// `turn` (the session's lock) is held until the restart ends, also when it carries on in
+    /// the background: a move's stop waits for it, so it never finds the session stopped and
+    /// then sees it come back. Nothing the restart runs takes the lock.
     async fn restart_to_deliver(
         &self,
         job_id: &str,
         why: &str,
         wait: std::time::Duration,
+        turn: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<()> {
         let (cli, job, why) = (self.clone(), job_id.to_owned(), why.to_owned());
         let started = std::time::Instant::now();
         let restart = tokio::spawn(async move {
+            let _turn = turn;
             let res = cli
                 .run_for(&["respawn", &job], None, RESTART_TIMEOUT)
                 .await

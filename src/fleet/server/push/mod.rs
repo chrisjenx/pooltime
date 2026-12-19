@@ -883,18 +883,20 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
         };
     }
     if let (true, false, Some(e)) = (rec.committed(), rec.target_done, rec.error.as_deref()) {
-        let mut e: String = e.chars().take(STUCK_ERROR_MAX).collect();
-        if rec
-            .error
-            .as_deref()
-            .is_some_and(|x| x.chars().count() > STUCK_ERROR_MAX)
-        {
-            e.pop();
-            e.push('…');
-        }
+        // The error may name folders and branches: only with names on.
+        let body = if include_names {
+            let mut short: String = e.chars().take(STUCK_ERROR_MAX).collect();
+            if e.chars().count() > STUCK_ERROR_MAX {
+                short.pop();
+                short.push('…');
+            }
+            format!("could not start on {}: {short}", rec.to)
+        } else {
+            format!("could not start on {}", rec.to)
+        };
         return Notice {
             title: "Move stuck".into(),
-            body: format!("could not start on {}: {e}", rec.to),
+            body,
             event: "move_stuck".into(),
             category: Category::System,
             session: Some(rec.session_id.clone()),

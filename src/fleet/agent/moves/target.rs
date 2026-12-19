@@ -15,7 +15,6 @@ use super::pack::Manifest;
 use super::{clean_rel, conversation, crons, git, git_out, pack, transfer};
 use super::{AgentMove, MoveCtx, MoveProfile};
 use crate::fleet::agent::{clone, trust};
-use crate::fleet::claude::activity::LiveCron;
 use crate::fleet::proto::{valid_github_project, MoveSide, MoveStep, PackRef};
 
 /// How long no peers stand-in is made for a session resumed here (it is local by then).
@@ -768,16 +767,15 @@ async fn verify_schedules(
     manifest: &Manifest,
     job: &str,
 ) -> Option<String> {
-    let expected: Vec<&LiveCron> = manifest
+    // Waited for and flagged: only the ones the transcript re-arms. The cancelled ones are
+    // asked for in the note, and listed again here once it is asked anyway.
+    if manifest.session_crons.is_empty() || armed(ctx, prof, job).await {
+        return None;
+    }
+    let list: Vec<String> = manifest
         .session_crons
         .iter()
         .chain(manifest.extra.cancelled_crons.iter().filter(|c| !c.durable))
-        .collect();
-    if expected.is_empty() || armed(ctx, prof, job).await {
-        return None;
-    }
-    let list: Vec<String> = expected
-        .iter()
         .map(|c| {
             format!(
                 "cron `{}`, {}, prompt: {}",
