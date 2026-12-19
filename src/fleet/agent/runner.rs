@@ -1927,9 +1927,11 @@ async fn handle(
                 );
             }
             let mut repos = cfg.all_repos();
+            let state = state_dir(cfg);
             if !repos.contains_key(repo) {
                 if let Some(project) = clone {
                     let dir = super::clone::clone(&cfg.clone_root(), project).await?;
+                    super::clone::remember(&state, &dir)?;
                     repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
                 }
             }
@@ -1938,6 +1940,16 @@ async fn handle(
                 .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
             if !Path::new(dir).is_dir() {
                 bail!("repo {repo} is not at {dir} on {}", cfg.machine);
+            }
+            // A repo the agent cloned because a session was asked for in it: Claude Code
+            // refuses an untrusted folder, and nobody is at this machine to accept the prompt.
+            // Trusted in the profile the session starts in, on the agent's own account (never
+            // synced as the owner's).
+            if super::clone::is_ours(&state, Path::new(dir)) {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let file = super::trust::claude_json(&p.dir, &home);
+                let root = super::sync::main_root(Path::new(dir), None);
+                super::trust::grant(&file, &state, &p.id, &[root])?;
             }
             let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
                 anyhow!(
