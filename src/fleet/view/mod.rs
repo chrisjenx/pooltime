@@ -1039,31 +1039,62 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
 /// skips the connection's set-up: the helper's link through the fleet server for machines
 /// that report `attach`, else the shared ssh connection (kept open) and a shell on it.
 fn warm_machines(app: &App) {
-    let here = app.local_machine();
     let exe = std::env::current_exe().ok();
     let mux = relay::ssh_mux_opts();
-    let mut wants = Vec::new();
-    for m in app.snap.machines.iter() {
+    let plan = warm_plan(
+        &app.snap.machines,
+        app.local_machine(),
+        exe.as_deref(),
+        &mux,
+    );
+    for ssh in &plan.ssh {
+        relay::warm_ssh(ssh);
+    }
+    relay::keep_spares(&plan.wants, &plan.ssh);
+}
+
+/// What [`warm_machines`] keeps up.
+struct WarmPlan {
+    /// The spares to keep.
+    wants: Vec<relay::SpareWant>,
+    /// The ssh targets whose shared connections are kept open (and closed after a sleep).
+    ssh: Vec<String>,
+}
+
+/// [`warm_machines`]' plan for `machines`, this one (`here`) aside: an attach spare for each
+/// online machine reporting `attach` (with `exe`, the helper, known); else its ssh target
+/// warmed, with an ssh spare when there are shared connections (`mux` not empty) and its
+/// Claude Code command is plain.
+fn warm_plan(
+    machines: &[MachineInfo],
+    here: Option<&str>,
+    exe: Option<&Path>,
+    mux: &[String],
+) -> WarmPlan {
+    let mut plan = WarmPlan {
+        wants: Vec::new(),
+        ssh: Vec::new(),
+    };
+    for m in machines {
         if !m.online || here == Some(m.name.as_str()) {
             continue;
         }
-        if let Some(exe) = exe.as_deref().filter(|_| has_attach(m)) {
-            wants.push(relay::attach_spare_want(exe, &m.name));
+        if let Some(exe) = exe.filter(|_| has_attach(m)) {
+            plan.wants.push(relay::attach_spare_want(exe, &m.name));
             continue;
         }
         let Some(ssh) = m.ssh.as_deref().filter(|t| relay::ssh_target_ok(t)) else {
             continue;
         };
-        relay::warm_ssh(ssh);
+        plan.ssh.push(ssh.to_owned());
         // Without a private socket folder for shared connections, no ssh spares: each would
         // be a full ssh handshake.
-        if mux.is_empty() {
-            continue;
+        if !mux.is_empty() {
+            let claude = m.claude_cmd.as_deref().unwrap_or("claude");
+            plan.wants.extend(relay::ssh_spare_want(mux, ssh, claude));
         }
-        let claude = m.claude_cmd.as_deref().unwrap_or("claude");
-        wants.extend(relay::ssh_spare_want(&mux, ssh, claude));
     }
-    relay::keep_spares(&wants);
+    plan
 }
 
 /// Whether `m` opens sessions through the fleet server ([`relay::attach_argv`]).

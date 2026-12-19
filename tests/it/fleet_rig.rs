@@ -74,6 +74,11 @@ impl Agent {
         }
     }
 
+    /// Change its config for the next [`Agent::restart`].
+    pub fn configure(&mut self, f: impl FnOnce(&mut AgentConfig)) {
+        f(&mut self.cfg);
+    }
+
     /// Start it again (stopped first), with the same fleet folder and config.
     pub async fn restart(&mut self) {
         self.stop().await;

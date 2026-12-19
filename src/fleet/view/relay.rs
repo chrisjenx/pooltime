@@ -285,21 +285,21 @@ pub fn spare_argv(mux: &[String], ssh: &str, claude_cmd: &str) -> Option<Vec<Str
     Some(argv)
 }
 
-/// `EXE view attach-pty --machine MACHINE (--session ID | --spare)`: the running binary's own
-/// helper, opening a session through the fleet server ([`super::attach_pty`]). Nothing secret on
-/// its command line: it reads the server and token from `view.toml`.
+/// `EXE view attach-pty --machine=MACHINE (--session=ID | --spare)`: the running binary's own
+/// helper, opening a session through the fleet server ([`super::attach_pty`]). Each value is
+/// joined to its option, so one starting with `-` can't be taken for an option. Nothing secret
+/// on its command line: it reads the server and token from `view.toml`.
 pub fn attach_argv(exe: &Path, machine: &str, session: Option<&str>) -> Vec<String> {
     let mut argv = vec![
         exe.to_string_lossy().into_owned(),
         "view".into(),
         "attach-pty".into(),
-        "--machine".into(),
-        machine.into(),
+        format!("--machine={machine}"),
     ];
-    match session {
-        Some(id) => argv.extend(["--session".into(), id.into()]),
-        None => argv.push("--spare".into()),
-    }
+    argv.push(match session {
+        Some(id) => format!("--session={id}"),
+        None => "--spare".into(),
+    });
     argv
 }
 
@@ -470,14 +470,15 @@ impl Tries {
         !self.refused && self.next.is_none_or(|t| now >= t)
     }
 
-    /// A spare died at `now` after `lived`, having printed `said`.
-    fn died(&mut self, now: Instant, lived: Duration, said: &str) {
+    /// A spare (handed sessions by `handoff`) died at `now` after `lived`, having printed
+    /// `said`. Only ssh's own refusals stop it for good; an attach spare just backs off.
+    fn died(&mut self, now: Instant, lived: Duration, said: &str, handoff: Handoff) {
         let refused = [
             "Permission denied",
             "Host key verification failed",
             "HOST IDENTIFICATION",
         ];
-        if refused.iter().any(|r| said.contains(r)) {
+        if handoff == Handoff::Ssh && refused.iter().any(|r| said.contains(r)) {
             self.refused = true;
             return;
         }
@@ -541,8 +542,9 @@ fn close_mux(mux: &[String], target: &str) {
 
 /// Keep one [`Spare`] per wanted key (and none for anything else). Cheap to call on every
 /// snapshot. Callers want ssh spares only when there are shared connections ([`ssh_mux_opts`]
-/// not empty): without them each would be a full ssh handshake.
-pub fn keep_spares(wants: &[SpareWant]) {
+/// not empty): without them each would be a full ssh handshake. `ssh_targets`: the machines
+/// whose shared ssh connections are kept open ([`warm_ssh`]), closed after a sleep.
+pub fn keep_spares(wants: &[SpareWant], ssh_targets: &[String]) {
     let mut want: Vec<&SpareWant> = wants.iter().collect();
     want.dedup_by(|a, b| a.key == b.key);
     let now = Instant::now();
@@ -553,12 +555,10 @@ pub fn keep_spares(wants: &[SpareWant]) {
             // on them would hang. Close them and start over.
             debug_log("slept: closing shared connections and spares");
             s.ready.clear();
+            // Only ours: with no options, `ssh -O exit` would reach the user's own master.
             let mux = ssh_mux_opts();
-            if !mux.is_empty() {
-                let targets = want.iter().filter(|w| w.handoff == Handoff::Ssh);
-                for ssh in targets.filter_map(|w| w.key.split('\n').next()) {
-                    close_mux(&mux, ssh);
-                }
+            for ssh in ssh_targets.iter().filter(|_| !mux.is_empty()) {
+                close_mux(&mux, ssh);
             }
             s.clock = Some(clock);
             return;
@@ -576,10 +576,12 @@ pub fn keep_spares(wants: &[SpareWant]) {
             let said = sp.run.as_ref().map(|r| read_ready(r.master.as_raw_fd()));
             let said = String::from_utf8_lossy(&said.unwrap_or_default()).into_owned();
             debug_log(&format!("spare died after {:?}", sp.born.elapsed()));
-            s.tries
-                .entry(sp.key.clone())
-                .or_default()
-                .died(now, sp.born.elapsed(), &said);
+            s.tries.entry(sp.key.clone()).or_default().died(
+                now,
+                sp.born.elapsed(),
+                &said,
+                sp.handoff,
+            );
         }
         s.ready = kept;
         for w in want {
@@ -3593,15 +3595,19 @@ mod tests {
             "/Users/me/bin/pooltime",
             "view",
             "attach-pty",
-            "--machine",
-            "mini-1",
+            "--machine=mini-1",
         ];
         let with = |tail: &[&str]| -> Vec<String> {
             base.iter().chain(tail).map(|w| w.to_string()).collect()
         };
         assert_eq!(
             attach_argv(exe, "mini-1", Some("s-1")),
-            with(&["--session", "s-1"])
+            with(&["--session=s-1"])
+        );
+        // Each value is joined to its option: one starting with `-` is never taken for one.
+        assert_eq!(
+            attach_argv(exe, "-m", Some("-x1"))[3..],
+            ["--machine=-m", "--session=-x1"]
         );
         assert_eq!(attach_argv(exe, "mini-1", None), with(&["--spare"]));
         assert!(!attach_argv(exe, "mini-1", None)
@@ -3615,7 +3621,7 @@ mod tests {
     }
 
     #[test]
-    fn keeper_key_reaches_remote_attach() {
+    fn leave_key_reaches_the_attach_helper_when_the_relay_input_ends() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let got = dir.path().join("got");
@@ -3648,7 +3654,7 @@ mod tests {
         assert_eq!(wait_for_file(&got), "1a");
         assert_eq!(
             std::fs::read_to_string(&args).unwrap().trim(),
-            "view attach-pty --machine mini-1 --session s-1"
+            "view attach-pty --machine=mini-1 --session=s-1"
         );
     }
 
@@ -3680,25 +3686,32 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Tries::default();
         assert!(t.may_spawn(t0));
-        t.died(t0, Duration::from_secs(1), "Connection refused");
-        assert!(!t.may_spawn(t0 + SPARE_RETRY / 2));
-        assert!(t.may_spawn(t0 + SPARE_RETRY));
-        t.died(t0, Duration::from_secs(1), "");
-        assert!(!t.may_spawn(t0 + SPARE_RETRY));
-        assert!(t.may_spawn(t0 + SPARE_RETRY * 2));
-        for _ in 0..20 {
-            t.died(t0, Duration::from_secs(1), "");
-        }
-        assert!(t.may_spawn(t0 + SPARE_RETRY_MAX), "capped");
-        // One that lived a while died of something else: a new one at once.
-        t.died(t0, SPARE_HEALTHY, "");
-        assert!(t.may_spawn(t0));
-        // A password or host key prompt: no more until the view restarts.
         t.died(
             t0,
             Duration::from_secs(1),
-            "me@mini-1: Permission denied (publickey).",
+            "Connection refused",
+            Handoff::Ssh,
         );
+        assert!(!t.may_spawn(t0 + SPARE_RETRY / 2));
+        assert!(t.may_spawn(t0 + SPARE_RETRY));
+        t.died(t0, Duration::from_secs(1), "", Handoff::Ssh);
+        assert!(!t.may_spawn(t0 + SPARE_RETRY));
+        assert!(t.may_spawn(t0 + SPARE_RETRY * 2));
+        for _ in 0..20 {
+            t.died(t0, Duration::from_secs(1), "", Handoff::Ssh);
+        }
+        assert!(t.may_spawn(t0 + SPARE_RETRY_MAX), "capped");
+        // One that lived a while died of something else: a new one at once.
+        t.died(t0, SPARE_HEALTHY, "", Handoff::Ssh);
+        assert!(t.may_spawn(t0));
+        // A password or host key prompt: no more until the view restarts.
+        let denied = "me@mini-1: Permission denied (publickey).";
+        // The helper's own words are not ssh's: an attach spare saying so only backs off.
+        let mut a = Tries::default();
+        a.died(t0, Duration::from_secs(1), denied, Handoff::Attach);
+        assert!(!a.refused);
+        assert!(a.may_spawn(t0 + SPARE_RETRY));
+        t.died(t0, Duration::from_secs(1), denied, Handoff::Ssh);
         assert!(!t.may_spawn(t0 + SPARE_RETRY_MAX * 10));
     }
 

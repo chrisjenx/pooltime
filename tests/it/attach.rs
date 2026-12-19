@@ -643,6 +643,39 @@ esac
         assert!(!out.contains("gone"), "{out}");
     }
 
+    /// A spare whose link goes while it waits (an agent restart, then grants refused for a
+    /// while) still opens the session it is handed meanwhile: the id typed while it reconnects
+    /// is kept, never dropped as a started session's keys are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spare_handed_its_session_while_reconnecting_still_opens_it() {
+        let mut r = rig(true).await;
+        let mut h = helper(&r.f, &["--spare"], &[]).await;
+        crate::support::eventually("the spare is connected", || async {
+            r.f.auth.tunnel_count() == 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The agent comes back with attach off: its stream is gone and every grant refused,
+        // so the spare stays in its reconnect loop.
+        r.agent.configure(|c| c.attach.enabled = false);
+        r.agent.restart().await;
+        crate::support::eventually("grants are refused", || async {
+            grant(&r.f, &r.view, "laptop").await.0 == 409
+        })
+        .await;
+        h.keys(format!("{SESSION}\n").as_bytes());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        r.agent.configure(|c| c.attach.enabled = true);
+        r.agent.restart().await;
+        let out = h.shows("size=30 100").await;
+        assert!(out.contains("argv=attach aaaa1111 "), "{out}");
+        h.keys(b"hi\r");
+        h.shows("got:hi").await;
+        h.keys(b"q\r");
+        assert_eq!(h.exit_code().await, Some(3));
+        assert!(!h.output().contains(SESSION), "{}", h.output());
+    }
+
     /// An agent that refuses every attach it is asked for: the server closes each new stream
     /// with its reason before anything starts. The helper must not take that for a link it got
     /// back: one budget runs over all of them, and it gives up saying why.

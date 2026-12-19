@@ -177,6 +177,17 @@ impl Tty {
         }
     }
 
+    /// Await `f` while reconnecting: what is typed is dropped ([`Tty::dropping`]) once a
+    /// session has `started`, else left queued for the next connection ([`Tty::keeping`]): a
+    /// spare's line, its session id, must not be lost to a link that went before it came.
+    async fn waiting<F: Future>(&mut self, started: bool, f: F) -> Option<F::Output> {
+        if started {
+            self.dropping(f).await
+        } else {
+            self.keeping(f).await
+        }
+    }
+
     /// Await `f`, keeping what is typed meanwhile for later. `None` on SIGHUP or SIGTERM.
     async fn keeping<F: Future>(&mut self, f: F) -> Option<F::Output> {
         tokio::select! {
@@ -252,7 +263,8 @@ impl Helper<'_> {
     }
 
     /// Get the link back: a fresh grant and websocket, tried on [`backoff`] until `o`'s
-    /// deadline; keys typed meanwhile are dropped. `Err(Some(()))` when out of time,
+    /// deadline. Keys typed meanwhile are dropped once a session has started; a spare not yet
+    /// handed one keeps them, as they are its session id. `Err(Some(()))` when out of time,
     /// `Err(None)` when the terminal went.
     async fn reconnect(&mut self, o: &mut Outage) -> Result<Ws, Option<()>> {
         loop {
@@ -261,13 +273,14 @@ impl Helper<'_> {
                 return Err(Some(()));
             }
             o.attempt += 1;
-            self.tty
-                .dropping(tokio::time::sleep(wait))
+            let started = self.session.is_some();
+            let tty = &mut self.tty;
+            tty.waiting(started, tokio::time::sleep(wait))
                 .await
                 .ok_or(None)?;
             let left = o.deadline.saturating_duration_since(Instant::now());
             let tried = tokio::time::timeout(left, self.link.connect());
-            match self.tty.dropping(tried).await.ok_or(None)? {
+            match self.tty.waiting(started, tried).await.ok_or(None)? {
                 Ok(Ok(ws)) => return Ok(ws),
                 Ok(Err(e)) => o.reason = Some(format!("{e:#}")),
                 Err(_) => {}

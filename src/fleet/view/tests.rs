@@ -1099,10 +1099,8 @@ fn remote_launch_prefers_attach_then_ssh() {
         "/Users/me/bin/pooltime",
         "view",
         "attach-pty",
-        "--machine",
-        "mini-1",
-        "--session",
-        "s-1",
+        "--machine=mini-1",
+        "--session=s-1",
     ]
     .map(String::from)
     .to_vec();
@@ -1143,6 +1141,32 @@ fn remote_launch_prefers_attach_then_ssh() {
         super::remote_launch(&m, &s, false, exe),
         Err("its job id is not plain")
     );
+}
+
+#[test]
+fn only_ssh_machines_are_warmed_and_closed_after_sleep() {
+    use std::path::Path;
+    let exe = Path::new("/Users/me/bin/pooltime");
+    let mux = vec!["-o".to_string(), "ControlMaster=auto".to_string()];
+    let mut attach = machine("mini-1", "mini-1", true);
+    attach.capabilities = vec![capability::ATTACH.into()];
+    let ssh = machine("mini-2", "mini-2", true);
+    // Its Claude Code command is not plain: no spare, but its connection is still warmed.
+    let mut odd = machine("mini-3", "mini-3", true);
+    odd.claude_cmd = Some("claude; id".into());
+    let offline = machine("mini-4", "mini-4", false);
+    let here = machine("laptop", "laptop", true);
+    let machines = [attach, ssh, odd, offline, here];
+    let plan = super::warm_plan(&machines, Some("laptop"), Some(exe), &mux);
+    assert_eq!(plan.ssh, ["x@mini-2", "x@mini-3"]);
+    let keys: Vec<&str> = plan.wants.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(keys, ["attach\nmini-1", "x@mini-2\nclaude"]);
+    // No shared connections: no ssh spares, the attach one still.
+    let plan = super::warm_plan(&machines, Some("laptop"), Some(exe), &[]);
+    assert_eq!(plan.wants.len(), 1);
+    // No path to the helper: the attach machine is warmed over ssh instead.
+    let plan = super::warm_plan(&machines, Some("laptop"), None, &mux);
+    assert_eq!(plan.ssh, ["x@mini-1", "x@mini-2", "x@mini-3"]);
 }
 
 #[test]

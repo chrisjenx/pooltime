@@ -730,6 +730,15 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
         }
+        // As the view passes them: joined, so a value starting with `-` is still a value.
+        let v = Cli::try_parse_from(["pooltime", "attach-pty", "--machine=-m", "--session=-x1"])
+            .unwrap()
+            .view;
+        assert!(matches!(
+            v.cmd,
+            Some(ViewCmd::AttachPty { ref machine, session: Some(ref s), .. })
+                if machine == "-m" && s == "-x1"
+        ));
     }
 
     #[test]
