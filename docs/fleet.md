@@ -2794,7 +2794,8 @@ machine's report as before.
 A Claude Code session on one fleet machine can see the sessions on the other machines and message
 them, through Claude Code's own tools. Claude doesn't need to know the fleet exists. A session on
 `mini-a` shows up in `laptop`'s `ListAgents` and takes `SendMessage` like a local one. Sessions can
-also start new fleet sessions with the `fleet_start` tool. It is on by default and macOS only.
+also start new fleet sessions with the `fleet_start` tool, and stop or remove them with
+`fleet_stop` and `fleet_remove`. It is on by default and macOS only.
 
 ### What appears
 
@@ -2887,11 +2888,11 @@ are not written: in them, messages across modes are held for review, as Claude C
 sessions. This setting means a session on any fleet machine can wake sessions here in any mode,
 including ones that run without prompts. See the trust note below.
 
-### Starting sessions: `fleet_start` and `fleet_machines`
+### Starting and ending sessions: `fleet_start`, `fleet_machines`, `fleet_stop`, `fleet_remove`
 
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
-machine token through the same `headersHelper` as the other fleet entries. It has two tools:
+machine token through the same `headersHelper` as the other fleet entries. It has four tools:
 
 - `fleet_machines`: the online machines that serve the profile, with role, load and whether each
   accepts `fleet_start`.
@@ -2902,6 +2903,14 @@ machine token through the same `headersHelper` as the other fleet entries. It ha
   placed the same way among the machines at that location. The session starts in the same
   profile, shows in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that
   asked), and pushes like any other session.
+- `fleet_stop`: stops a session in the same profile, on whichever machine holds it (as Stop in
+  the view: `claude stop`). Its worktree and transcript stay.
+- `fleet_remove`: removes a session in the same profile (as Remove in the view: `claude rm`). The
+  machine refuses one whose worktree has commits that are on no remote, and the tool says why.
+
+Both take `session`: the session id `fleet_start` answered, its job id, or its exact name (when
+only one session has it). This lets a session clean up after the ones it started, for example
+removing a helper once its pull request is merged.
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
@@ -2914,7 +2923,9 @@ yours (as for the pool's entry).
   `accept_starts` on, and that is the default. The prompt becomes a real session there, under that
   machine's own Claude Code settings. Machines you don't want to take starts set
   `[peers] accept_starts = false` (`pooltime agent doctor` shows the state). The server also
-  refuses `fleet_start` for a profile the calling machine doesn't serve. Likewise any machine can
+  refuses `fleet_start` for a profile the calling machine doesn't serve. The same holds for
+  `fleet_stop` and `fleet_remove`: any machine that serves a profile can stop or remove any of
+  that profile's sessions on every machine, not just the ones it started. Likewise any machine can
   message sessions on every machine with `inbound` on, in the profiles both serve; set
   `inbound = false` where that is not wanted.
 - **Starts are bounded**, because sessions can start sessions that start sessions: each machine may
