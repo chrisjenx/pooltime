@@ -1406,6 +1406,9 @@ pub struct Moving {
     /// The machine it moves from.
     pub from: String,
     pub step: MoveStep,
+    /// Progress or a warning for people (`cloning 40%`, `schedule not restored`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// RFC 3339 time the move was asked for.
@@ -1979,6 +1982,7 @@ mod tests {
                 to: "mini-1".into(),
                 from: "laptop".into(),
                 step: MoveStep::Packing,
+                detail: None,
                 error: None,
                 started_at: "2026-12-19T10:00:00Z".into(),
             }),

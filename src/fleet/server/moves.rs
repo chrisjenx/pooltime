@@ -27,7 +27,7 @@ pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const PROGRESS_FRESH: Duration = Duration::from_secs(5 * 60);
 /// A command a side has not acted on is sent again this often (each is idempotent per move).
 pub const RESEND_EVERY: Duration = Duration::from_secs(2 * 60);
-/// A move that ended with an error shows it on the session's row this long.
+/// A move that ended with an error or a warning shows it on the session's row this long.
 pub const SHOW_FAILED: Duration = Duration::from_secs(30 * 60);
 /// An owner's abort of a move whose source has been unheard of this long ends it at once.
 pub const SOURCE_AWAY: Duration = Duration::from_secs(10 * 60);
@@ -78,6 +78,10 @@ pub struct MoveRecord {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The target's warning when it took the session over (`schedule not restored`): the
+    /// detail once the source's cleanup notes are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_warning: Option<String>,
     /// The source's uploaded pack, once complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack: Option<PackRef>,
@@ -181,6 +185,7 @@ impl MoveRecord {
             state: MoveStep::Requested,
             detail: None,
             error: None,
+            target_warning: None,
             pack: None,
             created_at: now,
             updated_at: now,
@@ -249,6 +254,7 @@ impl MoveRecord {
             to: self.to.clone(),
             from: self.from.clone(),
             step: self.state,
+            detail: self.detail.clone(),
             error: self.error.clone(),
             started_at: humantime_serde::re::humantime::format_rfc3339_seconds(self.created_at)
                 .to_string(),
@@ -413,12 +419,25 @@ fn from_source(
                 r.source_done = true;
                 if r.target_done {
                     r.state = MoveStep::Done;
-                    r.detail = None;
+                    // Cleaned up: its notes go, the target's warning stays.
+                    r.detail = r.target_warning.clone();
+                    r.error = None;
                 }
             }
-            MoveStep::CleaningUp if r.state == MoveStep::Running => {
-                r.state = MoveStep::CleaningUp;
-                r.detail = p.detail;
+            // Every report of the cleanup says how it goes: kept by hand, or a failed try.
+            MoveStep::CleaningUp if r.target_done && !r.source_done => {
+                if r.state == MoveStep::Running {
+                    r.state = MoveStep::CleaningUp;
+                }
+                r.detail = p.detail.or_else(|| r.target_warning.clone());
+                r.error = p.error;
+                // Not done yet: it is told again, and tries again.
+                if due(r.source_sent_at, now, resend) {
+                    let cmd = Command::MoveFinish {
+                        move_id: r.id.clone(),
+                    };
+                    send(r, MoveSide::Source, cmd, now, out);
+                }
             }
             MoveStep::Failed => {
                 r.error = Some(
@@ -514,7 +533,8 @@ fn from_target(
                 r.target_started = true;
                 r.error = None;
                 // "schedule not restored" and the like reach the row.
-                r.detail = p.detail;
+                r.detail = p.detail.clone();
+                r.target_warning = p.detail;
                 r.state = if r.source_done {
                     MoveStep::Done
                 } else {
@@ -724,7 +744,8 @@ impl MoveStore {
 
     /// What session rows show of the moves at `now`: who holds a moved session (the target of
     /// its last committed move), where it came from, and its newest move while that is under
-    /// way, or for [`SHOW_FAILED`] after it ended with an error.
+    /// way, or for [`SHOW_FAILED`] after it ended (or its target took over) with an error or a
+    /// warning.
     pub fn overlay(&self, now: SystemTime) -> HashMap<String, MoveOverlay> {
         let mut out: HashMap<String, MoveOverlay> = HashMap::new();
         let mut recs: Vec<&MoveRecord> = self.moves.values().collect();
@@ -742,9 +763,11 @@ impl MoveStore {
             }
         }
         for (sid, r) in newest {
-            let failed_lately =
-                r.ended() && r.error.is_some() && since(r.updated_at, now) < SHOW_FAILED;
-            if r.in_progress() || failed_lately {
+            // Over (or past the target's part): an error or a warning stays a while.
+            let noted_lately = !r.in_progress()
+                && (r.error.is_some() || r.detail.is_some())
+                && since(r.updated_at, now) < SHOW_FAILED;
+            if r.in_progress() || noted_lately {
                 out.entry(sid.to_owned()).or_default().moving = Some(r.moving());
             }
         }
@@ -1292,6 +1315,89 @@ mod tests {
         assert_eq!(r.state, MoveStep::Done);
         assert!(r.ended());
         assert!(a.is_empty());
+    }
+
+    /// The move with its target running the session, the source told to clean up.
+    fn running(detail: Option<&str>) -> MoveRecord {
+        let mut p = progress(MoveSide::Target, MoveStep::Running);
+        p.started_job = true;
+        p.detail = detail.map(str::to_owned);
+        let (r, _) = advance(&committed(), MoveEvent::TargetReport(p), t0() + 2 * MIN);
+        assert_eq!(r.state, MoveStep::Running);
+        r
+    }
+
+    #[test]
+    fn cleanup_detail_reaches_the_record() {
+        let r = running(None);
+        let (r, _) = advance(&r, src(MoveStep::CleaningUp), t0() + 3 * MIN);
+        assert_eq!(r.state, MoveStep::CleaningUp);
+        assert_eq!((r.detail.as_deref(), r.error.as_deref()), (None, None));
+        // Kept, or a failed try: a later report of the same step says why.
+        let why = "the session's worktree changed after the move (new commits); remove it by hand";
+        let mut kept = progress(MoveSide::Source, MoveStep::CleaningUp);
+        kept.detail = Some(why.into());
+        kept.error = Some(why.into());
+        let (r, _) = advance(&r, MoveEvent::SourceReport(kept), t0() + 4 * MIN);
+        assert_eq!(r.state, MoveStep::CleaningUp);
+        assert_eq!(r.detail.as_deref(), Some(why));
+        assert_eq!(r.error.as_deref(), Some(why));
+        assert_eq!(r.moving().detail.as_deref(), Some(why));
+        assert_eq!(r.updated_at, t0() + 4 * MIN);
+        // The next try worked: its note goes, and done clears the error.
+        let (r, _) = advance(&r, src(MoveStep::CleaningUp), t0() + 6 * MIN);
+        assert_eq!((r.detail.as_deref(), r.error.as_deref()), (None, None));
+        let mut failed = progress(MoveSide::Source, MoveStep::CleaningUp);
+        failed.error = Some("cleaning up failed (tried again): disk full".into());
+        failed.detail = failed.error.clone();
+        let (r, _) = advance(&r, MoveEvent::SourceReport(failed), t0() + 7 * MIN);
+        assert!(r
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("cleaning up failed"));
+        let (r, _) = advance(&r, src(MoveStep::Done), t0() + 8 * MIN);
+        assert_eq!(r.state, MoveStep::Done);
+        assert_eq!((r.detail.as_deref(), r.error.as_deref()), (None, None));
+    }
+
+    #[test]
+    fn target_warning_survives_source_done() {
+        let r = running(Some("schedule not restored"));
+        let (r, _) = advance(&r, src(MoveStep::CleaningUp), t0() + 3 * MIN);
+        assert_eq!(r.detail.as_deref(), Some("schedule not restored"));
+        // A cleanup note shows over it while it stands, then the warning is back.
+        let mut kept = progress(MoveSide::Source, MoveStep::CleaningUp);
+        kept.detail = Some("cleaning up failed (tried again): busy".into());
+        let (r, _) = advance(&r, MoveEvent::SourceReport(kept), t0() + 4 * MIN);
+        assert_eq!(
+            r.detail.as_deref(),
+            Some("cleaning up failed (tried again): busy")
+        );
+        let (r, _) = advance(&r, src(MoveStep::Done), t0() + 5 * MIN);
+        assert_eq!(r.state, MoveStep::Done);
+        assert_eq!(r.detail.as_deref(), Some("schedule not restored"));
+        assert_eq!(r.moving().detail.as_deref(), Some("schedule not restored"));
+        // The row keeps it a while after the move ended.
+        let mut store = MoveStore::open(None);
+        let now = SystemTime::now();
+        let mut done = r.clone();
+        done.updated_at = now;
+        store.put(done).unwrap();
+        let o = store.overlay(now + MIN);
+        let moving = o["s1"].moving.as_ref().unwrap();
+        assert_eq!(
+            (moving.step, moving.detail.as_deref()),
+            (MoveStep::Done, Some("schedule not restored"))
+        );
+        // Committed: the row stays (its holder), without the move.
+        assert!(store.overlay(now + 31 * MIN)["s1"].moving.is_none());
+        // Without a warning, a finished move leaves the row at once.
+        let (plain, _) = advance(&running(None), src(MoveStep::Done), t0() + 3 * MIN);
+        let mut plain = plain;
+        plain.updated_at = now;
+        store.put(plain).unwrap();
+        assert!(store.overlay(now + MIN)["s1"].moving.is_none());
     }
 
     #[test]
