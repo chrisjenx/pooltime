@@ -962,6 +962,8 @@ mod tests {
 
     #[test]
     fn refuses_mid_rebase() {
+        // An identity, or git (on a machine whose name has no domain) won't start either.
+        const ID: [&str; 4] = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
         let w = World::new();
         assert_eq!(refuse_reason(&w.src), None);
         git(&w.src, &["checkout", "-q", "-b", "feat"]);
@@ -969,13 +971,15 @@ mod tests {
         git(&w.src, &["checkout", "-q", "main"]);
         w.commit("a.txt", "main\n", "main");
         git(&w.src, &["checkout", "-q", "feat"]);
-        let out = crate::fleet::git::git(&w.src, &["rebase", "main"]).unwrap();
+        let out = crate::fleet::git::git(&w.src, &[ID[0], ID[1], ID[2], ID[3], "rebase", "main"])
+            .unwrap();
         assert!(!out.status.success(), "conflict");
         let why = refuse_reason(&w.src).unwrap();
         assert!(why.contains("rebase"), "{why}");
         git(&w.src, &["rebase", "--abort"]);
         assert_eq!(refuse_reason(&w.src), None);
-        let out = crate::fleet::git::git(&w.src, &["merge", "main"]).unwrap();
+        let out =
+            crate::fleet::git::git(&w.src, &[ID[0], ID[1], ID[2], ID[3], "merge", "main"]).unwrap();
         assert!(!out.status.success(), "conflict");
         assert!(refuse_reason(&w.src).unwrap().contains("merge"));
     }
