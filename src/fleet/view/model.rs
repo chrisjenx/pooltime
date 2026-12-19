@@ -938,9 +938,7 @@ fn eligible<'a>(req: &'a NewSession, snap: &'a Snapshot) -> impl Iterator<Item =
     snap.machines.iter().filter(move |m| {
         m.online
             && req.machine.as_deref().is_none_or(|n| m.name == n)
-            && req
-                .location
-                .is_none_or(|l| m.location.unwrap_or_default() == l)
+            && req.location.is_none_or(|l| m.effective_location() == l)
     })
 }
 
@@ -1044,7 +1042,7 @@ pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
             let n = snap
                 .machines
                 .iter()
-                .filter(|m| m.online && m.location.unwrap_or_default() == l)
+                .filter(|m| m.online && m.effective_location() == l)
                 .count();
             (n > 0 && n < online).then(|| Suggestion {
                 text: format!("@{}", l.as_str()),

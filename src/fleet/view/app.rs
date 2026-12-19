@@ -2353,7 +2353,7 @@ impl App {
             .snap
             .machines
             .iter()
-            .any(|m| m.online && m.location.unwrap_or_default() == location)
+            .any(|m| m.online && m.effective_location() == location)
         {
             return Some(format!("no {word} machine online"));
         }

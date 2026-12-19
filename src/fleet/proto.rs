@@ -223,7 +223,20 @@ impl MachineLocation {
 
 /// The location a report stands for: unset is `remote`.
 pub fn effective_location(r: &MachineReport) -> MachineLocation {
-    r.location.unwrap_or_default()
+    resolve_location(r.location)
+}
+
+/// The one rule for an untagged machine, for reports and for the rows a view shows: unset is
+/// `remote`.
+fn resolve_location(location: Option<MachineLocation>) -> MachineLocation {
+    location.unwrap_or_default()
+}
+
+impl MachineInfo {
+    /// The location this machine stands for: unset is `remote` (as [`effective_location`]).
+    pub fn effective_location(&self) -> MachineLocation {
+        resolve_location(self.location)
+    }
 }
 
 /// Disk, memory and worktree state of a machine, plus what the agent's cleanup removed.

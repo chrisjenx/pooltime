@@ -1578,8 +1578,9 @@ applies the rules above among them (rule `location`).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
-heavy project kept off the light machines, light project on a light machine, all busy: least bad,
-all short of memory: least bad, asked for, the only machine that can take it). The view's status
+least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
+machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
+asked for, the only machine that can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
 

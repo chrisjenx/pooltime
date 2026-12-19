@@ -93,6 +93,11 @@ pub enum PlacementError {
     NoLocation {
         location: MachineLocation,
     },
+    /// Machines at the location are online, but none has the repo or can clone it.
+    NoLocationRepo {
+        location: MachineLocation,
+        repo: String,
+    },
 }
 
 impl std::fmt::Display for PlacementError {
@@ -118,6 +123,13 @@ impl std::fmt::Display for PlacementError {
             }
             PlacementError::NoCandidate { repo } => {
                 write!(f, "no online machine with repo {repo} can take a session")
+            }
+            PlacementError::NoLocationRepo { location, repo } => {
+                write!(
+                    f,
+                    "no online {} machine has repo {repo} or can clone it",
+                    location.as_str()
+                )
             }
             PlacementError::NoLocation { location } => {
                 write!(
@@ -509,8 +521,8 @@ pub fn choose(
                 with_repo
             };
             if able.is_empty() {
-                return Err(PlacementError::NoRepo {
-                    machine: Some(format!("@{}", location.as_str())),
+                return Err(PlacementError::NoLocationRepo {
+                    location,
                     repo: repo.into(),
                 });
             }
@@ -1364,10 +1376,18 @@ mod tests {
         // One that cannot clone is refused.
         let bare = report(&[], &["dispatch"]);
         let m = [("laptop", &laptop, true), ("mini-1", &bare, true)];
-        assert!(matches!(
-            pick(&m, "app", Some("@remote"), 0),
-            Err(PlacementError::NoRepo { .. })
-        ));
+        let e = pick(&m, "app", Some("@remote"), 0).unwrap_err();
+        assert_eq!(
+            e,
+            PlacementError::NoLocationRepo {
+                location: MachineLocation::Remote,
+                repo: "app".into()
+            }
+        );
+        assert_eq!(
+            e.to_string(),
+            "no online remote machine has repo app or can clone it"
+        );
         // A machine with a copy beats one that would clone.
         let has = report(&["app"], &["dispatch"]);
         let mut busy_has = has.clone();
