@@ -6,6 +6,7 @@ import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.Repo
+import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.ProfileFilterStore
@@ -66,6 +67,7 @@ class HomeFolderTest {
             machine("mini-2", "app"),
             machine("mini-3", "app", home = true, online = false),
         ),
+        serverCapabilities = listOf(ServerCapability.HOME_FOLDER),
     )
 
     @Test
@@ -191,9 +193,23 @@ class HomeFolderTest {
         vm.setRepo(NO_PROJECT)
         vm.setMachine("mini-2")
         assertEquals("mini-2 can't start a session without a project (update its pooltime)", vm.resolve().exceptionOrNull()?.message)
-        val none = newSessionVm(Snapshot(machines = listOf(machine("mini-2", "app"), machine("mini-3", "app", home = true, online = false))))
+        val none = newSessionVm(
+            fleet.copy(machines = listOf(machine("mini-2", "app"), machine("mini-3", "app", home = true, online = false))),
+        )
         none.setPrompt("@~ go")
         assertEquals("no online machine can start a session without a project", none.resolve().exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun anOlderServerIsNamedAsTheReasonNotThePlacement() = runTest {
+        // The machines can, but the server would drop `folder` and fail to place the session.
+        val vm = newSessionVm(fleet.copy(serverCapabilities = emptyList()))
+        vm.setPrompt("@mini-1 @home go")
+        val e = vm.resolve().exceptionOrNull()
+        assertEquals("the fleet server is too old for no-project sessions (update its pooltime)", e?.message)
+        vm.setPrompt("go")
+        vm.setRepo(NO_PROJECT)
+        assertEquals("the fleet server is too old for no-project sessions (update its pooltime)", vm.resolve().exceptionOrNull()?.message)
     }
 
     @Test

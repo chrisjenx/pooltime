@@ -440,6 +440,9 @@ object ServerCapability {
 
     /** Moves sessions between machines (`/fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`). */
     const val MOVE = "move"
+
+    /** Starts sessions with no project (a dispatch's `folder`); an older server fails to place them. */
+    const val HOME_FOLDER = "home_folder"
 }
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */

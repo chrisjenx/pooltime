@@ -303,6 +303,7 @@ impl Registry {
                 server_capability::TUNNEL,
                 server_capability::WEIGHTS,
                 server_capability::ATTACH,
+                server_capability::HOME_FOLDER,
             ]
             .map(String::from)
             .to_vec(),
@@ -1515,12 +1516,12 @@ mod tests {
         let snap = r.snapshot(t0);
         assert_eq!(
             snap.server_capabilities,
-            ["profiles", "tunnel", "weights", "attach"]
+            ["profiles", "tunnel", "weights", "attach", "home_folder"]
         );
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(
             v["server_capabilities"],
-            serde_json::json!(["profiles", "tunnel", "weights", "attach"])
+            serde_json::json!(["profiles", "tunnel", "weights", "attach", "home_folder"])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =

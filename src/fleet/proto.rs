@@ -838,6 +838,9 @@ pub mod server_capability {
     pub const ATTACH: &str = "attach";
     /// Moves sessions between machines (`POST /fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`).
     pub const MOVE: &str = "move";
+    /// Starts sessions with no project (a dispatch's `folder`): an older server ignores the
+    /// field and fails to place the session.
+    pub const HOME_FOLDER: &str = "home_folder";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).

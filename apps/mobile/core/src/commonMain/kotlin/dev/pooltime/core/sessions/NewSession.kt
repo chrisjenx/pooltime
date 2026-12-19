@@ -3,6 +3,7 @@ package dev.pooltime.core.sessions
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.MachineLocation
+import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.effectiveLocation
 
@@ -20,6 +21,7 @@ fun canStartWithoutProject(snap: Snapshot, machine: String?): Boolean =
 
 /** Why a session with no project cannot start on [machine] (null: it can). */
 fun noProjectError(snap: Snapshot, machine: String?): String? = when {
+    ServerCapability.HOME_FOLDER !in snap.serverCapabilities -> "the fleet server is too old for no-project sessions (update its pooltime)"
     canStartWithoutProject(snap, machine) -> null
     machine != null && targetLocation(machine) == null -> "$machine can't start a session without a project (update its pooltime)"
     else -> "no online machine can start a session without a project"
