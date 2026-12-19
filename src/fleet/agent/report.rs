@@ -53,6 +53,8 @@ pub fn build(
         role: Some(cfg.role),
         capacity: Some(capacity),
         update: None,
+        peers: Vec::new(),
+        peers_rev: None,
     }
 }
 
@@ -133,6 +135,8 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         role,
         capacity,
         update,
+        peers,
+        peers_rev,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -150,6 +154,8 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *role == b.role
         && *capacity == b.capacity
         && *update == b.update
+        && *peers == b.peers
+        && *peers_rev == b.peers_rev
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 

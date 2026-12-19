@@ -2353,9 +2353,12 @@ async fn handle(
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
-        Command::Unsupported => Ok(CommandResult::err(
-            "this agent does not know that command; update pooltime on this machine",
-        )),
+        // Until the agent wires peers up, they are as unknown as a newer command.
+        Command::Peers { .. } | Command::PeerDeliver { .. } | Command::Unsupported => {
+            Ok(CommandResult::err(
+                "this agent does not know that command; update pooltime on this machine",
+            ))
+        }
     }
 }
 
@@ -2395,6 +2398,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
+        | Command::Peers { .. }
+        | Command::PeerDeliver { .. }
         | Command::Unsupported => None,
     }
 }
@@ -2421,6 +2426,8 @@ fn session_of(command: &Command) -> Option<&str> {
         Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
+        | Command::Peers { .. }
+        | Command::PeerDeliver { .. }
         | Command::Unsupported => None,
     }
 }
@@ -2440,6 +2447,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Compare { .. }
             | Command::OpenTunnel { .. }
             | Command::FetchUpload { .. }
+            | Command::Peers { .. }
+            | Command::PeerDeliver { .. }
             | Command::Unsupported
     )
 }
@@ -2465,6 +2474,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Compare { .. } => "compare",
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::FetchUpload { .. } => "fetch_upload",
+        Command::Peers { .. } => "peers",
+        Command::PeerDeliver { .. } => "peer_deliver",
         Command::Unsupported => "unsupported",
     }
 }
@@ -2504,6 +2515,8 @@ fn target_of(command: &Command) -> &str {
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
         Command::OpenTunnel { .. } => "tunnel",
+        Command::Peers { .. } => "peers",
+        Command::PeerDeliver { to_session, .. } => to_session,
         Command::Unsupported => "",
     }
 }
