@@ -2742,7 +2742,7 @@ mod tests {
         }
     }
 
-    const REMOTE_SOCK: &str = "/tmp/cc-socks/73309.sock";
+    const REMOTE_SOCK: &str = "/tmp/cc-socks/10001.sock";
 
     #[test]
     fn send_request_wire_format() {

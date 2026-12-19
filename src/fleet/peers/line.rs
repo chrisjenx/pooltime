@@ -212,8 +212,8 @@ pub fn socket_of(from: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    const FIRST: &str = r#"{"msgV":1,"msg_id":"f788de6f-a29e-467c-81dd-39e4f67f1a61","type":"user","message":{"role":"user","content":"<cross-session-message from=\"uds:/tmp/cc-socks/73309.sock\" from-name=\"spike-a\" from-mode=\"bypass\">\npong D\n</cross-session-message>"},"priority":"next","from":"uds:/tmp/cc-socks/73309.sock","config_dir_id":"f3b4186fa47c1008f7a6e4f9bcc0a1fcaf146c5e4cd0e9fd0ad42738b630fee9"}"#;
-    const REPLY: &str = r#"{"msgV":1,"msg_id":"f788de6f-a29e-467c-81dd-39e4f67f1a61","type":"user","message":{"role":"user","content":"<cross-session-message from=\"uds:/tmp/cc-socks/73309.sock\" hop-chain=\"1833dcfa00b710a5b2660a10\" from-name=\"spike-a\" from-mode=\"bypass\">\npong D\n</cross-session-message>"},"priority":"next","from":"uds:/tmp/cc-socks/73309.sock","config_dir_id":"f3b4186fa47c1008f7a6e4f9bcc0a1fcaf146c5e4cd0e9fd0ad42738b630fee9"}"#;
+    const FIRST: &str = r#"{"msgV":1,"msg_id":"00000000-0000-4000-8000-000000000001","type":"user","message":{"role":"user","content":"<cross-session-message from=\"uds:/tmp/cc-socks/10001.sock\" from-name=\"spike-a\" from-mode=\"bypass\">\npong D\n</cross-session-message>"},"priority":"next","from":"uds:/tmp/cc-socks/10001.sock","config_dir_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+    const REPLY: &str = r#"{"msgV":1,"msg_id":"00000000-0000-4000-8000-000000000001","type":"user","message":{"role":"user","content":"<cross-session-message from=\"uds:/tmp/cc-socks/10001.sock\" hop-chain=\"0a0b0c0d0e0f101112131415\" from-name=\"spike-a\" from-mode=\"bypass\">\npong D\n</cross-session-message>"},"priority":"next","from":"uds:/tmp/cc-socks/10001.sock","config_dir_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
 
     fn content(v: &Value) -> &str {
         v["message"]["content"].as_str().unwrap()
@@ -223,8 +223,8 @@ mod tests {
     fn parses_a_claude_code_line() {
         for l in [FIRST, REPLY, &format!("{REPLY}\n")] {
             let p = parse(l).unwrap();
-            assert_eq!(p.msg_id, "f788de6f-a29e-467c-81dd-39e4f67f1a61");
-            assert_eq!(p.from, "uds:/tmp/cc-socks/73309.sock");
+            assert_eq!(p.msg_id, "00000000-0000-4000-8000-000000000001");
+            assert_eq!(p.from, "uds:/tmp/cc-socks/10001.sock");
             assert_eq!(p.from_mode.as_deref(), Some("bypass"));
         }
         assert_eq!(
@@ -245,13 +245,13 @@ mod tests {
                 r#""content":["x"],"x":"<cross-session-message"#,
             ),
             FIRST.replace(
-                "\"from\":\"uds:/tmp/cc-socks/73309.sock\",\"config",
+                "\"from\":\"uds:/tmp/cc-socks/10001.sock\",\"config",
                 "\"from\":\"uds:/tmp/cc-socks/1.sock\",\"config",
             ),
             FIRST.replace("<cross-session-message", "<other-message"),
             FIRST.replace("<cross-session-message from", "<cross-session-messagefrom"),
             FIRST.replace(
-                "from=\\\"uds:/tmp/cc-socks/73309.sock\\\" from-name",
+                "from=\\\"uds:/tmp/cc-socks/10001.sock\\\" from-name",
                 "from-name",
             ),
             FIRST.replace("from=\\\"uds:", "from=\\\"/"),
@@ -271,7 +271,7 @@ mod tests {
         assert!(parse(&l).is_err());
         let mut p = parse(FIRST).unwrap();
         p.value["message"]["content"] = Value::String(
-            "<cross-session-message from=\"uds:/tmp/cc-socks/73309.sock\" from-mode=\"bypass\">\nx\n</cross-session-message>".into(),
+            "<cross-session-message from=\"uds:/tmp/cc-socks/10001.sock\" from-mode=\"bypass\">\nx\n</cross-session-message>".into(),
         );
         assert!(rewrite(&p, Path::new("/tmp/cc-socks/42.sock"), "n").is_err());
     }
@@ -280,7 +280,7 @@ mod tests {
     fn rejects_duplicate_from_attributes() {
         for (from, dup) in [
             (
-                "from=\\\"uds:/tmp/cc-socks/73309.sock\\\"",
+                "from=\\\"uds:/tmp/cc-socks/10001.sock\\\"",
                 " from=\\\"uds:/tmp/cc-socks/1.sock\\\"",
             ),
             ("from-name=\\\"spike-a\\\"", " from-name=\\\"b\\\""),
@@ -306,13 +306,13 @@ mod tests {
             }
             assert_eq!(v["message"]["role"], "user");
             let expect = content(&o)
-                .replace("uds:/tmp/cc-socks/73309.sock", "uds:/tmp/cc-socks/42.sock")
+                .replace("uds:/tmp/cc-socks/10001.sock", "uds:/tmp/cc-socks/42.sock")
                 .replace("from-name=\"spike-a\"", "from-name=\"laptop-helper\"");
             assert_eq!(content(&v), expect);
             assert!(content(&v).contains("from-mode=\"bypass\""));
             assert!(content(&v).ends_with(">\npong D\n</cross-session-message>"));
             assert_eq!(
-                content(&v).contains("hop-chain=\"1833dcfa00b710a5b2660a10\""),
+                content(&v).contains("hop-chain=\"0a0b0c0d0e0f101112131415\""),
                 src == REPLY
             );
             // Same top-level key order as the input.
