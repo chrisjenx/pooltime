@@ -1085,6 +1085,67 @@ fn attach_prefers_the_sessions_command() {
 }
 
 #[test]
+fn remote_launch_prefers_attach_then_ssh() {
+    use super::relay;
+    use std::path::Path;
+    let exe = Path::new("/Users/me/bin/pooltime");
+    let mut m = machine("mini-1", "mini-1", true);
+    m.capabilities = vec![capability::ATTACH.into()];
+    let mut s = sess("mini-1", "job-1", SessionState::Done, 60, "");
+    s.info.session_id = "s-1".into();
+    s.info.cwd = "/Users/me/app".into();
+    // The machine reports `attach`: through the fleet server, ssh target or not.
+    let attach: Vec<String> = [
+        "/Users/me/bin/pooltime",
+        "view",
+        "attach-pty",
+        "--machine",
+        "mini-1",
+        "--session",
+        "s-1",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(super::remote_launch(&m, &s, false, exe), Ok(attach.clone()));
+    let mut no_ssh = m.clone();
+    no_ssh.ssh = None;
+    assert_eq!(super::remote_launch(&no_ssh, &s, false, exe), Ok(attach));
+    // A session id that is not plain never reaches the helper's command line.
+    let mut odd = s.clone();
+    odd.info.session_id = "s 1".into();
+    assert!(super::remote_launch(&m, &odd, false, exe).is_err());
+    // An older agent: ssh, as before.
+    m.capabilities.clear();
+    let ssh = relay::ssh_argv(
+        &relay::ssh_mux_opts(),
+        "x@mini-1",
+        "/Users/me/app",
+        "claude",
+        "job-1",
+    )
+    .unwrap();
+    assert_eq!(super::remote_launch(&m, &s, false, exe), Ok(ssh));
+    // Neither: the status says what to do.
+    m.ssh = None;
+    assert_eq!(
+        super::remote_launch(&m, &s, false, exe),
+        Err("it reports no ssh target (pooltime agent set --ssh)")
+    );
+    // This machine's own session: run here, whatever it reports.
+    m.capabilities = vec![capability::ATTACH.into()];
+    assert_eq!(
+        super::remote_launch(&m, &s, true, exe),
+        Ok(relay::local_argv("claude", "job-1").unwrap())
+    );
+    // A job id that is not plain is refused before anything else.
+    s.info.job_id = "-x".into();
+    assert_eq!(
+        super::remote_launch(&m, &s, false, exe),
+        Err("its job id is not plain")
+    );
+}
+
+#[test]
 fn json_output_honours_the_filter() {
     let names =
         |s: &Snapshot| -> Vec<String> { s.sessions.iter().map(|s| s.info.name.clone()).collect() };

@@ -285,6 +285,24 @@ pub fn spare_argv(mux: &[String], ssh: &str, claude_cmd: &str) -> Option<Vec<Str
     Some(argv)
 }
 
+/// `EXE view attach-pty --machine MACHINE (--session ID | --spare)`: the running binary's own
+/// helper, opening a session through the fleet server ([`super::attach_pty`]). Nothing secret on
+/// its command line: it reads the server and token from `view.toml`.
+pub fn attach_argv(exe: &Path, machine: &str, session: Option<&str>) -> Vec<String> {
+    let mut argv = vec![
+        exe.to_string_lossy().into_owned(),
+        "view".into(),
+        "attach-pty".into(),
+        "--machine".into(),
+        machine.into(),
+    ];
+    match session {
+        Some(id) => argv.extend(["--session".into(), id.into()]),
+        None => argv.push("--spare".into()),
+    }
+    argv
+}
+
 /// A child in its own PTY: what the relay runs.
 pub struct Spawned {
     master: OwnedFd,
@@ -302,22 +320,65 @@ pub fn spawn_pty(
     Ok(Spawned { master, child })
 }
 
-/// An ssh connection to a machine, already through its handshake, with a shell waiting to
-/// become `claude attach` for whichever session is opened next ([`spare_script`]). Opening a
-/// session there then costs only Claude Code's own start-up: `claude agents` is instant
-/// because it is already running; this is the nearest the view gets.
+/// What a [`Spare`] is handed when a session is opened on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handoff {
+    /// An ssh spare ([`spare_script`]): the session's folder and job id, one per line.
+    Ssh,
+    /// An `attach-pty --spare` helper ([`attach_argv`]): the session id, one line.
+    Attach,
+}
+
+/// A spare the view wants kept: `argv` run in a PTY, known by `key` ([`take_spare`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpareWant {
+    pub key: String,
+    pub argv: Vec<String>,
+    pub handoff: Handoff,
+}
+
+/// The ssh spare for `(ssh target, Claude Code command)`; None when either is not plain.
+pub fn ssh_spare_want(mux: &[String], ssh: &str, claude_cmd: &str) -> Option<SpareWant> {
+    Some(SpareWant {
+        key: spare_key(ssh, claude_cmd),
+        argv: spare_argv(mux, ssh, claude_cmd)?,
+        handoff: Handoff::Ssh,
+    })
+}
+
+/// The spare that opens sessions on `machine` through the fleet server.
+pub fn attach_spare_want(exe: &Path, machine: &str) -> SpareWant {
+    SpareWant {
+        key: attach_spare_key(machine),
+        argv: attach_argv(exe, machine, None),
+        handoff: Handoff::Attach,
+    }
+}
+
+/// A connection to a machine, already through its handshake, waiting to become `claude attach`
+/// for whichever session is opened next: an ssh one with a shell waiting ([`spare_script`]), or
+/// the helper's link through the fleet server ([`attach_argv`]). Opening a session there then
+/// costs only Claude Code's own start-up: `claude agents` is instant because it is already
+/// running; this is the nearest the view gets.
 pub struct Spare {
     key: String,
     born: Instant,
     run: Option<Spawned>,
+    handoff: Handoff,
 }
 
 impl Spare {
-    fn spawn(key: String, argv: &[String], size: Option<libc::winsize>) -> io::Result<Spare> {
+    fn spawn(
+        key: String,
+        argv: &[String],
+        handoff: Handoff,
+        size: Option<libc::winsize>,
+    ) -> io::Result<Spare> {
         Ok(Spare {
             key,
             born: Instant::now(),
             run: Some(spawn_pty(argv, None, size)?),
+            handoff,
         })
     }
 
@@ -328,19 +389,32 @@ impl Spare {
     }
 
     /// Hand it the session: whatever it printed so far (login banners) is dropped, the PTY
-    /// takes `size`, then the folder and id go in. Fails (the spare is closed) when either
-    /// holds a control character, the folder is over [`SPARE_CWD_MAX`] bytes, or the spare
-    /// has died.
+    /// takes `size`, then what its [`Handoff`] takes goes in: the folder and job id (ssh), or
+    /// the session id (attach). Fails (the spare is closed) when the folder or job id holds a
+    /// control character or the folder is over [`SPARE_CWD_MAX`] bytes (ssh), the session id
+    /// is not plain (attach), or the spare has died.
     pub fn start(
         mut self,
         size: Option<libc::winsize>,
         cwd: &str,
         job_id: &str,
+        session_id: &str,
     ) -> io::Result<Spawned> {
-        let control = |t: &str| t.chars().any(char::is_control);
-        if control(cwd) || control(job_id) || cwd.len() > SPARE_CWD_MAX {
-            return Err(io::Error::other("folder or id not plain"));
-        }
+        let handoff = match self.handoff {
+            Handoff::Ssh => {
+                let control = |t: &str| t.chars().any(char::is_control);
+                if control(cwd) || control(job_id) || cwd.len() > SPARE_CWD_MAX {
+                    return Err(io::Error::other("folder or id not plain"));
+                }
+                format!("{cwd}\n{job_id}\n")
+            }
+            Handoff::Attach => {
+                if !crate::fleet::attach::frame::plain_session_id(session_id) {
+                    return Err(io::Error::other("session id not plain"));
+                }
+                format!("{session_id}\n")
+            }
+        };
         if !self.alive() {
             return Err(io::Error::other("spare is gone"));
         }
@@ -351,7 +425,7 @@ impl Spare {
             // SAFETY: `ws` is a valid winsize for the ioctl.
             unsafe { libc::ioctl(m, libc::TIOCSWINSZ as _, &ws) };
         }
-        if let Err(e) = write_all_fd(m, format!("{cwd}\n{job_id}\n").as_bytes()) {
+        if let Err(e) = write_all_fd(m, handoff.as_bytes()) {
             // Never handed a session: closing it is safe, and leaves no zombie.
             let _ = run.child.kill();
             let _ = run.child.wait();
@@ -370,8 +444,14 @@ impl Drop for Spare {
     }
 }
 
-fn spare_key(ssh: &str, claude_cmd: &str) -> String {
+/// The key of an ssh [`Spare`]: its target and Claude Code command.
+pub fn spare_key(ssh: &str, claude_cmd: &str) -> String {
     format!("{ssh}\n{claude_cmd}")
+}
+
+/// The key of a [`Spare`] opening sessions on `machine` through the fleet server.
+pub fn attach_spare_key(machine: &str) -> String {
+    format!("attach\n{machine}")
 }
 
 /// How a machine's spares have fared, for spacing out new ones.
@@ -459,19 +539,12 @@ fn close_mux(mux: &[String], target: &str) {
     });
 }
 
-/// Keep one [`Spare`] per `(ssh target, Claude Code command)` in `machines` (and none for
-/// anything else). Cheap to call on every snapshot. Without a private socket folder for
-/// shared connections there are no spares: each would be a full ssh handshake.
-pub fn keep_spares(machines: &[(&str, &str)]) {
-    let mux = ssh_mux_opts();
-    if mux.is_empty() {
-        return;
-    }
-    let mut want: Vec<(String, Vec<String>)> = machines
-        .iter()
-        .filter_map(|(ssh, cmd)| Some((spare_key(ssh, cmd), spare_argv(&mux, ssh, cmd)?)))
-        .collect();
-    want.dedup_by(|a, b| a.0 == b.0);
+/// Keep one [`Spare`] per wanted key (and none for anything else). Cheap to call on every
+/// snapshot. Callers want ssh spares only when there are shared connections ([`ssh_mux_opts`]
+/// not empty): without them each would be a full ssh handshake.
+pub fn keep_spares(wants: &[SpareWant]) {
+    let mut want: Vec<&SpareWant> = wants.iter().collect();
+    want.dedup_by(|a, b| a.key == b.key);
     let now = Instant::now();
     with_spares(|s| {
         let clock = (now, std::time::SystemTime::now());
@@ -480,8 +553,12 @@ pub fn keep_spares(machines: &[(&str, &str)]) {
             // on them would hang. Close them and start over.
             debug_log("slept: closing shared connections and spares");
             s.ready.clear();
-            for (ssh, _) in machines {
-                close_mux(&mux, ssh);
+            let mux = ssh_mux_opts();
+            if !mux.is_empty() {
+                let targets = want.iter().filter(|w| w.handoff == Handoff::Ssh);
+                for ssh in targets.filter_map(|w| w.key.split('\n').next()) {
+                    close_mux(&mux, ssh);
+                }
             }
             s.clock = Some(clock);
             return;
@@ -489,7 +566,7 @@ pub fn keep_spares(machines: &[(&str, &str)]) {
         s.clock = Some(clock);
         let mut kept = Vec::new();
         for mut sp in std::mem::take(&mut s.ready) {
-            let wanted = want.iter().any(|(k, _)| *k == sp.key);
+            let wanted = want.iter().any(|w| w.key == sp.key);
             if sp.alive() {
                 if wanted {
                     kept.push(sp);
@@ -505,12 +582,12 @@ pub fn keep_spares(machines: &[(&str, &str)]) {
                 .died(now, sp.born.elapsed(), &said);
         }
         s.ready = kept;
-        for (key, argv) in want {
-            let tries = s.tries.entry(key.clone()).or_default();
-            if s.ready.iter().any(|sp| sp.key == key) || !tries.may_spawn(now) {
+        for w in want {
+            let tries = s.tries.entry(w.key.clone()).or_default();
+            if s.ready.iter().any(|sp| sp.key == w.key) || !tries.may_spawn(now) {
                 continue;
             }
-            match Spare::spawn(key, &argv, winsize(0)) {
+            match Spare::spawn(w.key.clone(), &w.argv, w.handoff, winsize(0)) {
                 Ok(sp) => s.ready.push(sp),
                 Err(e) => debug_log(&format!("spare not started: {e}")),
             }
@@ -518,16 +595,16 @@ pub fn keep_spares(machines: &[(&str, &str)]) {
     });
 }
 
-/// The ready [`Spare`] for this machine, when there is a live one old enough to use.
-pub fn take_spare(ssh: &str, claude_cmd: &str) -> Option<Spare> {
-    let key = spare_key(ssh, claude_cmd);
+/// The ready [`Spare`] under `key` ([`spare_key`], [`attach_spare_key`]), when there is a
+/// live one old enough to use.
+pub fn take_spare(key: &str) -> Option<Spare> {
     with_spares(|s| {
         let i = s.ready.iter().position(|sp| sp.key == key)?;
         if s.ready[i].born.elapsed() < SPARE_MIN_AGE {
             return None;
         }
         let mut sp = s.ready.swap_remove(i);
-        if let Some(t) = s.tries.get_mut(&key) {
+        if let Some(t) = s.tries.get_mut(key) {
             t.fails = 0;
         }
         sp.alive().then_some(sp)
@@ -551,6 +628,7 @@ pub enum Launch<'a> {
         spare: Spare,
         cwd: &'a str,
         job_id: &'a str,
+        session_id: &'a str,
         fallback: &'a [String],
     },
 }
@@ -564,8 +642,9 @@ impl<'a> Launch<'a> {
                 spare,
                 cwd,
                 job_id,
+                session_id,
                 fallback,
-            } => match spare.start(size, cwd, job_id) {
+            } => match spare.start(size, cwd, job_id, session_id) {
                 Ok(run) => Ok((run, Some(fallback))),
                 Err(e) => {
                     debug_log(&format!("spare unusable ({e}); starting afresh"));
@@ -3427,7 +3506,7 @@ mod tests {
             "stty -echo 2>/dev/null; echo SPAREUP; ",
             1,
         );
-        let spare = Spare::spawn("k".into(), &sh(&script), None).unwrap();
+        let spare = Spare::spawn("k".into(), &sh(&script), Handoff::Ssh, None).unwrap();
         let m = spare.run.as_ref().unwrap().master.as_raw_fd();
         read_until(m, "SPAREUP");
         spare
@@ -3444,7 +3523,7 @@ mod tests {
         // `ls attach ID` lists both files only when run inside the folder.
         let spare = local_spare("ls");
         let run = spare
-            .start(None, folder.to_str().unwrap(), "job-1")
+            .start(None, folder.to_str().unwrap(), "job-1", "s-1")
             .unwrap();
         let got = read_until(run.master.as_raw_fd(), "job-1");
         assert!(got.contains("attach") && got.contains("job-1"), "{got:?}");
@@ -3457,7 +3536,7 @@ mod tests {
         let spare = local_spare("echo");
         let marker = dir.path().join("pwned");
         let id = format!("$(touch {}) `id`", marker.display());
-        let run = spare.start(None, "", &id).unwrap();
+        let run = spare.start(None, "", &id, "s-1").unwrap();
         let got = read_until(run.master.as_raw_fd(), "id`");
         assert!(got.contains(&format!("attach {id}")), "{got:?}");
         assert!(!marker.exists());
@@ -3473,16 +3552,104 @@ mod tests {
             ("/a", "j\x07"),
             (long.as_str(), "j"),
         ] {
-            let spare = Spare::spawn("k".into(), &sh("cat"), None).unwrap();
-            assert!(spare.start(None, cwd, id).is_err(), "{cwd:?} {id:?}");
+            let spare = Spare::spawn("k".into(), &sh("cat"), Handoff::Ssh, None).unwrap();
+            assert!(spare.start(None, cwd, id, "s-1").is_err(), "{cwd:?} {id:?}");
         }
     }
 
     #[test]
     fn a_dead_spare_is_refused_and_leaves_no_zombie() {
-        let mut spare = Spare::spawn("k".into(), &sh("exit 0"), None).unwrap();
+        let mut spare = Spare::spawn("k".into(), &sh("exit 0"), Handoff::Ssh, None).unwrap();
         wait_until(|| !spare.alive());
-        assert!(spare.start(None, "/a", "j").is_err());
+        assert!(spare.start(None, "/a", "j", "s-1").is_err());
+    }
+
+    #[test]
+    fn attach_spare_hands_over_the_session_id() {
+        let child = sh("stty -echo; echo SPAREUP; read l; echo got:$l");
+        let spare = Spare::spawn("k".into(), &child, Handoff::Attach, None).unwrap();
+        read_until(spare.run.as_ref().unwrap().master.as_raw_fd(), "SPAREUP");
+        let run = spare.start(None, "/Users/me/app", "job-1", "s-1").unwrap();
+        let got = read_until(run.master.as_raw_fd(), "got:s-1");
+        assert!(!got.contains("job-1"), "{got:?}");
+        // The id is checked first: one that is not plain never reaches the helper.
+        for id in ["", "s 1", "s-1\n/x", "$(id)"] {
+            let spare = Spare::spawn("k".into(), &sh("cat"), Handoff::Attach, None).unwrap();
+            assert!(spare.start(None, "/a", "j", id).is_err(), "{id:?}");
+        }
+        // An ssh spare still gets the folder and job id.
+        let child = sh("stty -echo; echo SPAREUP; read d; read j; echo got:$d:$j");
+        let spare = Spare::spawn("k".into(), &child, Handoff::Ssh, None).unwrap();
+        read_until(spare.run.as_ref().unwrap().master.as_raw_fd(), "SPAREUP");
+        let run = spare.start(None, "/Users/me/app", "job-1", "s-1").unwrap();
+        let got = read_until(run.master.as_raw_fd(), "job-1");
+        assert!(got.contains("got:/Users/me/app:job-1"), "{got:?}");
+    }
+
+    #[test]
+    fn attach_commands_run_the_helper() {
+        let exe = Path::new("/Users/me/bin/pooltime");
+        let base = [
+            "/Users/me/bin/pooltime",
+            "view",
+            "attach-pty",
+            "--machine",
+            "mini-1",
+        ];
+        let with = |tail: &[&str]| -> Vec<String> {
+            base.iter().chain(tail).map(|w| w.to_string()).collect()
+        };
+        assert_eq!(
+            attach_argv(exe, "mini-1", Some("s-1")),
+            with(&["--session", "s-1"])
+        );
+        assert_eq!(attach_argv(exe, "mini-1", None), with(&["--spare"]));
+        assert!(!attach_argv(exe, "mini-1", None)
+            .iter()
+            .any(|w| w.contains("give-up")));
+        let want = attach_spare_want(exe, "mini-1");
+        assert_eq!(want.key, "attach\nmini-1");
+        assert_eq!(want.argv, with(&["--spare"]));
+        assert_eq!(want.handoff, Handoff::Attach);
+        assert_ne!(want.key, spare_key("mini-1", "claude"));
+    }
+
+    #[test]
+    fn keeper_key_reaches_remote_attach() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let args = dir.path().join("args");
+        let draw = session(&[""], 0)
+            .replace('\x1b', "\\033")
+            .replace("\r\n", "\\r\\n");
+        // Stands in for `pooltime view attach-pty`: what it is asked, then the first key it
+        // gets (what it would forward to the remote session), recorded.
+        let helper = dir.path().join("pooltime");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\necho \"$*\" > {}\nstty raw -echo; printf '{draw}'; \
+                 printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
+                 dd bs=1 count=1 2>/dev/null | od -An -tx1 > {}; sleep 0.2\n",
+                args.display(),
+                got.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let argv = attach_argv(&helper, "mini-1", Some("s-1"));
+        let (input, output) = (pipe(), pipe());
+        let h = run_in_thread(argv, input.r.as_raw_fd(), output.w.as_raw_fd());
+        read_until(output.r.as_raw_fd(), "READY");
+        // The relay's input ends (the view's terminal is gone).
+        drop(input.w);
+        assert_eq!(joined(h).unwrap(), End::Detached);
+        assert_eq!(wait_for_file(&got), "1a");
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap().trim(),
+            "view attach-pty --machine mini-1 --session s-1"
+        );
     }
 
     #[test]
