@@ -21,6 +21,13 @@ use crate::support::{procs, until};
 /// Claude Code's version on both machines: within the range moving is tested on.
 const CC_VERSION: &str = "2.1.353 (Claude Code)";
 
+/// How often the agents report here: far below [`OFFLINE_STALE_AFTER`] (the agent's default,
+/// 2 s, is too close to it).
+const REPORT_EVERY: Duration = Duration::from_millis(300);
+
+/// When the server counts an agent offline in the offline test: ten report intervals.
+const OFFLINE_STALE_AFTER: Duration = Duration::from_secs(3);
+
 /// How long a move may take here (the full one waits for the session to wind down, which the
 /// source looks at every 5 s).
 const MOVE_WAIT: Duration = Duration::from_secs(60);
@@ -274,6 +281,9 @@ impl Rig {
             let mut cfg = join_and_configure(&server, name, &f, fleet.path(), r).await;
             cfg.location = Some(location);
             cfg.save(fleet.path()).unwrap();
+            // Reports (heartbeats too) well inside the shortest `stale_after` used here, so a
+            // running agent never looks offline on a loaded machine.
+            cfg.report_every = REPORT_EVERY;
             let mut m = Machine {
                 fake: f,
                 fleet,
@@ -567,16 +577,20 @@ async fn abort_before_commit_restores_source() {
 
     // The mini, back, is told too: it never starts the session nor keeps a copy.
     rig.mini.start();
-    until(
+    // Whichever comes first (the unpack, whose pack is gone, or the abort), the abort ends it
+    // as aborted.
+    let step = until(
         "the mini ends its side",
         MOVE_WAIT,
         Duration::from_millis(100),
         async || {
             let rec = rig.mini.record(&id)?;
-            matches!(rec["step"].as_str(), Some("aborted" | "failed")).then_some(())
+            let step = rec["step"].as_str()?.to_owned();
+            matches!(step.as_str(), "aborted" | "failed").then_some(step)
         },
     )
     .await;
+    assert_eq!(step, "aborted");
     assert!(rig.resumes().is_empty(), "{:?}", rig.mini.calls());
     assert!(!rig.mini_folder().exists());
     rig.laptop.stop().await;
@@ -585,14 +599,11 @@ async fn abort_before_commit_restores_source() {
 
 #[tokio::test]
 async fn source_offline_after_upload_still_completes() {
-    let mut rig = Rig::new(
-        "c0ffee03-1111-4222-8333-444455556666",
-        Duration::from_secs(2),
-    )
-    .await;
+    let mut rig = Rig::new("c0ffee03-1111-4222-8333-444455556666", OFFLINE_STALE_AFTER).await;
     let main_before = files(&rig.repo);
-    // The session starts on the mini only once the laptop is offline: the finish can't reach it.
-    std::fs::write(rig.mini.fake.dir.path().join("resume-delay"), "4").unwrap();
+    // The session starts on the mini only once the laptop is offline (stale after 3 s; the
+    // resume waits 8 s, leaving 5 s for a loaded machine): the finish can't reach it.
+    std::fs::write(rig.mini.fake.dir.path().join("resume-delay"), "8").unwrap();
     let id = rig.ask_move(json!({"to": "@remote", "force": true})).await;
     rig.wait_uploaded(&id).await;
     rig.laptop.stop().await;
