@@ -24,8 +24,6 @@ pub struct PeerLine {
 struct Attr {
     name: String,
     value: Range<usize>,
-    /// End of the whole attribute (after the closing quote).
-    end: usize,
 }
 
 /// The opening tag's attributes, and the byte offset of its closing `>`.
@@ -65,9 +63,15 @@ fn open_tag(content: &str) -> Result<(Vec<Attr>, usize)> {
         attrs.push(Attr {
             name,
             value: vstart..vend,
-            end: vend + 1,
         });
         i = vend + 1;
+        if let [.., last] = attrs.as_slice() {
+            let dup = matches!(last.name.as_str(), "from" | "from-name" | "from-mode")
+                && attrs[..attrs.len() - 1].iter().any(|a| a.name == last.name);
+            if dup {
+                bail!("duplicate {} attribute", last.name);
+            }
+        }
     }
 }
 
@@ -110,6 +114,9 @@ pub fn parse(line: &str) -> Result<PeerLine> {
     let (attrs, _) = open_tag(content)?;
     let tag_from = attr(&attrs, "from").context("tag has no from")?;
     let tag_from = xml_unescape(&content[tag_from.value.clone()]);
+    if attr(&attrs, "from-name").is_none() {
+        bail!("tag has no from-name");
+    }
     if !tag_from.starts_with("uds:") || tag_from.len() == 4 {
         bail!("tag from is not a uds address");
     }
@@ -147,10 +154,8 @@ pub fn rewrite(p: &PeerLine, new_sock: &Path, new_name: &str) -> Result<String> 
     let esc_name = xml_escape(new_name);
     // Edits as (range, replacement), applied right to left.
     let mut edits: Vec<(Range<usize>, String)> = vec![(from.value.clone(), esc_from)];
-    match attr(&attrs, "from-name") {
-        Some(n) => edits.push((n.value.clone(), esc_name)),
-        None => edits.push((from.end..from.end, format!(" from-name=\"{esc_name}\""))),
-    }
+    let name = attr(&attrs, "from-name").context("tag has no from-name")?;
+    edits.push((name.value.clone(), esc_name));
     edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
     let mut out = content;
     for (r, s) in edits {
@@ -256,6 +261,34 @@ mod tests {
         ];
         for l in &bad {
             assert!(parse(l).is_err(), "should reject: {l}");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_from_name() {
+        let l = FIRST.replace(" from-name=\\\"spike-a\\\"", "");
+        assert!(!l.contains("from-name"));
+        assert!(parse(&l).is_err());
+        let mut p = parse(FIRST).unwrap();
+        p.value["message"]["content"] = Value::String(
+            "<cross-session-message from=\"uds:/tmp/cc-socks/73309.sock\" from-mode=\"bypass\">\nx\n</cross-session-message>".into(),
+        );
+        assert!(rewrite(&p, Path::new("/tmp/cc-socks/42.sock"), "n").is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_from_attributes() {
+        for (from, dup) in [
+            (
+                "from=\\\"uds:/tmp/cc-socks/73309.sock\\\"",
+                " from=\\\"uds:/tmp/cc-socks/1.sock\\\"",
+            ),
+            ("from-name=\\\"spike-a\\\"", " from-name=\\\"b\\\""),
+            ("from-mode=\\\"bypass\\\"", " from-mode=\\\"prompting\\\""),
+        ] {
+            let l = FIRST.replacen(from, &format!("{from}{dup}"), 1);
+            assert_ne!(l, FIRST);
+            assert!(parse(&l).is_err(), "should reject: {l}");
         }
     }
 
