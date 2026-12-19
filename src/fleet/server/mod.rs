@@ -529,6 +529,11 @@ impl FleetState {
         self.tunnels().len()
     }
 
+    /// Tunnels and attach streams whose machine has joined (spliced).
+    pub fn open_tunnel_count(&self) -> usize {
+        self.tunnels().open_count()
+    }
+
     fn bump(&self) {
         self.changed.send_modify(|v| *v += 1);
     }

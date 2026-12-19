@@ -578,7 +578,9 @@ esac
             use std::io::Write;
             use std::os::fd::AsFd;
             let mut f = std::fs::File::from(self.master.as_fd().try_clone_to_owned().unwrap());
-            f.write_all(bytes).unwrap();
+            if let Err(e) = f.write_all(bytes) {
+                panic!("typing at the helper: {e}; it printed: {:?}", self.output());
+            }
         }
 
         /// Resize its terminal, as the view's relay does.
@@ -709,19 +711,28 @@ esac
     async fn a_spare_handed_its_session_while_reconnecting_still_opens_it() {
         let mut r = rig(true).await;
         let mut h = helper(&r.f, &["--spare"], &[]).await;
-        crate::support::eventually("the spare is connected", || async {
-            r.f.auth.tunnel_count() == 1
+        // Joined by the agent, not only granted: a spare still waiting for its machine would
+        // be handed to the restarted agent below, which refuses it (and that ends a helper).
+        crate::support::eventually("the spare is joined by its machine", || async {
+            r.f.auth.open_tunnel_count() == 1
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
         // The agent comes back with attach off: its stream is gone and every grant refused,
-        // so the spare stays in its reconnect loop.
+        // so the spare stays in its reconnect loop. The helper is paused meanwhile: had it asked
+        // again before the server heard the new report, the agent itself would refuse the stream,
+        // which ends a helper at once (a refusal, not a lost link).
+        let pid = h.child.id() as libc::pid_t;
+        // SAFETY: plain kill of our own child.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
         r.agent.configure(|c| c.attach.enabled = false);
         r.agent.restart().await;
         crate::support::eventually("grants are refused", || async {
             grant(&r.f, &r.view, "laptop").await.0 == 409
         })
         .await;
+        // SAFETY: as above.
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        tokio::time::sleep(Duration::from_millis(500)).await;
         h.keys(format!("{SESSION}\n").as_bytes());
         tokio::time::sleep(Duration::from_millis(500)).await;
         r.agent.configure(|c| c.attach.enabled = true);

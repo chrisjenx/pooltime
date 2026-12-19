@@ -245,6 +245,14 @@ impl Tunnels {
         self.map.len()
     }
 
+    /// Those whose two halves are joined (spliced).
+    pub fn open_count(&self) -> usize {
+        self.map
+            .values()
+            .filter(|t| matches!(t.stage, Stage::Open))
+            .count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -569,6 +577,18 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn only_joined_pairs_count_as_open() {
+        let t0 = Instant::now();
+        let mut t = Tunnels::default();
+        let id = t.grant("phone", "laptop", PORT, t0).unwrap();
+        assert_eq!(t.open_count(), 0);
+        let _c = t.claim_view(&id, "phone", t0).unwrap();
+        assert_eq!((t.len(), t.open_count()), (1, 0));
+        let _tx = t.claim_agent(&id, "laptop").unwrap();
+        assert_eq!(t.open_count(), 1);
     }
 
     #[test]
