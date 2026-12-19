@@ -1,7 +1,7 @@
 //! Config sync and secrets through a real fleet server (TLS on a loopback port, in this process).
 
 use pooltime::fleet::proto::{
-    MachineReport, ProfileInfo, SecretsAnswer, SyncIndex, SyncPushAnswer,
+    MachineReport, ProfileInfo, SecretAdoptAnswer, SecretsAnswer, SyncIndex, SyncPushAnswer,
 };
 use pooltime::fleet::server::auth::Role;
 use pooltime::fleet::server::Settings;
@@ -224,4 +224,86 @@ async fn the_mcp_broker_proxy_needs_a_machine_token_but_no_protocol_header() {
     assert!(l.servers.is_empty());
     let r = f.req("GET", "/fleet/v1/mcp-broker", None, None).await;
     assert_eq!(r.status(), 401);
+}
+
+/// A machine the owner allowed publishes its own command-line sign-in (`pooltime agent
+/// credentials adopt`); every machine that takes secrets then gets it. Others may not.
+#[tokio::test]
+async fn an_allowed_machine_publishes_its_sign_ins_as_secrets() {
+    let f = start_in(|dir| Settings {
+        sync_dir: Some(dir.to_path_buf()),
+        ..Settings::default()
+    })
+    .await;
+    let lap = f.join(Role::Machine, "laptop").await;
+    let mini = f.join(Role::Machine, "mini").await;
+    let view = f.join(Role::View, "phone").await;
+    let path = "/fleet/v1/secrets/adopt";
+    let body = json!({"tool": "gh", "values": {"GH_TOKEN": "gho_one", "GITHUB_PERSONAL_ACCESS_TOKEN": "gho_one"}});
+    let store = f.auth.sync.as_ref().unwrap();
+
+    // Not allowed yet: refused, with what to run.
+    let r = f.req("POST", path, Some(&lap), Some(body.clone())).await;
+    assert_eq!(r.status(), 403);
+    let e: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        e["error"]
+            .as_str()
+            .unwrap()
+            .contains("pooltime server secret allow-adopt laptop"),
+        "{e}"
+    );
+    // Views never.
+    let r = f.req("POST", path, Some(&view), Some(body.clone())).await;
+    assert_eq!(r.status(), 403);
+
+    store.allow_secret_adopter("laptop", true, 1).unwrap();
+    // Names that would change what programs run are refused, as are odd values.
+    for bad in [
+        json!({"tool": "gh", "values": {"PATH": "/evil"}}),
+        json!({"tool": "gh", "values": {"ANTHROPIC_BASE_URL": "x"}}),
+        json!({"tool": "gh", "values": {"GH_TOKEN": "two words"}}),
+        json!({"tool": "gh", "values": {}}),
+        json!({"tool": "../x", "values": {"GH_TOKEN": "v"}}),
+    ] {
+        let r = f.req("POST", path, Some(&lap), Some(bad.clone())).await;
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+
+    let a: SecretAdoptAnswer = f
+        .req("POST", path, Some(&lap), Some(body.clone()))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a.changed, ["GH_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"]);
+    // The same again stores nothing.
+    let a: SecretAdoptAnswer = f
+        .req("POST", path, Some(&lap), Some(body.clone()))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(a.changed.is_empty());
+    assert_eq!(a.unchanged.len(), 2);
+
+    // Every machine that takes secrets gets it.
+    let s: SecretsAnswer = f
+        .req("GET", "/fleet/v1/secrets", Some(&mini), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s.secrets["GH_TOKEN"], "gho_one");
+    assert_eq!(s.secrets["GITHUB_PERSONAL_ACCESS_TOKEN"], "gho_one");
+    let rows = store.secret_names().unwrap();
+    assert!(rows
+        .iter()
+        .all(|r| r.adopted == Some(("laptop".into(), "gh".into()))));
+
+    // Taken back: refused again; what was published stays.
+    store.allow_secret_adopter("laptop", false, 2).unwrap();
+    let r = f.req("POST", path, Some(&lap), Some(body)).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(store.secrets_for("mini").unwrap()["GH_TOKEN"], "gho_one");
 }

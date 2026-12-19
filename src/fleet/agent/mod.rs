@@ -6,6 +6,7 @@ pub mod cleanup;
 pub mod clone;
 pub mod colors;
 pub mod config;
+pub mod credentials;
 pub mod doctor;
 pub mod files;
 pub mod images;

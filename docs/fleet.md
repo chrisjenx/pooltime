@@ -2362,6 +2362,7 @@ On the fleet server:
 
 ```sh
 gh auth token | pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN   # value from stdin, never an argument
+# (gh needs no copy by hand: the laptop publishes it, see Command-line sign-ins from the laptop)
 pooltime server secret set MY_TOKEN       # on a terminal: a hidden prompt
 pooltime server secret set DB_PASSWORD --machines mini-1,mini-2   # only those machines get it
 pooltime server secret list               # names, when each was set and for which machines
@@ -2388,6 +2389,71 @@ pooltime server secret rm MY_TOKEN
   wrote out of its settings when the server refuses its token.
 - Values live in the server's `sync.db` (mode 0600) and never appear in a log, report or CLI
   output.
+
+### Command-line sign-ins from the laptop
+
+Tools you are signed in to on the laptop (`gh`, and any other command-line tool you name) work
+in every session on every machine, with no sign-in there: the laptop's agent reads each tool's
+current credential and publishes it as secrets (above), which every machine that takes secrets
+puts in its Claude Code settings' `env`.
+
+```sh
+# On the fleet server, once: this machine may publish its sign-ins.
+pooltime server secret allow-adopt laptop
+# On the laptop:
+pooltime agent credentials list               # the tools, whether each is signed in here (never a value)
+pooltime agent credentials adopt --dry-run    # what would be published
+pooltime agent credentials adopt              # publish now (or name some: adopt gh)
+pooltime agent credentials adopt --auto on    # and every new sign-in, each minute (the agent does it)
+pooltime agent credentials adopt --auto off   # stop (what was published stays: secret rm NAME)
+```
+
+- **Built in:** `gh`. The agent runs `gh auth token` and publishes it as `GH_TOKEN` (read by `gh`,
+  and by git through `gh auth setup-git`) and `GITHUB_PERSONAL_ACCESS_TOKEN` (read by the github
+  MCP plugin). A machine's sessions then use your GitHub account; one with a `gh` login of its own
+  still prefers `GH_TOKEN` there.
+- **Any other tool** is a few lines of `~/.pooltime/fleet/agent.toml` on the laptop: a command that
+  prints the credential (one word on stdout, exit 0 when signed in) and the variables it goes
+  into. `unset` names more variables to take out of the command's environment (others the tool
+  would print instead of its own sign-in; `gh`'s are `GITHUB_TOKEN` and the enterprise ones). A
+  `[[credentials.tools]]` named like a built-in one replaces it, and `skip` leaves tools out:
+
+  ```toml
+  [credentials]
+  adopt = true
+  skip = []
+
+  [[credentials.tools]]
+  name = "mytool"
+  command = ["mytool", "auth", "print-token"]   # a full path, or found on PATH, in ~/.local/bin, /opt/homebrew/bin, /usr/local/bin
+  env = ["MYTOOL_TOKEN"]
+  unset = []                                    # optional
+  ```
+
+  Wrap a tool that prints more than the credential in `sh -c '…'`. The names follow the secret
+  rules above (no `PATH`, `ANTHROPIC_*` and the like), at most 16 per tool.
+- **A copy, not a move.** It suits credentials that stay valid while copied: an API key, a GitHub
+  OAuth token. A sign-in whose refresh token rotates would sign the copies out; MCP sign-ins move
+  to the broker instead ([below](#moving-this-machines-sign-ins-to-the-broker)).
+- **When it is sent.** Each pass runs every tool's command with the tool's own variables taken out
+  of its environment (so it reports its own sign-in). A tool that isn't installed, isn't signed
+  in, or prints anything but one word is skipped, and nothing on the server changes. A sign-in is
+  sent when it differs from the last one published from here, and again every 6 hours; the agent
+  keeps a digest of what it sent (never the value; keyed with a random key of this machine's) in
+  `~/.pooltime/fleet/credentials-adopted.json`. Signing in again on the laptop (a new token)
+  reaches every machine within about two minutes.
+- **Who may.** Only a machine the owner named with `pooltime server secret allow-adopt MACHINE`
+  (`--off` takes it back; `pooltime server revoke MACHINE` does too), so a stolen machine token
+  alone can't put values in every machine's settings. `pooltime server secret list` shows
+  `adopted from laptop (gh)`.
+- **The admin's choice wins.** A name set with `pooltime server secret set` (a fine-grained
+  `GITHUB_PERSONAL_ACCESS_TOKEN`, say) is never replaced by a published value: `adopt` says it was
+  left as set. To let the laptop's sign-in take it over, `pooltime server secret rm` it first and
+  run `pooltime agent credentials adopt`.
+- **Removing it.** Signing out on the laptop doesn't remove the published copy (a tool that can't
+  be read is skipped, never taken as signed out): `pooltime server secret rm GH_TOKEN` does, and
+  the laptop doesn't publish that same value again. A new sign-in there (a different token) is
+  published as usual.
 
 ### MCP servers that sign in (OAuth)
 

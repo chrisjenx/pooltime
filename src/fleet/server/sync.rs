@@ -64,6 +64,21 @@ pub struct SecretRow {
     pub updated_ms: u64,
     /// The machines it is handed to; empty: every machine.
     pub machines: Vec<String>,
+    /// Where it came from: `Some((machine, tool))` for a sign-in a machine's agent adopted
+    /// (`pooltime agent credentials adopt`), `None` for one an admin set.
+    pub adopted: Option<(String, String)>,
+}
+
+/// What [`SyncStore::adopt_secrets`] did with each name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdoptedSecrets {
+    /// Stored (new, or a different value).
+    pub changed: Vec<String>,
+    /// Already held this value from this machine and tool: nothing written.
+    pub unchanged: Vec<String>,
+    /// Left as the owner chose: set by an admin, or an adopted value an admin removed (until the
+    /// machine publishes a different one, a new sign-in).
+    pub kept: Vec<String>,
 }
 
 /// A profile's bundle in numbers, for `pooltime server sync`.
@@ -124,12 +139,32 @@ impl SyncStore {
                  value TEXT NOT NULL,
                  updated_ms INTEGER NOT NULL,
                  machines TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS secret_adopters (
+                 machine TEXT PRIMARY KEY,
+                 since_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS secret_withdrawn (
+                 name TEXT PRIMARY KEY,
+                 digest TEXT NOT NULL
              );",
         )?;
         // A store made before secrets could be limited to machines.
         let has_machines = conn.prepare("SELECT machines FROM secrets LIMIT 0").is_ok();
         if !has_machines {
             conn.execute_batch("ALTER TABLE secrets ADD COLUMN machines TEXT NOT NULL DEFAULT ''")?;
+        }
+        // A store made before machines could adopt sign-ins into secrets.
+        // Each column on its own, so a start stopped between the two still adds the second.
+        for col in ["source", "tool"] {
+            if conn
+                .prepare(&format!("SELECT {col} FROM secrets LIMIT 0"))
+                .is_err()
+            {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE secrets ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
+                ))?;
+            }
         }
         Ok(SyncStore {
             conn: Arc::new(Mutex::new(conn)),
@@ -688,33 +723,182 @@ impl SyncStore {
             machines.iter().all(|m| !m.is_empty() && !m.contains(',')),
             "a machine name is empty or has a comma"
         );
+        // An admin's value: no longer a machine's adopted sign-in.
         self.conn().execute(
-            "INSERT INTO secrets (name, value, updated_ms, machines) VALUES (?1, ?2, ?3, ?4)
+            "DELETE FROM secret_withdrawn WHERE name = ?1",
+            params![name],
+        )?;
+        self.conn().execute(
+            "INSERT INTO secrets (name, value, updated_ms, machines, source, tool)
+             VALUES (?1, ?2, ?3, ?4, '', '')
              ON CONFLICT (name) DO UPDATE SET value = excluded.value,
                                               updated_ms = excluded.updated_ms,
-                                              machines = excluded.machines",
+                                              machines = excluded.machines,
+                                              source = '', tool = ''",
             params![name, value, now_ms as i64, machines.join(",")],
         )?;
         Ok(())
     }
 
-    pub fn remove_secret(&self, name: &str) -> anyhow::Result<bool> {
+    /// Store the sign-in `machine`'s agent read from `tool` (`values`: env name to value), as
+    /// secrets every machine that takes secrets gets. A name holding this very value from this
+    /// machine and tool is left alone (its time unchanged); one an admin set, or an adopted value
+    /// an admin removed (until a different value comes, a new sign-in), is kept as the owner
+    /// chose. The caller checks the machine may ([`SyncStore::may_adopt_secrets`]).
+    pub fn adopt_secrets(
+        &self,
+        machine: &str,
+        tool: &str,
+        values: &std::collections::BTreeMap<String, String>,
+        now_ms: u64,
+    ) -> anyhow::Result<AdoptedSecrets> {
+        for (name, value) in values {
+            anyhow::ensure!(
+                rules::valid_secret_name(name),
+                "{name}: a secret name is an environment variable name (A-Z, 0-9, _), not the pool's own key or endpoint, and not one that changes what programs run"
+            );
+            anyhow::ensure!(!value.is_empty(), "{name}: the value is empty");
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut out = AdoptedSecrets::default();
+        for (name, value) in values {
+            let row: Option<(bool, String)> = tx
+                .query_row(
+                    "SELECT value = ?2 AND source = ?3 AND tool = ?4, source FROM secrets WHERE name = ?1",
+                    params![name, value, machine, tool],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((true, _)) => {
+                    out.unchanged.push(name.clone());
+                    continue;
+                }
+                // An admin's value: the owner's choice stands.
+                Some((false, source)) if source.is_empty() => {
+                    out.kept.push(name.clone());
+                    continue;
+                }
+                _ => {}
+            }
+            let withdrawn: Option<String> = tx
+                .query_row(
+                    "SELECT digest FROM secret_withdrawn WHERE name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(d) = withdrawn {
+                // Removed by an admin: not this same value again; a new sign-in is published.
+                if d == crate::fleet::sync::sha256_hex(value.as_bytes()) {
+                    out.kept.push(name.clone());
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM secret_withdrawn WHERE name = ?1",
+                    params![name],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO secrets (name, value, updated_ms, machines, source, tool)
+                 VALUES (?1, ?2, ?3, '', ?4, ?5)
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value,
+                                                  updated_ms = excluded.updated_ms,
+                                                  source = excluded.source,
+                                                  tool = excluded.tool",
+                params![name, value, now_ms as i64, machine, tool],
+            )?;
+            out.changed.push(name.clone());
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Let `machine` adopt sign-ins into the fleet's secrets
+    /// (`pooltime server secret allow-adopt`), or (`on` false) no longer.
+    pub fn allow_secret_adopter(
+        &self,
+        machine: &str,
+        on: bool,
+        now_ms: u64,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let n = if on {
+            conn.execute(
+                "INSERT OR IGNORE INTO secret_adopters (machine, since_ms) VALUES (?1, ?2)",
+                params![machine, now_ms as i64],
+            )?
+        } else {
+            conn.execute(
+                "DELETE FROM secret_adopters WHERE machine = ?1",
+                params![machine],
+            )?
+        };
+        Ok(n > 0)
+    }
+
+    pub fn may_adopt_secrets(&self, machine: &str) -> anyhow::Result<bool> {
         Ok(self
             .conn()
-            .execute("DELETE FROM secrets WHERE name = ?1", params![name])?
-            > 0)
+            .query_row(
+                "SELECT 1 FROM secret_adopters WHERE machine = ?1",
+                params![machine],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The machines allowed to adopt sign-ins into secrets.
+    pub fn secret_adopters(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT machine FROM secret_adopters ORDER BY machine")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Remove `name`. An adopted one is remembered as withdrawn, so the machine it came from
+    /// doesn't publish that same value again (a new sign-in there does).
+    pub fn remove_secret(&self, name: &str) -> anyhow::Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let adopted: Option<String> = tx
+            .query_row(
+                "SELECT value FROM secrets WHERE name = ?1 AND source != ''",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(v) = adopted {
+            tx.execute(
+                "INSERT INTO secret_withdrawn (name, digest) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET digest = excluded.digest",
+                params![name, crate::fleet::sync::sha256_hex(v.as_bytes())],
+            )?;
+        }
+        let n = tx.execute("DELETE FROM secrets WHERE name = ?1", params![name])?;
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     pub fn secret_names(&self) -> anyhow::Result<Vec<SecretRow>> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT name, updated_ms, machines FROM secrets ORDER BY name")?;
+        let mut stmt = conn.prepare(
+            "SELECT name, updated_ms, machines, source, tool FROM secrets ORDER BY name",
+        )?;
         let rows = stmt
             .query_map([], |r| {
+                let source: String = r.get(3)?;
                 Ok(SecretRow {
                     name: r.get(0)?,
                     updated_ms: r.get::<_, i64>(1)? as u64,
                     machines: split_machines(&r.get::<_, String>(2)?),
+                    adopted: (!source.is_empty())
+                        .then(|| Ok::<_, rusqlite::Error>((source, r.get(4)?)))
+                        .transpose()?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -975,6 +1159,7 @@ mod tests {
                 name: "GH_TOKEN".into(),
                 updated_ms: 5,
                 machines: vec![],
+                adopted: None,
             }]
         );
         assert_eq!(s.secrets_for("any").unwrap()["GH_TOKEN"], "value-1");
@@ -993,6 +1178,52 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn an_admin_value_or_removal_wins_over_an_adopted_sign_in_until_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let vals =
+            |v: &str| std::collections::BTreeMap::from([("GH_TOKEN".to_owned(), v.to_owned())]);
+        assert!(!s.may_adopt_secrets("laptop").unwrap());
+        assert!(s.allow_secret_adopter("laptop", true, 1).unwrap());
+        assert!(s.may_adopt_secrets("laptop").unwrap());
+        assert_eq!(s.secret_adopters().unwrap(), ["laptop"]);
+
+        let a = s.adopt_secrets("laptop", "gh", &vals("new"), 3).unwrap();
+        assert_eq!(a.changed, ["GH_TOKEN"]);
+        let row = &s.secret_names().unwrap()[0];
+        assert!(row.machines.is_empty());
+        assert_eq!(row.adopted, Some(("laptop".into(), "gh".into())));
+        assert_eq!(row.updated_ms, 3);
+        // The same value again: nothing written, its time kept.
+        let a = s.adopt_secrets("laptop", "gh", &vals("new"), 4).unwrap();
+        assert_eq!(a.unchanged, ["GH_TOKEN"]);
+        assert_eq!(s.secret_names().unwrap()[0].updated_ms, 3);
+        // An admin's value is no longer an adopted one, and a machine doesn't replace it.
+        s.set_secret("GH_TOKEN", "admin", &[], 5).unwrap();
+        assert_eq!(s.secret_names().unwrap()[0].adopted, None);
+        let a = s.adopt_secrets("laptop", "gh", &vals("newer"), 6).unwrap();
+        assert_eq!(a.kept, ["GH_TOKEN"]);
+        assert_eq!(s.secrets_for("mini").unwrap()["GH_TOKEN"], "admin");
+        // Removed by an admin: the same value isn't published again; a new sign-in is.
+        s.remove_secret("GH_TOKEN").unwrap();
+        let a = s.adopt_secrets("laptop", "gh", &vals("newer"), 7).unwrap();
+        assert_eq!(a.changed, ["GH_TOKEN"]);
+        assert!(s.remove_secret("GH_TOKEN").unwrap());
+        let a = s.adopt_secrets("laptop", "gh", &vals("newer"), 8).unwrap();
+        assert_eq!(a.kept, ["GH_TOKEN"]);
+        assert!(!s.secrets_for("mini").unwrap().contains_key("GH_TOKEN"));
+        let a = s
+            .adopt_secrets("laptop", "gh", &vals("signed-in-again"), 9)
+            .unwrap();
+        assert_eq!(a.changed, ["GH_TOKEN"]);
+        // A bad name is refused as a whole.
+        let bad = std::collections::BTreeMap::from([("PATH".to_owned(), "x".to_owned())]);
+        assert!(s.adopt_secrets("laptop", "gh", &bad, 6).is_err());
+        assert!(s.allow_secret_adopter("laptop", false, 7).unwrap());
+        assert!(!s.may_adopt_secrets("laptop").unwrap());
     }
 
     #[test]

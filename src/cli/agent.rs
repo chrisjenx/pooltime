@@ -141,6 +141,11 @@ pub enum AgentCmd {
     /// (by default every machine but a `light` one, the laptop that signs in itself).
     #[command(subcommand)]
     Mcp(AgentMcpCmd),
+    /// Command-line sign-ins made on this machine (gh, and the tools `[[credentials.tools]]` in
+    /// agent.toml names) published to every fleet machine as secrets, so those tools work in
+    /// every session with no sign-in there. For the machine you sign in on (the seed).
+    #[command(subcommand)]
+    Credentials(AgentCredentialsCmd),
     /// The stand-in process of one remote Claude Code session (spawned by the agent, which
     /// speaks JSON lines to it on stdin/stdout; see `fleet::peers::standin`).
     #[command(hide = true)]
@@ -526,6 +531,26 @@ fn parse_repo(s: &str) -> Result<(String, String), String> {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum AgentCredentialsCmd {
+    /// The tools whose sign-ins this machine can publish: their command, the variables each
+    /// goes into, whether it is signed in here and when it was last published (never a value).
+    List,
+    /// Publish the tools' current sign-ins now (the fleet server must allow this machine:
+    /// `pooltime server secret allow-adopt MACHINE` there).
+    Adopt {
+        /// The tools to publish; with none, every one signed in here.
+        tools: Vec<String>,
+        /// Only show what would be published.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also publish new sign-ins every minute (`on`), or stop (`off`; what was published
+        /// stays until `pooltime server secret rm`).
+        #[arg(long, value_parser = ["on", "off"])]
+        auto: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum AgentMcpCmd {
     /// Sign the fleet server in again to NAME, an MCP server it already brokers, at the same
     /// URL (e.g. after `needs_login`): prints a link to open on any device (a phone works).
@@ -700,6 +725,109 @@ fn default_profile_id(cfg: &AgentConfig) -> anyhow::Result<String> {
             .id
             .clone(),
     )
+}
+
+/// `pooltime agent credentials …`.
+async fn agent_credentials(dir: &std::path::Path, cmd: AgentCredentialsCmd) -> anyhow::Result<i32> {
+    use agent::credentials::{self as creds, Reader};
+    let mut cfg = AgentConfig::load(dir)?;
+    let home = crate::config::home_dir().unwrap_or_default();
+    let reader = creds::CommandReader::new(&home);
+    match cmd {
+        AgentCredentialsCmd::List => {
+            let published = creds::published(dir);
+            for t in creds::tools(&cfg.credentials) {
+                println!(
+                    "{}: `{}` -> {}",
+                    t.name,
+                    t.command.join(" "),
+                    t.env.join(", ")
+                );
+                if let Some(why) = creds::invalid(&t) {
+                    println!("  can't be used: {why}");
+                    continue;
+                }
+                match reader.read(&t).await {
+                    Ok(_) => println!("  signed in here"),
+                    Err(why) => println!("  {why}"),
+                }
+                if let Some((at, _)) = published.get(&t.name) {
+                    println!("  last published {}", crate::cli::server::when(*at));
+                }
+            }
+            for s in &cfg.credentials.skip {
+                println!("{s}: skipped (agent.toml [credentials] skip)");
+            }
+            println!(
+                "{}",
+                if cfg.credentials.adopt {
+                    "new sign-ins are published every minute (the agent does it)"
+                } else {
+                    "published only when you run pooltime agent credentials adopt (--auto on: every minute)"
+                }
+            );
+            Ok(0)
+        }
+        AgentCredentialsCmd::Adopt {
+            tools,
+            dry_run,
+            auto,
+        } => {
+            if let Some(a) = &auto {
+                cfg.credentials.adopt = a == "on";
+                cfg.save(dir)?;
+                println!(
+                    "{}",
+                    if cfg.credentials.adopt {
+                        "sign-ins made here are published to the fleet every minute (the agent does it)"
+                    } else {
+                        "sign-ins made here are no longer published (what was published stays: pooltime server secret rm NAME on the fleet server)"
+                    }
+                );
+                // Turning it on also publishes what is there now; off publishes nothing.
+                if !cfg.credentials.adopt && tools.is_empty() && !dry_run {
+                    return Ok(0);
+                }
+            }
+            let mut all = creds::tools(&cfg.credentials);
+            if !tools.is_empty() {
+                if let Some(unknown) = tools.iter().find(|n| !all.iter().any(|t| &t.name == *n)) {
+                    anyhow::bail!(
+                        "{unknown}: no such tool (pooltime agent credentials list; others go in agent.toml [[credentials.tools]])"
+                    );
+                }
+                all.retain(|t| tools.contains(&t.name));
+            }
+            let sender = creds::HttpSender { cfg: &cfg };
+            let r = creds::run(&creds::Pass {
+                tools: all,
+                state_dir: dir,
+                reader: &reader,
+                sender: &sender,
+                now_ms: crate::util::now_ms(),
+                dry_run,
+                force: true,
+            })
+            .await;
+            for l in creds::describe(&r) {
+                println!("{l}");
+            }
+            if r.iter()
+                .any(|(_, o)| matches!(o, creds::Outcome::Published { .. }))
+            {
+                println!("machines that take secrets put them in their Claude Code settings within a minute");
+            }
+            Ok(
+                if r.iter().any(|(_, o)| {
+                    matches!(o, creds::Outcome::Failed(_) | creds::Outcome::Invalid(_))
+                }) {
+                    1
+                } else {
+                    0
+                },
+            )
+        }
+    }
 }
 
 async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i32> {
@@ -1334,6 +1462,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         }
         AgentCmd::Peer { .. } => unreachable!("answered above"),
         AgentCmd::Mcp(cmd) => agent_mcp(&dir, cmd).await,
+        AgentCmd::Credentials(cmd) => agent_credentials(&dir, cmd).await,
         AgentCmd::Trust { repos, all } => {
             let cfg = AgentConfig::load(&dir)?;
             let names: Vec<String> = if all {
