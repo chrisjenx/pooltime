@@ -22,7 +22,7 @@ use crate::fleet::attach::host::MAX_ATTACHES;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, ACTION_FILE_MAX,
-    PROTOCOL_VERSION, VERSION_HEADER,
+    APP_FILE_MAX, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -2264,6 +2264,31 @@ async fn run_command(
             let home = crate::config::home_dir();
             action_receive(link, &places, home.as_deref(), &r).await
         }
+        Command::ActionSend { action_id, path } => {
+            let places = session_places(cfg, profiles).await;
+            let home = crate::config::home_dir();
+            action_send(link, action_id, path, &places, home.as_deref()).await
+        }
+        Command::ShowApp {
+            action_id,
+            upload_id,
+            size,
+            sha256,
+        } => {
+            let sdk = super::android::sdk_dir(
+                std::env::var_os("ANDROID_HOME").as_deref(),
+                std::env::var_os("ANDROID_SDK_ROOT").as_deref(),
+                crate::config::home_dir().as_deref(),
+            );
+            let show = ShowRequest {
+                action_id: action_id.clone(),
+                upload_id: upload_id.clone(),
+                size: *size,
+                sha256: sha256.clone(),
+            };
+            let timing = super::android::Timing::default();
+            show_app(cfg, link, sdk, &show, &timing).await
+        }
         command @ (Command::MoveStart { .. }
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
@@ -2459,45 +2484,21 @@ async fn action_fetch(
     path: &str,
     home: Option<&Path>,
 ) -> anyhow::Result<CommandResult> {
-    use std::os::unix::fs::OpenOptionsExt;
     if !super::moves::record::valid_id(action_id) {
         bail!("not an action id");
     }
     let (cfg, path, home) = (cfg.clone(), path.to_owned(), home.map(Path::to_path_buf));
     let served = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, String), String> {
         let real = super::actions::served_file(&cfg, &path, home.as_deref())?;
-        // Never through a link swapped in since, and never blocking on a FIFO swapped in.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&real)
-            .map_err(|e| {
-                if e.raw_os_error() == Some(libc::ELOOP) {
-                    format!("not shared: {path} is a link")
-                } else {
-                    format!("no such file: {path}")
-                }
-            })?;
-        // What was opened is checked again: the policy's look was a moment ago.
-        let meta = file
-            .metadata()
-            .map_err(|_| format!("no such file: {path}"))?;
-        if !meta.is_file() {
-            return Err(format!("not shared: {path} is not a regular file"));
-        }
-        if meta.len() > ACTION_FILE_MAX {
-            return Err(format!(
+        let too_big = |len: u64| {
+            format!(
                 "too big: {path} is {} MiB; the limit is {} MiB",
-                meta.len().div_ceil(1 << 20),
+                len.div_ceil(1 << 20),
                 ACTION_FILE_MAX >> 20
-            ));
-        }
-        let name = [path.as_str(), &real.to_string_lossy()]
-            .into_iter()
-            .map(super::actions::sanitize_name)
-            .find(|n| !n.is_empty())
-            .unwrap_or_else(|| "file".into());
-        Ok((file, name))
+            )
+        };
+        let file = open_checked(&real, &path, "not shared", ACTION_FILE_MAX, too_big)?;
+        Ok((file, upload_name(&path, &real, "file")))
     })
     .await?;
     let (file, name) = match served {
@@ -2526,6 +2527,208 @@ async fn action_fetch(
         }),
         ..Default::default()
     })
+}
+
+/// The file at `real` (what the policy resolved `path` to), opened for an upload: never through
+/// a link swapped in since (`<refused>: … is a link`), never blocking on a FIFO swapped in, and
+/// checked again once open (the policy's look was a moment ago) to be a regular file of at most
+/// `max` bytes (`too_big` saying why not).
+fn open_checked(
+    real: &Path,
+    path: &str,
+    refused: &str,
+    max: u64,
+    too_big: impl FnOnce(u64) -> String,
+) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(real)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                format!("{refused}: {path} is a link")
+            } else {
+                format!("no such file: {path}")
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("no such file: {path}"))?;
+    if !meta.is_file() {
+        return Err(format!("{refused}: {path} is not a regular file"));
+    }
+    if meta.len() > max {
+        return Err(too_big(meta.len()));
+    }
+    Ok(file)
+}
+
+/// The plain name an uploaded file goes by: `path`'s, else `real`'s, else `fallback`.
+fn upload_name(path: &str, real: &Path, fallback: &str) -> String {
+    [path, &real.to_string_lossy()]
+        .into_iter()
+        .map(super::actions::sanitize_name)
+        .find(|n| !n.is_empty())
+        .unwrap_or_else(|| fallback.into())
+}
+
+/// Send the app at `path` for show-app `action_id` (a session here showing it in another
+/// machine's emulator): check it with [`super::actions::sent_app`] against `places`, open what
+/// that resolved without following a link, upload it to `/fleet/v1/actions/{action_id}/upload`,
+/// and answer the upload. A refusal (`not sent:`, `too big:`, `no such file:`) is the answer's
+/// error, and nothing is uploaded.
+async fn action_send(
+    link: &Link,
+    action_id: &str,
+    path: &str,
+    places: &[PathBuf],
+    home: Option<&Path>,
+) -> anyhow::Result<CommandResult> {
+    if !super::moves::record::valid_id(action_id) {
+        bail!("not an action id");
+    }
+    let (path, places, home) = (
+        path.to_owned(),
+        places.to_vec(),
+        home.map(Path::to_path_buf),
+    );
+    let sent = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, String), String> {
+        let real = super::actions::sent_app(&path, &places, home.as_deref())?;
+        let too_big = |len: u64| super::actions::too_big_app(&path, len);
+        let file = open_checked(&real, &path, "not sent", APP_FILE_MAX, too_big)?;
+        Ok((file, upload_name(&path, &real, "app.apk")))
+    })
+    .await?;
+    let (file, name) = match sent {
+        Ok(v) => v,
+        Err(refused) => return Ok(CommandResult::err(refused)),
+    };
+    let start = format!("/fleet/v1/actions/{action_id}/upload");
+    let finish = |id: &str| format!("/fleet/v1/actions/{action_id}/upload/{id}/finish");
+    let up = super::moves::transfer::upload_file(
+        link,
+        &start,
+        finish,
+        &name,
+        "application/vnd.android.package-archive",
+        file,
+        &mut |_, _| {},
+    )
+    .await?;
+    Ok(CommandResult {
+        ok: true,
+        action_file: Some(crate::fleet::proto::ActionFile {
+            upload_id: up.upload_id,
+            name,
+            size: up.size,
+            sha256: up.sha256,
+        }),
+        ..Default::default()
+    })
+}
+
+/// An app another machine sent to be shown here ([`Command::ShowApp`]).
+#[derive(Clone)]
+struct ShowRequest {
+    action_id: String,
+    upload_id: String,
+    size: u64,
+    sha256: String,
+}
+
+/// The folder in the agent's state folder an app being shown is fetched into.
+const SHOW_APP_DIR: &str = "show-app";
+
+/// Fetch app `r` into the agent's state folder (named `<action id>.apk`, never by the sender),
+/// install it into an Android emulator from SDK folder `sdk` (starting one when none runs) and
+/// launch it ([`super::android::show`]); answer what it did. One at a time; the app's file is
+/// deleted whatever happens. A refusal is the answer's error.
+async fn show_app(
+    cfg: &AgentConfig,
+    link: &Link,
+    sdk: Option<PathBuf>,
+    r: &ShowRequest,
+    timing: &super::android::Timing,
+) -> anyhow::Result<CommandResult> {
+    if !cfg.actions.show_apps {
+        return Ok(CommandResult::err(
+            "not allowed: this machine doesn't show apps ([actions] show_apps = false)",
+        ));
+    }
+    if !super::moves::record::valid_id(&r.action_id)
+        || !super::moves::record::valid_id(&r.upload_id)
+    {
+        bail!("not an action or upload id");
+    }
+    if r.size > APP_FILE_MAX {
+        return Ok(CommandResult::err(format!(
+            "too big: the app is over {} MiB",
+            APP_FILE_MAX >> 20
+        )));
+    }
+    let Some(turn) = super::android::Showing::take() else {
+        return Ok(CommandResult::err(
+            "busy: this machine is installing another app; try again in a minute",
+        ));
+    };
+    let Some(dir) = sdk else {
+        return Ok(CommandResult::err(
+            "no Android SDK on this machine (looked at $ANDROID_HOME, $ANDROID_SDK_ROOT and ~/Library/Android/sdk); install Android Studio there",
+        ));
+    };
+    let sdk = match super::android::Sdk::find(&dir) {
+        Ok(s) => s,
+        Err(e) => return Ok(CommandResult::err(e)),
+    };
+    let folder = state_dir(cfg);
+    let (f, size) = (folder.clone(), r.size);
+    let mut incoming = tokio::task::spawn_blocking(move || {
+        // Whatever an earlier show left (a crash): one runs at a time, so none is in use.
+        clear_plain_files(&f.join(SHOW_APP_DIR));
+        super::uploads::Incoming::begin_in(&f, SHOW_APP_DIR, size, SystemTime::now())
+    })
+    .await??;
+    super::moves::transfer::fetch_content(
+        link,
+        &r.upload_id,
+        r.size,
+        &mut incoming,
+        &mut |_, _| {},
+    )
+    .await?;
+    let (name, sha) = (format!("{}.apk", r.action_id), r.sha256.clone());
+    let rel = tokio::task::spawn_blocking(move || incoming.finish(&name, &sha)).await??;
+    let apk = folder.join(rel);
+    let (avd, t) = (cfg.actions.android_avd.clone(), *timing);
+    let shown = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        let shown = super::android::show(&sdk, &apk, avd.trim(), &t);
+        let _ = std::fs::remove_file(&apk);
+        shown
+    })
+    .await?;
+    Ok(match shown {
+        Ok(outcome) => CommandResult {
+            ok: true,
+            show_app: Some(outcome),
+            ..Default::default()
+        },
+        Err(e) => CommandResult::err(e),
+    })
+}
+
+/// Delete the plain files directly in `dir` (never following a link, `dir` included; folders
+/// are left).
+fn clear_plain_files(dir: &Path) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// A file another machine uploaded for a fetch from here ([`Command::ActionReceive`]).
@@ -3183,7 +3386,10 @@ async fn handle(
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
-        Command::ActionFetch { .. } | Command::ActionReceive { .. } => {
+        Command::ActionFetch { .. }
+        | Command::ActionReceive { .. }
+        | Command::ActionSend { .. }
+        | Command::ShowApp { .. } => {
             bail!("file actions are run in run_command")
         }
         Command::Peers { .. } | Command::PeerDeliver { .. } => {
@@ -3243,6 +3449,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::OpenAttach { .. }
         | Command::ActionFetch { .. }
         | Command::ActionReceive { .. }
+        | Command::ActionSend { .. }
+        | Command::ShowApp { .. }
         | Command::Unsupported => None,
     }
 }
@@ -3281,6 +3489,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::OpenAttach { .. }
         | Command::ActionFetch { .. }
         | Command::ActionReceive { .. }
+        | Command::ActionSend { .. }
+        | Command::ShowApp { .. }
         | Command::Unsupported => None,
     }
 }
@@ -3303,6 +3513,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::FetchUpload { .. }
             | Command::ActionFetch { .. }
             | Command::ActionReceive { .. }
+            | Command::ActionSend { .. }
+            | Command::ShowApp { .. }
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
             | Command::Unsupported
@@ -3333,6 +3545,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::FetchUpload { .. } => "fetch_upload",
         Command::ActionFetch { .. } => "action_fetch",
         Command::ActionReceive { .. } => "action_receive",
+        Command::ActionSend { .. } => "action_send",
+        Command::ShowApp { .. } => "show_app",
         Command::MoveStart { .. } => "move_start",
         Command::MoveUnpack { .. } => "move_unpack",
         Command::MoveGo { .. } => "move_go",
@@ -3364,9 +3578,10 @@ fn target_of(command: &Command) -> &str {
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::FetchUpload { upload_id, .. } => upload_id,
-        Command::ActionFetch { action_id, .. } | Command::ActionReceive { action_id, .. } => {
-            action_id
-        }
+        Command::ActionFetch { action_id, .. }
+        | Command::ActionReceive { action_id, .. }
+        | Command::ActionSend { action_id, .. }
+        | Command::ShowApp { action_id, .. } => action_id,
         Command::MoveStart { session_id, .. } | Command::MoveUnpack { session_id, .. } => {
             session_id
         }
@@ -3911,6 +4126,148 @@ esac
                 .await
                 .unwrap();
             assert!(!r.ok);
+        }
+
+        #[tokio::test]
+        async fn an_action_send_uploads_an_apk_in_a_session_place_only() {
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let h = home();
+            let app = h.home.join("git/app");
+            let places = vec![app.clone()];
+            let notes = app.join("notes.txt");
+            std::fs::write(&notes, "x").unwrap();
+            let outside = h.home.join("Downloads/a.apk");
+            std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+            std::fs::write(&outside, "x").unwrap();
+            for p in [&notes, &outside] {
+                let r = action_send(&link, "a1", &p.to_string_lossy(), &places, Some(&h.home))
+                    .await
+                    .unwrap();
+                let e = r.error.unwrap_or_default();
+                assert!(e.starts_with("not sent:"), "{e}");
+            }
+            assert!(fake.lock().unwrap().hits.is_empty());
+            let data = b"PK fake apk bytes";
+            let apk = app.join("build/app-debug.apk");
+            std::fs::create_dir_all(apk.parent().unwrap()).unwrap();
+            std::fs::write(&apk, data).unwrap();
+            let r = action_send(&link, "a1", &apk.to_string_lossy(), &places, Some(&h.home))
+                .await
+                .unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            let got = r.action_file.unwrap();
+            assert_eq!(got.name, "app-debug.apk");
+            assert_eq!(got.sha256, sha(data));
+            let f = fake.lock().unwrap();
+            assert_eq!(f.content, data);
+            assert_eq!(f.hits.last().map(String::as_str), Some("finish a1 u1"));
+        }
+
+        /// `h`'s config with its state folder in its home.
+        fn with_state(h: &mut Home) -> PathBuf {
+            let state = h.home.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            h.cfg.cert = state.join("agent.pem");
+            state
+        }
+
+        fn quick() -> crate::fleet::agent::android::Timing {
+            crate::fleet::agent::android::Timing {
+                boot: Duration::from_secs(10),
+                poll: Duration::from_millis(50),
+                call: Duration::from_secs(10),
+                install: Duration::from_secs(10),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_show_app_fetches_installs_launches_and_deletes_the_app() {
+            let _turn = crate::fleet::agent::android::fake::SHOW_TESTS.lock().await;
+            let fake = Shared::default();
+            let data = b"PK fake apk".to_vec();
+            fake.lock().unwrap().content = data.clone();
+            let link = serve(fake.clone()).await;
+            let mut h = home();
+            h.cfg.actions.show_apps = true;
+            let state = with_state(&mut h);
+            // Left by an earlier show that crashed.
+            std::fs::create_dir_all(state.join(SHOW_APP_DIR)).unwrap();
+            std::fs::write(state.join(SHOW_APP_DIR).join("old.apk"), "x").unwrap();
+            let sdk = crate::fleet::agent::android::fake::FakeSdk::new();
+            sdk.set("running", "");
+            let req = ShowRequest {
+                action_id: "a1234567890abcdef".into(),
+                upload_id: "u1".into(),
+                size: data.len() as u64,
+                sha256: sha(&data),
+            };
+            let r = show_app(&h.cfg, &link, Some(sdk.root()), &req, &quick())
+                .await
+                .unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            let out = r.show_app.unwrap();
+            assert_eq!(out.package, "com.example.app");
+            assert!(!out.started_emulator);
+            // Installed under the action's name, never the sender's; then deleted.
+            let apk = state.join(SHOW_APP_DIR).join("a1234567890abcdef.apk");
+            let installed = format!("adb -s emulator-5554 install -r {}", apk.display());
+            assert!(sdk.log().contains(&installed), "{:?}", sdk.log());
+            let left: Vec<_> = std::fs::read_dir(state.join(SHOW_APP_DIR))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            // A wrong hash: nothing is installed.
+            let bad = ShowRequest {
+                sha256: "00".repeat(32),
+                ..req
+            };
+            let before = sdk.log().len();
+            assert!(show_app(&h.cfg, &link, Some(sdk.root()), &bad, &quick())
+                .await
+                .is_err());
+            assert_eq!(sdk.log().len(), before);
+        }
+
+        #[tokio::test]
+        async fn a_show_app_is_refused_when_off_busy_or_without_an_sdk() {
+            let _turn = crate::fleet::agent::android::fake::SHOW_TESTS.lock().await;
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let mut h = home();
+            with_state(&mut h);
+            let req = ShowRequest {
+                action_id: "a1234567890abcdef".into(),
+                upload_id: "u1".into(),
+                size: 3,
+                sha256: "ab".repeat(32),
+            };
+            let sdk = crate::fleet::agent::android::fake::FakeSdk::new();
+            let t = quick();
+            let refused = |r: CommandResult, want: &str| {
+                let e = r.error.unwrap_or_default();
+                assert!(!r.ok && e.contains(want), "{want}: {e}");
+            };
+            h.cfg.actions.show_apps = false;
+            let r = show_app(&h.cfg, &link, Some(sdk.root()), &req, &t);
+            refused(r.await.unwrap(), "show_apps = false");
+            h.cfg.actions.show_apps = true;
+            let r = show_app(&h.cfg, &link, None, &req, &t);
+            refused(r.await.unwrap(), "no Android SDK on this machine");
+            let big = ShowRequest {
+                size: APP_FILE_MAX + 1,
+                ..req.clone()
+            };
+            let r = show_app(&h.cfg, &link, Some(sdk.root()), &big, &t);
+            refused(r.await.unwrap(), "too big:");
+            let held = crate::fleet::agent::android::Showing::take().unwrap();
+            let r = show_app(&h.cfg, &link, Some(sdk.root()), &req, &t);
+            refused(r.await.unwrap(), "busy:");
+            drop(held);
+            // Nothing was fetched.
+            assert!(fake.lock().unwrap().hits.is_empty());
         }
     }
 

@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod adopt;
+pub mod android;
 pub mod cleanup;
 pub mod clone;
 pub mod colors;
