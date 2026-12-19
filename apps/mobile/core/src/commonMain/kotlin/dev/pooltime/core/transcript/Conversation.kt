@@ -16,7 +16,8 @@ sealed interface Item {
     /**
      * [uuid]: the prompt's transcript row (what a rewind names); empty when the row had none.
      * [queued]: sent while Claude was working and handed to it mid-turn. [pending]: sent from this
-     * device and not in the transcript yet (see [unseenReplies]).
+     * device and not in the transcript yet (see [unseenReplies]). [person]: a person's prompt, not
+     * words the harness wrote in the user's turn.
      */
     data class UserText(
         override val key: String,
@@ -26,6 +27,7 @@ sealed interface Item {
         val uuid: String = "",
         val queued: Boolean = false,
         val pending: Boolean = false,
+        val person: Boolean = true,
     ) : Item
     data class AssistantText(override val key: String, val text: String, val truncated: Boolean) : Item
     data class Thinking(override val key: String, val text: String) : Item
@@ -199,6 +201,7 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
             return@forEachIndexed
         }
         val images = e.blocks.count { it.type == Block.IMAGE }
+        val person = e.role == "user" && authorOf(e) != Author.Harness
         var imagesShown = false
         e.blocks.forEachIndexed { i, b ->
             val key = "$base:$i"
@@ -212,7 +215,7 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
                                 is UserPart.Plain -> if (p.text.isNotBlank()) {
                                     imagesShown = true
                                     // A queued message is no rewind point (Claude Code's own list has only turns).
-                                    out += Item.UserText(pk, p.text.trim(), images, e.at, if (e.queued) "" else e.uuid, queued = e.queued)
+                                    out += Item.UserText(pk, p.text.trim(), images, e.at, if (e.queued) "" else e.uuid, queued = e.queued, person = person)
                                 }
                                 is UserPart.TaskNotice -> if (p.taskId == null && p.toolUseId == null) {
                                     // Not about any one task (a goal check-in): a note, not work.
@@ -241,7 +244,7 @@ fun buildItems(entries: List<TranscriptEntry>): List<Item> {
                 Block.TOOL_USE -> out += Item.Tool(key, calls[b.id] ?: ToolCall(b.id, b.name, (b.input as? JsonObject) ?: JsonObject(emptyMap()), null, b.truncated, e.at))
             }
         }
-        if (images > 0 && !imagesShown && e.role == "user") out += Item.UserText("$base:img", "", images, e.at, if (e.queued) "" else e.uuid, queued = e.queued)
+        if (images > 0 && !imagesShown && e.role == "user") out += Item.UserText("$base:img", "", images, e.at, if (e.queued) "" else e.uuid, queued = e.queued, person = person)
     }
     return out
 }
