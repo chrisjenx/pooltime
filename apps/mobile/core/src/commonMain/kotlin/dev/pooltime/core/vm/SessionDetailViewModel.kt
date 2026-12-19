@@ -63,6 +63,10 @@ import dev.pooltime.core.transcript.pendingItems
 import dev.pooltime.core.transcript.pendingReply
 import dev.pooltime.core.transcript.unseenReplies
 import dev.pooltime.core.sessions.needsInput
+import dev.pooltime.core.sessions.OfflineMark
+import dev.pooltime.core.sessions.offlineMark
+import dev.pooltime.core.sessions.offlineMessage
+import dev.pooltime.core.net.machineOffline
 import dev.pooltime.core.sessions.stateGroup
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.proto.SessionState
@@ -144,6 +148,11 @@ data class SessionDetailUi(
     val moveChoices: List<MoveChoice> = emptyList(),
     /** Why it can't be moved now (shown on the greyed-out action); null when it can. */
     val moveBlocked: String? = null,
+    /**
+     * Set while the session is listed offline (its machine went away, or is back and has not
+     * listed it again yet): nothing can be sent to it. Null once it is live again.
+     */
+    val offline: OfflineMark? = null,
 )
 
 /** The transcript as rows, rebuilt off the main thread and conflated while batches stream in. */
@@ -260,7 +269,9 @@ class SessionDetailViewModel(
         .flowOn(compute)
 
     val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, answered, repo.state, pending) { t, b, done, sessions, sent ->
-        val session = follower.peek(sessions.snapshot?.sessions)
+        // Offline: what it was doing is not known now, so nothing runs and no card or chip is offered.
+        val offline = offlineMark(sessions.snapshot, follower.id) != null
+        val session = follower.peek(sessions.snapshot?.let(::listed))?.takeUnless { offline }
         val items = b.items
         val working = session?.let(::runningTurn) == true && !t.cached
         // Replies sent from here show at once, after the conversation, until the transcript has them.
@@ -274,7 +285,7 @@ class SessionDetailViewModel(
         val waiting = pendingItems(unseen)
         // A pending question holds Claude Code's turn, but its job file often still says
         // "working" (not "blocked"), so a running session counts too; a finished one does not.
-        val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: true
+        val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: !offline
         // Choices in plain text: only once the turn ended (the session waits, idles or is done).
         val idle = session?.let { stateGroup(it) != Group.Working } ?: false
         // A cached copy may be behind: no cards or chips from it until the server answers.
@@ -313,9 +324,37 @@ class SessionDetailViewModel(
         .conflate()
         .stateIn(viewModelScope, SharingStarted.Eagerly, TranscriptUi())
 
-    /** Follow the live transcript while the screen is visible. */
-    fun startTranscript() = transcriptRepo.start()
-    fun stopTranscript() = transcriptRepo.stop()
+    /** The screen is visible: the transcript follows then, unless the session's machine is offline. */
+    @kotlin.concurrent.Volatile
+    private var visible = false
+
+    /** Whether the session was listed offline at the last snapshot looked at. */
+    @kotlin.concurrent.Volatile
+    private var offlineNow = false
+
+    /** Follow the live transcript while the screen is visible (only the device's copy while offline). */
+    fun startTranscript() {
+        visible = true
+        if (offlineNow) transcriptRepo.showCache() else transcriptRepo.start()
+    }
+
+    fun stopTranscript() {
+        visible = false
+        transcriptRepo.stop()
+    }
+
+    /** The session went offline or came back: stop following, or follow again by itself. */
+    private fun onOffline(offline: Boolean) {
+        if (offline == offlineNow) return
+        offlineNow = offline
+        if (!visible) return
+        if (offline) {
+            transcriptRepo.stop()
+            transcriptRepo.showCache()
+        } else {
+            transcriptRepo.start()
+        }
+    }
     fun loadOlder() { viewModelScope.launch { transcriptRepo.loadOlder() } }
     fun retryOlder() { viewModelScope.launch { transcriptRepo.retryOlder() } }
     fun loadSubagent(agentId: String) { viewModelScope.launch { transcriptRepo.loadSubagent(agentId) } }
@@ -414,9 +453,11 @@ class SessionDetailViewModel(
     private val liveUploads: StateFlow<Map<Int, dev.pooltime.core.upload.UploadUi>> = uploads?.of(sessionId)?.live ?: MutableStateFlow(emptyMap())
 
     val ui: StateFlow<SessionDetailUi> = combine(repo.state, local, recheck, liveUploads) { s, l, _, live ->
-        val found = follower.find(s.snapshot?.sessions, nowMs())
+        // Offline rows count as found: the same id goes live again once its machine is back.
+        val found = follower.find(s.snapshot?.let(::listed), nowMs())
         found.recheckInMs?.let(::recheckAfter)
         transcriptRepo.retarget(follower.id)
+        val offline = found.session?.let { offlineMark(s.snapshot, it) }
         // Missing but not gone yet: still shown as last seen (its new id may come next snapshot).
         val session = found.session ?: follower.last.takeUnless { found.gone }
         val machine = session?.let { ss -> s.snapshot?.machines?.firstOrNull { it.name == ss.machine } }
@@ -428,12 +469,13 @@ class SessionDetailViewModel(
             machine = machine,
             gone = found.gone,
             link = s.link,
-            canUpload = canUpload(machine, s.snapshot),
-            tunnels = session != null && loopbackSupported && tunnelsAvailable(s.snapshot, session.machine),
-            anyPort = session != null && loopbackSupported && anyPortAllowed(s.snapshot, session.machine),
-            canMove = session != null && canMove(s.snapshot),
+            canUpload = offline == null && canUpload(machine, s.snapshot),
+            tunnels = offline == null && session != null && loopbackSupported && tunnelsAvailable(s.snapshot, session.machine),
+            anyPort = offline == null && session != null && loopbackSupported && anyPortAllowed(s.snapshot, session.machine),
+            canMove = offline == null && session != null && canMove(s.snapshot),
             moveChoices = if (session != null && s.snapshot != null) moveChoices(s.snapshot, session) else emptyList(),
             moveBlocked = if (session != null && s.snapshot != null) moveBlocked(s.snapshot, session) else null,
+            offline = offline,
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 
@@ -576,8 +618,16 @@ class SessionDetailViewModel(
         saveDraft()
     }
 
+    /** The offline banner's words when the session is listed offline now; null when it is live. */
+    private fun offlineNote(): String? = offlineMark(repo.state.value.snapshot, currentId)?.let { offlineMessage(it, nowMs()) }
+
     private fun act(done: String?, after: (() -> Unit)? = null, failed: (() -> Unit)? = null, block: suspend () -> Unit) {
         if (local.value.busy) return
+        // Nothing reaches a session whose machine is offline: say so (the draft stays) instead of sending.
+        offlineNote()?.let {
+            _messages.tryEmit(it)
+            return
+        }
         local.update { it.copy(busy = true) }
         viewModelScope.launch {
             try {
@@ -590,8 +640,16 @@ class SessionDetailViewModel(
                 failed?.invoke()
                 // Missing from the fleet (not gone yet, its new id may come): say so, not the
                 // server's "unknown session".
-                val missing = repo.state.value.snapshot != null && follower.peek(repo.state.value.snapshot?.sessions) == null
-                _messages.tryEmit(if (missing) GONE_MESSAGE else e.message ?: "failed")
+                val snap = repo.state.value.snapshot
+                val missing = snap != null && follower.peek(listed(snap)) == null
+                _messages.tryEmit(
+                    when {
+                        // It went offline meanwhile: the banner's words, not the server's.
+                        e.machineOffline() -> offlineNote() ?: e.message ?: "failed"
+                        missing -> GONE_MESSAGE
+                        else -> e.message ?: "failed"
+                    },
+                )
             } finally {
                 local.update { it.copy(busy = false) }
             }
@@ -734,6 +792,8 @@ class SessionDetailViewModel(
         }
         rewind.composer = rewound
         viewModelScope.launch { ui.map { it.session?.machine }.distinctUntilChanged().collect { m -> if (m != null) rewind.machine = m } }
+        // Offline: the transcript is not followed; back live: followed again (if on screen), by itself.
+        viewModelScope.launch { ui.map { it.offline != null }.distinctUntilChanged().collect(::onOffline) }
     }
 
     /** A menu offering a rewind opened: learn (or refresh) whether the machine can. */
@@ -752,6 +812,10 @@ class SessionDetailViewModel(
 /** [reply] with [choice] put in: the choice alone in an empty reply, else on a new line after it. */
 /** How long an attachment whose tag left the reply is kept, so pasting the tag back brings it back. */
 const val REMOVED_GRACE_MS = 2 * 60_000L
+
+/** Every session the fleet lists: live, then those of offline machines (never both). */
+private fun listed(snap: dev.pooltime.core.proto.Snapshot): List<FleetSession> =
+    if (snap.offlineSessions.isEmpty()) snap.sessions else snap.sessions + snap.offlineSessions
 
 /** What a command that failed while its session was missing from the fleet says. */
 const val GONE_MESSAGE = "This session is no longer in the fleet: it was removed or its machine went offline."

@@ -191,6 +191,7 @@ mod tests {
             sessions: vec![FleetSession {
                 machine: "mini-1".into(),
                 info,
+                offline_since: None,
                 placement: None,
             }],
             ..Default::default()

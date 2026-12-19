@@ -280,6 +280,7 @@ mod tests {
                 state,
                 ..SessionInfo::default()
             },
+            offline_since: None,
             placement: None,
         }
     }

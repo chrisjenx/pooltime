@@ -83,6 +83,7 @@ fn session(machine: &str, n: u32, name: &str, cwd: &str, state: SessionState) ->
             ..SessionInfo::default()
         },
         placement: None,
+        offline_since: None,
     }
 }
 
@@ -367,6 +368,14 @@ fn snapshot() -> Snapshot {
         ..Activity::default()
     });
 
+    let mut offline = session(
+        "mini-2",
+        40,
+        "watch the release channel",
+        "/Users/me/src/tools",
+        SessionState::Working,
+    );
+    offline.offline_since = Some(T - 30 * MIN);
     Snapshot {
         machines: vec![mini1, mini2],
         sessions: vec![
@@ -376,6 +385,8 @@ fn snapshot() -> Snapshot {
         // As an older server sends it: the fixture predates server capabilities.
         server_capabilities: vec![],
         assistant: None,
+        // A session of a machine that went offline: listed, not live, until it is back.
+        offline_sessions: vec![offline],
     }
 }
 

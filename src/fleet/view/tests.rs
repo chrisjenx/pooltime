@@ -62,6 +62,7 @@ fn sess(machine: &str, name: &str, state: SessionState, ago_s: u64, text: &str) 
             detail,
             ..Default::default()
         },
+        offline_since: None,
         placement: None,
     }
 }
@@ -794,6 +795,7 @@ fn profiled_fleet() -> Snapshot {
         },
     ];
     Snapshot {
+        offline_sessions: Vec::new(),
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
         assistant: None,
@@ -3967,4 +3969,34 @@ fn ctrl_g_on_moving_session_offers_abort() {
     a.set_snapshot(snap);
     ctrl_g(&mut a);
     assert_eq!(a.move_pick.as_ref().unwrap().choices[0].label, "@remote");
+}
+
+#[test]
+fn a_session_of_an_offline_machine_shows_under_offline_with_its_machine_and_since_when() {
+    let mut snap = fleet();
+    let mut gone = sess("mini-04", "slack watcher", SessionState::Working, 3600, "");
+    gone.offline_since = Some(NOW - 2 * 3600 * 1000);
+    snap.offline_sessions = vec![gone];
+    let mut a = App::new(None);
+    a.set_snapshot(snap);
+    let text = screen(&a, 120, 30);
+    let offline = text.find("Offline").expect("an Offline group");
+    let row = text.find("slack watcher").expect("its row");
+    assert!(offline < row, "{text}");
+    assert!(text.contains("mini-04 offline for 2h"), "{text}");
+    // The header counts only live sessions.
+    assert!(text.contains("2 working"), "{text}");
+}
+
+#[test]
+fn nothing_is_sent_to_a_session_whose_machine_is_offline() {
+    let mut s = sess("mini-04", "slack watcher", SessionState::Working, 60, "");
+    assert!(matches!(
+        super::refuse_offline(super::app::Action::Stop(s.clone())),
+        Ok(super::app::Action::Stop(_))
+    ));
+    s.offline_since = Some(NOW);
+    let why = super::refuse_offline(super::app::Action::Stop(s.clone())).unwrap_err();
+    assert!(why.starts_with("mini-04 is offline"), "{why}");
+    assert!(super::refuse_offline(super::app::Action::Reply(s, "hi".into(), vec![])).is_err());
 }

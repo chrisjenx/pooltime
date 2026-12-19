@@ -203,6 +203,11 @@ data class FleetSession(
     val moving: Moving? = null,
     /** The machine it was moved here from, once a move finished. */
     @SerialName("moved_from") val movedFrom: String? = null,
+    /**
+     * Set on rows of [Snapshot.offlineSessions] only: Unix ms its machine was last heard from.
+     * Null for live sessions and from older servers.
+     */
+    @SerialName("offline_since") val offlineSince: Long? = null,
 )
 
 /** Where a move of a session between machines is (`proto::MoveStep`). */
@@ -410,6 +415,12 @@ data class Snapshot(
     val sessions: List<FleetSession> = emptyList(),
     /** What the server itself can do ([ServerCapability]); empty from older servers. */
     @SerialName("server_capabilities") val serverCapabilities: List<String> = emptyList(),
+    /**
+     * Sessions of machines that went offline (or are back but have not listed them again yet),
+     * kept for a while: never also in [sessions], and nothing can be sent to them. The same id
+     * moves to [sessions] once its machine lists it again. Empty from older servers.
+     */
+    @SerialName("offline_sessions") val offlineSessions: List<FleetSession> = emptyList(),
 )
 
 /** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */

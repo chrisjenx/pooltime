@@ -82,9 +82,9 @@ pub(super) async fn request(
     let rec = {
         let now = Instant::now();
         let mut reg = state.registry();
-        let row = reg.session(&session_id, now).ok_or_else(|| {
-            ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
-        })?;
+        let row = reg
+            .session(&session_id, now)
+            .ok_or_else(|| super::no_holder(&reg, &session_id, now))?;
         let from = row.machine;
         let session = row.info;
         let source = reg

@@ -18,6 +18,8 @@ use crate::fleet::proto::{capability, server_capability, FleetSession, SessionIn
 use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
+/// How long a session of an offline machine is waited for before the view gives up opening it.
+pub const WAIT_OPEN_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long a first ctrl+x (or Esc on typed text) waits for the second.
 const CONFIRM_WINDOW: Duration = Duration::from_millis(1500);
 /// How long a new session to open waits to be listed when its answer did not carry its row
@@ -186,6 +188,16 @@ pub struct Status {
     pub text: String,
     pub error: bool,
     at: Instant,
+}
+
+/// [`App::wait_to_open`]'s wait.
+struct WaitOpen {
+    id: String,
+    machine: String,
+    name: String,
+    since: Instant,
+    /// What the status line shows while waiting.
+    status: Status,
 }
 
 /// A new session the fleet does not list yet.
@@ -409,6 +421,10 @@ pub struct App {
     /// When a ctrl+c on an empty prompt asked for a second one to quit.
     quit_armed: Option<Instant>,
     pending_attach: Option<Awaited>,
+    /// A session opened while its machine was offline: opened once a snapshot lists it live
+    /// again, unless Esc, opening something else, or [`WAIT_OPEN_FOR`] stops the wait. Its
+    /// status shows meanwhile.
+    waiting_open: Option<WaitOpen>,
     /// New sessions shown (and selectable) before the fleet lists them.
     starting: Vec<Starting>,
     /// Sessions a start took by name ([`Starting::likely`]), so no later start takes them too.
@@ -475,6 +491,7 @@ impl App {
             esc_armed: None,
             quit_armed: None,
             pending_attach: None,
+            waiting_open: None,
             starting: Vec::new(),
             taken_by_name: HashMap::new(),
             ref_prefix: format!("v{:08x}", rand::random::<u32>()),
@@ -710,6 +727,10 @@ impl App {
                 job_id: s.info.job_id.clone(),
             });
         self.snap = snap;
+        // Sessions of offline machines are listed with the rest, under Offline: their rows keep
+        // `offline_since`, which every action checks.
+        let offline = std::mem::take(&mut self.snap.offline_sessions);
+        self.snap.sessions.extend(offline);
         if self.mode == ViewMode::Assistant && !self.assistant_on() {
             // The server turned the assistant off: the mode goes with it.
             self.mode = ViewMode::State;
@@ -868,6 +889,7 @@ impl App {
         self.status
             .as_ref()
             .filter(|s| within(Some(s.at), now, STATUS_SHOWN))
+            .or(self.waiting_open.as_ref().map(|w| &w.status))
     }
 
     /// Sessions a first ctrl+x armed for removal.
@@ -1080,7 +1102,63 @@ impl App {
         }
     }
 
+    /// Open `s`, whose machine is offline, once a snapshot lists it live again (Esc stops
+    /// waiting).
+    pub fn wait_to_open(&mut self, s: &FleetSession, now: Instant) {
+        let status = Status {
+            text: format!(
+                "{} is offline: {} opens once it is back · esc stops waiting",
+                s.machine, s.info.name
+            ),
+            error: false,
+            at: now,
+        };
+        self.status = Some(status.clone());
+        self.waiting_open = Some(WaitOpen {
+            id: s.info.session_id.clone(),
+            machine: s.machine.clone(),
+            name: s.info.name.clone(),
+            since: now,
+            status,
+        });
+    }
+
+    /// Stop waiting for an offline session when `action` opens something else.
+    fn opened_other(&mut self, action: &Action) {
+        let other = match action {
+            Action::Attach(s) => s.offline_since.is_none(),
+            Action::Dispatch { .. } => true,
+            _ => false,
+        };
+        if other {
+            self.waiting_open = None;
+        }
+    }
+
     pub fn take_pending_attach(&mut self, now: Instant) -> Option<FleetSession> {
+        if let Some(w) = self
+            .waiting_open
+            .take_if(|w| now.saturating_duration_since(w.since) >= WAIT_OPEN_FOR)
+        {
+            self.set_status(
+                format!("{} is still offline: gave up opening {}", w.machine, w.name),
+                true,
+                now,
+            );
+        }
+        if let Some(id) = self.waiting_open.as_ref().map(|w| w.id.clone()) {
+            match self.snap.sessions.iter().find(|s| s.info.session_id == id) {
+                Some(s) if s.offline_since.is_none() => {
+                    self.waiting_open = None;
+                    return Some(s.clone());
+                }
+                Some(_) => {}
+                None => {
+                    self.waiting_open = None;
+                    self.set_status("that session is gone from its machine", true, now);
+                }
+            }
+        }
         let want = self.pending_attach.as_ref()?;
         let found = want.listed(&self.snap).cloned();
         if found.is_none() && want.expired(now) {
@@ -1288,6 +1366,12 @@ impl App {
     /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        let action = self.mouse(kind, at, now);
+        self.opened_other(&action);
+        action
+    }
+
+    fn mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
         match kind {
             MouseEventKind::Moved => {
                 self.hover = match at {
@@ -1331,6 +1415,12 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let action = self.key(key, now);
+        self.opened_other(&action);
+        action
+    }
+
+    fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
         if self.swallowing(&key, now) {
             return Action::None;
         }
@@ -1887,7 +1977,9 @@ impl App {
     /// Esc closes what is open; typed text needs a second Esc to clear (ctrl+y restores it);
     /// with nothing left it quits.
     fn escape(&mut self, second: bool, now: Instant) -> Action {
-        if self.help {
+        if self.waiting_open.take().is_some() {
+            self.set_status("stopped waiting for it", false, now);
+        } else if self.help {
             self.help = false;
         } else if self.finding {
             self.finding = false;
@@ -1928,6 +2020,10 @@ impl App {
             return Action::None;
         }
         match self.selected_session().cloned() {
+            Some(s) if s.offline_since.is_some() => {
+                self.wait_to_open(&s, now);
+                Action::None
+            }
             Some(s) => {
                 self.peek = false;
                 self.reply.clear();
@@ -2236,6 +2332,7 @@ impl App {
                 created_at: Some(now_ms()),
                 ..Default::default()
             },
+            offline_since: None,
             placement: None,
         };
         self.snap.sessions.push(row.clone());
@@ -2772,6 +2869,7 @@ mod tests {
                 started_at: Some(started),
                 ..Default::default()
             },
+            offline_since: None,
             placement: None,
         }
     }
@@ -2791,6 +2889,123 @@ mod tests {
             ..Default::default()
         });
         a
+    }
+
+    /// `app()` with machine `b` offline and its session `9` listed offline.
+    fn with_offline(b_online: bool) -> (App, Snapshot) {
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.machines[1].online = b_online;
+        let mut off = sess("9", "watcher", SessionState::Working, 4);
+        off.machine = "b".into();
+        off.offline_since = Some(1_000);
+        snap.offline_sessions = vec![off];
+        a.set_snapshot(snap.clone());
+        (a, snap)
+    }
+
+    #[test]
+    fn an_offline_session_is_listed_under_offline_and_not_counted() {
+        let (a, _) = with_offline(false);
+        let row = a
+            .snap
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == "9")
+            .expect("listed");
+        assert_eq!(super::super::model::row_group(row), Group::Offline);
+        assert_eq!(super::super::model::counts(&a.snap).working, 2);
+        let note = super::super::model::offline_note(row, &a.snap, 61_000).unwrap();
+        assert!(note.starts_with("b offline for"), "{note}");
+        let (a, _) = with_offline(true);
+        let row = a
+            .snap
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == "9")
+            .unwrap();
+        let note = super::super::model::offline_note(row, &a.snap, 61_000).unwrap();
+        assert!(note.contains("reconnecting"), "{note}");
+    }
+
+    #[test]
+    fn opening_an_offline_session_waits_and_opens_it_once_it_is_live() {
+        let (mut a, mut snap) = with_offline(false);
+        let now = Instant::now();
+        a.select(&RowId::session("9"));
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        assert!(a.take_pending_attach(now).is_none(), "still offline");
+        // Back: the session is live again under the same id.
+        snap.machines[1].online = true;
+        let mut live = snap.offline_sessions.pop().unwrap();
+        live.offline_since = None;
+        snap.sessions.push(live);
+        a.set_snapshot(snap);
+        let opened = a.take_pending_attach(now).expect("opened once live");
+        assert_eq!(opened.info.session_id, "9");
+        assert!(a.take_pending_attach(now).is_none(), "once");
+    }
+
+    #[test]
+    fn esc_stops_waiting_for_an_offline_session() {
+        let (mut a, mut snap) = with_offline(false);
+        let now = Instant::now();
+        a.select(&RowId::session("9"));
+        a.handle_key(key(KeyCode::Enter), now);
+        a.handle_key(key(KeyCode::Esc), now);
+        let mut live = snap.offline_sessions.pop().unwrap();
+        live.offline_since = None;
+        snap.sessions.push(live);
+        a.set_snapshot(snap);
+        assert!(a.take_pending_attach(now).is_none());
+    }
+
+    /// `snap` with offline session `9` live again on machine `b`.
+    fn back_online(mut snap: Snapshot) -> Snapshot {
+        snap.machines[1].online = true;
+        let mut live = snap.offline_sessions.pop().unwrap();
+        live.offline_since = None;
+        snap.sessions.push(live);
+        snap
+    }
+
+    #[test]
+    fn opening_another_session_stops_waiting_for_an_offline_one() {
+        let (mut a, snap) = with_offline(false);
+        let now = Instant::now();
+        a.select(&RowId::session("9"));
+        a.handle_key(key(KeyCode::Enter), now);
+        a.select(&RowId::session("1"));
+        assert!(matches!(
+            a.handle_key(key(KeyCode::Enter), now),
+            Action::Attach(s) if s.info.session_id == "1"
+        ));
+        a.set_snapshot(back_online(snap));
+        assert!(
+            a.take_pending_attach(now).is_none(),
+            "not opened out of the blue later"
+        );
+    }
+
+    #[test]
+    fn waiting_for_an_offline_session_stays_shown_and_gives_up_after_a_while() {
+        let (mut a, snap) = with_offline(false);
+        let now = Instant::now();
+        a.select(&RowId::session("9"));
+        a.handle_key(key(KeyCode::Enter), now);
+        let later = now + STATUS_SHOWN * 3;
+        assert!(a.take_pending_attach(later).is_none());
+        let shown = a.status_now(later).expect("still shown").text.clone();
+        assert!(shown.contains("esc stops waiting"), "{shown}");
+        let past = now + WAIT_OPEN_FOR + Duration::from_secs(1);
+        assert!(a.take_pending_attach(past).is_none());
+        let why = a.status_now(past).expect("says so").text.clone();
+        assert!(
+            why.contains("still offline") && why.contains("gave up"),
+            "{why}"
+        );
+        a.set_snapshot(back_online(snap));
+        assert!(a.take_pending_attach(past).is_none());
     }
 
     fn type_text(a: &mut App, text: &str, now: Instant) {

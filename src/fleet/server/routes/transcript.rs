@@ -60,7 +60,10 @@ fn holder(state: &Shared, session_id: &str) -> Result<(String, String), ApiError
             };
             (s.machine, dir)
         })
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session"))
+        .ok_or_else(|| {
+            let now = std::time::Instant::now();
+            super::no_holder(&state.registry(), session_id, now)
+        })
 }
 
 fn ok_result(result: CommandResult) -> Result<CommandResult, ApiError> {

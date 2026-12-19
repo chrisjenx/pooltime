@@ -2364,6 +2364,7 @@ mod tests {
                         state: SessionState::Working,
                         ..Default::default()
                     },
+                    offline_since: None,
                     placement: None,
                 })
                 .collect(),

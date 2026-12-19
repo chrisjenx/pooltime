@@ -405,6 +405,13 @@ fn ui_loop(
         }
 
         let mut attach = app.take_pending_attach(now);
+        let action = match refuse_offline(action) {
+            Ok(a) => a,
+            Err(why) => {
+                app.set_status(why, true, now);
+                Action::None
+            }
+        };
         match action {
             Action::None => {}
             Action::Quit => {
@@ -422,6 +429,7 @@ fn ui_loop(
                 }
                 return Ok((app.place, app.assistant.seen.then(now_ms)));
             }
+            Action::Attach(s) if s.offline_since.is_some() => app.wait_to_open(&s, now),
             Action::Attach(s) => attach = Some(s),
             Action::Dispatch {
                 repo,
@@ -684,6 +692,28 @@ fn ui_loop(
     }
 }
 
+/// `action`, unless it would act on a session whose machine is offline: then why it can't.
+fn refuse_offline(action: Action) -> Result<Action, String> {
+    let offline = |s: &&FleetSession| s.offline_since.is_some();
+    let row = match &action {
+        Action::Stop(s)
+        | Action::Pin(s, _)
+        | Action::Rename(s, _)
+        | Action::MovePin(s, _)
+        | Action::Reply(s, _, _) => Some(s).filter(offline),
+        Action::Move { session, .. } | Action::AbortMove { session, .. } => {
+            Some(session).filter(offline)
+        }
+        Action::Remove(all) => all.iter().find(offline),
+        Action::Reorder(all) => all.iter().map(|(s, _)| s).find(offline),
+        _ => None,
+    };
+    match row.and_then(model::offline_refusal) {
+        Some(why) => Err(why),
+        None => Ok(action),
+    }
+}
+
 /// Send one reorder; its answer comes back as [`Msg::Placed`].
 fn send_place(
     rt: &tokio::runtime::Handle,
@@ -751,6 +781,7 @@ fn started_msg(
                 .map(|info| FleetSession {
                     machine: m.to_owned(),
                     info,
+                    offline_since: None,
                     placement: placement.clone(),
                 }),
             job_id,

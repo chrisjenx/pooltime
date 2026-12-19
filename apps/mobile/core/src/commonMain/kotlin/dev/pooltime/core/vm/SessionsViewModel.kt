@@ -19,6 +19,11 @@ import dev.pooltime.core.sessions.Section
 import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.counts
 import dev.pooltime.core.sessions.freeze
+import dev.pooltime.core.sessions.OfflineMark
+import dev.pooltime.core.sessions.offlineMarks
+import dev.pooltime.core.sessions.offlineMark
+import dev.pooltime.core.sessions.offlineMessage
+import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.sessions.sections
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -61,6 +66,8 @@ data class SessionsUi(
     val showSwitcher: Boolean = false,
     /** Rows carry a profile tag: All, with more than one profile. */
     val tagRows: Boolean = false,
+    /** The offline rows' marks (machine, since when, or reconnecting), by session id. */
+    val offline: Map<String, OfflineMark> = emptyMap(),
 )
 
 private data class ListPrefs(
@@ -90,7 +97,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
         val all = s.snapshot
         val profiles = all?.let(::profileCounts).orEmpty()
         val filter = effectiveFilter(chosen, profiles)
-        val snap = all?.let { it.copy(sessions = it.sessions.filter(filter::matches)) }
+        val snap = all?.let { it.copy(sessions = it.sessions.filter(filter::matches), offlineSessions = it.offlineSessions.filter(filter::matches)) }
         val fresh = snap?.let { sections(it, Filter.parse(p.query), p.mode) }.orEmpty()
         // Rows never move under the finger: frozen, the shown layout stays and only row data updates.
         // A change the user made (grouping, search, profile) always applies at once.
@@ -116,6 +123,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             filter = filter,
             showSwitcher = showsSwitcher(profiles),
             tagRows = filter == ProfileFilter.All && showsSwitcher(profiles),
+            offline = offlineMarks(snap),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
 
@@ -201,11 +209,25 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
         }
     }
 
-    fun togglePin(s: FleetSession) = act(if (s.pinned) "Unpinned ${s.name}" else "Pinned ${s.name}") { repo.pin(s.sessionId, !s.pinned) }
-    fun stop(s: FleetSession) = act("Stopped ${s.name}") { repo.stopSession(s.sessionId) }
+    /** Nothing goes to a session whose machine is offline: say so instead of the server's error. */
+    private fun refused(s: FleetSession): Boolean {
+        val m = offlineMark(repo.state.value.snapshot, s) ?: return false
+        _messages.tryEmit(offlineMessage(m, nowMs()))
+        return true
+    }
+
+    fun togglePin(s: FleetSession) {
+        if (!refused(s)) act(if (s.pinned) "Unpinned ${s.name}" else "Pinned ${s.name}") { repo.pin(s.sessionId, !s.pinned) }
+    }
+
+    fun stop(s: FleetSession) {
+        if (!refused(s)) act("Stopped ${s.name}") { repo.stopSession(s.sessionId) }
+    }
 
     /** The row goes at once (the repository applies it); it comes back if the server refuses. */
-    fun remove(s: FleetSession) = act("Removed ${s.name}") { repo.removeSession(s.sessionId) }
+    fun remove(s: FleetSession) {
+        if (!refused(s)) act("Removed ${s.name}") { repo.removeSession(s.sessionId) }
+    }
 
     companion object {
         const val THAW_MS = 1_500L

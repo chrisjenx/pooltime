@@ -81,9 +81,10 @@ pub(super) async fn create(
     )?;
     let machine = {
         let reg = state.registry();
-        let machine = reg.holder(&session_id, Instant::now()).ok_or_else(|| {
-            ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
-        })?;
+        let now = Instant::now();
+        let machine = reg
+            .holder(&session_id, now)
+            .ok_or_else(|| super::no_holder(&reg, &session_id, now))?;
         if !reg.has_capability(&machine, capability::UPLOADS) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,

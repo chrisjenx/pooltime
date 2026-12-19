@@ -676,6 +676,7 @@ mod tests {
                 name: name.into(),
                 ..Default::default()
             },
+            offline_since: None,
             placement: None,
         };
         let snap = Snapshot {
