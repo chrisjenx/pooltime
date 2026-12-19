@@ -1,6 +1,7 @@
 //! The fleet server: JSON over HTTPS under `/fleet/v1`, an in-memory registry of what the agents
 //! report, and the TLS accept loop.
 
+pub mod actions;
 pub mod assistant;
 pub mod auth;
 pub mod mcp;
@@ -47,6 +48,10 @@ pub struct Settings {
     /// How long a dispatch, stop or remove waits for the agent's result. A reply's own limit on
     /// the agent (`fleet::claude::actions::REPLY_DEADLINE`) is kept under the default.
     pub command_wait: Duration,
+    /// How long `fleet_fetch` waits for its action before answering that it is in progress.
+    pub action_wait: Duration,
+    /// How long the target of a `fleet_fetch` has to hash and upload the file.
+    pub action_fetch_wait: Duration,
     /// The pool's inference URL as machines reach it: when set, a joining machine also gets its
     /// own proxy key (the daemon's `[fleet] inference_url`).
     pub inference_url: Option<String>,
@@ -209,6 +214,12 @@ fn load_known(dir: &Path) -> Option<registry::Known> {
         .ok()
 }
 
+/// Default [`Settings::action_wait`].
+pub const ACTION_WAIT: Duration = Duration::from_secs(45);
+
+/// Default [`Settings::action_fetch_wait`].
+pub const ACTION_FETCH_WAIT: Duration = Duration::from_secs(5 * 60);
+
 /// Default [`Settings::sse_keepalive`].
 pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
@@ -217,6 +228,8 @@ impl Default for Settings {
         Settings {
             stale_after: Duration::from_secs(15),
             command_wait: Duration::from_secs(60),
+            action_wait: ACTION_WAIT,
+            action_fetch_wait: ACTION_FETCH_WAIT,
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),
@@ -281,6 +294,8 @@ pub struct FleetState {
     pub remote_update: remote_update::RemoteUpdate,
     /// Sessions being moved between machines ([`moves`]).
     moves: Mutex<moves::MoveStore>,
+    /// Cross-machine actions sessions asked for ([`actions`]), in memory only.
+    pub actions: actions::Actions,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -424,6 +439,7 @@ impl FleetState {
             mcp,
             peer_sends: Mutex::default(),
             fleet_starts: Mutex::default(),
+            actions: actions::Actions::default(),
         })
     }
 

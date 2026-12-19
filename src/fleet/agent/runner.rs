@@ -21,8 +21,8 @@ use super::report::{self, Identity, Sent};
 use crate::fleet::attach::host::MAX_ATTACHES;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
-    VERSION_HEADER,
+    Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, ACTION_FILE_MAX,
+    PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -710,17 +710,7 @@ async fn file_scope(
                     .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
                     .collect();
             }
-            folders = sessions
-                .iter()
-                .filter(|s| {
-                    matches!(
-                        s.state,
-                        crate::fleet::proto::SessionState::Working
-                            | crate::fleet::proto::SessionState::Blocked
-                    )
-                })
-                .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
-                .collect();
+            folders = running_folders(&sessions);
         }
         Err(e) => tracing::warn!(profile = %p.id, "claude agents failed: {e:#}"),
     }
@@ -2210,6 +2200,29 @@ async fn run_command(
             };
             fetch_upload(cfg, profiles, link, session_id, &up).await
         }
+        Command::ActionFetch { action_id, path } => {
+            let home = crate::config::home_dir();
+            action_fetch(cfg, link, action_id, path, home.as_deref()).await
+        }
+        Command::ActionReceive {
+            action_id: _,
+            upload_id,
+            name,
+            size,
+            sha256,
+            to,
+        } => {
+            let places = session_places(cfg, profiles).await;
+            let r = Receive {
+                upload_id: upload_id.clone(),
+                name: name.clone(),
+                size: *size,
+                sha256: sha256.clone(),
+                to: to.clone(),
+            };
+            let home = crate::config::home_dir();
+            action_receive(link, &places, home.as_deref(), &r).await
+        }
         command @ (Command::MoveStart { .. }
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
@@ -2386,6 +2399,211 @@ async fn fetch_upload(
         path: Some(rel),
         ..Default::default()
     })
+}
+
+/// Serve `path` for action `action_id` (a session on another machine fetching it): check it with
+/// [`super::actions::served_file`], open what that resolved without following a link, upload it
+/// to `/fleet/v1/actions/{action_id}/upload`, and answer the upload. A refusal (`not shared:`,
+/// `too big:`, `no such file:`) is the answer's error, and nothing is uploaded.
+async fn action_fetch(
+    cfg: &AgentConfig,
+    link: &Link,
+    action_id: &str,
+    path: &str,
+    home: Option<&Path>,
+) -> anyhow::Result<CommandResult> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !super::moves::record::valid_id(action_id) {
+        bail!("not an action id");
+    }
+    let (cfg, path, home) = (cfg.clone(), path.to_owned(), home.map(Path::to_path_buf));
+    let served = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, String), String> {
+        let real = super::actions::served_file(&cfg, &path, home.as_deref())?;
+        // Never through a link swapped in since, and never blocking on a FIFO swapped in.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&real)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    format!("not shared: {path} is a link")
+                } else {
+                    format!("no such file: {path}")
+                }
+            })?;
+        // What was opened is checked again: the policy's look was a moment ago.
+        let meta = file
+            .metadata()
+            .map_err(|_| format!("no such file: {path}"))?;
+        if !meta.is_file() {
+            return Err(format!("not shared: {path} is not a regular file"));
+        }
+        if meta.len() > ACTION_FILE_MAX {
+            return Err(format!(
+                "too big: {path} is {} MiB; the limit is {} MiB",
+                meta.len().div_ceil(1 << 20),
+                ACTION_FILE_MAX >> 20
+            ));
+        }
+        let name = [path.as_str(), &real.to_string_lossy()]
+            .into_iter()
+            .map(super::actions::sanitize_name)
+            .find(|n| !n.is_empty())
+            .unwrap_or_else(|| "file".into());
+        Ok((file, name))
+    })
+    .await?;
+    let (file, name) = match served {
+        Ok(v) => v,
+        Err(refused) => return Ok(CommandResult::err(refused)),
+    };
+    let start = format!("/fleet/v1/actions/{action_id}/upload");
+    let finish = |id: &str| format!("/fleet/v1/actions/{action_id}/upload/{id}/finish");
+    let up = super::moves::transfer::upload_file(
+        link,
+        &start,
+        finish,
+        &name,
+        "application/octet-stream",
+        file,
+        &mut |_, _| {},
+    )
+    .await?;
+    Ok(CommandResult {
+        ok: true,
+        action_file: Some(crate::fleet::proto::ActionFile {
+            upload_id: up.upload_id,
+            name,
+            size: up.size,
+            sha256: up.sha256,
+        }),
+        ..Default::default()
+    })
+}
+
+/// A file another machine uploaded for a fetch from here ([`Command::ActionReceive`]).
+struct Receive {
+    upload_id: String,
+    name: String,
+    size: u64,
+    sha256: String,
+    /// The folder the session named; the file goes into its `.pooltime-fetched/`.
+    to: String,
+}
+
+/// Fetch upload `r` into `<to>/.pooltime-fetched/` when [`super::actions::destination`] allows
+/// `to` (inside one of `places`, resolved), never replacing a file there; answer its absolute
+/// path. A refused destination is the answer's error, and nothing is fetched.
+async fn action_receive(
+    link: &Link,
+    places: &[PathBuf],
+    home: Option<&Path>,
+    r: &Receive,
+) -> anyhow::Result<CommandResult> {
+    if r.size > ACTION_FILE_MAX {
+        return Ok(CommandResult::err(format!(
+            "too big: the file is over {} MiB",
+            ACTION_FILE_MAX >> 20
+        )));
+    }
+    if !super::moves::record::valid_id(&r.upload_id) {
+        bail!("not an upload id");
+    }
+    let (to, places, name, home) = (
+        r.to.clone(),
+        places.to_vec(),
+        r.name.clone(),
+        home.map(Path::to_path_buf),
+    );
+    let dest = tokio::task::spawn_blocking(move || {
+        super::actions::destination(&to, &places, &name, home.as_deref())
+    })
+    .await?;
+    let (fetched, name) = match dest {
+        Ok(v) => v,
+        Err(refused) => return Ok(CommandResult::err(refused)),
+    };
+    let folder = fetched
+        .parent()
+        .context("the fetched folder has no parent")?
+        .to_path_buf();
+    let (f, size) = (folder.clone(), r.size);
+    let mut incoming = tokio::task::spawn_blocking(move || {
+        super::uploads::Incoming::begin_in(&f, super::actions::FETCHED_DIR, size, SystemTime::now())
+    })
+    .await??;
+    super::moves::transfer::fetch_content(
+        link,
+        &r.upload_id,
+        r.size,
+        &mut incoming,
+        &mut |_, _| {},
+    )
+    .await?;
+    let sha = r.sha256.clone();
+    let rel = tokio::task::spawn_blocking(move || incoming.finish(&name, &sha)).await??;
+    Ok(CommandResult {
+        ok: true,
+        path: Some(folder.join(rel).to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+}
+
+/// The session places of this machine, resolved, where a fetched file may go: the repos and repo
+/// roots, and the git work trees of the sessions running (as a [`file_scope`] gathers them,
+/// across all profiles). Job folders are left out: they sit in a `~/.claude*` profile, where a
+/// fetched file never goes.
+async fn session_places(cfg: &AgentConfig, profiles: &ProfileSet) -> Vec<PathBuf> {
+    let repos = absolute_repo_roots(cfg);
+    let mut roots = repos.clone();
+    let mut folders: Vec<String> = Vec::new();
+    let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
+    protected.extend(profiles.all().iter().map(|p| p.dir.clone()));
+    for p in profiles.all() {
+        match sessions_for_files(&p.cli).await {
+            Ok(sessions) => folders.extend(running_folders(&sessions)),
+            Err(e) => tracing::warn!(profile = %p.id, "claude agents failed: {e:#}"),
+        }
+    }
+    let shared = super::files::share_hidden(cfg);
+    tokio::task::spawn_blocking(move || {
+        let home = crate::config::home_dir();
+        roots.extend(super::files::session_roots(
+            folders.iter().map(String::as_str),
+            home.as_deref(),
+            &repos,
+            &shared,
+            &protected,
+            super::files::git_toplevel,
+        ));
+        roots.retain(|r| r.is_absolute());
+        super::files::resolved(&roots)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The repos and repo roots that are absolute paths: a relative one (`.`, `git`) would mean the
+/// agent's working folder, so it is ignored, as for the folders a fetch serves.
+fn absolute_repo_roots(cfg: &AgentConfig) -> Vec<PathBuf> {
+    let mut roots = super::files::repo_roots(cfg);
+    roots.retain(|r| r.is_absolute());
+    roots
+}
+
+/// The folders (`cwd` and the one each started in) of the sessions working or blocked now.
+fn running_folders(sessions: &[crate::fleet::proto::SessionInfo]) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                crate::fleet::proto::SessionState::Working
+                    | crate::fleet::proto::SessionState::Blocked
+            )
+        })
+        .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+        .collect()
 }
 
 /// Start (or report again) a move's step: each command only starts its driver, whose progress
@@ -2904,6 +3122,9 @@ async fn handle(
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
+        Command::ActionFetch { .. } | Command::ActionReceive { .. } => {
+            bail!("file actions are run in run_command")
+        }
         Command::Peers { .. } | Command::PeerDeliver { .. } => {
             bail!("peer commands are run in run_command")
         }
@@ -2959,6 +3180,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
+        | Command::ActionFetch { .. }
+        | Command::ActionReceive { .. }
         | Command::Unsupported => None,
     }
 }
@@ -2995,6 +3218,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
+        | Command::ActionFetch { .. }
+        | Command::ActionReceive { .. }
         | Command::Unsupported => None,
     }
 }
@@ -3015,6 +3240,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::OpenTunnel { .. }
             | Command::OpenAttach { .. }
             | Command::FetchUpload { .. }
+            | Command::ActionFetch { .. }
+            | Command::ActionReceive { .. }
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
             | Command::Unsupported
@@ -3043,6 +3270,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::OpenAttach { .. } => "open_attach",
         Command::FetchUpload { .. } => "fetch_upload",
+        Command::ActionFetch { .. } => "action_fetch",
+        Command::ActionReceive { .. } => "action_receive",
         Command::MoveStart { .. } => "move_start",
         Command::MoveUnpack { .. } => "move_unpack",
         Command::MoveGo { .. } => "move_go",
@@ -3074,6 +3303,9 @@ fn target_of(command: &Command) -> &str {
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::FetchUpload { upload_id, .. } => upload_id,
+        Command::ActionFetch { action_id, .. } | Command::ActionReceive { action_id, .. } => {
+            action_id
+        }
         Command::MoveStart { session_id, .. } | Command::MoveUnpack { session_id, .. } => {
             session_id
         }
@@ -3142,6 +3374,13 @@ mod tests {
     use super::{parse_version, start_dir};
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn relative_repo_roots_are_no_session_place() {
+        let mut cfg = AgentConfig::new("s".into(), "t".into(), "mini-1".into(), "/c".into());
+        cfg.repo_roots = vec![".".into(), "git".into(), "/Users/me/git".into()];
+        assert_eq!(absolute_repo_roots(&cfg), [PathBuf::from("/Users/me/git")]);
+    }
 
     #[test]
     fn an_upload_is_refused_when_turned_off_or_too_big() {
@@ -3309,6 +3548,275 @@ esac
         assert_eq!(posts.load(Ordering::SeqCst), 3, "sent until taken");
         let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
         assert_eq!(calls.matches("stop").count(), 1, "{calls}");
+    }
+
+    mod actions {
+        use super::super::*;
+        use crate::fleet::proto::{UploadRequest, UploadState, UploadStatus};
+        use axum::{
+            extract::{Path as UrlPath, State},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post, put},
+            Json,
+        };
+        use sha2::{Digest, Sha256};
+
+        /// A fleet server holding one upload (`u1`) in memory, and every request it got.
+        #[derive(Default)]
+        struct Fake {
+            req: Option<UploadRequest>,
+            chunks: std::collections::BTreeMap<u32, Vec<u8>>,
+            content: Vec<u8>,
+            hits: Vec<String>,
+        }
+        type Shared = Arc<Mutex<Fake>>;
+
+        const CHUNK: u64 = 4;
+
+        fn status(f: &Fake, state: UploadState) -> UploadStatus {
+            let req = f.req.clone().unwrap_or(UploadRequest {
+                name: String::new(),
+                size: 0,
+                sha256: String::new(),
+                mime: String::new(),
+            });
+            UploadStatus {
+                upload_id: "u1".into(),
+                name: req.name,
+                size: req.size,
+                sha256: req.sha256,
+                mime: req.mime,
+                chunk_size: CHUNK,
+                chunks: u32::try_from(req.size.div_ceil(CHUNK)).unwrap(),
+                received: f.chunks.keys().copied().collect(),
+                state,
+                path: None,
+                error: None,
+            }
+        }
+
+        async fn serve(fake: Shared) -> Link {
+            let app = axum::Router::new()
+                .route(
+                    "/fleet/v1/actions/{a}/upload",
+                    post(
+                        |State(f): State<Shared>,
+                         UrlPath(a): UrlPath<String>,
+                         Json(req): Json<UploadRequest>| async move {
+                            let mut f = f.lock().unwrap();
+                            f.hits.push(format!("start {a}"));
+                            f.req = Some(req);
+                            Json(status(&f, UploadState::Receiving))
+                        },
+                    ),
+                )
+                .route(
+                    "/fleet/v1/uploads/{u}/chunks/{i}",
+                    put(
+                        |State(f): State<Shared>,
+                         UrlPath((_, i)): UrlPath<(String, u32)>,
+                         body: axum::body::Bytes| async move {
+                            let mut f = f.lock().unwrap();
+                            f.hits.push(format!("chunk {i}"));
+                            f.chunks.insert(i, body.to_vec());
+                            StatusCode::OK
+                        },
+                    ),
+                )
+                .route(
+                    "/fleet/v1/uploads/{u}",
+                    get(|State(f): State<Shared>| async move {
+                        let mut f = f.lock().unwrap();
+                        f.hits.push("status".into());
+                        Json(status(&f, UploadState::Receiving))
+                    }),
+                )
+                .route(
+                    "/fleet/v1/actions/{a}/upload/{u}/finish",
+                    post(
+                        |State(f): State<Shared>,
+                         UrlPath((a, u)): UrlPath<(String, String)>| async move {
+                            let mut f = f.lock().unwrap();
+                            f.hits.push(format!("finish {a} {u}"));
+                            let whole: Vec<u8> = f.chunks.values().flatten().copied().collect();
+                            let ok = f.req.as_ref().is_some_and(|r| {
+                                hex::encode(Sha256::digest(&whole)) == r.sha256
+                            });
+                            f.content = whole;
+                            let state = if ok {
+                                UploadState::Complete
+                            } else {
+                                UploadState::Failed
+                            };
+                            Json(status(&f, state))
+                        },
+                    ),
+                )
+                .route(
+                    "/fleet/v1/uploads/{u}/content",
+                    get(|State(f): State<Shared>| async move {
+                        let mut f = f.lock().unwrap();
+                        f.hits.push("content".into());
+                        f.content.clone().into_response()
+                    }),
+                )
+                .fallback(|State(f): State<Shared>, uri: axum::http::Uri| async move {
+                    f.lock().unwrap().hits.push(format!("other {uri}"));
+                    StatusCode::NOT_FOUND
+                })
+                .with_state(fake);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            Link::plain(&format!("http://127.0.0.1:{port}"), "t")
+        }
+
+        struct Home {
+            _dir: tempfile::TempDir,
+            home: PathBuf,
+            cfg: AgentConfig,
+        }
+
+        /// A home with `git/` as a repo root and `git/app` a repo folder.
+        fn home() -> Home {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            std::fs::create_dir_all(home.join("git/app")).unwrap();
+            let mut cfg = AgentConfig::new("s".into(), "t".into(), "mini-1".into(), "/c".into());
+            cfg.repo_roots = vec![home.join("git").to_string_lossy().into_owned()];
+            Home {
+                _dir: dir,
+                home,
+                cfg,
+            }
+        }
+
+        fn sha(b: &[u8]) -> String {
+            hex::encode(Sha256::digest(b))
+        }
+
+        #[tokio::test]
+        async fn an_action_fetch_outside_shared_roots_is_refused_without_uploading() {
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let mut h = home();
+            let outside = h.home.join("Documents/x.txt");
+            std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+            std::fs::write(&outside, "secret-ish").unwrap();
+            let path = outside.to_string_lossy().into_owned();
+            let r = action_fetch(&h.cfg, &link, "a1", &path, Some(&h.home))
+                .await
+                .unwrap();
+            assert!(!r.ok);
+            let e = r.error.unwrap_or_default();
+            assert!(e.starts_with("not shared:"), "{e}");
+            assert!(r.action_file.is_none());
+            // Turned off: even a repo's file is refused.
+            let inside = h.home.join("git/app/notes.txt");
+            std::fs::write(&inside, "hi").unwrap();
+            h.cfg.actions.fetch = false;
+            let r = action_fetch(
+                &h.cfg,
+                &link,
+                "a1",
+                &inside.to_string_lossy(),
+                Some(&h.home),
+            )
+            .await
+            .unwrap();
+            assert!(r.error.unwrap_or_default().starts_with("not shared:"));
+            // Nothing reached the server.
+            assert!(fake.lock().unwrap().hits.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_action_fetch_uploads_the_served_file() {
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let h = home();
+            let data = b"hello fleet, ten+ bytes";
+            let file = h.home.join("git/app/notes.txt");
+            std::fs::write(&file, data).unwrap();
+            let r = action_fetch(&h.cfg, &link, "a1", "~/git/app/notes.txt", Some(&h.home))
+                .await
+                .unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            let got = r.action_file.unwrap();
+            assert_eq!(got.upload_id, "u1");
+            assert_eq!(got.name, "notes.txt");
+            assert_eq!(got.size, data.len() as u64);
+            assert_eq!(got.sha256, sha(data));
+            let f = fake.lock().unwrap();
+            assert_eq!(f.content, data);
+            assert_eq!(f.hits.first().map(String::as_str), Some("start a1"));
+            assert_eq!(f.hits.last().map(String::as_str), Some("finish a1 u1"));
+            assert_eq!(f.req.as_ref().unwrap().name, "notes.txt");
+        }
+
+        #[tokio::test]
+        async fn an_action_fetch_over_the_limit_is_refused_without_uploading() {
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let h = home();
+            let big = h.home.join("git/app/big.bin");
+            std::fs::write(&big, vec![0u8; (ACTION_FILE_MAX + 1) as usize]).unwrap();
+            let r = action_fetch(&h.cfg, &link, "a1", &big.to_string_lossy(), Some(&h.home))
+                .await
+                .unwrap();
+            assert!(r.error.unwrap_or_default().starts_with("too big:"));
+            assert!(fake.lock().unwrap().hits.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_action_receive_writes_into_the_fetched_folder() {
+            let fake = Shared::default();
+            let data = b"fetched bytes".to_vec();
+            fake.lock().unwrap().content = data.clone();
+            let link = serve(fake.clone()).await;
+            let h = home();
+            let app = h.home.join("git/app");
+            let places = vec![app.clone()];
+            let recv = |to: String| Receive {
+                upload_id: "u1".into(),
+                name: "../notes.txt".into(),
+                size: data.len() as u64,
+                sha256: sha(&data),
+                to,
+            };
+            let to = app.to_string_lossy().into_owned();
+            for want in ["notes.txt", "notes (2).txt"] {
+                let r = action_receive(&link, &places, Some(&h.home), &recv(to.clone()))
+                    .await
+                    .unwrap();
+                assert!(r.ok, "{:?}", r.error);
+                let path = app.join(".pooltime-fetched").join(want);
+                assert_eq!(r.path.as_deref(), Some(path.to_string_lossy().as_ref()));
+                assert_eq!(std::fs::read(&path).unwrap(), data);
+            }
+            // A folder outside the session places: refused before anything is fetched.
+            let before = fake.lock().unwrap().hits.len();
+            let other = h.home.join("Documents");
+            std::fs::create_dir_all(&other).unwrap();
+            let r = action_receive(
+                &link,
+                &places,
+                Some(&h.home),
+                &recv(other.to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap();
+            assert!(!r.ok);
+            assert!(!other.join(".pooltime-fetched").exists());
+            assert_eq!(fake.lock().unwrap().hits.len(), before);
+            // Over the limit: refused too.
+            let mut big = recv(to.clone());
+            big.size = ACTION_FILE_MAX + 1;
+            let r = action_receive(&link, &places, Some(&h.home), &big)
+                .await
+                .unwrap();
+            assert!(!r.ok);
+        }
     }
 
     mod profiles {
