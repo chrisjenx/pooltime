@@ -631,8 +631,8 @@ pub struct PeerManager {
     /// fair).
     targets: StdMutex<HashMap<(String, String), TargetLock>>,
     report_wanted: Arc<Notify>,
-    /// Profiles that passed the version gate last ([`PeerManager::refresh_gate`]); None (all)
-    /// until it first runs.
+    /// Profiles that passed the version gate last ([`PeerManager::refresh_gate`]); None until
+    /// it first runs, when no profile is on.
     active: StdMutex<Option<HashSet<String>>>,
 }
 
@@ -681,7 +681,15 @@ impl PeerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_none_or(|a| a.contains(id))
+            .is_some_and(|a| a.contains(id))
+    }
+
+    /// Every profile on, as if each had passed the gate (tests that are not about the gate).
+    #[cfg(test)]
+    pub(crate) fn with_gate_open(self) -> Self {
+        let all = self.profiles.iter().map(|p| p.id.clone()).collect();
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(all);
+        self
     }
 
     /// Whether the version gate has run at least once.
@@ -693,16 +701,12 @@ impl PeerManager {
     }
 
     /// Whether profile `id` passed the version gate at its last run (false before it first
-    /// runs, unlike [`PeerManager::any_active`]): what writing into the profile waits for.
+    /// runs): what writing into the profile waits for.
     pub fn gate_passed(&self, id: &str) -> bool {
-        self.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|a| a.contains(id))
+        self.is_active(id)
     }
 
-    /// The profiles that passed the gate last (all of them before it first runs).
+    /// The profiles that passed the gate last (none before it first runs).
     fn active_profiles(&self) -> Vec<&PeerProfile> {
         self.profiles
             .iter()
@@ -771,10 +775,13 @@ impl PeerManager {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         for (p, r, _) in &results {
             let id = &p.id;
-            let was = active.as_ref().is_none_or(|a| a.contains(id));
+            // Before the first run a profile is neither: say which way it went.
+            let was = active.as_ref().map(|a| a.contains(id));
             match r {
-                Err(why) if was => tracing::info!("peers off for profile {id}: {why}"),
-                Ok(()) if !was => tracing::info!("peers on for profile {id}"),
+                Err(why) if was != Some(false) => {
+                    tracing::info!("peers off for profile {id}: {why}")
+                }
+                Ok(()) if was != Some(true) => tracing::info!("peers on for profile {id}"),
                 _ => {}
             }
         }
@@ -1917,6 +1924,11 @@ mod tests {
     }
 
     fn manager(tmp: &Tmp, profiles: &[&str], spawner: Arc<Fake>) -> PeerManager {
+        gated_manager(tmp, profiles, spawner).with_gate_open()
+    }
+
+    /// [`manager`] with the gate as a fresh agent has it: closed until it first runs.
+    fn gated_manager(tmp: &Tmp, profiles: &[&str], spawner: Arc<Fake>) -> PeerManager {
         let profiles = profiles
             .iter()
             .map(|id| PeerProfile {
@@ -2025,7 +2037,7 @@ mod tests {
     async fn a_profile_failing_the_gate_spawns_and_exports_nothing() {
         let tmp = Tmp::new();
         let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
-        let m = manager(&tmp, &["default", "work"], fake.clone());
+        let m = gated_manager(&tmp, &["default", "work"], fake.clone());
         let versions = HashMap::from([
             ("default".to_string(), Some("2.1.352".to_string())),
             ("work".to_string(), Some("2.1.353".to_string())),
@@ -2069,6 +2081,28 @@ mod tests {
         assert!(!m.any_active());
         m.tick(Instant::now()).await;
         assert!(m.standins().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_spawns_before_the_gate_first_runs_and_tick_catches_up() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = gated_manager(&tmp, &["work"], fake.clone());
+        assert!(!m.any_active(), "the gate starts closed");
+        let peers = [peer("work", "mini-2", "bbbb2222-0000", 20)];
+        m.apply("r1", &peers, Instant::now()).await.unwrap();
+        assert_eq!(fake.spawned(), 0);
+        assert!(m.standins().await.is_empty());
+        assert!(m.export().is_empty());
+
+        let versions = HashMap::from([("work".to_string(), Some("2.1.353".to_string()))]);
+        m.refresh_gate(&versions);
+        m.tick(Instant::now()).await;
+        assert_eq!(fake.spawned(), 1);
+        assert_eq!(
+            m.standins().await,
+            vec![("work".into(), "mini-2".into(), "bbbb2222-0000".into())]
+        );
     }
 
     #[tokio::test]
@@ -2564,7 +2598,8 @@ mod tests {
                 flaky.clone(),
                 tmp.0.join("fleet/peers.json"),
             )
-            .with_fallback_sock_dir(tmp.sub("socks")),
+            .with_fallback_sock_dir(tmp.sub("socks"))
+            .with_gate_open(),
         );
         let t0 = Instant::now();
         let peers = vec![peer("default", "mini-1", "aaaa1111", 1)];
@@ -3060,7 +3095,8 @@ mod tests {
             flaky.clone(),
             tmp.0.join("fleet/peers.json"),
         )
-        .with_fallback_sock_dir(tmp.sub("socks"));
+        .with_fallback_sock_dir(tmp.sub("socks"))
+        .with_gate_open();
         put_real_entry(&dir, &tmp, std::process::id(), "target-1");
         let line = peer_line(Path::new(REMOTE_SOCK), "m1", "hi", None);
         let a = args("target-1", "mini-1", "sender-1", &line);

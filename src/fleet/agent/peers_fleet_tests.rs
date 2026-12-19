@@ -290,7 +290,8 @@ impl Fleet {
                         spawner.clone(),
                         tmp.0.join("fleet/peers.json"),
                     )
-                    .with_fallback_sock_dir(tmp.sub("socks")),
+                    .with_fallback_sock_dir(tmp.sub("socks"))
+                    .with_gate_open(),
                 );
                 server
                     .managers
