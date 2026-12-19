@@ -14,7 +14,8 @@ only mean "somewhere remote", and placement should pick the mini.
 ## Goals
 
 - **Seamless move.** One action moves a session, with its conversation, its code (branch,
-  commits, uncommitted and untracked work) and its small local config files, to another machine.
+  commits, uncommitted and untracked work) and its git-ignored files that aren't build output
+  (plans, docs, QA output, `.env*` / `*.local*` config), to another machine.
   The session resumes there as the same conversation and carries on. Laptop → mini is the common
   case; mini → laptop and mini → mini work the same way.
 - **Not instant, but visible.** A move can take minutes (VPN, big repo). The view and the app
@@ -57,6 +58,7 @@ only mean "somewhere remote", and placement should pick the mini.
 - Two copies of the same session running at once (on source and target), or a session silently
   lost between them.
 - Gigabytes of build output shipped, making a move slow.
+- Git-ignored plans, docs or QA output left behind.
 
 ## Approaches considered
 
@@ -154,13 +156,30 @@ mid-move resumes or fails cleanly, never forgets the move.
      calls (server, tool, arguments). They are listed in the resume note so the session can
      start again the ones it still needs (for example the same `gh run watch 123`). Only the
      session can own its shells and tasks, so pooltime lists them rather than starting them.
-   - **Local files:** git-ignored files in the checkout that are local config, not build
-     output. Included: files whose name starts with `.env` or contains `.local` (`.env.local`,
-     `settings.local.json`, `local.properties`, `.claude/settings.local.json`). Each must be at
-     most 1 MiB, and the total at most 10 MiB. Never anything under a build or dependency folder
-     (a fixed list plus whatever the repo's cleanup config already treats as build output). Files
-     over the limit are listed, not sent. *(The owner wants `.local` files kept in step; the
-     exact pattern list is the builder's call within that.)*
+   - **Ignored files** (owner's pick: everything except build output). Many of the owner's
+     repos git-ignore their plans, design docs, QA output and notes, which must travel with the
+     session. So every git-ignored file in the checkout is carried **unless** it is build,
+     dependency or cache output:
+     - **Skipped folders:** a built-in list (`target/`, `node_modules/`, `build/`, `dist/`,
+       `out/`, `.gradle/`, `.kotlin/`, `DerivedData/`, `Pods/`, `.next/`, `.nuxt/`, `.turbo/`,
+       `.cache/`, `.venv/`, `venv/`, `__pycache__/`, `.build/`, `.swiftpm/`, `.idea/`, `.DS_Store`
+       files, `*.log`; the builder may extend it), plus whatever the agent's cleanup already
+       treats as build output for that repo.
+     - **Size limits:** each file at most 5 MiB, and all of them together at most 50 MiB.
+       Files over a limit are skipped.
+     - **Always carried:** files the session itself wrote or edited (Write/Edit tool paths
+       from the transcript, inside the checkout), even over the per-file limit, up to the
+       pack's cap. Also `.env*` / `*.local*` files whatever folder they are in, outside the
+       skipped ones.
+     - **Per repo:** an optional `.pooltime/move` file (gitignore syntax) with `+path` lines to
+       always carry (for example `+qa-output/`, past the size limits) and `-path` lines to
+       never carry.
+     - **Nothing disappears silently:** the move's progress and the resume note list what was
+       skipped and why, biggest first, so a missing build folder shows up and can be added to
+       `.pooltime/move`.
+     - Written into the new worktree on the target at the same relative paths.
+     - Rejected: only the files the session touched (misses script output: QA screenshots,
+       test reports), and only a per-repo list (every repo needs setting up first).
    - **No checkout:** only the conversation and the folder's path. The target needs the same
      folder to exist (moving non-git folders is refused with a clear message, unless the folder
      is empty of files the session touched; builder may simply refuse).
@@ -184,7 +203,7 @@ mid-move resumes or fails cleanly, never forgets the move.
      upstream, and the resume note says so. *(Builder's call: the "never touch an existing
      checkout" rule wins over keeping the exact branch name.)*
    - Subfolder: the session's folder relative to the repo root is kept.
-   - Local files: written into the new worktree.
+   - Ignored files: written into the new worktree.
    - Conversation: transcript and sidecars written into the target profile's
      `projects/<folder for the new path>/`. Paths inside the history are left as they were.
    - Trust the new folder for the profile, as clone-on-dispatch does.
@@ -353,5 +372,5 @@ step 8 that it has everything and is running. Until then, any doubt resolves to 
 
 The spike (step 8: resume of a copied transcript, id relinking, where schedules, loops and
 MCP tasks live and how to re-arm them). The exact command split and the server's move-state storage. The
-wind-down message wording and timeout. The local-file pattern list. Keys in the TUI. The
+wind-down message wording and timeout. Extending the skipped-folder list. Keys in the TUI. The
 default for `location`.
