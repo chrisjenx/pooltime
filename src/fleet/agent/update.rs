@@ -13,8 +13,9 @@
 //!   launchd or systemd see no restart). Sessions keep running: they belong to Claude Code's
 //!   own background supervisor, not to the agent.
 //! - **When**: a minute after the agent starts, whenever the target changes, and every hour;
-//!   while a session is running a turn, or a command that changes sessions is running, the
-//!   update waits (checked every 5 minutes), for at most 6 hours.
+//!   while a session is running a turn, a command that changes sessions is running, or a
+//!   session is moving (to or from this machine), the update waits (checked every 5 minutes),
+//!   for at most 6 hours.
 //!
 //! An older fleet server names no target: the agent then follows the newest release, as agents
 //! did before. What happened last is kept in `update.json` beside `agent.toml` and reported to
@@ -87,6 +88,8 @@ pub struct Shared {
     turns: AtomicUsize,
     /// Commands that change sessions, running now.
     commands: Arc<AtomicUsize>,
+    /// Moves of a session this agent holds unfinished (either side).
+    moves: Arc<AtomicUsize>,
     status: Mutex<Option<MachineUpdate>>,
     /// This machine's Claude Code (the default profile's), as last read.
     cc_version: Mutex<Option<String>>,
@@ -144,6 +147,12 @@ impl Shared {
         CommandGuard(self.commands.clone())
     }
 
+    /// Counts an unfinished move until dropped: the update waits for it, hurried or not.
+    pub fn hold_move(&self) -> MoveGuard {
+        self.moves.fetch_add(1, Ordering::SeqCst);
+        MoveGuard(self.moves.clone())
+    }
+
     /// Whether an admin asked for updates now (`pooltime fleet update`) lately.
     fn hurried(&self) -> bool {
         self.nudge
@@ -153,8 +162,8 @@ impl Shared {
     }
 
     /// Why an update should wait now, if it should; `hurried`: session turns don't count, only
-    /// commands that change sessions.
-    fn busy(&self, hurried: bool) -> Option<String> {
+    /// commands that change sessions and moves.
+    pub(crate) fn busy(&self, hurried: bool) -> Option<String> {
         let turns = if hurried {
             0
         } else {
@@ -168,7 +177,14 @@ impl Shared {
         if commands > 0 {
             why.push(plural(commands, "command", "commands"));
         }
-        (!why.is_empty()).then(|| format!("{} running", why.join(" and ")))
+        let mut why: Vec<String> = (!why.is_empty())
+            .then(|| format!("{} running", why.join(" and ")))
+            .into_iter()
+            .collect();
+        if self.moves.load(Ordering::SeqCst) > 0 {
+            why.push("a session is moving".into());
+        }
+        (!why.is_empty()).then(|| why.join(" and "))
     }
 
     /// What the report says about updates.
@@ -191,6 +207,14 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 pub struct CommandGuard(Arc<AtomicUsize>);
 
 impl Drop for CommandGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub struct MoveGuard(Arc<AtomicUsize>);
+
+impl Drop for MoveGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -1288,6 +1312,33 @@ mod tests {
             check(&sys, &c, &shared, None, &mut long_ago, 3).await;
             assert!(sys.calls().contains(&"restart /x/pooltime".to_owned()));
         }
+    }
+
+    #[tokio::test]
+    async fn update_waits_while_a_move_runs() {
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        let shared = told("1.20.0");
+        let c = ctx(script(), "1.19.0");
+        let (one, two) = (shared.hold_move(), shared.hold_move());
+        let s = check(&sys, &c, &shared, None, &mut None, 1).await.unwrap();
+        assert_eq!(s.state, UpdateState::Deferred);
+        assert!(s.detail.unwrap().starts_with("a session is moving;"));
+        assert!(sys.calls().is_empty(), "{:?}", sys.calls());
+        // Hurried too: a move outlasts a restart only from its record, not from the middle of a
+        // step.
+        *shared.nudge.lock().unwrap() = Some((1, Instant::now()));
+        let _turn = shared.command();
+        let s = check(&sys, &c, &shared, None, &mut None, 2).await.unwrap();
+        assert!(s
+            .detail
+            .unwrap()
+            .starts_with("1 command running and a session is moving;"));
+        drop((one, two, _turn));
+        check(&sys, &c, &shared, None, &mut None, 3).await;
+        assert!(sys.calls().contains(&"restart /x/pooltime".to_owned()));
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ pub mod judge;
 pub mod ledger;
 pub mod mcp;
 pub mod mcp_status;
+pub mod moves;
 pub mod profiles;
 pub mod report;
 pub mod resources;

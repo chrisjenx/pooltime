@@ -334,6 +334,7 @@ fn send(
             r.target_sent_at = Some(now);
             r.to.clone()
         }
+        MoveSide::Unknown => return,
     };
     out.push(MoveAction::Send { machine, command });
 }
@@ -870,6 +871,7 @@ impl FleetState {
                     let ev = match side {
                         MoveSide::Source => MoveEvent::SourceReport(p),
                         MoveSide::Target => MoveEvent::TargetReport(p),
+                        MoveSide::Unknown => return,
                     };
                     state.move_event(&move_id, ev);
                 }

@@ -68,7 +68,7 @@ fn load_cores() -> u32 {
 
 /// The command kinds this agent runs; tunnels, uploads and attach as its `[tunnel]`, `[uploads]`
 /// and `[attach]` allow, and moves only on a Claude Code version they are tested with (the rewind
-/// gate's).
+/// range, or any with `[rewind] any_claude_version`; turning rewind off does not turn moves off).
 fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     let mut caps: Vec<String> = [
         capability::DISPATCH,
@@ -103,7 +103,11 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     if cfg.attach.enabled {
         caps.push(capability::ATTACH.into());
     }
-    if crate::fleet::claude::rewind::supported(cc_version, &cfg.rewind.gate()).is_ok() {
+    let move_gate = crate::fleet::claude::rewind::Gate {
+        enabled: true,
+        ..cfg.rewind.gate()
+    };
+    if crate::fleet::claude::rewind::supported(cc_version, &move_gate).is_ok() {
         caps.push(capability::MOVE.into());
     }
     caps
@@ -259,8 +263,12 @@ mod tests {
         assert!(!has_move(&cfg, None));
         cfg.rewind.any_claude_version = true;
         assert!(has_move(&cfg, None));
+        // Turning rewind off leaves moves on.
         cfg.rewind.enabled = false;
-        assert!(!has_move(&cfg, Some(&tested)));
+        assert!(has_move(&cfg, None));
+        cfg.rewind.any_claude_version = false;
+        assert!(has_move(&cfg, Some(&tested)));
+        assert!(!has_move(&cfg, Some("99.0.0")));
     }
 
     fn id() -> Identity {

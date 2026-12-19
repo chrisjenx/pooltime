@@ -3,6 +3,10 @@
 //! cannot wake the job between the stop and the cut or restart it a second time, and a removal
 //! cannot delete it midway. Replies, stops and removals take it briefly and wait their
 //! turn; a rewind does not queue behind anything.
+//!
+//! A session being moved to another machine is marked ([`set_moving`]) for as long as its
+//! source agent holds an unfinished move of it: stops, removals and rewinds are refused before
+//! they take the lock, replies still go through.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -17,6 +21,40 @@ pub const WAIT: Duration = Duration::from_secs(30);
 
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
+
+/// Sessions being moved away from this machine, by session id: the machine they go to.
+static MOVING: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+fn moving() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+    MOVING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Mark `session_id` as being moved to machine `to`.
+pub fn set_moving(session_id: &str, to: &str) {
+    moving().insert(session_id.to_owned(), to.to_owned());
+}
+
+/// The move of `session_id` ended (or never started here).
+pub fn clear_moving(session_id: &str) {
+    moving().remove(session_id);
+}
+
+/// The machine `session_id` is being moved to, while it is.
+pub fn moving_to(session_id: &str) -> Option<String> {
+    moving().get(session_id).cloned()
+}
+
+/// Refuse a stop, removal or rewind of a session being moved (by any of the ids given).
+pub fn refuse_if_moving(ids: &[&str]) -> Result<()> {
+    match ids.iter().find_map(|id| moving_to(id)) {
+        Some(to) => bail!("{}", moving_message(&to)),
+        None => Ok(()),
+    }
+}
+
+fn moving_message(to: &str) -> String {
+    format!("the session is being moved to {to}")
+}
 
 fn lock_of(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     let mut m = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
@@ -33,10 +71,13 @@ pub async fn wait(session_id: &str) -> Result<OwnedMutexGuard<()>> {
 pub(super) async fn wait_for(session_id: &str, wait: Duration) -> Result<OwnedMutexGuard<()>> {
     match tokio::time::timeout(wait, lock_of(session_id).lock_owned()).await {
         Ok(g) => Ok(g),
-        Err(_) => bail!(
-            "the session is being rewound (or restarted after a rewind); try again when that \
-             has finished"
-        ),
+        Err(_) => match moving_to(session_id) {
+            Some(to) => bail!("{}", moving_message(&to)),
+            None => bail!(
+                "the session is being rewound (or restarted after a rewind); try again when \
+                 that has finished"
+            ),
+        },
     }
 }
 
@@ -44,10 +85,13 @@ pub(super) async fn wait_for(session_id: &str, wait: Duration) -> Result<OwnedMu
 pub fn take(session_id: &str) -> Result<OwnedMutexGuard<()>> {
     match lock_of(session_id).try_lock_owned() {
         Ok(g) => Ok(g),
-        Err(_) => bail!(
-            "the session is busy with another rewind or a reply being delivered; try again in a \
-             moment"
-        ),
+        Err(_) => match moving_to(session_id) {
+            Some(to) => bail!("{}", moving_message(&to)),
+            None => bail!(
+                "the session is busy with another rewind or a reply being delivered; try again \
+                 in a moment"
+            ),
+        },
     }
 }
 
@@ -76,5 +120,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("being rewound"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_moving_session_is_refused_and_named_in_lock_errors() {
+        assert!(refuse_if_moving(&["lock-test-moving", "lock-test-moving-2"]).is_ok());
+        set_moving("lock-test-moving-2", "mini-1");
+        assert_eq!(moving_to("lock-test-moving-2").as_deref(), Some("mini-1"));
+        let err = refuse_if_moving(&["lock-test-moving", "lock-test-moving-2"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "the session is being moved to mini-1");
+        // A move driver holding the lock: the others are told why.
+        let _g = take("lock-test-moving-2").unwrap();
+        let err = take("lock-test-moving-2").unwrap_err().to_string();
+        assert!(err.contains("being moved to mini-1"), "{err}");
+        let err = wait_for("lock-test-moving-2", Duration::from_millis(50))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("being moved to mini-1"), "{err}");
+        clear_moving("lock-test-moving-2");
+        assert!(refuse_if_moving(&["lock-test-moving-2"]).is_ok());
     }
 }

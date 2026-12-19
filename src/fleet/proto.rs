@@ -1351,6 +1351,9 @@ pub enum MoveStep {
 pub enum MoveSide {
     Source,
     Target,
+    /// A side a newer agent or server has that this build doesn't know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The pack (tar of a session's transcript and carried files) a source agent uploaded.

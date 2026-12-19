@@ -218,10 +218,12 @@ pub async fn run(
         }
     }
     let updates = Arc::new(super::update::Shared::default());
+    // Before anything runs: an unfinished move marks its session and holds updates again.
+    let moves = Arc::new(super::moves::Moves::load(&state_dir(&cfg), updates.clone()));
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates) => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
@@ -249,6 +251,7 @@ async fn report_loop(
     refs: &ClientRefs,
     ports: &PortWatch,
     updates: &super::update::Shared,
+    moves: &super::moves::Moves,
 ) {
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
@@ -320,6 +323,7 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                report.moves = moves.progress();
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
@@ -2436,7 +2440,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::MoveStart { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_mut().filter(|s| !s.is_empty()),
-        // A move's target has no such session yet, so it must not be routed to one.
+        // A move's target has no such session yet, so an unpack must not be routed to one;
+        // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
@@ -2469,7 +2474,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::MoveStart { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
-        // A move's target has no such session yet, so it must not be routed to one.
+        // A move's target has no such session yet, so an unpack must not be routed to one;
+        // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
@@ -3135,7 +3141,7 @@ esac
             // The target has no such session yet, so it is not routed to one.
             assert_eq!(session_of(&unpack), None);
             assert_eq!(target_of(&unpack), "s1");
-            for c in [
+            let by_id = [
                 Command::MoveGo {
                     move_id: id.clone(),
                 },
@@ -3145,11 +3151,12 @@ esac
                 Command::MoveAbort {
                     move_id: id.clone(),
                 },
-            ] {
-                assert_eq!((session_of(&c), target_of(&c)), (None, id.as_str()));
+            ];
+            for c in &by_id {
+                assert_eq!((session_of(c), target_of(c)), (None, id.as_str()));
             }
-            for c in [start, unpack] {
-                assert!(changes_sessions(&c));
+            for c in [start, unpack].iter().chain(&by_id) {
+                assert!(changes_sessions(c), "{}", kind_of(c));
             }
         }
 

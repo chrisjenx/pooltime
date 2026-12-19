@@ -150,13 +150,17 @@ impl ClaudeCli {
     }
 
     pub async fn stop_session(&self, session_id: &str) -> Result<()> {
-        let _turn = super::lock::wait(&self.canonical_id(session_id).await).await?;
+        let canonical = self.canonical_id(session_id).await;
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        let _turn = super::lock::wait(&canonical).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.stop(&job_id).await
     }
 
     pub async fn remove_session(&self, session_id: &str) -> Result<()> {
-        let _turn = super::lock::wait(&self.canonical_id(session_id).await).await?;
+        let canonical = self.canonical_id(session_id).await;
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        let _turn = super::lock::wait(&canonical).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.remove(&job_id).await
     }
@@ -658,6 +662,62 @@ esac
         assert!(calls[1].ends_with("|rm e32fa35d"));
         assert!(calls.last().unwrap().ends_with("|stop e32fa35d"));
         assert!(cli.stop_session("unknown").await.is_err());
+    }
+
+    /// A fake whose only session has an id no other test marks as moving (the marker is
+    /// process-wide).
+    fn fake_with_session(sid: &str) -> Fake {
+        let fake = Fake::new();
+        std::fs::write(
+            fake.dir.path().join("agents.json"),
+            format!(
+                r#"[{{"id":"e32fa35d","sessionId":"{sid}","name":"n","cwd":"/r","kind":"background","state":"working"}}]"#
+            ),
+        )
+        .unwrap();
+        fake
+    }
+
+    #[tokio::test]
+    async fn stop_refused_while_marked_moving() {
+        let sid = "e32fa35d-5555-2222-3333-444444444444";
+        let fake = fake_with_session(sid);
+        let cli = fake.cli();
+        super::super::lock::set_moving(sid, "mini-1");
+        for res in [cli.stop_session(sid).await, cli.remove_session(sid).await] {
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                "the session is being moved to mini-1"
+            );
+        }
+        let calls = fake.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("|stop ") || c.contains("|rm ")),
+            "{calls:?}"
+        );
+        super::super::lock::clear_moving(sid);
+        cli.stop_session(sid).await.unwrap();
+        assert!(fake.calls().last().unwrap().ends_with("|stop e32fa35d"));
+    }
+
+    #[tokio::test]
+    async fn reply_allowed_while_marked_moving() {
+        let sid = "e32fa35d-6666-2222-3333-444444444444";
+        let fake = fake_with_session(sid);
+        let cli = fake.cli();
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("state.json"), r#"{"name":"n","state":"done"}"#).unwrap();
+        super::super::lock::set_moving(sid, "mini-1");
+        let res = cli.reply_session(sid, "wind down").await;
+        super::super::lock::clear_moving(sid);
+        res.unwrap();
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["queuedPrompt"], "wind down");
     }
 
     #[tokio::test]
