@@ -1,0 +1,394 @@
+//! `POST /fleet/v1/peers/send`: relay one session's message to a session on another machine
+//! ([`crate::fleet::server::peers`]). Never touches the assistant, push or transcripts.
+
+use std::time::Instant;
+
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::json;
+
+use super::{authorize, json_body, ApiError, Shared};
+use crate::fleet::server::auth::Role;
+use crate::fleet::server::peers::{
+    scrub, sender_name, validate_send, SendBody, SendRefusal, SEND_LIMIT, SEND_WAIT,
+};
+use crate::fleet::server::registry::EnqueueError;
+use crate::fleet::server::CallError;
+
+pub(super) fn routes() -> Router<Shared> {
+    Router::new().route(
+        "/fleet/v1/peers/send",
+        post(send).layer(axum::extract::DefaultBodyLimit::max(SEND_LIMIT)),
+    )
+}
+
+fn refused(r: SendRefusal) -> ApiError {
+    let status = StatusCode::from_u16(r.status()).unwrap_or(StatusCode::BAD_REQUEST);
+    ApiError::new(status, r.to_string())
+}
+
+async fn send(
+    axum::extract::State(state): axum::extract::State<Shared>,
+    headers: axum::http::HeaderMap,
+    body: bytes::Bytes,
+) -> Result<Response, ApiError> {
+    let p = authorize(&state, &headers, Role::Machine)?;
+    let req: SendBody = json_body(
+        &body,
+        r#"{"profile":…,"to_machine":…,"to_session":…,"from_session":…,"line":…}"#,
+    )?;
+    let now = Instant::now();
+    let from_name = {
+        let reg = state.registry();
+        validate_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
+        sender_name(&reg, &p.name, &req)
+    };
+    let taken = state
+        .peer_sends
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(&p.name, now);
+    if let Err(wait) = taken {
+        let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+        let mut resp = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many messages from this machine: try again in {secs} s"),
+        )
+        .into_response();
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert("retry-after", v);
+        }
+        return Ok(resp);
+    }
+    let command = crate::fleet::proto::Command::PeerDeliver {
+        profile: req.profile,
+        to_session: req.to_session,
+        from_machine: p.name,
+        from_session: req.from_session,
+        from_name,
+        hop: 1,
+        line: req.line,
+    };
+    match state.call(&req.to_machine, command, SEND_WAIT).await {
+        Ok(r) if r.ok => Ok(Json(json!({ "ok": true })).into_response()),
+        Ok(r) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            r.error
+                .as_deref()
+                .map(scrub)
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| "the target machine could not deliver the message".into()),
+        )),
+        Err(CallError::Enqueue(EnqueueError::Offline(_))) => {
+            Err(refused(SendRefusal::UnknownTarget))
+        }
+        Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => Err(refused(SendRefusal::Inbound)),
+        Err(CallError::Timeout) => Err(ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the target machine did not answer within 75 s; the message may still arrive",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::fleet::proto::{
+        capability, Command, CommandResult, MachineReport, PeerEntry, ProfileInfo,
+        PROTOCOL_VERSION, VERSION_HEADER,
+    };
+    use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, JOIN_TTL};
+    use crate::fleet::server::{FleetState, Settings};
+
+    const LINE: &str = r#"{"msgV":1,"type":"user"}"#;
+
+    fn fleet(dir: &std::path::Path) -> Arc<FleetState> {
+        let auth = FleetAuth::open(&dir.join("fleet.db")).unwrap();
+        FleetState::new(
+            auth,
+            Settings {
+                stale_after: Duration::from_secs(3600),
+                ..Settings::default()
+            },
+        )
+    }
+
+    fn token(state: &FleetState, role: Role, name: &str) -> String {
+        let code = state
+            .auth
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                "https://fleet.example",
+                CodeTrust::System,
+            )
+            .unwrap();
+        let code = JoinCode::decode(&code).unwrap().code;
+        state.auth.redeem(&code).unwrap().0
+    }
+
+    async fn post(
+        state: &Arc<FleetState>,
+        path: &str,
+        token: &str,
+        body: Value,
+    ) -> (StatusCode, Option<String>, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = crate::fleet::server::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        let status = resp.status();
+        let retry = resp
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_owned());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, retry, v)
+    }
+
+    fn report(machine: &str, session: &str, name: &str) -> Value {
+        let r = MachineReport {
+            machine: machine.into(),
+            capabilities: vec![capability::PEERS.into(), capability::PEERS_INBOUND.into()],
+            profiles: vec![ProfileInfo {
+                id: "personal".into(),
+                ..ProfileInfo::default()
+            }],
+            peers: vec![PeerEntry {
+                profile: "personal".into(),
+                session_id: session.into(),
+                name: name.into(),
+                ..PeerEntry::default()
+            }],
+            ..MachineReport::default()
+        };
+        serde_json::to_value(r).unwrap()
+    }
+
+    /// Two machines that each report one session; their tokens.
+    async fn two(state: &Arc<FleetState>) -> (String, String) {
+        let laptop = token(state, Role::Machine, "laptop");
+        let mini = token(state, Role::Machine, "mini-1");
+        let (s, _, _) = post(
+            state,
+            "/fleet/v1/report",
+            &laptop,
+            report("laptop", "s-laptop", "api"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _, _) = post(
+            state,
+            "/fleet/v1/report",
+            &mini,
+            report("mini-1", "s-mini", "web"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        (laptop, mini)
+    }
+
+    fn body(to_session: &str, from_session: &str) -> Value {
+        json!({
+            "profile": "personal",
+            "to_machine": "mini-1",
+            "to_session": to_session,
+            "from_session": from_session,
+            "line": LINE,
+        })
+    }
+
+    /// Answer every `PeerDeliver` for `mini-1` with `answer` until dropped; the commands seen.
+    fn answer_deliveries(
+        state: &Arc<FleetState>,
+        answer: CommandResult,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<Command>>>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (state, seen2) = (state.clone(), seen.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let cmds = state.registry().take_commands("mini-1");
+                for q in cmds {
+                    if matches!(q.command, Command::PeerDeliver { .. }) {
+                        seen2.lock().unwrap().push(q.command.clone());
+                        state
+                            .registry()
+                            .complete("mini-1", &q.id, answer.clone(), Instant::now());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        (task, seen)
+    }
+
+    #[tokio::test]
+    async fn send_round_trip_enqueues_peer_deliver_and_returns_result() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (laptop, _) = two(&state).await;
+        let ok = CommandResult {
+            ok: true,
+            ..CommandResult::default()
+        };
+        let (task, seen) = answer_deliveries(&state, ok);
+        let (s, _, v) = post(
+            &state,
+            "/fleet/v1/peers/send",
+            &laptop,
+            body("s-mini", "s-laptop"),
+        )
+        .await;
+        task.abort();
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v, json!({"ok": true}));
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.as_slice(),
+            [Command::PeerDeliver {
+                profile: "personal".into(),
+                to_session: "s-mini".into(),
+                from_machine: "laptop".into(),
+                from_session: "s-laptop".into(),
+                from_name: "api".into(),
+                hop: 1,
+                line: LINE.into(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_is_a_502_with_the_agents_error() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (laptop, _) = two(&state).await;
+        let failed = CommandResult {
+            ok: false,
+            error: Some("session is not running".into()),
+            ..CommandResult::default()
+        };
+        let (task, _) = answer_deliveries(&state, failed);
+        let (s, _, v) = post(
+            &state,
+            "/fleet/v1/peers/send",
+            &laptop,
+            body("s-mini", "s-laptop"),
+        )
+        .await;
+        task.abort();
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert_eq!(v["error"], "session is not running");
+    }
+
+    #[tokio::test]
+    async fn refusals_carry_their_status_and_text() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (laptop, _) = two(&state).await;
+        let (s, _, v) = post(
+            &state,
+            "/fleet/v1/peers/send",
+            &laptop,
+            body("s-mini", "s-unknown"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(v["error"].as_str().unwrap().contains("unknown sender"));
+        let (s, _, _) = post(
+            &state,
+            "/fleet/v1/peers/send",
+            &laptop,
+            body("s-gone", "s-laptop"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _, _) = post(&state, "/fleet/v1/peers/send", &laptop, json!({"x": 1})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let view = token(&state, Role::View, "phone");
+        let (s, _, _) = post(
+            &state,
+            "/fleet/v1/peers/send",
+            &view,
+            body("s-mini", "s-laptop"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "machines only");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_429_after_burst() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (laptop, _) = two(&state).await;
+        let ok = CommandResult {
+            ok: true,
+            ..CommandResult::default()
+        };
+        let (task, _) = answer_deliveries(&state, ok);
+        for _ in 0..crate::fleet::server::peers::SEND_BURST {
+            let (s, _, v) = post(
+                &state,
+                "/fleet/v1/peers/send",
+                &laptop,
+                body("s-mini", "s-laptop"),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+        let (s, retry, v) = post(
+            &state,
+            "/fleet/v1/peers/send",
+            &laptop,
+            body("s-mini", "s-laptop"),
+        )
+        .await;
+        task.abort();
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+        assert_eq!(retry.as_deref(), Some("1"));
+        assert!(v["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_report_queues_the_other_machine_its_peers() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        two(&state).await;
+        let cmds = state.registry().take_commands("laptop");
+        let peers: Vec<_> = cmds
+            .iter()
+            .filter_map(|q| match &q.command {
+                Command::Peers { peers, .. } => Some(peers.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].len(), 1);
+        assert_eq!(peers[0][0].machine, "mini-1");
+        assert_eq!(peers[0][0].entry.session_id, "s-mini");
+    }
+}

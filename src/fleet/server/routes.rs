@@ -28,6 +28,7 @@ use crate::server::auth::{bearer_of, FleetClient};
 
 mod assistant;
 mod mcp;
+mod peers;
 mod sync;
 mod transcript;
 mod uploads;
@@ -141,6 +142,7 @@ pub fn router(state: Shared) -> Router {
         .merge(assistant::routes())
         .merge(sync::routes())
         .merge(mcp::routes())
+        .merge(peers::routes())
         .layer(middleware::from_fn(version_gate))
         // Claude Code's MCP client and a browser: no protocol header.
         .merge(mcp::open_routes())

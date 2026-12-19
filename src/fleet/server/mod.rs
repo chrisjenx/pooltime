@@ -4,6 +4,7 @@
 pub mod assistant;
 pub mod auth;
 pub mod mcp;
+pub mod peers;
 pub mod placement;
 pub mod push;
 pub mod registry;
@@ -228,6 +229,8 @@ pub struct FleetState {
     update_policy: Mutex<update::PolicyFile>,
     /// Each machine's versions and last update, as reported.
     versions: Mutex<update::VersionBook>,
+    /// Peer messages each machine sent lately ([`peers::RateLimit`]).
+    peer_sends: Mutex<peers::RateLimit>,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -356,6 +359,7 @@ impl FleetState {
             sampled: Default::default(),
             sync,
             mcp,
+            peer_sends: Mutex::default(),
         })
     }
 
@@ -495,6 +499,20 @@ impl FleetState {
                 tokio::time::sleep(REVOKED_SWEEP).await;
                 let Some(state) = weak.upgrade() else { return };
                 state.forget_revoked();
+            }
+        });
+    }
+
+    /// Re-push peer snapshots when a machine goes offline (reports push them otherwise). Needs a
+    /// tokio runtime.
+    pub fn start_peer_sweeps(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let every = (self.settings.stale_after / 3).clamp(Duration::from_secs(1), PEER_SWEEP);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(state) = weak.upgrade() else { return };
+                state.registry().sweep_peers(Instant::now());
             }
         });
     }
@@ -690,6 +708,9 @@ const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
 const REVOKED_SWEEP: Duration = Duration::from_secs(15);
 
+/// The longest gap between two checks for a peers-capable machine gone offline.
+const PEER_SWEEP: Duration = Duration::from_secs(5);
+
 /// The fleet server's port when none was ever recorded.
 pub const DEFAULT_PORT: u16 = 3470;
 
@@ -844,6 +865,7 @@ impl Hosted {
         }
         state.start_upload_sweeps();
         state.start_revoked_sweeps();
+        state.start_peer_sweeps();
         serve(listener, self.tls, router(state)).await
     }
 

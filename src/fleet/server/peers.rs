@@ -1,0 +1,745 @@
+//! Fleet peers on the server: each peers-capable machine gets a snapshot of the other machines'
+//! live sessions in the profiles it serves ([`snapshot_for`], pushed as [`Command::Peers`] when its
+//! [`rev_of`] differs from what the machine applied), and `POST /fleet/v1/peers/send` relays one
+//! session's message to a session on another machine ([`validate_send`], [`RateLimit`]).
+//!
+//! None of this touches the assistant, push notifications or transcripts.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+
+use super::registry::Registry;
+use crate::fleet::proto::{capability, MachineReport, PeerEntry, RemotePeer};
+
+/// How long the server remembers a session it saw in a machine's `peers` (a target restarting
+/// between reports, a sender started moments ago).
+pub const RECENT_FOR: Duration = Duration::from_secs(30);
+/// The longest message line the server relays.
+pub const MAX_LINE: usize = 1 << 20;
+/// The send route's body limit.
+pub const SEND_LIMIT: usize = 2 << 20;
+/// How long the send route waits for the target machine's answer.
+pub const SEND_WAIT: Duration = Duration::from_secs(75);
+/// Messages one machine may send in a burst, and the refill per second after it.
+pub const SEND_BURST: u32 = 30;
+pub const SEND_PER_SEC: f64 = 2.0;
+
+/// `POST /fleet/v1/peers/send`'s body (the agent's `SendRequest`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SendBody {
+    pub profile: String,
+    pub to_machine: String,
+    pub to_session: String,
+    pub from_session: String,
+    pub line: String,
+}
+
+/// The profiles `report`'s machine serves: its profile ids, or (an older report without them)
+/// the profiles of the sessions it exports.
+fn served(report: &MachineReport) -> BTreeSet<&str> {
+    if report.profiles.is_empty() {
+        report.peers.iter().map(|p| p.profile.as_str()).collect()
+    } else {
+        report.profiles.iter().map(|p| p.id.as_str()).collect()
+    }
+}
+
+fn lists(report: &MachineReport, cap: &str) -> bool {
+    report.capabilities.iter().any(|c| c == cap)
+}
+
+/// For machine `m`: the other online peers-capable machines' entries in profiles both serve,
+/// never `m`'s own, sorted by machine, profile and session.
+pub fn snapshot_for(reg: &Registry, m: &str, now: Instant) -> Vec<RemotePeer> {
+    let Some(me) = reg.report_of(m) else {
+        return Vec::new();
+    };
+    let mine = served(me);
+    let mut out: Vec<RemotePeer> = reg
+        .machine_names()
+        .filter(|name| name.as_str() != m && reg.is_online(name, now))
+        .filter_map(|name| reg.report_of(name).map(|r| (name, r)))
+        .filter(|(_, r)| lists(r, capability::PEERS))
+        .flat_map(|(name, r)| {
+            r.peers
+                .iter()
+                .filter(|e| !e.session_id.is_empty() && mine.contains(e.profile.as_str()))
+                .map(move |e| RemotePeer {
+                    machine: name.clone(),
+                    entry: e.clone(),
+                })
+        })
+        .collect();
+    sort(&mut out);
+    out
+}
+
+fn sort(peers: &mut [RemotePeer]) {
+    peers.sort_by(|a, b| {
+        (&a.machine, &a.entry.profile, &a.entry.session_id).cmp(&(
+            &b.machine,
+            &b.entry.profile,
+            &b.entry.session_id,
+        ))
+    });
+}
+
+/// The snapshot's revision: the first 16 hex chars of the SHA-256 of its canonical JSON
+/// (sorted), so the same content has the same rev in any order and across server restarts.
+pub fn rev_of(peers: &[RemotePeer]) -> String {
+    let mut sorted = peers.to_vec();
+    sort(&mut sorted);
+    let json = serde_json::to_vec(&sorted).unwrap_or_default();
+    let mut hex = hex::encode(sha2::Sha256::digest(&json));
+    hex.truncate(16);
+    hex
+}
+
+/// Push each online peers-capable machine its snapshot when its rev differs from the one it
+/// applied and from the one last queued for it. `reporter` (the machine whose report this
+/// follows) gets a non-empty snapshot whenever it reports no rev (its agent just started).
+/// Returns the online peers-capable machines.
+pub(super) fn sync(reg: &mut Registry, reporter: Option<&str>, now: Instant) -> Vec<String> {
+    let targets: Vec<String> = reg
+        .machine_names()
+        .filter(|name| reg.is_online(name, now))
+        .filter(|name| {
+            reg.report_of(name)
+                .is_some_and(|r| lists(r, capability::PEERS))
+        })
+        .cloned()
+        .collect();
+    let mut due = Vec::new();
+    for m in &targets {
+        let snap = snapshot_for(reg, m, now);
+        let rev = rev_of(&snap);
+        let applied = reg.report_of(m).and_then(|r| r.peers_rev.clone());
+        let sent = reg.peers_sent(m);
+        let send = match applied.as_deref() {
+            Some(a) if a == rev => false,
+            None if reporter == Some(m.as_str()) && !snap.is_empty() => true,
+            // A fresh agent has no stand-ins: an empty snapshot only goes to replace one sent.
+            None if sent.is_none() => !snap.is_empty(),
+            _ => sent != Some(rev.as_str()),
+        };
+        if send {
+            due.push((m.clone(), rev, snap));
+        }
+    }
+    for (m, rev, snap) in due {
+        reg.enqueue_peers(&m, rev, snap, now);
+    }
+    targets
+}
+
+/// Sessions seen lately in machines' `peers`: (machine, profile, session) → when last seen.
+#[derive(Debug, Default)]
+pub struct Recent {
+    seen: HashMap<(String, String, String), Instant>,
+}
+
+impl Recent {
+    /// `machine` reports `peers` at `now`; entries older than [`RECENT_FOR`] are forgotten.
+    pub fn note(&mut self, machine: &str, peers: &[PeerEntry], now: Instant) {
+        self.seen
+            .retain(|_, at| now.saturating_duration_since(*at) < RECENT_FOR);
+        for p in peers {
+            self.seen.insert(
+                (machine.to_owned(), p.profile.clone(), p.session_id.clone()),
+                now,
+            );
+        }
+    }
+
+    /// Whether `machine` listed `session` in `profile` within [`RECENT_FOR`] of `now`.
+    pub fn seen(&self, machine: &str, profile: &str, session: &str, now: Instant) -> bool {
+        if session.is_empty() {
+            return false;
+        }
+        self.seen
+            .get(&(machine.to_owned(), profile.to_owned(), session.to_owned()))
+            .is_some_and(|at| now.saturating_duration_since(*at) < RECENT_FOR)
+    }
+}
+
+/// A token bucket per key (the sending machine).
+#[derive(Debug)]
+pub struct RateLimit {
+    burst: f64,
+    per_sec: f64,
+    buckets: HashMap<String, (f64, Instant)>,
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        RateLimit::new(SEND_BURST, SEND_PER_SEC)
+    }
+}
+
+impl RateLimit {
+    pub fn new(burst: u32, per_sec: f64) -> RateLimit {
+        RateLimit {
+            burst: f64::from(burst),
+            per_sec,
+            buckets: HashMap::new(),
+        }
+    }
+
+    /// Take one token for `key` at `now`, or `Err(wait)` until one is there.
+    pub fn take(&mut self, key: &str, now: Instant) -> Result<(), Duration> {
+        let (burst, per_sec) = (self.burst, self.per_sec);
+        // Full buckets carry nothing: forget them so the map stays small.
+        self.buckets.retain(|_, (tokens, at)| {
+            *tokens + now.saturating_duration_since(*at).as_secs_f64() * per_sec < burst
+        });
+        let (tokens, at) = self.buckets.entry(key.to_owned()).or_insert((burst, now));
+        *tokens = (*tokens + now.saturating_duration_since(*at).as_secs_f64() * per_sec).min(burst);
+        *at = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(Duration::from_secs_f64((1.0 - *tokens) / per_sec))
+        }
+    }
+}
+
+/// Why the server refuses to relay a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendRefusal {
+    /// The target is on the sender's own machine.
+    SelfTarget,
+    /// One of the two machines doesn't serve the profile (or share sessions at all).
+    Profile,
+    /// The target machine takes no messages from other machines' sessions.
+    Inbound,
+    /// The target machine is offline or hasn't listed the session lately.
+    UnknownTarget,
+    /// The server hasn't seen the sending session in the caller's `peers` lately.
+    UnknownSender,
+    /// The line is over [`MAX_LINE`].
+    TooBig,
+    /// The line is not one JSON line with `msgV: 1`.
+    BadLine,
+}
+
+impl SendRefusal {
+    /// The HTTP status the send route answers with.
+    pub fn status(self) -> u16 {
+        match self {
+            SendRefusal::SelfTarget | SendRefusal::Profile | SendRefusal::Inbound => 403,
+            SendRefusal::UnknownTarget => 404,
+            SendRefusal::UnknownSender => 409,
+            SendRefusal::TooBig => 413,
+            SendRefusal::BadLine => 400,
+        }
+    }
+}
+
+/// Shown to the sending session: no machine's hostname or socket path.
+impl std::fmt::Display for SendRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SendRefusal::SelfTarget => {
+                "that session is on this machine: message it directly, not through the fleet"
+            }
+            SendRefusal::Profile => {
+                "the two machines do not both share sessions in this Claude Code profile"
+            }
+            SendRefusal::Inbound => {
+                "the target machine does not take messages from other machines' sessions"
+            }
+            SendRefusal::UnknownTarget => {
+                "the target session is not running (or its machine is offline)"
+            }
+            SendRefusal::UnknownSender => {
+                "unknown sender: the fleet server has not seen the sending session yet"
+            }
+            SendRefusal::TooBig => "the message is too big (the limit is 1 MiB)",
+            SendRefusal::BadLine => "the message is not a valid cross-session message",
+        })
+    }
+}
+
+/// Whether `caller` may send `req` at `now`.
+pub fn validate_send(
+    reg: &Registry,
+    recent: &Recent,
+    caller: &str,
+    req: &SendBody,
+    now: Instant,
+) -> Result<(), SendRefusal> {
+    if req.line.len() > MAX_LINE {
+        return Err(SendRefusal::TooBig);
+    }
+    let one_line = !req.line.contains(['\n', '\r']);
+    let msg_v = serde_json::from_str::<serde_json::Value>(&req.line)
+        .ok()
+        .and_then(|v| v.get("msgV").and_then(serde_json::Value::as_u64));
+    if !one_line || msg_v != Some(1) {
+        return Err(SendRefusal::BadLine);
+    }
+    if req.to_machine == caller {
+        return Err(SendRefusal::SelfTarget);
+    }
+    let target = reg
+        .report_of(&req.to_machine)
+        .filter(|_| reg.is_online(&req.to_machine, now))
+        .ok_or(SendRefusal::UnknownTarget)?;
+    let from = reg
+        .report_of(caller)
+        .filter(|r| lists(r, capability::PEERS))
+        .ok_or(SendRefusal::Profile)?;
+    if !lists(target, capability::PEERS) || !lists(target, capability::PEERS_INBOUND) {
+        return Err(SendRefusal::Inbound);
+    }
+    if !served(target).contains(req.profile.as_str())
+        || !served(from).contains(req.profile.as_str())
+    {
+        return Err(SendRefusal::Profile);
+    }
+    if !recent.seen(&req.to_machine, &req.profile, &req.to_session, now) {
+        return Err(SendRefusal::UnknownTarget);
+    }
+    if !recent.seen(caller, &req.profile, &req.from_session, now) {
+        return Err(SendRefusal::UnknownSender);
+    }
+    Ok(())
+}
+
+/// The sending session's name as `caller` reports it, else the first 8 chars of its id.
+pub fn sender_name(reg: &Registry, caller: &str, req: &SendBody) -> String {
+    reg.report_of(caller)
+        .and_then(|r| {
+            r.peers
+                .iter()
+                .find(|p| p.profile == req.profile && p.session_id == req.from_session)
+        })
+        .map(|p| p.name.trim())
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| req.from_session.chars().take(8).collect(), str::to_owned)
+}
+
+/// An agent's delivery error as the sending session may see it: paths and socket addresses
+/// replaced, at most 300 chars.
+pub fn scrub(error: &str) -> String {
+    let words: Vec<String> = error
+        .split(' ')
+        .map(|w| {
+            if w.contains('/') || w.starts_with("uds:") {
+                "<path>".to_owned()
+            } else {
+                w.to_owned()
+            }
+        })
+        .collect();
+    words.join(" ").chars().take(300).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::{Command, ProfileInfo, QueuedCommand};
+
+    const STALE: Duration = Duration::from_secs(15);
+    const LINE: &str = r#"{"msgV":1,"type":"user"}"#;
+
+    fn entry(profile: &str, session: &str, name: &str) -> PeerEntry {
+        PeerEntry {
+            profile: profile.into(),
+            session_id: session.into(),
+            name: name.into(),
+            status: "idle".into(),
+            ..PeerEntry::default()
+        }
+    }
+
+    fn profiles(ids: &[&str]) -> Vec<ProfileInfo> {
+        ids.iter()
+            .map(|id| ProfileInfo {
+                id: (*id).into(),
+                ..ProfileInfo::default()
+            })
+            .collect()
+    }
+
+    fn machine(caps: &[&str], served: &[&str], peers: Vec<PeerEntry>) -> MachineReport {
+        MachineReport {
+            capabilities: caps.iter().map(|c| (*c).into()).collect(),
+            profiles: profiles(served),
+            peers,
+            ..MachineReport::default()
+        }
+    }
+
+    const BOTH: &[&str] = &[capability::PEERS, capability::PEERS_INBOUND];
+
+    fn peers_cmds(cmds: &[QueuedCommand]) -> Vec<String> {
+        cmds.iter()
+            .filter_map(|q| match &q.command {
+                Command::Peers { rev, .. } => Some(rev.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn remote(machine: &str, profile: &str, session: &str) -> RemotePeer {
+        RemotePeer {
+            machine: machine.into(),
+            entry: entry(profile, session, "x"),
+        }
+    }
+
+    #[test]
+    fn snapshot_excludes_own_machine_other_profiles_and_offline() {
+        let mut reg = Registry::new(STALE);
+        let t0 = Instant::now();
+        reg.report(
+            "mini-2",
+            machine(BOTH, &["personal"], vec![entry("personal", "s-old", "old")]),
+            t0,
+        );
+        let t1 = t0 + Duration::from_secs(20);
+        reg.report(
+            "laptop",
+            machine(
+                BOTH,
+                &["personal"],
+                vec![entry("personal", "s-mine", "mine")],
+            ),
+            t1,
+        );
+        reg.report(
+            "mini-1",
+            machine(
+                BOTH,
+                &["personal", "work"],
+                vec![
+                    entry("personal", "s-a", "api"),
+                    entry("work", "s-w", "work"),
+                    entry("other", "s-o", "other"),
+                ],
+            ),
+            t1,
+        );
+        // A machine without the capability is never in a snapshot.
+        reg.report(
+            "mini-3",
+            machine(&[], &["personal"], vec![entry("personal", "s-x", "x")]),
+            t1,
+        );
+        let snap = snapshot_for(&reg, "laptop", t1);
+        let ids: Vec<(&str, &str)> = snap
+            .iter()
+            .map(|p| (p.machine.as_str(), p.entry.session_id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [("mini-1", "s-a")],
+            "not own, not work/other, not offline"
+        );
+        let theirs = snapshot_for(&reg, "mini-1", t1);
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(theirs[0].machine, "laptop");
+        assert_eq!(theirs[0].entry.name, "mine");
+    }
+
+    #[test]
+    fn rev_is_stable_across_order_and_server_restart() {
+        let a = vec![remote("mini-1", "p", "s1"), remote("laptop", "p", "s2")];
+        let b = vec![remote("laptop", "p", "s2"), remote("mini-1", "p", "s1")];
+        assert_eq!(rev_of(&a), rev_of(&b));
+        assert_eq!(rev_of(&a).len(), 16);
+        assert!(rev_of(&a).chars().all(|c| c.is_ascii_hexdigit()));
+        // Content only: a fixed value, the same in every process.
+        assert_eq!(rev_of(&[]), rev_of(&[]));
+        let fixed = rev_of(&[remote("mini-1", "p", "s1")]);
+        assert_eq!(fixed, {
+            let json = serde_json::to_vec(&vec![remote("mini-1", "p", "s1")]).unwrap();
+            hex::encode(sha2::Sha256::digest(&json))[..16].to_owned()
+        });
+        let mut c = a.clone();
+        c[0].entry.status = "busy".into();
+        assert_ne!(rev_of(&a), rev_of(&c), "a status change is a new rev");
+    }
+
+    #[test]
+    fn peers_is_coalesced_in_queue_and_in_flight() {
+        let mut reg = Registry::new(STALE);
+        let now = Instant::now();
+        reg.report("mini-1", machine(BOTH, &["p"], vec![]), now);
+        reg.enqueue_peers("mini-1", "r1".into(), vec![], now);
+        assert_eq!(peers_cmds(&reg.deliver("mini-1")), ["r1"], "r1 in flight");
+        reg.enqueue_peers("mini-1", "r2".into(), vec![], now);
+        assert_eq!(
+            peers_cmds(&reg.deliver("mini-1")),
+            ["r2"],
+            "the in-flight r1 is not handed out again"
+        );
+        reg.enqueue_peers("mini-1", "r3".into(), vec![], now);
+        reg.enqueue_peers("mini-1", "r4".into(), vec![], now);
+        assert_eq!(
+            peers_cmds(&reg.deliver("mini-1")),
+            ["r4"],
+            "only the newest"
+        );
+        assert_eq!(reg.peers_sent("mini-1"), Some("r4"));
+    }
+
+    #[test]
+    fn a_report_pushes_the_other_machines_their_new_snapshot_once() {
+        let mut reg = Registry::new(STALE);
+        let now = Instant::now();
+        reg.report("laptop", machine(BOTH, &["p"], vec![]), now);
+        assert!(reg.deliver("laptop").is_empty(), "nothing to show yet");
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s1", "a")]),
+            now,
+        );
+        let sent = reg.deliver("laptop");
+        let rev = rev_of(&[RemotePeer {
+            machine: "mini-1".into(),
+            entry: entry("p", "s1", "a"),
+        }]);
+        assert_eq!(peers_cmds(&sent), vec![rev.clone()]);
+        reg.ack("laptop", &[sent[0].id.clone()]);
+        // Another report before the laptop applied it: not queued again.
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s1", "a")]),
+            now,
+        );
+        assert!(reg.deliver("laptop").is_empty());
+        // The laptop applied it: nothing either.
+        let mut applied = machine(BOTH, &["p"], vec![]);
+        applied.peers_rev = Some(rev);
+        reg.report("laptop", applied, now);
+        assert!(reg.deliver("laptop").is_empty());
+        // mini-1 sees nothing of the laptop's (which exports nothing): nothing to send.
+        assert!(peers_cmds(&reg.deliver("mini-1")).is_empty());
+    }
+
+    #[test]
+    fn report_with_stale_rev_gets_peers_again() {
+        let mut reg = Registry::new(STALE);
+        let now = Instant::now();
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s1", "a")]),
+            now,
+        );
+        reg.report("laptop", machine(BOTH, &["p"], vec![]), now);
+        let sent = reg.deliver("laptop");
+        let rev = peers_cmds(&sent)[0].clone();
+        reg.ack("laptop", &[sent[0].id.clone()]);
+        let mut applied = machine(BOTH, &["p"], vec![]);
+        applied.peers_rev = Some(rev.clone());
+        reg.report("laptop", applied, now);
+        assert!(reg.deliver("laptop").is_empty());
+        // The agent restarted: no rev applied. It gets the snapshot again, every time.
+        reg.report("laptop", machine(BOTH, &["p"], vec![]), now);
+        assert_eq!(peers_cmds(&reg.deliver("laptop")), vec![rev.clone()]);
+        reg.report("laptop", machine(BOTH, &["p"], vec![]), now);
+        assert_eq!(peers_cmds(&reg.deliver("laptop")), vec![rev.clone()]);
+        // A report with an old rev (not the one last queued) gets it again too.
+        reg.report("mini-1", machine(BOTH, &["p"], vec![]), now);
+        let empty = rev_of(&[]);
+        assert_eq!(peers_cmds(&reg.deliver("laptop")), vec![empty.clone()]);
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s1", "a")]),
+            now,
+        );
+        assert_eq!(peers_cmds(&reg.deliver("laptop")), [rev]);
+    }
+
+    #[test]
+    fn a_machine_going_offline_leaves_the_others_snapshots() {
+        let mut reg = Registry::new(STALE);
+        let t0 = Instant::now();
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s1", "a")]),
+            t0,
+        );
+        let t1 = t0 + Duration::from_secs(10);
+        reg.report("laptop", machine(BOTH, &["p"], vec![]), t1);
+        let sent = reg.deliver("laptop");
+        assert_eq!(peers_cmds(&sent).len(), 1);
+        reg.ack("laptop", &[sent[0].id.clone()]);
+        reg.sweep_peers(t1);
+        assert!(reg.deliver("laptop").is_empty(), "nothing changed");
+        let t2 = t0 + Duration::from_secs(16);
+        reg.touch("laptop", t2);
+        reg.sweep_peers(t2);
+        assert_eq!(peers_cmds(&reg.deliver("laptop")), [rev_of(&[])]);
+    }
+
+    fn send_body(to: &str, to_session: &str, from_session: &str) -> SendBody {
+        SendBody {
+            profile: "p".into(),
+            to_machine: to.into(),
+            to_session: to_session.into(),
+            from_session: from_session.into(),
+            line: LINE.into(),
+        }
+    }
+
+    #[test]
+    fn send_refusals() {
+        let mut reg = Registry::new(STALE);
+        let now = Instant::now();
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![entry("p", "s-me", "me")]),
+            now,
+        );
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s-t", "t")]),
+            now,
+        );
+        reg.report(
+            "mini-2",
+            machine(&[capability::PEERS], &["p"], vec![entry("p", "s-2", "t")]),
+            now,
+        );
+        reg.report(
+            "mini-3",
+            machine(BOTH, &["q"], vec![entry("q", "s-3", "t")]),
+            now,
+        );
+        let check =
+            |reg: &Registry, b: &SendBody| validate_send(reg, reg.recent(), "laptop", b, now);
+        let ok = send_body("mini-1", "s-t", "s-me");
+        assert_eq!(check(&reg, &ok), Ok(()));
+        assert_eq!(
+            check(&reg, &send_body("laptop", "s-me", "s-me")),
+            Err(SendRefusal::SelfTarget)
+        );
+        let mut other = send_body("mini-3", "s-3", "s-me");
+        assert_eq!(check(&reg, &other), Err(SendRefusal::Profile));
+        other.profile = "q".into();
+        assert_eq!(
+            check(&reg, &other),
+            Err(SendRefusal::Profile),
+            "laptop lacks q"
+        );
+        assert_eq!(
+            check(&reg, &send_body("mini-2", "s-2", "s-me")),
+            Err(SendRefusal::Inbound)
+        );
+        assert_eq!(
+            check(&reg, &send_body("mini-1", "s-gone", "s-me")),
+            Err(SendRefusal::UnknownTarget)
+        );
+        assert_eq!(
+            check(&reg, &send_body("mini-9", "s-t", "s-me")),
+            Err(SendRefusal::UnknownTarget)
+        );
+        assert_eq!(
+            check(&reg, &send_body("mini-1", "s-t", "s-new")),
+            Err(SendRefusal::UnknownSender)
+        );
+        let mut big = ok.clone();
+        big.line = format!(r#"{{"msgV":1,"pad":"{}"}}"#, "x".repeat(MAX_LINE));
+        assert_eq!(check(&reg, &big), Err(SendRefusal::TooBig));
+        for line in [
+            "not json",
+            r#"{"msgV":2}"#,
+            "{\"msgV\":1,\n\"type\":\"user\"}",
+        ] {
+            let mut bad = ok.clone();
+            bad.line = line.into();
+            assert_eq!(check(&reg, &bad), Err(SendRefusal::BadLine), "{line}");
+        }
+        // Statuses and texts as the agent reads them.
+        assert_eq!(SendRefusal::UnknownSender.status(), 409);
+        assert!(SendRefusal::UnknownSender
+            .to_string()
+            .contains("unknown sender"));
+        for r in [
+            SendRefusal::SelfTarget,
+            SendRefusal::Profile,
+            SendRefusal::Inbound,
+        ] {
+            assert_eq!(r.status(), 403);
+        }
+        assert_eq!(SendRefusal::UnknownTarget.status(), 404);
+        assert_eq!(SendRefusal::TooBig.status(), 413);
+        assert_eq!(SendRefusal::BadLine.status(), 400);
+    }
+
+    #[test]
+    fn a_report_without_profiles_serves_its_peers_profiles() {
+        let mut reg = Registry::new(STALE);
+        let now = Instant::now();
+        reg.report(
+            "laptop",
+            machine(BOTH, &[], vec![entry("p", "s-me", "me")]),
+            now,
+        );
+        reg.report(
+            "mini-1",
+            machine(BOTH, &[], vec![entry("p", "s-t", "t")]),
+            now,
+        );
+        let b = send_body("mini-1", "s-t", "s-me");
+        assert_eq!(validate_send(&reg, reg.recent(), "laptop", &b, now), Ok(()));
+        assert_eq!(snapshot_for(&reg, "laptop", now).len(), 1);
+    }
+
+    #[test]
+    fn recent_memory_accepts_a_target_gone_for_29s_not_31s() {
+        let mut recent = Recent::default();
+        let t0 = Instant::now();
+        recent.note("mini-1", &[entry("p", "s1", "a")], t0);
+        let t1 = t0 + Duration::from_secs(5);
+        recent.note("mini-1", &[], t1);
+        assert!(recent.seen("mini-1", "p", "s1", t0 + Duration::from_secs(29)));
+        assert!(!recent.seen("mini-1", "p", "s1", t0 + Duration::from_secs(31)));
+        assert!(!recent.seen("mini-1", "q", "s1", t1), "per profile");
+        assert!(!recent.seen("laptop", "p", "s1", t1), "per machine");
+    }
+
+    #[test]
+    fn rate_limit_allows_a_burst_then_refills() {
+        let mut rl = RateLimit::default();
+        let now = Instant::now();
+        for _ in 0..SEND_BURST {
+            assert_eq!(rl.take("laptop", now), Ok(()));
+        }
+        let wait = rl.take("laptop", now).unwrap_err();
+        assert!(wait > Duration::ZERO && wait <= Duration::from_millis(500));
+        assert_eq!(rl.take("mini-1", now), Ok(()), "per machine");
+        assert_eq!(rl.take("laptop", now + Duration::from_millis(500)), Ok(()));
+        assert!(rl.take("laptop", now + Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn the_sender_name_falls_back_to_the_id_and_errors_lose_paths() {
+        let mut reg = Registry::new(STALE);
+        let now = Instant::now();
+        reg.report(
+            "laptop",
+            machine(
+                BOTH,
+                &["p"],
+                vec![entry("p", "s-named", "api"), entry("p", "0123456789ab", "")],
+            ),
+            now,
+        );
+        let mut b = send_body("mini-1", "s-t", "s-named");
+        assert_eq!(sender_name(&reg, "laptop", &b), "api");
+        b.from_session = "0123456789ab".into();
+        assert_eq!(sender_name(&reg, "laptop", &b), "01234567");
+        assert_eq!(
+            scrub("delivery failed: connect /tmp/cc-socks/1.sock refused"),
+            "delivery failed: connect <path> refused"
+        );
+    }
+}

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify};
 
+use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
     capability, server_capability, Command, CommandResult, FleetSession, MachineInfo,
@@ -57,6 +58,8 @@ struct Entry {
     /// so a burst of dispatches spreads out. Each goes when a report lists the session its
     /// dispatch started, the dispatch fails, or after [`PROVISIONAL_FOR`].
     placed: Vec<Placed>,
+    /// The rev of the last [`Command::Peers`] queued for this machine since it came online.
+    peers_sent: Option<String>,
 }
 
 /// A dispatch [`Registry::enqueue_placed`] queued, until its session shows up in a report.
@@ -165,6 +168,10 @@ pub struct Registry {
     weights: Weights,
     /// Why each session the server started lately went where it did, by session id.
     placements: HashMap<String, (Placement, Instant)>,
+    /// Sessions seen lately in machines' `peers`.
+    recent: Recent,
+    /// The online peers-capable machines at the last peers sync, to notice one going offline.
+    peers_online: Vec<String>,
 }
 
 /// The last snapshot as JSON, valid while `version` and each machine's online state hold.
@@ -194,6 +201,8 @@ impl Registry {
             .to_vec(),
             weights: Weights::new(),
             placements: HashMap::new(),
+            recent: Recent::default(),
+            peers_online: Vec::new(),
         }
     }
 
@@ -263,6 +272,7 @@ impl Registry {
         let gone = self.machines.len() != before;
         if gone {
             self.version = self.version.wrapping_add(1);
+            self.sweep_peers(Instant::now());
         }
         gone
     }
@@ -300,6 +310,10 @@ impl Registry {
                 e.report = report;
                 e.last_seen = now;
                 e.reclaim(was_offline, now);
+                if was_offline {
+                    // Back from offline: what was queued then says nothing of what it has.
+                    e.peers_sent = None;
+                }
                 let listed = &e.report.sessions;
                 e.provisional.retain(|(s, at)| {
                     now.saturating_duration_since(*at) < PROVISIONAL_FOR
@@ -316,11 +330,16 @@ impl Registry {
                     claimed: HashMap::new(),
                     provisional: Vec::new(),
                     placed: Vec::new(),
+                    peers_sent: None,
                 };
                 e.reclaim(true, now);
                 self.machines.insert(name.to_string(), e);
             }
         }
+        if let Some(e) = self.machines.get(name) {
+            self.recent.note(name, &e.report.peers, now);
+        }
+        self.peers_online = super::peers::sync(self, Some(name), now);
     }
 
     /// An agent polling for commands: counts as a heartbeat. `None` until it has reported.
@@ -329,6 +348,7 @@ impl Registry {
         let e = self.machines.get_mut(name)?;
         if now.saturating_duration_since(e.last_seen) >= stale {
             e.reclaim(true, now);
+            e.peers_sent = None;
         }
         e.last_seen = now;
         self.version = self.version.wrapping_add(1);
@@ -755,6 +775,87 @@ impl Registry {
                 e.queue.retain(|q| q.id != id);
                 e.in_flight.retain(|f| f.command.id != id);
             }
+        }
+    }
+}
+
+impl Registry {
+    /// Every machine's name, offline ones included.
+    pub fn machine_names(&self) -> impl Iterator<Item = &String> {
+        self.machines.keys()
+    }
+
+    /// Whether `machine` has reported and is online at `now`.
+    pub fn is_online(&self, machine: &str, now: Instant) -> bool {
+        self.machines
+            .get(machine)
+            .is_some_and(|e| self.online(e, now))
+    }
+
+    /// Sessions seen lately in machines' `peers`.
+    pub fn recent(&self) -> &Recent {
+        &self.recent
+    }
+
+    /// The rev of the last `Peers` queued for `machine` since it came online.
+    pub fn peers_sent(&self, machine: &str) -> Option<&str> {
+        self.machines.get(machine)?.peers_sent.as_deref()
+    }
+
+    /// Queue `Peers { rev, peers }` for `machine`, dropping any queued or in-flight `Peers` for
+    /// it first (only the newest matters; nobody waits for its answer).
+    pub fn enqueue_peers(
+        &mut self,
+        machine: &str,
+        rev: String,
+        peers: Vec<crate::fleet::proto::RemotePeer>,
+        now: Instant,
+    ) {
+        let Some(e) = self.machines.get_mut(machine) else {
+            return;
+        };
+        let is_peers = |c: &QueuedCommand| matches!(c.command, Command::Peers { .. });
+        let mut dropped: Vec<String> = e
+            .queue
+            .iter()
+            .filter(|q| is_peers(q))
+            .map(|q| q.id.clone())
+            .collect();
+        dropped.extend(
+            e.in_flight
+                .iter()
+                .filter(|f| is_peers(&f.command))
+                .map(|f| f.command.id.clone()),
+        );
+        e.queue.retain(|q| !is_peers(q));
+        e.in_flight.retain(|f| !is_peers(&f.command));
+        for id in &dropped {
+            self.pending.remove(id);
+        }
+        let command = Command::Peers {
+            rev: rev.clone(),
+            peers,
+        };
+        // Nobody waits for the answer: the agent's next report carries the rev it applied.
+        if self.enqueue(machine, command, now).is_ok() {
+            if let Some(e) = self.machines.get_mut(machine) {
+                e.peers_sent = Some(rev);
+            }
+        }
+    }
+
+    /// Re-push snapshots when a peers-capable machine went on- or offline since the last sync.
+    pub fn sweep_peers(&mut self, now: Instant) {
+        let online: Vec<String> = self
+            .machines
+            .iter()
+            .filter(|(_, e)| {
+                self.online(e, now) && e.report.capabilities.iter().any(|c| c == capability::PEERS)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if online != self.peers_online {
+            self.peers_online = super::peers::sync(self, None, now);
         }
     }
 }
