@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::fleet::proto::MachineRole;
-use crate::fleet::proto::POOL_MCP_PATH;
+use crate::fleet::proto::{FLEET_MCP_PREFIX, POOL_MCP_PATH};
 use crate::fleet::server::mcp::{repo_segment, valid_name, PROXY_PREFIX};
 use crate::fsutil::{atomic_write, WriteOutcome};
 
@@ -246,7 +246,7 @@ pub fn released_in_projects(state_dir: &Path, profile: &str) -> Vec<(String, Str
 }
 
 /// Take the broker back for names let go after an edit here (`pooltime agent mcp use`), in
-/// every scope, and the pool's MCP entry.
+/// every scope, the pool's MCP entry and the fleet MCP entry.
 pub fn clear_released(state_dir: &Path, profile: &str) -> Result<()> {
     let mut w = load(state_dir, profile);
     let mut user = w.user();
@@ -262,6 +262,11 @@ pub fn clear_released(state_dir: &Path, profile: &str) -> Result<()> {
     if p.released {
         p.released = false;
         save_pool(state_dir, profile, &p)?;
+    }
+    let mut f = load_fleet(state_dir, profile);
+    if f.released {
+        f.released = false;
+        save_state(state_dir, &fleet_file(state_dir, profile), &f)?;
     }
     Ok(())
 }
@@ -971,20 +976,11 @@ fn pool_file(state_dir: &Path, profile: &str) -> PathBuf {
 
 /// What [`apply_pool`] last left in `profile`.
 pub fn load_pool(state_dir: &Path, profile: &str) -> PoolState {
-    std::fs::read(pool_file(state_dir, profile))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    load_state(&pool_file(state_dir, profile))
 }
 
 fn save_pool(state_dir: &Path, profile: &str, s: &PoolState) -> Result<()> {
-    crate::fsutil::create_private_dir(state_dir)?;
-    atomic_write(
-        &pool_file(state_dir, profile),
-        &serde_json::to_vec_pretty(s)?,
-        0o600,
-    )?;
-    Ok(())
+    save_state(state_dir, &pool_file(state_dir, profile), s)
 }
 
 /// Write the pool's MCP entry (`want`), or take the agent's out again (`None`, saying
@@ -997,7 +993,104 @@ pub fn apply_pool(
     want: Option<Value>,
     why_not: Option<String>,
 ) -> Result<PoolState> {
-    let before = load_pool(place.state_dir, place.profile);
+    apply_owned(
+        place,
+        &Owned {
+            name: crate::claude_code::mcp::MCP_SERVER_NAME,
+            file: pool_file(place.state_dir, place.profile),
+            what: "the pool's MCP entry",
+            theirs: "this machine has its own pooltime MCP entry (a pool here)",
+            is_kind: is_pool_entry,
+        },
+        want,
+        why_not,
+    )
+}
+
+/// The name of the fleet server's own MCP (`fleet_start`, `fleet_machines`) in `mcpServers`.
+pub const FLEET_MCP_NAME: &str = "pooltime-fleet";
+
+/// The `mcpServers` entry for the fleet server's own MCP for `profile`
+/// ([`FLEET_MCP_PREFIX`]`<profile>`, authenticated by `helper`).
+pub fn fleet_entry(server: &str, profile: &str, helper: &str) -> Value {
+    entry(
+        &format!(
+            "{}{FLEET_MCP_PREFIX}{profile}",
+            server.trim_end_matches('/')
+        ),
+        helper,
+    )
+}
+
+/// Whether an `mcpServers` entry is a fleet server's own MCP (on any machine).
+pub fn is_fleet_entry(v: &Value) -> bool {
+    v.get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.contains(FLEET_MCP_PREFIX))
+        && v.get("headersHelper").is_some()
+}
+
+fn fleet_file(state_dir: &Path, profile: &str) -> PathBuf {
+    state_dir.join(format!("mcp-fleet-{profile}.json"))
+}
+
+/// What [`apply_fleet`] last left in `profile`.
+pub fn load_fleet(state_dir: &Path, profile: &str) -> PoolState {
+    load_state(&fleet_file(state_dir, profile))
+}
+
+/// Write the fleet server's own MCP entry ([`FLEET_MCP_NAME`], `want`) or take the agent's out
+/// again (`None`: peers off here, or the server pinned), like [`apply_pool`]: an entry of the
+/// owner's under the name is never touched, and one they changed or deleted after the agent
+/// wrote it stays theirs until `pooltime agent mcp use`.
+pub fn apply_fleet(place: &Place, want: Option<Value>) -> Result<PoolState> {
+    apply_owned(
+        place,
+        &Owned {
+            name: FLEET_MCP_NAME,
+            file: fleet_file(place.state_dir, place.profile),
+            what: "the fleet MCP entry",
+            theirs: "this profile has its own pooltime-fleet MCP entry",
+            is_kind: is_fleet_entry,
+        },
+        want,
+        None,
+    )
+}
+
+/// One user-scope `mcpServers` name the agent owns while it wrote it ([`apply_owned`]).
+struct Owned<'a> {
+    name: &'a str,
+    /// Its record ([`PoolState`]).
+    file: PathBuf,
+    /// For messages.
+    what: &'a str,
+    /// `why_not` when an entry not the agent's holds the name.
+    theirs: &'a str,
+    /// Whether an entry is one the agent writes (on any machine).
+    is_kind: fn(&Value) -> bool,
+}
+
+fn load_state(file: &Path) -> PoolState {
+    std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(state_dir: &Path, file: &Path, s: &PoolState) -> Result<()> {
+    crate::fsutil::create_private_dir(state_dir)?;
+    atomic_write(file, &serde_json::to_vec_pretty(s)?, 0o600)?;
+    Ok(())
+}
+
+fn apply_owned(
+    place: &Place,
+    o: &Owned,
+    want: Option<Value>,
+    why_not: Option<String>,
+) -> Result<PoolState> {
+    let before = load_state(&o.file);
     if want.is_none() && before.written.is_none() && before.why_not == why_not {
         return Ok(before);
     }
@@ -1005,16 +1098,17 @@ pub fn apply_pool(
         let bytes = std::fs::read(place.claude_json)?;
         anyhow::ensure!(
             serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok(),
-            "{} doesn't parse (being written?); the pool's MCP entry left for the next pass",
-            place.claude_json.display()
+            "{} doesn't parse (being written?); {} left for the next pass",
+            place.claude_json.display(),
+            o.what
         );
     }
-    let name = crate::claude_code::mcp::MCP_SERVER_NAME;
+    let name = o.name;
     let current = crate::claude_code::read_top_key(place.claude_json, SERVERS_KEY)
         .and_then(|v| v.get(name).cloned());
     let ours = |cur: &Value| {
         before.written.as_ref() == Some(cur)
-            || (is_pool_entry(cur)
+            || ((o.is_kind)(cur)
                 && want
                     .as_ref()
                     .is_some_and(|w| w.get("url") == cur.get("url")))
@@ -1027,7 +1121,7 @@ pub fn apply_pool(
     // The agent's entry changed or gone since it wrote it: the owner's call.
     if before.written.is_some() && !current.as_ref().is_some_and(ours) {
         if !next.released {
-            tracing::warn!("mcp: the pool's MCP entry was changed here; this machine keeps that (pooltime agent mcp use takes it back)");
+            tracing::warn!("mcp: {} was changed here; this machine keeps that (pooltime agent mcp use takes it back)", o.what);
         }
         next.released = true;
     }
@@ -1036,7 +1130,7 @@ pub fn apply_pool(
         (Some(w), None) => Some(Some(w.clone())),
         (Some(w), Some(c)) if ours(c) => (c != w).then(|| Some(w.clone())),
         (Some(_), Some(_)) => {
-            next.why_not = Some("this machine has its own pooltime MCP entry (a pool here)".into());
+            next.why_not = Some(o.theirs.into());
             None
         }
         (None, Some(c)) if before.written.as_ref() == Some(c) || ours(c) => Some(None),
@@ -1080,11 +1174,12 @@ pub fn apply_pool(
             })?;
         anyhow::ensure!(
             out != WriteOutcome::GaveUp,
-            ".claude.json kept changing; the pool's MCP entry not written"
+            ".claude.json kept changing; {} not written",
+            o.what
         );
     }
     if next != before {
-        save_pool(place.state_dir, place.profile, &next)?;
+        save_state(place.state_dir, &o.file, &next)?;
     }
     Ok(next)
 }
@@ -1176,8 +1271,10 @@ pub fn header_json(server: &str, token: &str, server_url: Option<&str>) -> Resul
     let base = server.trim_end_matches('/');
     let prefix = format!("{base}{PROXY_PREFIX}");
     let pool = format!("{base}{POOL_MCP_PATH}");
+    let fleet = format!("{base}{FLEET_MCP_PREFIX}");
     match server_url {
         Some(u) if u.starts_with(&prefix) || u == pool => {}
+        Some(u) if u.len() > fleet.len() && u.starts_with(&fleet) => {}
         Some(_) => anyhow::bail!("refused: CLAUDE_CODE_MCP_SERVER_URL is not this agent's fleet server proxy ({prefix}…)"),
         None => anyhow::bail!(
             "refused: CLAUDE_CODE_MCP_SERVER_URL is not set (this is Claude Code's headersHelper for brokered MCP servers)"
@@ -2271,6 +2368,96 @@ mod tests {
             Some("https://fleet.example.com/fleet/v1/pool-mcp-evil")
         )
         .is_err());
+    }
+
+    #[test]
+    fn header_helper_allows_the_fleet_mcp_path() {
+        let ok = |u: &str| header_json("https://fleet.example.com", "tok-1", Some(u)).is_ok();
+        assert!(ok(
+            "https://fleet.example.com/fleet/v1/fleet-mcp/claude-personal"
+        ));
+        assert!(!ok("https://fleet.example.com/fleet/v1/fleet-mcp"));
+        assert!(!ok("https://fleet.example.com/fleet/v1/fleet-mcp-evil/x"));
+        assert!(!ok(
+            "https://evil.example.com/fleet/v1/fleet-mcp/claude-personal"
+        ));
+    }
+
+    #[test]
+    fn agent_writes_pooltime_fleet_entry_and_releases_edited_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (cj, st, state) = (
+            d.path().join(".claude.json"),
+            d.path().join("settings.json"),
+            d.path().join("fleet"),
+        );
+        let p = place(&state, &cj, &st);
+        let e = fleet_entry(SERVER, "claude-personal", HELPER);
+        assert_eq!(
+            e,
+            json!({
+                "type": "http",
+                "url": "https://fleet.example.com/fleet/v1/fleet-mcp/claude-personal",
+                "headersHelper": HELPER,
+            })
+        );
+        assert!(is_fleet_entry(&e));
+        assert!(!is_pool_entry(&e) && !is_broker_entry(&e));
+        let s = apply_fleet(&p, Some(e.clone())).unwrap();
+        assert_eq!(s.written.as_ref(), Some(&e));
+        assert_eq!(read(&cj)["mcpServers"][FLEET_MCP_NAME], e);
+        assert!(state.join("mcp-fleet-claude-personal.json").exists());
+        // Peers off (or the server pinned): taken out.
+        let s = apply_fleet(&p, None).unwrap();
+        assert!(s.written.is_none());
+        assert!(read(&cj)["mcpServers"].get(FLEET_MCP_NAME).is_none());
+
+        // An entry of the owner's under the name is never touched.
+        let theirs = json!({"type": "http", "url": "https://mcp.example.com/x"});
+        crate::claude_code::patch_json(&cj, |top| {
+            top["mcpServers"][FLEET_MCP_NAME] = theirs.clone();
+            true
+        })
+        .unwrap();
+        let s = apply_fleet(&p, Some(e.clone())).unwrap();
+        assert!(s.written.is_none());
+        assert_eq!(read(&cj)["mcpServers"][FLEET_MCP_NAME], theirs);
+        apply_fleet(&p, None).unwrap();
+        assert_eq!(read(&cj)["mcpServers"][FLEET_MCP_NAME], theirs);
+        crate::claude_code::patch_json(&cj, |top| {
+            top["mcpServers"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove(FLEET_MCP_NAME);
+            true
+        })
+        .unwrap();
+
+        // The owner edits the agent's entry: released, kept as they left it, also when peers go off.
+        apply_fleet(&p, Some(e.clone())).unwrap();
+        let edited = json!({"type": "http", "url": e["url"], "headers": {"X-Mine": "1"}});
+        crate::claude_code::patch_json(&cj, |top| {
+            top["mcpServers"][FLEET_MCP_NAME] = edited.clone();
+            true
+        })
+        .unwrap();
+        let s = apply_fleet(&p, Some(e.clone())).unwrap();
+        assert!(s.released);
+        assert_eq!(read(&cj)["mcpServers"][FLEET_MCP_NAME], edited);
+        apply_fleet(&p, None).unwrap();
+        assert_eq!(read(&cj)["mcpServers"][FLEET_MCP_NAME], edited);
+        // `agent mcp use` takes it back.
+        clear_released(&state, "claude-personal").unwrap();
+        crate::claude_code::patch_json(&cj, |top| {
+            top["mcpServers"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove(FLEET_MCP_NAME);
+            true
+        })
+        .unwrap();
+        apply_fleet(&p, Some(e.clone())).unwrap();
+        assert_eq!(read(&cj)["mcpServers"][FLEET_MCP_NAME], e);
     }
 
     #[test]

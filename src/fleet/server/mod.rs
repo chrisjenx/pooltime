@@ -231,6 +231,8 @@ pub struct FleetState {
     versions: Mutex<update::VersionBook>,
     /// Peer messages each machine sent lately ([`peers::RateLimit`]).
     peer_sends: Mutex<peers::RateLimit>,
+    /// `fleet_start`'s rate limits and running sessions ([`peers::Starts`]).
+    fleet_starts: Mutex<peers::Starts>,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -360,6 +362,7 @@ impl FleetState {
             sync,
             mcp,
             peer_sends: Mutex::default(),
+            fleet_starts: Mutex::default(),
         })
     }
 

@@ -921,6 +921,10 @@ pub struct McpBrokerList {
 /// Where the fleet server proxies the pool's MCP for machines (machine tokens only).
 pub const POOL_MCP_PATH: &str = "/fleet/v1/pool-mcp";
 
+/// Where the fleet server's own MCP (`fleet_start`, `fleet_machines`) is, followed by the
+/// Claude Code profile id (machine tokens only).
+pub const FLEET_MCP_PREFIX: &str = "/fleet/v1/fleet-mcp/";
+
 /// `POST /fleet/v1/mcp-broker/{profile}/{name}/login`: start a sign-in. The client secret (for
 /// a server without dynamic registration) is a credential: never logged.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -594,9 +594,23 @@ impl Registry {
         needs: &str,
         now: Instant,
     ) -> Result<Placement, PlacementError> {
+        self.place_among(repo, requested, needs, now, &|_| true)
+    }
+
+    /// [`Registry::place`] among the machines `allowed` passes only (a forced one too: one it
+    /// refuses is unknown here).
+    pub fn place_among(
+        &mut self,
+        repo: &str,
+        requested: Option<&str>,
+        needs: &str,
+        now: Instant,
+        allowed: &dyn Fn(&MachineReport) -> bool,
+    ) -> Result<Placement, PlacementError> {
         let candidates: Vec<Candidate<'_>> = self
             .machines
             .iter()
+            .filter(|(_, e)| allowed(&e.report))
             .filter(|(_, e)| {
                 requested.is_some() || e.report.capabilities.iter().any(|c| c == needs)
             })

@@ -645,6 +645,10 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
         agent::mcp::apply_pool(&place, None, None)?;
         had.push(crate::claude_code::mcp::MCP_SERVER_NAME.to_owned());
     }
+    if agent::mcp::load_fleet(dir, &p.id).written.is_some() {
+        agent::mcp::apply_fleet(&place, None)?;
+        had.push(agent::mcp::FLEET_MCP_NAME.to_owned());
+    }
     if !had.is_empty() {
         println!("brokered MCP servers given back: {}", had.join(", "));
     }

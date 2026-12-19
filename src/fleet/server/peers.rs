@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use super::registry::Registry;
-use crate::fleet::proto::{capability, MachineReport, PeerEntry, RemotePeer};
+use crate::fleet::proto::{capability, MachineReport, PeerEntry, RemotePeer, SessionState};
 
 /// How long the server remembers a session it saw in a machine's `peers` (a target restarting
 /// between reports, a sender started moments ago).
@@ -49,6 +49,11 @@ fn served(report: &MachineReport) -> BTreeSet<&str> {
     } else {
         report.profiles.iter().map(|p| p.id.as_str()).collect()
     }
+}
+
+/// Whether `report`'s machine serves `profile` ([`served`]).
+pub fn serves(report: &MachineReport, profile: &str) -> bool {
+    !profile.is_empty() && served(report).contains(profile)
 }
 
 fn lists(report: &MachineReport, cap: &str) -> bool {
@@ -220,6 +225,132 @@ impl RateLimit {
         } else {
             Err(Duration::from_secs_f64((1.0 - *tokens) / per_sec))
         }
+    }
+}
+
+/// `fleet_start` calls one machine may make per minute, and per hour.
+pub const STARTS_PER_MINUTE: usize = 3;
+pub const STARTS_PER_HOUR: usize = 20;
+/// Sessions started through `fleet_start` that may run fleet-wide at once.
+pub const MAX_RUNNING_STARTS: usize = 8;
+/// A session started through `fleet_start` counts as running this long even before a report
+/// lists it.
+pub const START_GRACE: Duration = Duration::from_secs(120);
+
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+const PENDING: &str = "pending:";
+
+/// Why the server refuses a `fleet_start`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartRefusal {
+    /// The calling machine started too many lately; try again after this long.
+    Rate(Duration),
+    /// [`MAX_RUNNING_STARTS`] sessions started this way are running.
+    Running,
+}
+
+impl std::fmt::Display for StartRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartRefusal::Rate(wait) => write!(
+                f,
+                "too many fleet_start calls from this machine (at most {STARTS_PER_MINUTE} a minute and {STARTS_PER_HOUR} an hour): try again in {} s",
+                wait.as_secs_f64().ceil().max(1.0) as u64
+            ),
+            StartRefusal::Running => write!(
+                f,
+                "{MAX_RUNNING_STARTS} sessions started through fleet_start are already running in the fleet: wait for one to finish (or stop one), then try again"
+            ),
+        }
+    }
+}
+
+/// `fleet_start`'s bounds: each calling machine's recent starts, and the sessions started this
+/// way that still run (a start in flight holds a `pending:` slot until its session id is known).
+#[derive(Debug, Default)]
+pub struct Starts {
+    by_machine: HashMap<String, std::collections::VecDeque<Instant>>,
+    running: HashMap<String, Instant>,
+    next: u64,
+}
+
+impl Starts {
+    /// Let `caller` start one session at `now`, or say why not. The returned key holds a
+    /// running slot until [`Starts::started`].
+    pub fn admit(
+        &mut self,
+        reg: &Registry,
+        caller: &str,
+        now: Instant,
+    ) -> Result<String, StartRefusal> {
+        self.prune(reg, now);
+        self.by_machine.retain(|_, q| {
+            q.back()
+                .is_some_and(|t| now.saturating_duration_since(*t) < HOUR)
+        });
+        let q = self.by_machine.entry(caller.to_owned()).or_default();
+        while q
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= HOUR)
+        {
+            q.pop_front();
+        }
+        let in_minute: Vec<Instant> = q
+            .iter()
+            .copied()
+            .filter(|t| now.saturating_duration_since(*t) < MINUTE)
+            .collect();
+        if in_minute.len() >= STARTS_PER_MINUTE {
+            let oldest = in_minute[in_minute.len() - STARTS_PER_MINUTE];
+            return Err(StartRefusal::Rate(
+                (oldest + MINUTE).saturating_duration_since(now),
+            ));
+        }
+        if q.len() >= STARTS_PER_HOUR {
+            let oldest = q[q.len() - STARTS_PER_HOUR];
+            return Err(StartRefusal::Rate(
+                (oldest + HOUR).saturating_duration_since(now),
+            ));
+        }
+        if self.running.len() >= MAX_RUNNING_STARTS {
+            return Err(StartRefusal::Running);
+        }
+        q.push_back(now);
+        let key = format!("{PENDING}{}", self.next);
+        self.next = self.next.wrapping_add(1);
+        self.running.insert(key.clone(), now);
+        Ok(key)
+    }
+
+    /// The start holding `key` ended: its session (when it started one) counts as running.
+    pub fn started(&mut self, key: &str, session: Option<&str>, now: Instant) {
+        self.running.remove(key);
+        if let Some(id) = session.filter(|s| !s.is_empty() && !s.starts_with(PENDING)) {
+            self.running.insert(id.to_owned(), now);
+        }
+    }
+
+    /// Forget sessions no online machine reports as running, once past [`START_GRACE`].
+    fn prune(&mut self, reg: &Registry, now: Instant) {
+        let live: BTreeSet<&str> = reg
+            .machine_names()
+            .filter(|m| reg.is_online(m, now))
+            .filter_map(|m| reg.report_of(m))
+            .flat_map(|r| &r.sessions)
+            .filter(|s| matches!(s.state, SessionState::Working | SessionState::Blocked))
+            .map(|s| s.session_id.as_str())
+            .collect();
+        self.running.retain(|id, at| {
+            id.starts_with(PENDING)
+                || now.saturating_duration_since(*at) < START_GRACE
+                || live.contains(id.as_str())
+        });
+    }
+
+    /// Sessions counted as running.
+    pub fn running(&self) -> usize {
+        self.running.len()
     }
 }
 
@@ -407,6 +538,89 @@ mod tests {
             machine: machine.into(),
             entry: entry(profile, session, "x"),
         }
+    }
+
+    #[test]
+    fn fleet_start_rate_and_running_caps() {
+        use crate::fleet::proto::{SessionInfo, SessionState};
+        let mut reg = Registry::new(Duration::from_secs(3 * 3600));
+        let t0 = Instant::now();
+        reg.report("laptop", machine(&[], &["p"], vec![]), t0);
+        let mut s = Starts::default();
+        // 3 a minute.
+        for _ in 0..STARTS_PER_MINUTE {
+            let k = s.admit(&reg, "laptop", t0).unwrap();
+            s.started(&k, None, t0);
+        }
+        match s.admit(&reg, "laptop", t0 + Duration::from_secs(10)) {
+            Err(StartRefusal::Rate(w)) => assert_eq!(w, Duration::from_secs(50)),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.admit(&reg, "mini-1", t0).is_ok(), "per machine");
+        // 20 an hour: 3 more each minute until 20.
+        let mut t = t0;
+        let mut n = STARTS_PER_MINUTE;
+        while n < STARTS_PER_HOUR {
+            t += Duration::from_secs(61);
+            let k = s.admit(&reg, "laptop", t).unwrap();
+            s.started(&k, None, t);
+            n += 1;
+        }
+        let late = t + Duration::from_secs(61);
+        match s.admit(&reg, "laptop", late) {
+            Err(StartRefusal::Rate(w)) => {
+                assert_eq!(
+                    w,
+                    HOUR - late.duration_since(t0),
+                    "until the oldest leaves the hour"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(s.admit(&reg, "laptop", t0 + HOUR).is_ok());
+
+        // At most 8 running fleet-wide, counted from reports; finished ones free a slot.
+        let mut reg = Registry::new(Duration::from_secs(3 * 3600));
+        let mut s = Starts::default();
+        let mut sessions = Vec::new();
+        for i in 0..MAX_RUNNING_STARTS {
+            let caller = format!("m{i}");
+            reg.report(&caller, machine(&[], &["p"], vec![]), t0);
+            let k = s.admit(&reg, &caller, t0).unwrap();
+            let id = format!("s{i}");
+            s.started(&k, Some(&id), t0);
+            sessions.push(SessionInfo {
+                session_id: id,
+                state: SessionState::Working,
+                ..SessionInfo::default()
+            });
+        }
+        reg.report("m9", machine(&[], &["p"], vec![]), t0);
+        assert_eq!(s.admit(&reg, "m9", t0), Err(StartRefusal::Running));
+        // In flight: a pending start holds its slot.
+        let mut held = Starts::default();
+        let mut keys = Vec::new();
+        for i in 0..MAX_RUNNING_STARTS {
+            keys.push(held.admit(&reg, &format!("m{i}"), t0).unwrap());
+        }
+        assert_eq!(held.admit(&reg, "m9", t0), Err(StartRefusal::Running));
+        held.started(&keys[0], None, t0);
+        assert!(
+            held.admit(&reg, "m9", t0).is_ok(),
+            "a failed start frees its slot"
+        );
+        // Past the grace, only sessions a report lists as running count.
+        let later = t0 + START_GRACE + Duration::from_secs(1);
+        let mut rep = machine(&[], &["p"], vec![]);
+        rep.sessions = sessions.clone();
+        rep.sessions[0].state = SessionState::Done;
+        reg.report("m0", rep, later);
+        for i in 1..=MAX_RUNNING_STARTS {
+            reg.report(&format!("m{i}"), machine(&[], &["p"], vec![]), later);
+        }
+        assert!(s.admit(&reg, "m9", later).is_ok(), "s0 is done: 7 running");
+        assert_eq!(s.running(), MAX_RUNNING_STARTS);
+        assert_eq!(s.admit(&reg, "m8", later), Err(StartRefusal::Running));
     }
 
     #[test]

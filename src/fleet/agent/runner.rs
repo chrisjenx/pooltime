@@ -778,6 +778,8 @@ async fn share_loop(
     let mut next_peer_settings = Instant::now();
     let mut peer_settings_on: Option<bool> = None;
     let mut peer_settings_said: Option<String> = None;
+    let mut next_fleet_mcp = Instant::now();
+    let mut fleet_mcp_on: Option<bool> = None;
     let mut next_trust = Instant::now();
     let mut next_repo_lines = Instant::now();
     // The settings as last read: repos added since the agent started count at once.
@@ -969,6 +971,30 @@ async fn share_loop(
                 Ok(Ok(super::peer_settings::SettingsOutcome::Unchanged)) => {}
                 Ok(Err(e)) => tracing::warn!("peers: crossSessionInbound: {e:#}"),
                 Err(_) => {}
+            }
+        }
+        // The fleet server's own MCP (`fleet_start`) while peers are on here, in the default
+        // profile only; never for a pinned server (Claude Code wants a publicly trusted URL).
+        if let (Some(link), false) = (link, gate_pending) {
+            let on = peers_on_here(&fresh.peers, &profile, std::env::consts::OS)
+                && peers.is_some_and(|m| m.gate_passed(&profile))
+                && !cfg.trust.is_pinned();
+            if fleet_mcp_on != Some(on) {
+                fleet_mcp_on = Some(on);
+                next_fleet_mcp = Instant::now();
+            }
+            if Instant::now() >= next_fleet_mcp {
+                next_fleet_mcp = Instant::now() + SECRETS_EVERY;
+                deliver_fleet_mcp(
+                    link,
+                    on,
+                    &claude_json,
+                    &default.dir,
+                    &state_dir,
+                    &profile,
+                    &home,
+                )
+                .await;
             }
         }
         let mut extra = super::sync::secret_keys(&secret_names);
@@ -1440,6 +1466,54 @@ async fn deliver_broker(
     .await;
     if let Ok(Err(e)) = r {
         tracing::warn!("mcp broker: {e:#}");
+    }
+}
+
+/// Whether peers are on here for `profile` by the settings (`[peers] enabled`, the profile
+/// among the peered ones, macOS); the runner also needs the version gate.
+fn peers_on_here(peers: &super::config::PeersConfig, profile: &str, os: &str) -> bool {
+    peers.enabled && os == "macos" && peers.wants_profile(profile)
+}
+
+/// Write the `pooltime-fleet` MCP entry (`on`) or take the agent's out again, in the default
+/// profile's user scope ([`super::mcp::apply_fleet`]).
+async fn deliver_fleet_mcp(
+    link: &Link,
+    on: bool,
+    claude_json: &Path,
+    config_dir: &Path,
+    state_dir: &Path,
+    profile: &str,
+    home: &Path,
+) {
+    let want = if on {
+        let Some(bin) = super::sync::find_pooltime(home) else {
+            tracing::warn!("fleet mcp: no pooltime binary found for Claude Code's headersHelper");
+            return;
+        };
+        let helper = super::mcp::header_command(&bin, state_dir);
+        Some(super::mcp::fleet_entry(&link.server, profile, &helper))
+    } else {
+        None
+    };
+    let (cj, st, sd, profile) = (
+        claude_json.to_path_buf(),
+        config_dir.join("settings.json"),
+        state_dir.to_path_buf(),
+        profile.to_owned(),
+    );
+    let r = tokio::task::spawn_blocking(move || {
+        let place = super::mcp::Place {
+            claude_json: &cj,
+            settings: &st,
+            state_dir: &sd,
+            profile: &profile,
+        };
+        super::mcp::apply_fleet(&place, want)
+    })
+    .await;
+    if let Ok(Err(e)) = r {
+        tracing::warn!("fleet mcp: {e:#}");
     }
 }
 
