@@ -61,6 +61,41 @@ pub struct Manifest {
     /// The session's own note for whoever picks it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<String>,
+    /// What newer sources carry besides (an older target ignores it).
+    #[serde(default, flatten)]
+    pub extra: Extra,
+}
+
+/// The manifest's later fields, each optional.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Extra {
+    /// Crons the session had before the wind-down and cancelled during it: not re-armed by
+    /// the transcript, so the resume note asks for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled_crons: Vec<LiveCron>,
+    /// The ids of the durable crons whose file was at the checkout's top (not the session's
+    /// folder): the target writes them at its checkout's top too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub durable_top_ids: Vec<String>,
+    /// A self-paced loop's wake-up was pending: it does not move.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wakeup_pending: bool,
+    /// How many `git stash` entries the source's repo has: they stay there.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stashes: usize,
+    /// The session was pinned in the source's agents view.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Its colour (`state.json`'s `color`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Its place in its group (`stateOrder`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u64>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A command the session left running at the stop: a hint for the resume note.
@@ -100,11 +135,11 @@ impl<R: Read> Read for Exact<R> {
 
 type Tar = tar::Builder<zstd::Encoder<'static, File>>;
 
-fn header(len: u64, mtime: u64) -> tar::Header {
+fn header(len: u64, mtime: u64, exec: bool) -> tar::Header {
     let mut h = tar::Header::new_gnu();
     h.set_entry_type(tar::EntryType::Regular);
     h.set_size(len);
-    h.set_mode(0o600);
+    h.set_mode(if exec { 0o700 } else { 0o600 });
     h.set_mtime(mtime);
     h
 }
@@ -125,7 +160,12 @@ fn add_file(tar: &mut Tar, from: &Path, name: &Path) -> Result<Option<u64>> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
-    let mut h = header(meta.len(), mtime);
+    // Only the owner's execute bit is carried (a script stays runnable).
+    let exec = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o100 != 0
+    };
+    let mut h = header(meta.len(), mtime, exec);
     tar.append_data(
         &mut h,
         name,
@@ -192,7 +232,7 @@ fn write_capped(
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let mut h = header(json.len() as u64, now);
+        let mut h = header(json.len() as u64, now, false);
         tar.append_data(&mut h, "manifest.json", json.as_slice())
             .context("packing the manifest")?;
 
@@ -310,6 +350,11 @@ fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
         if n > left {
             bail!("the pack unpacks to more than {}", mib(max));
         }
+        if entry.header().mode().is_ok_and(|m| m & 0o100 != 0) {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .context("unpacking")?;
+        }
         left -= n;
     }
     let bytes = std::fs::read(into.join("manifest.json")).context("the pack has no manifest")?;
@@ -390,6 +435,7 @@ mod tests {
                 what: "npm run dev".into(),
             }],
             handover: Some("halfway through the login fix".into()),
+            extra: Extra::default(),
         }
     }
 
@@ -443,6 +489,42 @@ mod tests {
         assert!(!json.contains(top.to_str().unwrap()));
     }
 
+    #[test]
+    fn an_ignored_script_stays_runnable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("top");
+        put(&top.join(".env"), b"KEY=placeholder\n");
+        put(&top.join("docs/plans/p.md"), b"#!/bin/sh\n");
+        std::fs::set_permissions(
+            top.join("docs/plans/p.md"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let transcript = tmp.path().join("t.jsonl");
+        put(&transcript, b"{}\n");
+        let conv = vec![(transcript, PathBuf::from(format!("projects/{SID}.jsonl")))];
+        let out = tmp.path().join("pack.tar.zst");
+        let mut m = manifest();
+        m.extra.pinned = true;
+        m.extra.color = Some("green".into());
+        m.extra.stashes = 2;
+        let bundle = tmp.path().join("code.bundle");
+        put(&bundle, b"b");
+        write(&m, Some(&bundle), Some(&top), &conv, &out).unwrap();
+        let into = tmp.path().join("unpacked");
+        let got = read(&out, &into).unwrap();
+        assert_eq!(got, m, "the later fields round-trip");
+        // Owner-execute carried as 0700; everything else 0600.
+        assert_eq!(mode(&into.join("ignored/docs/plans/p.md")), 0o700);
+        assert_eq!(mode(&into.join("ignored/.env")), 0o600);
+        // An older manifest (without them) still reads.
+        let mut v: serde_json::Value = serde_json::to_value(manifest()).unwrap();
+        v.as_object_mut().unwrap().remove("pinned");
+        let old: Manifest = serde_json::from_value(v).unwrap();
+        assert_eq!(old.extra, Extra::default());
+    }
+
     /// A pack with one entry named `name` (written raw, past tar's own checks).
     fn raw_pack(out: &Path, name: &[u8], kind: tar::EntryType) {
         let enc = zstd::Encoder::new(File::create(out).unwrap(), 3).unwrap();
@@ -492,7 +574,7 @@ mod tests {
         let json = serde_json::to_vec(&m).unwrap();
         let enc = zstd::Encoder::new(File::create(&out).unwrap(), 3).unwrap();
         let mut b = tar::Builder::new(enc);
-        let mut h = header(json.len() as u64, 0);
+        let mut h = header(json.len() as u64, 0, false);
         b.append_data(&mut h, "manifest.json", json.as_slice())
             .unwrap();
         b.into_inner().unwrap().finish().unwrap();

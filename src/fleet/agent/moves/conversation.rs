@@ -129,7 +129,12 @@ pub fn install(
         bail!("not a session id");
     }
     let conv = pack_dir.join("conversation");
-    let project = Path::new("projects").join(slug(new_cwd));
+    // Claude Code files the conversation under the folder's real path (`/tmp` is
+    // `/private/tmp` on macOS, say).
+    let real = new_cwd
+        .canonicalize()
+        .unwrap_or_else(|_| new_cwd.to_path_buf());
+    let project = Path::new("projects").join(slug(&real));
     let transcript = PathBuf::from(format!("{session_id}.jsonl"));
     // Every entry is checked before anything is written.
     let mut found = false;
@@ -605,6 +610,23 @@ mod tests {
         assert!(install(&fresh, SID, new_cwd, &pack).is_err());
         assert!(!fresh.exists(), "nothing left behind");
         assert!(install(&target, SID, new_cwd, &pack).is_err());
+
+        // A folder reached through a link is filed under its real path, as Claude Code does.
+        std::fs::remove_dir_all(pack.join("conversation/tasks/other-session")).unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("real/app");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("linked");
+        std::os::unix::fs::symlink(real.parent().unwrap(), &link).unwrap();
+        let linked_cfg = tmp.path().join("linked-cfg");
+        let written = install(&linked_cfg, SID, &link.join("app"), &pack).unwrap();
+        assert!(written
+            .iter()
+            .any(|w| w.starts_with(Path::new("projects").join(slug(&real)))));
+        assert!(linked_cfg
+            .join("projects")
+            .join(slug(&real))
+            .join(format!("{SID}.jsonl"))
+            .is_file());
     }
 
     #[test]
