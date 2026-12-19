@@ -1,0 +1,91 @@
+# Exceptions for scripts/check-private-info.sh (the `leak check` CI job).
+#
+#   allow <check> <value-glob>   a placeholder value that is fine anywhere (case-insensitive)
+#   skip <check|all> <path-glob> a check that does not apply to matching files
+#
+# Checks: ip, home (the name after /Users/ or /home/), email-local (before the @), email-domain
+# (the domain or a parent of it), mac, jwt, entropy. In globs `*` matches anything, `/` too.
+# Private terms (`term`) cannot be allowed or skipped here. For a one-off, end the line with
+# `pooltime-allow-private: <reason>` instead of adding an entry.
+
+# Placeholder home directories: /Users/me, /home/user, ...
+allow home me
+allow home you
+allow home user
+allow home username
+allow home name
+allow home u
+allow home x
+allow home a
+allow home b
+allow home test
+allow home example
+allow home ci
+allow home runner
+allow home linuxbrew
+allow home shared
+allow home other
+allow home old
+allow home bench
+allow home laptop-user*
+# `/home/me` inside `/home/media` is the case share.rs tests.
+allow home media
+
+# Placeholder emails: user@example.com and anything @*.example.*, @*.test, @*.invalid are
+# built in; these are the other placeholder forms in use.
+allow email-local noreply
+allow email-local no-reply
+allow email-local git
+allow email-local x
+allow email-local me
+allow email-local user
+allow email-local tok
+# Kotlin's labelled `this@Outer.member`.
+allow email-local this
+allow email-local super
+allow email-domain users.noreply.github.com
+allow email-domain x.com
+allow email-domain demo-project.iam.gserviceaccount.com
+
+# Documented example addresses: the example tailnet IP, Tailscale's own example, the Android
+# emulator's host alias and the fleet tests' machine address. New examples should use the RFC 5737
+# ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), which are never flagged.
+allow ip 100.64.0.10
+allow ip 100.101.102.103
+allow ip 10.0.2.2
+allow ip 10.0.0.5
+# Files that test private-range logic itself.
+skip ip src/remote_admin.rs
+skip ip tests/it/remote_admin.rs
+skip ip src/fleet/server/mcp/tests.rs
+
+# Documentation MAC range (RFC 7042) and the all-zero / broadcast addresses.
+allow mac 00:00:5e:00:53:*
+allow mac 00:00:00:00:00:00
+allow mac ff:ff:ff:ff:ff:ff
+
+# Test JWTs say FAKE in the signature.
+allow jwt *fake*
+
+# Published test vectors: RFC 7636's PKCE example, jwt.io's example signature and a test PKCE
+# challenge in a snapshot.
+allow entropy dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+allow entropy E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+allow entropy dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
+allow entropy nw4Cig7sk_DT0QSX9Qn-3UKs33fmbbp8bRuv1b5-wXw
+
+# Tests and fixtures may hold random-looking strings; lock files hold checksums.
+skip entropy tests/*
+skip entropy */tests/*
+skip entropy *tests.rs
+skip entropy *_test.*
+skip entropy *Test.kt
+skip entropy *Tests.swift
+skip entropy */fixtures/*
+skip entropy *.lock
+skip entropy *package-lock.json
+skip entropy .private-info-allow
+
+# The check's own test fixtures are made of the very values it rejects.
+skip all scripts/tests/private-info/*
+skip all scripts/tests/check-private-info-test.sh
