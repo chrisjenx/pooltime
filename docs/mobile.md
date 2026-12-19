@@ -92,7 +92,8 @@ the iOS edge swipe. `apps/mobile/tools/back_walk.sh` walks it on a folded foldab
 A session row gives its title the full width and up to two lines; what it needs, its machine and
 folder, its PRs and its age sit on the lines under it. A session's Claude Code colour (`/color`) is
 a solid bar down the row's leading edge and beside its name in the session's header, in shades that
-stay visible on both themes. Swipe a session row right to pin or unpin it, left to stop it.
+stay visible on both themes. Swipe a session row right to pin or unpin it. A row has no left swipe:
+to stop a session, long-press its row or use the menu on the session's own screen.
 
 ### Claude profiles
 
@@ -105,7 +106,7 @@ quick:
 - **Long-press the chip** for the sheet: **All profiles**, then each profile with "N need you · M
   working".
 - **Swipe left or right on the header** (the title or the counts row, not the list, whose rows
-  swipe to pin and stop) to step along All → each profile → All, or back.
+  swipe right to pin) to step along All → each profile → All, or back.
 
 A short haptic and a snackbar ("Showing Work") confirm each quick switch. Screen readers get the
 chip's tap ("Switch profile") and long press ("Choose profile") as actions. The list, and the counts

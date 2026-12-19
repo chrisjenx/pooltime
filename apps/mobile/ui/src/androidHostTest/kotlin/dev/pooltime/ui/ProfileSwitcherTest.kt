@@ -174,16 +174,22 @@ class ProfileSwitcherTest {
     @Test
     fun row_swipe_still_acts_on_the_row_not_the_profile() {
         list()
-        for (left in listOf(true, false)) {
-            rule.onNodeWithText("Plan the trip", substring = true).performTouchInput { if (left) swipeLeft() else swipeRight() }
-            rule.waitForIdle()
-            // The row's action ran (it reports back: not joined, in a test) and the profile did not change.
-            rule.onNodeWithText("not joined", substring = true).assertIsDisplayed()
+        fun profileUnchanged() {
             rule.onAllNodesWithText("Showing", substring = true).assertCountEquals(0)
             chipSays("All")
             check(store!!.current() == ProfileFilter.All)
             check(store!!.previous() == null)
         }
+        // Left on a row: nothing (rows have no left swipe), and the profile did not change.
+        rule.onNodeWithText("Plan the trip", substring = true).performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        rule.onAllNodesWithText("not joined", substring = true).assertCountEquals(0)
+        profileUnchanged()
+        // Right on a row: the pin ran (it reports back: not joined, in a test), and the profile did not change.
+        rule.onNodeWithText("Plan the trip", substring = true).performTouchInput { swipeRight() }
+        rule.waitForIdle()
+        rule.onNodeWithText("not joined", substring = true).assertIsDisplayed()
+        profileUnchanged()
     }
 
     @Test
