@@ -79,6 +79,28 @@ pub(super) async fn request(
     authorize(&state, &headers, Role::View)?;
     let req: MoveRequest = json_body(&body, r#"{"to": "mini-1" | "@remote" | "@local"}"#)?;
     not_blank(&req.to, "to")?;
+    let (id, to) = start_move(&state, &session_id, &req.to, req.force)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "move_id": id, "to": to })),
+    )
+        .into_response())
+}
+
+/// Record a move of `session_id` to `to` (a machine, `@remote` or `@local`) and tell its source:
+/// the move's id and the machine it goes to, else why it can't move there. For the view's route
+/// and the fleet MCP's `fleet_move`.
+pub(crate) fn start_move(
+    state: &Shared,
+    session_id: &str,
+    to: &str,
+    force: bool,
+) -> Result<(String, String), ApiError> {
+    let req = MoveRequest {
+        to: to.to_owned(),
+        force,
+    };
+    let session_id = session_id.to_owned();
     let rec = {
         let now = Instant::now();
         let mut reg = state.registry();
@@ -167,11 +189,7 @@ pub(super) async fn request(
     };
     let (id, to) = (rec.id.clone(), rec.to.clone());
     state.begin_move(rec).map_err(conflict)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({ "move_id": id, "to": to })),
-    )
-        .into_response())
+    Ok((id, to))
 }
 
 fn record(state: &Shared, id: &str) -> Result<MoveRecord, ApiError> {

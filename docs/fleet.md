@@ -1075,7 +1075,9 @@ local|remote` (see [New sessions](#new-sessions)): the laptop is `local` once yo
 headless install is `remote`. In `pooltime view`, `Ctrl+G` on a session opens a picker with
 `@remote`, `@local` and each machine that can take it, with its load; `Enter` moves. While the
 session is moving, `Ctrl+G` offers **abort move** instead. The phone app has **Move to…** in a
-session's menu ([mobile.md](mobile.md#moving-a-session)). The action is hidden when the fleet
+session's menu ([mobile.md](mobile.md#moving-a-session)). From inside a session, type
+`/pooltime-fleet:move @remote` (or a machine, or `@local`), or just ask it to move; it uses the
+`fleet_move` tool ([below](#moving-a-session-from-inside-it-fleet_move-and-pooltime-fleetmove)). The action is hidden when the fleet
 server is too old to move sessions.
 
 **What the owner sees.** The session's row says `moving → mini-1 · packing`, and the step changes as
@@ -3056,6 +3058,20 @@ tools, plus `fleet_fetch` and `fleet_action_status` (below):
 Both take `session`: the session id `fleet_start` answered, its job id, or its exact name (when
 only one session has it). This lets a session clean up after the ones it started, for example
 removing a helper once its pull request is merged.
+
+### Moving a session from inside it: `fleet_move` and `/pooltime-fleet:move`
+
+- `fleet_move { to, session? }`: moves a session in the same profile to `to` (a machine,
+  `@remote` or `@local`), exactly as `pooltime fleet move` without `--force`
+  ([Moving a session](#moving-a-session)). Without `session` it moves the calling session: the
+  header helper sends Claude Code's `CLAUDE_CODE_SESSION_ID` as `X-Pooltime-Session` (to the
+  fleet's own tools only), and when it can't, the tool answers that the id is in that variable.
+  It answers at once; the session winds down when its turn ends.
+- The server also offers an MCP prompt, `move`, which Claude Code lists in the `/` menu as
+  `/pooltime-fleet:move`. `/pooltime-fleet:move @remote` (or a machine name, or `@local`) has the
+  session call `fleet_move` and end its turn; with no argument it lists the machines and asks.
+  It is a prompt, not an MCP skill: Claude Code turns MCP skills off behind a custom
+  `ANTHROPIC_BASE_URL` such as the pool.
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
