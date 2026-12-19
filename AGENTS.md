@@ -180,12 +180,16 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
   keeps the private PEM in Bitwarden. Rotating the keys takes two releases: machines only trust
   the keys their installed binary carries, so first ship a release that has the new public keys
   but is still signed with the old secret, let the fleet update to it, and only then switch the
-  secret to the new keys.
+  secret to the new keys. The tap job checks the published signatures before it updates the
+  formula. `FIRST_SIGNED_RELEASE` (`src/release.rs`) names the first signed release (1.28.0):
+  pooltime refuses fleet pins and installs below it, since those releases carry no signatures.
 - `packaging/homebrew/pooltime.rb` is only the template; the tap is the source of truth.
 - The "Release" workflow can be run manually: without a tag it only builds the four targets as a
   check; with the tag of a release release-please created (`v1.15.0`) it builds, uploads and
   publishes that release, to recover one whose build failed (re-running the failed jobs works too).
-  Don't push version tags by hand.
+  This works only for tags from 1.28.0 on (the first signed release): an older tag has no
+  `crates/pooltime-release-sign`, so its release job can't sign and fails. Don't push version
+  tags by hand.
 - Repository settings it relies on: Actions may create pull requests (Settings → Actions → General).
   Merge with the PR title as the squash subject (`gh pr merge N --squash --subject "<title> (#N)"`);
   GitHub's own default may take a one-commit PR's commit message instead.

@@ -13,6 +13,8 @@ name: Release
 #                 - manual run with the tag of a release release-please created (e.g. vX.Y.Z):
 #                   builds that tag and uploads/publishes it, to recover a release whose build or
 #                   upload failed (re-running the failed jobs of the original run works too).
+#                   Only for releases that are signed (1.28.0 on): an older tag has no
+#                   crates/pooltime-release-sign, so its release job fails.
 # build           the four release binaries (tarballs, per-asset .sha256).
 # release         signs SHA256SUMS (Ed25519 + ML-DSA-65, crates/pooltime-release-sign; needs the
 #                 POOLTIME_RELEASE_SIGNING_KEYS secret, and fails without it), uploads the binaries,
@@ -21,8 +23,9 @@ name: Release
 #                 Tags and releases made with GITHUB_TOKEN start no other workflow, so building and
 #                 publishing happen in this one run.
 # tap             updates Formula/pooltime.rb in chrisjenx/homebrew-tap (the source of truth for the
-#                 formula) with packaging/homebrew/update-formula.sh. Needs the HOMEBREW_TAP_DEPLOY_KEY
-#                 secret; without it the job warns and skips.
+#                 formula) with packaging/homebrew/update-formula.sh, from the published SHA256SUMS
+#                 once its signatures check (pooltime-release-sign verify). Needs the
+#                 HOMEBREW_TAP_DEPLOY_KEY secret; without it the job warns and skips.
 #
 # install.sh and packaging/homebrew/update-formula.sh consume exactly the asset names built here.
 on:
@@ -256,6 +259,12 @@ jobs:
         with:
           toolchain: stable
 
+      # Built without the signing keys in the environment: build scripts of its dependencies run
+      # here, and only the signer itself gets the secret, in the next step.
+      - name: Build the signer
+        working-directory: src
+        run: cargo build --release --locked -q -p pooltime-release-sign
+
       - name: Sign the checksums
         working-directory: src
         env:
@@ -266,8 +275,7 @@ jobs:
             echo "::error::the POOLTIME_RELEASE_SIGNING_KEYS secret is not set; releases must be signed"
             exit 1
           fi
-          cargo run --release --locked -q -p pooltime-release-sign -- \
-            sign ../dist/SHA256SUMS packaging/release-keys
+          target/release/pooltime-release-sign sign ../dist/SHA256SUMS packaging/release-keys
 
       # release-please created the tag and a draft release with the changelog section as its notes.
       # Attach the assets first, then publish, so the release never appears without them.
@@ -315,14 +323,37 @@ jobs:
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           path: tap
 
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: steps.key.outputs.present == 'true'
+        with:
+          toolchain: stable
+
+      # The formula's checksums come from the published SHA256SUMS: check its signatures against
+      # the release keys first, as pooltime does, so the tap never points at a list pooltime
+      # itself would refuse.
+      - name: Check the release's signatures
+        if: steps.key.outputs.present == 'true'
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -q -p pooltime-release-sign
+          mkdir -p "$RUNNER_TEMP/sums"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}"
+          # Retry briefly (a 404 included): right after a release is published the assets may not be visible yet.
+          for f in SHA256SUMS SHA256SUMS.ed25519.sig SHA256SUMS.mldsa65.sig; do
+            curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/sums/$f" "$base/$f"
+          done
+          target/release/pooltime-release-sign verify "$RUNNER_TEMP/sums/SHA256SUMS" packaging/release-keys
+
       - name: Update the formula
         if: steps.key.outputs.present == 'true'
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          # The script retries the SHA256SUMS download briefly in case the asset is not visible yet.
-          packaging/homebrew/update-formula.sh "$VERSION" tap/Formula/pooltime.rb
+          POOLTIME_SHA256SUMS="$RUNNER_TEMP/sums/SHA256SUMS" \
+            packaging/homebrew/update-formula.sh "$VERSION" tap/Formula/pooltime.rb
 
       - name: Commit and push to the tap
         if: steps.key.outputs.present == 'true'

@@ -24,6 +24,11 @@ pub const SUMS: &str = "SHA256SUMS";
 pub const SUMS_ED25519_SIG: &str = "SHA256SUMS.ed25519.sig";
 /// The release's ML-DSA-65 (FIPS 204) signature of [`SUMS`] (raw).
 pub const SUMS_MLDSA65_SIG: &str = "SHA256SUMS.mldsa65.sig";
+/// The first release whose [`SUMS`] is signed. Every earlier release has no signatures, so this
+/// binary can't install it: going back below this version takes `install.sh` with
+/// `POOLTIME_ALLOW_UNSIGNED=1`. (Signing ships in the release after 1.27.0; it adds features,
+/// so release-please makes it 1.28.0.)
+pub const FIRST_SIGNED_RELEASE: &str = "1.28.0";
 /// The kept binary an update replaced.
 pub const PREVIOUS: &str = "pooltime.previous";
 /// An asset is at most this big (a release tarball is about 15 MB).
@@ -189,6 +194,18 @@ impl ReleaseKeys {
             })?;
         Ok(())
     }
+}
+
+/// Why `version` can't be installed by this binary when it predates signing
+/// ([`FIRST_SIGNED_RELEASE`]): it has no signatures to check.
+pub fn unsigned_release(version: &Version) -> Option<String> {
+    let floor = Version::parse(FIRST_SIGNED_RELEASE).expect("valid");
+    (*version < floor).then(|| {
+        format!(
+            "{version} is older than {floor}, the first signed release: pooltime installs only \
+             signed releases (install.sh with POOLTIME_ALLOW_UNSIGNED=1 can still install it)"
+        )
+    })
 }
 
 /// The DER of the first PEM block in `text`.
@@ -526,6 +543,19 @@ pub(crate) mod tests {
         assert_eq!(keys.mldsa65.len(), 1974);
         let (ed, ml) = signer().sign(b"SUMS");
         assert!(keys.verify(b"SUMS", &ed, &ml).is_err());
+    }
+
+    #[test]
+    fn releases_from_before_signing_are_named_as_such() {
+        let e = unsigned_release(&v("1.27.0")).unwrap();
+        assert!(
+            e.contains("older than 1.28.0, the first signed release"),
+            "{e}"
+        );
+        assert!(unsigned_release(&v("1.20.0")).is_some());
+        assert_eq!(unsigned_release(&v(FIRST_SIGNED_RELEASE)), None);
+        assert_eq!(unsigned_release(&v("1.28.1")), None);
+        assert_eq!(unsigned_release(&v("2.0.0")), None);
     }
 
     #[test]

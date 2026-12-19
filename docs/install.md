@@ -49,9 +49,14 @@ release-workflow secret and in the owner's password manager.
   self-update` install a release only when **both** signatures check and the tarball matches
   `SHA256SUMS`. A release with a missing or wrong signature is refused, wherever it was downloaded
   from (GitHub, a `POOLTIME_RELEASE_BASE` mirror or anything in between).
-- `install.sh` checks the signatures with `openssl`: OpenSSL 3.5 or newer checks both, older
-  OpenSSL checks Ed25519 only, and LibreSSL (macOS's `/usr/bin/openssl`) neither; it says which. A
-  bad signature stops the install; a release with none stops it unless `POOLTIME_ALLOW_UNSIGNED=1`.
+- `install.sh` checks the signatures with `openssl` where it can, found by checking a signature
+  of its own first: OpenSSL 3.5 or newer checks both, OpenSSL 3.0 to 3.4 Ed25519 only, and OpenSSL
+  1.1.1 (Debian 11, Ubuntu 20.04, RHEL 8) and LibreSSL (macOS's `/usr/bin/openssl`) neither; it
+  says which it skipped, and then relies on HTTPS and the checksum. A signature that is checked
+  and doesn't match stops the install; so does one that can't be downloaded. A release with none
+  (anything before 1.28.0) stops it unless `POOLTIME_ALLOW_UNSIGNED=1`.
+- pooltime itself can't install a release from before 1.28.0, the first signed one: a fleet pin
+  below it is refused, and an agent told to go to one reports why instead.
 - Homebrew installs check the formula's sha256 instead, which the release workflow writes from the
   same `SHA256SUMS`.
 

@@ -15,9 +15,10 @@
 #
 # Every release's SHA256SUMS is signed twice, with Ed25519 and with ML-DSA-65 (FIPS 204,
 # post-quantum); the public keys are below. The signatures are checked with `openssl` when it
-# can: OpenSSL 3.5 or newer checks both, older OpenSSL only Ed25519, and LibreSSL (macOS's
-# /usr/bin/openssl) neither, in which case the installer says so and relies on HTTPS and the
-# checksum. pooltime itself checks both signatures on every update it installs.
+# can: OpenSSL 3.5 or newer checks both, OpenSSL 3.0 to 3.4 only Ed25519, and OpenSSL 1.1.1
+# and LibreSSL (macOS's /usr/bin/openssl) neither, in which case the installer says it skipped
+# them and relies on HTTPS and the checksum. A signature that is checked and doesn't match stops
+# the install. pooltime itself checks both signatures on every update it installs.
 #
 # Never uses sudo. Supports macOS and Linux on arm64/aarch64 and x86_64.
 set -eu
@@ -143,34 +144,80 @@ latest_version() {
     echo "${tag#v}"
 }
 
-# Check the signature $3 of file $2 with the public key text $1 (algorithm name $4): sets
-# checked to "ok", or to "skipped" when this openssl can't read the key; dies on a bad signature.
+# Download the release's signature $1 to $2. Returns 1 when the release has no such file (HTTP
+# 404: a release from before signing); dies when it can't be fetched (the network, a server
+# error), since a signature that can't be fetched is not the same as no signature.
+fetch_sig() {
+    sig_url="${base}/$1"
+    if command -v curl >/dev/null 2>&1; then
+        case "$sig_url" in
+            http://*) proto='=https,http' ;;
+            *) proto='=https' ;;
+        esac
+        rc=0
+        code=$(curl -sSL --proto "$proto" --proto-redir "$proto" -o "$2" -w '%{http_code}' "$sig_url") || rc=$?
+        [ "$rc" = 0 ] || die "couldn't fetch ${sig_url} (curl error ${rc}); not installing"
+        case "$code" in
+            2??) return 0 ;;
+            404) return 1 ;;
+            *) die "couldn't fetch ${sig_url} (HTTP ${code}); not installing" ;;
+        esac
+    elif command -v wget >/dev/null 2>&1; then
+        rc=0
+        wget -q -O "$2" "$sig_url" || rc=$?
+        case "$rc" in
+            0) return 0 ;;
+            8) return 1 ;; # the server answered with an error, most likely a 404
+            *) die "couldn't fetch ${sig_url} (wget error ${rc}); not installing" ;;
+        esac
+    else
+        die "'curl' or 'wget' is required"
+    fi
+}
+
+# Whether this openssl can check $1 signatures (an openssl algorithm name) the way the release
+# has them, raw over the whole file: OpenSSL 1.1.1 has no `pkeyutl -rawin`, LibreSSL no Ed25519
+# and OpenSSL before 3.5 no ML-DSA. It signs a message with a throwaway key and checks that, so
+# what's probed is the capability itself, not a version number.
+can_verify() {
+    p="$tmp/probe-$2"
+    printf 'pooltime signature check\n' > "$tmp/probe.msg"
+    openssl genpkey -algorithm "$1" -out "$p.key" >/dev/null 2>&1 &&
+        openssl pkey -in "$p.key" -pubout -out "$p.pub" >/dev/null 2>&1 &&
+        openssl pkeyutl -sign -inkey "$p.key" -rawin -in "$tmp/probe.msg" -out "$p.sig" >/dev/null 2>&1 &&
+        openssl pkeyutl -verify -pubin -inkey "$p.pub" -rawin -in "$tmp/probe.msg" -sigfile "$p.sig" >/dev/null 2>&1
+}
+
+# Check the signature $3 of file $2 with the public key text $1 ($4: the openssl algorithm name,
+# $5: a short name for files): sets checked to "ok", or to "skipped" when this openssl can't
+# check that algorithm; dies when it can and the signature doesn't match.
 check_sig() {
-    printf '%s\n' "$1" > "$tmp/key.pem"
+    printf '%s\n' "$1" > "$tmp/key-$5.pem"
     checked=skipped
     command -v openssl >/dev/null 2>&1 || return 0
-    openssl pkey -pubin -in "$tmp/key.pem" -noout >/dev/null 2>&1 || return 0
-    openssl pkeyutl -verify -pubin -inkey "$tmp/key.pem" -rawin -in "$2" -sigfile "$3" >/dev/null 2>&1 ||
+    can_verify "$4" "$5" || return 0
+    openssl pkey -pubin -in "$tmp/key-$5.pem" -noout >/dev/null 2>&1 || return 0
+    openssl pkeyutl -verify -pubin -inkey "$tmp/key-$5.pem" -rawin -in "$2" -sigfile "$3" >/dev/null 2>&1 ||
         die "the release's $4 signature does not match pooltime's release key; not installing"
     checked=ok
 }
 
 verify_signatures() {
-    if ! download "${base}/SHA256SUMS.ed25519.sig" "$tmp/ed25519.sig" ||
-        ! download "${base}/SHA256SUMS.mldsa65.sig" "$tmp/mldsa65.sig"; then
+    if ! fetch_sig SHA256SUMS.ed25519.sig "$tmp/ed25519.sig" ||
+        ! fetch_sig SHA256SUMS.mldsa65.sig "$tmp/mldsa65.sig"; then
         [ "${POOLTIME_ALLOW_UNSIGNED:-}" = 1 ] ||
             die "pooltime ${version} is not signed; not installing (POOLTIME_ALLOW_UNSIGNED=1 installs it anyway)"
         say "warning: pooltime ${version} is not signed; installing it because POOLTIME_ALLOW_UNSIGNED=1"
         return 0
     fi
-    check_sig "$ED25519_KEY" "$1" "$tmp/ed25519.sig" Ed25519
+    check_sig "$ED25519_KEY" "$1" "$tmp/ed25519.sig" Ed25519 ed25519
     ed=$checked
-    check_sig "$MLDSA65_KEY" "$1" "$tmp/mldsa65.sig" ML-DSA-65
+    check_sig "$MLDSA65_KEY" "$1" "$tmp/mldsa65.sig" ML-DSA-65 mldsa65
     case "$ed/$checked" in
         ok/ok) say "signatures verified (Ed25519 and ML-DSA-65)" ;;
-        ok/*) say "Ed25519 signature verified (ML-DSA-65 needs OpenSSL 3.5+; pooltime checks both on update)" ;;
-        */ok) say "ML-DSA-65 signature verified (this openssl can't check Ed25519)" ;;
-        *) say "signatures not checked (no OpenSSL that can; pooltime checks them on every update), relying on HTTPS and the checksum" ;;
+        ok/*) say "Ed25519 signature verified; ML-DSA-65 skipped (this openssl can't check it: it needs OpenSSL 3.5+; pooltime checks both on update)" ;;
+        */ok) say "ML-DSA-65 signature verified; Ed25519 skipped (this openssl can't check it)" ;;
+        *) say "signatures skipped (no openssl here can check them; pooltime checks them on every update): checksum only, over HTTPS" ;;
     esac
 }
 

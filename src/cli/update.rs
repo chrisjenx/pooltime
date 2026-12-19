@@ -613,6 +613,9 @@ impl Sys for RealSys {
     async fn script_install(&self, dir: &Path, version: &str) -> anyhow::Result<()> {
         let version =
             Version::parse(version).ok_or_else(|| anyhow!("unparsable version {version}"))?;
+        if let Some(why) = crate::release::unsigned_release(&version) {
+            return Err(anyhow!(why));
+        }
         // The same signed, checked install fleet agents and `server self-update` use; the lock
         // keeps an agent or the self-update timer from replacing the binary at the same time.
         let _lock = crate::release::try_lock(dir, &self.paths.home)?.ok_or_else(|| {

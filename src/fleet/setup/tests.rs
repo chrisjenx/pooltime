@@ -143,15 +143,27 @@ esac
 
 /// Commands every sandbox has (`name`, body after the shebang).
 const STUBS: &[(&str, &str)] = &[
-    // Signature checks: an openssl that can't read the keys (as LibreSSL), unless the
-    // `openssl-ok` (every signature checks) or `openssl-bad` (none does) flag is set.
+    // Signature checks. By default an OpenSSL 1.1.1: it reads the keys but has no `pkeyutl
+    // -rawin`, so it can't check a signature at all. With the `openssl-ok` flag it can and every
+    // signature checks; with `openssl-bad` it can, the installer's probe (a throwaway key's
+    // signature of `probe.msg`) checks, but the release's signatures don't.
     (
         "openssl",
         r#"printf 'openssl %s\n' "$1" >> "$FAKE_LOG"
 F="$HOME/.fake"
 case "$1" in
-pkey) [ -f "$F/openssl-ok" ] || [ -f "$F/openssl-bad" ] ;;
-pkeyutl) [ -f "$F/openssl-ok" ] ;;
+genpkey | pkey) exit 0 ;;
+pkeyutl)
+    if [ ! -f "$F/openssl-ok" ] && [ ! -f "$F/openssl-bad" ]; then
+        echo "pkeyutl: Unknown option: -rawin" >&2
+        exit 1
+    fi
+    case " $* " in
+    *" -verify "*/probe.msg" "*) exit 0 ;;
+    *" -verify "*) [ -f "$F/openssl-ok" ] ;;
+    *) exit 0 ;;
+    esac
+    ;;
 *) exit 1 ;;
 esac"#,
     ),
@@ -198,11 +210,15 @@ esac
 out=''
 url=''
 prev=''
+code=''
 for a in "$@"; do
     [ "$prev" = -o ] && out=$a
+    [ "$prev" = -w ] && code=1
     prev=$a
     url=$a
 done
+# `sig-net-down`: the release's signatures can't be fetched (curl: couldn't connect).
+case "$url" in *.sig) [ -f "$HOME/.fake/sig-net-down" ] && exit 7 ;; esac
 case "$url" in
 https://claude.ai/install.sh)
     cat <<'EOF'
@@ -213,8 +229,13 @@ EOF
     ;;
 *)
     f="$FAKE_RELEASES/${url##*/}"
-    [ -n "$out" ] && [ -f "$f" ] || exit 22
+    # With -w '%{http_code}' (and no -f) a missing file is a 404 that curl itself doesn't fail.
+    if [ -z "$out" ] || [ ! -f "$f" ]; then
+        [ -n "$code" ] && { printf 404; exit 0; }
+        exit 22
+    fi
     cp "$f" "$out"
+    if [ -n "$code" ]; then printf 200; fi
     ;;
 esac"#,
     ),
@@ -1047,10 +1068,30 @@ fn without_homebrew_pooltime_comes_from_the_release_checked_against_its_checksum
     assert!(out.contains("is not signed"), "{out}");
     std::fs::rename(sb.releases.join("moved"), &ml).unwrap();
 
-    // An openssl that can't read the keys: said so, and the checksum still holds.
+    // Signatures that can't be fetched are not "not signed", but it still doesn't install.
+    sb.flag("sig-net-down");
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(
+        out.contains("couldn't fetch https://releases.example.invalid/"),
+        "{out}"
+    );
+    assert!(
+        out.contains("SHA256SUMS.ed25519.sig (curl error 7)"),
+        "{out}"
+    );
+    assert!(!out.contains("not signed"), "{out}");
+    assert!(!sb.home.join(".local/bin/pooltime").exists());
+    std::fs::remove_file(sb.home.join(".fake/sig-net-down")).unwrap();
+
+    // An openssl that can't check signatures (OpenSSL 1.1.1 reads the keys but has no
+    // `pkeyutl -rawin`): skipped and said so, never taken for a bad signature, and the checksum
+    // still holds.
     let (status, out) = sb.run(&opts());
     assert_eq!(status, 0, "{out}");
-    assert!(out.contains("signatures not checked"), "{out}");
+    assert!(out.contains("signatures skipped"), "{out}");
+    assert!(out.contains("checksum only"), "{out}");
+    assert!(!out.contains("does not match"), "{out}");
     assert!(out.contains("checksum verified"), "{out}");
     std::fs::remove_file(sb.home.join(".local/bin/pooltime")).unwrap();
 

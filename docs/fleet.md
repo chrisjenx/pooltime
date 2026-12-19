@@ -2002,12 +2002,15 @@ is the server's own version. Change it on the server; a running server uses the 
 ```sh
 pooltime server update-policy                    # the target, self-update state, each machine's versions
 pooltime server update-policy --target latest    # the newest release, as each machine finds it
-pooltime server update-policy --target 1.20.0    # pin one version (machines newer than it go back)
+pooltime server update-policy --target 1.28.0    # pin one version (machines newer than it go back)
 pooltime server update-policy --target server    # back to the server's own version (the default)
 ```
 
-A pin must be 1.20.0 or newer: older agents don't follow their server and would update past it
-again. The policy is kept in `update-policy.json` in the server's fleet dir.
+A pin must be 1.28.0 or newer, the first signed release: pooltime installs only signed releases
+(see [install.md](install.md)), so machines couldn't go to an older one. (Older agents also don't
+follow their server: before 1.20.0 they would update past the pin again.) A pin from before
+signing that an older server saved still loads; machines on 1.28.0 or newer then report why they
+can't go to it instead of trying every hour. The policy is kept in `update-policy.json` in the server's fleet dir.
 
 ### How an agent updates
 
