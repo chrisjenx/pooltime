@@ -1,5 +1,6 @@
 package dev.pooltime.core.repo
 
+import dev.pooltime.core.model.withModelChange
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.proto.Activity
@@ -231,6 +232,14 @@ class SessionsRepository(
             it.abortMove(moveId)
         }
 
+    /**
+     * Change session [id]'s model and/or effort (null keeps one, `default` goes back to the
+     * profile's): shown at once as the agent will apply it (a pending change mid-turn, else the new
+     * flags), until the agent reports.
+     */
+    suspend fun setModel(id: String, model: String?, effort: String?): CommandOutcome =
+        optimistic(id, { it.withModelChange(model, effort, clock()) }) { it.setModel(id, model, effort) }
+
     suspend fun dispatch(
         repo: String,
         name: String,
@@ -240,7 +249,9 @@ class SessionsRepository(
         images: List<PastedImage> = emptyList(),
         profile: String? = null,
         folder: Boolean = false,
-    ): CommandOutcome = optimistic(null, null) { it.dispatch(repo, name, prompt, machine, subdir, images, profile, folder) }
+        model: String? = null,
+        effort: String? = null,
+    ): CommandOutcome = optimistic(null, null) { it.dispatch(repo, name, prompt, machine, subdir, images, profile, folder, model, effort) }
 
     private companion object {
         const val CACHE = "snapshot.json"

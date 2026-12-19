@@ -109,6 +109,13 @@ import dev.pooltime.core.upload.UploadComposer
 import dev.pooltime.core.upload.UploadSource
 import dev.pooltime.core.upload.Uploads
 import dev.pooltime.core.upload.canUpload
+import dev.pooltime.core.model.ModelControl
+import dev.pooltime.core.model.ModelOp
+import dev.pooltime.core.model.choiceLabel
+import dev.pooltime.core.model.liveOp
+import dev.pooltime.core.model.modelChangeMessage
+import dev.pooltime.core.model.modelControl
+import dev.pooltime.core.model.modelFailedMessage
 
 data class SessionDetailUi(
     val session: FleetSession? = null,
@@ -153,6 +160,8 @@ data class SessionDetailUi(
      * listed it again yet): nothing can be sent to it. Null once it is live again.
      */
     val offline: OfflineMark? = null,
+    /** The composer's model button and its sheet ([modelControl]). */
+    val model: ModelControl = ModelControl.Hidden,
 )
 
 /** The transcript as rows, rebuilt off the main thread and conflated while batches stream in. */
@@ -460,7 +469,10 @@ class SessionDetailViewModel(
 
     private val liveUploads: StateFlow<Map<Int, dev.pooltime.core.upload.UploadUi>> = uploads?.of(sessionId)?.live ?: MutableStateFlow(emptyMap())
 
-    val ui: StateFlow<SessionDetailUi> = combine(repo.state, local, recheck, liveUploads) { s, l, _, live ->
+    /** This screen's model change: on its way, or refused (see [changeModel]). */
+    private val modelOp = MutableStateFlow<ModelOp?>(null)
+
+    val ui: StateFlow<SessionDetailUi> = combine(repo.state, local, recheck, liveUploads, modelOp) { s, l, _, live, op ->
         // Offline rows count as found: the same id goes live again once its machine is back.
         val found = follower.find(s.snapshot?.let(::listed), nowMs())
         found.recheckInMs?.let(::recheckAfter)
@@ -484,6 +496,7 @@ class SessionDetailViewModel(
             moveChoices = if (session != null && s.snapshot != null) moveChoices(s.snapshot, session) else emptyList(),
             moveBlocked = if (session != null && s.snapshot != null) moveBlocked(s.snapshot, session) else null,
             offline = offline,
+            model = modelControl(session, machine, s.snapshot, liveOp(op, session?.modelInfo), live = offline == null && !found.gone && found.session != null),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 
@@ -802,6 +815,17 @@ class SessionDetailViewModel(
         viewModelScope.launch { ui.map { it.session?.machine }.distinctUntilChanged().collect { m -> if (m != null) rewind.machine = m } }
         // Offline: the transcript is not followed; back live: followed again (if on screen), by itself.
         viewModelScope.launch { ui.map { it.offline != null }.distinctUntilChanged().collect(::onOffline) }
+        // A change the agent held for the turn's end that then failed: said once, as it comes.
+        viewModelScope.launch {
+            var seen: Long? = null
+            var first = true
+            ui.map { it.session?.modelInfo }.distinctUntilChanged().collect { info ->
+                val p = info?.pending?.takeIf { it.error != null }
+                if (p != null && p.since != seen && !first) _messages.tryEmit(modelFailedMessage(choiceLabel(info, p.model, p.effort)))
+                if (info != null) first = false
+                seen = p?.since ?: seen
+            }
+        }
     }
 
     /** A menu offering a rewind opened: learn (or refresh) whether the machine can. */
@@ -813,6 +837,38 @@ class SessionDetailViewModel(
     fun openRewind(target: String? = null) = rewind.open(target)
 
     fun chooseRewind(mode: RewindMode) = rewind.choose(mode, liveBusy = ui.value.session?.let(::runningTurn) == true)
+    /**
+     * Change the session's model and/or effort ([model] `sonnet`, [effort] `low`; null keeps one,
+     * `default` goes back to the profile's). The button spins while it goes; the answer says when it
+     * applies (a snackbar), a failure shows on the button and in the sheet.
+     */
+    fun changeModel(model: String?, effort: String?) {
+        if (model == null && effort == null) return
+        val c = ui.value.model as? ModelControl.Shown ?: return
+        if (c is ModelControl.Pending && c.sending) return
+        val info = ui.value.session?.modelInfo ?: return
+        offlineNote()?.let {
+            _messages.tryEmit(it)
+            return
+        }
+        val to = choiceLabel(info, model, effort)
+        modelOp.value = ModelOp.Sending(model, effort)
+        viewModelScope.launch {
+            try {
+                val out = repo.setModel(currentId, model, effort)
+                modelOp.value = null
+                _messages.tryEmit(modelChangeMessage(out.result.modelChange, to))
+            } catch (e: CancellationException) {
+                modelOp.value = null
+                throw e
+            } catch (e: Exception) {
+                val now = repo.state.value.snapshot?.let { follower.peek(listed(it)) }?.modelInfo ?: info
+                modelOp.value = ModelOp.Failed(model, effort, e.message ?: "failed", now.modelFlag, now.effortFlag)
+                _messages.tryEmit(modelFailedMessage(to))
+            }
+        }
+    }
+
     fun stop() = act("Stopped") { repo.stopSession(currentId) }
     fun remove() = act("Removed", after = { _closed.tryEmit(Unit) }) { repo.removeSession(currentId) }
 }

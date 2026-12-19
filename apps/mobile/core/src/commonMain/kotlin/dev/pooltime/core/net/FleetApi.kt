@@ -245,11 +245,15 @@ class FleetApi(
         profile: String? = null,
         /** No project: a new folder of the session's own ([repo] empty, no [subdir]). */
         folder: Boolean = false,
+        /** The model to start on (`sonnet`); null for the profile's (and older servers). */
+        model: String? = null,
+        /** The effort to start with (`low`); null for the profile's (and older servers). */
+        effort: String? = null,
     ): CommandOutcome = command(
         "/dispatch",
         FleetJson.encodeToString(
             DispatchRequest.serializer(),
-            DispatchRequest(repo, subdir.takeUnless { folder }, name, prompt, machine, false, images, profile, folder.takeIf { it }),
+            DispatchRequest(repo, subdir.takeUnless { folder }, name, prompt, machine, false, images, profile, folder.takeIf { it }, model, effort),
         ),
     )
 
@@ -268,6 +272,23 @@ class FleetApi(
         return command(
             "/sessions/${seg(sessionId)}/reply",
             FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images)),
+        )
+    }
+
+    /**
+     * Change the session's model and/or effort ([model] `sonnet`, [effort] `low`; null keeps one,
+     * `default` goes back to the profile's). The answer's `result.modelChange` says when it applies
+     * ([dev.pooltime.core.proto.ModelChange]); a refusal or failure is an [ApiError.Server] with the
+     * agent's text.
+     */
+    suspend fun setModel(sessionId: String, model: String?, effort: String?): CommandOutcome {
+        require(model != null || effort != null) { "a model change needs a model or an effort" }
+        return command(
+            "/sessions/${seg(sessionId)}/model",
+            buildJsonObject {
+                put("model", model)
+                put("effort", effort)
+            }.toString(),
         )
     }
 
@@ -669,6 +690,10 @@ private data class DispatchRequest(
     val profile: String? = null,
     /** True for a session with no project; left out otherwise. */
     val folder: Boolean? = null,
+    /** Left out when null: the profile's model. */
+    val model: String? = null,
+    /** Left out when null: the profile's effort. */
+    val effort: String? = null,
 )
 
 @Serializable
