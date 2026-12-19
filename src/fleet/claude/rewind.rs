@@ -578,9 +578,48 @@ pub fn safety_ref(
     session_id: &str,
     files: &[String],
 ) -> Result<Option<(String, String)>> {
-    use crate::fleet::git::{command, git_out};
     if !valid_job_id(session_id) {
         bail!("not a session id");
+    }
+    let name = format!("refs/pooltime/rewind/{session_id}/{}", utc_stamp());
+    let msg = format!("pooltime: work tree before rewinding session {session_id}");
+    snapshot_ref(top, cwd, &name, &msg, files)
+}
+
+/// Now in UTC as `20261219T101500.123Z`, for a ref name.
+pub fn utc_stamp() -> String {
+    let stamp = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z",
+        stamp.year(),
+        u8::from(stamp.month()),
+        stamp.day(),
+        stamp.hour(),
+        stamp.minute(),
+        stamp.second(),
+        stamp.millisecond()
+    )
+}
+
+/// Keep the work tree of the git checkout at `top` in a commit (parent HEAD, when there is one)
+/// at `ref_name`, a new ref under `refs/pooltime/`: tracked and untracked, not-ignored files,
+/// plus `files` (paths relative to the session's folder `cwd`) even when they are ignored.
+/// `None` when the checkout is clean and none of `files` exists in it. The checkout's own index
+/// and files are not touched: the commit is built in a temporary index, and the ref is only
+/// ever created, never moved (an existing one is an error).
+pub fn snapshot_ref(
+    top: &Path,
+    cwd: &Path,
+    ref_name: &str,
+    message: &str,
+    files: &[String],
+) -> Result<Option<(String, String)>> {
+    use crate::fleet::git::{command, git_out};
+    if !ref_name.starts_with("refs/pooltime/")
+        || !crate::fleet::git::git(top, &["check-ref-format", ref_name])
+            .is_ok_and(|o| o.status.success())
+    {
+        bail!("not a pooltime ref name");
     }
     let top = top.to_path_buf();
     let status =
@@ -658,25 +697,13 @@ pub fn safety_ref(
         run_with(&args, true)?;
     }
     let tree = run(&["write-tree"])?;
-    let stamp = time::OffsetDateTime::now_utc();
-    let msg = format!("pooltime: work tree before rewinding session {session_id}");
     let commit = match &head {
-        Some(h) => run(&["commit-tree", &tree, "-p", h, "-m", &msg])?,
-        None => run(&["commit-tree", &tree, "-m", &msg])?,
+        Some(h) => run(&["commit-tree", &tree, "-p", h, "-m", message])?,
+        None => run(&["commit-tree", &tree, "-m", message])?,
     };
-    let name = format!(
-        "refs/pooltime/rewind/{session_id}/{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z",
-        stamp.year(),
-        u8::from(stamp.month()),
-        stamp.day(),
-        stamp.hour(),
-        stamp.minute(),
-        stamp.second(),
-        stamp.millisecond()
-    );
     // The empty old value: create it, never move one that exists.
-    run(&["update-ref", &name, &commit, ""])?;
-    Ok(Some((name, commit)))
+    run(&["update-ref", ref_name, &commit, ""])?;
+    Ok(Some((ref_name.to_owned(), commit)))
 }
 
 /// What a rewind had done when a step after the stop failed, for its error.
