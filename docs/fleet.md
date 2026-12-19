@@ -2612,7 +2612,8 @@ The server refuses a message in these cases:
   `[peers] inbound = false`;
 - the server hasn't seen the target, or the sending session, in its machine's report in the last
   30 seconds;
-- the line is over 1 MiB (the route's body limit is 2 MiB) or isn't a cross-session message.
+- the line is over 1 MiB (the route's body limit is 2 MiB) or isn't one JSON line with
+  `msgV: 1`.
 
 A machine may send 30 messages in a burst, then 2 a second (429 with `Retry-After`). The server
 waits up to 75 seconds for the target machine's answer; a timeout says the message may still
@@ -2639,23 +2640,26 @@ inbound = true            # sessions on other machines may message sessions here
 
 - `pooltime agent set --peers on|off` turns the whole feature on or off (`enabled`); restart the
   agent to apply it. It is off on anything but macOS, whatever the file says.
-- A profile is peered only if its Claude Code is at least 2.1.353, and any live session in it
-  speaks peer protocol 1 with its socket under a `cc-socks` folder. Otherwise the profile is
-  skipped, and `pooltime agent doctor` says why.
+- A profile is peered only if its Claude Code is at least 2.1.353 and every live session in it
+  speaks peer protocol 1 with its socket under a `cc-socks` folder (a profile with no live
+  session passes). Otherwise the profile is skipped, and `pooltime agent doctor` says why. Until
+  the agent first runs this check, no profile is peered.
 - `inbound = false` stops other machines' sessions from messaging sessions here and the agent
   takes its `crossSessionInbound` value back (below). This machine's own sessions can still
   message out.
-- `accept_starts = false` opts the machine out of `fleet_start` (see below).
+- `accept_starts = false` opts the machine out of `fleet_start` (see below). It takes effect only
+  while peers are on and a profile here passes the version check above; otherwise the machine
+  takes no starts either way.
 
 ### Messages across permission modes: `crossSessionInbound`
 
-Claude Code holds a cross-session message whose sender runs in a different permission mode than
-the receiver, until its owner accepts it. Sessions on the minis and the laptop often differ, so
-while peers are on and `inbound` is true, the agent writes `"crossSessionInbound": "accept"` into
-the default profile's `settings.json`. It records the value it replaced first, takes it back when
-peers are turned off, and never overwrites a value you set: a different value stays as it is and
-`agent doctor` says so. The key is this machine's own for config sync. Other profiles are not
-written: in them, messages across modes are held for review, as Claude Code does for local
+Claude Code holds a cross-session message whose sender runs in a different permission mode than the
+receiver, until its owner accepts it. Sessions on the minis and the laptop often differ, so while
+peers are on and `inbound` is true, the agent writes `"crossSessionInbound": "accept"` into the
+default profile's `settings.json`, only when the key isn't there. It records that it wrote the key,
+removes it when peers are turned off, and never overwrites a value you set: a different value stays
+as it is and `agent doctor` says so. The key is this machine's own for config sync. Other profiles
+are not written: in them, messages across modes are held for review, as Claude Code does for local
 sessions. This setting means a session on any fleet machine can wake sessions here in any mode,
 including ones that run without prompts. See the trust note below.
 
@@ -2671,9 +2675,9 @@ machine token through the same `headersHelper` as the other fleet entries. It ha
   `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's `git remote`, or a
   repo name the fleet knows. Without `machine`, the server places it as for the view's new
   sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
-  placed the same way among the machines at that location. The session starts in the same profile, shows
-  in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that asked), and pushes
-  like any other session.
+  placed the same way among the machines at that location. The session starts in the same
+  profile, shows in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that
+  asked), and pushes like any other session.
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
@@ -2683,18 +2687,18 @@ yours (as for the pool's entry).
 
 - **A grant.** `fleet_start` is the one place where a session, not you, starts work. Any fleet
   machine that serves a profile can start sessions in that profile on every machine that has
-  `accept_starts` on, and that is the default. The prompt becomes a real session there,
-  under that machine's own Claude Code settings. Machines you don't want to take starts set `[peers] accept_starts = false`
-  (`pooltime agent doctor` shows the state). The server also refuses `fleet_start` for a profile
-  the calling machine doesn't serve. Likewise any machine can message sessions on every machine
-  with `inbound` on, in the profiles both serve; set `inbound = false` where that is not wanted.
-- **Starts are bounded**, because sessions can start sessions that start sessions: each machine
-  may start 3 sessions a minute and 20 an hour (the tool answers with a message Claude can read), and at
-  most 8 sessions started through `fleet_start` may run in the fleet at once. A start counts
-  from its request, stays counted for 2 minutes whatever its state, and then only while the
-  session is working or blocked. A session that finished its turn and is waiting no longer
-  counts toward the 8; neither does a stopped one. A start whose request got lost frees its
-  slot after 6 minutes.
+  `accept_starts` on, and that is the default. The prompt becomes a real session there, under that
+  machine's own Claude Code settings. Machines you don't want to take starts set
+  `[peers] accept_starts = false` (`pooltime agent doctor` shows the state). The server also
+  refuses `fleet_start` for a profile the calling machine doesn't serve. Likewise any machine can
+  message sessions on every machine with `inbound` on, in the profiles both serve; set
+  `inbound = false` where that is not wanted.
+- **Starts are bounded**, because sessions can start sessions that start sessions: each machine may
+  start 3 sessions a minute and 20 an hour (the tool answers with a message Claude can read), and
+  at most 8 sessions started through `fleet_start` may run in the fleet at once. A start counts
+  from its request, stays counted for 2 minutes whatever its state, and then only while the session
+  is working or blocked. A session that finished its turn and is waiting no longer counts toward
+  the 8; neither does a stopped one. A start whose request got lost frees its slot after 6 minutes.
 - **Limits.** One line is at most 1 MiB; at most 16 connections to a stand-in at once; the server
   remembers sessions it saw for 30 seconds; a message id is delivered once (the last 1024 ids in
   10 minutes).

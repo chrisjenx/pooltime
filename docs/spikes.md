@@ -350,10 +350,10 @@ single-use. Design consequences (all already implemented or required):
 
 Recorded for the fleet peers feature (`docs/fleet.md`, "Sessions talking across machines"). Every
 fact was checked against Claude Code 2.1.353 on macOS with a sandbox `CLAUDE_CONFIG_DIR`, never a
-live profile (fact 16 on 2026-12-20, the rest 2026-12-18/19). The feature re-checks facts 2, 3, 5
-and 10 in its first build task. `mini-1` and `uds:<sock>` are placeholders. These are Claude Code
-internals and may change in a release; the agent turns a profile off when it sees a peer protocol
-other than 1 or a version older than 2.1.353 (`pooltime agent doctor` says why).
+live profile (fact 16 on 2026-12-20, the rest 2026-12-18/19). `mini-1` and `uds:<sock>` are
+placeholders. These are Claude Code internals and may change in a release; the agent turns a
+profile off when it sees a peer protocol other than 1 or a version older than 2.1.353
+(`pooltime agent doctor` says why).
 
 1. Peers come from `<config>/sessions/<pid>.json` plus `<pid>.<sha256 hex of procStart>.key`
    (`{peerToken: 32 hex, procStart, pidDomain: "darwin"}`, mode 0600). Only `<pid>.json` is read,
