@@ -1,0 +1,18 @@
+---
+name: move
+description: Move this session to another pooltime fleet machine, with its conversation, uncommitted work, ignored notes and schedules. Use when the user asks to move this session (or "you") to another machine, @remote or @local.
+argument-hint: "[machine | @remote | @local]"
+---
+
+Move this Claude Code session to another pooltime fleet machine.
+
+This session's id is `${CLAUDE_SESSION_ID}`. Where to: `$ARGUMENTS` (empty means ask).
+
+1. If no destination was given, call the pooltime-fleet tool `fleet_machines`, show the user the
+   machines that could take this session (with their load) plus the choices `@remote` and
+   `@local`, and ask which one. Stop there until they answer.
+2. Call the pooltime-fleet tool `fleet_move` with `to` set to the destination and `session` set
+   to `${CLAUDE_SESSION_ID}`.
+3. If it answers that the move started, say in one line where you are with your work, then end
+   your turn: the move happens when this turn ends, and you carry on on the other machine as
+   the same session. If it can't move, say why in a line and don't retry.

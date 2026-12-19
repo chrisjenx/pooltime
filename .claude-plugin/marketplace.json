@@ -1,0 +1,11 @@
+{
+  "name": "pooltime",
+  "owner": { "name": "pooltime" },
+  "plugins": [
+    {
+      "name": "pooltime",
+      "source": "./plugins/pooltime",
+      "description": "Slash commands for the pooltime fleet: /pooltime:move moves this session to another machine."
+    }
+  ]
+}
