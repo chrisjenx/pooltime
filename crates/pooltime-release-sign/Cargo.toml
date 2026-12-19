@@ -1,0 +1,11 @@
+[package]
+name = "pooltime-release-sign"
+version = "1.26.2"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Signs a pooltime release's SHA256SUMS (Ed25519 + ML-DSA-65); used by the release workflow"
+
+[dependencies]
+aws-lc-rs = "1.19.0"
+base64 = "0.23"

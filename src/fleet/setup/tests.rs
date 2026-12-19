@@ -143,6 +143,18 @@ esac
 
 /// Commands every sandbox has (`name`, body after the shebang).
 const STUBS: &[(&str, &str)] = &[
+    // Signature checks: an openssl that can't read the keys (as LibreSSL), unless the
+    // `openssl-ok` (every signature checks) or `openssl-bad` (none does) flag is set.
+    (
+        "openssl",
+        r#"printf 'openssl %s\n' "$1" >> "$FAKE_LOG"
+F="$HOME/.fake"
+case "$1" in
+pkey) [ -f "$F/openssl-ok" ] || [ -f "$F/openssl-bad" ] ;;
+pkeyutl) [ -f "$F/openssl-ok" ] ;;
+*) exit 1 ;;
+esac"#,
+    ),
     (
         "uname",
         r#"case "${1:-}" in -m) echo arm64 ;; *) echo "$FAKE_OS" ;; esac"#,
@@ -241,6 +253,7 @@ const HOST_HIDDEN: &[&str] = &[
     "jq",
     "launchctl",
     "loginctl",
+    "openssl",
     "pooltime",
     "sudo",
     "systemctl",
@@ -475,10 +488,14 @@ fn release(sb: &Sandbox) -> String {
     let bytes = std::fs::read(sb.releases.join(asset)).unwrap();
     let good = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     std::fs::write(
-        sb.releases.join(format!("{asset}.sha256")),
-        format!("{good}  {asset}\n"),
+        sb.releases.join("SHA256SUMS"),
+        format!("{}  other.tar.gz\n{good}  {asset}\n", "0".repeat(64)),
     )
     .unwrap();
+    // The stub openssl decides whether these check.
+    for sig in ["SHA256SUMS.ed25519.sig", "SHA256SUMS.mldsa65.sig"] {
+        std::fs::write(sb.releases.join(sig), "sig").unwrap();
+    }
     asset.to_string()
 }
 
@@ -1005,7 +1022,7 @@ fn without_homebrew_pooltime_comes_from_the_release_checked_against_its_checksum
     let asset = release(&sb);
     let bytes = std::fs::read(sb.releases.join(&asset)).unwrap();
     let good = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-    let sums = sb.releases.join(format!("{asset}.sha256"));
+    let sums = sb.releases.join("SHA256SUMS");
 
     std::fs::write(&sums, format!("{}  {asset}\n", "0".repeat(64))).unwrap();
     let (status, out) = sb.run(&opts());
@@ -1013,9 +1030,37 @@ fn without_homebrew_pooltime_comes_from_the_release_checked_against_its_checksum
     assert!(out.contains("checksum mismatch"), "{out}");
     assert!(!sb.home.join(".local/bin/pooltime").exists());
 
+    // A signature that doesn't check stops it before the checksum is even looked at.
     std::fs::write(&sums, format!("{good}  {asset}\n")).unwrap();
+    sb.flag("openssl-bad");
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(out.contains("signature does not match"), "{out}");
+    assert!(!sb.home.join(".local/bin/pooltime").exists());
+    std::fs::remove_file(sb.home.join(".fake/openssl-bad")).unwrap();
+
+    // So does a release with no signatures.
+    let ml = sb.releases.join("SHA256SUMS.mldsa65.sig");
+    std::fs::rename(&ml, sb.releases.join("moved")).unwrap();
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(out.contains("is not signed"), "{out}");
+    std::fs::rename(sb.releases.join("moved"), &ml).unwrap();
+
+    // An openssl that can't read the keys: said so, and the checksum still holds.
     let (status, out) = sb.run(&opts());
     assert_eq!(status, 0, "{out}");
+    assert!(out.contains("signatures not checked"), "{out}");
+    assert!(out.contains("checksum verified"), "{out}");
+    std::fs::remove_file(sb.home.join(".local/bin/pooltime")).unwrap();
+
+    sb.flag("openssl-ok");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.contains("signatures verified (Ed25519 and ML-DSA-65)"),
+        "{out}"
+    );
     assert!(out.contains("checksum verified"), "{out}");
     assert!(sb.home.join(".local/bin/pooltime").exists());
     // No Homebrew: gh and jq are only suggested.

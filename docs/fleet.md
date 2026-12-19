@@ -1999,8 +1999,10 @@ whenever the server's target changes, and every hour:
     Homebrew installs only the tap's newest release: a machine can end up newer than the target,
     and a pin older than the installed version is reported, not installed.
   - **A release tarball** (a standalone binary, e.g. `install.sh`'s `~/.local/bin`): the release's
-    `pooltime-X.Y.Z-<target>.tar.gz` is downloaded and checked against the release's `SHA256SUMS`
-    (a mismatch, or a list that doesn't name the file, is refused). The new binary must run and
+    `pooltime-X.Y.Z-<target>.tar.gz` is downloaded and checked against the release's `SHA256SUMS`,
+    whose Ed25519 and ML-DSA-65 signatures must check against the keys built into pooltime
+    ([signed releases](install.md#signed-releases)); a bad or missing signature, a mismatch, or a
+    list that doesn't name the file, is refused. The new binary must run and
     name the version (`--version`) before it replaces the old one, which is kept beside it as
     `pooltime.previous`.
   - **A binary this user can't write** (root-owned `/usr/local/bin`) is reported as "needs root";
@@ -2051,7 +2053,8 @@ It moves to the newest release, or with a pinned policy (`update-policy --target
 and never past it (and never back from a newer version). Carefully, because the pool must not go
 down:
 
-1. The release tarball is checked against `SHA256SUMS`, and the new binary must run and name the
+1. The release tarball is checked against the signed `SHA256SUMS` ([signed
+   releases](install.md#signed-releases)), and the new binary must run and name the
    release before it replaces the old one (kept as `pooltime.previous`). Any failure changes
    nothing.
 2. The pool moves onto it without closing its port (the supervisor re-executes in place, as

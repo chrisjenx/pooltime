@@ -5,7 +5,7 @@
 //!   an older version), the agent installs the target the way pooltime was installed here:
 //!   Homebrew runs `brew update` (skipped when `HOMEBREW_NO_AUTO_UPDATE` is set) and `brew
 //!   upgrade chrisjenx/tap/pooltime`; a standalone binary gets the release tarball, checked
-//!   against the release's `SHA256SUMS` and run once before it replaces the old one
+//!   against the release's signed `SHA256SUMS` ([`crate::release::ReleaseKeys`]) and run once before it replaces the old one
 //!   ([`crate::release`]). A binary this user can't write is reported as needing root; nothing
 //!   runs `sudo`. Builds from source never update.
 //! - **Then** a pool service on this machine moves onto the new binary without closing its port
@@ -306,7 +306,8 @@ pub trait UpdateSys: Send + Sync {
     async fn brew_update(&self, brew: &Path) -> anyhow::Result<()>;
     /// `brew upgrade chrisjenx/tap/pooltime`.
     async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()>;
-    /// Download `version`, check it against the release's `SHA256SUMS` and install it in `dir`.
+    /// Download `version`, check it against the release's signed `SHA256SUMS` and install it in
+    /// `dir`.
     async fn install_release(&self, dir: &Path, version: &Version) -> anyhow::Result<()>;
     /// What `bin --version` says.
     async fn version_of(&self, bin: &Path) -> Option<Version>;
@@ -811,6 +812,7 @@ impl UpdateSys for RealSys {
         let tarball = crate::release::download_verified(
             &fetch,
             &base,
+            &crate::release::ReleaseKeys::official(),
             &version,
             crate::release::this_target().context("no release builds for this platform")?,
         )

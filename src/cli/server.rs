@@ -118,8 +118,9 @@ pub enum ServerCmd {
         target: Option<crate::fleet::server::update::Policy>,
     },
     /// Update this host's pooltime, installed from a release tarball, to the newest release:
-    /// the download is checked against SHA256SUMS and the new binary run before it replaces the
-    /// old one (kept as pooltime.previous); then the pool moves onto it without closing its port
+    /// the download is checked against SHA256SUMS, which must carry pooltime's release
+    /// signatures (Ed25519 and post-quantum ML-DSA-65), and the new binary run before it
+    /// replaces the old one (kept as pooltime.previous); then the pool moves onto it without closing its port
     /// (put back if it can't) and the fleet server's service restarts. Runs only when asked, or
     /// from the timer `--timer on` installs.
     SelfUpdate {

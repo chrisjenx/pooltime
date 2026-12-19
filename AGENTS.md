@@ -172,6 +172,15 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
     && gh repo deploy-key add "$K.pub" --repo chrisjenx/homebrew-tap --allow-write --title "pooltime-release-ci" \
     && gh secret set HOMEBREW_TAP_DEPLOY_KEY --repo chrisjenx/pooltime < "$K"; rm -f "$K" "$K.pub"
   ```
+- Releases are signed: the release job signs `SHA256SUMS` with Ed25519 and ML-DSA-65
+  (`crates/pooltime-release-sign`) using the repository secret `POOLTIME_RELEASE_SIGNING_KEYS`
+  (the PEM `pooltime-release-sign keygen` writes, holding both private keys) and fails without it,
+  because pooltime refuses unsigned releases. The public halves are in `packaging/release-keys/`,
+  built into the binary and copied into `install.sh` (a test keeps them identical). The owner
+  keeps the private PEM in Bitwarden. Rotating the keys takes two releases: machines only trust
+  the keys their installed binary carries, so first ship a release that has the new public keys
+  but is still signed with the old secret, let the fleet update to it, and only then switch the
+  secret to the new keys.
 - `packaging/homebrew/pooltime.rb` is only the template; the tap is the source of truth.
 - The "Release" workflow can be run manually: without a tag it only builds the four targets as a
   check; with the tag of a release release-please created (`v1.15.0`) it builds, uploads and

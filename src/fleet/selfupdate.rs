@@ -4,7 +4,8 @@
 //! macOS, every 6 hours).
 //!
 //! Careful, because the pool must never be left down:
-//! 1. the release tarball is checked against `SHA256SUMS` and the new binary must run and name
+//! 1. the release tarball is checked against `SHA256SUMS` (itself signed with pooltime's
+//!    Ed25519 and ML-DSA-65 release keys, [`crate::release::ReleaseKeys`]) and the new binary must run and name
 //!    the release (`--version`) before it replaces the old one, which is kept as
 //!    `pooltime.previous` ([`crate::release`]);
 //! 2. the pool service moves onto it without closing its port (the supervisor re-executes in
@@ -350,6 +351,7 @@ impl SelfSys for RealSys {
         crate::release::install_release(
             &fetch,
             &crate::release::release_base(),
+            &crate::release::ReleaseKeys::official(),
             dir,
             version,
             &crate::release::probe_version,

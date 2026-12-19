@@ -14,7 +14,9 @@ name: Release
 #                   builds that tag and uploads/publishes it, to recover a release whose build or
 #                   upload failed (re-running the failed jobs of the original run works too).
 # build           the four release binaries (tarballs, per-asset .sha256).
-# release         uploads the binaries and SHA256SUMS to the draft release, then publishes it, so
+# release         signs SHA256SUMS (Ed25519 + ML-DSA-65, crates/pooltime-release-sign; needs the
+#                 POOLTIME_RELEASE_SIGNING_KEYS secret, and fails without it), uploads the binaries,
+#                 SHA256SUMS and its signatures to the draft release, then publishes it, so
 #                 /releases/latest (install.sh) never points at a release without assets.
 #                 Tags and releases made with GITHUB_TOKEN start no other workflow, so building and
 #                 publishing happen in this one run.
@@ -239,6 +241,33 @@ jobs:
           cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+
+      # Sign SHA256SUMS with Ed25519 and ML-DSA-65 (post-quantum). pooltime refuses to install a
+      # release whose signatures don't check against the keys built into it
+      # (packaging/release-keys/), so a missing or mismatched signing key fails here, before
+      # anything is published.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          path: src
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Sign the checksums
+        working-directory: src
+        env:
+          POOLTIME_RELEASE_SIGNING_KEYS: ${{ secrets.POOLTIME_RELEASE_SIGNING_KEYS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$POOLTIME_RELEASE_SIGNING_KEYS" ]; then
+            echo "::error::the POOLTIME_RELEASE_SIGNING_KEYS secret is not set; releases must be signed"
+            exit 1
+          fi
+          cargo run --release --locked -q -p pooltime-release-sign -- \
+            sign ../dist/SHA256SUMS packaging/release-keys
 
       # release-please created the tag and a draft release with the changelog section as its notes.
       # Attach the assets first, then publish, so the release never appears without them.

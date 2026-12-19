@@ -2817,6 +2817,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pooltime-release-sign"
+version = "1.26.2"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
