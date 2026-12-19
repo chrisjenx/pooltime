@@ -2210,6 +2210,11 @@ async fn run_command(
             };
             fetch_upload(cfg, profiles, link, session_id, &up).await
         }
+        // The handlers come with the agent side of cross-machine fetch; until then the agent
+        // does not list the capabilities, so the server sends none of these.
+        Command::ActionFetch { .. } | Command::ActionReceive { .. } => Ok(CommandResult::err(
+            "this agent does not take cross-machine file actions yet",
+        )),
         command @ (Command::MoveStart { .. }
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
@@ -2904,6 +2909,9 @@ async fn handle(
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
+        Command::ActionFetch { .. } | Command::ActionReceive { .. } => {
+            bail!("file actions are run in run_command")
+        }
         Command::Peers { .. } | Command::PeerDeliver { .. } => {
             bail!("peer commands are run in run_command")
         }
@@ -2959,6 +2967,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
+        | Command::ActionFetch { .. }
+        | Command::ActionReceive { .. }
         | Command::Unsupported => None,
     }
 }
@@ -2995,6 +3005,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
+        | Command::ActionFetch { .. }
+        | Command::ActionReceive { .. }
         | Command::Unsupported => None,
     }
 }
@@ -3015,6 +3027,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::OpenTunnel { .. }
             | Command::OpenAttach { .. }
             | Command::FetchUpload { .. }
+            | Command::ActionFetch { .. }
+            | Command::ActionReceive { .. }
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
             | Command::Unsupported
@@ -3043,6 +3057,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::OpenAttach { .. } => "open_attach",
         Command::FetchUpload { .. } => "fetch_upload",
+        Command::ActionFetch { .. } => "action_fetch",
+        Command::ActionReceive { .. } => "action_receive",
         Command::MoveStart { .. } => "move_start",
         Command::MoveUnpack { .. } => "move_unpack",
         Command::MoveGo { .. } => "move_go",
@@ -3074,6 +3090,9 @@ fn target_of(command: &Command) -> &str {
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::FetchUpload { upload_id, .. } => upload_id,
+        Command::ActionFetch { action_id, .. } | Command::ActionReceive { action_id, .. } => {
+            action_id
+        }
         Command::MoveStart { session_id, .. } | Command::MoveUnpack { session_id, .. } => {
             session_id
         }

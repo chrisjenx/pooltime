@@ -69,6 +69,11 @@ pub mod capability {
     /// Moves a session to another machine ([`super::Command::MoveStart`] and the commands after
     /// it); only listed on a Claude Code version the move is tested with.
     pub const MOVE: &str = "move";
+    /// Serves a file to another machine ([`super::Command::ActionFetch`]); only listed when the
+    /// machine's owner turned it on and named the folders it may share.
+    pub const ACTIONS_FETCH: &str = "actions.fetch";
+    /// Takes a file another machine fetched for it ([`super::Command::ActionReceive`]).
+    pub const ACTIONS_RECEIVE: &str = "actions.receive";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -113,6 +118,9 @@ pub const MAX_UPLOAD_BYTES: u64 = 100 << 20;
 
 /// The largest pack a machine may upload when it moves a session to another machine.
 pub const MOVE_PACK_MAX: u64 = 200 << 20;
+
+/// The largest file a session may copy from another machine (`fleet_fetch`).
+pub const ACTION_FILE_MAX: u64 = 25 << 20;
 
 /// The size of each chunk of an upload but the last (a reverse proxy's body limit must allow it).
 pub const UPLOAD_CHUNK_BYTES: u64 = 4 << 20;
@@ -1693,6 +1701,23 @@ pub enum Command {
         size: u64,
         sha256: String,
     },
+    /// Source of a cross-machine fetch: upload the file at `path` (it must lie in a folder the
+    /// machine shares) to `/fleet/v1/actions/{action_id}/upload`; answer its `action_file`.
+    ActionFetch {
+        action_id: String,
+        path: String,
+    },
+    /// Destination of a cross-machine fetch: fetch the upload `upload_id` (checking `size` and
+    /// `sha256`) and put it at `to`, a session's folder or a path; answer the path it landed at
+    /// in the result's `path`.
+    ActionReceive {
+        action_id: String,
+        upload_id: String,
+        name: String,
+        size: u64,
+        sha256: String,
+        to: String,
+    },
     /// Source: start moving the session to machine `to`: wind it down, stop it, pack it and
     /// upload the pack. `force` moves it even when it is busy or the target's Claude Code is
     /// older.
@@ -1792,6 +1817,8 @@ impl Command {
             Command::OpenTunnel { .. } => Some(capability::TUNNEL),
             Command::OpenAttach { .. } => Some(capability::ATTACH),
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
+            Command::ActionFetch { .. } => Some(capability::ACTIONS_FETCH),
+            Command::ActionReceive { .. } => Some(capability::ACTIONS_RECEIVE),
             Command::MoveStart { .. }
             | Command::MoveUnpack { .. }
             | Command::MoveGo { .. }
@@ -1878,6 +1905,20 @@ pub struct CommandResult {
     /// it out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// [`Command::ActionFetch`]'s answer: the file it uploaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_file: Option<ActionFile>,
+}
+
+/// The file a source machine uploaded for a cross-machine fetch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionFile {
+    pub upload_id: String,
+    /// The file's base name.
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
@@ -2984,6 +3025,51 @@ mod tests {
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["path"], ".pooltime-uploads/clip.mp4");
+        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn action_commands_round_trip_and_need_their_capabilities() {
+        let fetch = Command::ActionFetch {
+            action_id: "a1".into(),
+            path: "/srv/shared/report.pdf".into(),
+        };
+        let v = serde_json::to_value(&fetch).unwrap();
+        assert_eq!(v["kind"], "action_fetch");
+        assert_eq!(fetch.capability(), Some(capability::ACTIONS_FETCH));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), fetch);
+        let receive = Command::ActionReceive {
+            action_id: "a1".into(),
+            upload_id: "u1".into(),
+            name: "report.pdf".into(),
+            size: 42,
+            sha256: "ab".repeat(32),
+            to: "laptop".into(),
+        };
+        let v = serde_json::to_value(&receive).unwrap();
+        assert_eq!(v["kind"], "action_receive");
+        assert_eq!(receive.capability(), Some(capability::ACTIONS_RECEIVE));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), receive);
+        assert_eq!(capability::ACTIONS_FETCH, "actions.fetch");
+        assert_eq!(capability::ACTIONS_RECEIVE, "actions.receive");
+        assert_eq!(ACTION_FILE_MAX, 25 << 20);
+        // The fetch's answer is left out of a result that has none.
+        assert!(serde_json::to_value(CommandResult::default())
+            .unwrap()
+            .get("action_file")
+            .is_none());
+        let r = CommandResult {
+            ok: true,
+            action_file: Some(ActionFile {
+                upload_id: "u1".into(),
+                name: "report.pdf".into(),
+                size: 42,
+                sha256: "ab".repeat(32),
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["action_file"]["upload_id"], "u1");
         assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
     }
 
