@@ -37,6 +37,23 @@ pub const SOURCE_AWAY_DETAIL: &str = "the source is offline; it will be told whe
 pub const KEEP_ENDED: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How often the driver ticks every active move (deadlines, resends).
 pub const TICK_EVERY: Duration = Duration::from_secs(30);
+/// How often the server's move driver ticks and resends: [`TICK_EVERY`] and [`RESEND_EVERY`]
+/// unless a test needs them faster ([`super::Settings::move_timing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveTiming {
+    pub tick: Duration,
+    pub resend: Duration,
+}
+
+impl Default for MoveTiming {
+    fn default() -> MoveTiming {
+        MoveTiming {
+            tick: TICK_EVERY,
+            resend: RESEND_EVERY,
+        }
+    }
+}
+
 /// How long the driver waits for an agent's answer to a move command before forgetting it (a
 /// tick sends it again when it still matters).
 const ANSWER_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -280,9 +297,9 @@ fn aborting(s: MoveStep) -> bool {
     matches!(s, MoveStep::Aborting | MoveStep::Aborted | MoveStep::Failed)
 }
 
-/// `at` is unset or [`RESEND_EVERY`] ago.
-fn due(at: Option<SystemTime>, now: SystemTime) -> bool {
-    at.is_none_or(|t| now.duration_since(t).unwrap_or_default() >= RESEND_EVERY)
+/// `at` is unset or `every` ago.
+fn due(at: Option<SystemTime>, now: SystemTime, every: Duration) -> bool {
+    at.is_none_or(|t| now.duration_since(t).unwrap_or_default() >= every)
 }
 
 fn since(at: SystemTime, now: SystemTime) -> Duration {
@@ -291,11 +308,21 @@ fn since(at: SystemTime, now: SystemTime) -> Duration {
 
 /// Advance `rec` by `ev` at `now`: the next record (to persist before acting) and the actions.
 pub fn advance(rec: &MoveRecord, ev: MoveEvent, now: SystemTime) -> (MoveRecord, Vec<MoveAction>) {
+    advance_every(rec, ev, now, RESEND_EVERY)
+}
+
+/// [`advance`], sending a command a side has not acted on again every `resend`.
+pub fn advance_every(
+    rec: &MoveRecord,
+    ev: MoveEvent,
+    now: SystemTime,
+    resend: Duration,
+) -> (MoveRecord, Vec<MoveAction>) {
     let mut r = rec.clone();
     let mut out = Vec::new();
     match ev {
-        MoveEvent::SourceReport(p) => from_source(&mut r, p, now, &mut out),
-        MoveEvent::TargetReport(p) => from_target(&mut r, p, now, &mut out),
+        MoveEvent::SourceReport(p) => from_source(&mut r, p, (now, resend), &mut out),
+        MoveEvent::TargetReport(p) => from_target(&mut r, p, (now, resend), &mut out),
         MoveEvent::AbortRequested => {
             if abort_refusal(&r).is_none() && r.state != MoveStep::Aborting {
                 begin_abort(&mut r, None, (true, true), now, &mut out);
@@ -310,7 +337,7 @@ pub fn advance(rec: &MoveRecord, ev: MoveEvent, now: SystemTime) -> (MoveRecord,
                 r.detail = Some(SOURCE_AWAY_DETAIL.into());
             }
         }
-        MoveEvent::Tick => tick(&mut r, now, &mut out),
+        MoveEvent::Tick => tick(&mut r, (now, resend), &mut out),
     }
     if (r.state, &r.detail, &r.error) != (rec.state, &rec.detail, &rec.error) {
         r.updated_at = now;
@@ -374,7 +401,12 @@ fn begin_abort(
     }
 }
 
-fn from_source(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut Vec<MoveAction>) {
+fn from_source(
+    r: &mut MoveRecord,
+    p: MoveProgress,
+    (now, resend): (SystemTime, Duration),
+    out: &mut Vec<MoveAction>,
+) {
     if r.committed() {
         match p.step {
             MoveStep::Done => {
@@ -395,7 +427,7 @@ fn from_source(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
                 );
             }
             // Back after the target took over: it still has to clean up.
-            _ if r.target_done && !r.source_done && due(r.source_sent_at, now) => {
+            _ if r.target_done && !r.source_done && due(r.source_sent_at, now, resend) => {
                 let cmd = Command::MoveFinish {
                     move_id: r.id.clone(),
                 };
@@ -423,7 +455,7 @@ fn from_source(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
             }
             MoveStep::Failed => {}
             // It still thinks the move is on: tell it again.
-            _ if due(r.source_sent_at, now) => {
+            _ if due(r.source_sent_at, now, resend) => {
                 send(r, MoveSide::Source, abort_command(r), now, out);
             }
             _ => {}
@@ -463,7 +495,12 @@ fn from_source(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
     }
 }
 
-fn from_target(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut Vec<MoveAction>) {
+fn from_target(
+    r: &mut MoveRecord,
+    p: MoveProgress,
+    (now, resend): (SystemTime, Duration),
+    out: &mut Vec<MoveAction>,
+) {
     // Once started, always started: Go is never sent to a job that ran.
     r.target_started |= p.started_job;
     if r.committed() {
@@ -509,7 +546,7 @@ fn from_target(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
             MoveStep::Aborted => r.target_done = true,
             MoveStep::Failed => {}
             // A target back after the abort still holds its copy: tell it again.
-            _ if due(r.target_sent_at, now) => {
+            _ if due(r.target_sent_at, now, resend) => {
                 send(r, MoveSide::Target, abort_command(r), now, out);
             }
             _ => {}
@@ -557,12 +594,12 @@ fn from_target(r: &mut MoveRecord, p: MoveProgress, now: SystemTime, out: &mut V
     }
 }
 
-fn tick(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
+fn tick(r: &mut MoveRecord, (now, resend): (SystemTime, Duration), out: &mut Vec<MoveAction>) {
     if r.ended() {
         return;
     }
     if r.state == MoveStep::Aborting {
-        if due(r.source_sent_at, now) {
+        if due(r.source_sent_at, now, resend) {
             send(r, MoveSide::Source, abort_command(r), now, out);
         }
         return;
@@ -570,13 +607,13 @@ fn tick(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
     if r.committed() {
         // No deadline back to the source after the commit.
         if !r.target_done {
-            if !r.target_started && due(r.target_sent_at, now) {
+            if !r.target_started && due(r.target_sent_at, now, resend) {
                 let cmd = Command::MoveGo {
                     move_id: r.id.clone(),
                 };
                 send(r, MoveSide::Target, cmd, now, out);
             }
-        } else if !r.source_done && due(r.source_sent_at, now) {
+        } else if !r.source_done && due(r.source_sent_at, now, resend) {
             let cmd = Command::MoveFinish {
                 move_id: r.id.clone(),
             };
@@ -586,7 +623,7 @@ fn tick(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
     }
     if pre_upload(r.state) {
         // The source never said it began: it may have missed the command.
-        if r.state == MoveStep::Requested && due(r.source_sent_at, now) {
+        if r.state == MoveStep::Requested && due(r.source_sent_at, now, resend) {
             send(r, MoveSide::Source, r.start_command(), now, out);
         }
         return;
@@ -604,7 +641,7 @@ fn tick(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
         begin_abort(r, Some(error), (true, true), now, out);
         return;
     }
-    if r.state == MoveStep::Uploaded && due(r.target_sent_at, now) {
+    if r.state == MoveStep::Uploaded && due(r.target_sent_at, now, resend) {
         if let Some(pack) = r.pack.clone() {
             let cmd = r.unpack_command(pack);
             send(r, MoveSide::Target, cmd, now, out);
@@ -778,7 +815,8 @@ impl FleetState {
         let (rec, actions, changed) = {
             let mut store = self.moves();
             let old = store.get(id)?.clone();
-            let (new, actions) = advance(&old, ev, SystemTime::now());
+            let resend = self.settings.move_timing.resend;
+            let (new, actions) = advance_every(&old, ev, SystemTime::now(), resend);
             if new == old {
                 (new, actions, false)
             } else {
@@ -938,9 +976,10 @@ impl FleetState {
     /// runtime.
     pub fn start_move_ticks(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
+        let every = self.settings.move_timing.tick;
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(TICK_EVERY).await;
+                tokio::time::sleep(every).await;
                 let Some(state) = weak.upgrade() else { return };
                 let ids: Vec<String> = state
                     .moves()

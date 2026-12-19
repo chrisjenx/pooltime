@@ -87,6 +87,8 @@ pub struct Settings {
     /// The fleet dir holding `moves.json` (sessions being moved between machines). `None`: kept
     /// in memory only.
     pub moves_dir: Option<PathBuf>,
+    /// How often moves are ticked and their commands sent again (tests make it faster).
+    pub move_timing: moves::MoveTiming,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -199,6 +201,7 @@ impl Default for Settings {
             update_dir: None,
             update_starter: None,
             moves_dir: None,
+            move_timing: moves::MoveTiming::default(),
         }
     }
 }
