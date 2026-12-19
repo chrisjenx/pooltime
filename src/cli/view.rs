@@ -777,6 +777,7 @@ mod tests {
             let mut s = crate::fleet::proto::FleetSession {
                 machine: "m".into(),
                 info: Default::default(),
+                offline_since: None,
                 placement: None,
             };
             s.info.session_id = id.into();

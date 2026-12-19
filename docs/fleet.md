@@ -564,6 +564,22 @@ are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh n
 `gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
 lookups for 1 to 10 minutes, depending on the reason.
 
+### Sessions of a machine that is offline
+
+When a machine goes offline (it restarts, sleeps or loses the network), its sessions stay in the
+list, under **Offline** at the bottom, as it last reported them: `mini-1 offline for 12m ·
+reconnects when it is back`. They don't count toward the header's totals. Opening one waits:
+the status line says so and the session opens by itself once its machine lists it again (`Esc`
+stops waiting). Replies, stop, remove, pin, rename and moves are refused with the machine's name
+rather than sent. The phone app lists them the same way and marks the session's own screen.
+
+When the machine is back, the sessions it lists again are live under their own ids. Those it
+does not list yet show `mini-1 is back: reconnecting…` for up to 2 minutes while its agent
+restores them, then go. The server keeps a machine's last known sessions for 7 days and saves
+them in `sessions.json` beside `fleet.db`, so a machine still offline after the fleet server
+restarts is listed with them too. In the snapshot they are `offline_sessions`, each with
+`offline_since` (Unix ms), apart from `sessions`, so older views and apps simply don't show them.
+
 ### Opening a session
 
 Opening runs `claude attach` in the session's own folder: locally on this machine, or on another

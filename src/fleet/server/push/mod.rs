@@ -1031,6 +1031,7 @@ mod tests {
     fn snap_with(profiles: &[Option<&str>]) -> Snapshot {
         use crate::fleet::proto::{FleetSession, SessionInfo};
         Snapshot {
+            offline_sessions: Vec::new(),
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,
@@ -1044,6 +1045,7 @@ mod tests {
                         profile: p.map(str::to_owned),
                         ..SessionInfo::default()
                     },
+                    offline_since: None,
                     placement: None,
                 })
                 .collect(),
@@ -1415,6 +1417,7 @@ mod tests {
     fn snap_of(infos: Vec<SessionInfo>) -> Snapshot {
         use crate::fleet::proto::FleetSession;
         Snapshot {
+            offline_sessions: Vec::new(),
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,
@@ -1423,6 +1426,7 @@ mod tests {
                 .map(|info| FleetSession {
                     machine: "mini-1".into(),
                     info,
+                    offline_since: None,
                     placement: None,
                 })
                 .collect(),

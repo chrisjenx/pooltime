@@ -23,16 +23,19 @@ pub enum Group {
     Idle,
     /// Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed.
     Scheduled,
+    /// On a machine that is offline, or back but not listing it again yet: last.
+    Offline,
 }
 
 /// State groups in list order.
-pub const GROUP_ORDER: [Group; 6] = [
+pub const GROUP_ORDER: [Group; 7] = [
     Group::Pinned,
     Group::NeedsInput,
     Group::Working,
     Group::Completed,
     Group::Idle,
     Group::Scheduled,
+    Group::Offline,
 ];
 
 impl Group {
@@ -44,8 +47,48 @@ impl Group {
             Group::Idle => "Idle",
             Group::Completed => "Completed",
             Group::Scheduled => "Scheduled",
+            Group::Offline => "Offline",
         }
     }
+}
+
+/// The group a row is listed in: a session whose machine is offline under Offline, whatever
+/// else it is; otherwise [`group_of`].
+pub fn row_group(s: &FleetSession) -> Group {
+    if s.offline_since.is_some() {
+        Group::Offline
+    } else {
+        group_of(&s.info)
+    }
+}
+
+/// What an offline row ([`FleetSession::offline_since`]) says instead of its summary: its
+/// machine is offline (for how long), or back and not listing it yet.
+pub fn offline_note(s: &FleetSession, snap: &Snapshot, now_ms: u64) -> Option<String> {
+    let since = s.offline_since?;
+    let back = snap
+        .machines
+        .iter()
+        .any(|m| m.name == s.machine && m.online);
+    Some(if back {
+        format!("{} is back: reconnecting…", s.machine)
+    } else {
+        format!(
+            "{} offline for {} · reconnects when it is back",
+            s.machine,
+            age(now_ms, Some(since))
+        )
+    })
+}
+
+/// Why nothing can be sent to `s` now, when its machine is offline.
+pub fn offline_refusal(s: &FleetSession) -> Option<String> {
+    s.offline_since.map(|_| {
+        format!(
+            "{} is offline: {} can be reached again once it is back",
+            s.machine, s.info.name
+        )
+    })
 }
 
 /// The group a session is listed in: pinned ones first whatever their state.
@@ -224,13 +267,18 @@ pub fn counts(snap: &Snapshot) -> Counts {
 /// [`counts`] of the sessions `profile` shows.
 pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
     let mut c = Counts::default();
-    for s in snap.sessions.iter().filter(|s| profile.matches(&s.info)) {
+    for s in snap
+        .sessions
+        .iter()
+        .filter(|s| s.offline_since.is_none() && profile.matches(&s.info))
+    {
         match state_group(&s.info) {
             Group::NeedsInput => c.blocked += 1,
             Group::Working | Group::Pinned => c.working += 1,
             Group::Idle => c.idle += 1,
             Group::Completed => c.completed += 1,
             Group::Scheduled => c.scheduled += 1,
+            Group::Offline => {}
         }
     }
     c
@@ -648,8 +696,8 @@ pub fn section_key(s: &FleetSession, mode: ViewMode) -> GroupKey {
 }
 
 fn section_of(s: &FleetSession, mode: ViewMode) -> (GroupKey, String, bool) {
-    let g = group_of(&s.info);
-    if mode != ViewMode::Folder || g == Group::Pinned {
+    let g = row_group(s);
+    if mode != ViewMode::Folder || matches!(g, Group::Pinned | Group::Offline) {
         return (
             GroupKey::State(g),
             g.title().to_owned(),
@@ -1372,6 +1420,7 @@ mod tests {
                 started_at: Some(started),
                 ..Default::default()
             },
+            offline_since: None,
             placement: None,
         }
     }

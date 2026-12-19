@@ -90,6 +90,10 @@ pub struct Settings {
     pub moves_dir: Option<PathBuf>,
     /// How often moves are ticked and their commands sent again (tests make it faster).
     pub move_timing: moves::MoveTiming,
+    /// The fleet dir holding `sessions.json`, the machines' last known sessions, so machines
+    /// still offline after a restart are listed with them ([`registry::Known`]). `None`: kept
+    /// in memory only.
+    pub known_dir: Option<PathBuf>,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -179,6 +183,21 @@ impl SavedJoin {
     }
 }
 
+/// The machines' last known sessions under [`Settings::known_dir`].
+const KNOWN_FILE: &str = "sessions.json";
+
+/// How often the machines' last known sessions are saved (when they changed): a restart loses
+/// at most this much of what they reported.
+const KNOWN_SAVE: Duration = Duration::from_secs(10);
+
+/// `sessions.json` under `dir`; none when missing or unreadable (logged).
+fn load_known(dir: &Path) -> Option<registry::Known> {
+    let bytes = std::fs::read(dir.join(KNOWN_FILE)).ok()?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| tracing::warn!(error = %e, "ignoring sessions.json"))
+        .ok()
+}
+
 /// Default [`Settings::sse_keepalive`].
 pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
@@ -203,6 +222,7 @@ impl Default for Settings {
             update_starter: None,
             moves_dir: None,
             move_timing: moves::MoveTiming::default(),
+            known_dir: None,
         }
     }
 }
@@ -363,6 +383,9 @@ impl FleetState {
             settings.update_starter.as_ref().map(|s| s.0.clone()),
             crate::version::Version::parse(env!("CARGO_PKG_VERSION")).expect("own version"),
         );
+        if let Some(known) = settings.known_dir.as_deref().and_then(load_known) {
+            registry.restore(known, Instant::now());
+        }
         let moves = moves::MoveStore::open(settings.moves_dir.as_deref());
         registry.set_moves(moves.overlay(std::time::SystemTime::now()));
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
@@ -532,6 +555,38 @@ impl FleetState {
                 state.forget_revoked();
             }
         });
+    }
+
+    /// Save the machines' last known sessions now and then, when they changed ([`KNOWN_SAVE`]).
+    /// Needs a tokio runtime.
+    pub fn start_known_saves(self: &Arc<Self>) {
+        let Some(dir) = self.settings.known_dir.clone() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut last: Option<Vec<u8>> = None;
+            loop {
+                tokio::time::sleep(KNOWN_SAVE).await;
+                let Some(state) = weak.upgrade() else { return };
+                state.save_known(&dir, &mut last);
+            }
+        });
+    }
+
+    /// Write `sessions.json` under `dir` unless it would hold `last` (what was written last).
+    fn save_known(&self, dir: &Path, last: &mut Option<Vec<u8>>) {
+        let known = self.registry().known(Instant::now());
+        let Ok(bytes) = serde_json::to_vec(&known) else {
+            return;
+        };
+        if last.as_ref() == Some(&bytes) {
+            return;
+        }
+        match crate::fsutil::atomic_write(&dir.join(KNOWN_FILE), &bytes, 0o600) {
+            Ok(()) => *last = Some(bytes),
+            Err(e) => tracing::warn!(error = %e, "can't save the machines' sessions"),
+        }
     }
 
     /// Re-push peer snapshots when a machine goes offline (reports push them otherwise). Needs a
@@ -859,6 +914,7 @@ impl Hosted {
                     })
                     .map(remote_update::StarterRef),
                 moves_dir: Some(fleet_dir.to_path_buf()),
+                known_dir: Some(fleet_dir.to_path_buf()),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,
@@ -922,6 +978,7 @@ impl Hosted {
         state.start_revoked_sweeps();
         state.start_move_ticks();
         state.start_peer_sweeps();
+        state.start_known_saves();
         serve(listener, self.tls, router(state)).await
     }
 
@@ -1043,6 +1100,46 @@ mod tests {
         assert!(state.forget_revoked());
         assert!(state.snapshot().machines.is_empty());
         assert!(!state.snapshot_json().contains("\"m1\""));
+    }
+
+    #[test]
+    fn machines_offline_across_a_restart_are_listed_with_their_sessions() {
+        let d = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            known_dir: Some(d.path().to_path_buf()),
+            ..Settings::default()
+        };
+        let first = FleetState::new(
+            FleetAuth::open(&d.path().join("fleet.db")).unwrap(),
+            settings.clone(),
+        );
+        let mut report = crate::fleet::proto::MachineReport::default();
+        report.sessions.push(crate::fleet::proto::SessionInfo {
+            session_id: "s1".into(),
+            name: "worker".into(),
+            ..Default::default()
+        });
+        first.registry().report("m1", report, Instant::now());
+        let mut last = None;
+        first.save_known(d.path(), &mut last);
+        assert!(last.is_some());
+        drop(first);
+        let second = FleetState::new(
+            FleetAuth::open(&d.path().join("fleet.db")).unwrap(),
+            settings,
+        );
+        let snap = second.snapshot();
+        assert!(snap.sessions.is_empty());
+        assert_eq!(snap.machines.len(), 1);
+        assert!(!snap.machines[0].online);
+        assert_eq!(snap.offline_sessions.len(), 1);
+        assert_eq!(snap.offline_sessions[0].machine, "m1");
+        assert_eq!(snap.offline_sessions[0].info.name, "worker");
+        assert!(snap.offline_sessions[0].offline_since.is_some());
+        // Unchanged: not written again.
+        let before = last.clone();
+        second.save_known(d.path(), &mut last);
+        assert_eq!(last, before);
     }
 
     fn state_in(d: &Path) -> Arc<FleetState> {
