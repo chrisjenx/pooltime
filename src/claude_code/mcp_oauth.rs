@@ -88,10 +88,13 @@ impl Store for FileStore {
 
 /// A macOS Keychain generic password: read through `/usr/bin/security` (which Claude Code's
 /// item already trusts), written through the Security framework (`security -i` cuts input lines
-/// at about 4 KiB, and an argument would show the value to every process). The first write may
-/// make macOS ask whether pooltime may use the item.
+/// at about 4 KiB, and an argument would show the value to every process). A write only ever
+/// updates the item where it is (whichever keychain holds it): never adds one. The first write
+/// may make macOS ask whether pooltime may use the item; `unattended` (the agent, where nobody
+/// sees the dialog) never lets it ask: the write fails at once instead.
 pub struct Keychain {
     pub service: String,
+    pub unattended: bool,
 }
 
 const SECURITY: &str = "/usr/bin/security";
@@ -158,19 +161,56 @@ impl Store for Keychain {
 
     fn write(&self, body: &str) -> Result<()> {
         let account = self.account()?;
-        set_keychain(&self.service, &account, body.as_bytes())
+        set_keychain(&self.service, &account, body.as_bytes(), self.unattended)
             .with_context(|| format!("{} couldn't be written", self.describe()))
     }
 }
 
+/// `errSecItemNotFound`.
 #[cfg(target_os = "macos")]
-fn set_keychain(service: &str, account: &str, value: &[u8]) -> Result<()> {
-    security_framework::passwords::set_generic_password(service, account, value)
-        .map_err(|e| anyhow::anyhow!("Security framework error {}", e.code()))
+const ITEM_NOT_FOUND: i32 = -25300;
+/// `errSecInteractionNotAllowed`: macOS would have asked, and asking was turned off.
+#[cfg(target_os = "macos")]
+const INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+/// Replace the value of the generic password `service`/`account` in whichever keychain holds it
+/// (`SecItemUpdate`, never `SecItemAdd`: a copy of Claude Code's credentials is never made in
+/// another keychain). `unattended`: with the Keychain's dialogs off for the call
+/// (`SecKeychainSetUserInteractionAllowed`, process-wide, back on after it).
+#[cfg(target_os = "macos")]
+fn set_keychain(service: &str, account: &str, value: &[u8], unattended: bool) -> Result<()> {
+    use core_foundation::data::CFData;
+    use security_framework::item::{
+        update_item, ItemClass, ItemSearchOptions, ItemUpdateOptions, ItemUpdateValue,
+    };
+    use security_framework::os::macos::keychain::SecKeychain;
+    let _quiet = if unattended {
+        Some(
+            SecKeychain::disable_user_interaction()
+                .map_err(|e| anyhow::anyhow!("Security framework error {}", e.code()))?,
+        )
+    } else {
+        None
+    };
+    let mut search = ItemSearchOptions::new();
+    search
+        .class(ItemClass::generic_password())
+        .service(service)
+        .account(account);
+    let mut update = ItemUpdateOptions::new();
+    update.set_value(ItemUpdateValue::Data(CFData::from_buffer(value)));
+    update_item(&search, &update).map_err(|e| match e.code() {
+        ITEM_NOT_FOUND => anyhow::anyhow!("the Keychain item is gone"),
+        INTERACTION_NOT_ALLOWED => anyhow::anyhow!(
+            "macOS wants to ask whether pooltime may change it, and the agent can't show that: \
+             run pooltime agent mcp adopt in a terminal once (and allow it)"
+        ),
+        c => anyhow::anyhow!("Security framework error {c}"),
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn set_keychain(_service: &str, _account: &str, _value: &[u8]) -> Result<()> {
+fn set_keychain(_service: &str, _account: &str, _value: &[u8], _unattended: bool) -> Result<()> {
     bail!("there is no Keychain here")
 }
 
@@ -195,12 +235,26 @@ pub fn keychain_services(dir: &Path, home: &Path) -> Vec<String> {
     out
 }
 
-/// The stores Claude Code may keep `dir`'s sign-ins in, the one it reads first first.
+/// The stores Claude Code may keep `dir`'s sign-ins in, the one it reads first first. A
+/// Keychain write may ask the user (in a terminal: `pooltime agent mcp adopt`).
 pub fn stores(dir: &Path, home: &Path) -> Vec<Box<dyn Store>> {
+    stores_of(dir, home, false)
+}
+
+/// [`stores`] for the agent: a Keychain write that would ask fails at once instead (a dialog
+/// nobody sees would block it).
+pub fn unattended_stores(dir: &Path, home: &Path) -> Vec<Box<dyn Store>> {
+    stores_of(dir, home, true)
+}
+
+fn stores_of(dir: &Path, home: &Path, unattended: bool) -> Vec<Box<dyn Store>> {
     let mut out: Vec<Box<dyn Store>> = Vec::new();
     if cfg!(target_os = "macos") {
         for service in keychain_services(dir, home) {
-            out.push(Box::new(Keychain { service }));
+            out.push(Box::new(Keychain {
+                service,
+                unattended,
+            }));
         }
     }
     out.push(Box::new(FileStore(dir.join(FILE))));
@@ -586,11 +640,15 @@ mod tests {
         kc::set_generic_password(&service, "pooltime-test", b"{}").unwrap();
         let k = Keychain {
             service: service.clone(),
+            unattended: true,
         };
         k.write(&body).unwrap();
         let got = kc::get_generic_password(&service, "pooltime-test").unwrap();
         kc::delete_generic_password(&service, "pooltime-test").unwrap();
         assert_eq!(String::from_utf8(got).unwrap(), body);
+        // Gone: a write never makes a new item.
+        assert!(set_keychain(&service, "pooltime-test", b"{}", true).is_err());
+        assert!(kc::get_generic_password(&service, "pooltime-test").is_err());
     }
 
     #[test]

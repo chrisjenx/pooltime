@@ -445,6 +445,32 @@ async fn a_name_brokered_and_working_is_switched_to_without_sending_the_sign_in(
 }
 
 #[tokio::test]
+async fn a_name_this_machine_handed_over_before_is_asked_about_and_its_used_up_copy_goes() {
+    let (f, url) = fake_fleet().await;
+    // The broker holds this machine's sign-in (the answer to its hand-over was lost).
+    f.list.lock().unwrap().push(json!({
+        "profile": "claude-personal", "name": "tracker",
+        "url": "https://tracker.example.com/mcp", "status": "ok", "adopted_from": "laptop",
+    }));
+    *f.answer.lock().unwrap() = (200, json!({"outcome": "adopted-before"}));
+    let m = Machine::new(&url);
+    let r = m.pass(false).await;
+    assert_eq!(
+        r.moved,
+        vec![("tracker".into(), "adopted-before".into())],
+        "{r:?}"
+    );
+    assert_eq!(f.adopts.lock().unwrap().len(), 1, "asked, not assumed");
+    assert!(!m.signed_in_here(), "the used-up local copy is gone");
+    assert_eq!(adopted(&m.state, "claude-personal").len(), 1);
+    let said = describe(&r);
+    assert!(
+        said[0].contains("earlier") && !said[0].contains("--skip"),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_pinned_fleet_server_moves_nothing() {
     let (f, url) = fake_fleet().await;
     let mut m = Machine::new(&url);
@@ -521,4 +547,32 @@ fn claude_processes_are_matched_to_their_profile() {
         &personal,
         home
     ));
+    // Claude Code run by Node: the npm package's entry point, or its `claude` script.
+    let npm = "/usr/local/bin/node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js \
+               --resume x CLAUDE_CONFIG_DIR=/home/user/.claude-personal";
+    assert!(process_of_profile(npm, &personal, home));
+    let script =
+        "node /home/user/.npm-global/bin/claude CLAUDE_CONFIG_DIR=/home/user/.claude-personal";
+    assert!(process_of_profile(script, &personal, home));
+    assert!(!process_of_profile(
+        "node /home/user/.npm-global/bin/claude attach 6f9d CLAUDE_CONFIG_DIR=/home/user/.claude-personal",
+        &personal,
+        home
+    ));
+    assert!(!process_of_profile(
+        "node server.js CLAUDE_CONFIG_DIR=/home/user/.claude-personal",
+        &personal,
+        home
+    ));
+}
+
+#[test]
+fn a_config_dir_named_through_a_link_is_the_same_profile() {
+    let d = tempfile::tempdir().unwrap();
+    let real = d.path().join("real-profile");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = d.path().join("link-profile");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let line = format!("claude CLAUDE_CONFIG_DIR={}", link.display());
+    assert!(process_of_profile(&line, &real, d.path()));
 }

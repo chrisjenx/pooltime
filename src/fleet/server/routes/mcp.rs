@@ -286,15 +286,21 @@ async fn adopt(
             .map_err(internal)?
     };
     let who = mcp::Adopter {
-        name: &p.name,
+        name: p.name.clone(),
         may_add,
         may_repoint: admin,
         may_reach_private: admin || b.machines_reach_private(),
     };
-    match mcp::adopt(b, &profile, &name, &req, &who).await {
+    // Its own task: a machine that stops waiting must not stop it between the refresh (which
+    // used the machine's sign-in up) and the save of the new tokens.
+    let b = b.clone();
+    let done = tokio::spawn(async move { mcp::adopt(&b, &profile, &name, &req, &who).await }).await;
+    let done = done.map_err(|e| internal(anyhow::anyhow!("the adopt task failed: {e}")))?;
+    match done {
         Ok(a) => Ok(Json(McpAdoptAnswer {
             outcome: match a {
                 mcp::Adopted::Taken => "adopted",
+                mcp::Adopted::TakenBefore => "adopted-before",
                 mcp::Adopted::Already => "already",
             }
             .into(),

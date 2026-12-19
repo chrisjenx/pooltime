@@ -505,6 +505,11 @@ async fn share_loop(
     let mut broker_cfg = (cfg.mcp_broker.clone(), cfg.role);
     let mut broker_warned = false;
     let mut adopt_said: Vec<String> = Vec::new();
+    // A running adopt pass (`[mcp_broker] adopt`), its own task: whatever it waits on (the
+    // fleet server, a Keychain item) never holds up the rest of this loop.
+    let mut adopt_task: Option<(tokio::task::JoinHandle<Vec<String>>, Instant)> = None;
+    let mut next_adopt = Instant::now();
+    let mut adopt_slow_said = false;
     let mut adopted_seen = super::adopt::adopted(&state_dir, &profile);
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json;
     let mut reported: Option<(usize, usize, bool)> = None;
@@ -530,12 +535,6 @@ async fn share_loop(
                 current = c.share;
                 next_sync = Instant::now();
             }
-        }
-        // A sign-in handed over by `pooltime agent mcp adopt`: the broker's entry at once.
-        let now_adopted = super::adopt::adopted(&state_dir, &profile);
-        if now_adopted != adopted_seen {
-            adopted_seen = now_adopted;
-            next_broker = Instant::now();
         }
         // With config sync on, the repos configured for the agent (`--repo`, setup) are trusted
         // in its default profile, those added later too. Other repos only follow the owner's
@@ -593,6 +592,54 @@ async fn share_loop(
                 Err(_) => secret_names = super::sync::written_secrets(&state_dir, &profile),
             }
         }
+        // An adopt pass that finished: what it did, once per distinct line; a name it moved
+        // gets the broker's entry now.
+        if let Some((h, started)) = &adopt_task {
+            if h.is_finished() {
+                if let Some((h, _)) = adopt_task.take() {
+                    if let Ok(lines) = h.await {
+                        for l in &lines {
+                            if !adopt_said.contains(l) {
+                                tracing::info!("mcp adopt: {l}");
+                            }
+                        }
+                        adopt_said = lines;
+                    }
+                }
+                adopt_slow_said = false;
+            } else if started.elapsed() > ADOPT_PASS_SLOW && !adopt_slow_said {
+                tracing::warn!(
+                    "mcp adopt: a pass is still running after {} minutes; brokered servers are kept up to date meanwhile",
+                    ADOPT_PASS_SLOW.as_secs() / 60
+                );
+                adopt_slow_said = true;
+            }
+        }
+        // A sign-in handed over (by that pass, or `pooltime agent mcp adopt`): the broker's
+        // entry at once, in this same turn.
+        let now_adopted = super::adopt::adopted(&state_dir, &profile);
+        if now_adopted != adopted_seen {
+            adopted_seen = now_adopted;
+            next_broker = Instant::now();
+        }
+        if link.is_some()
+            && fresh.mcp_broker.adopt
+            && adopt_task.is_none()
+            && Instant::now() >= next_adopt
+        {
+            next_adopt = Instant::now() + SECRETS_EVERY;
+            adopt_task = Some((
+                tokio::spawn(adopt_pass(AdoptPlace {
+                    cfg: fresh.clone(),
+                    state_dir: state_dir.clone(),
+                    profile: profile.clone(),
+                    config_dir: default.dir.clone(),
+                    claude_json: claude_json.clone(),
+                    home: home.clone(),
+                })),
+                Instant::now(),
+            ));
+        }
         // Brokered MCP servers (the fleet server's sign-ins), in the default profile.
         if let Some(link) = link {
             if Instant::now() >= next_broker {
@@ -606,9 +653,6 @@ async fn share_loop(
                     config_dir: &default.dir,
                     sync_on: current.server,
                 };
-                if fresh.mcp_broker.adopt {
-                    adopt_pass(&fresh, &place, &mut adopt_said).await;
-                }
                 deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
             }
         }
@@ -851,34 +895,43 @@ struct BrokerPlace<'a> {
     sync_on: bool,
 }
 
+/// An adopt pass running longer than this is said to be (once).
+const ADOPT_PASS_SLOW: Duration = Duration::from_secs(10 * 60);
+
+/// What an adopt pass works on, owned (it runs as its own task).
+struct AdoptPlace {
+    cfg: AgentConfig,
+    state_dir: PathBuf,
+    profile: String,
+    config_dir: PathBuf,
+    claude_json: PathBuf,
+    home: PathBuf,
+}
+
 /// Move the MCP sign-ins Claude Code made here into the broker (`[mcp_broker] adopt`), so a
-/// server the owner signs in to on this machine reaches every machine. What it did is logged
-/// (names and reasons only), each distinct line once.
-async fn adopt_pass(cfg: &AgentConfig, place: &BrokerPlace<'_>, said: &mut Vec<String>) {
-    if super::sync::find_pooltime(place.home).is_none() {
-        return;
+/// server the owner signs in to on this machine reaches every machine. A Keychain write never
+/// asks (nobody would see the dialog): it fails at once, and the name is used through the broker
+/// anyway (the deny keeps Claude Code here off its own copy). What it did, as lines (names and
+/// reasons only).
+async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
+    if super::sync::find_pooltime(&p.home).is_none() {
+        return Vec::new();
     }
     let r = super::adopt::run(&super::adopt::Pass {
-        cfg,
-        state_dir: place.state_dir,
-        profile: place.profile,
-        config_dir: place.config_dir,
-        claude_json: place.claude_json,
-        home: place.home,
+        cfg: &p.cfg,
+        state_dir: &p.state_dir,
+        profile: &p.profile,
+        config_dir: &p.config_dir,
+        claude_json: &p.claude_json,
+        home: &p.home,
         only: &[],
         dry_run: false,
-        stores: crate::claude_code::mcp_oauth::stores,
+        stores: crate::claude_code::mcp_oauth::unattended_stores,
         client: None,
         sessions: super::adopt::claude_processes,
     })
     .await;
-    let lines = super::adopt::describe(&r);
-    for l in &lines {
-        if !said.contains(l) {
-            tracing::info!("mcp adopt: {l}");
-        }
-    }
-    *said = lines;
+    super::adopt::describe(&r)
 }
 
 /// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when

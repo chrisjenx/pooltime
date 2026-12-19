@@ -2733,6 +2733,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "clap",
+ "core-foundation",
  "crossterm",
  "filetime",
  "flate2",

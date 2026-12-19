@@ -17,9 +17,11 @@
 //!    upstream URL is denied, so Claude Code here never reaches it, nor refreshes, again), and the
 //!    entry is taken out of Claude Code's credential store. A failure changes nothing here.
 //!
-//! The server answers `already` for a name it brokers and that works (another machine's
-//! sign-in, or this one's from a hand-over whose answer was lost): this machine then switches
-//! the same way. Nothing read from the store is ever logged or printed.
+//! The server answers `adopted-before` for this very sign-in handed over earlier (its answer
+//! lost; the server finishes an adopt even when this machine stops waiting): this machine's copy
+//! is used up and goes the same way. It answers `already` for a name it brokers and that works
+//! with another sign-in (another machine's, or its own): this machine then switches to it and
+//! keeps its own sign-in, unused. Nothing read from the store is ever logged or printed.
 
 use std::path::{Path, PathBuf};
 
@@ -454,16 +456,34 @@ fn refused_profile(profile: &str, config_dir: &Path) -> bool {
 /// process of the profile in `dir`: its daemon or a session host under the profile's socket
 /// folder (`cc-daemon-<uid>/<hash>/`, the hash of the Keychain item's suffix), the profile's
 /// `daemon.json`, or `CLAUDE_CONFIG_DIR` naming it (none at all: `~/.claude`). A viewer
-/// (`claude attach`) holds no sign-in and doesn't count.
+/// (`claude attach`) holds no sign-in and doesn't count. Claude Code run by Node (`node
+/// …/claude`, or the npm package's `cli.js`) counts as itself.
 pub fn process_of_profile(line: &str, dir: &Path, home: &Path) -> bool {
     let words: Vec<&str> = line.split_whitespace().collect();
+    let is_claude = |w: &str| {
+        Path::new(w).file_name().is_some_and(|n| n == "claude")
+            || w.contains("/claude/versions/")
+            || w.contains("ClaudeCode.app/")
+    };
     let Some(prog) = words.first() else {
         return false;
     };
-    let claude = Path::new(prog).file_name().is_some_and(|n| n == "claude")
-        || prog.contains("/claude/versions/")
-        || prog.contains("ClaudeCode.app/");
-    if !claude || words.get(1) == Some(&"attach") {
+    let node = Path::new(prog)
+        .file_name()
+        .is_some_and(|n| n == "node" || n == "bun");
+    // The word Claude Code's own arguments follow.
+    let at = if is_claude(prog) {
+        0
+    } else if node
+        && words
+            .get(1)
+            .is_some_and(|w| is_claude(w) || (w.contains("claude-code") && w.ends_with("cli.js")))
+    {
+        1
+    } else {
+        return false;
+    };
+    if words.get(at + 1) == Some(&"attach") {
         return false;
     }
     let d = dir.to_string_lossy();
@@ -482,7 +502,13 @@ pub fn process_of_profile(line: &str, dir: &Path, home: &Path) -> bool {
         .iter()
         .find_map(|w| w.strip_prefix("CLAUDE_CONFIG_DIR="));
     match env {
-        Some(v) => v.trim_end_matches('/') == d,
+        Some(v) => {
+            v.trim_end_matches('/') == d
+                || std::fs::canonicalize(v)
+                    .ok()
+                    .zip(std::fs::canonicalize(dir).ok())
+                    .is_some_and(|(a, b)| a == b)
+        }
         None => {
             dir == home.join(".claude")
                 && !words.iter().any(|w| w.contains("/cc-daemon-"))
@@ -492,7 +518,8 @@ pub fn process_of_profile(line: &str, dir: &Path, home: &Path) -> bool {
 }
 
 /// The Claude Code processes of this user using the profile in `config_dir` (`pid: program`):
-/// a running session may refresh a sign-in while it moves.
+/// a running session may refresh a sign-in while it moves. `ps` failing counts as one running
+/// (nothing is known, so nothing moves).
 pub fn claude_processes(config_dir: &Path, home: &Path) -> Vec<String> {
     let me = std::process::id().to_string();
     // macOS: `-E` adds each process's environment after its arguments.
@@ -501,13 +528,14 @@ pub fn claude_processes(config_dir: &Path, home: &Path) -> Vec<String> {
     } else {
         &["-ww", "-x", "-o", "pid=,args="]
     };
-    let Ok(out) = std::process::Command::new("ps")
+    let out = match std::process::Command::new("ps")
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-    else {
-        return Vec::new();
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return vec!["unknown (ps couldn't list processes)".into()],
     };
     let mut found = Vec::new();
     for l in String::from_utf8_lossy(&out.stdout).lines() {
@@ -735,8 +763,11 @@ pub async fn run(p: &Pass<'_>) -> Report {
                 });
                 continue;
             }
-            // Brokered and working: no need to send anything.
-            Some(b) if b.status == "ok" => "already".to_owned(),
+            // Brokered and working, and not from here: no need to send anything. One this
+            // machine handed over (an answer lost) is asked about, so its used-up copy goes.
+            Some(b) if b.status == "ok" && b.adopted_from.as_deref() != Some(&p.cfg.machine) => {
+                "already".to_owned()
+            }
             _ => match hand_over(&http, p, &c).await {
                 Ok(o) => o,
                 Err(why) => {
@@ -751,7 +782,7 @@ pub async fn run(p: &Pass<'_>) -> Report {
         // Only a sign-in the broker took from here is used up: anything else (the broker's own,
         // another machine's) leaves this machine's sign-in where it is, unused once the broker's
         // entry and the deny are in.
-        match switch(p, &c, outcome == "adopted").await {
+        match switch(p, &c, used_up(&outcome)).await {
             Ok(()) => report.moved.push((c.label(), outcome)),
             Err(why) => report.failed.push(Note {
                 label: c.label(),
@@ -762,11 +793,47 @@ pub async fn run(p: &Pass<'_>) -> Report {
     report
 }
 
+/// Whether the server's answer means it used this machine's sign-in up (it holds its successor).
+fn used_up(outcome: &str) -> bool {
+    matches!(outcome, "adopted" | "adopted-before")
+}
+
+/// How long the machine waits for the answer to an adopt: longer than the server ever takes.
+const ADOPT_ANSWER_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(crate::fleet::server::mcp::ADOPT_WORST_CASE.as_secs() + 60);
+
 async fn hand_over(
     http: &reqwest::Client,
     p: &Pass<'_>,
     c: &Candidate,
 ) -> std::result::Result<String, String> {
+    match send_adopt(http, p, c).await {
+        Sent::Answer(r) => r,
+        Sent::Unreachable(e) => Err(format!(
+            "couldn't reach the fleet server ({e}); nothing changed here"
+        )),
+        // Sent, but no answer: the server may have taken it (it finishes an adopt whatever the
+        // machine does). The same hand-over again is answered from the token's hash:
+        // `adopted-before` if it took this sign-in, else as if it were new.
+        Sent::NoAnswer(e) => match send_adopt(http, p, c).await {
+            Sent::Answer(r) => r,
+            Sent::Unreachable(_) | Sent::NoAnswer(_) => Err(format!(
+                "no answer from the fleet server ({e}): it may have moved the sign-in; run this \
+                 again (nothing was changed here)"
+            )),
+        },
+    }
+}
+
+enum Sent {
+    Answer(std::result::Result<String, String>),
+    /// Nothing reached the server.
+    Unreachable(reqwest::Error),
+    /// Sent, no answer.
+    NoAnswer(reqwest::Error),
+}
+
+async fn send_adopt(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Sent {
     let body = McpAdoptRequest {
         url: c.url.clone(),
         repo: c.repo.clone(),
@@ -781,60 +848,37 @@ async fn hand_over(
         crate::fleet::server::mcp::form_value(p.profile),
         crate::fleet::server::mcp::form_value(&c.name)
     );
+    let body = match serde_json::to_vec(&body) {
+        Ok(b) => b,
+        Err(e) => return Sent::Answer(Err(e.to_string())),
+    };
     let sent = req(http, p.cfg, reqwest::Method::POST, &path)
+        .timeout(ADOPT_ANSWER_WAIT)
         .header("content-type", "application/json")
-        .body(serde_json::to_vec(&body).map_err(|e| e.to_string())?)
+        .body(body)
         .send()
         .await;
     let r = match sent {
         Ok(r) => r,
-        Err(e) if e.is_connect() => {
-            return Err(format!(
-                "couldn't reach the fleet server ({e}); nothing changed here"
-            ))
-        }
-        Err(e) => {
-            // Sent, but no answer (a timeout): the server may have taken it. Ask at once.
-            let now = req(
-                http,
-                p.cfg,
-                reqwest::Method::GET,
-                &format!(
-                    "/fleet/v1/mcp-broker?profile={}&repos=1",
-                    crate::fleet::server::mcp::form_value(p.profile)
-                ),
-            )
-            .send()
-            .await;
-            if let Ok(r) = now {
-                if r.status().is_success() {
-                    if let Ok(l) = json_of::<McpBrokerList>(r).await {
-                        if l.servers.iter().any(|b| {
-                            b.profile == p.profile
-                                && b.name == c.name
-                                && b.repo == c.repo
-                                && b.status == "ok"
-                                && same_url(&b.url, &c.url)
-                        }) {
-                            return Ok("already".into());
-                        }
-                    }
-                }
-            }
-            return Err(format!(
-                "no answer from the fleet server ({e}): it may have moved the sign-in; run this \
-                 again (nothing was changed here)"
-            ));
-        }
+        Err(e) if e.is_connect() => return Sent::Unreachable(e),
+        Err(e) => return Sent::NoAnswer(e),
     };
     if r.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err("the fleet server can't adopt sign-ins: update pooltime on it".into());
+        return Sent::Answer(Err(
+            "the fleet server can't adopt sign-ins: update pooltime on it".into(),
+        ));
     }
     if !r.status().is_success() {
-        return Err(format!("the fleet server said: {}", error_of(r).await));
+        return Sent::Answer(Err(format!("the fleet server said: {}", error_of(r).await)));
     }
-    let a: McpAdoptAnswer = json_of(r).await.map_err(|e| e.to_string())?;
-    Ok(a.outcome)
+    match r.bytes().await {
+        Ok(b) => Sent::Answer(
+            serde_json::from_slice::<McpAdoptAnswer>(&b)
+                .map(|a| a.outcome)
+                .map_err(|e| e.to_string()),
+        ),
+        Err(e) => Sent::NoAnswer(e),
+    }
 }
 
 /// After the server answered: record the name (so the broker's entry replaces it here at the
@@ -897,6 +941,7 @@ pub fn describe(r: &Report) -> Vec<String> {
     for (label, outcome) in &r.moved {
         out.push(match outcome.as_str() {
             "adopted" => format!("{label}: moved to the broker; this machine uses it through the broker now"),
+            "adopted-before" => format!("{label}: moved to the broker earlier (its answer was lost); this machine uses it through the broker now"),
             "already" => format!("{label}: the broker already had a working sign-in; this machine uses it now, and its own sign-in is kept unused (pooltime agent mcp use --skip {} goes back to it)", label.split(' ').next().unwrap_or(label)),
             other => format!("{label}: {other}"),
         });

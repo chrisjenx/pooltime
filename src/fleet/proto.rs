@@ -845,9 +845,11 @@ impl std::fmt::Debug for McpAdoptRequest {
     }
 }
 
-/// The answer to an adopt: `adopted` (the broker took the sign-in and refreshed it once), or
-/// `already` (the broker already holds a working sign-in for the name at that URL, this one
-/// included after a transfer whose answer was lost). Either way the machine stops using its own.
+/// The answer to an adopt: `adopted` (the broker took the sign-in and refreshed it once),
+/// `adopted-before` (it took this very sign-in earlier, a hand-over whose answer was lost: the
+/// machine's copy is used up), or `already` (the broker already holds another working sign-in
+/// for the name at that URL; the machine's own is unused, not used up). Either way the machine
+/// stops using its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpAdoptAnswer {

@@ -208,6 +208,26 @@ impl McpStore {
                  profile TEXT NOT NULL,
                  since_ms INTEGER NOT NULL,
                  PRIMARY KEY (machine, profile)
+             );
+             CREATE TABLE IF NOT EXISTS mcp_adopting (
+                 profile TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 repo TEXT NOT NULL,
+                 had INTEGER NOT NULL,
+                 url TEXT,
+                 client_id TEXT,
+                 client_secret TEXT,
+                 auth_method TEXT,
+                 token_endpoint TEXT,
+                 resource TEXT,
+                 scope TEXT,
+                 access_token TEXT,
+                 refresh_token TEXT,
+                 expires_ms INTEGER,
+                 status TEXT,
+                 error TEXT,
+                 updated_ms INTEGER,
+                 PRIMARY KEY (profile, name, repo)
              );",
         )?;
         migrate(&conn)?;
@@ -296,8 +316,125 @@ impl McpStore {
     }
 
     pub fn save(&self, g: &Grant) -> anyhow::Result<()> {
+        save_on(&self.conn(), g)
+    }
+
+    /// Note an adoption about to replace the sign-in `pending` names (the row there now, or
+    /// that there was none, kept aside), then write `pending` (marked [`BEING_ADOPTED`]): what
+    /// was there is put back ([`McpStore::restore_adopting`]) if the adoption fails or never
+    /// finishes (a restart in between). One transaction.
+    fn begin_adopting(&self, pending: &Grant) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let k = params![pending.profile, pending.name, pending.repo];
+        tx.execute(
+            "DELETE FROM mcp_adopting WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+            k,
+        )?;
+        let kept = tx.execute(
+            &format!(
+                "INSERT INTO mcp_adopting (profile, name, repo, had, {ADOPTING_COLUMNS})
+                 SELECT profile, name, repo, 1, {ADOPTING_COLUMNS} FROM mcp_grants
+                 WHERE profile = ?1 AND name = ?2 AND repo = ?3"
+            ),
+            k,
+        )?;
+        if kept == 0 {
+            tx.execute(
+                "INSERT INTO mcp_adopting (profile, name, repo, had) VALUES (?1, ?2, ?3, 0)",
+                k,
+            )?;
+        }
+        save_on(&tx, pending)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The adoption of `k` is over (its row saved, or put back): forget what was kept aside.
+    fn end_adopting(&self, k: &Key) -> anyhow::Result<()> {
         self.conn().execute(
-            "INSERT INTO mcp_grants (profile, name, url, client_id, client_secret, auth_method,
+            "DELETE FROM mcp_adopting WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+            params![k.0, k.1, k.2],
+        )?;
+        Ok(())
+    }
+
+    /// Put back what an adoption of `k` replaced, while its row is still the one marked
+    /// [`BEING_ADOPTED`] (a sign-out or a sign-in since stays as it is): the previous row, or
+    /// none. Whether anything was put back.
+    fn restore_adopting(&self, k: &Key) -> anyhow::Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let kp = params![k.0, k.1, k.2];
+        let had: Option<bool> = tx
+            .query_row(
+                "SELECT had FROM mcp_adopting WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+                kp,
+                |r| r.get(0),
+            )
+            .optional()?;
+        let pending = tx
+            .query_row(
+                "SELECT 1 FROM mcp_grants WHERE profile = ?1 AND name = ?2 AND repo = ?3
+                   AND status = ?4 AND error = ?5",
+                params![k.0, k.1, k.2, Status::NeedsLogin.as_str(), BEING_ADOPTED],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        let mut put_back = false;
+        if pending {
+            match had {
+                Some(true) => {
+                    tx.execute(
+                        &format!(
+                            "INSERT OR REPLACE INTO mcp_grants (profile, name, repo, {ADOPTING_COLUMNS})
+                             SELECT profile, name, repo, {ADOPTING_COLUMNS} FROM mcp_adopting
+                             WHERE profile = ?1 AND name = ?2 AND repo = ?3"
+                        ),
+                        kp,
+                    )?;
+                    put_back = true;
+                }
+                Some(false) => {
+                    tx.execute(
+                        "DELETE FROM mcp_grants WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+                        kp,
+                    )?;
+                    put_back = true;
+                }
+                None => {}
+            }
+        }
+        tx.execute(
+            "DELETE FROM mcp_adopting WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+            kp,
+        )?;
+        tx.commit()?;
+        Ok(put_back)
+    }
+
+    /// The adoptions a stopped server left unfinished.
+    fn unfinished_adoptions(&self) -> anyhow::Result<Vec<Key>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT profile, name, repo FROM mcp_adopting")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+/// A grant's columns but its key, as `mcp_adopting` keeps them aside.
+const ADOPTING_COLUMNS: &str = "url, client_id, client_secret, auth_method, token_endpoint, \
+     resource, scope, access_token, refresh_token, expires_ms, status, error, updated_ms";
+
+/// The error of a row written for an adoption whose refresh hasn't been stored yet.
+const BEING_ADOPTED: &str = "being adopted";
+
+fn save_on(conn: &Connection, g: &Grant) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO mcp_grants (profile, name, url, client_id, client_secret, auth_method,
                  token_endpoint, resource, scope, access_token, refresh_token, expires_ms, status,
                  error, updated_ms, repo)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
@@ -308,28 +445,29 @@ impl McpStore {
                  access_token = excluded.access_token, refresh_token = excluded.refresh_token,
                  expires_ms = excluded.expires_ms, status = excluded.status,
                  error = excluded.error, updated_ms = excluded.updated_ms",
-            params![
-                g.profile,
-                g.name,
-                g.url,
-                g.client.client_id,
-                g.client.client_secret,
-                g.client.auth_method,
-                g.client.token_endpoint,
-                g.client.resource,
-                g.client.scope,
-                g.access_token,
-                g.refresh_token,
-                g.expires_ms as i64,
-                g.status.as_str(),
-                g.error,
-                g.updated_ms as i64,
-                g.repo,
-            ],
-        )?;
-        Ok(())
-    }
+        params![
+            g.profile,
+            g.name,
+            g.url,
+            g.client.client_id,
+            g.client.client_secret,
+            g.client.auth_method,
+            g.client.token_endpoint,
+            g.client.resource,
+            g.client.scope,
+            g.access_token,
+            g.refresh_token,
+            g.expires_ms as i64,
+            g.status.as_str(),
+            g.error,
+            g.updated_ms as i64,
+            g.repo,
+        ],
+    )?;
+    Ok(())
+}
 
+impl McpStore {
     /// Write refreshed tokens over an existing grant only (a sign-out meanwhile stays one).
     /// Whether there was a grant to write over.
     pub fn update_tokens(&self, g: &Grant) -> anyhow::Result<bool> {
@@ -439,6 +577,10 @@ impl McpStore {
         )?;
         conn.execute(
             "DELETE FROM mcp_adopted WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+            params![profile, name, repo],
+        )?;
+        conn.execute(
+            "DELETE FROM mcp_adopting WHERE profile = ?1 AND name = ?2 AND repo = ?3",
             params![profile, name, repo],
         )?;
         Ok(conn.execute(
@@ -931,7 +1073,7 @@ fn usable(g: &Grant, refused: Option<&str>, now: u64) -> bool {
 
 impl Broker {
     pub fn open(fleet_dir: &Path) -> anyhow::Result<Broker> {
-        Ok(Broker {
+        let b = Broker {
             store: McpStore::open(fleet_dir)?,
             locks: Arc::default(),
             backoff: Arc::default(),
@@ -940,7 +1082,54 @@ impl Broker {
             lock_dir: fleet_dir.join(LOCKS_DIR),
             #[cfg(test)]
             loopback_for_machines: Arc::default(),
-        })
+        };
+        b.finish_adoptions();
+        Ok(b)
+    }
+
+    /// Put back what adoptions a stopped server left unfinished had replaced (an adoption's row
+    /// holds the machine's refresh token, unproved, until its refresh is stored). One that
+    /// another process (a seamless restart's) holds the lock of is its own: left to it.
+    fn finish_adoptions(&self) {
+        let keys = match self.store.unfinished_adoptions() {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "mcp broker: unfinished adoptions couldn't be read");
+                return;
+            }
+        };
+        for k in keys {
+            let held = crate::fsutil::create_private_dir(&self.lock_dir)
+                .and_then(|_| crate::fsutil::FileLock::try_acquire(&self.lock_path(&k)));
+            let Ok(Some(_held)) = held else {
+                continue;
+            };
+            match self.store.restore_adopting(&k) {
+                Ok(true) => {
+                    tracing::warn!(profile = %k.0, server = %k.1, repo = %k.2, "mcp broker: an adoption the server stopped during was undone");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(profile = %k.0, server = %k.1, error = %format!("{e:#}"), "mcp broker: an unfinished adoption couldn't be undone");
+                }
+            }
+        }
+    }
+
+    /// The file lock of the sign-in `k` names.
+    fn lock_path(&self, k: &Key) -> PathBuf {
+        let (profile, name, repo) = k;
+        // The same file as before repo-bound sign-ins for one every repo uses, so a seamless
+        // restart's old and new processes share it.
+        let id = if repo.is_empty() {
+            format!("{profile}\n{name}")
+        } else {
+            format!("{profile}\n{name}\n{repo}")
+        };
+        self.lock_dir.join(format!(
+            "{}.lock",
+            crate::fleet::sync::sha256_hex(id.as_bytes())
+        ))
     }
 
     /// Whether a machine (not an admin) may adopt a server on loopback or a private address:
@@ -981,18 +1170,7 @@ impl Broker {
             .or_default()
             .clone();
         let task = lock.lock_owned().await;
-        let (profile, name, repo) = k;
-        // The same file as before repo-bound sign-ins for one every repo uses, so a seamless
-        // restart's old and new processes share it.
-        let id = if repo.is_empty() {
-            format!("{profile}\n{name}")
-        } else {
-            format!("{profile}\n{name}\n{repo}")
-        };
-        let path = self.lock_dir.join(format!(
-            "{}.lock",
-            crate::fleet::sync::sha256_hex(id.as_bytes())
-        ));
+        let path = self.lock_path(k);
         let dir = self.lock_dir.clone();
         let file = tokio::task::spawn_blocking(move || {
             crate::fsutil::create_private_dir(&dir)?;
@@ -1399,6 +1577,22 @@ pub async fn finish_login(
     }
 }
 
+/// How long an adopt waits for the name's lock (a refresh or a sign-in holds it).
+const ADOPT_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// How long finding the token endpoint may take in an adopt.
+const ADOPT_DISCOVER_WAIT: Duration = Duration::from_secs(40);
+/// The longest an adopt takes: the lock, discovery, two token requests and the save's retries
+/// (each waiting out SQLite's busy timeout). The machine waits longer than this for the answer
+/// ([`crate::fleet::agent::adopt`]); the route runs the adopt as its own task, so a machine that
+/// goes away never stops it halfway either.
+pub const ADOPT_WORST_CASE: Duration = Duration::from_secs(
+    ADOPT_LOCK_WAIT.as_secs()
+        + ADOPT_DISCOVER_WAIT.as_secs()
+        + 2 * OAUTH_TIMEOUT.as_secs()
+        + 2 * 5
+        + SAVE_TRIES as u64 * 7,
+);
+
 /// Work on the store, run off the async runtime.
 type StoreJob = Box<dyn FnOnce(&McpStore) -> anyhow::Result<bool> + Send>;
 
@@ -1407,6 +1601,9 @@ type StoreJob = Box<dyn FnOnce(&McpStore) -> anyhow::Result<bool> + Send>;
 pub enum Adopted {
     /// The broker took the sign-in and refreshed it once.
     Taken,
+    /// It took this very sign-in before (a hand-over whose answer was lost): the machine's copy
+    /// is used up, and the broker holds its successor.
+    TakenBefore,
     /// It already holds a working sign-in for the name at that URL (this very one, from a
     /// hand-over whose answer was lost, or another machine's): nothing changed.
     Already,
@@ -1447,8 +1644,8 @@ impl std::fmt::Display for AdoptError {
 /// Who is adopting, and what they may do: admins may add a name or point one at another URL;
 /// a machine the owner allowed (`pooltime server mcp allow-adopt`) may add a name; any machine
 /// may hand over a sign-in for a name already brokered at the same URL that doesn't work.
-pub struct Adopter<'a> {
-    pub name: &'a str,
+pub struct Adopter {
+    pub name: String,
     pub may_add: bool,
     pub may_repoint: bool,
     /// May have the broker reach loopback or a private address (an admin).
@@ -1466,7 +1663,7 @@ pub async fn adopt(
     profile: &str,
     name: &str,
     req: &crate::fleet::proto::McpAdoptRequest,
-    who: &Adopter<'_>,
+    who: &Adopter,
 ) -> Result<Adopted, AdoptError> {
     let invalid = |s: String| AdoptError::Invalid(s);
     if !valid_name(name) {
@@ -1505,7 +1702,16 @@ pub async fn adopt(
     }
     let k = key(profile, name, &repo);
     let failed = |e: anyhow::Error| AdoptError::Failed(format!("{e:#}"));
-    let _held = b.hold_at(&k).await.map_err(failed)?;
+    // Waiting for the lock and finding the token endpoint touch nothing: they are bounded, so
+    // the whole adopt answers well within the machine's wait ([`ADOPT_WORST_CASE`]).
+    let _held = tokio::time::timeout(ADOPT_LOCK_WAIT, b.hold_at(&k))
+        .await
+        .map_err(|_| {
+            AdoptError::Failed(format!(
+                "{name} is busy on the fleet server (a refresh or a sign-in): try again"
+            ))
+        })?
+        .map_err(failed)?;
     let hash = crate::fleet::sync::sha256_hex(req.refresh_token.as_bytes());
     let (s, kk) = (b.store.clone(), k.clone());
     let (existing, adopted) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -1529,8 +1735,12 @@ pub async fn adopt(
             }
         }
         Some(g) => {
-            // This very hand-over again, or a sign-in the broker holds that works: keep it.
-            if adopted.as_deref() == Some(hash.as_str()) || g.status == Status::Ok {
+            // This very hand-over again (its answer was lost): done, and the machine's copy used.
+            if adopted.as_deref() == Some(hash.as_str()) {
+                return Ok(Adopted::TakenBefore);
+            }
+            // A sign-in the broker holds that works: keep it.
+            if g.status == Status::Ok {
                 return Ok(Adopted::Already);
             }
             // One failing for a reason that may pass (not a refused sign-in) is replaced only
@@ -1554,9 +1764,17 @@ pub async fn adopt(
         None => {}
     }
     let net = b.net_for(&req.url);
-    let found = discover(net, &req.url, req.scope.clone())
-        .await
-        .map_err(|e| invalid(format!("{e:#}")))?;
+    let found = tokio::time::timeout(
+        ADOPT_DISCOVER_WAIT,
+        discover(net, &req.url, req.scope.clone()),
+    )
+    .await
+    .map_err(|_| {
+        AdoptError::Failed(format!(
+            "{name}: finding its authorization server took too long; it stays on the machine"
+        ))
+    })?
+    .map_err(|e| invalid(format!("{e:#}")))?;
     let Some(issuer) = req.issuer.as_deref().filter(|i| !i.is_empty()) else {
         return Err(invalid(format!(
             "{name}: the sign-in doesn't say which authorization server it was made with; sign it \
@@ -1605,7 +1823,7 @@ pub async fn adopt(
         refresh_token: Some(req.refresh_token.clone()),
         expires_ms: 0,
         status: Status::NeedsLogin,
-        error: Some("being adopted".into()),
+        error: Some(BEING_ADOPTED.into()),
         updated_ms: now,
     };
     let blocking = |f: StoreJob| {
@@ -1617,17 +1835,16 @@ pub async fn adopt(
                 .and_then(|r| r)
         }
     };
+    // What was there is kept aside with it: put back if this fails, or at the server's next
+    // start if it stops before the end.
     let pre = g.clone();
-    blocking(Box::new(move |s| s.save(&pre).map(|_| true)))
+    blocking(Box::new(move |s| s.begin_adopting(&pre).map(|_| true)))
         .await
         .map_err(failed)?;
     // Put back what was there (a refused or unused hand-over leaves no trace).
     let restore = || {
-        let (prev, kk) = (existing.clone(), k.clone());
-        blocking(Box::new(move |s| match prev {
-            Some(p) => s.save(&p).map(|_| true),
-            None => s.remove_at(&kk.0, &kk.1, &kk.2),
-        }))
+        let kk = k.clone();
+        blocking(Box::new(move |s| s.restore_adopting(&kk)))
     };
     let mut answer = token_request(net, &client, form(&client)).await;
     // A confidential client registered for HTTP Basic: the refused attempt used no token.
@@ -1678,7 +1895,7 @@ pub async fn adopt(
     // The refreshed tokens are now the only valid ones: their update is retried.
     let mut last = String::new();
     for attempt in 1..=SAVE_TRIES {
-        let (gg, kk, h, by) = (g.clone(), k.clone(), hash.clone(), who.name.to_owned());
+        let (gg, kk, h, by) = (g.clone(), k.clone(), hash.clone(), who.name.clone());
         // The row's client may have changed to Basic: write it whole (it is this adoption's
         // row, under the lock).
         let r = blocking(Box::new(move |s| {
@@ -1687,6 +1904,7 @@ pub async fn adopt(
             }
             s.save(&gg)?;
             s.record_adopted(&kk, &h, &gg.client.client_id, &by)?;
+            s.end_adopting(&kk)?;
             Ok(true)
         }))
         .await;

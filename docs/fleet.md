@@ -2191,25 +2191,32 @@ pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay
   and authorization server over its own authenticated channel
   (`POST /fleet/v1/mcp-broker/<profile>/<name>/adopt`). The fleet server finds the server's token
   endpoint as `server mcp login` does and refuses a sign-in made with another authorization
-  server (or naming none). It stores the sign-in first, marked unusable, then refreshes once to
-  prove it and updates the stored copy. Only after that answer does the laptop stop using its
+  server (or naming none). It stores the sign-in first, marked unusable (with what it replaces
+  kept aside), then refreshes once to prove it and updates the stored copy. The server finishes
+  an adopt it started even if the laptop stops waiting, and answers within a few minutes (the
+  laptop waits longer). If the fleet server stops halfway, its next start puts back what was
+  there. Only after that answer does the laptop stop using its
   copy: the name is recorded in `~/.pooltime/fleet/mcp-adopted-<profile>.json`, the agent writes
   the broker's entry and denies the upstream URL (as on the minis), and the entry is taken out of
   Claude Code's store.
 - **Claude Code's store** is edited only for those entries: read, read again just before writing
-  (anything changed: start over), write (the Keychain through the Security framework, so macOS may
-  ask once whether pooltime may use the item), read back. A store the write damaged is put back as
-  it was. A work profile (`claude-work`) is never read.
+  (anything changed: start over), write (the Keychain item updated where it is through the
+  Security framework, never a new item made; macOS may ask once whether pooltime may use it),
+  read back. A store the write damaged is put back as it was. The agent (`--auto`) never lets
+  macOS ask (nobody would see the dialog): that write fails at once, the name is used through the
+  broker anyway, and running `pooltime agent mcp adopt` in a terminal once lets you allow it. A
+  work profile (`claude-work`) is never read.
 - **No session may run meanwhile.** A running session could refresh a sign-in while it moves, and
   providers that catch a reused refresh token then sign out both copies. While any Claude Code
-  process of the profile runs (a session, a session host, its daemon; `claude attach` aside),
-  `adopt` refuses and names the processes, and `--auto` waits for a pass when none runs.
+  process of the profile runs (a session, a session host, its daemon, one run by Node; `claude
+  attach` aside), `adopt` refuses and names the processes, and `--auto` waits for a pass when none
+  runs. If the processes can't be listed, it counts as one running.
 - **When it fails.** A refused refresh, a server that can't be reached, or any error before the
   refresh changes nothing on the laptop. If the authorization server gave no answer to the refresh,
   or the fleet server couldn't store the result, the sign-in may be used up: the laptop keeps its
   entry and the message says to sign in again if it stops working. If the laptop gets no answer
-  from the fleet server, it asks the broker's list at once; the message says the sign-in may have
-  moved and to run again.
+  from the fleet server, it sends the same hand-over once more (answered from the token's hash,
+  below); with no answer again, the message says the sign-in may have moved and to run again.
 - **On the laptop afterwards** a moved name is used through the broker whatever
   `pooltime agent mcp use` says (`use off` keeps only the names you moved). `--skip NAME` still
   keeps a name off; a sign-in the broker took from here is gone, so it then needs a local sign-in
@@ -2227,10 +2234,10 @@ pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay
   account; `--skip NAME` goes back to it). At another URL the name stays on the laptop (pointing a
   name elsewhere is `server mcp login`'s). One whose sign-in the server refused (`needs_login`)
   takes the laptop's.
-- **Interrupted transfers.** If the laptop loses the answer after the server took a sign-in, the
-  next pass finds the name brokered and working and switches without sending it again. The
-  server also keeps a hash (never the token) of each refresh token it adopted, so the same
-  hand-over sent again is answered "already" and stores nothing.
+- **Interrupted transfers.** The server keeps a hash (never the token) of each refresh token it
+  adopted, so the same hand-over sent again is answered `adopted-before` and stores nothing: the
+  laptop's copy is used up, so it goes from Claude Code's store as after `adopted`. A name the
+  broker lists as adopted from this machine is always asked about this way, never assumed.
 - **Two seeds.** A second machine moving its own sign-in of a name the broker already has finds it
   working and switches to it; nothing is replaced.
 - **Who may.** Adding a name to the broker stays the owner's call: an admin token, or a machine

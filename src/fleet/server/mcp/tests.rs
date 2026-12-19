@@ -1361,7 +1361,7 @@ impl Fx {
 }
 
 #[tokio::test]
-async fn an_adopted_sign_in_is_refreshed_once_then_brokered_and_a_retry_is_already() {
+async fn an_adopted_sign_in_is_refreshed_once_then_brokered_and_a_retry_is_known() {
     let f = fake_upstream().await;
     *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
     let fx = fleet();
@@ -1394,7 +1394,7 @@ async fn an_adopted_sign_in_is_refreshed_once_then_brokered_and_a_retry_is_alrea
         .await;
     assert_eq!(r.status(), 200);
     let a: Value = serde_json::from_slice(&text(r).await).unwrap();
-    assert_eq!(a["outcome"], "already");
+    assert_eq!(a["outcome"], "adopted-before", "its own, used up");
     assert_eq!(
         f.refreshes.load(Ordering::SeqCst),
         1,
@@ -1710,4 +1710,131 @@ async fn the_permission_to_adopt_is_per_profile() {
     // Revoking the machine takes every profile's away.
     b.store.allow_adopter("mini-1", None, false).unwrap();
     assert!(b.store.adopters().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_adopt_whose_machine_stops_waiting_after_the_refresh_still_stores_the_tokens() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    let b = fx.state.mcp.as_ref().unwrap().clone();
+    // The machine gives up (its request dropped) just as the authorization server has rotated
+    // the tokens, before the broker has their answer.
+    let rotated = Arc::new(tokio::sync::Notify::new());
+    let r2 = rotated.clone();
+    *f.on_refresh.lock().unwrap() = Some(Box::new(move || r2.notify_one()));
+    tokio::select! {
+        _ = fx.adopt(&fx.machine, &f, json!({})) => panic!("answered before the drop"),
+        _ = rotated.notified() => {}
+    }
+    for _ in 0..50 {
+        if b.store
+            .grant("claude-personal", "linear")
+            .unwrap()
+            .is_some_and(|g| g.status == Status::Ok)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.status, Status::Ok);
+    assert_eq!(
+        g.refresh_token.as_deref(),
+        Some("RT-SECRET-1"),
+        "the rotated refresh token was stored"
+    );
+    assert!(b.store.unfinished_adoptions().unwrap().is_empty());
+    // The machine asks again with its copy: known as this hand-over.
+    *f.refresh.lock().unwrap() = "RT-SECRET-1".into();
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-LAPTOP"}))
+        .await;
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "adopted-before");
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_adoption_a_stopped_server_left_halfway_is_undone_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let grant = |name: &str, rt: &str, status: Status, error: Option<&str>| Grant {
+        profile: "claude-personal".into(),
+        name: name.into(),
+        repo: String::new(),
+        url: "https://mcp.example.com/mcp".into(),
+        client: Client {
+            client_id: "cid".into(),
+            client_secret: None,
+            auth_method: "none".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            resource: "https://mcp.example.com/mcp".into(),
+            scope: Some("read".into()),
+        },
+        access_token: "AT".into(),
+        refresh_token: Some(rt.into()),
+        expires_ms: 1,
+        status,
+        error: error.map(str::to_owned),
+        updated_ms: 1,
+    };
+    let prev = grant("linear", "RT-PREV", Status::NeedsLogin, Some("refused"));
+    {
+        let b = Broker::open(dir.path()).unwrap();
+        b.store.save(&prev).unwrap();
+        // Two adoptions the server stopped during: one replacing a sign-in, one of a new name.
+        b.store
+            .begin_adopting(&grant(
+                "linear",
+                "RT-NEW",
+                Status::NeedsLogin,
+                Some(BEING_ADOPTED),
+            ))
+            .unwrap();
+        b.store
+            .begin_adopting(&grant(
+                "tracker",
+                "RT-NEW",
+                Status::NeedsLogin,
+                Some(BEING_ADOPTED),
+            ))
+            .unwrap();
+        // And one that saved its tokens but stopped before forgetting what it kept aside.
+        b.store
+            .begin_adopting(&grant(
+                "wiki",
+                "RT-NEW",
+                Status::NeedsLogin,
+                Some(BEING_ADOPTED),
+            ))
+            .unwrap();
+        b.store
+            .save(&grant("wiki", "RT-DONE", Status::Ok, None))
+            .unwrap();
+        assert_eq!(b.store.unfinished_adoptions().unwrap().len(), 3);
+    }
+    let b = Broker::open(dir.path()).unwrap();
+    assert_eq!(
+        b.store.grant("claude-personal", "linear").unwrap().unwrap(),
+        prev,
+        "the replaced sign-in is back"
+    );
+    assert!(b
+        .store
+        .grant("claude-personal", "tracker")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        b.store
+            .grant("claude-personal", "wiki")
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .as_deref(),
+        Some("RT-DONE"),
+        "a finished one is kept"
+    );
+    assert!(b.store.unfinished_adoptions().unwrap().is_empty());
 }
