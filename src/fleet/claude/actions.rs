@@ -104,6 +104,101 @@ impl ClaudeCli {
         })
     }
 
+    /// Start the stopped session `session_id` again as a background job in `dir` (a session
+    /// moved here: its transcript was put in this profile first), named `name`, on `model` when
+    /// given, with `prompt` as its next message. Claude Code keeps the session's ids for a
+    /// resume of a session it has no job for, so the job must be the session id's first eight
+    /// characters; any other job is a copy with new ids, which is stopped and removed again and
+    /// makes this an error.
+    pub async fn resume_bg(
+        &self,
+        dir: &Path,
+        session_id: &str,
+        name: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        prompt: &str,
+    ) -> Result<Dispatched> {
+        if !valid_job_id(session_id) || session_id.len() < 8 {
+            bail!("not a session id");
+        }
+        if prompt.trim().is_empty() {
+            bail!("a prompt cannot be empty");
+        }
+        let name = format!("--name={}", dispatch_name(name));
+        let mut args = vec!["--bg", "--resume", session_id, name.as_str()];
+        let model = model
+            .filter(|m| !m.is_empty())
+            .map(|m| format!("--model={m}"));
+        if let Some(m) = &model {
+            if !valid_model(&m["--model=".len()..]) {
+                bail!("invalid model name {:?}", &m["--model=".len()..]);
+            }
+            args.push(m);
+        }
+        let effort = effort
+            .filter(|e| !e.is_empty())
+            .map(|e| format!("--effort={e}"));
+        if let Some(e) = &effort {
+            let v = &e["--effort=".len()..];
+            if v.len() > 20 || !v.chars().all(|c| c.is_ascii_alphanumeric()) {
+                bail!("invalid effort {v:?}");
+            }
+            args.push(e);
+        }
+        args.extend(["--", prompt]);
+        let out = self.run(&args, Some(dir)).await?;
+        let Some(job_id) = parse_backgrounded(&out) else {
+            bail!("could not find the job id in claude --bg output");
+        };
+        if job_id != session_id[..8] {
+            let stopped = self.stop(&job_id).await.and(self.remove(&job_id).await);
+            let what = if stopped.is_ok() {
+                "it was stopped and removed"
+            } else {
+                "it could not be stopped and removed: remove it by hand"
+            };
+            bail!(
+                "Claude Code started a copy of the session (job {job_id}) instead of resuming \
+                 it; {what}"
+            );
+        }
+        let session = self.started_row(&job_id).await;
+        Ok(Dispatched {
+            job_id,
+            session_id: session_id.to_owned(),
+            session,
+        })
+    }
+
+    /// `claude rm <job>`; when Claude Code refuses because the job's worktree has commits on no
+    /// remote and names the `--discard-unpushed` value that removes it anyway, again with that
+    /// value. Only for a job whose commits are kept elsewhere (a moved session's source, once
+    /// its moved ref holds them).
+    pub async fn remove_discarding(&self, job_id: &str) -> Result<()> {
+        if !valid_job_id(job_id) {
+            bail!("invalid job id");
+        }
+        let first = self
+            .run_capture(&["rm", job_id], None, super::CLI_TIMEOUT)
+            .await?;
+        if first.status.success() {
+            return Ok(());
+        }
+        let said = format!("{}\n{}", first.stderr, first.stdout);
+        match discard_value(&said) {
+            Some(v) => self
+                .run(&["rm", job_id, "--discard-unpushed", &v], None)
+                .await
+                .map(drop),
+            None => bail!(
+                "claude rm failed ({}): {}",
+                first.status,
+                first.stderr.lines().next().unwrap_or("").trim()
+            ),
+        }
+    }
+
     /// The new job's row from its `state.json`, looked for up to [`STATE_WAIT`]: no `claude
     /// agents` listing (which scans every session) in the way of a new session.
     async fn started_row(&self, job_id: &str) -> Option<crate::fleet::proto::SessionInfo> {
@@ -150,13 +245,17 @@ impl ClaudeCli {
     }
 
     pub async fn stop_session(&self, session_id: &str) -> Result<()> {
-        let _turn = super::lock::wait(&self.canonical_id(session_id).await).await?;
+        let canonical = self.canonical_id(session_id).await;
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        let _turn = super::lock::wait(&canonical).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.stop(&job_id).await
     }
 
     pub async fn remove_session(&self, session_id: &str) -> Result<()> {
-        let _turn = super::lock::wait(&self.canonical_id(session_id).await).await?;
+        let canonical = self.canonical_id(session_id).await;
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        let _turn = super::lock::wait(&canonical).await?;
         let job_id = self.job_id_for_session(session_id).await?;
         self.remove(&job_id).await
     }
@@ -256,6 +355,8 @@ impl ClaudeCli {
         // Not while a rewind has the session stopped: the reply would wake it before the cut.
         let step = tokio::time::Instant::now();
         let key = self.canonical_id(session_id).await;
+        // Not once a move stopped it: waking it would leave two copies.
+        super::lock::refuse_reply_if_stopped(&[session_id, &key])?;
         let _turn = super::lock::wait_for(&key, super::lock::WAIT.min(left())).await?;
         timing.lock = Some(step.elapsed());
         // The job from its files (no `claude` to start, nothing asked of the service), else from
@@ -431,6 +532,21 @@ pub fn valid_model(m: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || ".-_[]".contains(c))
 }
 
+/// The value Claude Code's `rm` names after `--discard-unpushed` when it refuses (`… run again
+/// with --discard-unpushed 3f2a… to remove it anyway`): letters, digits and `._:-` only.
+pub fn discard_value(said: &str) -> Option<String> {
+    const FLAG: &str = "--discard-unpushed";
+    let at = said.find(FLAG)? + FLAG.len();
+    let rest = said[at..].trim_start_matches(['=', ' ', '\t']);
+    let v: String = rest
+        .chars()
+        .skip_while(|c| matches!(c, '"' | '\'' | '`'))
+        .take_while(|c| c.is_ascii_alphanumeric() || "._:-".contains(*c))
+        .collect();
+    let v = v.trim_end_matches(['.', ':']).to_owned();
+    (!v.is_empty() && !v.starts_with('-')).then_some(v)
+}
+
 /// `backgrounded · e32fa35d · placed-by-server` → `e32fa35d`.
 pub fn parse_backgrounded(out: &str) -> Option<String> {
     let line = out
@@ -485,6 +601,19 @@ mod tests {
         for bad in ["", "-x", "--help", "a b", "x;rm", &"a".repeat(101)] {
             assert!(!valid_model(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn discard_value_is_read_from_rms_refusal() {
+        let said = "Error: worktree has 1 unpushed commit.\nRun again with --discard-unpushed 7f3a9c to remove it anyway.";
+        assert_eq!(discard_value(said).as_deref(), Some("7f3a9c"));
+        assert_eq!(
+            discard_value("use `--discard-unpushed=abc.def`").as_deref(),
+            Some("abc.def")
+        );
+        assert_eq!(discard_value("no hint here"), None);
+        assert_eq!(discard_value("--discard-unpushed --all"), None);
+        assert_eq!(discard_value("--discard-unpushed $(rm -rf x)"), None);
     }
 
     #[test]
@@ -658,6 +787,62 @@ esac
         assert!(calls[1].ends_with("|rm e32fa35d"));
         assert!(calls.last().unwrap().ends_with("|stop e32fa35d"));
         assert!(cli.stop_session("unknown").await.is_err());
+    }
+
+    /// A fake whose only session has an id no other test marks as moving (the marker is
+    /// process-wide).
+    fn fake_with_session(sid: &str) -> Fake {
+        let fake = Fake::new();
+        std::fs::write(
+            fake.dir.path().join("agents.json"),
+            format!(
+                r#"[{{"id":"e32fa35d","sessionId":"{sid}","name":"n","cwd":"/r","kind":"background","state":"working"}}]"#
+            ),
+        )
+        .unwrap();
+        fake
+    }
+
+    #[tokio::test]
+    async fn stop_refused_while_marked_moving() {
+        let sid = "e32fa35d-5555-2222-3333-444444444444";
+        let fake = fake_with_session(sid);
+        let cli = fake.cli();
+        super::super::lock::set_moving(sid, "mini-1");
+        for res in [cli.stop_session(sid).await, cli.remove_session(sid).await] {
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                "the session is being moved to mini-1"
+            );
+        }
+        let calls = fake.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("|stop ") || c.contains("|rm ")),
+            "{calls:?}"
+        );
+        super::super::lock::clear_moving(sid);
+        cli.stop_session(sid).await.unwrap();
+        assert!(fake.calls().last().unwrap().ends_with("|stop e32fa35d"));
+    }
+
+    #[tokio::test]
+    async fn reply_allowed_while_marked_moving() {
+        let sid = "e32fa35d-6666-2222-3333-444444444444";
+        let fake = fake_with_session(sid);
+        let cli = fake.cli();
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("state.json"), r#"{"name":"n","state":"done"}"#).unwrap();
+        super::super::lock::set_moving(sid, "mini-1");
+        let res = cli.reply_session(sid, "wind down").await;
+        super::super::lock::clear_moving(sid);
+        res.unwrap();
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["queuedPrompt"], "wind down");
     }
 
     #[tokio::test]

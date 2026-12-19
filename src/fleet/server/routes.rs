@@ -29,6 +29,7 @@ use crate::server::auth::{bearer_of, FleetClient};
 mod assistant;
 mod fleet_mcp;
 mod mcp;
+mod moves;
 mod peers;
 mod sync;
 mod transcript;
@@ -113,6 +114,14 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/fleet/v1/sessions/{session_id}/uploads",
             post(uploads::create),
+        )
+        .route("/fleet/v1/sessions/{session_id}/move", post(moves::request))
+        .route("/fleet/v1/moves/{move_id}", get(moves::get))
+        .route("/fleet/v1/moves/{move_id}/abort", post(moves::abort))
+        .route("/fleet/v1/moves/{move_id}/pack", post(moves::pack))
+        .route(
+            "/fleet/v1/moves/{move_id}/pack/{upload_id}/finish",
+            post(moves::pack_finish),
         )
         .route(
             "/fleet/v1/uploads/{upload_id}",
@@ -567,8 +576,12 @@ async fn report(
         ));
     }
     state.record_versions(&p.name, &report);
+    let moves = report.moves.clone();
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
+    if !moves.is_empty() {
+        state.feed_moves(&p.name, moves);
+    }
     state.sample_weights(&p.name);
     // The report is recorded either way: an assistant answer that can't be made is left out.
     let mut answer = match &state.assistant {

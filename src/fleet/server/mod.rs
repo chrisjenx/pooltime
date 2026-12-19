@@ -4,6 +4,7 @@
 pub mod assistant;
 pub mod auth;
 pub mod mcp;
+pub mod moves;
 pub mod peers;
 pub mod placement;
 pub mod push;
@@ -84,6 +85,11 @@ pub struct Settings {
     /// How this server updates its own host for `pooltime fleet update`. `None`: it can't
     /// (`POST /fleet/v1/update` answers `blocked`).
     pub update_starter: Option<remote_update::StarterRef>,
+    /// The fleet dir holding `moves.json` (sessions being moved between machines). `None`: kept
+    /// in memory only.
+    pub moves_dir: Option<PathBuf>,
+    /// How often moves are ticked and their commands sent again (tests make it faster).
+    pub move_timing: moves::MoveTiming,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -195,6 +201,8 @@ impl Default for Settings {
             mcp_dir: None,
             update_dir: None,
             update_starter: None,
+            moves_dir: None,
+            move_timing: moves::MoveTiming::default(),
         }
     }
 }
@@ -240,6 +248,8 @@ pub struct FleetState {
     fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
     pub remote_update: remote_update::RemoteUpdate,
+    /// Sessions being moved between machines ([`moves`]).
+    moves: Mutex<moves::MoveStore>,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -353,8 +363,12 @@ impl FleetState {
             settings.update_starter.as_ref().map(|s| s.0.clone()),
             crate::version::Version::parse(env!("CARGO_PKG_VERSION")).expect("own version"),
         );
+        let moves = moves::MoveStore::open(settings.moves_dir.as_deref());
+        registry.set_moves(moves.overlay(std::time::SystemTime::now()));
+        registry.advertise(crate::fleet::proto::server_capability::MOVE);
         Arc::new(FleetState {
             remote_update,
+            moves: Mutex::new(moves),
             update_policy: Mutex::new(update_policy),
             versions: Mutex::new(versions),
             auth,
@@ -473,7 +487,8 @@ impl FleetState {
         push::spawn(self);
     }
 
-    /// Delete expired uploads now and then (each upload call sweeps too). Needs a tokio runtime.
+    /// Delete expired uploads and move packs now and then (each upload call sweeps too), so a
+    /// pack nobody asks for again still goes its 2 hours after upload. Needs a tokio runtime.
     pub fn start_upload_sweeps(self: &Arc<Self>) {
         if self.uploads.is_none() {
             return;
@@ -481,7 +496,7 @@ impl FleetState {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(300)).await;
+                tokio::time::sleep(UPLOAD_SWEEP).await;
                 let Some(state) = weak.upgrade() else { return };
                 if let Some(u) = &state.uploads {
                     u.sweep(Instant::now());
@@ -738,6 +753,8 @@ pub struct Pool {
 const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
 const REVOKED_SWEEP: Duration = Duration::from_secs(15);
+/// How often a running server deletes expired uploads and move packs.
+const UPLOAD_SWEEP: Duration = Duration::from_secs(60);
 
 /// The longest gap between two checks for a peers-capable machine gone offline.
 const PEER_SWEEP: Duration = Duration::from_secs(5);
@@ -841,6 +858,7 @@ impl Hosted {
                         remote_update::RealStarter::capture(&crate::config::Paths::under(home))
                     })
                     .map(remote_update::StarterRef),
+                moves_dir: Some(fleet_dir.to_path_buf()),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,
@@ -902,6 +920,7 @@ impl Hosted {
         }
         state.start_upload_sweeps();
         state.start_revoked_sweeps();
+        state.start_move_ticks();
         state.start_peer_sweeps();
         serve(listener, self.tls, router(state)).await
     }

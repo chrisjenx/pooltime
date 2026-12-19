@@ -345,7 +345,7 @@ impl WeightStore {
         now_ms: u64,
     ) -> anyhow::Result<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let cutoff = now_ms.saturating_sub(KEEP_SAMPLES.as_millis() as u64) as i64;
         tx.execute("DELETE FROM weight_samples WHERE at < ?1", [cutoff])?;
         for s in samples {

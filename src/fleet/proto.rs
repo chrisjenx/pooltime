@@ -66,6 +66,9 @@ pub mod capability {
     /// Opens `claude attach` for a session in a PTY and relays it to a view through the server
     /// ([`super::Command::OpenAttach`]).
     pub const ATTACH: &str = "attach";
+    /// Moves a session to another machine ([`super::Command::MoveStart`] and the commands after
+    /// it); only listed on a Claude Code version the move is tested with.
+    pub const MOVE: &str = "move";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -108,6 +111,9 @@ pub struct AttachRequest {
 /// The largest file a view may upload to a session's machine.
 pub const MAX_UPLOAD_BYTES: u64 = 100 << 20;
 
+/// The largest pack a machine may upload when it moves a session to another machine.
+pub const MOVE_PACK_MAX: u64 = 200 << 20;
+
 /// The size of each chunk of an upload but the last (a reverse proxy's body limit must allow it).
 pub const UPLOAD_CHUNK_BYTES: u64 = 4 << 20;
 
@@ -130,6 +136,8 @@ pub enum UploadState {
     Receiving,
     /// Complete and checked; the session's machine is fetching it.
     Fetching,
+    /// Complete and checked, waiting for the machine it is for to fetch it (move packs).
+    Complete,
     /// In the session's folder at `path`.
     Done,
     /// The machine could not take it (`error`); finishing again retries.
@@ -508,6 +516,12 @@ pub struct SessionInfo {
     /// Loopback ports the session's processes listen on (agents with [`capability::TUNNEL`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<PortInfo>,
+    /// The move this session is part of, while one runs (agents with [`capability::MOVE`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Moving>,
+    /// The machine this session was moved here from, once the move finished.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
     /// Who sent the session's newest prompt: `peer` (a message from another machine's session)
     /// or `human`. The push watcher latches it when a turn starts, so a message landing mid-turn
     /// does not change who started it. `None` from older agents, and when unknown.
@@ -554,6 +568,8 @@ impl Default for SessionInfo {
             profile_label: None,
             attach_cmd: None,
             ports: Vec::new(),
+            moving: None,
+            moved_from: None,
             turn_origin: None,
             pid: None,
             extra: serde_json::Map::new(),
@@ -599,6 +615,9 @@ pub struct MachineReport {
     /// Its pooltime updates. `None` from older agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<MachineUpdate>,
+    /// Where each move this machine takes part in has got to (agents with [`capability::MOVE`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<MoveProgress>,
     /// Live sessions this machine exports as peers (agents with [`capability::PEERS`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerEntry>,
@@ -785,6 +804,8 @@ pub mod server_capability {
     /// Relays attach streams (`/fleet/v1/attach`): a view opens a session on a machine
     /// reporting `attach` through the server only when the server lists this too.
     pub const ATTACH: &str = "attach";
+    /// Moves sessions between machines (`POST /fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`).
+    pub const MOVE: &str = "move";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -1346,6 +1367,114 @@ fn github_projects_are_owner_slash_repo_and_safe() {
     }
 }
 
+/// Where a move of a session between machines is. The server drives the steps; each side's
+/// agent reports the one it is in ([`MoveProgress`]), and the server's own view of the whole
+/// move is [`Moving`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveStep {
+    Requested,
+    WindingDown,
+    Stopping,
+    Packing,
+    Uploading,
+    Uploaded,
+    Downloading,
+    Cloning,
+    Unpacking,
+    Prepared,
+    Committed,
+    Resuming,
+    Running,
+    CleaningUp,
+    Done,
+    Aborting,
+    Aborted,
+    Failed,
+    /// A step a newer agent or server has that this build doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which end of a move an agent is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveSide {
+    Source,
+    Target,
+    /// A side a newer agent or server has that this build doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The pack (tar of a session's transcript and carried files) a source agent uploaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PackRef {
+    pub upload_id: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// A file the pack left out, and why (too big, over the total, unreadable).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Skipped {
+    pub path: String,
+    pub bytes: u64,
+    pub why: String,
+}
+
+/// One agent's report of its side of one move, in [`MachineReport::moves`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MoveProgress {
+    pub move_id: String,
+    pub session_id: String,
+    pub side: MoveSide,
+    pub step: MoveStep,
+    /// Progress for people (`fetching 40%`); never prompt or transcript content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Set by the source once it uploaded the pack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<PackRef>,
+    /// Ignored files left out of the pack, at most 50, biggest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<Skipped>,
+    /// The target started the session's Claude Code job (it needs stopping to abort).
+    #[serde(default)]
+    pub started_job: bool,
+}
+
+/// A session's move as the server and views see it ([`SessionInfo::moving`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Moving {
+    pub move_id: String,
+    /// The machine it moves to.
+    pub to: String,
+    /// The machine it moves from.
+    pub from: String,
+    pub step: MoveStep,
+    /// Progress or a warning for people (`cloning 40%`, `schedule not restored`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// RFC 3339 time the move was asked for.
+    pub started_at: String,
+}
+
+/// A move's id: `m` and sixteen lowercase hex digits.
+pub fn valid_move_id(s: &str) -> bool {
+    s.len() == 17
+        && s.starts_with('m')
+        && s[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1521,6 +1650,47 @@ pub enum Command {
         size: u64,
         sha256: String,
     },
+    /// Source: start moving the session to machine `to`: wind it down, stop it, pack it and
+    /// upload the pack. `force` moves it even when it is busy or the target's Claude Code is
+    /// older.
+    MoveStart {
+        move_id: String,
+        session_id: String,
+        to: String,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Target: fetch `pack` (from machine `from`), unpack it for `session_id` and get the
+    /// session ready to resume, without starting it.
+    MoveUnpack {
+        move_id: String,
+        session_id: String,
+        from: String,
+        pack: PackRef,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// The repo (a name from the target's config) the session's project is checked out as.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        /// A GitHub project (`owner/repo`) to clone first when the target has no `repo`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clone: Option<String>,
+    },
+    /// Target: start the prepared session.
+    MoveGo {
+        move_id: String,
+    },
+    /// Source: the target runs the session; remove the local copy.
+    MoveFinish {
+        move_id: String,
+    },
+    /// Either side: give the move up and undo what it did here.
+    MoveAbort {
+        move_id: String,
+    },
     /// The peers on the other machines, replacing the agent's stand-ins; `rev` identifies the
     /// list.
     Peers {
@@ -1579,6 +1749,11 @@ impl Command {
             Command::OpenTunnel { .. } => Some(capability::TUNNEL),
             Command::OpenAttach { .. } => Some(capability::ATTACH),
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
+            Command::MoveStart { .. }
+            | Command::MoveUnpack { .. }
+            | Command::MoveGo { .. }
+            | Command::MoveFinish { .. }
+            | Command::MoveAbort { .. } => Some(capability::MOVE),
             Command::Peers { .. } | Command::PeerDeliver { .. } => Some(capability::PEERS),
             Command::Unsupported => None,
         }
@@ -1726,6 +1901,170 @@ mod tests {
             panic!("not a judge");
         };
         assert_eq!(timeout_secs, None);
+    }
+
+    #[test]
+    fn move_commands_round_trip_and_need_move_capability() {
+        let pack = PackRef {
+            upload_id: "u1".into(),
+            size: 1234,
+            sha256: "ab".repeat(32),
+        };
+        let cmds = [
+            Command::MoveStart {
+                move_id: "m0123456789abcdef".into(),
+                session_id: "s1".into(),
+                to: "mini-1".into(),
+                force: true,
+            },
+            Command::MoveUnpack {
+                move_id: "m0123456789abcdef".into(),
+                session_id: "s1".into(),
+                from: "laptop".into(),
+                pack,
+                name: "fix the bug".into(),
+                model: Some("opus".into()),
+                profile: None,
+                repo: Some("app".into()),
+                clone: Some("owner/app".into()),
+            },
+            Command::MoveGo {
+                move_id: "m0123456789abcdef".into(),
+            },
+            Command::MoveFinish {
+                move_id: "m0123456789abcdef".into(),
+            },
+            Command::MoveAbort {
+                move_id: "m0123456789abcdef".into(),
+            },
+        ];
+        for cmd in cmds {
+            let v = serde_json::to_value(&cmd).unwrap();
+            assert!(v["kind"].as_str().unwrap().starts_with("move_"));
+            assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+            assert_eq!(cmd.capability(), Some(capability::MOVE));
+        }
+        assert_eq!(capability::MOVE, "move");
+        // Optional fields are left out when unset, and `force` may be missing.
+        let v = serde_json::to_value(Command::MoveUnpack {
+            move_id: "m0123456789abcdef".into(),
+            session_id: "s1".into(),
+            from: "laptop".into(),
+            pack: PackRef::default(),
+            name: "n".into(),
+            model: None,
+            profile: None,
+            repo: None,
+            clone: None,
+        })
+        .unwrap();
+        for key in ["model", "profile", "repo", "clone"] {
+            assert!(v.get(key).is_none(), "{key}");
+        }
+        let Command::MoveStart { force, .. } = serde_json::from_value(
+            json!({"kind": "move_start", "move_id": "m0123456789abcdef", "session_id": "s1", "to": "mini-1"}),
+        )
+        .unwrap() else {
+            panic!("not a move_start");
+        };
+        assert!(!force);
+    }
+
+    #[test]
+    fn move_ids_are_m_and_sixteen_lowercase_hex() {
+        assert!(valid_move_id("m0123456789abcdef"));
+        for bad in [
+            "",
+            "m",
+            "0123456789abcdef0",
+            "m0123456789abcde",
+            "m0123456789abcdef0",
+            "m0123456789ABCDEF",
+            "m0123456789abcdeg",
+            "x0123456789abcdef",
+            "m0123456789abcd/f",
+        ] {
+            assert!(!valid_move_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn old_report_without_moves_parses() {
+        let r: MachineReport =
+            serde_json::from_value(json!({"machine": "m", "protocol": 1})).unwrap();
+        assert!(r.moves.is_empty());
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("moves").is_none());
+        // A report with a move in flight round-trips.
+        let with = MachineReport {
+            moves: vec![MoveProgress {
+                move_id: "m0123456789abcdef".into(),
+                session_id: "s1".into(),
+                side: MoveSide::Target,
+                step: MoveStep::Cloning,
+                detail: Some("fetching".into()),
+                error: None,
+                pack: None,
+                skipped: vec![Skipped {
+                    path: ".env.local".into(),
+                    bytes: 9 << 20,
+                    why: "over 5 MiB".into(),
+                }],
+                started_job: false,
+            }],
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["moves"][0]["side"], "target");
+        assert_eq!(v["moves"][0]["step"], "cloning");
+        assert_eq!(serde_json::from_value::<MachineReport>(v).unwrap(), with);
+    }
+
+    #[test]
+    fn unknown_move_step_parses_as_unknown() {
+        let step: MoveStep = serde_json::from_value(json!("rebasing")).unwrap();
+        assert_eq!(step, MoveStep::Unknown);
+        let p: MoveProgress = serde_json::from_value(json!({
+            "move_id": "m0123456789abcdef", "session_id": "s1", "side": "source",
+            "step": "from_the_future", "detail": null, "error": null, "pack": null,
+            "skipped": [], "started_job": false
+        }))
+        .unwrap();
+        assert_eq!(p.step, MoveStep::Unknown);
+        for (step, wire) in [
+            (MoveStep::WindingDown, "winding_down"),
+            (MoveStep::CleaningUp, "cleaning_up"),
+            (MoveStep::Done, "done"),
+        ] {
+            assert_eq!(serde_json::to_value(step).unwrap(), json!(wire));
+        }
+    }
+
+    #[test]
+    fn session_info_moving_skipped_when_none() {
+        let v = serde_json::to_value(SessionInfo::default()).unwrap();
+        assert!(v.get("moving").is_none());
+        assert!(v.get("moved_from").is_none());
+        // Set, they are known fields: serialised once, not swallowed by or copied into `extra`.
+        let s = SessionInfo {
+            moving: Some(Moving {
+                move_id: "m0123456789abcdef".into(),
+                to: "mini-1".into(),
+                from: "laptop".into(),
+                step: MoveStep::Packing,
+                detail: None,
+                error: None,
+                started_at: "2026-12-19T10:00:00Z".into(),
+            }),
+            moved_from: Some("laptop".into()),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["moving"]["step"], "packing");
+        assert_eq!(v["moved_from"], "laptop");
+        let back: SessionInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(back, s);
+        assert!(back.extra.is_empty());
     }
 
     #[test]
@@ -1944,6 +2283,7 @@ mod tests {
     fn report_round_trips() {
         let report = MachineReport {
             update: None,
+            moves: vec![],
             peers: Vec::new(),
             peers_rev: None,
             protocol: PROTOCOL_VERSION,

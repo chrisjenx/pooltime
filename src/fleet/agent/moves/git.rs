@@ -1,0 +1,1112 @@
+//! A session's code on the move: what the source's checkout holds (branch, HEAD, a
+//! work-in-progress commit of its work tree), a `git bundle` of the commits the target can't
+//! fetch, and putting it all back in a new worktree on the target, the changes unstaged.
+//!
+//! Neither machine's existing checkouts are changed: the source's work tree and index are only
+//! read (the WIP commit is built in a temporary index), and the target gets a new linked
+//! worktree, on a new branch when the session's branch is checked out there already. Ignored
+//! files are not carried here.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use super::record::valid_id;
+use crate::fleet::claude::jobfiles::valid_job_id;
+use crate::fleet::claude::prs::parse_remote;
+use crate::fleet::claude::rewind::{snapshot_ref, utc_stamp};
+use crate::fleet::proto::valid_github_project;
+
+/// What the source's checkout holds for a moved session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeState {
+    /// The checkout's top folder (on the source). Not serialized: it means nothing on the target
+    /// (and names the source's home folder), so it reads back empty.
+    #[serde(skip)]
+    pub top: PathBuf,
+    /// The session's folder, relative to `top`.
+    pub rel_cwd: PathBuf,
+    /// The checked-out branch; `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// HEAD's commit.
+    pub head: String,
+    /// The branch's upstream, as `origin/feat`.
+    pub upstream: Option<String>,
+    /// The URL of the upstream's remote (else `origin`), without credentials.
+    pub remote_url: Option<String>,
+    /// `owner/repo` when the remote is on GitHub.
+    pub github: Option<String>,
+    /// The work-in-progress commit (parent HEAD); `None` when the work tree is clean.
+    pub wip: Option<String>,
+    /// The source's ref holding `wip`: `refs/pooltime/moving/<session>/<move>`.
+    pub wip_ref: Option<String>,
+    /// Other local branches with commits on no remote: not carried.
+    pub other_unpushed: Vec<String>,
+}
+
+/// `git -C dir args…`'s trimmed stdout, or an error naming the command and git's first line.
+fn run(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = crate::fleet::git::command()
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("GIT_AUTHOR_NAME", "pooltime")
+        .env("GIT_AUTHOR_EMAIL", "pooltime@localhost")
+        .env("GIT_COMMITTER_NAME", "pooltime")
+        .env("GIT_COMMITTER_EMAIL", "pooltime@localhost")
+        .output()
+        .with_context(|| format!("running git {} (is git installed?)", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            git_message(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The stdout of a successful `git -C dir args…`, as it is (for `-z` output).
+fn raw(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = crate::fleet::git::command()
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .with_context(|| format!("running git {} (is git installed?)", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            git_message(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The trimmed stdout of a successful `git -C dir args…`, when not empty.
+fn out(dir: &Path, args: &[&str]) -> Option<String> {
+    crate::fleet::git::git_out(dir, args)
+        .map(|o| o.trim().to_owned())
+        .filter(|o| !o.is_empty())
+}
+
+/// git's complaint on one line: its non-empty lines, `error: ` / `fatal: ` dropped, at most 4.
+fn git_message(stderr: &[u8]) -> String {
+    let s = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = s
+        .lines()
+        .map(|l| {
+            let l = l.trim();
+            l.strip_prefix("error: ")
+                .or_else(|| l.strip_prefix("fatal: "))
+                .unwrap_or(l)
+        })
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect();
+    lines.join("; ")
+}
+
+/// `https://user:token@host/x` → `https://host/x`; other forms as they are.
+fn without_credentials(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_owned(),
+    }
+}
+
+/// The remote a branch's upstream is on, else `origin`.
+fn remote_of(top: &Path, branch: Option<&str>) -> String {
+    branch
+        .and_then(|b| out(top, &["config", &format!("branch.{b}.remote")]))
+        .filter(|r| r != ".")
+        .unwrap_or_else(|| "origin".to_owned())
+}
+
+/// Paths changed in the work tree or index, untracked included.
+fn changed_paths(top: &Path) -> Result<Vec<String>> {
+    // Untrimmed: an entry starts with its two status columns, a space among them.
+    let status = raw(
+        top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let mut paths = Vec::new();
+    let mut entries = status.split('\0').filter(|e| !e.is_empty());
+    while let Some(e) = entries.next() {
+        if e.len() < 4 {
+            continue;
+        }
+        paths.push(e[3..].to_owned());
+        // A rename or copy is followed by the path it came from.
+        if matches!(e.as_bytes()[0], b'R' | b'C') {
+            if let Some(from) = entries.next() {
+                paths.push(from.to_owned());
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Why the checkout at `top` can't be moved, when it can't: mid rebase, merge, cherry-pick or
+/// revert; a submodule with commits on none of its remotes; or changes (or unpushed commits) to
+/// files Git LFS tracks.
+pub fn refuse_reason(top: &Path) -> Option<String> {
+    match refuse(top) {
+        Ok(r) => r,
+        Err(e) => Some(format!("pooltime could not check the checkout: {e:#}")),
+    }
+}
+
+fn refuse(top: &Path) -> Result<Option<String>> {
+    let has = |name: &str| -> Result<bool> {
+        let p = run(
+            top,
+            &["rev-parse", "--path-format=absolute", "--git-path", name],
+        )?;
+        Ok(std::fs::symlink_metadata(p).is_ok())
+    };
+    for (files, what) in [
+        (&["rebase-merge", "rebase-apply"][..], "a rebase"),
+        (&["MERGE_HEAD"][..], "a merge"),
+        (&["CHERRY_PICK_HEAD"][..], "a cherry-pick"),
+        (&["REVERT_HEAD"][..], "a revert"),
+    ] {
+        for f in files {
+            if has(f)? {
+                return Ok(Some(format!(
+                    "the checkout is in the middle of {what}: finish or abort it first"
+                )));
+            }
+        }
+    }
+    let subs = run(
+        top,
+        &[
+            "submodule",
+            "foreach",
+            "--quiet",
+            "--recursive",
+            r#"printf '%s\t%s\n' "$displaypath" "$toplevel/$sm_path""#,
+        ],
+    )?;
+    for line in subs.lines() {
+        let Some((shown, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let local = run(
+            Path::new(path),
+            &["rev-list", "-n1", "HEAD", "--not", "--remotes"],
+        )?;
+        if !local.is_empty() {
+            return Ok(Some(format!(
+                "the submodule {shown} has commits that are on none of its remotes: push them first"
+            )));
+        }
+    }
+    let mut paths = changed_paths(top)?;
+    let log = raw(
+        top,
+        &[
+            "log",
+            "--name-only",
+            "-z",
+            "--format=",
+            "HEAD",
+            "--not",
+            "--remotes",
+        ],
+    )?;
+    paths.extend(
+        log.split(['\0', '\n'])
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned),
+    );
+    paths.sort();
+    paths.dedup();
+    for chunk in paths.chunks(100) {
+        let mut args = vec!["check-attr", "-z", "filter", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        let attrs = raw(top, &args)?;
+        // path NUL attribute NUL value NUL, for each path.
+        let fields: Vec<&str> = attrs.split('\0').collect();
+        if fields.chunks(3).any(|f| f.get(2) == Some(&"lfs")) {
+            return Ok(Some(
+                "files tracked with Git LFS have changes or unpushed commits: Git LFS isn't \
+                 carried, push them first"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// The moving ref of a session's move.
+fn moving_ref(session_id: &str, move_id: &str) -> String {
+    format!("refs/pooltime/moving/{session_id}/{move_id}")
+}
+
+/// Read the checkout at `top` (the session's folder `cwd` inside it) for a move, keeping its
+/// work tree (tracked and untracked, not-ignored files) in a WIP commit at
+/// `refs/pooltime/moving/<session>/<move>`. The checkout's index and files are not touched.
+/// A WIP ref left by an earlier try of the same move is replaced.
+pub fn capture(top: &Path, cwd: &Path, move_id: &str, session_id: &str) -> Result<CodeState> {
+    if !valid_id(move_id) {
+        bail!("not a move id");
+    }
+    if !valid_job_id(session_id) {
+        bail!("not a session id");
+    }
+    let canon_top = top.canonicalize().context("the checkout's folder")?;
+    let canon_cwd = cwd.canonicalize().context("the session's folder")?;
+    let rel_cwd = canon_cwd
+        .strip_prefix(&canon_top)
+        .context("the session's folder is not in the checkout")?
+        .to_path_buf();
+    let head = out(top, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .context("the checkout has no commits yet")?;
+    let branch = out(top, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let upstream = branch.as_ref().and_then(|_| {
+        out(
+            top,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+        )
+    });
+    let remote = remote_of(top, branch.as_deref());
+    let remote_url = out(top, &["remote", "get-url", &remote]).map(|u| without_credentials(&u));
+    let github = remote_url
+        .as_deref()
+        .and_then(parse_remote)
+        .filter(|g| valid_github_project(g));
+
+    let name = moving_ref(session_id, move_id);
+    if let Some(old) = out(top, &["rev-parse", "--verify", "--quiet", &name]) {
+        run(top, &["update-ref", "-d", &name, &old])?;
+    }
+    let msg = format!("pooltime: work tree of session {session_id} moving to another machine");
+    let (wip_ref, wip) = snapshot_ref(top, cwd, &name, &msg, &[])?.unzip();
+
+    let mut other_unpushed = Vec::new();
+    let heads = run(
+        top,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    )?;
+    for b in heads.lines().filter(|b| Some(*b) != branch.as_deref()) {
+        let full = format!("refs/heads/{b}");
+        if out(top, &["rev-list", "-n1", &full, "--not", "--remotes"]).is_some() {
+            other_unpushed.push(b.to_owned());
+        }
+    }
+    Ok(CodeState {
+        top: top.to_path_buf(),
+        rel_cwd,
+        branch,
+        head,
+        upstream,
+        remote_url,
+        github,
+        wip,
+        wip_ref,
+        other_unpushed,
+    })
+}
+
+/// The single ref under `prefix` pointing at `commit`, when there is one.
+fn ref_at(top: &Path, prefix: &str, commit: &str) -> Option<String> {
+    out(
+        top,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--points-at",
+            commit,
+            prefix,
+        ],
+    )
+}
+
+/// Write to `out` a `git bundle` of the session's branch (or detached HEAD) and its WIP ref,
+/// without the commits the target can fetch: those at the merge-base of HEAD with the remote's
+/// default branch when that is known, else those on the branch's upstream, else none (the full
+/// history). The file is private (0600).
+pub fn bundle(state: &CodeState, out_file: &Path) -> Result<()> {
+    let top = state.top.as_path();
+    let mut tips = Vec::new();
+    match &state.branch {
+        Some(b) => {
+            let full = format!("refs/heads/{b}");
+            if out(top, &["rev-parse", "--verify", "--quiet", &full]).as_deref()
+                != Some(state.head.as_str())
+            {
+                bail!("the branch {b} moved since its state was read");
+            }
+            tips.push(full);
+        }
+        None => {
+            if out(top, &["rev-parse", "--verify", "--quiet", "HEAD"]).as_deref()
+                != Some(state.head.as_str())
+            {
+                bail!("HEAD moved since its state was read");
+            }
+            tips.push("HEAD".to_owned());
+        }
+    }
+    if let Some(wip) = &state.wip {
+        let r = state
+            .wip_ref
+            .as_deref()
+            .filter(|r| r.starts_with("refs/pooltime/moving/"))
+            .context("no work-in-progress ref")?;
+        if out(top, &["rev-parse", "--verify", "--quiet", r]).as_deref() != Some(wip.as_str()) {
+            bail!("the work-in-progress ref is gone");
+        }
+        tips.push(r.to_owned());
+    }
+    let remote = remote_of(top, state.branch.as_deref());
+    let default = format!("refs/remotes/{remote}/HEAD");
+    let commit_of = |r: &str| {
+        out(
+            top,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{r}^{{commit}}"),
+            ],
+        )
+    };
+    // The default branch, not the upstream, when known: a feature branch's upstream may be
+    // force-pushed or deleted before the target fetches, the default branch's history stays.
+    let cut = if commit_of(&default).is_some() {
+        out(top, &["merge-base", &state.head, &default])
+    } else {
+        state.upstream.as_deref().and_then(commit_of)
+    };
+    let mut not: Vec<String> = cut.map(|c| format!("^{c}")).into_iter().collect();
+    let mut count_args = vec!["rev-list", "--count"];
+    count_args.extend(tips.iter().map(String::as_str));
+    count_args.extend(not.iter().map(String::as_str));
+    if run(top, &count_args)? == "0" {
+        // Nothing new: git won't write an empty bundle, so carry HEAD itself.
+        not = out(
+            top,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{}^", state.head),
+            ],
+        )
+        .map(|p| vec![format!("^{p}")])
+        .unwrap_or_default();
+    }
+    let out_file = std::path::absolute(out_file).context("the bundle's path")?;
+    let out_str = out_file
+        .to_str()
+        .context("a bundle path that isn't UTF-8")?;
+    let mut args = vec!["bundle", "create", "-q", out_str];
+    args.extend(tips.iter().map(String::as_str));
+    args.extend(not.iter().map(String::as_str));
+    run(top, &args)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&out_file, std::fs::Permissions::from_mode(0o600))
+            .context("making the bundle private")?;
+    }
+    Ok(())
+}
+
+/// Whether `branch` is checked out in any worktree of `repo`.
+fn checked_out(repo: &Path, branch: &str) -> Result<bool> {
+    let list = run(repo, &["worktree", "list", "--porcelain"])?;
+    let want = format!("branch refs/heads/{branch}");
+    Ok(list.lines().any(|l| l == want))
+}
+
+/// The branch the new worktree goes on: the session's own when the target lacks it, or has it
+/// at HEAD and checked out nowhere; else the first free `<branch>-moved-<n>`. An existing branch
+/// is never moved.
+fn pick_branch(repo: &Path, b: &str, head: &str) -> Result<String> {
+    let full = format!("refs/heads/{b}");
+    match out(repo, &["rev-parse", "--verify", "--quiet", &full]) {
+        None => return Ok(b.to_owned()),
+        Some(tip) if tip == head && !checked_out(repo, b)? => return Ok(b.to_owned()),
+        Some(_) => {}
+    }
+    for n in 1..=1000 {
+        let cand = format!("{b}-moved-{n}");
+        if out(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{cand}"),
+            ],
+        )
+        .is_none()
+        {
+            return Ok(cand);
+        }
+    }
+    bail!("too many moved copies of the branch {b}")
+}
+
+/// Put the moved code in a new worktree `<worktree_root>/<name>` of the target's `repo` (which
+/// already holds the bundle's prerequisites): verify and fetch the bundle (its refs kept under
+/// `refs/pooltime/incoming/<name>/`), add the worktree at HEAD on the session's branch (or
+/// `<branch>-moved-<n>` when that is checked out elsewhere or has other commits), and put the
+/// WIP tree in it as unstaged changes. Nothing else in `repo` changes; a failure after the
+/// worktree is made removes it again.
+pub fn apply(
+    repo: &Path,
+    bundle: &Path,
+    state: &CodeState,
+    worktree_root: &Path,
+    name: &str,
+) -> Result<PathBuf> {
+    if !valid_id(name) {
+        bail!("not a worktree name");
+    }
+    let wt = worktree_root.join(name);
+    if std::fs::symlink_metadata(&wt).is_ok() {
+        bail!("the folder for the new worktree exists already");
+    }
+    let bundle = std::path::absolute(bundle).context("the bundle's path")?;
+    let bundle = bundle.to_str().context("a bundle path that isn't UTF-8")?;
+    let verify = crate::fleet::git::command()
+        .arg("-C")
+        .arg(repo)
+        .args(["bundle", "verify", "-q", bundle])
+        .env("LC_ALL", "C")
+        .output()
+        .context("running git bundle verify (is git installed?)")?;
+    if !verify.status.success() {
+        bail!(
+            "the target can't use this bundle: {}",
+            git_message(&verify.stderr)
+        );
+    }
+    let mut refspecs = vec![format!("+refs/*:refs/pooltime/incoming/{name}/*")];
+    if state.branch.is_none() {
+        refspecs.push(format!("+HEAD:refs/pooltime/incoming/{name}/HEAD"));
+    }
+    let mut args = vec!["fetch", "-q", "--no-tags", "--no-write-fetch-head", bundle];
+    args.extend(refspecs.iter().map(String::as_str));
+    run(repo, &args)?;
+    for c in std::iter::once(&state.head).chain(&state.wip) {
+        run(repo, &["cat-file", "-e", &format!("{c}^{{commit}}")])
+            .context("the bundle lacks the session's commits")?;
+    }
+
+    let wt_str = wt.to_str().context("a worktree path that isn't UTF-8")?;
+    // Whether the worktree's branch is made here (so a failure deletes it again).
+    let (branch, created) = match &state.branch {
+        Some(b) => {
+            let nb = pick_branch(repo, b, &state.head)?;
+            let exists = out(
+                repo,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{nb}"),
+                ],
+            )
+            .is_some();
+            if exists {
+                run(repo, &["worktree", "add", "-q", wt_str, &nb])?;
+            } else {
+                run(
+                    repo,
+                    &["worktree", "add", "-q", "-b", &nb, wt_str, &state.head],
+                )?;
+            }
+            (Some(nb), !exists)
+        }
+        None => {
+            run(
+                repo,
+                &["worktree", "add", "-q", "--detach", wt_str, &state.head],
+            )?;
+            (None, false)
+        }
+    };
+    let rest = || -> Result<()> {
+        // Only a branch made here gets an upstream: the owner's branches keep their settings.
+        if let (Some(b), Some(up), true) = (&branch, &state.upstream, created) {
+            let tracking = format!("refs/remotes/{up}");
+            if out(repo, &["rev-parse", "--verify", "--quiet", &tracking]).is_some() {
+                run(
+                    repo,
+                    &["branch", "-q", &format!("--set-upstream-to={up}"), b],
+                )?;
+            }
+        }
+        if let Some(wip) = &state.wip {
+            // Two-tree read: the work tree goes from HEAD to the WIP tree (deletions included);
+            // then the index goes back to HEAD, so every change is unstaged.
+            run(&wt, &["read-tree", "-m", "-u", "HEAD", wip])?;
+            run(&wt, &["reset", "-q"])?;
+        }
+        Ok(())
+    };
+    if let Err(e) = rest() {
+        let _ = run(repo, &["worktree", "remove", "--force", wt_str]);
+        if let (Some(b), true) = (&branch, created) {
+            let _ = run(repo, &["update-ref", "-d", &format!("refs/heads/{b}")]);
+        }
+        return Err(e);
+    }
+    Ok(wt)
+}
+
+/// Keep the source's moved work in `refs/pooltime/moved/<session>/<UTC time>` (the WIP commit,
+/// else HEAD), dropping the move's `refs/pooltime/moving/` ref. Returns the kept ref; a second
+/// call returns the same one.
+pub fn keep_source(top: &Path, state: &CodeState, session_id: &str) -> Result<String> {
+    if !valid_job_id(session_id) {
+        bail!("not a session id");
+    }
+    let commit = state.wip.as_deref().unwrap_or(&state.head);
+    let kept = match ref_at(top, &format!("refs/pooltime/moved/{session_id}/"), commit) {
+        Some(r) => r,
+        None => {
+            let name = format!("refs/pooltime/moved/{session_id}/{}", utc_stamp());
+            // The empty old value: create it, never move one that exists.
+            run(top, &["update-ref", &name, commit, ""])?;
+            name
+        }
+    };
+    if let Some(r) = &state.wip_ref {
+        if !r.starts_with(&format!("refs/pooltime/moving/{session_id}/")) {
+            bail!("not this session's work-in-progress ref");
+        }
+        if out(top, &["rev-parse", "--verify", "--quiet", r]).as_deref() == Some(commit) {
+            run(top, &["update-ref", "-d", r, commit])?;
+        }
+    }
+    Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const SID: &str = "0b5e6c2a-1111-4222-8333-444455556666";
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = crate::fleet::git::command()
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn write(dir: &Path, rel: &str, body: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    /// A bare "origin" with `main` (two files), and the source's clone of it.
+    struct World {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        origin: PathBuf,
+        src: PathBuf,
+    }
+
+    impl World {
+        fn new() -> World {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let origin = root.join("origin.git");
+            std::fs::create_dir_all(&origin).unwrap();
+            git(&origin, &["init", "-q", "--bare"]);
+            let src = root.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            git(&src, &["init", "-q"]);
+            write(&src, ".gitignore", "secret.env\n");
+            write(&src, "a.txt", "a\n");
+            write(&src, "gone.txt", "gone\n");
+            git(&src, &["add", "-A"]);
+            git(&src, &["commit", "-qm", "base"]);
+            git(&src, &["remote", "add", "origin", origin.to_str().unwrap()]);
+            git(&src, &["push", "-q", "-u", "origin", "main"]);
+            git(&src, &["remote", "set-head", "origin", "main"]);
+            World {
+                _tmp: tmp,
+                root,
+                origin,
+                src,
+            }
+        }
+
+        /// A fresh clone of origin, as the target has it.
+        fn target(&self, name: &str) -> PathBuf {
+            let dst = self.root.join(name);
+            git(
+                &self.root,
+                &[
+                    "clone",
+                    "-q",
+                    self.origin.to_str().unwrap(),
+                    dst.to_str().unwrap(),
+                ],
+            );
+            dst
+        }
+
+        fn commit(&self, rel: &str, body: &str, msg: &str) -> String {
+            write(&self.src, rel, body);
+            git(&self.src, &["add", "-A"]);
+            git(&self.src, &["commit", "-qm", msg]);
+            git(&self.src, &["rev-parse", "HEAD"])
+        }
+    }
+
+    #[test]
+    fn capture_records_wip_without_touching_index() {
+        let w = World::new();
+        git(&w.src, &["checkout", "-q", "-b", "feat"]);
+        write(&w.src, "a.txt", "staged\n");
+        git(&w.src, &["add", "a.txt"]);
+        write(&w.src, "a.txt", "unstaged\n");
+        write(&w.src, "sub/new.txt", "untracked\n");
+        write(&w.src, "secret.env", "ignored\n");
+        std::fs::remove_file(w.src.join("gone.txt")).unwrap();
+        let index = w.src.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        let status = git(&w.src, &["status", "--porcelain"]);
+
+        let st = capture(&w.src, &w.src.join("sub"), "mv-1", SID).unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), before, "index untouched");
+        assert_eq!(git(&w.src, &["status", "--porcelain"]), status);
+        assert_eq!(st.top, w.src);
+        assert_eq!(st.rel_cwd, PathBuf::from("sub"));
+        assert_eq!(st.branch.as_deref(), Some("feat"));
+        assert_eq!(st.head, git(&w.src, &["rev-parse", "HEAD"]));
+        assert_eq!(st.upstream, None);
+        assert_eq!(st.remote_url.as_deref(), w.origin.to_str());
+        assert_eq!(st.github, None);
+        let wip = st.wip.clone().unwrap();
+        let r = format!("refs/pooltime/moving/{SID}/mv-1");
+        assert_eq!(git(&w.src, &["rev-parse", &r]), wip);
+        let show = |p: &str| git(&w.src, &["show", &format!("{wip}:{p}")]);
+        assert_eq!(show("a.txt"), "unstaged");
+        assert_eq!(show("sub/new.txt"), "untracked");
+        let files = git(&w.src, &["ls-tree", "-r", "--name-only", &wip]);
+        assert!(!files.contains("secret.env"), "no ignored file: {files}");
+        assert!(!files.contains("gone.txt"), "deleted stays deleted");
+        assert_eq!(git(&w.src, &["rev-parse", &format!("{wip}^")]), st.head);
+    }
+
+    #[test]
+    fn capture_of_a_clean_checkout_has_no_wip_and_lists_other_unpushed_branches() {
+        let w = World::new();
+        git(&w.src, &["checkout", "-q", "-b", "stacked"]);
+        w.commit("s.txt", "s", "stacked");
+        git(&w.src, &["checkout", "-q", "main"]);
+        git(
+            &w.src,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://x:tok@github.com/Acme/App.git",
+            ],
+        );
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        assert_eq!(st.wip, None);
+        assert_eq!(st.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(st.github.as_deref(), Some("acme/app"));
+        assert_eq!(
+            st.remote_url.as_deref(),
+            Some("https://github.com/Acme/App.git"),
+            "no credentials"
+        );
+        assert_eq!(st.other_unpushed, ["stacked"]);
+        assert!(capture(&w.src, &w.src, "../x", SID).is_err());
+        assert!(capture(&w.src, &w.src, "mv-1", "--bad").is_err());
+    }
+
+    /// The prerequisites (`-<sha>` lines) of a bundle file.
+    fn prerequisites(bundle: &Path) -> Vec<String> {
+        let raw = std::fs::read(bundle).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let header = text.split("\n\n").next().unwrap();
+        header
+            .lines()
+            .filter_map(|l| l.strip_prefix('-'))
+            .map(|l| l.split(' ').next().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn bundle_contains_only_unpushed_commits() {
+        let w = World::new();
+        let base = git(&w.src, &["rev-parse", "HEAD"]);
+        git(&w.src, &["checkout", "-q", "-b", "feat"]);
+        let pushed = w.commit("f1.txt", "1", "pushed");
+        git(&w.src, &["push", "-q", "-u", "origin", "feat"]);
+        let new = w.commit("f2.txt", "2", "not pushed");
+        write(&w.src, "a.txt", "wip\n");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let out = w.root.join("pack.bundle");
+        bundle(&st, &out).unwrap();
+
+        // Cut at the merge-base with the default branch, not at the upstream.
+        assert_eq!(prerequisites(&out), std::slice::from_ref(&base));
+        let heads = git(&w.src, &["bundle", "list-heads", out.to_str().unwrap()]);
+        assert!(heads.contains("refs/heads/feat"), "{heads}");
+        assert!(
+            heads.contains(&format!("refs/pooltime/moving/{SID}/mv-1")),
+            "{heads}"
+        );
+        let wip = st.wip.clone().unwrap();
+        let commits = git(&w.src, &["rev-list", &wip, &format!("^{base}")]);
+        assert_eq!(commits.lines().count(), 3, "{commits}");
+        assert!(commits.contains(&pushed) && commits.contains(&new));
+
+        // The feature branch is deleted on origin before the target fetches: still usable.
+        git(&w.src, &["push", "-q", "origin", "--delete", "feat"]);
+        let target = w.target("dst");
+        git(&target, &["bundle", "verify", "-q", out.to_str().unwrap()]);
+        let wt = apply(&target, &out, &st, &target.join(".claude/worktrees"), "x").unwrap();
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), st.head);
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "wip\n");
+    }
+
+    #[test]
+    fn bundle_without_a_known_default_branch_is_cut_at_the_upstream() {
+        let w = World::new();
+        git(&w.src, &["remote", "set-head", "origin", "-d"]);
+        git(&w.src, &["checkout", "-q", "-b", "feat"]);
+        let pushed = w.commit("f1.txt", "1", "pushed");
+        git(&w.src, &["push", "-q", "-u", "origin", "feat"]);
+        w.commit("f2.txt", "2", "not pushed");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let out = w.root.join("pack.bundle");
+        bundle(&st, &out).unwrap();
+        assert_eq!(prerequisites(&out), [pushed]);
+        let target = w.target("dst");
+        git(&target, &["bundle", "verify", "-q", out.to_str().unwrap()]);
+
+        // No upstream either: the full history, no prerequisite.
+        git(&w.src, &["branch", "-q", "--unset-upstream"]);
+        let st = capture(&w.src, &w.src, "mv-2", SID).unwrap();
+        bundle(&st, &out).unwrap();
+        assert!(prerequisites(&out).is_empty());
+    }
+
+    #[test]
+    fn apply_restores_tree_as_unstaged() {
+        let w = World::new();
+        git(&w.src, &["checkout", "-q", "-b", "feat"]);
+        w.commit("f1.txt", "1", "unpushed");
+        write(&w.src, "a.txt", "staged\n");
+        git(&w.src, &["add", "a.txt"]);
+        write(&w.src, "a.txt", "unstaged\n");
+        write(&w.src, "sub/new.txt", "untracked\n");
+        write(&w.src, "secret.env", "ignored\n");
+        std::fs::remove_file(w.src.join("gone.txt")).unwrap();
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let out = w.root.join("pack.bundle");
+        bundle(&st, &out).unwrap();
+
+        let target = w.target("dst");
+        let root = target.join(".claude/worktrees");
+        let wt = apply(&target, &out, &st, &root, "moved-feat").unwrap();
+        assert_eq!(wt, root.join("moved-feat"));
+        let read = |rel: &str| std::fs::read_to_string(wt.join(rel)).ok();
+        assert_eq!(read("a.txt").as_deref(), Some("unstaged\n"));
+        assert_eq!(read("f1.txt").as_deref(), Some("1"));
+        assert_eq!(read("sub/new.txt").as_deref(), Some("untracked\n"));
+        assert_eq!(read("gone.txt"), None);
+        assert_eq!(
+            read("secret.env"),
+            None,
+            "ignored files are not carried here"
+        );
+        assert_eq!(git(&wt, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), st.head);
+        assert_eq!(git(&wt, &["symbolic-ref", "--short", "HEAD"]), "feat");
+        // Unstaged: the first column is blank (trimmed away on the first line).
+        let status = git(&wt, &["status", "--porcelain"]);
+        let mut lines: Vec<&str> = status.lines().map(str::trim).collect();
+        lines.sort();
+        assert_eq!(lines, ["?? sub/", "D gone.txt", "M a.txt"], "{status}");
+        // The target's main checkout is untouched.
+        // (The new worktree's folder shows as untracked `.claude/` unless the repo ignores it.)
+        assert_eq!(
+            git(&target, &["status", "--porcelain", "--", ":!.claude"]),
+            ""
+        );
+        assert_eq!(git(&target, &["symbolic-ref", "--short", "HEAD"]), "main");
+    }
+
+    #[test]
+    fn unpack_uses_new_branch_when_checked_out() {
+        let w = World::new();
+        let base = git(&w.src, &["rev-parse", "HEAD"]);
+        let head = w.commit("f1.txt", "1", "unpushed on main");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        assert_eq!(st.wip, None);
+        let out = w.root.join("pack.bundle");
+        bundle(&st, &out).unwrap();
+
+        let target = w.target("dst");
+        write(&target, "local.txt", "owner's own change\n");
+        let root = target.join(".claude/worktrees");
+        let wt = apply(&target, &out, &st, &root, "one").unwrap();
+        assert_eq!(
+            git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+            "main-moved-1"
+        );
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            git(&wt, &["rev-parse", "--abbrev-ref", "main-moved-1@{u}"]),
+            "origin/main"
+        );
+        assert_eq!(git(&target, &["rev-parse", "HEAD"]), base, "main unchanged");
+        assert_eq!(
+            git(&target, &["status", "--porcelain", "--", ":!.claude"]),
+            "?? local.txt"
+        );
+        // A second move of the same branch takes the next number.
+        let wt2 = apply(&target, &out, &st, &root, "two").unwrap();
+        assert_eq!(
+            git(&wt2, &["symbolic-ref", "--short", "HEAD"]),
+            "main-moved-2"
+        );
+        assert!(
+            apply(&target, &out, &st, &root, "two").is_err(),
+            "folder taken"
+        );
+    }
+
+    #[test]
+    fn unpack_never_moves_an_existing_branch_and_keeps_a_detached_head_detached() {
+        let w = World::new();
+        git(&w.src, &["checkout", "-q", "-b", "feat"]);
+        w.commit("f1.txt", "1", "pushed");
+        git(&w.src, &["push", "-q", "-u", "origin", "feat"]);
+        let target = w.target("dst");
+        git(&target, &["branch", "-q", "feat", "origin/feat"]);
+        let old = git(&target, &["rev-parse", "feat"]);
+        let head = w.commit("f2.txt", "2", "not pushed");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let out = w.root.join("pack.bundle");
+        bundle(&st, &out).unwrap();
+        let root = target.join(".claude/worktrees");
+        // The target's own `feat`, behind and checked out nowhere, is left where it is.
+        let wt = apply(&target, &out, &st, &root, "one").unwrap();
+        assert_eq!(
+            git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+            "feat-moved-1"
+        );
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&target, &["rev-parse", "feat"]), old);
+        // One already at HEAD and checked out nowhere is used as it is.
+        git(&target, &["branch", "-q", "at-head", &head]);
+        let mut at_head = st.clone();
+        at_head.branch = Some("at-head".into());
+        let wt = apply(&target, &out, &at_head, &root, "same").unwrap();
+        assert_eq!(git(&wt, &["symbolic-ref", "--short", "HEAD"]), "at-head");
+
+        git(&w.src, &["checkout", "-q", "--detach", "HEAD~1"]);
+        write(&w.src, "a.txt", "detached wip\n");
+        let st = capture(&w.src, &w.src, "mv-2", SID).unwrap();
+        assert_eq!(st.branch, None);
+        bundle(&st, &out).unwrap();
+        let wt = apply(&target, &out, &st, &root, "two").unwrap();
+        let detached = crate::fleet::git::git(&wt, &["symbolic-ref", "-q", "HEAD"]).unwrap();
+        assert!(!detached.status.success(), "detached");
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), st.head);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("a.txt")).unwrap(),
+            "detached wip\n"
+        );
+    }
+
+    #[test]
+    fn refuses_mid_rebase() {
+        // An identity, or git (on a machine whose name has no domain) won't start either.
+        const ID: [&str; 4] = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let w = World::new();
+        assert_eq!(refuse_reason(&w.src), None);
+        git(&w.src, &["checkout", "-q", "-b", "feat"]);
+        w.commit("a.txt", "feat\n", "feat");
+        git(&w.src, &["checkout", "-q", "main"]);
+        w.commit("a.txt", "main\n", "main");
+        git(&w.src, &["checkout", "-q", "feat"]);
+        let out = crate::fleet::git::git(&w.src, &[ID[0], ID[1], ID[2], ID[3], "rebase", "main"])
+            .unwrap();
+        assert!(!out.status.success(), "conflict");
+        let why = refuse_reason(&w.src).unwrap();
+        assert!(why.contains("rebase"), "{why}");
+        git(&w.src, &["rebase", "--abort"]);
+        assert_eq!(refuse_reason(&w.src), None);
+        let out =
+            crate::fleet::git::git(&w.src, &[ID[0], ID[1], ID[2], ID[3], "merge", "main"]).unwrap();
+        assert!(!out.status.success(), "conflict");
+        assert!(refuse_reason(&w.src).unwrap().contains("merge"));
+    }
+
+    #[test]
+    fn refuses_lfs_tracked_changes() {
+        let w = World::new();
+        write(
+            &w.src,
+            ".gitattributes",
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        );
+        w.commit(
+            ".gitattributes",
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+            "lfs",
+        );
+        assert_eq!(refuse_reason(&w.src), None);
+        write(&w.src, "big.bin", "data");
+        let why = refuse_reason(&w.src).unwrap();
+        assert!(why.contains("LFS"), "{why}");
+    }
+
+    #[test]
+    fn refuses_an_unstaged_change_to_an_lfs_path_matched_by_a_folder_pattern() {
+        let w = World::new();
+        write(&w.src, ".gitattributes", "/assets/** filter=lfs\n");
+        write(&w.src, "assets/x.bin", "one");
+        git(&w.src, &["add", "-A"]);
+        git(
+            &w.src,
+            &[
+                "-c",
+                "filter.lfs.clean=cat",
+                "-c",
+                "filter.lfs.smudge=cat",
+                "commit",
+                "-qm",
+                "lfs",
+            ],
+        );
+        git(&w.src, &["push", "-q", "origin", "main"]);
+        assert_eq!(refuse_reason(&w.src), None);
+        // The only change: its status entry is the first, ` M assets/x.bin`.
+        write(&w.src, "assets/x.bin", "two");
+        let why = refuse_reason(&w.src).unwrap();
+        assert!(why.contains("LFS"), "{why}");
+    }
+
+    #[test]
+    fn refuses_submodules_with_unpushed_commits() {
+        let w = World::new();
+        let lib = w.root.join("lib.git");
+        std::fs::create_dir_all(&lib).unwrap();
+        git(&lib, &["init", "-q", "--bare"]);
+        let seed = w.root.join("seed");
+        git(
+            &w.root,
+            &["clone", "-q", lib.to_str().unwrap(), seed.to_str().unwrap()],
+        );
+        write(&seed, "l.txt", "l");
+        git(&seed, &["add", "-A"]);
+        git(&seed, &["commit", "-qm", "lib"]);
+        git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+        git(
+            &w.src,
+            &[
+                "submodule",
+                "add",
+                "-q",
+                "-b",
+                "main",
+                lib.to_str().unwrap(),
+                "lib",
+            ],
+        );
+        git(&w.src, &["commit", "-qm", "sub"]);
+        assert_eq!(refuse_reason(&w.src), None);
+        let sub = w.src.join("lib");
+        write(&sub, "l.txt", "local");
+        git(&sub, &["commit", "-qam", "local only"]);
+        let why = refuse_reason(&w.src).unwrap();
+        assert!(why.contains("submodule"), "{why}");
+    }
+
+    #[test]
+    fn bundle_verify_failure_is_reported() {
+        let w = World::new();
+        git(&w.src, &["checkout", "-q", "-b", "feat"]);
+        w.commit("f1.txt", "1", "pushed");
+        git(&w.src, &["push", "-q", "-u", "origin", "feat"]);
+        w.commit("f2.txt", "2", "not pushed");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let out = w.root.join("pack.bundle");
+        bundle(&st, &out).unwrap();
+        // A repo without the prerequisite (`feat` as pushed).
+        let lone = w.root.join("lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        git(&lone, &["init", "-q"]);
+        let err = apply(&lone, &out, &st, &lone.join(".claude/worktrees"), "x")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("the target can't use this bundle: "),
+            "{err}"
+        );
+        assert!(!lone.join(".claude/worktrees/x").exists());
+    }
+
+    #[test]
+    fn keep_source_renames_the_moving_ref() {
+        let w = World::new();
+        write(&w.src, "a.txt", "wip\n");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let kept = keep_source(&w.src, &st, SID).unwrap();
+        assert!(
+            kept.starts_with(&format!("refs/pooltime/moved/{SID}/")),
+            "{kept}"
+        );
+        assert_eq!(git(&w.src, &["rev-parse", &kept]), st.wip.clone().unwrap());
+        let left = git(&w.src, &["for-each-ref", "refs/pooltime/moving/"]);
+        assert_eq!(left, "");
+        // With no WIP commit the moved ref keeps HEAD.
+        std::fs::write(w.src.join("a.txt"), "a\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let st = capture(&w.src, &w.src, "mv-2", SID).unwrap();
+        let kept = keep_source(&w.src, &st, SID).unwrap();
+        assert_eq!(git(&w.src, &["rev-parse", &kept]), st.head);
+    }
+}

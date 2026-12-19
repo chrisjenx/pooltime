@@ -3972,7 +3972,7 @@ mod tests {
         assert!(snap.assistant.is_none());
         assert_eq!(
             snap.server_capabilities,
-            ["profiles", "tunnel", "weights", "attach"]
+            ["profiles", "tunnel", "weights", "attach", "move"]
         );
         let json: serde_json::Value = serde_json::from_str(&state.snapshot_json()).unwrap();
         assert!(json.get("assistant").is_none());

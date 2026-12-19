@@ -137,6 +137,7 @@ fun SessionDetailScreen(
     var confirmRemove by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
     var background by remember { mutableStateOf(false) }
+    var pickMove by remember { mutableStateOf(false) }
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
@@ -355,6 +356,14 @@ fun SessionDetailScreen(
                                         },
                                     )
                                 }
+                                if (ui.canMove) MoveMenuItem(s, ui.moveBlocked, onMove = {
+                                    menu = false
+                                    focus.leave()
+                                    pickMove = true
+                                }, onAbort = {
+                                    menu = false
+                                    vm.abortMove()
+                                })
                                 DropdownMenuItem(text = { Text("Stop") }, onClick = {
                                     menu = false
                                     vm.stop()
@@ -375,6 +384,8 @@ fun SessionDetailScreen(
                 if (!typing && s != null && ui.tunnels) {
                     PortsRow(s.ports, ui.anyPort, onOpen = { onOpenPort(s.machine, it) }, Modifier.padding(bottom = Spacing.xs))
                 }
+                // A move runs for minutes: where it is, under the bar.
+                if (!typing) s?.moving?.let { MoveBanner(it) }
                 // A rewind runs for minutes: a line under the bar, and the session stays usable.
                 rewind.running?.let { RewindProgress(it) }
                     ?: rewind.done?.let { d ->
@@ -410,6 +421,15 @@ fun SessionDetailScreen(
     if (info && s != null) {
         ModalBottomSheet(onDismissRequest = { info = false }) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) { SessionInfo(s, ui) }
+        }
+    }
+    if (pickMove && s != null) {
+        ModalBottomSheet(onDismissRequest = { pickMove = false }) {
+            MoveSheetContent(s, ui.moveChoices) { to ->
+                pickMove = false
+                haptics.confirm()
+                vm.move(to)
+            }
         }
     }
     if (background) {
@@ -545,6 +565,7 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
     Detail("Folder", tilde(startDir(s)))
     if (s.cwd != startDir(s)) Detail("Runs in", tilde(s.cwd))
     s.worktreeBranch?.let { Detail("Branch", it) }
+    s.movedFrom?.let { Detail("Moved from", it) }
     if (s.project.isNotEmpty()) Detail("Project", s.project)
     Detail("Session", s.sessionId, mono = true)
     // Why the server put it there (sessions it placed lately; older servers say nothing).

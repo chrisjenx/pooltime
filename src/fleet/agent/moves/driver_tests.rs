@@ -1,0 +1,1366 @@
+//! The move drivers end to end on one machine: two fake machines (a config folder, a fake
+//! `claude` and an agent folder each) around one bare origin, and a stub of the server's pack
+//! routes on localhost.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::json;
+
+use super::source::{self, StartCmd};
+use super::target::{self, UnpackCmd};
+use super::*;
+use crate::fleet::proto::{PackRef, UploadState, UploadStatus};
+
+/// Each world gets its own session (the moving marker is per process).
+static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+const CHUNK: u64 = 1024;
+
+/// A fake `claude`: logs `cwd|args`, lists the session as `agents.json` says (without a process
+/// once stopped), answers a reply's restart with `answer` (then lists it idle), refuses `rm` once
+/// when `refuse-rm` exists, and resumes as `$FAKE_JOB` (else the session's own job).
+const SCRIPT: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
+case "$1" in
+  --version) echo "2.1.353 (Claude Code)" ;;
+  agents) if [ -f "$FAKE_DIR/stopped" ]; then cat "$FAKE_DIR/agents-stopped.json"; else cat "$FAKE_DIR/agents.json"; fi ;;
+  stop) touch "$FAKE_DIR/stopped"; echo "stopped $2" ;;
+  respawn)
+    rm -f "$FAKE_DIR/stopped"
+    if [ -f "$FAKE_DIR/answer" ]; then
+      cat "$FAKE_DIR/answer" >> "$FAKE_TRANSCRIPT"
+      cp "$FAKE_DIR/agents-idle.json" "$FAKE_DIR/agents.json"
+    fi
+    echo "restarted $2" ;;
+  rm)
+    [ -f "$FAKE_DIR/fail-rm" ] && { echo "Error: the background service is busy" >&2; exit 1; }
+    case "$*" in
+      *--discard-unpushed*) ;;
+      *) if [ -f "$FAKE_DIR/refuse-rm" ]; then
+           echo "Error: worktree .claude/worktrees/feat has 1 unpushed commit." >&2
+           echo "Run again with --discard-unpushed 7f3a9c to remove it anyway." >&2
+           exit 1
+         fi ;;
+    esac
+    [ -n "$FAKE_REPO" ] && git -C "$FAKE_REPO" for-each-ref --format='%(refname)' refs/pooltime/moved/ > "$FAKE_DIR/refs-at-rm"
+    rm -rf "$FAKE_CFG/jobs/$2"
+    echo "removed $2" ;;
+  --bg)
+    job="${FAKE_JOB:-$(echo "$3" | cut -c1-8)}"
+    mkdir -p "$FAKE_CFG/jobs/$job"
+    if [ -n "$FAKE_CRON" ]; then
+      printf '{"sessionId":"%s","cwd":"%s","inFlight":{"tasks":1,"kinds":["session_cron"]}}' "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
+    else
+      printf '{"sessionId":"%s","cwd":"%s"}' "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
+    fi
+    [ -n "$FAKE_BG_FAIL" ] && { echo "Error: timed out waiting for the session" >&2; exit 1; }
+    echo "backgrounded · $job · placed-by-server" ;;
+esac
+"#;
+
+/// What the stub server holds.
+#[derive(Default)]
+struct Store {
+    uploads: HashMap<String, Up>,
+    /// Chunk PUTs, as `(upload, index)`.
+    puts: Vec<(String, u32)>,
+    /// Content GETs.
+    gets: usize,
+    /// Answer pack creation with a 409.
+    refuse_pack: bool,
+    /// Lose the first PUT of chunk 0 (the status then says it is missing).
+    lose_first: bool,
+}
+
+struct Up {
+    move_id: String,
+    size: u64,
+    sha256: String,
+    chunks: BTreeMap<u32, Vec<u8>>,
+    complete: bool,
+}
+
+impl Up {
+    fn count(&self) -> u32 {
+        u32::try_from(self.size.div_ceil(CHUNK).max(1)).unwrap()
+    }
+    fn bytes(&self) -> Vec<u8> {
+        self.chunks.values().flatten().copied().collect()
+    }
+    fn status(&self, id: &str) -> UploadStatus {
+        UploadStatus {
+            upload_id: id.into(),
+            name: "pack.tar.zst".into(),
+            size: self.size,
+            sha256: self.sha256.clone(),
+            mime: String::new(),
+            chunk_size: CHUNK,
+            chunks: self.count(),
+            received: self.chunks.keys().copied().collect(),
+            state: if self.complete {
+                UploadState::Complete
+            } else {
+                UploadState::Receiving
+            },
+            path: None,
+            error: None,
+        }
+    }
+}
+
+type Shared = Arc<Mutex<Store>>;
+
+async fn stub() -> (Shared, String) {
+    use axum::body::Bytes;
+    use axum::extract::{Path as P, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post, put};
+    use axum::Json;
+    let store: Shared = Arc::default();
+    let app = axum::Router::new()
+        .route(
+            "/fleet/v1/moves/{id}/pack",
+            post(
+                |State(s): State<Shared>, P(id): P<String>, body: Bytes| async move {
+                    let req: crate::fleet::proto::UploadRequest =
+                        serde_json::from_slice(&body).unwrap();
+                    let mut s = s.lock().unwrap();
+                    if s.refuse_pack {
+                        return (StatusCode::CONFLICT, "no").into_response();
+                    }
+                    let uid = format!("u{:031}", s.uploads.len() + 1);
+                    let up = Up {
+                        move_id: id,
+                        size: req.size,
+                        sha256: req.sha256,
+                        chunks: BTreeMap::new(),
+                        complete: false,
+                    };
+                    let st = up.status(&uid);
+                    s.uploads.insert(uid, up);
+                    Json(st).into_response()
+                },
+            ),
+        )
+        .route(
+            "/fleet/v1/uploads/{id}/chunks/{i}",
+            put(
+                |State(s): State<Shared>, P((id, i)): P<(String, u32)>, body: Bytes| async move {
+                    let mut s = s.lock().unwrap();
+                    s.puts.push((id.clone(), i));
+                    if s.lose_first && i == 0 {
+                        s.lose_first = false;
+                        return StatusCode::NO_CONTENT;
+                    }
+                    s.uploads
+                        .get_mut(&id)
+                        .unwrap()
+                        .chunks
+                        .insert(i, body.to_vec());
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .route(
+            "/fleet/v1/uploads/{id}",
+            get(|State(s): State<Shared>, P(id): P<String>| async move {
+                let s = s.lock().unwrap();
+                Json(s.uploads[&id].status(&id))
+            }),
+        )
+        .route(
+            "/fleet/v1/moves/{m}/pack/{id}/finish",
+            post(
+                |State(s): State<Shared>, P((m, id)): P<(String, String)>| async move {
+                    use sha2::Digest;
+                    let mut s = s.lock().unwrap();
+                    let up = s.uploads.get_mut(&id).unwrap();
+                    assert_eq!(up.move_id, m);
+                    let hash = hex::encode(sha2::Sha256::digest(up.bytes()));
+                    up.complete = hash == up.sha256 && up.chunks.len() as u32 == up.count();
+                    Json(up.status(&id))
+                },
+            ),
+        )
+        .route(
+            "/fleet/v1/uploads/{id}/content",
+            get(
+                |State(s): State<Shared>, P(id): P<String>, h: HeaderMap| async move {
+                    let mut s = s.lock().unwrap();
+                    s.gets += 1;
+                    let bytes = s.uploads[&id].bytes();
+                    match h.get("range").and_then(|r| r.to_str().ok()) {
+                        Some(r) => {
+                            let from: usize = r
+                                .trim_start_matches("bytes=")
+                                .trim_end_matches('-')
+                                .parse()
+                                .unwrap();
+                            (StatusCode::PARTIAL_CONTENT, bytes[from..].to_vec()).into_response()
+                        }
+                        None => (StatusCode::OK, bytes).into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(store.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (store, format!("http://127.0.0.1:{port}"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = crate::fleet::git::command()
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn write(p: &Path, body: &str) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+/// One machine: its config folder, fake `claude` and agent folder.
+struct Machine {
+    fake: PathBuf,
+    cfg: PathBuf,
+    ctx: Arc<MoveCtx>,
+}
+
+impl Machine {
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.fake.join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('|').map(|(_, a)| a.to_owned()))
+            .filter(|a| !a.starts_with("agents") && !a.starts_with("--version"))
+            .collect()
+    }
+
+    fn rec(&self, id: &str) -> AgentMove {
+        self.ctx.moves.get(id).unwrap()
+    }
+
+    /// Wait for move `id`'s driver to end.
+    async fn settle(&self, id: &str) -> AgentMove {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while self.ctx.driving(id) {
+            assert!(std::time::Instant::now() < until, "the driver never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.rec(id)
+    }
+}
+
+struct World {
+    _tmp: tempfile::TempDir,
+    sid: String,
+    job: String,
+    /// The source's main checkout.
+    repo: PathBuf,
+    /// The session's folder on the source.
+    folder: PathBuf,
+    tgt_repo: PathBuf,
+    store: Shared,
+    src: Machine,
+    tgt: Machine,
+}
+
+fn timing(wind_down: Duration) -> Timing {
+    Timing {
+        wind_down,
+        poll: Duration::from_millis(50),
+        verify: Duration::from_millis(300),
+        verify_poll: Duration::from_millis(50),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn machine(
+    root: &Path,
+    name: &str,
+    link: &Link,
+    transcript: &Path,
+    repo: &Path,
+    repos: BTreeMap<String, String>,
+    wind_down: Duration,
+) -> Machine {
+    let fake = root.join(format!("{name}-fake"));
+    let cfg = root.join(format!("{name}-cfg"));
+    let state = root.join(format!("{name}-state"));
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(fake.join("claude.sh"), SCRIPT).unwrap();
+    let mut cli = ClaudeCli::new(vec![
+        "sh".into(),
+        fake.join("claude.sh").display().to_string(),
+    ]);
+    cli.config_dir = Some(cfg.clone());
+    for (k, v) in [
+        ("FAKE_DIR", fake.display().to_string()),
+        ("FAKE_CFG", cfg.display().to_string()),
+        ("FAKE_TRANSCRIPT", transcript.display().to_string()),
+        ("FAKE_REPO", repo.display().to_string()),
+    ] {
+        cli.env.insert(k.into(), v);
+    }
+    let moves = Arc::new(Moves::load(
+        &state,
+        Arc::new(super::super::update::Shared::default()),
+    ));
+    let mut ctx = MoveCtx::new(
+        moves,
+        link.clone(),
+        name.into(),
+        state,
+        root.join("home"),
+        root.join(format!("{name}-clones")),
+        Box::new(move || repos.clone()),
+        vec![MoveProfile {
+            id: "default".into(),
+            dir: cfg.clone(),
+            cli,
+        }],
+        Arc::new(Notify::new()),
+    );
+    ctx.timing = timing(wind_down);
+    Machine {
+        fake,
+        cfg,
+        ctx: Arc::new(ctx),
+    }
+}
+
+impl World {
+    /// A session (busy when `busy`) in a worktree Claude Code made (`in_worktree`) or in the
+    /// main checkout, with an unpushed commit, unstaged and untracked changes, ignored notes,
+    /// build output and a durable cron.
+    async fn new(in_worktree: bool, busy: bool, wind_down: Duration) -> World {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sid = format!("d71e00{n:02}-1111-4222-8333-444455556666");
+        let job = sid[..8].to_owned();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        let repo = root.join("laptop/app");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        write(&repo.join("README.md"), "hello\n");
+        write(
+            &repo.join(".gitignore"),
+            ".claude/worktrees/\nnotes/\ntarget/\n",
+        );
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "one"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["fetch", "-q", "origin"]);
+        let folder = if in_worktree {
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "worktree-feat",
+                    ".claude/worktrees/feat",
+                ],
+            );
+            repo.join(".claude/worktrees/feat")
+        } else {
+            repo.clone()
+        };
+        write(&folder.join("src/lib.rs"), "fn a() {}\n");
+        git(&folder, &["add", "-A"]);
+        git(&folder, &["commit", "-qm", "unpushed"]);
+        write(&folder.join("README.md"), "hello, moved\n");
+        write(&folder.join("new.txt"), "untracked\n");
+        write(&folder.join("notes/plan.md"), "the plan\n");
+        write(&folder.join("target/big.bin"), "build output\n");
+        write(
+            &folder.join(".claude/scheduled_tasks.json"),
+            &json!({"tasks": [
+                {"id": "c1", "cron": "0 9 * * *", "prompt": "standup", "createdBySessionId": sid, "recurring": true},
+                {"id": "c2", "cron": "0 10 * * *", "prompt": "other's", "createdBySessionId": "someone-else"}
+            ]})
+            .to_string(),
+        );
+
+        let tgt_repo = root.join("mini/app");
+        std::fs::create_dir_all(tgt_repo.parent().unwrap()).unwrap();
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                tgt_repo.to_str().unwrap(),
+            ],
+        );
+
+        let (store, url) = stub().await;
+        let link = Link::plain(&url, "t");
+        let src_cfg = root.join("laptop-cfg");
+        let transcript = src_cfg
+            .join("projects")
+            .join(conversation::slug(&folder))
+            .join(format!("{sid}.jsonl"));
+        let rows = [
+            json!({"type": "user", "uuid": "u1", "sessionId": sid, "cwd": folder, "message": {"role": "user", "content": "work on it"}}),
+            json!({"type": "assistant", "uuid": "a1", "sessionId": sid, "cwd": folder, "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Write", "input": {"file_path": folder.join("notes/written.md")}}
+            ]}}),
+        ];
+        write(
+            &transcript,
+            &rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        );
+        write(&folder.join("notes/written.md"), "the session wrote this\n");
+        let src = machine(
+            &root,
+            "laptop",
+            &link,
+            &transcript,
+            &repo,
+            BTreeMap::new(),
+            wind_down,
+        );
+        let tgt = machine(
+            &root,
+            "mini-1",
+            &link,
+            &transcript,
+            &tgt_repo,
+            BTreeMap::from([("app".to_owned(), tgt_repo.display().to_string())]),
+            wind_down,
+        );
+        write(
+            &src_cfg.join("jobs").join(&job).join("state.json"),
+            &json!({"sessionId": sid, "name": "feat work", "state": "working", "cwd": folder, "linkScanPath": transcript}).to_string(),
+        );
+        let row = |state: &str, status: Option<&str>| {
+            let mut r = json!({"id": job, "sessionId": sid, "name": "feat work", "cwd": folder, "kind": "background", "state": state});
+            if let Some(s) = status {
+                r["pid"] = json!(4242);
+                r["status"] = json!(s);
+            }
+            json!([r]).to_string()
+        };
+        let f = &src.fake;
+        std::fs::write(
+            f.join("agents.json"),
+            if busy {
+                row("working", Some("busy"))
+            } else {
+                row("done", Some("idle"))
+            },
+        )
+        .unwrap();
+        std::fs::write(f.join("agents-idle.json"), row("done", Some("idle"))).unwrap();
+        std::fs::write(f.join("agents-stopped.json"), row("done", None)).unwrap();
+        std::fs::write(tgt.fake.join("agents.json"), "[]").unwrap();
+        World {
+            _tmp: tmp,
+            sid,
+            job,
+            repo,
+            folder,
+            tgt_repo,
+            store,
+            src,
+            tgt,
+        }
+    }
+
+    fn move_id(&self) -> String {
+        format!("m{}aa", &self.sid[..8]).replace('-', "")
+    }
+
+    /// The session answers the wind-down message with a handover.
+    fn will_answer(&self, text: &str) {
+        let row = json!({"type": "assistant", "uuid": "a2", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}});
+        std::fs::write(self.src.fake.join("answer"), format!("{row}\n")).unwrap();
+    }
+
+    fn start(&self, force: bool) {
+        source::start(
+            &self.src.ctx,
+            "default",
+            StartCmd {
+                move_id: self.move_id(),
+                session_id: self.sid.clone(),
+                to: "mini-1".into(),
+                force,
+            },
+        )
+        .unwrap();
+    }
+
+    /// Move the session as far as the upload.
+    async fn uploaded(&self) -> AgentMove {
+        self.start(true);
+        let rec = self.src.settle(&self.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+        rec
+    }
+
+    fn unpack_cmd(&self, pack: PackRef) -> UnpackCmd {
+        UnpackCmd {
+            move_id: self.move_id(),
+            session_id: self.sid.clone(),
+            from: "laptop".into(),
+            pack,
+            name: "feat work".into(),
+            model: Some("opus".into()),
+            profile: None,
+            repo: Some("app".into()),
+            clone: None,
+        }
+    }
+
+    /// Move the session as far as the target having it ready.
+    async fn prepared(&self) -> AgentMove {
+        let up = self.uploaded().await;
+        target::unpack(&self.tgt.ctx, self.unpack_cmd(up.pack.unwrap())).unwrap();
+        let rec = self.tgt.settle(&self.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+        rec
+    }
+}
+
+fn index_of(calls: &[String], prefix: &str) -> usize {
+    calls
+        .iter()
+        .position(|c| c.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no {prefix} in {calls:?}"))
+}
+
+#[tokio::test]
+async fn source_winds_down_then_stops_and_uploads() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.store.lock().unwrap().lose_first = true;
+    w.will_answer("Handover: dev server on :3000");
+    w.start(false);
+    let id = w.move_id();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    assert_eq!(
+        rec.handover.as_deref(),
+        Some("Handover: dev server on :3000")
+    );
+    assert!(rec.was_running);
+    assert_eq!(rec.job_id.as_deref(), Some(w.job.as_str()));
+    assert_eq!(rec.cron_ids, ["c1"]);
+    assert!(rec.skipped.iter().all(|s| !s.path.starts_with("notes")));
+    // The wind-down message went first (its restart delivered it), then the stop.
+    let calls = w.src.calls();
+    assert!(
+        index_of(&calls, "respawn") < index_of(&calls, "stop"),
+        "{calls:?}"
+    );
+    let job_state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    assert!(job_state.contains("about to move to another machine"));
+    // The pack is with the server whole, sent in chunks (the lost one again).
+    let pack = rec.pack.clone().unwrap();
+    {
+        let s = w.store.lock().unwrap();
+        let up = &s.uploads[&pack.upload_id];
+        assert!(up.complete);
+        assert_eq!(up.size, pack.size);
+        assert!(up.count() > 1);
+        assert_eq!(s.puts.len() as u32, up.count() + 1);
+    }
+    assert!(!w.src.ctx.file(&id, "pack").exists());
+    // Still marked, and replies are refused now that it is stopped.
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    assert!(lock::refuse_reply_if_stopped(&[&w.sid]).is_err());
+    // A late start of the same move is only reported again.
+    w.start(false);
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Uploaded);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn wind_down_timeout_fails_and_unlocks() {
+    let w = World::new(true, true, Duration::from_millis(400)).await;
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let err = rec.error.unwrap();
+    assert!(err.contains("did not wind down"), "{err}");
+    assert!(err.contains("left as it was"), "{err}");
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));
+    assert_eq!(lock::moving_to(&w.sid), None);
+    // An ended move is not started again.
+    assert!(source::start(
+        &w.src.ctx,
+        "default",
+        StartCmd {
+            move_id: w.move_id(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            force: false,
+        },
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn force_skips_wind_down() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    let rec = w.uploaded().await;
+    assert_eq!(rec.handover, None);
+    let calls = w.src.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("respawn")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.starts_with("stop")), "{calls:?}");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn source_failure_after_stop_respawns() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.store.lock().unwrap().refuse_pack = true;
+    w.start(true);
+    let id = w.move_id();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let err = rec.error.clone().unwrap();
+    assert!(err.starts_with("uploading failed"), "{err}");
+    assert!(err.contains("runs again here"), "{err}");
+    assert!(rec.respawned);
+    let calls = w.src.calls();
+    assert!(
+        index_of(&calls, "stop") < index_of(&calls, "respawn"),
+        "{calls:?}"
+    );
+    assert_eq!(lock::moving_to(&w.sid), None);
+    // The move's WIP ref and pack are gone; the work tree is as it was.
+    let moving = git(&w.repo, &["for-each-ref", "refs/pooltime/moving/"]);
+    assert_eq!(moving, "");
+    assert!(!w.src.ctx.file(&id, "pack").exists());
+    assert_eq!(
+        std::fs::read_to_string(w.folder.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+}
+
+#[tokio::test]
+async fn redelivered_unpack_does_not_redo_steps() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    let wt = rec.workdir.clone().unwrap();
+    assert_eq!(
+        wt,
+        w.tgt_repo
+            .join(".claude/worktrees")
+            .join(format!("moved-{}", w.job))
+    );
+    // The code, unstaged, on the session's branch; the ignored notes, not the build output.
+    assert_eq!(rec.ref_name.as_deref(), Some("worktree-feat"));
+    assert!(rec.created_branch);
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert!(wt.join("src/lib.rs").is_file());
+    assert_eq!(git(&wt, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("notes/plan.md")).unwrap(),
+        "the plan\n"
+    );
+    assert!(wt.join("notes/written.md").is_file());
+    assert!(!wt.join("target/big.bin").exists());
+    // The conversation under the new folder's slug, the durable cron, the folder trusted.
+    let transcript = w
+        .tgt
+        .cfg
+        .join("projects")
+        .join(conversation::slug(&wt))
+        .join(format!("{}.jsonl", w.sid));
+    assert!(transcript.is_file());
+    assert!(rec
+        .installed
+        .iter()
+        .any(|p| w.tgt.cfg.join(p) == transcript));
+    let tasks = std::fs::read_to_string(wt.join(".claude/scheduled_tasks.json")).unwrap();
+    assert!(
+        tasks.contains("\"c1\"") && tasks.contains(wt.to_str().unwrap()),
+        "{tasks}"
+    );
+    let trusted = std::fs::read_to_string(w.tgt.cfg.join(".claude.json")).unwrap();
+    assert!(trusted.contains(wt.to_str().unwrap()), "{trusted}");
+    // Nothing started.
+    assert!(w.tgt.calls().is_empty(), "{:?}", w.tgt.calls());
+    assert!(!rec.started_job);
+
+    let gets = w.store.lock().unwrap().gets;
+    target::unpack(
+        &w.tgt.ctx,
+        w.unpack_cmd(rec.pack.clone().unwrap_or_default()),
+    )
+    .unwrap();
+    let again = w.tgt.settle(&id).await;
+    assert_eq!(again.step, MoveStep::Prepared);
+    assert_eq!(again.workdir, rec.workdir);
+    assert_eq!(w.store.lock().unwrap().gets, gets);
+    assert!(!w
+        .tgt_repo
+        .join(".claude/worktrees")
+        .join(format!("moved-{}-2", w.job))
+        .exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn go_removes_stale_job_record_first() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // Another branch with unpushed commits: it stays, and both sides say so.
+    git(&w.folder, &["branch", "stacked"]);
+    // Started with an effort: the resume keeps it.
+    let state = w.src.cfg.join("jobs").join(&w.job).join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    v["respawnFlags"] = json!(["--model", "opus[1m]", "--effort", "high"]);
+    std::fs::write(&state, v.to_string()).unwrap();
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    let src = w.src.rec(&id);
+    assert_eq!(
+        src.detail.as_deref(),
+        Some("other branches with unpushed commits stay on this machine, not moved: stacked")
+    );
+    write(
+        &w.tgt.cfg.join("jobs").join(&w.job).join("state.json"),
+        &json!({"sessionId": w.sid, "cwd": "/Users/me/old"}).to_string(),
+    );
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let done = w.tgt.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+    assert!(done.started_job);
+    assert!(done.finished());
+    let calls = w.tgt.calls();
+    let rm = index_of(&calls, &format!("rm {}", w.job));
+    let resume = index_of(&calls, &format!("--bg --resume {}", w.sid));
+    assert!(rm < resume, "{calls:?}");
+    let wt = rec.workdir.unwrap();
+    let line = &calls[resume];
+    assert!(
+        line.contains("--name=feat work")
+            && line.contains("--model=opus")
+            && line.contains("--effort=high"),
+        "{line}"
+    );
+    assert!(
+        line.contains("This session moved from laptop to mini-1"),
+        "{line}"
+    );
+    assert!(line.contains("Branch `worktree-feat`"), "{line}");
+    assert!(
+        line.contains("Other local branches with unpushed commits stayed on laptop: `stacked`."),
+        "{line}"
+    );
+    assert!(line.contains("`0 9 * * *` standup (durable)"), "{line}");
+    // It runs in the new worktree.
+    let log = std::fs::read_to_string(w.tgt.fake.join("calls.log")).unwrap();
+    assert!(
+        log.contains(&format!("{}|--bg --resume", wt.display())),
+        "{log}"
+    );
+    // Again: reported, never started twice.
+    target::go(&w.tgt.ctx, &id).unwrap();
+    w.tgt.settle(&id).await;
+    let resumes = w
+        .tgt
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("--bg"))
+        .count();
+    assert_eq!(resumes, 1);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn go_detects_copy_started() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let id = w.move_id();
+    let mut cli = w.tgt.ctx.profiles[0].cli.clone();
+    cli.env.insert("FAKE_JOB".into(), "c0pyc0py".into());
+    // The same machine with a `claude` that starts copies.
+    let ctx = Arc::new(MoveCtx {
+        profiles: vec![MoveProfile {
+            id: "default".into(),
+            dir: w.tgt.cfg.clone(),
+            cli,
+        }],
+        ..clone_ctx(&w.tgt.ctx)
+    });
+    target::go(&ctx, &id).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while ctx.driving(&id) && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec = ctx.moves.get(&id).unwrap();
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(!rec.started_job);
+    let err = rec.error.unwrap();
+    assert!(err.contains("Claude Code started a copy"), "{err}");
+    let calls = w.tgt.calls();
+    assert!(calls.iter().any(|c| c == "stop c0pyc0py"), "{calls:?}");
+    assert!(calls.iter().any(|c| c == "rm c0pyc0py"), "{calls:?}");
+    // The server tries again: a failed start can be started again.
+    target::go(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+    lock::clear_moving(&w.sid);
+}
+
+/// A second context over the same machine (its records, server and folders).
+fn clone_ctx(c: &MoveCtx) -> MoveCtx {
+    let mut n = MoveCtx::new(
+        c.moves.clone(),
+        c.link.clone(),
+        c.machine.clone(),
+        c.state_dir.clone(),
+        c.home.clone(),
+        c.clone_root.clone(),
+        Box::new(BTreeMap::new),
+        c.profiles.clone(),
+        c.nudge.clone(),
+    );
+    n.timing = c.timing;
+    n
+}
+
+#[tokio::test]
+async fn go_flags_schedule_not_restored() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let id = w.move_id();
+    // The source had a live session cron.
+    let mpath = w.tgt.ctx.file(&id, "manifest.json");
+    let mut m: pack::Manifest = serde_json::from_slice(&std::fs::read(&mpath).unwrap()).unwrap();
+    m.session_crons = vec![crate::fleet::claude::activity::LiveCron {
+        id: Some("8570e969".into()),
+        cron: "*/5 * * * *".into(),
+        prompt: "check CI".into(),
+        recurring: true,
+        durable: false,
+    }];
+    std::fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running);
+    assert_eq!(rec.detail.as_deref(), Some(target::NOT_RESTORED));
+    assert!(rec.started_job);
+    lock::clear_moving(&w.sid);
+
+    // Armed by the resume itself: nothing flagged.
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let id = w.move_id();
+    let mpath = w.tgt.ctx.file(&id, "manifest.json");
+    std::fs::write(&mpath, serde_json::to_vec(&m_for(&mpath, &m)).unwrap()).unwrap();
+    let mut cli = w.tgt.ctx.profiles[0].cli.clone();
+    cli.env.insert("FAKE_CRON".into(), "1".into());
+    let ctx = Arc::new(MoveCtx {
+        profiles: vec![MoveProfile {
+            id: "default".into(),
+            dir: w.tgt.cfg.clone(),
+            cli,
+        }],
+        ..clone_ctx(&w.tgt.ctx)
+    });
+    target::go(&ctx, &id).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while ctx.driving(&id) && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec = ctx.moves.get(&id).unwrap();
+    assert_eq!(rec.step, MoveStep::Running);
+    assert_eq!(rec.detail, None);
+    lock::clear_moving(&w.sid);
+}
+
+/// `m`'s crons in the manifest at `path` (another move's).
+fn m_for(path: &Path, m: &pack::Manifest) -> pack::Manifest {
+    let mut own: pack::Manifest = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    own.session_crons = m.session_crons.clone();
+    own
+}
+
+#[tokio::test]
+async fn target_abort_after_start_refused() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    w.tgt.settle(&id).await;
+    let err = abort(&w.tgt.ctx, &id).unwrap_err().to_string();
+    assert!(
+        err.contains("already started (or is starting) on mini-1"),
+        "{err}"
+    );
+    let after = w.tgt.settle(&id).await;
+    assert_eq!(after.step, MoveStep::Running);
+    assert!(after.error.unwrap().contains("already started"));
+    assert!(rec.workdir.unwrap().is_dir());
+    lock::clear_moving(&w.sid);
+
+    // Before the start, an abort undoes everything the unpack made.
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    abort(&w.tgt.ctx, &id).unwrap();
+    let after = w.tgt.settle(&id).await;
+    assert_eq!(after.step, MoveStep::Aborted);
+    let wt = rec.workdir.unwrap();
+    assert!(!wt.exists());
+    assert_eq!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    assert_eq!(git(&w.tgt_repo, &["branch", "--list", "worktree-feat"]), "");
+    assert!(rec.installed.iter().all(|p| !w.tgt.cfg.join(p).exists()));
+    // And a late unpack is refused.
+    assert!(target::unpack(&w.tgt.ctx, w.unpack_cmd(PackRef::default())).is_err());
+    // The source runs it again.
+    abort(&w.src.ctx, &id).unwrap();
+    let src = w.src.settle(&id).await;
+    assert_eq!(src.step, MoveStep::Aborted);
+    assert!(src.respawned);
+    assert_eq!(lock::moving_to(&w.sid), None);
+    assert_eq!(git(&w.repo, &["for-each-ref", "refs/pooltime/moving/"]), "");
+}
+
+#[tokio::test]
+async fn finish_keeps_owner_checkout_and_removes_claude_worktree() {
+    for in_worktree in [true, false] {
+        let w = World::new(in_worktree, false, Duration::from_secs(20)).await;
+        w.uploaded().await;
+        let id = w.move_id();
+        source::finish(&w.src.ctx, &id).unwrap();
+        let rec = w.src.settle(&id).await;
+        assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+        assert_eq!(lock::moving_to(&w.sid), None);
+        // The work is kept in a moved ref; the moving ref is gone.
+        let kept = rec.ref_name.clone().unwrap();
+        assert!(
+            kept.starts_with(&format!("refs/pooltime/moved/{}/", w.sid)),
+            "{kept}"
+        );
+        let code = rec.code.clone().unwrap();
+        assert_eq!(git(&w.repo, &["rev-parse", &kept]), code.wip.unwrap());
+        assert_eq!(git(&w.repo, &["for-each-ref", "refs/pooltime/moving/"]), "");
+        assert!(w.src.calls().iter().any(|c| *c == format!("rm {}", w.job)));
+        if in_worktree {
+            assert!(!w.folder.exists(), "{:?}", rec.detail);
+            assert_eq!(rec.detail, None);
+        } else {
+            assert!(w.folder.is_dir());
+            assert_eq!(
+                std::fs::read_to_string(w.folder.join("README.md")).unwrap(),
+                "hello, moved\n"
+            );
+            assert!(w.folder.join("new.txt").is_file());
+            // Not a worktree Claude Code made: the job goes, the owner's checkout stays.
+            assert_eq!(rec.detail, None);
+            // The moved durable cron left the source's file; the other's stays.
+            let tasks =
+                std::fs::read_to_string(w.folder.join(".claude/scheduled_tasks.json")).unwrap();
+            assert!(
+                !tasks.contains("\"c1\"") && tasks.contains("\"c2\""),
+                "{tasks}"
+            );
+        }
+        // Finishing again only reports.
+        source::finish(&w.src.ctx, &id).unwrap();
+        assert_eq!(w.src.settle(&id).await.step, MoveStep::Done);
+    }
+}
+
+#[tokio::test]
+async fn finish_passes_discard_unpushed_after_ref_saved() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    std::fs::write(w.src.fake.join("refuse-rm"), "").unwrap();
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    let calls = w.src.calls();
+    let first = index_of(&calls, &format!("rm {}", w.job));
+    let second = index_of(&calls, &format!("rm {} --discard-unpushed 7f3a9c", w.job));
+    assert!(first < second, "{calls:?}");
+    let at_rm = std::fs::read_to_string(w.src.fake.join("refs-at-rm")).unwrap();
+    assert_eq!(at_rm.trim(), rec.ref_name.unwrap());
+}
+
+/// A context over `m`'s machine whose `claude` has `env` set too.
+fn with_env(m: &Machine, env: &[(&str, &str)]) -> Arc<MoveCtx> {
+    let mut cli = m.ctx.profiles[0].cli.clone();
+    for (k, v) in env {
+        cli.env.insert((*k).into(), (*v).into());
+    }
+    Arc::new(MoveCtx {
+        profiles: vec![MoveProfile {
+            id: "default".into(),
+            dir: m.cfg.clone(),
+            cli,
+        }],
+        ..clone_ctx(&m.ctx)
+    })
+}
+
+async fn settle_ctx(ctx: &MoveCtx, id: &str) -> AgentMove {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while ctx.driving(id) {
+        assert!(std::time::Instant::now() < until, "the driver never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ctx.moves.get(id).unwrap()
+}
+
+#[tokio::test]
+async fn failed_cleanup_keeps_the_marker_and_finishes_when_sent_again() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    std::fs::write(w.src.fake.join("fail-rm"), "").unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::CleaningUp);
+    assert!(rec.error.unwrap().contains("tried again"));
+    let p = w.src.ctx.moves.progress();
+    let p = p.iter().find(|p| p.move_id == id).unwrap();
+    assert_eq!(p.step, MoveStep::CleaningUp);
+    assert!(p.error.as_deref().unwrap().contains("tried again"));
+    assert!(p.detail.as_deref().unwrap().contains("tried again"));
+    // Still marked: no reply, stop or removal starts the stopped job again.
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    assert!(lock::refuse_reply_if_stopped(&[&w.sid]).is_err());
+    assert!(w.src.ctx.profiles[0]
+        .cli
+        .stop_session(&w.sid)
+        .await
+        .is_err());
+    // An abort can't take it back after the commit.
+    assert!(abort(&w.src.ctx, &id).is_err());
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("respawn")));
+    // The server sends the finish again.
+    std::fs::remove_file(w.src.fake.join("fail-rm")).unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert!(!w.folder.exists());
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+#[tokio::test]
+async fn a_worktree_changed_after_the_move_keeps_its_job() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    write(&w.folder.join("later.txt"), "after the move\n");
+    git(&w.folder, &["add", "later.txt"]);
+    git(&w.folder, &["commit", "-qm", "after the move"]);
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::CleaningUp);
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.contains("worktree changed after the move") && detail.contains("by hand"),
+        "{detail}"
+    );
+    // The report the server reads carries the note and the error.
+    let p = w
+        .src
+        .ctx
+        .moves
+        .progress()
+        .into_iter()
+        .find(|p| p.move_id == id)
+        .unwrap();
+    assert_eq!(p.step, MoveStep::CleaningUp);
+    assert_eq!(p.detail.as_deref(), Some(detail.as_str()));
+    assert_eq!(p.error.as_deref(), Some(detail.as_str()));
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
+    assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
+    assert!(w.folder.join("later.txt").is_file());
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    // The moved work is kept all the same.
+    assert!(rec.ref_name.unwrap().starts_with("refs/pooltime/moved/"));
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn go_after_a_restart_mid_resume_never_starts_twice() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    let wt = rec.workdir.clone().unwrap();
+    // The resume ran, then the agent stopped before it kept `started_job`.
+    let mut r = rec.clone();
+    r.step = MoveStep::Resuming;
+    r.resume_attempted = true;
+    w.tgt.ctx.moves.put(&r).unwrap();
+    write(
+        &w.tgt.cfg.join("jobs").join(&w.job).join("state.json"),
+        &json!({"sessionId": w.sid, "cwd": wt}).to_string(),
+    );
+    // Not undone meanwhile: it may be running.
+    let err = abort(&w.tgt.ctx, &id).unwrap_err().to_string();
+    assert!(err.contains("or is starting"), "{err}");
+    assert!(wt.is_dir());
+    // The agent's start carries on: the job is the session, running.
+    resume(&w.tgt.ctx);
+    let done = w.tgt.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+    assert!(done.started_job);
+    let calls = w.tgt.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("rm") || c.starts_with("--bg")),
+        "{calls:?}"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn go_counts_a_started_job_when_the_resume_errs() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let id = w.move_id();
+    let ctx = with_env(&w.tgt, &[("FAKE_BG_FAIL", "1")]);
+    target::go(&ctx, &id).unwrap();
+    let rec = settle_ctx(&ctx, &id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    assert!(rec.started_job && rec.resume_attempted);
+    // Sent again: no removal of the running job, no second start.
+    target::go(&w.tgt.ctx, &id).unwrap();
+    w.tgt.settle(&id).await;
+    let calls = w.tgt.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("rm")), "{calls:?}");
+    assert_eq!(calls.iter().filter(|c| c.starts_with("--bg")).count(), 1);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn skipped_ignored_files_survive_source_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // A recording too big to carry, a file a `-` rule leaves, and build output.
+    std::fs::write(w.folder.join("notes/recording.bin"), vec![7u8; 6 << 20]).unwrap();
+    write(&w.folder.join("notes/private/secret.md"), "mine\n");
+    write(&w.folder.join(".pooltime/move"), "-notes/private/\n");
+    let rec = w.uploaded().await;
+    assert!(
+        rec.skipped.iter().any(|s| s.path == "notes/recording.bin"),
+        "{:?}",
+        rec.skipped
+    );
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert!(!w.folder.exists());
+    let left = w.src.ctx.file(&id, "left");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&left), 0o700);
+    assert_eq!(mode(&left.join("notes")), 0o700);
+    let kept = left.join("notes/recording.bin");
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), 6 << 20);
+    assert_eq!(mode(&kept), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(left.join("notes/private/secret.md")).unwrap(),
+        "mine\n"
+    );
+    // What went with the pack, and build output, are not kept.
+    assert!(!left.join("notes/plan.md").exists());
+    assert!(!left.join("target").exists());
+    assert_eq!(rec.left_files, 2);
+    let detail = rec.detail.unwrap();
+    assert_eq!(
+        detail,
+        format!(
+            "2 ignored files not carried were kept in {}",
+            left.display()
+        )
+    );
+    assert!(!w.src.ctx.file(&id, "carried").exists());
+}
+
+#[tokio::test]
+async fn old_source_cleanup_never_touches_the_session_that_came_back() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    // The session moved back here with a newer move (an older server let it) and runs here.
+    let mut back = AgentMove::new("mbackbackbackback1", &w.sid, MoveSide::Target, "mini-1");
+    back.step = MoveStep::Resuming;
+    back.resume_attempted = true;
+    w.src.ctx.moves.put(&back).unwrap();
+    // It is not marked as moving away any more.
+    assert_eq!(lock::moving_to(&w.sid), None);
+    assert!(w.src.ctx.moves.came_back(&id));
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert_eq!(rec.detail.as_deref(), Some(source::CAME_BACK));
+    let calls = w.src.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("rm")), "{calls:?}");
+    assert!(w.folder.is_dir());
+    assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+#[tokio::test]
+async fn restart_mid_apply_redoes_it() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    // The agent stopped while the worktree was made: it is there, without the work.
+    let wt = w
+        .tgt_repo
+        .join(".claude/worktrees")
+        .join(format!("moved-{}", w.job));
+    let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    git(
+        &w.tgt_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worktree-feat",
+            wt.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let mut rec = AgentMove::new(&id, &w.sid, MoveSide::Target, "laptop");
+    rec.step = MoveStep::Unpacking;
+    rec.job_id = Some(w.job.clone());
+    rec.workdir = Some(wt.clone());
+    rec.branches_before = vec!["main".into()];
+    w.tgt.ctx.moves.put(&rec).unwrap();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.unwrap())).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert!(rec.applied);
+    assert_eq!(rec.workdir.as_deref(), Some(wt.as_path()));
+    // Made again whole: the work is there, on the session's branch, made by the move.
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert!(wt.join("src/lib.rs").is_file());
+    assert_eq!(rec.ref_name.as_deref(), Some("worktree-feat"));
+    assert!(rec.created_branch);
+    assert!(rec.branches_before.is_empty());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn mid_rebase_is_refused_before_anything_stops() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    let rebase = git(
+        &w.folder,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "rebase-merge",
+        ],
+    );
+    std::fs::create_dir_all(&rebase).unwrap();
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let err = rec.error.unwrap();
+    assert!(err.contains("in the middle of a rebase"), "{err}");
+    assert!(err.contains("left as it was"), "{err}");
+    // Not told to wind down, not stopped, not marked.
+    let calls = w.src.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("respawn") || c.starts_with("stop")),
+        "{calls:?}"
+    );
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+#[tokio::test]
+async fn go_after_a_resume_counts_a_job_without_its_folder_yet() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    // The resume ran and made the job; Claude Code had not written its state yet.
+    let mut r = rec.clone();
+    r.step = MoveStep::Resuming;
+    r.resume_attempted = true;
+    w.tgt.ctx.moves.put(&r).unwrap();
+    std::fs::create_dir_all(w.tgt.cfg.join("jobs").join(&w.job)).unwrap();
+    resume(&w.tgt.ctx);
+    let done = w.tgt.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+    let calls = w.tgt.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("rm") || c.starts_with("--bg")),
+        "{calls:?}"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn nested_checkout_keeps_the_worktree() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // An ignored clone inside the session's worktree, with work of its own.
+    let inner = w.folder.join("notes/lib");
+    std::fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    write(&inner.join("wip.txt"), "not pushed anywhere\n");
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::CleaningUp);
+    assert_eq!(
+        rec.detail.as_deref(),
+        Some("the session's worktree holds another checkout (1); remove it by hand")
+    );
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
+    assert!(inner.join("wip.txt").is_file());
+    lock::clear_moving(&w.sid);
+}

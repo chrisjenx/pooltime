@@ -853,6 +853,74 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
     );
 }
 
+/// A move ended: "Moved to <machine>" once the target runs the session, else "Move failed".
+/// Through the same sender as every push (its backoff, not its per-event limits: moves are
+/// rare and asked for). The body is the session's name (when `include_names`), never its text.
+pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
+    use crate::fleet::proto::MoveStep;
+    let Some(sender) = state.push.sender.as_ref() else {
+        return;
+    };
+    let ok = matches!(
+        rec.state,
+        MoveStep::Running | MoveStep::CleaningUp | MoveStep::Done
+    );
+    let name = if state.push.cfg.include_names && !rec.name.trim().is_empty() {
+        let mut n: String = rec.name.chars().take(NAME_MAX).collect();
+        if rec.name.chars().count() > NAME_MAX {
+            n.pop();
+            n.push('…');
+        }
+        n
+    } else {
+        "A session".to_owned()
+    };
+    let notice = if ok {
+        Notice {
+            title: format!("Moved to {}", rec.to),
+            body: name,
+            event: "moved".into(),
+            category: Category::Finished,
+            session: Some(rec.session_id.clone()),
+        }
+    } else {
+        Notice {
+            title: "Move failed".into(),
+            body: format!("{name} stays on {}", rec.from),
+            event: "move_failed".into(),
+            category: Category::System,
+            session: Some(rec.session_id.clone()),
+        }
+    };
+    let devices = match state.auth.push_tokens(None) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return;
+        }
+    };
+    let mut sender = sender.lock().await;
+    let mut tally = Tally::default();
+    for device in devices.iter().filter(|d| d.wants(notice.category)) {
+        if sender.dispatcher.backing_off() {
+            tally.skipped += 1;
+            continue;
+        }
+        let o = sender.dispatcher.send(&state.auth, &notice, device).await;
+        if o == Outcome::Unregistered {
+            sender.limiter.forget(&device.token);
+        }
+        count(&mut tally, &o);
+    }
+    tracing::info!(
+        sent = tally.sent,
+        dropped = tally.dropped,
+        failed = tally.failed,
+        skipped = tally.skipped,
+        "fleet push: move"
+    );
+}
+
 /// Send the reminders that are due for `waits` (each with its reminder transition).
 async fn remind(
     auth: &FleetAuth,

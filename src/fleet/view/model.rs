@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::proto::{
-    ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, PrInfo, SessionInfo,
-    SessionState, SessionStatus, Snapshot,
+    ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, MoveStep, Moving,
+    PrInfo, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
 
 const NAME_WORDS: usize = 5;
@@ -434,6 +434,82 @@ pub fn summary(s: &FleetSession) -> String {
         Some(why) if text.is_empty() => why,
         Some(why) => format!("{why} · {text}"),
         None => text,
+    }
+}
+
+/// Where a session's move stands, for what ctrl+g offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovePhase {
+    /// Under way and not committed: it can be aborted.
+    Abortable,
+    Aborting,
+    /// The target owns the session now; it is still starting it there.
+    Committed,
+    /// Ended, or the target runs it: a new move may start.
+    Over,
+}
+
+pub fn move_phase(step: MoveStep) -> MovePhase {
+    match step {
+        MoveStep::Committed | MoveStep::Resuming => MovePhase::Committed,
+        MoveStep::Aborting => MovePhase::Aborting,
+        MoveStep::Running
+        | MoveStep::CleaningUp
+        | MoveStep::Done
+        | MoveStep::Aborted
+        | MoveStep::Failed => MovePhase::Over,
+        // A newer server's step: the server refuses an abort that no longer applies.
+        _ => MovePhase::Abortable,
+    }
+}
+
+/// A move step for people: `winding down`, `packing`.
+pub fn step_words(step: MoveStep) -> String {
+    serde_json::to_value(step)
+        .ok()
+        .and_then(|v| v.as_str().map(|w| w.replace('_', " ")))
+        .unwrap_or_default()
+}
+
+/// How a session row's move note looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveTone {
+    /// Under way, nothing to say.
+    Busy,
+    /// A detail: progress worth a look, or a warning (`schedule not restored`).
+    Warning,
+    Error,
+    /// Over, nothing to say.
+    Quiet,
+}
+
+/// What a session's row says of its move: `moving → mini-1 · packing`, `move failed: <error>`,
+/// `moved from laptop · schedule not restored`.
+pub fn move_note(m: &Moving) -> (String, MoveTone) {
+    let landed = matches!(
+        m.step,
+        MoveStep::Running | MoveStep::CleaningUp | MoveStep::Done
+    );
+    let ended = matches!(m.step, MoveStep::Aborted | MoveStep::Failed);
+    let head = if landed {
+        format!("moved from {}", m.from)
+    } else if ended {
+        "move aborted".to_owned()
+    } else {
+        format!("moving → {} · {}", m.to, step_words(m.step))
+    };
+    if let Some(e) = &m.error {
+        let text = if landed || move_phase(m.step) == MovePhase::Committed {
+            format!("{head} · {e}")
+        } else {
+            format!("move failed: {e}")
+        };
+        return (text, MoveTone::Error);
+    }
+    match &m.detail {
+        Some(d) => (format!("{head} · {d}"), MoveTone::Warning),
+        None if landed || ended => (head, MoveTone::Quiet),
+        None => (head, MoveTone::Busy),
     }
 }
 

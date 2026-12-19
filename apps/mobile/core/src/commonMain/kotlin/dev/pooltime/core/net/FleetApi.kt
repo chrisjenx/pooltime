@@ -6,6 +6,9 @@ import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.proto.JoinResponse
+import dev.pooltime.core.proto.MoveRecord
+import dev.pooltime.core.proto.MoveRequest
+import dev.pooltime.core.proto.MoveStarted
 import dev.pooltime.core.proto.PROTOCOL_VERSION
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.RewindOutcome
@@ -287,6 +290,35 @@ class FleetApi(
             timeoutMs = if (req.dryRun) COMMAND_TIMEOUT else REWIND_TIMEOUT,
         )
         return out.result.rewind ?: throw ApiError.Server(200, "${out.machine}: the agent sent no rewind result")
+    }
+
+    /**
+     * Move the session to another machine ([to]: a machine's name, `@remote` or `@local`). The server
+     * answers at once with the move's id; the move itself shows in the session's `moving`. A refusal
+     * (offline, already there, can't take it) is an [ApiError.Server] saying why.
+     */
+    suspend fun move(sessionId: String, to: String, force: Boolean = false): MoveStarted {
+        require(to.isNotBlank()) { "a move needs a machine to go to" }
+        return moveCall(sessionId, MoveRequest(to.trim(), force))
+    }
+
+    private suspend fun moveCall(sessionId: String, req: MoveRequest): MoveStarted = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/sessions/${seg(sessionId)}/move")
+            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(FleetJson.encodeToString(MoveRequest.serializer(), req))
+        }
+        decode(checked(resp).bodyAsText(), MoveStarted.serializer())
+    }
+
+    /** Give the move up while it can be (the session stays where it was); refused once committed. */
+    suspend fun abortMove(moveId: String): MoveRecord = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/moves/${seg(moveId)}/abort")
+            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+        }
+        decode(checked(resp).bodyAsText(), MoveRecord.serializer())
     }
 
     /** A command the server hands to an agent; a failed agent result becomes an [ApiError.Server]. */

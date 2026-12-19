@@ -375,3 +375,44 @@ async fn a_server_without_uploads_says_so() {
     let (code, out) = create(&f, &v, "mini-s0", create_body("a", &data(5))).await;
     assert_eq!(code, 404, "{out}");
 }
+
+#[tokio::test]
+async fn a_machine_uploads_a_move_pack_for_its_target() {
+    let (f, mini, v) = fleet(1 << 30, Duration::from_secs(20)).await;
+    let laptop = f.join(Role::Machine, "laptop").await;
+    let other = f.join(Role::Machine, "mini2").await;
+    let pack = data(CHUNK + 100);
+    let req = serde_json::from_value(create_body("pack.tar.zst", &pack)).unwrap();
+    let up = f.auth.uploads.as_ref().unwrap();
+    let id = up
+        .create_pack(
+            "machine:laptop",
+            "mv1",
+            "mini",
+            &req,
+            std::time::Instant::now(),
+        )
+        .unwrap()
+        .upload_id;
+    // Only the source machine sends chunks or asks how far it got.
+    assert_eq!(put(&f, &v, &id, 0, &pack[..CHUNK]).await, 403);
+    assert_eq!(put(&f, &mini, &id, 0, &pack[..CHUNK]).await, 403);
+    assert_eq!(put(&f, &laptop, &id, 0, &pack[..CHUNK]).await, 204);
+    assert_eq!(status(&f, &v, &id).await.0, 403);
+    let (code, st) = status(&f, &laptop, &id).await;
+    assert_eq!(code, 200, "{st}");
+    let st: UploadStatus = serde_json::from_value(st).unwrap();
+    assert_eq!((st.chunks, st.received), (2, vec![0]));
+    assert_eq!(content(&f, &mini, &id, None).await.0, 409, "not complete");
+    assert_eq!(put(&f, &laptop, &id, 1, &pack[CHUNK..]).await, 204);
+    up.check("machine:laptop", &id, std::time::Instant::now())
+        .unwrap();
+    let (_, st) = status(&f, &laptop, &id).await;
+    assert_eq!(st["state"], "complete");
+    // Only the target fetches it.
+    assert_eq!(content(&f, &laptop, &id, None).await.0, 403);
+    assert_eq!(content(&f, &other, &id, None).await.0, 403);
+    assert_eq!(content(&f, &mini, &id, None).await.1, pack);
+    let (code, rest) = content(&f, &mini, &id, Some(CHUNK as u64)).await;
+    assert_eq!((code, rest.as_slice()), (206, &pack[CHUNK..]));
+}

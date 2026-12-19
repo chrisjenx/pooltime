@@ -7,9 +7,15 @@ import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.MoveRecord
+import dev.pooltime.core.proto.MoveStarted
+import dev.pooltime.core.proto.MoveStep
+import dev.pooltime.core.proto.Moving
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.sessions.MovePhase
+import dev.pooltime.core.sessions.movePhase
 import dev.pooltime.core.store.FileCache
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
@@ -209,6 +215,21 @@ class SessionsRepository(
     /** A reply moves a waiting session back to work at once (what Claude Code does with it). */
     suspend fun reply(id: String, text: String, images: List<PastedImage> = emptyList()) =
         optimistic(id, { it.copy(state = SessionState.Working, needs = null, waitingFor = null, activity = Activity(ActivityKind.Active)) }) { it.reply(id, text, images) }
+
+    /**
+     * Move the session to [to] (a machine, `@remote` or `@local`): shown as requested at once, until
+     * the server's own `moving` (with the machine it picked) comes.
+     */
+    suspend fun move(id: String, to: String, force: Boolean = false): MoveStarted =
+        optimistic(id, { s -> if (s.moving != null && movePhase(s.moving.step) != MovePhase.Over) s else s.copy(moving = Moving(to = to, from = s.machine, step = MoveStep.Requested)) }) {
+            it.move(id, to, force)
+        }
+
+    /** Give up the move [moveId] of session [id]: shown as aborting at once. */
+    suspend fun abortMove(id: String, moveId: String): MoveRecord =
+        optimistic(id, { s -> s.moving?.takeIf { it.moveId == moveId && movePhase(it.step) == MovePhase.Abortable }?.let { s.copy(moving = it.copy(step = MoveStep.Aborting)) } ?: s }) {
+            it.abortMove(moveId)
+        }
 
     suspend fun dispatch(
         repo: String,

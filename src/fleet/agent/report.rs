@@ -29,10 +29,10 @@ pub fn build(
         machine: cfg.machine.clone(),
         host: id.host.clone(),
         user: id.user.clone(),
-        cc_version,
+        cc_version: cc_version.clone(),
         ssh: cfg.ssh.clone(),
         claude_cmd: Some(cfg.attach_cmd()),
-        capabilities: capabilities(cfg),
+        capabilities: capabilities(cfg, cc_version.as_deref()),
         repos: cfg
             .all_repos()
             .iter()
@@ -54,6 +54,7 @@ pub fn build(
         location: cfg.location,
         capacity: Some(capacity),
         update: None,
+        moves: Vec::new(),
         peers: Vec::new(),
         peers_rev: None,
     }
@@ -68,8 +69,9 @@ fn load_cores() -> u32 {
 }
 
 /// The command kinds this agent runs; tunnels, uploads and attach as its `[tunnel]`, `[uploads]`
-/// and `[attach]` allow.
-fn capabilities(cfg: &AgentConfig) -> Vec<String> {
+/// and `[attach]` allow, and moves only on a Claude Code version they are tested with (the rewind
+/// range, or any with `[rewind] any_claude_version`; turning rewind off does not turn moves off).
+fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     let mut caps: Vec<String> = [
         capability::DISPATCH,
         capability::STOP,
@@ -103,7 +105,29 @@ fn capabilities(cfg: &AgentConfig) -> Vec<String> {
     if cfg.attach.enabled {
         caps.push(capability::ATTACH.into());
     }
+    let move_gate = crate::fleet::claude::rewind::Gate {
+        enabled: true,
+        ..cfg.rewind.gate()
+    };
+    if crate::fleet::claude::rewind::supported(cc_version, &move_gate).is_ok() {
+        caps.push(capability::MOVE.into());
+    }
     caps
+}
+
+/// The moves part of a report: every move held here, and the `move` capability kept while one
+/// is unfinished (`unfinished`), whatever the Claude Code version: an update of Claude Code
+/// mid-move must not cut the move's later commands off. The server still checks both machines'
+/// versions before it starts a new move.
+pub fn add_moves(
+    report: &mut MachineReport,
+    moves: Vec<crate::fleet::proto::MoveProgress>,
+    unfinished: bool,
+) {
+    report.moves = moves;
+    if unfinished && !report.capabilities.iter().any(|c| c == capability::MOVE) {
+        report.capabilities.push(capability::MOVE.into());
+    }
 }
 
 /// The profiles part of a report: each profile (the default first), and the machine-level
@@ -173,6 +197,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         location,
         capacity,
         update,
+        moves,
         peers,
         peers_rev,
     } = a;
@@ -193,6 +218,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *location == b.location
         && *capacity == b.capacity
         && *update == b.update
+        && *moves == b.moves
         && *peers == b.peers
         && *peers_rev == b.peers_rev
         && same_worktrees_and_cleanups(resources, &b.resources)
@@ -264,6 +290,62 @@ mod tests {
         assert!(has(&c, "attach"));
         c.attach.enabled = false;
         assert!(!has(&c, "attach"));
+    }
+
+    #[test]
+    fn move_is_advertised_only_on_a_tested_claude_code() {
+        let has_move = |c: &AgentConfig, v: Option<&str>| {
+            build(
+                c,
+                &id(),
+                v.map(String::from),
+                Load::default(),
+                vec![],
+                Resources::default(),
+            )
+            .capabilities
+            .iter()
+            .any(|x| x == "move")
+        };
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let tested = format!("{a}.{b}.{c}");
+        let mut cfg = cfg();
+        assert!(has_move(&cfg, Some(&tested)));
+        assert!(!has_move(&cfg, Some("2.0.1")));
+        assert!(!has_move(&cfg, Some("99.0.0")));
+        assert!(!has_move(&cfg, None));
+        cfg.rewind.any_claude_version = true;
+        assert!(has_move(&cfg, None));
+        // Turning rewind off leaves moves on.
+        cfg.rewind.enabled = false;
+        assert!(has_move(&cfg, None));
+        cfg.rewind.any_claude_version = false;
+        assert!(has_move(&cfg, Some(&tested)));
+        assert!(!has_move(&cfg, Some("99.0.0")));
+    }
+
+    #[test]
+    fn move_capability_stays_while_a_move_is_unfinished() {
+        let caps = |unfinished: bool, v: &str| {
+            let mut r = build(
+                &cfg(),
+                &id(),
+                Some(v.into()),
+                Load::default(),
+                vec![],
+                Resources::default(),
+            );
+            add_moves(&mut r, Vec::new(), unfinished);
+            r.capabilities.iter().filter(|c| *c == "move").count()
+        };
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let tested = format!("{a}.{b}.{c}");
+        // Claude Code updated past the tested range mid-move: still listed, once.
+        assert_eq!(caps(true, "99.0.0"), 1);
+        assert_eq!(caps(true, &tested), 1);
+        // No move under way: the version decides.
+        assert_eq!(caps(false, "99.0.0"), 0);
+        assert_eq!(caps(false, &tested), 1);
     }
 
     fn id() -> Identity {

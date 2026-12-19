@@ -89,7 +89,8 @@ impl Default for Gate {
     }
 }
 
-fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+/// `major.minor.patch` of a version string (`2.1.353 (Claude Code)`).
+pub(crate) fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
     let mut it = v
         .trim()
         .split(|c: char| !c.is_ascii_digit())
@@ -577,9 +578,48 @@ pub fn safety_ref(
     session_id: &str,
     files: &[String],
 ) -> Result<Option<(String, String)>> {
-    use crate::fleet::git::{command, git_out};
     if !valid_job_id(session_id) {
         bail!("not a session id");
+    }
+    let name = format!("refs/pooltime/rewind/{session_id}/{}", utc_stamp());
+    let msg = format!("pooltime: work tree before rewinding session {session_id}");
+    snapshot_ref(top, cwd, &name, &msg, files)
+}
+
+/// Now in UTC as `20261219T101500.123Z`, for a ref name.
+pub fn utc_stamp() -> String {
+    let stamp = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z",
+        stamp.year(),
+        u8::from(stamp.month()),
+        stamp.day(),
+        stamp.hour(),
+        stamp.minute(),
+        stamp.second(),
+        stamp.millisecond()
+    )
+}
+
+/// Keep the work tree of the git checkout at `top` in a commit (parent HEAD, when there is one)
+/// at `ref_name`, a new ref under `refs/pooltime/`: tracked and untracked, not-ignored files,
+/// plus `files` (paths relative to the session's folder `cwd`) even when they are ignored.
+/// `None` when the checkout is clean and none of `files` exists in it. The checkout's own index
+/// and files are not touched: the commit is built in a temporary index, and the ref is only
+/// ever created, never moved (an existing one is an error).
+pub fn snapshot_ref(
+    top: &Path,
+    cwd: &Path,
+    ref_name: &str,
+    message: &str,
+    files: &[String],
+) -> Result<Option<(String, String)>> {
+    use crate::fleet::git::{command, git_out};
+    if !ref_name.starts_with("refs/pooltime/")
+        || !crate::fleet::git::git(top, &["check-ref-format", ref_name])
+            .is_ok_and(|o| o.status.success())
+    {
+        bail!("not a pooltime ref name");
     }
     let top = top.to_path_buf();
     let status =
@@ -657,25 +697,13 @@ pub fn safety_ref(
         run_with(&args, true)?;
     }
     let tree = run(&["write-tree"])?;
-    let stamp = time::OffsetDateTime::now_utc();
-    let msg = format!("pooltime: work tree before rewinding session {session_id}");
     let commit = match &head {
-        Some(h) => run(&["commit-tree", &tree, "-p", h, "-m", &msg])?,
-        None => run(&["commit-tree", &tree, "-m", &msg])?,
+        Some(h) => run(&["commit-tree", &tree, "-p", h, "-m", message])?,
+        None => run(&["commit-tree", &tree, "-m", message])?,
     };
-    let name = format!(
-        "refs/pooltime/rewind/{session_id}/{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z",
-        stamp.year(),
-        u8::from(stamp.month()),
-        stamp.day(),
-        stamp.hour(),
-        stamp.minute(),
-        stamp.second(),
-        stamp.millisecond()
-    );
     // The empty old value: create it, never move one that exists.
-    run(&["update-ref", &name, &commit, ""])?;
-    Ok(Some((name, commit)))
+    run(&["update-ref", ref_name, &commit, ""])?;
+    Ok(Some((ref_name.to_owned(), commit)))
 }
 
 /// What a rewind had done when a step after the stop failed, for its error.
@@ -828,7 +856,9 @@ impl ClaudeCli {
         let lock = if req.dry_run {
             None
         } else {
-            Some(super::lock::take(&self.canonical_id(session_id).await)?)
+            let canonical = self.canonical_id(session_id).await;
+            super::lock::refuse_if_moving(&[session_id, &canonical])?;
+            Some(super::lock::take(&canonical)?)
         };
         let (_, _, cwd, transcript) = self.rewind_target(session_id).await?;
         let point = self
@@ -1053,6 +1083,13 @@ impl ClaudeCli {
         Ok(())
     }
 
+    /// `claude respawn <job>` for a session stopped by pooltime (a move's source after a
+    /// failure or an abort), as a rewind restarts one: whether it came back (or is still coming
+    /// back after a short wait).
+    pub(crate) async fn respawn_job(&self, job: &str) -> bool {
+        self.restart_after_rewind(job, None).await
+    }
+
     /// `claude respawn` the job, waiting a little for it (a long session takes a while to come
     /// back; it carries on in the background). Whether it is coming back.
     ///
@@ -1067,6 +1104,7 @@ impl ClaudeCli {
         lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> bool {
         let (cli, job) = (self.clone(), job.to_owned());
+        let rewound = lock.is_some();
         let restart = tokio::spawn(async move {
             let mut lock = lock;
             // Asked until it says yes; given up at its first "can't say" (no socket, one that
@@ -1092,7 +1130,13 @@ impl ClaudeCli {
             };
             drop(lock);
             if let Err(e) = &res {
-                tracing::warn!(job = %job, error = %format!("{e:#}"), "a rewound session did not restart; it starts with the next reply");
+                // Without a lock it is a moved session's source starting again.
+                let what = if rewound {
+                    "a rewound session did not restart; it starts with the next reply"
+                } else {
+                    "a session stopped for a move did not restart; it starts with the next reply"
+                };
+                tracing::warn!(job = %job, error = %format!("{e:#}"), "{what}");
             }
             res.is_ok()
         });

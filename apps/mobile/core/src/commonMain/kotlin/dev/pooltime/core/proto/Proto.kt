@@ -199,6 +199,84 @@ data class FleetSession(
     val ports: List<PortInfo> = emptyList(),
     /** Why the server put it on its machine, for sessions it placed lately; null otherwise and from older servers. */
     val placement: Placement? = null,
+    /** The move to another machine it is part of, while one runs and for a while after it ended. */
+    val moving: Moving? = null,
+    /** The machine it was moved here from, once a move finished. */
+    @SerialName("moved_from") val movedFrom: String? = null,
+)
+
+/** Where a move of a session between machines is (`proto::MoveStep`). */
+@Serializable(with = MoveStepSerializer::class)
+enum class MoveStep(val wire: String) {
+    Requested("requested"),
+    WindingDown("winding_down"),
+    Stopping("stopping"),
+    Packing("packing"),
+    Uploading("uploading"),
+    Uploaded("uploaded"),
+    Downloading("downloading"),
+    Cloning("cloning"),
+    Unpacking("unpacking"),
+    Prepared("prepared"),
+    Committed("committed"),
+    Resuming("resuming"),
+    Running("running"),
+    CleaningUp("cleaning_up"),
+    Done("done"),
+    Aborting("aborting"),
+    Aborted("aborted"),
+    Failed("failed"),
+    /** A step a newer server has that this build doesn't know. */
+    Unknown("unknown"),
+}
+
+object MoveStepSerializer : KSerializer<MoveStep> {
+    override val descriptor = PrimitiveSerialDescriptor("MoveStep", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: MoveStep) = encoder.encodeString(value.wire)
+    override fun deserialize(decoder: Decoder): MoveStep {
+        val s = decoder.decodeString()
+        return MoveStep.entries.firstOrNull { it.wire == s } ?: MoveStep.Unknown
+    }
+}
+
+/** A session's move as the server sees it (`proto::Moving`, [FleetSession.moving]). */
+@Serializable
+data class Moving(
+    @SerialName("move_id") val moveId: String = "",
+    /** The machine it moves to. */
+    val to: String = "",
+    /** The machine it moves from. */
+    val from: String = "",
+    val step: MoveStep = MoveStep.Unknown,
+    /** Progress or a warning for people (`cloning 40%`, `schedule not restored`). */
+    val detail: String? = null,
+    val error: String? = null,
+    /** RFC 3339 time the move was asked for. */
+    @SerialName("started_at") val startedAt: String = "",
+)
+
+/** `POST /fleet/v1/sessions/{id}/move`: [to] is a machine's name, `@remote` or `@local`. */
+@Serializable
+data class MoveRequest(
+    val to: String,
+    /** Skip the wind-down (whatever runs is stopped) and let an older Claude Code take it. */
+    val force: Boolean = false,
+)
+
+/** The server's `202` to a move: the move's id and the machine it resolved the target to. */
+@Serializable
+data class MoveStarted(@SerialName("move_id") val moveId: String = "", val to: String = "")
+
+/** A move as the server records it (`GET /fleet/v1/moves/{id}`, the abort's answer). Only what a view reads. */
+@Serializable
+data class MoveRecord(
+    val id: String = "",
+    @SerialName("session_id") val sessionId: String = "",
+    val from: String = "",
+    val to: String = "",
+    val state: MoveStep = MoveStep.Unknown,
+    val detail: String? = null,
+    val error: String? = null,
 )
 
 /**
@@ -341,6 +419,9 @@ object ServerCapability {
 
     /** Lists and sets project weights (`/fleet/v1/weights`). */
     const val WEIGHTS = "weights"
+
+    /** Moves sessions between machines (`/fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`). */
+    const val MOVE = "move"
 }
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
@@ -394,6 +475,9 @@ object Capability {
      * server in [Snapshot.serverCapabilities]: a view offers uploads only when both do.
      */
     const val UPLOADS = "uploads"
+
+    /** Moves its sessions to other machines and takes sessions moved to it. */
+    const val MOVE = "move"
 }
 
 /** Where an upload stands on the server (`/fleet/v1/uploads/{id}`). */

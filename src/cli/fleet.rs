@@ -7,11 +7,13 @@ use clap::{Args, Subcommand};
 
 use crate::config::Paths;
 use crate::fleet::onboard::{self, FleetApi, Outcome, Plan, SetupScript, Ssh};
-use crate::fleet::proto::MachineInfo;
+use crate::fleet::proto::{FleetSession, MachineInfo, Snapshot};
 use crate::fleet::retry::refused;
+use crate::fleet::server::moves::MoveRecord;
 use crate::fleet::setup::{self, SetupOptions};
 use crate::fleet::tls::Trust;
 use crate::fleet::view::client::{Client, ViewConfig};
+use crate::fleet::view::model::step_words;
 
 #[derive(Debug, Subcommand)]
 pub enum FleetCmd {
@@ -26,6 +28,27 @@ pub enum FleetCmd {
     /// port), then every machine's agent at once, without waiting for session turns (sessions
     /// keep running). Follows each machine until it is there. Needs a joined admin view.
     Update(UpdateArgs),
+    /// Move a session to another machine, its transcript, work and schedules with it, and
+    /// follow the move until it is done (or `--abort` one before it is committed). Any joined
+    /// view may.
+    Move(MoveArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MoveArgs {
+    /// The session: its id, the start of its id, or its name. With `--abort`, also the move's
+    /// id (`m` and 16 hex digits), for a move whose session row is gone (its source offline).
+    pub session: String,
+    /// Where to: a machine's name, `@remote` or `@local` (the least loaded machine there).
+    #[arg(required_unless_present = "abort", conflicts_with = "abort")]
+    pub to: Option<String>,
+    /// Skip the wind-down: stop whatever is running now, with no handover. Also lets a
+    /// machine with an older Claude Code take it.
+    #[arg(long, conflicts_with = "abort")]
+    pub force: bool,
+    /// Give up the session's move instead (until it is committed); it stays where it was.
+    #[arg(long)]
+    pub abort: bool,
 }
 
 #[derive(Debug, Args)]
@@ -161,6 +184,7 @@ impl FleetApi for ViewApi {
 pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
     match cmd {
         FleetCmd::Update(args) => update(paths, args).await,
+        FleetCmd::Move(args) => move_session(paths, args).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
             let system = cfg.trust == Trust::System;
@@ -384,6 +408,211 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
     }
 }
 
+/// How often `pooltime fleet move` asks where the move is.
+const MOVE_POLL: Duration = Duration::from_secs(2);
+/// How long it keeps asking while the server can't be reached.
+const MOVE_UNREACHABLE_FOR: Duration = Duration::from_secs(120);
+
+/// The session `arg` names: its id, else the one session so named or whose id starts with it
+/// (a name and a prefix naming different sessions is ambiguous).
+fn pick_session<'a>(snap: &'a Snapshot, arg: &str) -> anyhow::Result<&'a FleetSession> {
+    let arg = arg.trim();
+    anyhow::ensure!(!arg.is_empty(), "give a session id or name");
+    if let Some(s) = snap.sessions.iter().find(|s| s.info.session_id == arg) {
+        return Ok(s);
+    }
+    // Sessions so named, then those whose id starts with it: one of either, or the choice.
+    let mut found: Vec<&FleetSession> = snap
+        .sessions
+        .iter()
+        .filter(|s| s.info.name == arg)
+        .collect();
+    for s in snap
+        .sessions
+        .iter()
+        .filter(|s| s.info.session_id.starts_with(arg))
+    {
+        if !found.iter().any(|f| f.info.session_id == s.info.session_id) {
+            found.push(s);
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one),
+        [] => anyhow::bail!("no session in the fleet has the id or name {arg}"),
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|s| format!("  {}  {} on {}", s.info.session_id, s.info.name, s.machine))
+                .collect();
+            anyhow::bail!(
+                "{arg} matches {} sessions; give its id:\n{}",
+                many.len(),
+                list.join("\n")
+            )
+        }
+    }
+}
+
+/// A move's progress line: its step, then its detail and error when it has them.
+fn move_line(rec: &MoveRecord) -> String {
+    let mut line = step_words(rec.state);
+    for part in [&rec.detail, &rec.error].into_iter().flatten() {
+        line.push_str(" · ");
+        line.push_str(part);
+    }
+    line
+}
+
+/// What the server said when it refused, else the error.
+fn refusal(e: &anyhow::Error) -> String {
+    refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
+}
+
+/// `pooltime fleet move`.
+async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
+    use crate::fleet::proto::{server_capability, MoveStep};
+    use std::time::Instant;
+    let cfg = ViewConfig::load(&paths.fleet_dir())?;
+    let client = Client::new(&cfg)?;
+    let snap = client.snapshot().await?;
+    anyhow::ensure!(
+        snap.server_capabilities
+            .iter()
+            .any(|c| c == server_capability::MOVE),
+        "the fleet server can't move sessions: update pooltime there"
+    );
+    if args.abort && crate::fleet::proto::valid_move_id(&args.session) {
+        let id = &args.session;
+        return Ok(match client.abort_move(id).await {
+            Ok(rec) => {
+                println!("aborting move {id} to {}: {}", rec.to, move_line(&rec));
+                0
+            }
+            Err(e) => {
+                println!("can't abort move {id}: {}", refusal(&e));
+                1
+            }
+        });
+    }
+    let s = pick_session(&snap, &args.session)?;
+    let (sid, name) = (s.info.session_id.clone(), s.info.name.clone());
+    if args.abort {
+        let Some(m) = s.info.moving.as_ref().filter(|m| {
+            !matches!(
+                m.step,
+                MoveStep::Done | MoveStep::Aborted | MoveStep::Failed
+            )
+        }) else {
+            println!("{name} is not moving");
+            return Ok(1);
+        };
+        return Ok(match client.abort_move(&m.move_id).await {
+            Ok(rec) => {
+                println!(
+                    "aborting the move of {name} to {}: {}",
+                    rec.to,
+                    move_line(&rec)
+                );
+                0
+            }
+            Err(e) => {
+                println!("can't abort the move of {name}: {}", refusal(&e));
+                1
+            }
+        });
+    }
+    let to = args.to.unwrap_or_default();
+    let accepted = match client.move_session(&sid, &to, args.force).await {
+        Ok(a) => a,
+        Err(e) => {
+            println!("can't move {name}: {}", refusal(&e));
+            return Ok(1);
+        }
+    };
+    println!(
+        "moving {name} from {} to {} (move {}); ctrl+c stops following, not the move",
+        s.machine, accepted.to, accepted.move_id
+    );
+    let mut last = String::new();
+    let mut last_ok = Instant::now();
+    let mut took_over_at: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(MOVE_POLL).await;
+        let rec = match client.get_move(&accepted.move_id).await {
+            Ok(r) => {
+                last_ok = Instant::now();
+                r
+            }
+            // The server answered no (the move is gone, this view may not): no use asking again.
+            Err(e) if refused(&e).is_some_and(|r| definite(r.status)) => {
+                println!("can't follow the move of {name}: {}", refusal(&e));
+                return Ok(1);
+            }
+            Err(e) if last_ok.elapsed() < MOVE_UNREACHABLE_FOR => {
+                tracing::debug!(error = %format!("{e:#}"), "fleet move: no answer yet");
+                continue;
+            }
+            Err(e) => {
+                println!(
+                    "the fleet server has been unreachable for {MOVE_UNREACHABLE_FOR:?}: {e:#}"
+                );
+                return Ok(1);
+            }
+        };
+        let line = move_line(&rec);
+        if line != last {
+            println!("{line}");
+            last = line;
+        }
+        let took_over = if rec.committed() && rec.target_done {
+            took_over_at.get_or_insert_with(Instant::now).elapsed()
+        } else {
+            took_over_at = None;
+            Duration::ZERO
+        };
+        if let Some((text, code)) = follow_end(&name, &rec, took_over) {
+            println!("{text}");
+            return Ok(code);
+        }
+    }
+}
+
+/// How long `pooltime fleet move` waits for the source's cleanup once the target runs the
+/// session (a source that is away or keeps the session's folder could take hours).
+const CLEANUP_WAIT: Duration = Duration::from_secs(30);
+
+/// A refusal that asking again won't change: any 4xx but a rate limit.
+fn definite(status: reqwest::StatusCode) -> bool {
+    status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// Whether following the move ends at `rec`, with what to say and the exit code; `took_over` is
+/// how long the target has been running the session (zero before).
+fn follow_end(name: &str, rec: &MoveRecord, took_over: Duration) -> Option<(String, i32)> {
+    use crate::fleet::proto::MoveStep;
+    match rec.state {
+        MoveStep::Done => Some((format!("{name} moved to {}", rec.to), 0)),
+        MoveStep::Aborted | MoveStep::Failed => {
+            Some((format!("the move of {name} {}", step_words(rec.state)), 1))
+        }
+        _ if rec.committed() && rec.target_done && took_over >= CLEANUP_WAIT => {
+            let cleanup = rec
+                .error
+                .as_deref()
+                .or(rec.detail.as_deref())
+                .unwrap_or("pending");
+            Some((
+                format!(
+                    "{name} moved to {}; the source's cleanup: {cleanup}",
+                    rec.to
+                ),
+                0,
+            ))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +655,129 @@ mod tests {
         // Its id is what groups sessions across machines.
         assert_eq!(onboard::profile_id("~/.claude-personal"), "claude-personal");
         assert_eq!(onboard::profile_id("~/.claude"), "default");
+    }
+
+    #[test]
+    fn a_session_is_named_by_id_prefix_or_name() {
+        use crate::fleet::proto::SessionInfo;
+        let s = |machine: &str, id: &str, name: &str| FleetSession {
+            machine: machine.into(),
+            info: SessionInfo {
+                session_id: id.into(),
+                name: name.into(),
+                ..Default::default()
+            },
+            placement: None,
+        };
+        let snap = Snapshot {
+            sessions: vec![
+                s("laptop", "abc123", "fix the bug"),
+                s("mini-1", "abd456", "docs"),
+                s("mini-1", "ffe789", "docs"),
+            ],
+            ..Default::default()
+        };
+        let id = |arg| pick_session(&snap, arg).map(|s| s.info.session_id.clone());
+        assert_eq!(id("abc123").unwrap(), "abc123");
+        assert_eq!(id("abd").unwrap(), "abd456");
+        assert_eq!(id("fix the bug").unwrap(), "abc123");
+        let many = id("ab").unwrap_err().to_string();
+        assert!(many.contains("matches 2 sessions"), "{many}");
+        assert!(many.contains("abc123  fix the bug on laptop"), "{many}");
+        assert!(id("docs").unwrap_err().to_string().contains("ffe789"));
+        assert!(id("nope").is_err());
+        // A name that is also the start of another session's id: both are listed.
+        let mut snap2 = snap.clone();
+        snap2.sessions[1].info.name = "ffe".into();
+        let both = pick_session(&snap2, "ffe").unwrap_err().to_string();
+        assert!(both.contains("abd456") && both.contains("ffe789"), "{both}");
+        // The name and the prefix name the same session: no doubt.
+        snap2.sessions[0].info.name = "abc".into();
+        assert_eq!(
+            pick_session(&snap2, "abc").unwrap().info.session_id,
+            "abc123"
+        );
+        assert!(id(" ").is_err());
+    }
+
+    #[test]
+    fn a_move_line_has_its_step_detail_and_error() {
+        use crate::fleet::proto::MoveStep;
+        let mut rec = MoveRecord::new(
+            "m0123456789abcdef".into(),
+            "s1".into(),
+            "laptop".into(),
+            "mini-1".into(),
+            false,
+            "fix the bug".into(),
+            None,
+            None,
+            None,
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        rec.state = MoveStep::WindingDown;
+        assert_eq!(move_line(&rec), "winding down");
+        rec.state = MoveStep::Cloning;
+        rec.detail = Some("fetching 40%".into());
+        assert_eq!(move_line(&rec), "cloning · fetching 40%");
+        rec.state = MoveStep::Aborted;
+        rec.detail = None;
+        rec.error = Some("the pack is too big".into());
+        assert_eq!(move_line(&rec), "aborted · the pack is too big");
+    }
+
+    #[test]
+    fn following_a_move_ends_once_the_target_runs_it_a_while() {
+        use crate::fleet::proto::MoveStep;
+        let mut rec = MoveRecord::new(
+            "m0123456789abcdef".into(),
+            "s1".into(),
+            "laptop".into(),
+            "mini-1".into(),
+            false,
+            "fix the bug".into(),
+            None,
+            None,
+            None,
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        let end = |rec: &MoveRecord, secs| follow_end("fix", rec, Duration::from_secs(secs));
+        rec.state = MoveStep::Packing;
+        assert_eq!(end(&rec, 600), None);
+        // Committed, the target still starting it: keep following.
+        rec.committed_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        rec.state = MoveStep::Resuming;
+        assert_eq!(end(&rec, 600), None);
+        // The target runs it; the source cleans up (or is away): a while, then done.
+        rec.target_done = true;
+        rec.state = MoveStep::Running;
+        assert_eq!(end(&rec, 5), None);
+        assert_eq!(
+            end(&rec, 30),
+            Some((
+                "fix moved to mini-1; the source's cleanup: pending".into(),
+                0
+            ))
+        );
+        rec.state = MoveStep::CleaningUp;
+        rec.error = Some("the session's worktree changed after the move; remove it by hand".into());
+        let (text, code) = end(&rec, 31).unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            text.ends_with(
+                "cleanup: the session's worktree changed after the move; remove it by hand"
+            ),
+            "{text}"
+        );
+        rec.state = MoveStep::Done;
+        rec.error = None;
+        assert_eq!(end(&rec, 0), Some(("fix moved to mini-1".into(), 0)));
+        rec.state = MoveStep::Aborted;
+        assert_eq!(end(&rec, 0).unwrap().1, 1);
+        assert!(definite(reqwest::StatusCode::NOT_FOUND));
+        assert!(definite(reqwest::StatusCode::FORBIDDEN));
+        assert!(!definite(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(!definite(reqwest::StatusCode::BAD_GATEWAY));
     }
 
     #[test]

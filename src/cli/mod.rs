@@ -364,6 +364,27 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn cli_move_parses_target_and_force() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());
+        let args = |cli: Cli| match cli.command {
+            Some(Command::Fleet(fleet::FleetCmd::Move(a))) => a,
+            _ => panic!("not fleet move"),
+        };
+        let a = args(parse(&["fleet", "move", "api refactor", "mini-1"]).unwrap());
+        assert_eq!(a.session, "api refactor");
+        assert_eq!(a.to.as_deref(), Some("mini-1"));
+        assert!(!a.force && !a.abort);
+        let a = args(parse(&["fleet", "move", "s1", "@remote", "--force"]).unwrap());
+        assert_eq!((a.to.as_deref(), a.force), (Some("@remote"), true));
+        let a = args(parse(&["fleet", "move", "--abort", "s1"]).unwrap());
+        assert_eq!((a.session.as_str(), a.to, a.abort), ("s1", None, true));
+        // A target is needed to move, and has no place in an abort.
+        assert!(parse(&["fleet", "move", "s1"]).is_err());
+        assert!(parse(&["fleet", "move", "--abort", "s1", "mini-1"]).is_err());
+        assert!(parse(&["fleet", "move", "--abort", "--force", "s1"]).is_err());
+    }
+
+    #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
     }

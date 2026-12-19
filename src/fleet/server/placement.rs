@@ -220,6 +220,16 @@ pub fn session_keys<'a>(r: &'a MachineReport, s: &'a SessionInfo) -> Vec<&'a str
     keys
 }
 
+/// The repo a session works in, as the key machines know it by: the GitHub project of the repo
+/// holding its folder on `source` (else that repo's name), else its own `owner/repo`.
+pub fn session_repo(source: &MachineReport, s: &SessionInfo) -> Option<String> {
+    let keys = session_keys(source, s);
+    keys.iter()
+        .find(|k| valid_github_project(k))
+        .or_else(|| keys.iter().find(|k| repo_name(source, k).is_some()))
+        .map(|k| (*k).to_owned())
+}
+
 /// A session's weight on its machine (medium when its project has none).
 pub fn session_weight(weights: &Weights, r: &MachineReport, s: &SessionInfo) -> f64 {
     weight_by_keys(weights, session_keys(r, s))

@@ -300,13 +300,33 @@ pub fn scheduled_label(cron: &str) -> String {
 pub struct CronTracker {
     /// Calls whose result has not been read yet, by tool use id.
     pending: Vec<(String, Call)>,
-    /// Live crons, oldest first: job id (when the result named one) and expression.
-    live: Vec<(Option<String>, String)>,
+    /// Live crons, oldest first.
+    live: Vec<LiveCron>,
+}
+
+/// A cron a session scheduled and has not cancelled, as its `CronCreate` call asked for it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveCron {
+    /// The job id, when the call's result named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub cron: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default = "yes")]
+    pub recurring: bool,
+    /// Kept in the project's `.claude/scheduled_tasks.json` rather than only in the session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub durable: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug)]
 enum Call {
-    Create(String),
+    Create(LiveCron),
     Delete(String),
 }
 
@@ -316,7 +336,12 @@ const CRON_MAX: usize = 32;
 impl CronTracker {
     /// The latest live cron's expression.
     pub fn current(&self) -> Option<&str> {
-        self.live.last().map(|(_, c)| c.as_str())
+        self.live.last().map(|c| c.cron.as_str())
+    }
+
+    /// The live crons, oldest first.
+    pub fn live_jobs(&self) -> Vec<LiveCron> {
+        self.live.clone()
     }
 
     /// Read one transcript line.
@@ -353,9 +378,23 @@ impl CronTracker {
                         continue;
                     };
                     let call = match b.get("name").and_then(|t| t.as_str()) {
-                        Some("CronCreate") => text(input, "cron")
-                            .filter(|c| c.len() <= 100)
-                            .map(Call::Create),
+                        Some("CronCreate") => {
+                            text(input, "cron").filter(|c| c.len() <= 100).map(|cron| {
+                                let flag = |k: &str| input.get(k).and_then(|f| f.as_bool());
+                                Call::Create(LiveCron {
+                                    id: None,
+                                    cron,
+                                    prompt: input
+                                        .get("prompt")
+                                        .and_then(|p| p.as_str())
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    // Claude Code's default: a recurring job.
+                                    recurring: flag("recurring").unwrap_or(true),
+                                    durable: flag("durable").unwrap_or(false),
+                                })
+                            })
+                        }
                         Some("CronDelete") => text(input, "id").map(Call::Delete),
                         _ => None,
                     };
@@ -390,8 +429,9 @@ impl CronTracker {
                         .map(str::to_owned)
                         .or_else(|| job_id_in(&body));
                     match call {
-                        Call::Create(cron) => {
-                            self.live.push((job, cron));
+                        Call::Create(mut cron) => {
+                            cron.id = job;
+                            self.live.push(cron);
                             if self.live.len() > CRON_MAX {
                                 self.live.remove(0);
                             }
@@ -401,15 +441,14 @@ impl CronTracker {
                             match self
                                 .live
                                 .iter()
-                                .position(|(j, _)| j.as_deref() == Some(&gone))
+                                .position(|c| c.id.as_deref() == Some(&gone))
                             {
                                 Some(i) => {
                                     self.live.remove(i);
                                 }
                                 // A job whose id was never read: forget the oldest such.
                                 None => {
-                                    if let Some(i) = self.live.iter().position(|(j, _)| j.is_none())
-                                    {
+                                    if let Some(i) = self.live.iter().position(|c| c.id.is_none()) {
                                         self.live.remove(i);
                                     }
                                 }
@@ -827,6 +866,56 @@ pub(crate) mod tests {
         for l in ls {
             t.feed(l.as_bytes());
         }
+    }
+
+    #[test]
+    fn cron_tracker_keeps_prompt_and_recurring() {
+        use lines::*;
+        let mut t = CronTracker::default();
+        let once = serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "CronCreate", "id": "u2",
+             "input": {"cron": "*/2 * * * *", "prompt": "say TOCK", "recurring": false,
+                       "durable": true}}
+        ]}})
+        .to_string();
+        feed(
+            &mut t,
+            &[
+                create("u1", "* * * * *"),
+                result(
+                    "u1",
+                    "Scheduled recurring job 8570e969.",
+                    Some("8570e969"),
+                    false,
+                ),
+                once,
+                result("u2", "Scheduled one-shot job 8a662eff.", None, false),
+            ],
+        );
+        assert_eq!(
+            t.live_jobs(),
+            vec![
+                LiveCron {
+                    id: Some("8570e969".into()),
+                    cron: "* * * * *".into(),
+                    prompt: "check the PR".into(),
+                    recurring: true,
+                    durable: false,
+                },
+                LiveCron {
+                    id: Some("8a662eff".into()),
+                    cron: "*/2 * * * *".into(),
+                    prompt: "say TOCK".into(),
+                    recurring: false,
+                    durable: true,
+                },
+            ]
+        );
+        assert_eq!(t.current(), Some("*/2 * * * *"));
+        // Read back without `recurring`: Claude Code's default, recurring.
+        let back: LiveCron = serde_json::from_str(r#"{"cron":"* * * * *"}"#).unwrap();
+        assert!(back.recurring);
+        assert!(!back.durable);
     }
 
     #[test]

@@ -1,0 +1,333 @@
+//! `POST /fleet/v1/sessions/{id}/move` and `/fleet/v1/moves/*`: a view asks for a session to
+//! move to another machine, follows it and can abort it until the commit; the source machine
+//! uploads the session's pack ([`crate::fleet::server::moves`]).
+
+use std::time::{Instant, SystemTime};
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use bytes::Bytes;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::uploads::uploads;
+use super::{authorize, json_body, not_blank, ApiError, Shared};
+use crate::fleet::claude::rewind::{parse_version, TESTED_BELOW, TESTED_FROM};
+use crate::fleet::proto::{capability, valid_move_id, UploadRequest, UploadStatus};
+use crate::fleet::server::auth::Role;
+use crate::fleet::server::moves::{abort_refusal, new_move_id, MoveEvent, MoveRecord, SOURCE_AWAY};
+use crate::fleet::server::placement::{self, Target};
+
+#[derive(Deserialize)]
+struct MoveRequest {
+    to: String,
+    #[serde(default)]
+    force: bool,
+}
+
+fn conflict(m: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, m)
+}
+
+/// Moving is tested on the same Claude Code range as rewind; a target older than the source is
+/// refused unless forced.
+fn check_versions(
+    (from, source): (&str, Option<&str>),
+    (to, target): (&str, Option<&str>),
+    force: bool,
+) -> Result<(), ApiError> {
+    let (a, b, c) = TESTED_FROM;
+    let (x, y, _) = TESTED_BELOW;
+    let mut parsed = Vec::new();
+    for (m, v) in [(from, source), (to, target)] {
+        let Some(p) = v.and_then(parse_version) else {
+            return Err(conflict(format!(
+                "could not read machine {m}'s Claude Code version"
+            )));
+        };
+        if p < TESTED_FROM || p >= TESTED_BELOW {
+            return Err(conflict(format!(
+                "moving is tested with Claude Code {a}.{b}.{c} up to (not including) {x}.{y}; \
+                 machine {m} has {}",
+                v.unwrap_or_default()
+            )));
+        }
+        parsed.push(p);
+    }
+    if parsed[1] < parsed[0] && !force {
+        return Err(conflict(format!(
+            "machine {to} has Claude Code {}, older than {} on {from}: update it there, or \
+             force the move",
+            target.unwrap_or_default(),
+            source.unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+/// `POST /fleet/v1/sessions/{id}/move {"to": "<machine>|@remote|@local", "force": false}`
+/// (view): `202 {"move_id", "to"}` once the move is recorded and its source told; `409` saying
+/// why when it can't be moved there.
+pub(super) async fn request(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    let req: MoveRequest = json_body(&body, r#"{"to": "mini-1" | "@remote" | "@local"}"#)?;
+    not_blank(&req.to, "to")?;
+    let rec = {
+        let now = Instant::now();
+        let mut reg = state.registry();
+        let row = reg.session(&session_id, now).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
+        })?;
+        let from = row.machine;
+        let session = row.info;
+        let source = reg
+            .report_of(&from)
+            .cloned()
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such machine"))?;
+        let repo = placement::session_repo(&source, &session).ok_or_else(|| {
+            conflict(format!(
+                "the session's folder is in no repo machine {from} knows, so it can't be moved"
+            ))
+        })?;
+        let to = match placement::parse_target(Some(req.to.trim())) {
+            Target::Location(loc) => {
+                let profile = session.profile.clone();
+                reg.place_among(&repo, Target::Location(loc), capability::MOVE, now, &|r| {
+                    r.machine != from
+                        && profile
+                            .as_deref()
+                            .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
+                })?
+                .machine
+            }
+            Target::Machine(m) => m.to_owned(),
+            Target::Auto => unreachable!("a target was given"),
+        };
+        if to == from {
+            return Err(conflict(format!("the session is already on {to}")));
+        }
+        let target = reg.report_of(&to).cloned().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("no machine named {to}"))
+        })?;
+        if !reg.is_online(&to, now) {
+            return Err(conflict(format!("machine {to} is offline")));
+        }
+        for m in [&from, &to] {
+            if !reg.has_capability(m, capability::MOVE) {
+                return Err(conflict(format!(
+                    "machine {m}'s agent can't move sessions (update pooltime there)"
+                )));
+            }
+        }
+        if let Some(p) = session.profile.as_deref() {
+            if !target.profiles.iter().any(|x| x.id == p) {
+                return Err(conflict(format!(
+                    "machine {to} does not serve the session's profile {p}"
+                )));
+            }
+        }
+        check_versions(
+            (&from, source.cc_version.as_deref()),
+            (&to, target.cc_version.as_deref()),
+            req.force,
+        )?;
+        let named = reg.repo_name(&to, &repo);
+        let clone = reg.clone_for(&to, &repo);
+        if named.is_none() {
+            if clone.is_none() {
+                return Err(conflict(format!(
+                    "machine {to} has no copy of {repo}, and it can't be cloned there"
+                )));
+            }
+            if !reg.has_capability(&to, capability::CLONE) {
+                return Err(conflict(format!(
+                    "machine {to} has no copy of {repo}, and its agent can't clone it"
+                )));
+            }
+        }
+        MoveRecord::new(
+            new_move_id(),
+            session_id.clone(),
+            from,
+            to,
+            req.force,
+            session.name,
+            session.profile,
+            Some(named.unwrap_or(repo)),
+            clone,
+            SystemTime::now(),
+        )
+    };
+    let (id, to) = (rec.id.clone(), rec.to.clone());
+    state.begin_move(rec).map_err(conflict)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "move_id": id, "to": to })),
+    )
+        .into_response())
+}
+
+fn record(state: &Shared, id: &str) -> Result<MoveRecord, ApiError> {
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "no such move");
+    if !valid_move_id(id) {
+        return Err(missing());
+    }
+    state.moves().get(id).cloned().ok_or_else(missing)
+}
+
+/// `GET /fleet/v1/moves/{id}` (view): the move's record.
+pub(super) async fn get(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<MoveRecord>, ApiError> {
+    authorize(&state, &headers, Role::View)?;
+    Ok(Json(record(&state, &id)?))
+}
+
+/// The owner's abort when the source was last heard from `unheard` ago (`None`: not since the
+/// server started): one away over [`SOURCE_AWAY`] can't confirm, so the move ends at once.
+fn abort_event(unheard: Option<std::time::Duration>) -> MoveEvent {
+    if unheard.is_none_or(|d| d > SOURCE_AWAY) {
+        MoveEvent::AbortSourceAway
+    } else {
+        MoveEvent::AbortRequested
+    }
+}
+
+/// `POST /fleet/v1/moves/{id}/abort` (view): give the move up, the session staying on its
+/// source. `409` once the move is committed (`already moved`) or over.
+pub(super) async fn abort(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<MoveRecord>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    let rec = record(&state, &id)?;
+    if let Some(why) = abort_refusal(&rec) {
+        return Err(conflict(why));
+    }
+    let unheard = state.registry().unheard_for(&rec.from, Instant::now());
+    let rec = state
+        .move_event(&id, abort_event(unheard))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such move"))?;
+    if let Some(why) = rec.committed().then(|| abort_refusal(&rec)).flatten() {
+        // Committed in between.
+        return Err(conflict(why));
+    }
+    tracing::info!(move_id = %id, view = %p.name, "fleet move: abort asked for");
+    Ok(Json(rec))
+}
+
+/// The move `id` for its source machine's pack calls: only that machine, only before the pack
+/// is in.
+fn source_move(
+    state: &Shared,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<(MoveRecord, String), ApiError> {
+    let p = authorize(state, headers, Role::Machine)?;
+    let rec = record(state, id)?;
+    if rec.from != p.name {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only the move's source machine uploads its pack",
+        ));
+    }
+    if rec.committed() || rec.ended() || rec.state == crate::fleet::proto::MoveStep::Aborting {
+        return Err(conflict("the move is over"));
+    }
+    Ok((rec, format!("{}:{}", p.role.as_str(), p.name)))
+}
+
+/// `POST /fleet/v1/moves/{id}/pack` (the move's source machine), an [`UploadRequest`]: start
+/// the pack's upload for the move's target. Chunks and status go through `/fleet/v1/uploads`.
+pub(super) async fn pack(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<UploadStatus>, ApiError> {
+    let (rec, owner) = source_move(&state, &headers, &id)?;
+    if rec.pack.is_some() {
+        return Err(conflict("the move's pack is already uploaded"));
+    }
+    let req: UploadRequest = json_body(
+        &body,
+        r#"{"name": "pack.tar", "size": 1234, "sha256": "<hex>"}"#,
+    )?;
+    Ok(Json(uploads(&state)?.create_pack(
+        &owner,
+        &rec.id,
+        &rec.to,
+        &req,
+        Instant::now(),
+    )?))
+}
+
+/// `POST /fleet/v1/moves/{id}/pack/{upload_id}/finish` (the move's source machine): check the
+/// pack whole (every chunk in, the hash right). It is then complete: the source reports
+/// `uploaded` with it, and the target downloads it.
+pub(super) async fn pack_finish(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, upload_id)): Path<(String, String)>,
+) -> Result<Json<UploadStatus>, ApiError> {
+    let (rec, owner) = source_move(&state, &headers, &id)?;
+    let (move_id, _) = uploads(&state)?.pack_info(&owner, &upload_id, Instant::now())?;
+    if move_id.as_deref() != Some(rec.id.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "that upload is not this move's pack",
+        ));
+    }
+    let st = state.clone();
+    let (o, u) = (owner.clone(), upload_id.clone());
+    tokio::task::spawn_blocking(move || {
+        uploads(&st)?.check(&o, &u, Instant::now())?;
+        Ok::<_, ApiError>(())
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(uploads(&state)?.status(
+        &owner,
+        &upload_id,
+        Instant::now(),
+    )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_abort_ends_at_once_when_the_source_is_away() {
+        use std::time::Duration;
+        let min = Duration::from_secs(60);
+        assert_eq!(abort_event(Some(min)), MoveEvent::AbortRequested);
+        assert_eq!(abort_event(Some(11 * min)), MoveEvent::AbortSourceAway);
+        assert_eq!(abort_event(None), MoveEvent::AbortSourceAway);
+    }
+
+    #[test]
+    fn versions_in_range_and_not_older() {
+        let ok = |s, t, force| check_versions(("laptop", s), ("mini-1", t), force).map_err(|e| e.1);
+        assert!(ok(Some("2.1.353"), Some("2.1.353"), false).is_ok());
+        assert!(ok(Some("2.1.350"), Some("2.1.353 (Claude Code)"), false).is_ok());
+        let older = ok(Some("2.1.353"), Some("2.1.350"), false).unwrap_err();
+        assert!(older.contains("older than 2.1.353 on laptop"), "{older}");
+        assert!(ok(Some("2.1.353"), Some("2.1.350"), true).is_ok());
+        let out = ok(Some("2.1.353"), Some("2.2.0"), true).unwrap_err();
+        assert!(out.contains("mini-1 has 2.2.0"), "{out}");
+        assert!(ok(None, Some("2.1.353"), false)
+            .unwrap_err()
+            .contains("laptop's Claude Code version"));
+    }
+}

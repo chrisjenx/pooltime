@@ -480,6 +480,44 @@ fn ui_loop(
                     c.rename(&id, &name).await
                 });
             }
+            Action::Move { session, to } => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let name = session.info.name;
+                    let msg = match c.move_session(&session.info.session_id, &to, false).await {
+                        Ok(m) => Msg::Done {
+                            text: format!("moving {name} to {}…", m.to),
+                            error: false,
+                            open: None,
+                        },
+                        Err(e) => Msg::Done {
+                            text: format!("can't move {name}: {}", refusal(&e)),
+                            error: true,
+                            open: None,
+                        },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            Action::AbortMove { session, move_id } => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let name = session.info.name;
+                    let msg = match c.abort_move(&move_id).await {
+                        Ok(_) => Msg::Done {
+                            text: format!("aborting the move of {name}"),
+                            error: false,
+                            open: None,
+                        },
+                        Err(e) => Msg::Done {
+                            text: format!("can't abort the move of {name}: {}", refusal(&e)),
+                            error: true,
+                            open: None,
+                        },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
             // Shown at once; sent once the keys stop ([`coalesce`]).
             Action::Reorder(changes) => places.reorder(changes, now),
             Action::MovePin(s, to) => places.move_pin(s, to, now),
@@ -770,6 +808,11 @@ fn finished(
             open: None,
         },
     }
+}
+
+/// What the server said when it refused, else the error.
+fn refusal(e: &anyhow::Error) -> String {
+    crate::fleet::retry::refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
 }
 
 /// Send one session change; a refusal puts the session back as the fleet has it. Success is

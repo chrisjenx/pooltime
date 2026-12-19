@@ -15,26 +15,33 @@ use serde_json::{json, Value};
 
 use crate::support::{eventually, procs};
 
-struct Server {
+pub(crate) struct Server {
     dir: Arc<tempfile::TempDir>,
     port: u16,
-    base: String,
+    pub(crate) base: String,
     fingerprint: String,
-    state: Arc<FleetState>,
+    pub(crate) state: Arc<FleetState>,
+    settings: Settings,
     rt: Option<tokio::runtime::Runtime>,
 }
 
 impl Server {
     fn start(dir: Arc<tempfile::TempDir>, port: u16) -> Server {
-        let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
-        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
         let settings = Settings {
             uploads: Some(server::uploads::UploadSettings::under(
                 dir.path().join("uploads"),
             )),
             ..Settings::default()
         };
-        let state = FleetState::new(auth, settings);
+        Server::start_with(dir, port, settings)
+    }
+
+    /// A server with `settings`, its state (certificate, machines, uploads) in `dir`, ticking
+    /// its moves as the daemon does.
+    pub(crate) fn start_with(dir: Arc<tempfile::TempDir>, port: u16, settings: Settings) -> Server {
+        let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
+        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+        let state = FleetState::new(auth, settings.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -49,6 +56,10 @@ impl Server {
         let port = listener.local_addr().unwrap().port();
         let router = server::router(state.clone());
         let cfg = tls::server_config(&material).unwrap();
+        {
+            let _guard = rt.enter();
+            state.start_move_ticks();
+        }
         rt.spawn(async move {
             let _ = server::serve(listener, cfg, router).await;
         });
@@ -58,6 +69,7 @@ impl Server {
             base: format!("https://127.0.0.1:{port}"),
             fingerprint: material.fingerprint,
             state,
+            settings,
             rt: Some(rt),
         }
     }
@@ -68,12 +80,12 @@ impl Server {
 
     /// Stop the server (dropping every connection) and start it again on the same port, state
     /// directory and certificate.
-    fn restart(mut self) -> Server {
+    pub(crate) fn restart(mut self) -> Server {
         self.rt.take().unwrap().shutdown_background();
         let port = self.port;
         let dir = self.dir.clone();
         std::thread::sleep(Duration::from_millis(200));
-        Server::start(dir, port)
+        Server::start_with(dir, port, self.settings.clone())
     }
 
     fn code(&self, role: Role, name: &str) -> String {
@@ -89,7 +101,7 @@ impl Server {
             .unwrap()
     }
 
-    async fn view_token(&self, name: &str) -> String {
+    pub(crate) async fn view_token(&self, name: &str) -> String {
         let jc =
             pooltime::fleet::server::auth::JoinCode::decode(&self.code(Role::View, name)).unwrap();
         let client = tls::pinned_client(
@@ -120,14 +132,14 @@ impl Drop for Server {
     }
 }
 
-struct View {
+pub(crate) struct View {
     client: reqwest::Client,
-    base: String,
+    pub(crate) base: String,
     token: String,
 }
 
 impl View {
-    async fn new(s: &Server) -> View {
+    pub(crate) async fn new(s: &Server) -> View {
         let pem = tls::join_trust(&s.base, &s.fingerprint).await.unwrap();
         View {
             client: tls::pinned_client(&pem).unwrap(),
@@ -136,14 +148,14 @@ impl View {
         }
     }
 
-    fn req(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn req(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
         self.client
             .request(method.parse().unwrap(), format!("{}{path}", self.base))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
             .bearer_auth(&self.token)
     }
 
-    async fn snapshot(&self) -> Option<Snapshot> {
+    pub(crate) async fn snapshot(&self) -> Option<Snapshot> {
         self.req("GET", "/fleet/v1/sessions")
             .send()
             .await
@@ -153,7 +165,7 @@ impl View {
             .ok()
     }
 
-    async fn post(&self, path: &str, body: Value) -> Value {
+    pub(crate) async fn post(&self, path: &str, body: Value) -> Value {
         self.req("POST", path)
             .json(&body)
             .send()
@@ -165,30 +177,57 @@ impl View {
     }
 }
 
+/// A fake `claude`: logs `cwd|args`, lists `agents.json`, and:
+/// - `--version`: `version` when there is one, else 2.1.99;
+/// - `--bg` (a dispatch): lists `agents-after.json` (and writes the new job's state when
+///   `write-state` exists); `--bg --resume <sid> --name=<n>`: after `resume-delay` seconds when
+///   that file exists, writes the job's (the id's first eight characters) `state.json` with
+///   this folder, and lists it running;
+/// - `stop` / `respawn` / `rm`: list `agents-stopped.json` / `agents-idle.json` /
+///   `agents-removed.json` when there is one; `respawn` also appends `answer` to the transcript
+///   named in `transcript`, and `rm` removes the job's folder.
 const FAKE_CLAUDE: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
+list() { if [ -f "$FAKE_DIR/$1" ]; then cp "$FAKE_DIR/$1" "$FAKE_DIR/agents.json"; fi; }
 case "$1" in
-  --version) echo "2.1.99 (Claude Code)" ;;
+  --version) if [ -f "$FAKE_DIR/version" ]; then cat "$FAKE_DIR/version"; else echo "2.1.99 (Claude Code)"; fi ;;
   agents) cat "$FAKE_DIR/agents.json" ;;
   --bg)
+    if [ "$2" = "--resume" ]; then
+      if [ -f "$FAKE_DIR/resume-delay" ]; then sleep "$(cat "$FAKE_DIR/resume-delay")"; fi
+      job=$(echo "$3" | cut -c1-8)
+      name="${4#--name=}"
+      mkdir -p "$FAKE_DIR/config/jobs/$job"
+      printf '{"sessionId":"%s","name":"%s","state":"working","cwd":"%s"}' "$3" "$name" "$PWD" > "$FAKE_DIR/config/jobs/$job/state.json"
+      printf '[{"id":"%s","sessionId":"%s","name":"%s","cwd":"%s","kind":"background","state":"working","pid":4343,"status":"busy"}]' "$job" "$3" "$name" "$PWD" > "$FAKE_DIR/agents.json"
+      printf 'backgrounded · %s · placed\n' "$job"
+      exit 0
+    fi
     cp "$FAKE_DIR/agents-after.json" "$FAKE_DIR/agents.json"
     if [ -f "$FAKE_DIR/write-state" ]; then
       mkdir -p "$FAKE_DIR/config/jobs/bbbb2222"
       printf '{"sessionId":"bbbb2222-0000-0000-0000-000000000002","name":"new","state":"working","cwd":"%s"}' "$PWD" > "$FAKE_DIR/config/jobs/bbbb2222/state.json"
     fi
     printf 'backgrounded · bbbb2222 · placed\n  claude agents ...\n' ;;
-  stop|rm) true ;;
+  stop) list agents-stopped.json ;;
+  respawn)
+    if [ -f "$FAKE_DIR/answer" ]; then cat "$FAKE_DIR/answer" >> "$(cat "$FAKE_DIR/transcript")"; fi
+    list agents-idle.json ;;
+  rm)
+    if [ -n "$2" ]; then rm -rf "$FAKE_DIR/config/jobs/$2"; fi
+    list agents-removed.json ;;
 esac
+true
 "#;
 
 const SESSION_A: &str = r#"{"id":"aaaa1111","sessionId":"aaaa1111-0000-0000-0000-000000000001","name":"first","cwd":"/r","kind":"background","state":"working"}"#;
 const SESSION_B: &str = r#"{"id":"bbbb2222","sessionId":"bbbb2222-0000-0000-0000-000000000002","name":"new","cwd":"/r","kind":"background","state":"working"}"#;
 
-struct Fake {
-    dir: tempfile::TempDir,
+pub(crate) struct Fake {
+    pub(crate) dir: tempfile::TempDir,
 }
 
 impl Fake {
-    fn new() -> Fake {
+    pub(crate) fn new() -> Fake {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         std::fs::write(p.join("claude.sh"), FAKE_CLAUDE).unwrap();
@@ -202,14 +241,14 @@ impl Fake {
         Fake { dir }
     }
 
-    fn argv(&self) -> Vec<String> {
+    pub(crate) fn argv(&self) -> Vec<String> {
         vec![
             "sh".into(),
             self.dir.path().join("claude.sh").to_string_lossy().into(),
         ]
     }
 
-    fn cli(&self) -> ClaudeCli {
+    pub(crate) fn cli(&self) -> ClaudeCli {
         let mut cli = ClaudeCli::new(self.argv());
         cli.config_dir = Some(self.dir.path().join("config"));
         cli.env
@@ -217,7 +256,7 @@ impl Fake {
         cli
     }
 
-    fn calls(&self) -> String {
+    pub(crate) fn calls(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("calls.log")).unwrap_or_default()
     }
 }
@@ -237,7 +276,7 @@ impl Agent {
     }
 }
 
-async fn join_and_configure(
+pub(crate) async fn join_and_configure(
     server: &Server,
     name: &str,
     fake: &Fake,
@@ -259,7 +298,7 @@ async fn join_and_configure(
     AgentConfig::load(fleet_dir).unwrap()
 }
 
-fn spawn_agent(cfg: AgentConfig, fake: &Fake) -> Agent {
+pub(crate) fn spawn_agent(cfg: AgentConfig, fake: &Fake) -> Agent {
     spawn_agent_with(cfg, fake.cli())
 }
 

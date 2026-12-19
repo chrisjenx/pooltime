@@ -11,7 +11,8 @@ use ratatui::Frame;
 use super::app::{App, Pointer};
 use super::model::{
     age, badge_rgb, done_but_working, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset,
-    state_group, state_label, summary, truncate, Entry, Group, Head, PrTone, RowId, ViewMode,
+    state_group, state_label, summary, truncate, Entry, Group, Head, MoveTone, PrTone, RowId,
+    ViewMode,
 };
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
@@ -30,7 +31,6 @@ pub const ROSE: Color = Color::Rgb(0xff, 0x6b, 0x80);
 const NAME_MAX: usize = 50;
 const AGE_WIDTH: usize = 3;
 const HEAD_HEIGHT: u16 = 5;
-const HELP_ROWS: u16 = 4;
 const INPUT_MAX_LINES: usize = 6;
 const PLACEHOLDER: &str = "describe a task for a new session";
 const ARMED: &str = "ctrl+x again to remove";
@@ -190,6 +190,15 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
+    } else if let Some(m) = &s.info.moving {
+        let (text, tone) = super::model::move_note(m);
+        let style = match tone {
+            MoveTone::Busy => Style::new().fg(LAVENDER),
+            MoveTone::Warning => Style::new().fg(AMBER),
+            MoveTone::Error => Style::new().fg(RED),
+            MoveTone::Quiet => grey(),
+        };
+        (text, style)
     } else if let Some(note) = app.assistant_note(s, now_ms) {
         (note, grey())
     } else if app.mode == ViewMode::Folder {
@@ -513,6 +522,18 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
     if app.renaming.is_some() {
         return "enter to save · esc to cancel".into();
     }
+    if let Some(pick) = &app.move_pick {
+        let name = app
+            .snap
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == pick.session_id)
+            .map_or("", |s| s.info.name.as_str());
+        return match pick.choices.first() {
+            Some(c) if c.to.is_none() => format!("{name}: enter to abort the move · esc to cancel"),
+            _ => format!("move {name}: ↑/↓ to choose · enter to move · esc to cancel"),
+        };
+    }
     if app.peek {
         return if app.reply.is_empty() {
             "enter to open · space to close · ctrl+x to remove"
@@ -547,6 +568,10 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         } else {
             format!("{fold} · ? for shortcuts")
         };
+    }
+    if app.can_move() && width >= 90 {
+        return "enter to open · space to reply · ctrl+x to remove · ctrl+g to move · ? for shortcuts"
+            .into();
     }
     "enter to open · space to reply · ctrl+x to remove · ? for shortcuts".into()
 }
@@ -602,16 +627,17 @@ fn new_session_footer(app: &App, now: Instant) -> bool {
         && !app.input.is_empty()
 }
 
-/// Claude Code's shortcut table (3 rows of 4), our additions folded in where it has room.
-fn help_cells(app: &App) -> [&'static str; 16] {
+/// Claude Code's shortcut table (rows of 4), our additions folded in where it has room; a fifth
+/// row for the move key when the fleet server moves sessions.
+fn help_cells(app: &App) -> Vec<&'static str> {
     if app.mode == ViewMode::Assistant {
-        return super::assistant::help_cells();
+        return super::assistant::help_cells().to_vec();
     }
     let pin = match app.selected_session() {
         Some(s) if s.info.pinned => "ctrl+t to unpin",
         _ => "ctrl+t to pin",
     };
-    [
+    let mut cells = vec![
         "shift+↑/↓ to reorder",
         "opt+↑/↓ to jump groups",
         "@ to mention",
@@ -628,21 +654,35 @@ fn help_cells(app: &App) -> [&'static str; 16] {
         "ctrl+] to leave a session",
         "ctrl+v to paste an image",
         "p to switch profiles",
-    ]
+    ];
+    if app.can_move() {
+        cells.extend(["ctrl+g to move", "", "", ""]);
+    }
+    cells
+}
+
+/// The rows the help table takes, when it shows.
+fn help_rows(app: &App) -> u16 {
+    if app.help {
+        (help_cells(app).len() / 4) as u16
+    } else {
+        0
+    }
 }
 
 fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let cells = help_cells(app);
+    let rows = cells.len() / 4;
     let widths: Vec<usize> = (0..4)
         .map(|c| {
-            (0..HELP_ROWS as usize)
+            (0..rows)
                 .map(|r| cells[r * 4 + c].chars().count())
                 .max()
                 .unwrap_or(0)
                 + 4
         })
         .collect();
-    (0..HELP_ROWS as usize)
+    (0..rows)
         .map(|r| {
             let mut line = String::from("  ");
             for c in 0..4 {
@@ -1181,15 +1221,15 @@ fn fit_suggestions(n: usize, room: u16) -> (usize, u16) {
 }
 
 /// The peek box's tallest height in `area` (see [`layout`]).
-fn peek_room(area: Rect, help: bool) -> u16 {
-    let foot = if help { HELP_ROWS } else { 1 };
+fn peek_room(area: Rect, help: u16) -> u16 {
+    let foot = help.max(1);
     area.height.saturating_sub(HEAD_HEIGHT + foot + 3).max(5)
 }
 
 /// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
-/// `suggestions` how many completions there are.
-fn layout(area: Rect, help: bool, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
-    let foot = if help { HELP_ROWS } else { 1 };
+/// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
+fn layout(area: Rect, help: u16, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
+    let foot = help.max(1);
     // The peek box takes the input's place, as in Claude Code.
     let (peek, input, rules) = match peek {
         Some(wanted) => (wanted.min(peek_room(area, help)), 0, 0),
@@ -1289,7 +1329,18 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let inner_w = peek_inner(area.width);
     let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
     let input = input_lines(app, area.width);
-    let suggestions = app.suggestions();
+    // The ctrl+g picker lists where it goes in the completions' place.
+    let suggestions = match &app.move_pick {
+        Some(pick) => pick
+            .choices
+            .iter()
+            .map(|c| super::model::Suggestion {
+                text: c.label.clone(),
+                detail: c.detail.clone(),
+            })
+            .collect(),
+        None => app.suggestions(),
+    };
     // The reply's completions go in the peek box, under the reply line.
     let (reply_suggestions, suggestions) = if peek_parts.is_some() {
         (suggestions, Vec::new())
@@ -1298,13 +1349,19 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(area, app.help).saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(area, help_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
         .as_ref()
         .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
-    let areas = layout(area, app.help, wanted, input.0.len(), suggestions.len());
+    let areas = layout(
+        area,
+        help_rows(app),
+        wanted,
+        input.0.len(),
+        suggestions.len(),
+    );
     let mut hit = Hit {
         list: areas.list,
         ..Hit::default()
@@ -1419,7 +1476,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         frame.render_widget(
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
-                app.sugg_index,
+                app.move_pick.as_ref().map_or(app.sugg_index, |p| p.index),
                 SUGGESTIONS_SHOWN,
                 width,
             )),

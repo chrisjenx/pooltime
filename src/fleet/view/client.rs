@@ -13,6 +13,7 @@ use crate::fleet::proto::{
     AttachRequest, CommandResult, PastedImage, Snapshot, TunnelGrant, PROTOCOL_VERSION,
     VERSION_HEADER,
 };
+use crate::fleet::server::moves::MoveRecord;
 use crate::fleet::tls;
 use crate::fsutil::atomic_write;
 use crate::sse::SseParser;
@@ -217,6 +218,14 @@ impl std::fmt::Debug for JoinCodeAnswer {
             .field("code", &self.code)
             .finish_non_exhaustive()
     }
+}
+
+/// The server's answer to [`Client::move_session`]: the move's id and the machine it goes to
+/// (`@remote` / `@local` resolved).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct MoveAccepted {
+    pub move_id: String,
+    pub to: String,
 }
 
 /// A field of a level or care change: leave it, clear it (back to the default), or set it.
@@ -693,6 +702,16 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> anyhow::Result<Value> {
+        self.write(method, path, body).await
+    }
+
+    /// A write, its answer decoded as `T`: sent again when a proxy rate limits it.
+    async fn write<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> anyhow::Result<T> {
         let body = body.map(|b| serde_json::to_vec(&b)).transpose()?;
         retry_rate_limited(|| async {
             let mut req = self.request(method.clone(), path).timeout(COMMAND_TIMEOUT);
@@ -881,6 +900,49 @@ impl Client {
                 crate::cli::client::seg(session_id)
             ),
             Some(json!({ "driving": driving })),
+        )
+        .await
+    }
+
+    /// `POST /sessions/{id}/move`: ask for the session to move to `to` (a machine, `@remote` or
+    /// `@local`). `force` skips the wind-down (whatever runs is stopped now, with no handover)
+    /// and lets a machine with an older Claude Code take it. A refusal is a
+    /// [`crate::fleet::retry::Refused`] saying why.
+    pub async fn move_session(
+        &self,
+        session_id: &str,
+        to: &str,
+        force: bool,
+    ) -> anyhow::Result<MoveAccepted> {
+        self.write(
+            reqwest::Method::POST,
+            &format!("/sessions/{}/move", crate::cli::client::seg(session_id)),
+            Some(json!({ "to": to, "force": force })),
+        )
+        .await
+    }
+
+    /// `GET /moves/{id}`: where the move is.
+    pub async fn get_move(&self, move_id: &str) -> anyhow::Result<MoveRecord> {
+        let resp = self
+            .request(
+                reqwest::Method::GET,
+                &format!("/moves/{}", crate::cli::client::seg(move_id)),
+            )
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
+    /// `POST /moves/{id}/abort`: give the move up, the session staying where it was (refused
+    /// once committed).
+    pub async fn abort_move(&self, move_id: &str) -> anyhow::Result<MoveRecord> {
+        self.write(
+            reqwest::Method::POST,
+            &format!("/moves/{}/abort", crate::cli::client::seg(move_id)),
+            None,
         )
         .await
     }
