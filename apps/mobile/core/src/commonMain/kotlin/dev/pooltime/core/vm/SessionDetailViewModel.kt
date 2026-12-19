@@ -249,9 +249,11 @@ class SessionDetailViewModel(
         val working = session?.let(::runningTurn) == true && !t.cached
         // Replies sent from here show at once, after the conversation, until the transcript has them.
         val unseen = unseenReplies(sent, items, nowMs(), working = working || t.cached)
-        if (unseen.size < sent.size) {
-            val gone = sent.map { it.id }.toSet() - unseen.map { it.id }.toSet()
-            pending.update { cur -> cur.filterNot { it.id in gone } }
+        if (unseen != sent) {
+            // Those that arrived go; those left keep which prompts the others took. One sent meanwhile stays as it is.
+            val left = unseen.associateBy { it.id }
+            val checked = sent.mapTo(HashSet()) { it.id }
+            pending.update { cur -> cur.mapNotNull { if (it.id in checked) left[it.id] else it } }
         }
         val waiting = pendingItems(unseen)
         // A pending question holds Claude Code's turn, but its job file often still says
