@@ -64,6 +64,10 @@ pub struct AgentConfig {
     /// projects off it while a heavy machine has room).
     #[serde(default, skip_serializing_if = "is_heavy")]
     pub role: crate::fleet::proto::MachineRole,
+    /// `local` (the machine the owner works at: a laptop) or `remote`. Unset is not written and
+    /// counts as `remote`; a headless service install sets `remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<crate::fleet::proto::MachineLocation>,
     /// Project weight units this machine carries; unset derives it from the hardware.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<u32>,
@@ -287,6 +291,7 @@ impl AgentConfig {
             custom_probe: None,
             max_sessions: default_max_sessions(),
             role: Default::default(),
+            location: None,
             capacity: None,
             auto_update: default_auto_update(),
             cleanup: CleanupConfig::default(),
@@ -868,5 +873,22 @@ mod tests {
         let back = AgentConfig::load(dir.path()).unwrap();
         assert_eq!(back.role, crate::fleet::proto::MachineRole::Light);
         assert_eq!(back.capacity, Some(4));
+    }
+
+    #[test]
+    fn location_round_trips_and_unset_is_omitted() {
+        use crate::fleet::proto::MachineLocation;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(!text.contains("location"), "{text}");
+        assert_eq!(AgentConfig::load(dir.path()).unwrap().location, None);
+        c.location = Some(MachineLocation::Local);
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(text.contains("location = \"local\""), "{text}");
+        let back = AgentConfig::load(dir.path()).unwrap();
+        assert_eq!(back.location, Some(MachineLocation::Local));
     }
 }

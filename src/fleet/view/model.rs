@@ -1887,6 +1887,7 @@ mod tests {
             profiles: vec![],
             capacity: None,
             role: None,
+            location: None,
         };
         let mut s = snap(vec![]);
         s.machines = vec![

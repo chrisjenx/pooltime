@@ -51,6 +51,7 @@ pub fn build(
         max_sessions: Some(capacity),
         profiles: Vec::new(),
         role: Some(cfg.role),
+        location: cfg.location,
         capacity: Some(capacity),
         update: None,
     }
@@ -131,6 +132,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         max_sessions,
         profiles,
         role,
+        location,
         capacity,
         update,
     } = a;
@@ -148,6 +150,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *max_sessions == b.max_sessions
         && *profiles == b.profiles
         && *role == b.role
+        && *location == b.location
         && *capacity == b.capacity
         && *update == b.update
         && same_worktrees_and_cleanups(resources, &b.resources)

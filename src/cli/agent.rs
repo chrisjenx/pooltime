@@ -113,6 +113,11 @@ pub enum AgentCmd {
         /// prefer it).
         #[arg(long, value_name = "ROLE", value_parser = parse_role)]
         role: Option<crate::fleet::proto::MachineRole>,
+        /// Where this machine sits: `local` (the one you work at: a laptop) or `remote` (one
+        /// you reach over the network). Unset counts as `remote`; `agent service install
+        /// --headless` sets `remote` when unset. `@local` and `@remote` target by it.
+        #[arg(long, value_name = "LOCATION", value_parser = parse_location)]
+        location: Option<crate::fleet::proto::MachineLocation>,
         /// Project weight units this machine carries (heavy project 3, medium 2, light 1);
         /// `auto` derives it from the hardware: min(cores / 1.5, memory GB / 5), halved for
         /// `--role light`.
@@ -425,6 +430,25 @@ fn parse_role(s: &str) -> Result<crate::fleet::proto::MachineRole, String> {
     }
 }
 
+fn parse_location(s: &str) -> Result<crate::fleet::proto::MachineLocation, String> {
+    use crate::fleet::proto::MachineLocation;
+    match s {
+        "local" => Ok(MachineLocation::Local),
+        "remote" => Ok(MachineLocation::Remote),
+        _ => Err("expected local or remote".into()),
+    }
+}
+
+/// A headless service install marks the machine `remote`, unless it already has a location
+/// (the owner may have set `local`). Returns whether `cfg` changed.
+fn apply_headless_location(cfg: &mut AgentConfig, headless: bool) -> bool {
+    if headless && cfg.location.is_none() {
+        cfg.location = Some(crate::fleet::proto::MachineLocation::Remote);
+        return true;
+    }
+    false
+}
+
 fn parse_capacity(s: &str) -> Result<Capacity, String> {
     if s == "auto" {
         return Ok(Capacity::Auto);
@@ -449,8 +473,9 @@ fn describe_placement(cfg: &AgentConfig) -> String {
         "derived from this machine's cores and memory"
     };
     format!(
-        "role {}, capacity {cap} weight units ({how})",
-        cfg.role.as_str()
+        "role {}, location {}, capacity {cap} weight units ({how})",
+        cfg.role.as_str(),
+        cfg.location.unwrap_or_default().as_str()
     )
 }
 
@@ -1131,6 +1156,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             share_hidden,
             project_colors,
             role,
+            location,
             capacity,
             trust,
             auto_update,
@@ -1140,9 +1166,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.auto_update = on;
             }
             let new_repos: Vec<String> = repos.iter().map(|(n, _)| n.clone()).collect();
-            let placing = role.is_some() || capacity.is_some();
+            let placing = role.is_some() || location.is_some() || capacity.is_some();
             if let Some(r) = role {
                 cfg.role = r;
+            }
+            if let Some(l) = location {
+                cfg.location = Some(l);
             }
             match capacity {
                 Some(Capacity::Units(n)) => cfg.capacity = Some(n),
@@ -1326,6 +1355,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     );
                 }
             }
+            if apply_headless_location(&mut cfg, headless) {
+                cfg.save(&dir)?;
+                println!("location remote (saved to agent.toml; `agent set --location local` changes it)");
+            }
             let job = service::Job::named(service::Role::Agent, name);
             let opts = service::Options {
                 headless,
@@ -1464,6 +1497,33 @@ mod tests {
 
     fn cfg() -> AgentConfig {
         AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into())
+    }
+
+    #[test]
+    fn headless_install_sets_remote_when_unset() {
+        use crate::fleet::proto::MachineLocation;
+        let mut c = cfg();
+        assert!(!apply_headless_location(&mut c, false));
+        assert_eq!(c.location, None, "a login-session install leaves it unset");
+        assert!(apply_headless_location(&mut c, true));
+        assert_eq!(c.location, Some(MachineLocation::Remote));
+    }
+
+    #[test]
+    fn headless_install_keeps_explicit_local() {
+        use crate::fleet::proto::MachineLocation;
+        let mut c = cfg();
+        c.location = Some(MachineLocation::Local);
+        assert!(!apply_headless_location(&mut c, true));
+        assert_eq!(c.location, Some(MachineLocation::Local));
+    }
+
+    #[test]
+    fn location_flag_values() {
+        use crate::fleet::proto::MachineLocation;
+        assert_eq!(parse_location("local"), Ok(MachineLocation::Local));
+        assert_eq!(parse_location("remote"), Ok(MachineLocation::Remote));
+        assert!(parse_location("moon").is_err());
     }
 
     #[test]

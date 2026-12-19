@@ -2413,6 +2413,7 @@ mod tests {
             profiles: vec![],
             capacity: None,
             role: None,
+            location: None,
         }
     }
 

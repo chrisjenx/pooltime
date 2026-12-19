@@ -407,6 +407,7 @@ impl Registry {
                 pooltime_version: e.report.pooltime_version.clone(),
                 profiles: e.report.profiles.clone(),
                 role: e.report.role,
+                location: e.report.location,
                 capacity: e.report.capacity.or(e.report.max_sessions),
                 update: e.report.update.clone(),
             })
