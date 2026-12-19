@@ -69,8 +69,9 @@ fn load_cores() -> u32 {
 }
 
 /// The command kinds this agent runs; tunnels, uploads, attach and serving fetches as its
-/// `[tunnel]`, `[uploads]`, `[attach]` and `[actions]` allow (receiving a fetch always), and moves only on a Claude Code version they are tested with (the rewind
-/// range, or any with `[rewind] any_claude_version`; turning rewind off does not turn moves off).
+/// `[tunnel]`, `[uploads]`, `[attach]` and `[actions]` allow (receiving a fetch always), and
+/// moves only on a Claude Code version they are tested with (the rewind range, or any with
+/// `[rewind] any_claude_version`; turning rewind off does not turn moves off).
 fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     let mut caps: Vec<String> = [
         capability::DISPATCH,

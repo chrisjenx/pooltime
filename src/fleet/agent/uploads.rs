@@ -259,7 +259,7 @@ impl Incoming {
             let target = self.dir.join(&cand);
             // A hard link never replaces what is there (nor follows a link there): the name is
             // free or it fails.
-            match std::fs::hard_link(&self.temp, &target) {
+            match hard_link(&self.temp, &target) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&self.temp);
                     return Ok(format!("{sub}/{cand}"));
@@ -280,8 +280,11 @@ impl Incoming {
                             return Err(e).with_context(|| format!("name {}", target.display()))
                         }
                     }
-                    std::fs::rename(&self.temp, &target)
-                        .with_context(|| format!("name {}", target.display()))?;
+                    if let Err(e) = rename(&self.temp, &target) {
+                        // No empty file is left under the real name.
+                        let _ = std::fs::remove_file(&target);
+                        return Err(e).with_context(|| format!("name {}", target.display()));
+                    }
                     return Ok(format!("{sub}/{cand}"));
                 }
                 Err(_) => continue,
@@ -289,6 +292,32 @@ impl Incoming {
         }
         bail!("no free name for {name} in {}", self.dir.display())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: make [`hard_link`] fail as on a volume without hard links.
+    static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: make [`rename`] fail.
+    static FAIL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`std::fs::hard_link`] (failing in tests that ask, as with no hard links).
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_HARD_LINKS.with(|c| c.get()) {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    std::fs::hard_link(from, to)
+}
+
+/// [`std::fs::rename`] (failing in tests that ask).
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_RENAME.with(|c| c.get()) {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+    }
+    std::fs::rename(from, to)
 }
 
 /// `dir` is a plain folder: not a link, not a file.
@@ -499,6 +528,47 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// Runs `f` as on a volume without hard links (and, with `fail_rename`, failing renames).
+    fn without_hard_links<T>(fail_rename: bool, f: impl FnOnce() -> T) -> T {
+        NO_HARD_LINKS.with(|c| c.set(true));
+        FAIL_RENAME.with(|c| c.set(fail_rename));
+        let out = f();
+        NO_HARD_LINKS.with(|c| c.set(false));
+        FAIL_RENAME.with(|c| c.set(false));
+        out
+    }
+
+    #[test]
+    fn without_hard_links_a_file_still_never_replaces_or_follows() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join(FETCHED);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("b.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink("../outside.txt", dir.join("a.txt")).unwrap();
+        let (a, b) = without_hard_links(false, || {
+            (
+                receive_in(d.path(), "a.txt", b"new a").unwrap(),
+                receive_in(d.path(), "b.txt", b"new b").unwrap(),
+            )
+        });
+        assert_eq!(a, ".pooltime-fetched/a (2).txt");
+        assert_eq!(b, ".pooltime-fetched/b (2).txt");
+        assert!(!d.path().join("outside.txt").exists(), "link followed");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dir.join("a (2).txt")).unwrap(), b"new a");
+        assert_eq!(std::fs::read(dir.join("b (2).txt")).unwrap(), b"new b");
+        assert_eq!(files(&dir), ["a (2).txt", "a.txt", "b (2).txt", "b.txt"]);
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_no_empty_file_under_the_name() {
+        let d = tempfile::tempdir().unwrap();
+        let e = without_hard_links(true, || receive_in(d.path(), "c.txt", b"data")).unwrap_err();
+        assert!(e.to_string().contains("c.txt"), "{e}");
+        // Neither the probe nor the temporary file stays.
+        assert!(files(&d.path().join(FETCHED)).is_empty());
     }
 
     #[test]

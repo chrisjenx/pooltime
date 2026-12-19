@@ -2419,11 +2419,18 @@ async fn action_fetch(
     let (cfg, path, home) = (cfg.clone(), path.to_owned(), home.map(Path::to_path_buf));
     let served = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, String), String> {
         let real = super::actions::served_file(&cfg, &path, home.as_deref())?;
+        // Never through a link swapped in since, and never blocking on a FIFO swapped in.
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&real)
-            .map_err(|_| format!("no such file: {path}"))?;
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    format!("not shared: {path} is a link")
+                } else {
+                    format!("no such file: {path}")
+                }
+            })?;
         // What was opened is checked again: the policy's look was a moment ago.
         let meta = file
             .metadata()
