@@ -436,8 +436,22 @@ not listed one by one, so over- and under-killing show without filling the log.
 
 ## Status
 
-Part 1 is built (see the PR "sessions clean up after themselves"): the cleaner registry and modes
-(`[cleanup] mode`, `off`, `report_only`), the shared fail-closed liveness check, merge detection
-through `gh pr list` `headRefOid`, the unmerged removal tiers with backup refs, event-driven removal
-on PR merge, stop and remove, the no-project folders with their trash, `@home` in the view, server,
-`fleet_start` and app, and the cleanup log (`pooltime agent cleanup --log`). Parts 2 to 5 are not.
+Part 1 is built: the cleaner modes (`[cleanup] mode`, `off`, `report_only`) and the `Cleaner`
+trait with plan/apply (`src/fleet/agent/cleanup/registry.rs`; the no-project folder cleaner uses
+it, while the worktree, build-output and cache code keeps its own loop in `run_pass` and honours the
+same modes, to be moved onto the trait with Part 3); the shared fail-closed liveness check
+(`cleanup/live.rs`: process cwds with the agent's own cwd as the probe's self-check, argv mentions,
+listed sessions with the owner discounted on events, transcripts by project folder or `"cwd"` field,
+stale worktree locks by pid); merge detection through `gh pr list` `headRefOid` (`cleanup/prs.rs`);
+the removal tiers with backup refs, nested worktrees deepest first, no-`.git` husks kept
+(`worktrees.rs`); event-driven removal on PR merge (after `merged_settle_minutes`), stop and
+removal (`cleanup/events.rs`, `run_event_pass`); no-project folders with marker, trash and grace
+(`cleanup/folders.rs`) and `@home` / `@~` in the view, `pooltime view start @home`, the server
+(`folder`, capability `home_folder`), `fleet_start` (`folder: true`) and the app ("No project");
+the cleanup log in the format above (`cleanup/log.rs`, `pooltime agent cleanup --log`/`--json`);
+folder sizes and cleanup notes on session rows (`SessionInfo::folder_bytes`, `cleaned`).
+
+Not yet: `roots` and repo-root worktrees, stubs, `gh repo view` for the default branch, Gradle-home
+liveness, the parked discount, `CleanupStatus` in `Resources` (Part 2), tiers, alerts, build output
+v2, caches, process reaping (Parts 2 to 5). Trust entries the agent added for a deleted folder stay
+in the profile's `.claude.json`.
