@@ -572,6 +572,29 @@ mod tests {
     }
 
     #[test]
+    fn peer_row_is_not_owner_activity() {
+        let peer = line(json!({
+            "type": "user", "isMeta": true, "timestamp": "2026-12-01T11:00:00Z",
+            "origin": {"kind": "peer", "from": "uds:/tmp/cc-socks/1.sock", "verifiedPeerPid": 2,
+                "msg_id": "m1", "name": "remote-helper", "fromMode": "prompting", "body": "hi"},
+            "message": {"content": [{"type": "text", "text": "hi"}]}}));
+        let text = [
+            human("do it", "2026-12-01T10:00:00Z"),
+            says("working"),
+            peer,
+            says("answering the peer"),
+        ]
+        .join("\n");
+        let p = parse(&text, 12);
+        assert_eq!(p.last_user_at, Some(1_796_119_200_000));
+        assert_eq!(
+            p.said.len(),
+            2,
+            "a peer message does not reset what was said"
+        );
+    }
+
+    #[test]
     fn an_answered_question_is_not_open_and_sidechains_are_skipped() {
         let side = line(json!({"type": "assistant", "isSidechain": true,
             "message": {"content": [{"type": "text", "text": "subagent chatter"}]}}));

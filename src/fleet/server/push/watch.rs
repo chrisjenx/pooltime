@@ -121,6 +121,8 @@ impl Detector {
                 && !seen.busy
                 && before.is_some_and(|b| b.busy)
                 && !wakes_again(s)
+                // Sessions chatting would buzz the phone each exchange.
+                && s.info.turn_origin.as_deref() != Some("peer")
             {
                 Some(PushEvent::Finished)
             } else {
@@ -330,6 +332,43 @@ mod tests {
         );
         assert_eq!(t[0].name, "name-a");
         assert!(d.next(&next, now).is_empty());
+    }
+
+    #[test]
+    fn peer_started_turn_does_not_push_finished() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let mut working = sess("a", SessionState::Working);
+        working.info.turn_origin = Some("peer".into());
+        d.next(&snap(vec![working]), now);
+        let mut done = sess("a", SessionState::Done);
+        done.info.turn_origin = Some("peer".into());
+        assert!(d.next(&snap(vec![done]), now).is_empty());
+        // The owner's own turn still finishes out loud.
+        let mut working = sess("b", SessionState::Working);
+        working.info.turn_origin = Some("human".into());
+        d.next(&snap(vec![working]), now);
+        let mut done = sess("b", SessionState::Done);
+        done.info.turn_origin = Some("human".into());
+        assert_eq!(
+            events(&d.next(&snap(vec![done]), now)),
+            [("b", PushEvent::Finished)]
+        );
+    }
+
+    #[test]
+    fn peer_started_turn_still_pushes_needs_input() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let mut working = sess("a", SessionState::Working);
+        working.info.turn_origin = Some("peer".into());
+        d.next(&snap(vec![working]), now);
+        let mut blocked = sess("a", SessionState::Blocked);
+        blocked.info.turn_origin = Some("peer".into());
+        assert_eq!(
+            events(&d.next(&snap(vec![blocked]), now)),
+            [("a", PushEvent::NeedsInput)]
+        );
     }
 
     #[test]
