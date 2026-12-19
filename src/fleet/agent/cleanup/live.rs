@@ -13,8 +13,14 @@ use crate::fleet::proto::{SessionInfo, SessionState, SessionStatus};
 /// How recently a transcript must have been written to keep the paths it names.
 pub const ACTIVITY_WINDOW: Duration = Duration::from_secs(180 * 60);
 
-/// How much of the end of each recent transcript is read for `"cwd"` fields.
+/// How much of the end of each recent transcript is read for `"cwd"` fields at first; when
+/// that holds no whole line, up to [`MAX_TAIL_BYTES`] is read.
 const TAIL_BYTES: u64 = 256 * 1024;
+const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Claude Code cuts a project folder name longer than this and appends a hash of the whole
+/// path, so a long path only matches by this many leading characters.
+pub const MAX_PROJECT_DIR: usize = 200;
 
 /// One recently written transcript: the session it belongs to (its file stem), its project
 /// folder name under `projects/`, the working directories its newest lines name, and when it
@@ -23,7 +29,8 @@ const TAIL_BYTES: u64 = 256 * 1024;
 pub struct TranscriptHit {
     pub session_id: String,
     pub project_dir: String,
-    pub cwds: Vec<PathBuf>,
+    /// `None` when they couldn't be read: the transcript then counts as naming every path.
+    pub cwds: Option<Vec<PathBuf>>,
     pub written: SystemTime,
 }
 
@@ -65,14 +72,12 @@ pub fn scan_transcripts(
             }
             let project_dir = p.file_name().to_string_lossy().into_owned();
             let files = std::fs::read_dir(p.path()).ok()?;
-            for f in files.flatten() {
-                let path = f.path();
+            for f in files {
+                let path = f.ok()?.path();
                 if path.extension().is_none_or(|e| e != "jsonl") {
                     continue;
                 }
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
+                let meta = std::fs::symlink_metadata(&path).ok()?;
                 let Ok(written) = meta.modified() else {
                     return None;
                 };
@@ -95,28 +100,41 @@ pub fn scan_transcripts(
 }
 
 /// The distinct `"cwd"` fields of the JSON lines at the end of the transcript at `path` (a
-/// text mention of a path is not one: only the field counts).
-fn tail_cwds(path: &Path) -> Vec<PathBuf> {
+/// text mention of a path is not one: only the field counts). `None` when it can't be read,
+/// or when even the last [`MAX_TAIL_BYTES`] hold no whole line (one huge line was cut).
+fn tail_cwds(path: &Path) -> Option<Vec<PathBuf>> {
+    let mut want = TAIL_BYTES;
+    loop {
+        match tail_cwds_within(path, want)? {
+            Some(cwds) => return Some(cwds),
+            None if want < MAX_TAIL_BYTES => want = (want * 4).min(MAX_TAIL_BYTES),
+            None => return None,
+        }
+    }
+}
+
+/// The `"cwd"` fields within the last `want` bytes; `Some(None)` when those were cut from a
+/// longer file and hold no whole JSON line; `None` when the file can't be read.
+fn tail_cwds_within(path: &Path, want: u64) -> Option<Option<Vec<PathBuf>>> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(TAIL_BYTES);
-    if f.seek(SeekFrom::Start(start)).is_err() {
-        return Vec::new();
-    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(want);
+    f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
-    if f.take(TAIL_BYTES).read_to_end(&mut buf).is_err() {
-        return Vec::new();
-    }
+    f.take(want).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     let mut out: Vec<PathBuf> = Vec::new();
-    // The first line may be cut: it simply fails to parse.
-    for line in text.lines() {
+    let mut whole = 0usize;
+    for (i, line) in text.lines().enumerate() {
+        // The first line of a cut tail is partial: it never counts.
+        if i == 0 && start > 0 {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        whole += 1;
         if let Some(c) = v.get("cwd").and_then(|c| c.as_str()) {
             let p = PathBuf::from(c);
             if !out.contains(&p) {
@@ -124,7 +142,22 @@ fn tail_cwds(path: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    out
+    if start > 0 && whole == 0 {
+        return Some(None);
+    }
+    Some(Some(out))
+}
+
+/// Whether the project folder name `dir` (under `projects/`) may be the one Claude Code made
+/// for `name` (see [`project_dir_name`]) or a folder inside it. A name longer than
+/// [`MAX_PROJECT_DIR`] was cut and hashed, so its leading characters are all there is to match.
+fn project_dir_matches(dir: &str, name: &str) -> bool {
+    if dir == name || dir.starts_with(&format!("{name}-")) {
+        return true;
+    }
+    name.len() >= MAX_PROJECT_DIR
+        && name.is_char_boundary(MAX_PROJECT_DIR)
+        && dir.starts_with(&name[..MAX_PROJECT_DIR])
 }
 
 /// What runs on the machine, as one pass sampled it. Each part is `None` when it could not be
@@ -222,12 +255,10 @@ impl Snapshot {
         };
         let names: Vec<String> = paths.iter().map(|p| project_dir_name(p)).collect();
         for t in transcripts {
-            let named = names
-                .iter()
-                .any(|n| t.project_dir == *n || t.project_dir.starts_with(&format!("{n}-")))
+            let named = names.iter().any(|n| project_dir_matches(&t.project_dir, n))
                 || t.cwds
-                    .iter()
-                    .any(|c| paths.iter().any(|p| c.starts_with(p)));
+                    .as_ref()
+                    .is_none_or(|cwds| cwds.iter().any(|c| paths.iter().any(|p| c.starts_with(p))));
             if !named {
                 continue;
             }
@@ -360,7 +391,7 @@ mod tests {
                 transcripts: Some(vec![TranscriptHit {
                     session_id: "s2".into(),
                     project_dir: "-w".into(),
-                    cwds: vec!["/w/a/sub".into()],
+                    cwds: Some(vec!["/w/a/sub".into()]),
                     written: now - 5 * MIN,
                 }]),
                 ..quiet()
@@ -369,7 +400,7 @@ mod tests {
                 transcripts: Some(vec![TranscriptHit {
                     session_id: "s3".into(),
                     project_dir: "-w-a".into(),
-                    cwds: vec![],
+                    cwds: Some(vec![]),
                     written: now - 5 * MIN,
                 }]),
                 ..quiet()
@@ -409,7 +440,7 @@ mod tests {
         let hit = |id: &str, ago| TranscriptHit {
             session_id: id.into(),
             project_dir: "-w-a".into(),
-            cwds: vec![],
+            cwds: Some(vec![]),
             written: now - ago,
         };
         s.transcripts = Some(vec![hit("s1", 40 * MIN)]);
@@ -464,6 +495,79 @@ mod tests {
             scan_transcripts(&[tmp.path().join("none")], now, ACTIVITY_WINDOW),
             Some(vec![])
         );
+    }
+
+    #[test]
+    fn a_transcript_whose_tail_cannot_be_read_names_every_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let proj = profile.join("projects").join("-elsewhere");
+        std::fs::create_dir_all(&proj).unwrap();
+        let now = SystemTime::now();
+        let hit = |name: &str| {
+            scan_transcripts(std::slice::from_ref(&profile), now, ACTIVITY_WINDOW)
+                .unwrap()
+                .into_iter()
+                .find(|h| h.session_id == name)
+                .unwrap()
+        };
+        // A whole line well before the last 256 KiB, then one long line: read further back.
+        let long = format!(
+            "{{\"cwd\":\"/w/a\"}}\n{{\"type\":\"user\",\"cwd\":\"/w/b\",\"t\":\"{}\"}}\n",
+            "x".repeat(600 * 1024)
+        );
+        std::fs::write(proj.join("long.jsonl"), &long).unwrap();
+        assert_eq!(
+            hit("long").cwds,
+            Some(vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")])
+        );
+        // One line longer than everything read: unknown.
+        let huge = format!(
+            "{{\"cwd\":\"/w/a\",\"t\":\"{}\"}}\n",
+            "x".repeat((MAX_TAIL_BYTES + 1024) as usize)
+        );
+        std::fs::write(proj.join("huge.jsonl"), &huge).unwrap();
+        assert_eq!(hit("huge").cwds, None);
+        let s = Snapshot {
+            transcripts: Some(vec![hit("huge")]),
+            ..quiet()
+        };
+        assert!(s.why_live(Path::new("/w/anything"), None, now).is_some());
+        std::fs::remove_file(proj.join("huge.jsonl")).unwrap();
+        // A transcript that can't be opened: unknown too.
+        use std::os::unix::fs::PermissionsExt;
+        let locked = proj.join("locked.jsonl");
+        std::fs::write(&locked, "{\"cwd\":\"/w/a\"}\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::File::open(&locked).is_ok(); // root reads anything
+        if !readable {
+            assert_eq!(hit("locked").cwds, None);
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn a_long_path_matches_claude_codes_cut_and_hashed_folder_name() {
+        let now = SystemTime::now();
+        let long = format!("/w/{}", "deep-folder/".repeat(30));
+        let long = Path::new(long.trim_end_matches('/'));
+        let name = project_dir_name(long);
+        assert!(name.len() > MAX_PROJECT_DIR);
+        let cut = format!("{}-1a2b3c", &name[..MAX_PROJECT_DIR]);
+        let s = Snapshot {
+            transcripts: Some(vec![TranscriptHit {
+                session_id: "s1".into(),
+                project_dir: cut.clone(),
+                cwds: Some(vec![]),
+                written: now - MIN,
+            }]),
+            ..quiet()
+        };
+        assert!(s.why_live(long, None, now).is_some());
+        // A short path still needs the whole name.
+        assert!(!project_dir_matches(&cut, "-w-other"));
+        assert!(project_dir_matches("-w-a-sub", "-w-a"));
+        assert!(!project_dir_matches("-w-ab", "-w-a"));
     }
 
     #[test]

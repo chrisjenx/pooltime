@@ -224,16 +224,26 @@ impl CleanupConfig {
         }
     }
 
-    /// [`CleanupConfig::sessions_root`] with `~/` expanded against `home`.
+    /// [`CleanupConfig::sessions_root`] with `~/` expanded against `home`. `None` (no folder
+    /// sessions, nothing cleaned there) unless the result is an absolute folder below the home
+    /// folder or elsewhere: never a relative path, `/`, the home folder itself or one of its
+    /// parents, and never `..` anywhere (a cleaner deletes inside this folder).
     pub fn sessions_root_in(&self, home: Option<&std::path::Path>) -> Option<PathBuf> {
-        match (self.sessions_root.strip_prefix("~"), home) {
-            (Ok(rest), Some(h)) => Some(h.join(rest)),
-            (Ok(_), None) => None,
-            (Err(_), _) => self
-                .sessions_root
-                .is_absolute()
-                .then(|| self.sessions_root.clone()),
+        let home = home.filter(|h| h.is_absolute() && h.parent().is_some());
+        let root = match (self.sessions_root.strip_prefix("~"), home) {
+            (Ok(rest), Some(h)) if !rest.as_os_str().is_empty() => h.join(rest),
+            (Ok(_), _) => return None,
+            (Err(_), _) => self.sessions_root.clone(),
+        };
+        let plain = root.is_absolute()
+            && root.parent().is_some()
+            && root
+                .components()
+                .all(|c| !matches!(c, std::path::Component::ParentDir));
+        if !plain || home.is_some_and(|h| h.starts_with(&root)) {
+            return None;
         }
+        Some(root)
     }
 }
 
@@ -721,6 +731,43 @@ fn add_folders(all: &mut BTreeMap<String, String>, root: &Path, git_only: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sessions_root_must_be_a_plain_folder_away_from_home() {
+        let root = |s: &str, home: Option<&str>| {
+            let c = CleanupConfig {
+                sessions_root: s.into(),
+                ..CleanupConfig::default()
+            };
+            c.sessions_root_in(home.map(Path::new))
+        };
+        let home = Some("/home/u");
+        assert_eq!(
+            root("~/pooltime-sessions", home),
+            Some(PathBuf::from("/home/u/pooltime-sessions"))
+        );
+        assert_eq!(root("/srv/s", home), Some(PathBuf::from("/srv/s")));
+        for bad in [
+            "~",
+            "~/",
+            "/home/u",
+            "/home",
+            "/",
+            "s",
+            "./s",
+            "/home/u/../x",
+        ] {
+            assert_eq!(root(bad, home), None, "{bad}");
+        }
+        // No home, or one that isn't a real absolute folder: no `~` root.
+        assert_eq!(root("~/pooltime-sessions", None), None);
+        assert_eq!(
+            root("~/pooltime-sessions", Some("")),
+            None,
+            "unwrap_or_default"
+        );
+        assert_eq!(root("~/pooltime-sessions", Some("/")), None);
+    }
 
     #[test]
     fn round_trips_with_every_field() {

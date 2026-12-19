@@ -403,7 +403,8 @@ impl Cleaner for SessionFolders {
                         human_duration(self.trash)
                     )]
                 } else {
-                    vec![]
+                    // A process whose working folder moved into the trash with it.
+                    cx.snapshot.why_live(&p, None, cx.now).into_iter().collect()
                 };
                 out.push(Candidate {
                     bytes: Some(crate::fleet::agent::resources::dir_size(&p)),
@@ -462,6 +463,10 @@ impl Cleaner for SessionFolders {
             Action::Removed => {
                 if c.target.parent() != Some(trash.as_path()) {
                     return Outcome::Failed("not in the trash".into());
+                }
+                // A last look: something may have started working in it since.
+                if let Some(w) = (cx.fresh)().why_live(&c.target, None, cx.now) {
+                    return Outcome::Kept(vec![w]);
                 }
                 // `remove_dir_all` removes symlinks inside, never what they point to.
                 match std::fs::remove_dir_all(&c.target) {
@@ -629,6 +634,25 @@ mod tests {
         let ds = pass_at(&c, &quiet(vec![]), SystemTime::now() + DAY);
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].action, Action::Kept);
+        // A process that followed it into the trash keeps it there, seen when planned...
+        let mut busy = quiet(vec![]);
+        busy.processes = Some(vec![trashed.join("sub")]);
+        let ds = pass_at(&c, &busy, SystemTime::now() + 3 * DAY);
+        assert_eq!(ds[0].action, Action::Kept, "{ds:?}");
+        assert_eq!(ds[0].why, ["a process works in it"]);
+        // ...or only at the last look before the delete.
+        let plan = quiet(vec![]);
+        let fresh = || busy.clone();
+        let cx = Pass {
+            now: SystemTime::now() + 3 * DAY,
+            dry_run: false,
+            tier: Tier::Normal,
+            snapshot: &plan,
+            fresh: &fresh,
+        };
+        let ds = run(&c, &cx, CleanupMode::On);
+        assert_eq!(ds[0].action, Action::Kept, "{ds:?}");
+        assert!(trashed.exists());
         let ds = pass_at(&c, &quiet(vec![]), SystemTime::now() + 3 * DAY);
         assert_eq!(ds[0].action, Action::Removed);
         assert!(!trashed.exists());

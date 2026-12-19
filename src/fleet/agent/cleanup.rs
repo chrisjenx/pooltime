@@ -363,6 +363,10 @@ pub trait Live {
     fn commands(&self) -> Option<Vec<String>>;
     /// Everything the shared liveness check reads, sampled now ([`live::Snapshot`]).
     fn snapshot(&self) -> live::Snapshot;
+    /// The same for the last look just before a delete: nothing reused from earlier samples.
+    fn last_look(&self) -> live::Snapshot {
+        self.snapshot()
+    }
 }
 
 /// Nothing known: deletes that need a fresh look are skipped.
@@ -771,7 +775,7 @@ pub fn run_pass_with(
             trash: Duration::from_secs(policy.folder_trash_days.saturating_mul(86_400)),
             quiet: Duration::from_secs(policy.merged_settle_minutes.saturating_mul(60)),
         };
-        let fresh = || live.snapshot();
+        let fresh = || live.last_look();
         let cx = registry::Pass {
             now,
             dry_run,
@@ -1178,7 +1182,7 @@ fn remove_worktree(
     }
     let at = SystemTime::now();
     let mut keep = keep_reasons(&now, in_use, now.idle(at), limits);
-    if let Some(why) = live.snapshot().why_live(&now.path, owner, at) {
+    if let Some(why) = live.last_look().why_live(&now.path, owner, at) {
         keep.push(why);
     }
     if !keep.is_empty() {
@@ -1215,10 +1219,12 @@ impl Fresh {
         Some(all)
     }
 
-    fn transcripts(&self) -> Option<Vec<live::TranscriptHit>> {
+    /// The transcripts written in the activity window: a scan up to [`TRANSCRIPT_TTL`] old,
+    /// unless `rescan`.
+    fn transcripts(&self, rescan: bool) -> Option<Vec<live::TranscriptHit>> {
         let mut cached = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, hits)) = cached.as_ref() {
-            if at.elapsed() < TRANSCRIPT_TTL {
+            if !rescan && at.elapsed() < TRANSCRIPT_TTL {
                 return Some(hits.clone());
             }
         }
@@ -1241,11 +1247,21 @@ impl Live for Fresh {
     }
 
     fn snapshot(&self) -> live::Snapshot {
+        self.sample(false)
+    }
+
+    fn last_look(&self) -> live::Snapshot {
+        self.sample(true)
+    }
+}
+
+impl Fresh {
+    fn sample(&self, rescan: bool) -> live::Snapshot {
         live::Snapshot {
             processes: process_cwds().ok(),
             commands: process_commands().ok(),
             sessions: self.sessions(),
-            transcripts: self.transcripts(),
+            transcripts: self.transcripts(rescan),
         }
     }
 }
@@ -2954,6 +2970,78 @@ mod tests {
     }
 
     #[test]
+    fn a_repo_or_local_file_in_an_ignored_folder_keeps_a_merged_worktree() {
+        let f = tier_fixture(&["nested", "envs", "plain"]);
+        std::fs::write(f.repo.join(".git/info/exclude"), "scratch/\nbuild/\n").unwrap();
+        // A repo of its own, with a commit only it has, in an ignored folder.
+        let inner = f.wt["nested"].join("scratch/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        sh_git(&inner, &["init", "-q"]);
+        commit(&inner, "only-here");
+        // A secret deep in an ignored build folder.
+        let deep = f.wt["envs"].join("build/a/b/c/d/e");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(".env.local"), "KEY=placeholder").unwrap();
+        // Only build output: fine to go.
+        std::fs::create_dir_all(f.wt["plain"].join("build/out")).unwrap();
+        std::fs::write(f.wt["plain"].join("build/out/app.bin"), "bin").unwrap();
+        // A symlink out of an ignored folder is not followed.
+        std::os::unix::fs::symlink(&inner, f.wt["plain"].join("build/link")).unwrap();
+        let mut merged = HashMap::new();
+        for (name, p) in &f.wt {
+            merged.insert(
+                (*name).to_owned(),
+                vec![prs::MergedPr {
+                    number: 1,
+                    head_oid: head(p),
+                }],
+            );
+            age(p, 2 * DAY);
+        }
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &FakePrs(merged));
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        for name in ["nested", "envs"] {
+            assert_eq!(
+                by_name(&f, &pass, name).keep,
+                ["a git-ignored folder holds a repo or local files"],
+                "{name}"
+            );
+            assert!(f.wt[name].is_dir(), "{name} was removed");
+        }
+        assert!(inner.join(".git").is_dir());
+        assert!(
+            !f.wt["plain"].exists(),
+            "{:?}",
+            by_name(&f, &pass, "plain").keep
+        );
+    }
+
+    #[test]
+    fn a_branch_only_on_a_stale_remote_ref_is_backed_up_before_removal() {
+        let f = tier_fixture(&["stale"]);
+        let wt = f.wt["stale"].clone();
+        let sha = head(&wt);
+        sh_git(&wt, &["push", "-q", "-u", "origin", "HEAD"]);
+        // The remote branch is deleted elsewhere; nobody prunes here.
+        let remote = f.repo.parent().unwrap().join("remote.git");
+        sh_git(&remote, &["branch", "-q", "-D", "stale"]);
+        age(&wt, 31 * DAY);
+        let pass = pass_with_prs(&f, &CleanupConfig::default(), &prs::NoPrs);
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!wt.exists());
+        let kept = Command::new("git")
+            .arg("-C")
+            .arg(&f.repo)
+            .args(["rev-parse", "refs/pooltime/kept/stale"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&kept.stdout).trim(), sha);
+        // The prune that would have dropped the commits now leaves them reachable.
+        sh_git(&f.repo, &["fetch", "-q", "--prune"]);
+        sh_git(&f.repo, &["cat-file", "-e", &sha]);
+    }
+
+    #[test]
     fn a_nested_worktree_pins_its_parent_and_goes_first() {
         let f = tier_fixture(&[]);
         let outer = f.repo.parent().unwrap().join("wt-outer");
@@ -3058,7 +3146,7 @@ mod tests {
                     transcripts: Some(vec![live::TranscriptHit {
                         session_id: "s9".into(),
                         project_dir: "-elsewhere".into(),
-                        cwds: vec![self.0.join("src")],
+                        cwds: Some(vec![self.0.join("src")]),
                         written: SystemTime::now(),
                     }]),
                 }
@@ -3216,6 +3304,36 @@ mod tests {
         t.decorate(&mut rows);
         assert_eq!(rows[0].folder_bytes, Some(12_288));
         assert_eq!(rows[1].folder_bytes, None);
+    }
+
+    #[test]
+    fn the_last_look_before_a_delete_rescans_the_transcripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("projects").join("-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("s1.jsonl"), "{\"cwd\":\"/w/a\"}\n").unwrap();
+        let mut cli = ClaudeCli::new(vec!["true".into()]);
+        cli.config_dir = Some(tmp.path().to_path_buf());
+        // Multi-threaded: `Fresh` blocks on its handle, which a current-thread runtime never
+        // drives.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in = rt.enter();
+        let f = Fresh::new(&[cli]);
+        assert_eq!(f.transcripts(false).unwrap().len(), 1);
+        // A session starts writing here after the pass's scan.
+        std::fs::write(proj.join("s2.jsonl"), "{\"cwd\":\"/w/b\"}\n").unwrap();
+        assert_eq!(
+            f.transcripts(false).unwrap().len(),
+            1,
+            "the pass reuses its scan"
+        );
+        let last = f.last_look();
+        let hits = last.transcripts.unwrap();
+        assert_eq!(hits.len(), 2, "the last look does not");
     }
 
     #[test]

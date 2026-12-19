@@ -45,11 +45,16 @@ pub struct Worktree {
     pub lock_reason: Option<String>,
     /// It has a `.git` of its own; without one, git would answer for the main checkout.
     pub has_git: bool,
-    /// The branch has (or had) an upstream: it was pushed at some point.
-    pub has_upstream: bool,
+    /// The branch has (or had) an upstream: it was pushed at some point. `None` when git
+    /// couldn't say (then it is kept).
+    pub has_upstream: Option<bool>,
     /// The newest merged pull request of its branch whose head is exactly this worktree's HEAD
     /// (a squash merge leaves no ancestry to find); filled in by a cleanup pass.
     pub merged_pr: Option<u64>,
+    /// A git-ignored folder in it holds a repo or worktree of its own (a `.git`) or a
+    /// machine-local file (`.env*`, ...), or couldn't be searched: `git worktree remove` would
+    /// delete them with the ignored folder.
+    pub ignored_local: bool,
 }
 
 impl Worktree {
@@ -89,9 +94,11 @@ pub enum Tier {
 }
 
 impl Tier {
-    /// A backup ref (`refs/pooltime/kept/…`) must be written before removal.
+    /// A backup ref (`refs/pooltime/kept/…`) must be written before removal: always, unless
+    /// the work landed. A branch "on a remote" may only be on a stale remote-tracking ref (the
+    /// remote branch deleted, never pruned), which the next prune drops with its commits.
     pub fn needs_backup(self) -> bool {
-        matches!(self, Tier::Subagent | Tier::LocalBranch)
+        !matches!(self, Tier::Merged | Tier::UpstreamGone)
     }
 
     fn label(self) -> &'static str {
@@ -151,7 +158,7 @@ pub fn tier(wt: &Worktree) -> Option<Tier> {
         Some(Tier::UpstreamGone)
     } else if !wt.unpushed {
         Some(Tier::OnRemote)
-    } else if subagent_name(&wt.path) && !wt.has_upstream {
+    } else if subagent_name(&wt.path) && wt.has_upstream == Some(false) {
         Some(Tier::Subagent)
     } else if wt.branch.is_some() {
         Some(Tier::LocalBranch)
@@ -182,6 +189,12 @@ pub fn keep_reasons(
     }
     if wt.dirty {
         why.push("uncommitted changes".to_owned());
+    }
+    if wt.has_upstream.is_none() {
+        why.push("whether it was pushed is unknown".to_owned());
+    }
+    if wt.ignored_local {
+        why.push("a git-ignored folder holds a repo or local files".to_owned());
     }
     if !wt.has_git {
         why.push("no .git of its own".to_owned());
@@ -333,7 +346,7 @@ fn inspect(
     default_branch: Option<String>,
 ) -> Worktree {
     let wt = &e.path;
-    let dirty = git_out(
+    let status = git_out(
         wt,
         &[
             "status",
@@ -341,8 +354,11 @@ fn inspect(
             "--ignored=matching",
             "--untracked-files=normal",
         ],
-    )
-    .is_none_or(|s| dirty_or_local(&s));
+    );
+    let dirty = status.as_deref().is_none_or(dirty_or_local);
+    let ignored_local = status
+        .as_deref()
+        .is_none_or(|s| ignored_dirs_hold_local(wt, s));
     let unpushed = git_out(
         wt,
         &["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"],
@@ -356,8 +372,9 @@ fn inspect(
     let tracked_changes = git_out(wt, &["status", "--porcelain", "--untracked-files=no"])
         .is_none_or(|s| !s.trim().is_empty());
     let own_commits = own_commits(wt, e.branch.as_deref());
-    let has_upstream = e.branch.as_deref().is_some_and(|b| {
-        git_out(
+    let has_upstream = match e.branch.as_deref() {
+        None => Some(false),
+        Some(b) => git_out(
             wt,
             &[
                 "for-each-ref",
@@ -365,9 +382,10 @@ fn inspect(
                 &format!("refs/heads/{b}"),
             ],
         )
-        .is_some_and(|s| !s.trim().is_empty())
-    });
+        .map(|s| !s.trim().is_empty()),
+    };
     Worktree {
+        ignored_local,
         has_git: std::fs::symlink_metadata(wt.join(".git")).is_ok(),
         has_upstream,
         head: e.head.clone(),
@@ -398,6 +416,65 @@ fn dirty_or_local(status: &str) -> bool {
         .lines()
         .filter(|l| !l.trim().is_empty())
         .any(|l| l.strip_prefix("!! ").is_none_or(is_local_file))
+}
+
+/// How many entries the search of a worktree's ignored folders looks at before it gives up
+/// (and keeps the worktree).
+const IGNORED_WALK_BUDGET: usize = 1_000_000;
+
+/// Whether a git-ignored folder in the `git status --porcelain --ignored=matching` output holds
+/// a `.git` file or folder (a repo or worktree, whose commits and changes `git worktree remove`
+/// would delete unseen) or a machine-local file, at any depth, symlinks not followed. An
+/// unreadable folder, a strange name or a folder too big to search counts as holding one.
+fn ignored_dirs_hold_local(wt: &Path, status: &str) -> bool {
+    let mut budget = IGNORED_WALK_BUDGET;
+    for line in status.lines() {
+        let Some(rel) = line.strip_prefix("!! ") else {
+            continue;
+        };
+        // A quoted name (unusual characters): don't guess what it is.
+        if rel.starts_with('"') {
+            return true;
+        }
+        if !rel.ends_with('/') {
+            continue;
+        }
+        let dir = wt.join(rel.trim_end_matches('/'));
+        if holds_local(&dir, &mut budget) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A `.git` or machine-local file in `dir` or below it (see [`ignored_dirs_hold_local`]).
+fn holds_local(dir: &Path, budget: &mut usize) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            return true;
+        };
+        for e in rd {
+            let Ok(e) = e else { return true };
+            if *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            let name = e.file_name();
+            let Some(name) = name.to_str() else {
+                return true;
+            };
+            let Ok(ft) = e.file_type() else { return true };
+            let rel = e.path();
+            if name == ".git" || is_local_file(&rel.to_string_lossy()) {
+                return true;
+            }
+            if ft.is_dir() {
+                stack.push(rel);
+            }
+        }
+    }
+    false
 }
 
 fn is_local_file(path: &str) -> bool {
@@ -711,8 +788,9 @@ pub(crate) mod tests {
             head: Some("abc".into()),
             lock_reason: None,
             has_git: true,
-            has_upstream: true,
+            has_upstream: Some(true),
             merged_pr: None,
+            ignored_local: false,
         }
     }
 
@@ -818,14 +896,14 @@ pub(crate) mod tests {
         // A subagent's worktree, never pushed: 2 days.
         let sub = Worktree {
             path: "/r/app/.claude/worktrees/agent-a834c138fe4670dd8".into(),
-            has_upstream: false,
+            has_upstream: Some(false),
             ..local.clone()
         };
         assert_eq!(tier(&sub), Some(Tier::Subagent));
         assert!(keep_reasons(&sub, false, Some(3 * DAY), &limits()).is_empty());
         // Pushed once: it counts as a local branch.
         let pushed_once = Worktree {
-            has_upstream: true,
+            has_upstream: Some(true),
             ..sub.clone()
         };
         assert_eq!(tier(&pushed_once), Some(Tier::LocalBranch));
@@ -837,6 +915,21 @@ pub(crate) mod tests {
         assert_eq!(tier(&detached), None);
         assert!(keep_reasons(&detached, false, Some(400 * DAY), &limits())
             .contains(&"detached, with commits on no branch or remote".to_owned()));
+        // Unknown whether it was ever pushed: kept, and never the short subagent limit.
+        let unknown = Worktree {
+            has_upstream: None,
+            ..sub.clone()
+        };
+        assert_eq!(tier(&unknown), Some(Tier::LocalBranch));
+        assert!(keep_reasons(&unknown, false, Some(400 * DAY), &limits())
+            .contains(&"whether it was pushed is unknown".to_owned()));
+        // Every tier but landed work gets a backup ref first.
+        for t in [Tier::OnRemote, Tier::Subagent, Tier::LocalBranch] {
+            assert!(t.needs_backup(), "{t:?}");
+        }
+        for t in [Tier::Merged, Tier::UpstreamGone] {
+            assert!(!t.needs_backup(), "{t:?}");
+        }
         assert!(!subagent_name(Path::new("/x/agent-a834c138fe4670dd")));
         assert!(!subagent_name(Path::new("/x/agent-a834c138fe4670ddz")));
     }
@@ -887,6 +980,31 @@ pub(crate) mod tests {
         assert!(dirty_or_local(" M src/a.rs\n!! target/\n"));
         assert!(dirty_or_local("M  src/a.rs"));
         assert!(dirty_or_local("?? new.txt\n"));
+    }
+
+    #[test]
+    fn ignored_folders_are_searched_for_repos_and_local_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        std::fs::create_dir_all(wt.join("target/debug/deps")).unwrap();
+        std::fs::write(wt.join("target/debug/deps/a.rlib"), "x").unwrap();
+        assert!(!ignored_dirs_hold_local(wt, "!! target/\n"));
+        // Files and untracked lines are not searched here.
+        assert!(!ignored_dirs_hold_local(wt, "!! a.log\n?? new/\n"));
+        // A nested worktree (a `.git` file) deep down.
+        std::fs::create_dir_all(wt.join("target/x/y/z")).unwrap();
+        std::fs::write(wt.join("target/x/y/z/.git"), "gitdir: /elsewhere").unwrap();
+        assert!(ignored_dirs_hold_local(wt, "!! target/\n"));
+        std::fs::remove_file(wt.join("target/x/y/z/.git")).unwrap();
+        // A symlink to a repo is not followed.
+        std::fs::create_dir_all(wt.join("other/.git")).unwrap();
+        std::os::unix::fs::symlink(wt.join("other"), wt.join("target/link")).unwrap();
+        assert!(!ignored_dirs_hold_local(wt, "!! target/\n"));
+        // A folder that can't be read, a quoted name or a vanished folder: kept.
+        assert!(ignored_dirs_hold_local(wt, "!! gone/\n"));
+        assert!(ignored_dirs_hold_local(wt, "!! \"we\\tird/\"\n"));
+        let mut budget = 2;
+        assert!(holds_local(&wt.join("target"), &mut budget), "over budget");
     }
 
     #[test]

@@ -370,7 +370,7 @@ off = []                          # cleaners turned off here: worktrees, build-o
                                   # session-folders
 report_only = []                  # cleaners that only plan and log here
 worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
-on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged
+on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
 subagent_days = 2                 # ... a subagent's never-pushed worktree (backup ref first)
 merged_settle_minutes = 30        # a finished session whose PR merged loses its worktree after this
@@ -1944,7 +1944,8 @@ repo's main checkout) by removal tiers. Each worktree falls under the first tier
 | local branch | a branch with commits only here | `local_days` (30) |
 | detached | a detached HEAD with commits no branch or remote has | never |
 
-For the subagent and local-branch tiers the agent first writes a backup ref,
+For every tier but merged and upstream gone the agent first writes a backup ref (a branch "on a
+remote" may only be on a stale remote-tracking ref, which the next `git fetch --prune` drops),
 `refs/pooltime/kept/<branch>` (or `<branch>-<short sha>` when that name is taken; never moved),
 in the repo, and reads it back; if it can't, the worktree stays. These refs are outside
 `refs/heads/`, so branch listings and `[gone]`-branch cleaners don't see or drop them:
@@ -1958,8 +1959,10 @@ Whatever the tier, a worktree is removed only when all of these hold:
   removes the worktree;
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
-  `local.properties`); other ignored files, such as build output, go with it. `git status` failing
-  counts as changes;
+  `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
+  own (a `.git`; the search doesn't follow symlinks, and a folder it can't read keeps the
+  worktree); other ignored files, such as build output, go with it. `git status` failing counts as
+  changes, and so does git failing to say whether the branch was ever pushed;
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
@@ -1968,7 +1971,9 @@ Whatever the tier, a worktree is removed only when all of these hold:
   listed session (of any served profile) works in it, and no transcript under a served profile's
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
-  mentions the path in text doesn't count);
+  mentions the path in text doesn't count; a transcript that can't be read, or whose end is one
+  line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
+  hashed folder name by its first 200 characters);
 - it has been untouched for its tier's limit.
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before

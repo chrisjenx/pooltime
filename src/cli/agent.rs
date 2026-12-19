@@ -1538,7 +1538,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     std::sync::Arc::new(agent::cleanup::prs::Gh::new("gh"))
                         as std::sync::Arc<dyn agent::cleanup::prs::PrLookup>
                 }),
-                sessions_root: cfg.cleanup.sessions_root_in(Some(&home)),
+                sessions_root: cfg
+                    .cleanup
+                    .sessions_root_in(crate::config::home_dir().as_deref()),
                 log: Some(log_path),
             };
             let pass = agent::cleanup::run_once(

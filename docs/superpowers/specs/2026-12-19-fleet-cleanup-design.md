@@ -161,13 +161,18 @@ judge nothing):
 |------|------|---------------------|
 | merged | HEAD in the default branch, or a merged PR whose `headRefOid` equals HEAD (squash merges have no ancestry; match the SHA, not the branch name, which may be reused) | 24 h; event: at once |
 | upstream gone | upstream deleted, nothing unpushed (today's rule) | 24 h |
-| on a remote | HEAD in some remote branch (an open PR may still be worked here) | 30 d |
+| on a remote | HEAD in some remote branch (an open PR may still be worked here) | 30 d, backup ref first |
 | subagent | named `agent-<17 hex>`, never pushed; reflog idle | 2 d, backup ref first |
 | local with a branch | branch ref exists, no session touched it in 31 d | 30 d, backup ref first |
 | detached, no ref | never | — |
 
 Backup refs are `refs/pooltime/kept/<branch>` (invisible to `git branch`, so `[gone]`-branch
-cleaners don't drop them); failing to write one keeps the worktree. Default branch: `gh repo view`,
+cleaners don't drop them), written for every tier except merged and upstream gone: "on a remote"
+may rest on a stale remote-tracking ref (the remote branch deleted, never pruned) that the next
+`fetch --prune` drops with its commits. Failing to write one keeps the worktree. Ignored folders
+are searched (symlinks not followed) for a `.git` or a machine-local file such as `.env*`, since
+`git worktree remove` deletes ignored content; one found, or a folder that can't be searched,
+keeps the worktree. Default branch: `gh repo view`,
 then `origin/HEAD`, then `main`/`master`. A stale lock (no live pid, nothing live) is unlocked only
 by a pass that then removes the worktree. A stub (unregistered, no `.git`, no regular files) is
 removed; a leftover dir after `git worktree remove` is removed only if it is such a stub.
