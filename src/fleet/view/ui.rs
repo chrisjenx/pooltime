@@ -892,12 +892,15 @@ fn suggestion_lines(
 /// Where the next new session runs, for the right of the hint row: full, or without the project
 /// when that does not fit.
 fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
-    let target = match (app.placement(), app.place_passed_over()) {
-        (Some(m), _) if app.placement_from_mention() => format!("{m} (@mention)"),
-        (Some(m), _) => m,
-        (None, Some(skipped)) => format!("any machine ({skipped} lacks the repo)"),
-        (None, None) => "any machine".to_owned(),
-    };
+    // `@remote` / `@local`: the machine the server would most likely pick there.
+    let target = app.location_hint(with_project).unwrap_or_else(|| {
+        match (app.placement(), app.place_passed_over()) {
+            (Some(m), _) if app.placement_from_mention() => format!("{m} (@mention)"),
+            (Some(m), _) => m,
+            (None, Some(skipped)) => format!("any machine ({skipped} lacks the repo)"),
+            (None, None) => "any machine".to_owned(),
+        }
+    });
     let mut spans = vec![
         Span::styled("on ", grey()),
         Span::styled(target, Style::new().fg(LAVENDER)),

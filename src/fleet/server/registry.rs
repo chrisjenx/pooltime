@@ -563,14 +563,14 @@ impl Registry {
             .flatten()
     }
 
-    /// Pick a machine for a new session in `repo`, and say why; one picked automatically must
-    /// also list `needs` (a forced one that lacks it is refused when the command is queued).
+    /// Pick a machine for a new session in `repo`, and say why; one picked automatically (or
+    /// by location) must also list `needs` (a forced one that lacks it is refused when the command is queued).
     /// Queue the dispatch with [`Registry::enqueue_placed`] (under the same lock) so its weight
     /// counts on the machine.
     pub fn place(
         &mut self,
         repo: &str,
-        requested: Option<&str>,
+        requested: placement::Target<'_>,
         needs: &str,
         now: Instant,
     ) -> Result<Placement, PlacementError> {
@@ -578,7 +578,8 @@ impl Registry {
             .machines
             .iter()
             .filter(|(_, e)| {
-                requested.is_some() || e.report.capabilities.iter().any(|c| c == needs)
+                matches!(requested, placement::Target::Machine(_))
+                    || e.report.capabilities.iter().any(|c| c == needs)
             })
             .map(|(name, e)| Candidate {
                 name,
@@ -772,6 +773,7 @@ fn plain_ref(s: &mut SessionInfo) {
 
 #[cfg(test)]
 mod tests {
+    use super::placement::Target;
     use super::*;
     use crate::fleet::proto::{Repo, SessionInfo};
 
@@ -1273,7 +1275,9 @@ mod tests {
         machine: Option<&str>,
         now: Instant,
     ) -> (Placement, String) {
-        let p = r.place("app", machine, "dispatch", now).unwrap();
+        let p = r
+            .place("app", placement::parse_target(machine), "dispatch", now)
+            .unwrap();
         let (id, _rx) = r.enqueue_placed(&p, dispatch_cmd(), now).unwrap();
         (p, id)
     }
@@ -1292,7 +1296,9 @@ mod tests {
         assert_eq!(r.clone_for("has", "app"), None, "it has a copy");
         assert_eq!(r.clone_for("mini", "app").as_deref(), Some("acme/app"));
         assert_eq!(r.clone_for("mini", "acme/app").as_deref(), Some("acme/app"));
-        let p = r.place("acme/app", Some("mini"), "dispatch", t0).unwrap();
+        let p = r
+            .place("acme/app", Target::Machine("mini"), "dispatch", t0)
+            .unwrap();
         assert_eq!(p.machine, "mini");
         // The dispatch carrying it goes only to an agent that clones.
         let mut cmd = dispatch_cmd();
@@ -1321,7 +1327,9 @@ mod tests {
         // Round robin alone would also alternate; check the weight is what counts.
         let machines: Vec<&str> = picks.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(machines, ["a", "b", "a", "b"]);
-        let p = r.place("app", Some("a"), "dispatch", t0).unwrap();
+        let p = r
+            .place("app", Target::Machine("a"), "dispatch", t0)
+            .unwrap();
         assert_eq!(p.busy, 9.0, "two placed on it, plus this one");
 
         // A report listing a session nobody dispatched retires nothing.
@@ -1338,7 +1346,9 @@ mod tests {
         r.report("a", working(&["other"]), t1);
         // other (3) + two placed (6) + this one (3).
         assert_eq!(
-            r.place("app", Some("a"), "dispatch", t1).unwrap().busy,
+            r.place("app", Target::Machine("a"), "dispatch", t1)
+                .unwrap()
+                .busy,
             12.0
         );
 
@@ -1347,7 +1357,9 @@ mod tests {
         r.report("a", working(&["other", "s1"]), t1);
         // other (3) + s1 (3) + one still placed (3) + this one (3).
         assert_eq!(
-            r.place("app", Some("a"), "dispatch", t1).unwrap().busy,
+            r.place("app", Target::Machine("a"), "dispatch", t1)
+                .unwrap()
+                .busy,
             12.0
         );
 
@@ -1357,8 +1369,32 @@ mod tests {
         still.capacity = Some(12);
         r.report("a", still.clone(), late);
         r.report("b", still, late);
-        let z = r.place("app", Some("a"), "dispatch", late).unwrap();
+        let z = r
+            .place("app", Target::Machine("a"), "dispatch", late)
+            .unwrap();
         assert_eq!(z.busy, 3.0, "s1 is not working; nothing placed lately");
+    }
+
+    #[test]
+    fn a_location_target_picks_among_tagged_machines_that_list_the_need() {
+        use crate::fleet::proto::MachineLocation;
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut laptop = report(&[]);
+        laptop.location = Some(MachineLocation::Local);
+        r.report("laptop", laptop, t0);
+        r.report("mini-1", report(&[]), t0);
+        let remote = Target::Location(MachineLocation::Remote);
+        let p = r.place("app", remote, "dispatch", t0).unwrap();
+        assert_eq!(
+            (p.machine.as_str(), p.rule.as_str()),
+            ("mini-1", "location")
+        );
+        // A remote machine whose agent lacks the capability is not a candidate.
+        assert!(matches!(
+            r.place("app", remote, "images", t0),
+            Err(PlacementError::NoLocation { .. })
+        ));
     }
 
     #[test]
@@ -1368,13 +1404,19 @@ mod tests {
         r.report("a", report(&[]), t0);
         let (p, id) = place_and_queue(&mut r, None, t0);
         assert_eq!(p.busy, 2.0);
-        assert_eq!(r.place("app", None, "dispatch", t0).unwrap().busy, 4.0);
+        assert_eq!(
+            r.place("app", Target::Auto, "dispatch", t0).unwrap().busy,
+            4.0
+        );
         let failed = CommandResult {
             ok: false,
             ..CommandResult::default()
         };
         assert!(r.complete("a", &id, failed, t0));
-        assert_eq!(r.place("app", None, "dispatch", t0).unwrap().busy, 2.0);
+        assert_eq!(
+            r.place("app", Target::Auto, "dispatch", t0).unwrap().busy,
+            2.0
+        );
 
         let (id, _rx) = r.enqueue("a", dispatch_cmd(), t0).unwrap();
         assert!(r.complete("a", &id, ok_dispatch("s9"), t0));

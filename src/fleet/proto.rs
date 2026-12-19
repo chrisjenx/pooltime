@@ -627,6 +627,8 @@ pub mod placement_rule {
     pub const ALL_BUSY: &str = "all_busy";
     /// Every machine was short of memory: the least bad one.
     pub const ALL_UNDER_PRESSURE: &str = "all_under_pressure";
+    /// The least loaded machine at the location asked for (`@remote` / `@local`).
+    pub const LOCATION: &str = "location";
 }
 
 /// Server view of a session: the machine currently holding it plus its info.

@@ -631,6 +631,13 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
   `~/git`), and is trusted in Claude Code for the profile the session starts in (the agent's own
   grant, never synced as yours: nobody is at the machine to accept the trust prompt). An older agent can't clone: the hint line names the machines that have the repo,
   and `Enter` keeps the prompt.
+- `@remote` / `@local` lets the server pick among the online machines at that location (the
+  agent's `location`; a machine that never set one is `remote`), by the rules below, and clones
+  the repo there when none of them has it. Completions offer both while the online machines are
+  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1 (least
+  loaded remote machine · busy 2/8 …)`), or `no remote machine online`. A machine named `remote`
+  or `local` is meant by the word only while no machine is tagged with that location.
+  `pooltime view start --machine @remote` does the same.
 - `/command` starts the session with a slash command or skill. Completions list the target repo's
   commands and skills first, then the target machine's own (for the profile new sessions start
   in), then Claude Code's built-in ones. The agent lists what Claude Code's own `/` menu would:
@@ -1566,7 +1573,8 @@ The lowest score wins, equal scores take turns, after these rules:
 There is no queue: when every machine is over capacity, the session still starts on the least bad
 one, with a warning. A machine asked for (`@machine`, `Ctrl+O`, a machine picked in the app) is
 always used when it is online, has the repo and can start sessions, with the same warning when it
-is over capacity or short of memory.
+is over capacity or short of memory. `@remote` / `@local` keeps the machines at that location and
+applies the rules above among them (rule `location`).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,

@@ -57,7 +57,7 @@ pub enum ViewCmd {
         repo: String,
         /// The task.
         prompt: String,
-        /// The machine to start it on.
+        /// The machine to start it on, or `@remote` / `@local` for the server to pick one there.
         #[arg(long, value_name = "M")]
         machine: Option<String>,
         /// Its name; by default the prompt's first words.
@@ -434,6 +434,7 @@ impl Answer {
 fn default_name(prompt: &str) -> String {
     view::model::NewSession {
         machine: None,
+        location: None,
         repo: None,
         subdir: None,
         prompt: prompt.to_owned(),

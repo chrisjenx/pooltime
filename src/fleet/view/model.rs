@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::proto::{
-    ActivityKind, CommandInfo, FleetSession, MachineInfo, PrInfo, SessionInfo, SessionState,
-    SessionStatus, Snapshot,
+    ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, PrInfo, SessionInfo,
+    SessionState, SessionStatus, Snapshot,
 };
 
 const NAME_WORDS: usize = 5;
@@ -760,6 +760,8 @@ pub fn pad(s: &str, width: usize) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewSession {
     pub machine: Option<String>,
+    /// `@remote` / `@local`: the server picks a machine there.
+    pub location: Option<MachineLocation>,
     /// A repo name, or the GitHub project (`owner/repo`) when it has one.
     pub repo: Option<String>,
     /// A folder inside the repo (`@repo/sub/folder`).
@@ -771,6 +773,8 @@ pub struct NewSession {
 /// `owner/repo`), each with what placement goes by (the project when there is one).
 pub struct Targets {
     pub machines: Vec<String>,
+    /// The locations some machine is tagged with (an untagged one is not counted).
+    tags: Vec<MachineLocation>,
     repos: Vec<(String, String)>,
     /// The GitHub owners of the machines' projects.
     owners: Vec<String>,
@@ -804,6 +808,7 @@ impl Targets {
         owners.dedup();
         Targets {
             machines: snap.machines.iter().map(|m| m.name.clone()).collect(),
+            tags: snap.machines.iter().filter_map(|m| m.location).collect(),
             repos,
             owners,
         }
@@ -831,15 +836,23 @@ impl Targets {
 }
 
 impl NewSession {
-    /// Pull `@machine` and `@repo` tokens out of `text`; other `@words` stay in the prompt.
+    /// Pull `@machine` (or `@remote` / `@local`) and `@repo` tokens out of `text`; other
+    /// `@words` stay in the prompt. A machine named `remote` or `local` is meant by that word
+    /// only while no machine is tagged with the location.
     pub fn parse(text: &str, t: &Targets) -> NewSession {
-        let (mut machine, mut repo, mut subdir) = (None, None, None);
+        let (mut machine, mut location, mut repo, mut subdir) = (None, None, None, None);
         let mut words = Vec::new();
         for tok in text.split_whitespace() {
             if let Some(w) = tok.strip_prefix('@') {
-                if machine.is_none() {
-                    if let Some(m) = t.machines.iter().find(|x| x.eq_ignore_ascii_case(w)) {
-                        machine = Some(m.clone());
+                if machine.is_none() && location.is_none() {
+                    let named = t.machines.iter().find(|x| x.eq_ignore_ascii_case(w));
+                    match (location_word(w), named) {
+                        (Some(l), Some(m)) if !t.tags.contains(&l) => machine = Some(m.clone()),
+                        (Some(l), _) => location = Some(l),
+                        (None, Some(m)) => machine = Some(m.clone()),
+                        (None, None) => {}
+                    }
+                    if machine.is_some() || location.is_some() {
                         continue;
                     }
                 }
@@ -855,7 +868,7 @@ impl NewSession {
         // With a machine named, an `@owner/repo` no machine has is a repo to clone there: of
         // an owner some machine has a project of (else it may be a file), or any written
         // `@github.com/owner/repo`.
-        if machine.is_some() && repo.is_none() {
+        if (machine.is_some() || location.is_some()) && repo.is_none() {
             let project = |w: &str| {
                 let p = w.strip_prefix('@')?.trim_end_matches('/');
                 let (p, explicit) = match p.strip_prefix("github.com/") {
@@ -877,10 +890,19 @@ impl NewSession {
         }
         NewSession {
             machine,
+            location,
             repo,
             subdir,
             prompt: words.join(" "),
         }
+    }
+
+    /// Where it goes, as the server reads `machine`: a machine name, `@remote` / `@local`, or
+    /// none for the server to pick.
+    pub fn machine_field(&self) -> Option<String> {
+        self.machine
+            .clone()
+            .or_else(|| self.location.map(|l| format!("@{}", l.as_str())))
     }
 
     /// The session name: the first few words of the prompt.
@@ -904,24 +926,29 @@ impl NewSession {
     }
 }
 
+/// The location `remote` or `local` (any case) names.
+fn location_word(w: &str) -> Option<MachineLocation> {
+    [MachineLocation::Remote, MachineLocation::Local]
+        .into_iter()
+        .find(|l| w.eq_ignore_ascii_case(l.as_str()))
+}
+
+/// The online machines a request can go to: the one named, those at its location, or all.
+fn eligible<'a>(req: &'a NewSession, snap: &'a Snapshot) -> impl Iterator<Item = &'a MachineInfo> {
+    snap.machines.iter().filter(move |m| {
+        m.online
+            && req.machine.as_deref().is_none_or(|n| m.name == n)
+            && req
+                .location
+                .is_none_or(|l| m.location.unwrap_or_default() == l)
+    })
+}
+
 /// `#12]`, the second half of an `[Image #12]` tag.
 fn is_image_number(w: &str) -> bool {
     w.strip_prefix('#')
         .and_then(|r| r.strip_suffix(']'))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Repo names offered by the online machines (all of them, or one machine's).
-pub fn repo_names(snap: &Snapshot, machine: Option<&str>) -> Vec<String> {
-    let mut names: Vec<String> = snap
-        .machines
-        .iter()
-        .filter(|m| m.online && machine.is_none_or(|n| m.name == n))
-        .flat_map(|m| m.repos.iter().map(|r| r.name.clone()))
-        .collect();
-    names.sort();
-    names.dedup();
-    names
 }
 
 /// Whether `m` has `repo` (one of its repo names, or a GitHub project it has a clone of).
@@ -962,22 +989,24 @@ pub fn pick_repo(
         return Ok((r.clone(), req.subdir.clone()));
     }
     if let Some((project, sub)) = here {
-        let cloner = req.machine.as_deref().is_some_and(|n| {
-            snap.machines
-                .iter()
-                .any(|m| m.name == n && m.online && can_clone(m))
-        });
+        // A target that can clone takes a project any online machine has a copy of.
+        let targeted = req.machine.is_some() || req.location.is_some();
+        let cloner = targeted && eligible(req, snap).any(can_clone);
         let has = snap
             .machines
             .iter()
-            .filter(|m| m.online && (cloner || req.machine.as_deref().is_none_or(|n| m.name == n)))
+            .filter(|m| m.online && (cloner || eligible(req, snap).any(|e| e.name == m.name)))
             .flat_map(|m| &m.repos)
             .any(|r| r.project.as_deref() == Some(project.as_str()));
         if has {
             return Ok((project.clone(), sub.clone()));
         }
     }
-    let names = repo_names(snap, req.machine.as_deref());
+    let mut names: Vec<String> = eligible(req, snap)
+        .flat_map(|m| m.repos.iter().map(|r| r.name.clone()))
+        .collect();
+    names.sort();
+    names.dedup();
     match names.as_slice() {
         [one] => Ok((one.clone(), None)),
         [] => Err("no machine reports a repo to start a session in".into()),
@@ -1003,10 +1032,25 @@ pub fn word_at(text: &str, cursor: usize) -> (usize, String) {
     (start, chars[start..end].iter().collect())
 }
 
-/// `@` completions: repos (with the machines that have them) and machines, those whose name
-/// starts with `prefix` first, then those containing it.
+/// `@` completions: `@remote` / `@local` (while the online machines are at both, so there is a
+/// choice), repos (with the machines that have them) and machines, those whose name starts with
+/// `prefix` first, then those containing it.
 pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
     let p = prefix.to_lowercase();
+    let online = snap.machines.iter().filter(|m| m.online).count();
+    let locations = [MachineLocation::Remote, MachineLocation::Local]
+        .into_iter()
+        .filter_map(|l| {
+            let n = snap
+                .machines
+                .iter()
+                .filter(|m| m.online && m.location.unwrap_or_default() == l)
+                .count();
+            (n > 0 && n < online).then(|| Suggestion {
+                text: format!("@{}", l.as_str()),
+                detail: format!("any {} machine · {n} online", l.as_str()),
+            })
+        });
     let mut repos: Vec<(String, Vec<String>, String)> = Vec::new();
     for m in snap.machines.iter().filter(|m| m.online) {
         for r in &m.repos {
@@ -1016,17 +1060,15 @@ pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
             }
         }
     }
-    let mut all: Vec<Suggestion> = repos
-        .into_iter()
-        .map(|(name, machines, path)| Suggestion {
-            text: format!("@{name}"),
-            detail: if machines.len() == 1 {
-                format!("repo · {}:{}", machines[0], tilde(&path))
-            } else {
-                format!("repo · {}", machines.join(", "))
-            },
-        })
-        .collect();
+    let mut all: Vec<Suggestion> = locations.collect();
+    all.extend(repos.into_iter().map(|(name, machines, path)| Suggestion {
+        text: format!("@{name}"),
+        detail: if machines.len() == 1 {
+            format!("repo · {}:{}", machines[0], tilde(&path))
+        } else {
+            format!("repo · {}", machines.join(", "))
+        },
+    }));
     all.extend(snap.machines.iter().filter(|m| m.online).map(|m| {
         let n = snap.sessions.iter().filter(|s| s.machine == m.name).count();
         Suggestion {
@@ -1779,10 +1821,110 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// An online machine at `location` (`None`: untagged) with `repos`.
+    fn placed_machine(
+        name: &str,
+        location: Option<MachineLocation>,
+        repos: &[&str],
+    ) -> MachineInfo {
+        MachineInfo {
+            name: name.into(),
+            online: true,
+            repos: repos
+                .iter()
+                .map(|r| crate::fleet::proto::Repo {
+                    name: r.to_string(),
+                    path: format!("/r/{r}"),
+                    project: None,
+                })
+                .collect(),
+            location,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parse_takes_remote_and_local_words() {
+        let mut s = snap(vec![]);
+        s.machines = vec![
+            placed_machine("laptop", Some(MachineLocation::Local), &["app"]),
+            placed_machine("mini-1", None, &["app"]),
+        ];
+        let t = Targets::of(&s);
+        let r = NewSession::parse("@remote fix it", &t);
+        assert_eq!(r.location, Some(MachineLocation::Remote));
+        assert_eq!(r.machine, None);
+        assert_eq!(r.prompt, "fix it");
+        assert_eq!(r.machine_field().as_deref(), Some("@remote"));
+        let r = NewSession::parse("fix @app on @LOCAL", &t);
+        assert_eq!(r.location, Some(MachineLocation::Local));
+        assert_eq!(r.repo.as_deref(), Some("app"));
+        assert_eq!(r.prompt, "fix on");
+        // One target only: a second stays in the prompt.
+        let r = NewSession::parse("@remote @mini-1 go", &t);
+        assert_eq!(
+            (r.location, r.machine),
+            (Some(MachineLocation::Remote), None)
+        );
+        assert_eq!(r.prompt, "@mini-1 go");
+        // A location picks among its machines' repos.
+        let req = NewSession::parse("@local go", &t);
+        assert_eq!(pick_repo(&req, &s, None), Ok(("app".to_owned(), None)));
+    }
+
+    #[test]
+    fn machine_named_remote_wins_only_without_tags() {
+        let mut s = snap(vec![]);
+        s.machines = vec![
+            placed_machine("remote", None, &["app"]),
+            placed_machine("laptop", None, &["app"]),
+        ];
+        let r = NewSession::parse("@remote go", &Targets::of(&s));
+        assert_eq!((r.machine.as_deref(), r.location), (Some("remote"), None));
+        assert_eq!(r.machine_field().as_deref(), Some("remote"));
+        // Once a machine is tagged remote, the word is the location.
+        s.machines[1].location = Some(MachineLocation::Remote);
+        let r = NewSession::parse("@remote go", &Targets::of(&s));
+        assert_eq!(
+            (r.machine, r.location),
+            (None, Some(MachineLocation::Remote))
+        );
+    }
+
+    #[test]
+    fn mention_suggestions_lists_remote_and_local_first_for_at() {
+        let mut s = snap(vec![]);
+        s.machines = vec![
+            placed_machine("laptop", Some(MachineLocation::Local), &["app"]),
+            placed_machine("mini-1", None, &["app"]),
+            placed_machine("mini-2", Some(MachineLocation::Remote), &["remote-tools"]),
+        ];
+        let texts = |s: &Snapshot, p: &str| -> Vec<String> {
+            mention_suggestions(s, p)
+                .into_iter()
+                .map(|x| x.text)
+                .collect()
+        };
+        let all = texts(&s, "");
+        assert_eq!(all[..2], ["@remote", "@local"]);
+        assert_eq!(
+            mention_suggestions(&s, "")[0].detail,
+            "any remote machine · 2 online"
+        );
+        assert_eq!(texts(&s, "re")[0], "@remote");
+        assert_eq!(texts(&s, "lo"), ["@local"]);
+        // With every online machine at one location there is no choice: neither is offered.
+        s.machines[0].online = false;
+        assert!(!texts(&s, "")
+            .iter()
+            .any(|t| t == "@remote" || t == "@local"));
+    }
+
     #[test]
     fn input_tokens_are_pulled_out() {
         let t = Targets {
             machines: strs(&["mini-1", "laptop"]),
+            tags: vec![],
             repos: [("app", "app"), ("web", "web")]
                 .map(|(a, b)| (a.to_owned(), b.to_owned()))
                 .to_vec(),
@@ -1897,6 +2039,7 @@ mod tests {
         ];
         let req = |machine: Option<&str>, repo: Option<&str>| NewSession {
             machine: machine.map(Into::into),
+            location: None,
             repo: repo.map(Into::into),
             subdir: None,
             prompt: "p".into(),
