@@ -3271,6 +3271,13 @@ installed at a time on each machine; a second request answers at once that the m
 `actions.send`. The tool says which one is missing. An emulator window opened earlier is not
 brought to the front.
 
+### Deploying from any machine: `pooltime secrets`
+
+A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
+read-only "fleet" account can see, even with the laptop off:
+`pooltime secrets run Deploy -- ./deploy.sh`. Set it up once per machine with
+`pooltime secrets setup`. See [Deploy keys](secrets.md).
+
 ### Peers: trust and limits
 
 - **A grant.** `fleet_start` is the one place where a session, not you, starts work. Any fleet

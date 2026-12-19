@@ -16,6 +16,7 @@ pub mod open;
 pub mod overview;
 pub mod plugin;
 pub mod remote;
+pub mod secrets;
 pub mod server;
 pub mod service;
 pub mod setup;
@@ -163,6 +164,10 @@ pub enum Command {
     /// (`pool use-remote`).
     #[command(subcommand)]
     Pool(remote::PoolCmd),
+    /// Deploy keys from a Bitwarden collection: set this machine up, list key names, run a
+    /// command with the keys (macOS).
+    #[command(subcommand)]
+    Secrets(secrets::SecretsCmd),
 }
 
 /// `pooltime serve` flags. `--port`/`--host` override `config.toml` and `POOLTIME_PORT`/`POOLTIME_HOST`.
@@ -241,6 +246,10 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             return Ok(0);
         }
         return Ok(statusline::run(&paths, wrap, project));
+    }
+    // Blocking `bw` and Keychain calls, then the command in the foreground: no runtime.
+    if let Command::Secrets(cmd) = command {
+        return secrets::run(cmd);
     }
     if let Command::Serve(ServeFlags {
         reexec_probe: true, ..
@@ -329,7 +338,9 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Plugin(cmd) => plugin::run(&paths, cmd).await,
             Command::RemoteAdmin(cmd) => remote::run_admin(&paths, cmd).await,
             Command::Pool(cmd) => remote::run_pool(&paths, cmd).await,
-            Command::Statusline { .. } => unreachable!("handled before the runtime starts"),
+            Command::Statusline { .. } | Command::Secrets(_) => {
+                unreachable!("handled before the runtime starts")
+            }
         }
     })
 }

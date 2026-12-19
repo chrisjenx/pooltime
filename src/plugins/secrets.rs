@@ -7,31 +7,7 @@ use anyhow::{bail, Context};
 
 use super::config::SecretRef;
 
-/// A secret value. `Debug` and `Display` never print it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
-
-impl Secret {
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-
-    pub fn into_inner(self) -> String {
-        self.0
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
-impl std::fmt::Display for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
+pub use crate::secrets::Secret;
 
 /// `~/x` under `$HOME`.
 fn expand(p: &str) -> PathBuf {
@@ -63,7 +39,7 @@ fn read_file(f: &str) -> anyhow::Result<Secret> {
     if v.is_empty() {
         bail!("the secret file {f} is empty");
     }
-    Ok(Secret(v.to_owned()))
+    Ok(Secret::new(v))
 }
 
 /// How long reading a Keychain item may take.
@@ -88,14 +64,27 @@ fn keychain(service: &str, account: &str) -> anyhow::Result<Secret> {
     if !cfg!(target_os = "macos") {
         bail!("Keychain secrets need macOS; use `{{ file = \"…\" }}` here");
     }
+    keychain_lookup(std::path::Path::new("security"), service, account)?
+        .with_context(|| format!("no Keychain item for service {service:?}, account {account:?}"))
+}
+
+/// `security`'s exit code for an item that isn't there (`errSecItemNotFound`).
+const SECURITY_NOT_FOUND: i32 = 44;
+
+/// The Keychain item `service`/`account`, `None` when there is none (macOS only: runs `security`,
+/// the program at `program`, giving up after a while).
+pub(crate) fn keychain_lookup(
+    program: &std::path::Path,
+    service: &str,
+    account: &str,
+) -> anyhow::Result<Option<Secret>> {
     let argv = keychain_argv(service, account);
-    let mut child = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("run `security`")?;
+        .stderr(std::process::Stdio::null());
+    let mut child = crate::util::spawn_retrying(&mut cmd).context("run `security`")?;
     // A locked Keychain can wait on a dialog nobody answers (a daemon has no screen).
     let status = crate::util::wait_with_deadline(
         &mut child,
@@ -114,15 +103,18 @@ fn keychain(service: &str, account: &str) -> anyhow::Result<Secret> {
         use std::io::Read;
         let _ = o.read_to_end(&mut stdout);
     }
+    if status.code() == Some(SECURITY_NOT_FOUND) {
+        return Ok(None);
+    }
     if !status.success() {
-        bail!("no Keychain item for service {service:?}, account {account:?}");
+        bail!("couldn't read the Keychain item for service {service:?}, account {account:?}");
     }
     let v = String::from_utf8(stdout).context("the Keychain item is not text")?;
     let v = v.trim_end_matches(['\n', '\r']);
     if v.is_empty() {
         bail!("the Keychain item for service {service:?}, account {account:?} is empty");
     }
-    Ok(Secret(v.to_owned()))
+    Ok(Some(Secret::new(v)))
 }
 
 /// `line` with credentials replaced by `***` (the key or prefix stays visible): see
@@ -135,13 +127,6 @@ pub fn mask(line: &str) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn secret_never_prints() {
-        let s = Secret("xoxb-FAKE".into());
-        assert_eq!(format!("{s:?} {s}"), "<redacted> <redacted>");
-        assert_eq!(s.expose(), "xoxb-FAKE");
-    }
 
     #[test]
     fn file_secrets_are_trimmed_and_must_be_private() {

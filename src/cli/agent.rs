@@ -1510,6 +1510,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let mut report = agent::doctor::run(&cfg).await;
             report.lines.extend(agent::doctor::local_checks(paths));
             report.lines.extend(sync_checks(&cfg, &dir));
+            report.lines.extend(super::secrets::doctor_checks());
             for line in &report.lines {
                 println!("{line}");
             }
