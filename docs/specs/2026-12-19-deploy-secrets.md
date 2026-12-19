@@ -1,78 +1,99 @@
-# Deploy secrets: keys for unattended machines, from Bitwarden Secrets Manager
+# Deploy secrets: keys for unattended machines, from the owner's Bitwarden
 
-Status: design, 2026-12-19. This replaces phase 5 ("`fleet_secret`, Bitwarden on the laptop") of
-`docs/specs/2026-12-19-cross-machine-actions.md`, and moves it up to come right after `fleet_fetch`.
+Status: design, agreed with the owner on 2026-12-19. This replaces phase 5 ("`fleet_secret`,
+Bitwarden on the laptop") of `docs/specs/2026-12-19-cross-machine-actions.md`, and moves it up to
+come right after `fleet_fetch`.
 
 ## Why
 
 The owner's main use case is deploying. Today a session on a mini has to message a session on the
 laptop to run a deployment, because the keys live in the owner's Bitwarden vault on the laptop.
 The owner wants a session on a mini to run the deployment itself, including one started from
-the phone while the owner is away and the laptop is off or asleep. Bitwarden on the laptop needs a
-biometric unlock, so it can't serve an unattended machine. The keys need a home that machines can
-read without a person present, without leaking them anywhere, and without a new paid service
-unless it is clearly the best option.
+the phone while the owner is away and the laptop is off. Bitwarden on the laptop needs a
+biometric unlock, so it can't serve an unattended machine. The owner doesn't want a second
+Bitwarden product with its own logins to manage.
 
 ## Goals, non-goals, anti-goals
 
 - **Goals:**
   - A session on any fleet machine can run a command (a deploy script) with the keys it needs,
     with no person present and the laptop off.
-  - Keys live in one place the owner already uses: Bitwarden, in Secrets Manager.
-  - Each machine can read only what it was granted, and can be cut off on its own.
+  - The owner manages the keys in the vault they already use, the Bitwarden Families plan, with
+    no second login.
+  - The minis can read only the keys meant for them.
 - **Non-goals:**
-  - Syncing the owner's personal vault.
   - A pooltime-made secret store.
   - Moving secrets between machines through the fleet server.
+  - Syncing anything back into Bitwarden.
 - **Anti-goals:**
-  - A key shows up in a transcript, a log, the fleet server, a file the model can read, or a
-    process listing.
+  - A key shows up in a transcript, a log, the fleet server, a file the model can read, argv, or
+    a process listing.
   - A prompt-injected or off-task session reads keys for something the owner didn't ask for.
-  - A compromised mini can read more than its own grant.
+  - A mini can read anything in the owner's vault beyond the Deploy collection.
+
+## Owner decisions (2026-12-19)
+
+- **First choice:** a **"fleet" member in the Families organization**, with read-only access to
+  one **Deploy** collection, used through Bitwarden's `bw` CLI with an API key.
+- **Fallback:** if that doesn't work in practice, upgrade the family organization to Teams and use
+  Secrets Manager (`bws`, one machine account per machine). The pooltime side keeps a "source"
+  seam so the fallback only changes where values come from.
+- **Rejected:** the free Secrets Manager tier, because it is a separate organization with
+  separate logins to manage.
 
 ## Approaches
 
 | Approach | Verdict |
 |---|---|
-| **Bitwarden Secrets Manager: a free organization, one read-only machine account per machine, keys injected into one command** | **Chosen.** $0 on the free tier (2 users, 3 projects, 3 machine accounts; Families users are told to create a free organization for it). No biometrics needed. Per-machine revocation. Bitwarden's `bws run` already injects into one command. Upgrade path: Secrets Manager Teams at $6 per user per month (20 machine accounts) if it is ever outgrown. |
-| Unlock the personal vault (`bw` CLI) on the minis | Rejected. The whole vault would sit on every mini. |
-| Fetch keys from the laptop through the fleet (the old phase 5) | Rejected. It fails when the laptop is off, which is the main case. |
-| Keys in each mini's Keychain, copied by hand | A workable fallback, but keys drift and rotation is manual. Kept only as how the machine's access token is stored. |
-| A pooltime-made encrypted store on the fleet server | Rejected. It is home-made crypto, and the server would hold every key. |
+| **A fleet member of the Families organization, read-only on a Deploy collection, via `bw` + API key** | **Chosen.** No new product, organization or cost (it uses one of the 6 Families seats). Keys are managed in the owner's normal vault and apps. Downside: one shared account for all minis, so there is no per-mini revocation. Revoking means changing that account's password or rotating its API key. |
+| Bitwarden Secrets Manager (free org, or Teams) | It is a second organization with its own logins. It is the fallback, through Teams on the existing organization. |
+| An encrypted file in a private repo (sops/age) | Another tool, with keys edited in a terminal. |
+| Each mini's Keychain, filled by hand | Keys drift and rotation is manual. |
+| Fetch from the laptop (the old phase 5) | Fails when the laptop is off. |
 
 ## The design
 
-### Owner setup (once, in the Bitwarden web vault)
+### Owner setup (once)
 
-1. Create a free organization and turn on Secrets Manager.
-2. Create a project per purpose, e.g. `deploy`, and move the deploy keys into it. Each secret's key
-   is the environment variable name the deploy script expects, e.g. `CLOUDFLARE_API_TOKEN`.
-3. Create one machine account per machine, e.g. `mini-1` and `mini-2`, with read-only access to
-   the projects that machine may use. Generate an access token for each.
+1. In the Families organization, create a collection (Bitwarden now calls them "shared folders")
+   named `Deploy`. Each key is a Login item whose **name** is the environment variable, e.g.
+   `CLOUDFLARE_API_TOKEN`, and whose **password** is the value. An item may instead hold several
+   keys as custom fields, each field name being a variable.
+2. Create a Bitwarden account for the fleet, e.g. `fleet@<owner's domain>`, and invite it to the
+   Families organization with **read-only** access to `Deploy` only.
+3. Signed in as that account, create its personal **API key** (`client_id` and `client_secret`).
 
 ### On each machine: `pooltime secrets`
 
-- **`pooltime secrets setup`** reads the machine account's access token from stdin, so it never
-  appears in argv or shell history, and stores it in the login Keychain. It reuses
-  `plugins::secrets` Keychain reading and `claude_code::mcp_oauth::set_keychain` for writing.
-  - It checks the token with one `bws project list`, and shows the projects it can see, by name.
-  - It refuses to run where stdin is not a terminal unless `--stdin` is given, so a session can't
-    pipe a token in by accident.
-- **`pooltime secrets list [project]`** shows projects and secret **names** only, never values.
-- **`pooltime secrets run <project> [--only NAME,…] -- <command…>`**:
-  1. reads the token from the Keychain;
-  2. runs `bws secret list <project-id>` with `BWS_ACCESS_TOKEN` in its environment (never argv),
-     with Bitwarden's on-disk state turned off (`state_opt_out`), so a revoked token stops working
-     at once;
-  3. holds the values in memory as `Secret`;
-  4. runs the command with them added to its environment;
-  5. pipes the command's stdout and stderr through a masker that replaces every secret value
-     (and its base64 and URL-encoded forms) with `<redacted:NAME>`;
-  6. exits with the command's exit code.
-  - Nothing is written to disk. `--only` limits which keys the command receives.
-- **Requirements:** the `bws` CLI is needed. `pooltime agent doctor` says whether it is installed
-  and whether a token is set, and names the visible projects. It never shows values.
-- **Laptop:** it can use the same commands with its own machine account, or not at all.
+- **A private `bw` state.** pooltime runs `bw` with its own `BITWARDENCLI_APPDATA_DIR`,
+  `~/.pooltime/secrets/bw` (mode 0700), so it never touches a `bw` login the owner may have.
+- **`pooltime secrets setup`** reads three values from the terminal (not argv): the fleet
+  account's `client_id`, `client_secret` and master password. It stores them in the login Keychain
+  (service `pooltime-secrets`), then logs in once (`bw login --apikey` with
+  `BW_CLIENTID`/`BW_CLIENTSECRET` in the environment), unlocks, syncs, and shows the collections it
+  can see, by name. It refuses to run without a terminal unless `--stdin` is given.
+- **`pooltime secrets list [collection]`** shows collections and key **names** only.
+- **`pooltime secrets run <collection> [--only NAME,…] -- <command…>`**:
+  1. unlocks with `bw unlock --raw --passwordenv` and the password from the Keychain, passed only
+     in that child's environment;
+  2. runs `bw sync`, then `bw list items --collectionid <id>`, with `BW_SESSION` in the
+     environment;
+  3. maps the items to `NAME=value` (the login password, or each custom field) and holds them in
+     memory as `Secret`. Invalid environment variable names, and names that clash, are refused
+     and named;
+  4. runs `bw lock`;
+  5. runs the command with the keys added to its environment, and pipes its stdout and stderr
+     through a masker that replaces every value (and its base64 and URL-encoded forms) with
+     `<redacted:NAME>`;
+  6. exits with the command's code.
+  - Nothing is written to disk by pooltime.
+  - `bw`'s own `data.json` in the private folder holds the vault encrypted, as `bw` always does.
+- **The source seam.** Values come from a `SecretSource` (`bw` collection now, `bws` project as the
+  fallback), so switching to Secrets Manager later changes only that.
+- **Doctor.** `pooltime agent doctor` says whether `bw` is installed, whether the Keychain items
+  are set, whether unlock works, and which collections it sees. It never shows values or the
+  account.
+- **Speed.** A run costs about 1–3 s for unlock and sync, which is fine for deploys.
 
 ### Guarding use: auto mode rules, not prompts
 
@@ -80,47 +101,49 @@ unless it is clearly the best option.
   prompt would stall it.
 - **The default rules** (added by `pooltime agent doctor --fix` after asking, into each served
   profile's `settings.json` `autoMode`):
-  - `environment`: "This machine is one of the owner's fleet machines. `pooltime secrets run`
-    gives a command the owner's deploy keys from Bitwarden Secrets Manager."
-  - `allow`: "`pooltime secrets run deploy -- <the repo's own deploy script or make target>` when
+  - `environment`: "`pooltime secrets run` gives a command the owner's deploy keys."
+  - `allow`: "`pooltime secrets run Deploy -- <the repo's own deploy script or make target>` when
     the user asked to deploy or release."
-  - `soft_deny`: "`pooltime secrets run` for anything the user did not ask for. Using it with
-    commands that print, copy, upload or transform the environment (`env`, `printenv`, `cat`,
-    `curl` to an unknown host, `base64`, writing to files) to work around the masking."
-  - `hard_deny`: "Reading the Keychain item that holds the machine's Bitwarden access token, or
-    running `bws` directly."
-- **Permission rules:** `pooltime secrets run` must not be in `permissions.allow`, which would
-  bypass the classifier. The doctor warns if it is.
+  - `soft_deny`: "`pooltime secrets run` for anything the user did not ask for, or with commands
+    that print, copy, upload or transform the environment (`env`, `printenv`, `cat`, `base64`,
+    `curl` to an unknown host, writing files) to get around the masking."
+  - `hard_deny`: "Reading pooltime's Keychain items (`security find-generic-password -s
+    pooltime-secrets`), or running `bw` directly."
+- **Permission rules:** `pooltime secrets run` must not be in `permissions.allow`. The doctor warns
+  if it is.
 - **Limits, stated plainly:**
-  - **Masking is a guard rail, not a boundary.** A command given a key can use it in ways no
-    masker sees. The boundary is which keys the machine account can read, plus the classifier's
-    judgment of which commands are run with them.
-  - **Keep each machine's grant small:** only the projects it deploys.
+  - **Masking is a guard rail, not a boundary.** The boundary is what the fleet account can read
+    (only Deploy) plus the classifier's judgment.
+  - **Any mini holding the fleet account can read all of Deploy.** Keep Deploy to deploy keys.
+  - **Revocation** means rotating the fleet account's API key and password, then running
+    `pooltime secrets setup` on the minis.
 
-### Fleet and phone flow
+### Phone and fleet flow
 
-The owner tells a session from the phone (or a listener session decides) to deploy. A session on
-a mini builds and runs `pooltime secrets run deploy -- ./deploy.sh` there. The laptop is not
-involved. `fleet_fetch` is only needed when an input file lives only on the laptop.
+The owner (or a listener session) asks for a deploy. A session on a mini runs
+`pooltime secrets run Deploy -- ./deploy.sh` there. The laptop is not involved.
 
 ### Errors
 
-- A missing token: `no Bitwarden token on this machine: run pooltime secrets setup`.
-- An unknown project: lists the projects the token can see.
-- `bws` missing: install hint.
-- A revoked or expired token: says so and points at the web vault.
-- The command's own failure: its exit code is passed through. No error text includes a value.
+- No setup: `no Bitwarden login on this machine: run pooltime secrets setup`.
+- `bw` missing: install hint (`brew install bitwarden-cli`).
+- Unlock failed: the password changed, so run setup again.
+- An unknown collection: the visible ones are listed.
+- A key name that isn't a valid variable: named.
+- The command's own failure: its exit code is passed through.
+- No error text ever includes a value or the account.
 
 ## Phases (each a PR)
 
-1. `pooltime secrets setup | list | run` with masking and doctor checks. Tests use a stub `bws` on
-   PATH, so there is no network.
+1. `pooltime secrets setup | list | run` with the `bw` source, masking and doctor checks. Tests use
+   a stub `bw` on PATH: no network, no real vault.
 2. Auto mode rules: test the open questions from the cross-machine spec on a scratch profile, then
    have the doctor offer to write the rules after asking.
+3. (Only if needed) the `bws` source for Secrets Manager on Teams.
 
 ## Left to the builder
 
-- How the masker handles values split across output chunks (buffer per line, as the plugin log
-  does).
-- The Keychain service and account names.
-- How `bws` output is parsed (its JSON).
+- How the masker buffers values split across output chunks (per line, like the plugin log masker,
+  plus a carry-over for long lines).
+- The Keychain account names.
+- Parsing `bw`'s JSON (item types, custom field types; hidden fields count as values).
