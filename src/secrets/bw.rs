@@ -1,0 +1,715 @@
+//! The `bw` source: deploy keys from a collection the fleet account can read, through Bitwarden's
+//! CLI in pooltime's own state folder (`BITWARDENCLI_APPDATA_DIR`), so a `bw` login the owner
+//! may have is never touched. Credentials reach `bw` only in its environment, each only in the
+//! step that needs it; nothing `bw` prints is shown before it is cleaned of values and the account.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+
+use super::{valid_name, Creds, Keys, Secret, SecretSource};
+
+/// The variable `bw unlock --passwordenv` reads the master password from.
+pub const PASSWORD_ENV: &str = "POOLTIME_BW_PASSWORD";
+
+/// What to do when `bw` isn't installed.
+pub const INSTALL_HINT: &str =
+    "the Bitwarden CLI (bw) is not installed: brew install bitwarden-cli";
+
+/// What to do when the login doesn't work.
+const SETUP_AGAIN: &str = "run pooltime secrets setup";
+
+/// The variables pooltime gives `bw`, never inherited from this process.
+const BW_VARS: [&str; 5] = [
+    "BW_CLIENTID",
+    "BW_CLIENTSECRET",
+    PASSWORD_ENV,
+    "BW_SESSION",
+    "BITWARDENCLI_APPDATA_DIR",
+];
+
+/// How long one `bw` step may take (a sync of a big vault on a slow link).
+const STEP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Where Homebrew puts `bw`, for a `PATH` without it (a launchd agent's).
+const BREW_BINS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// `bw`'s state folder under `home`: `~/.pooltime/secrets/bw`.
+pub fn state_dir(home: &Path) -> PathBuf {
+    home.join(".pooltime/secrets/bw")
+}
+
+/// The first `bw` in `path`, then in `extra`.
+fn find_bw_in(path: Option<&OsStr>, extra: &[&Path]) -> Option<PathBuf> {
+    path.map(|p| std::env::split_paths(p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(extra.iter().map(|d| d.to_path_buf()))
+        .map(|d| d.join("bw"))
+        .find(|f| f.is_file())
+}
+
+/// Reads a collection through `bw`.
+pub struct BwSource {
+    bw: PathBuf,
+    dir: PathBuf,
+    creds: Creds,
+}
+
+/// One `bw` run's output.
+struct Out {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+#[derive(Deserialize)]
+struct Status {
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct Collection {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Item {
+    name: String,
+    #[serde(rename = "type")]
+    kind: u8,
+    #[serde(default, rename = "collectionIds")]
+    collection_ids: Option<Vec<String>>,
+    #[serde(default)]
+    login: Option<Login>,
+    #[serde(default)]
+    fields: Option<Vec<Field>>,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    #[serde(default)]
+    password: Option<Secret>,
+}
+
+#[derive(Deserialize)]
+struct Field {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    value: Option<Secret>,
+    #[serde(rename = "type")]
+    kind: u8,
+}
+
+/// Bitwarden's item type for a Login.
+const LOGIN: u8 = 1;
+/// Custom field types that hold a value: text and hidden (not boolean or linked).
+const VALUE_FIELDS: [u8; 2] = [0, 1];
+
+impl BwSource {
+    /// `bw` as found on `PATH` (or where Homebrew puts it), with its state in `dir`.
+    pub fn new(dir: PathBuf, creds: Creds) -> Result<Self> {
+        let extra: Vec<&Path> = BREW_BINS.iter().map(Path::new).collect();
+        let bw = find_bw_in(std::env::var_os("PATH").as_deref(), &extra)
+            .ok_or_else(|| anyhow!(INSTALL_HINT))?;
+        Ok(Self::with_program(bw, dir, creds))
+    }
+
+    /// `bw` at `bw`, with its state in `dir`.
+    pub fn with_program(bw: PathBuf, dir: PathBuf, creds: Creds) -> Self {
+        BwSource { bw, dir, creds }
+    }
+
+    /// Runs `bw args…` in the state folder with only `env` of pooltime's variables set.
+    fn run(&self, args: &[&str], env: &[(&str, &Secret)]) -> Result<Out> {
+        let mut cmd = Command::new(&self.bw);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for v in BW_VARS {
+            cmd.env_remove(v);
+        }
+        cmd.env("BITWARDENCLI_APPDATA_DIR", &self.dir)
+            .env("BW_NOINTERACTION", "true");
+        for (k, v) in env {
+            cmd.env(k, v.expose());
+        }
+        let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+        let mut child =
+            crate::util::spawn_retrying(&mut cmd).with_context(|| format!("run bw {step}"))?;
+        // Read while it runs: a big vault fills a pipe.
+        let drain = |r: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut b = Vec::new();
+                if let Some(mut r) = r {
+                    let _ = r.read_to_end(&mut b);
+                }
+                String::from_utf8_lossy(&b).into_owned()
+            })
+        };
+        let out = drain(child.stdout.take().map(|r| Box::new(r) as _));
+        let err = drain(child.stderr.take().map(|r| Box::new(r) as _));
+        let status =
+            crate::util::wait_with_deadline(&mut child, STEP_TIMEOUT, Duration::from_millis(20))
+                .with_context(|| format!("wait for bw {step}"))?;
+        let stdout = out.join().unwrap_or_default();
+        let stderr = err.join().unwrap_or_default();
+        let Some(status) = status else {
+            bail!(
+                "bw {step} did not finish within {}s",
+                STEP_TIMEOUT.as_secs()
+            );
+        };
+        Ok(Out {
+            ok: status.success(),
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Runs a step that must succeed: its stdout, or an error saying what failed (`hint`), with
+    /// `bw`'s first line of complaint cleaned of values and the account.
+    fn step(&self, args: &[&str], env: &[(&str, &Secret)], hint: &str) -> Result<String> {
+        let out = self.run(args, env)?;
+        if out.ok {
+            return Ok(out.stdout);
+        }
+        let mut known: Vec<&str> = [
+            &self.creds.client_id,
+            &self.creds.client_secret,
+            &self.creds.password,
+        ]
+        .iter()
+        .map(|s| s.expose())
+        .collect();
+        known.extend(env.iter().map(|(_, v)| v.expose()));
+        let detail = clean(&out.stderr, &known);
+        let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+        if detail.is_empty() {
+            bail!("bw {step} failed: {hint}");
+        }
+        bail!("bw {step} failed ({detail}): {hint}")
+    }
+
+    /// Unlocks the vault, gives `f` the session, and locks again whatever `f` returns.
+    fn unlocked<T>(&self, f: impl FnOnce(&Secret) -> Result<T>) -> Result<T> {
+        crate::fsutil::create_private_dir(&self.dir)
+            .with_context(|| format!("create {}", self.dir.display()))?;
+        if !crate::fsutil::is_private_dir(&self.dir) {
+            bail!(
+                "{} must be a folder only you can use (chmod 700)",
+                self.dir.display()
+            );
+        }
+        let status = self.step(&["status"], &[], "is bw working?")?;
+        let status: Status =
+            parse_json(&status).context("bw status printed something unexpected")?;
+        if status.status == "unauthenticated" {
+            self.step(
+                &["login", "--apikey"],
+                &[
+                    ("BW_CLIENTID", &self.creds.client_id),
+                    ("BW_CLIENTSECRET", &self.creds.client_secret),
+                ],
+                &format!("the fleet account's API key was refused: {SETUP_AGAIN}"),
+            )?;
+        }
+        let session = self.step(
+            &["unlock", "--raw", "--passwordenv", PASSWORD_ENV],
+            &[(PASSWORD_ENV, &self.creds.password)],
+            &format!("couldn't unlock (has the fleet account's password changed?): {SETUP_AGAIN}"),
+        )?;
+        let session = Secret::new(session.trim());
+        if session.expose().is_empty() {
+            bail!("bw unlock gave no session: {SETUP_AGAIN}");
+        }
+        let got = (|| {
+            self.step(&["sync"], &[("BW_SESSION", &session)], "is the network up?")?;
+            f(&session)
+        })();
+        let locked = self.step(
+            &["lock"],
+            &[("BW_SESSION", &session)],
+            "the vault may still be unlocked",
+        );
+        let got = got?;
+        locked?;
+        Ok(got)
+    }
+
+    fn list_collections(&self, session: &Secret) -> Result<Vec<Collection>> {
+        let out = self.step(
+            &["list", "collections"],
+            &[("BW_SESSION", session)],
+            "couldn't list the collections",
+        )?;
+        parse_json(&out).context("bw list collections printed something unexpected")
+    }
+}
+
+impl SecretSource for BwSource {
+    fn collections(&self) -> Result<Vec<String>> {
+        self.unlocked(|session| {
+            let mut names: Vec<String> = self
+                .list_collections(session)?
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            names.sort();
+            Ok(names)
+        })
+    }
+
+    fn keys(&self, collection: &str) -> Result<(Keys, Vec<String>)> {
+        self.unlocked(|session| {
+            let all = self.list_collections(session)?;
+            let ids: Vec<&str> = all
+                .iter()
+                .filter(|c| c.name == collection)
+                .map(|c| c.id.as_str())
+                .collect();
+            let id = match ids[..] {
+                [id] => id,
+                [] => {
+                    let mut seen: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
+                    seen.sort();
+                    let seen = if seen.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        seen.join(", ")
+                    };
+                    bail!("no collection named {collection:?}: the fleet account sees {seen}");
+                }
+                _ => bail!(
+                    "more than one collection is named {collection:?}: rename one in Bitwarden"
+                ),
+            };
+            let out = self.step(
+                &["list", "items", "--collectionid", id],
+                &[("BW_SESSION", session)],
+                "couldn't list the collection's items",
+            )?;
+            let items: Vec<Item> =
+                parse_json(&out).context("bw list items printed something unexpected")?;
+            to_keys(items, id, collection)
+        })
+    }
+}
+
+/// `text` as JSON, without serde's message (it can quote a value).
+fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+    serde_json::from_str(text.trim()).map_err(|_| anyhow!("not the JSON pooltime expects"))
+}
+
+/// The keys in `items` of the collection `id` (named `collection`), and the names skipped.
+fn to_keys(items: Vec<Item>, id: &str, collection: &str) -> Result<(Keys, Vec<String>)> {
+    let mut keys = BTreeMap::new();
+    let mut skipped = Vec::new();
+    let mut add = |name: String, value: Secret| -> Result<()> {
+        if !valid_name(&name) {
+            if !skipped.contains(&name) {
+                skipped.push(name);
+            }
+            return Ok(());
+        }
+        if keys.contains_key(&name) {
+            bail!(
+                "the key {name} appears more than once in the {collection} collection: rename or \
+                 remove one in Bitwarden"
+            );
+        }
+        keys.insert(name, value);
+        Ok(())
+    };
+    for item in items {
+        if item
+            .collection_ids
+            .as_ref()
+            .is_some_and(|c| !c.iter().any(|c| c == id))
+        {
+            continue;
+        }
+        if item.kind == LOGIN {
+            if let Some(p) = item.login.and_then(|l| l.password) {
+                if !p.expose().is_empty() {
+                    add(item.name, p)?;
+                }
+            }
+        }
+        for f in item.fields.unwrap_or_default() {
+            if let (true, Some(name), Some(value)) =
+                (VALUE_FIELDS.contains(&f.kind), f.name, f.value)
+            {
+                add(name, value)?;
+            }
+        }
+    }
+    Ok((Keys::from(keys), skipped))
+}
+
+/// The longest detail of `bw`'s shown in an error.
+const DETAIL_MAX: usize = 200;
+
+/// The first line of `text` that says something, with `known` values, anything that looks like
+/// an email address and the password variable's name taken out, then credential shapes masked.
+fn clean(text: &str, known: &[&str]) -> String {
+    let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    let mut line = line.to_owned();
+    for v in known.iter().filter(|v| !v.is_empty()) {
+        line = line.replace(v, "<redacted>");
+    }
+    line = line.replace(PASSWORD_ENV, "the password variable");
+    let line = line
+        .split(' ')
+        .map(|w| if w.contains('@') { "<account>" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut line = crate::redact::redact(&line, "***");
+    if line.len() > DETAIL_MAX {
+        let mut end = DETAIL_MAX;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+        line.push('…');
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::Secret;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stub `bw` in a temp dir: it appends one line per run to `log` (its argv, then the
+    /// variables pooltime may set), fails a step when `fail-<step>` exists (printing that file to
+    /// stderr), and otherwise prints canned output (`status.json`, `collections.json`,
+    /// `items.json`).
+    struct Stub {
+        tmp: tempfile::TempDir,
+    }
+
+    const STUB: &str = r#"#!/bin/sh
+d="$(dirname "$0")"
+{
+  printf 'argv:'
+  for a in "$@"; do printf ' %s' "$a"; done
+  printf ' | dir=%s id=%s secret=%s pw=%s session=%s\n' "$BITWARDENCLI_APPDATA_DIR" \
+    "$BW_CLIENTID" "$BW_CLIENTSECRET" "$POOLTIME_BW_PASSWORD" "$BW_SESSION"
+} >> "$d/log"
+step="$1"
+[ "$1" = list ] && step="list-$2"
+if [ -f "$d/fail-$step" ]; then cat "$d/fail-$step" >&2; exit 1; fi
+case "$step" in
+  status) cat "$d/status.json" ;;
+  login) echo "You are logged in!"; echo '{"status":"locked"}' > "$d/status.json" ;;
+  unlock) printf 'SESSION-FAKE' ;;
+  sync) echo "Syncing complete." ;;
+  list-collections) cat "$d/collections.json" ;;
+  list-items) cat "$d/items.json" ;;
+  lock) echo "Your vault is locked." ;;
+  *) echo "unknown $step" >&2; exit 2 ;;
+esac
+"#;
+
+    impl Stub {
+        fn new() -> Stub {
+            let tmp = tempfile::tempdir().unwrap();
+            let bw = tmp.path().join("bw");
+            std::fs::write(&bw, STUB).unwrap();
+            std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let s = Stub { tmp };
+            s.put(
+                "status.json",
+                r#"{"serverUrl":null,"status":"unauthenticated"}"#,
+            );
+            s.put(
+                "collections.json",
+                r#"[{"id":"c-deploy","organizationId":"o-1","name":"Deploy"},
+                    {"id":"c-other","organizationId":"o-1","name":"Other"}]"#,
+            );
+            s.put("items.json", "[]");
+            s
+        }
+
+        fn put(&self, name: &str, text: &str) {
+            std::fs::write(self.tmp.path().join(name), text).unwrap();
+        }
+
+        fn state(&self) -> PathBuf {
+            self.tmp.path().join("home/.pooltime/secrets/bw")
+        }
+
+        fn source(&self) -> BwSource {
+            BwSource::with_program(self.tmp.path().join("bw"), self.state(), creds())
+        }
+
+        fn log(&self) -> Vec<String> {
+            std::fs::read_to_string(self.tmp.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        /// The argv of each run, in order.
+        fn steps(&self) -> Vec<String> {
+            self.log()
+                .iter()
+                .map(|l| l.split(" | ").next().unwrap().to_owned())
+                .collect()
+        }
+    }
+
+    fn creds() -> Creds {
+        Creds {
+            client_id: Secret::new("user.CLIENT-ID-FAKE"),
+            client_secret: Secret::new("CLIENT-SECRET-FAKE"),
+            password: Secret::new("MASTER-PW-FAKE"),
+        }
+    }
+
+    const ALL_SECRETS: [&str; 4] = [
+        "CLIENT-ID-FAKE",
+        "CLIENT-SECRET-FAKE",
+        "MASTER-PW-FAKE",
+        "SESSION-FAKE",
+    ];
+
+    fn items(json: &str) -> Stub {
+        let s = Stub::new();
+        s.put("items.json", json);
+        s
+    }
+
+    fn names(k: &Keys) -> Vec<&str> {
+        k.names().collect()
+    }
+
+    #[test]
+    fn credentials_never_reach_argv() {
+        let s = Stub::new();
+        s.source().keys("Deploy").unwrap();
+        let log = s.log();
+        for l in &log {
+            let argv = l.split(" | ").next().unwrap();
+            for v in ALL_SECRETS {
+                assert!(!argv.contains(v), "{v} in {argv}");
+            }
+        }
+        let line = |step: &str| {
+            log.iter()
+                .find(|l| l.starts_with(&format!("argv: {step}")))
+                .unwrap_or_else(|| panic!("no {step} in {log:?}"))
+                .clone()
+        };
+        let login = line("login");
+        assert!(login.starts_with("argv: login --apikey |"), "{login}");
+        assert!(login.contains("id=user.CLIENT-ID-FAKE secret=CLIENT-SECRET-FAKE pw= "));
+        let unlock = line("unlock");
+        assert!(
+            unlock.starts_with("argv: unlock --raw --passwordenv POOLTIME_BW_PASSWORD |"),
+            "{unlock}"
+        );
+        assert!(
+            unlock.contains("id= secret= pw=MASTER-PW-FAKE session="),
+            "{unlock}"
+        );
+        for step in ["sync", "list items"] {
+            let l = line(step);
+            assert!(l.ends_with("id= secret= pw= session=SESSION-FAKE"), "{l}");
+        }
+    }
+
+    #[test]
+    fn login_only_when_logged_out() {
+        let s = Stub::new();
+        s.put("status.json", r#"{"status":"locked"}"#);
+        s.source().keys("Deploy").unwrap();
+        assert!(!s.steps().iter().any(|l| l.starts_with("argv: login")));
+        assert_eq!(s.steps()[0], "argv: status");
+    }
+
+    #[test]
+    fn items_and_custom_fields_map_to_keys() {
+        let s = items(
+            r#"[
+              {"name":"CLOUDFLARE_API_TOKEN","type":1,"collectionIds":["c-deploy"],
+               "login":{"username":null,"password":"cf-FAKE"}},
+              {"name":"Fly","type":1,"collectionIds":["c-deploy"],"login":{"password":null},
+               "fields":[{"name":"FLY_API_TOKEN","value":"fly-FAKE","type":1},
+                         {"name":"FLY_ORG","value":"org-FAKE","type":0},
+                         {"name":"ENABLED","value":"true","type":2}]},
+              {"name":"Notes","type":2,"collectionIds":["c-deploy"],"secureNote":{"type":0},
+               "fields":[{"name":"NPM_TOKEN","value":"npm-FAKE","type":1}]},
+              {"name":"EMPTY_ONE","type":1,"collectionIds":["c-deploy"],"login":{"password":""}}
+            ]"#,
+        );
+        let (keys, skipped) = s.source().keys("Deploy").unwrap();
+        assert_eq!(
+            names(&keys),
+            [
+                "CLOUDFLARE_API_TOKEN",
+                "FLY_API_TOKEN",
+                "FLY_ORG",
+                "NPM_TOKEN"
+            ]
+        );
+        assert_eq!(
+            keys.get("CLOUDFLARE_API_TOKEN").unwrap().expose(),
+            "cf-FAKE"
+        );
+        assert_eq!(keys.get("FLY_API_TOKEN").unwrap().expose(), "fly-FAKE");
+        assert_eq!(keys.get("NPM_TOKEN").unwrap().expose(), "npm-FAKE");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(
+            s.steps()
+                .contains(&"argv: list items --collectionid c-deploy".to_owned()),
+            "{:?}",
+            s.steps()
+        );
+    }
+
+    #[test]
+    fn duplicate_names_are_refused() {
+        let s = items(
+            r#"[
+              {"name":"NPM_TOKEN","type":1,"login":{"password":"one-FAKE"}},
+              {"name":"Other","type":2,"fields":[{"name":"NPM_TOKEN","value":"two-FAKE","type":1}]}
+            ]"#,
+        );
+        let e = format!("{:#}", s.source().keys("Deploy").unwrap_err());
+        assert!(e.contains("NPM_TOKEN"), "{e}");
+        assert!(e.contains("Deploy"), "{e}");
+        assert!(!e.contains("FAKE"), "{e}");
+    }
+
+    #[test]
+    fn invalid_names_are_skipped_and_named() {
+        let s = items(
+            r#"[
+              {"name":"Cloudflare token","type":1,"login":{"password":"cf-FAKE"}},
+              {"name":"OK_KEY","type":1,"login":{"password":"ok-FAKE"}},
+              {"name":"x","type":2,"fields":[{"name":"my-key","value":"v-FAKE","type":0},
+                                            {"name":"9LIVES","value":"v-FAKE","type":1}]}
+            ]"#,
+        );
+        let (keys, skipped) = s.source().keys("Deploy").unwrap();
+        assert_eq!(names(&keys), ["OK_KEY"]);
+        assert_eq!(skipped, ["Cloudflare token", "my-key", "9LIVES"]);
+    }
+
+    #[test]
+    fn an_unknown_collection_lists_the_visible_ones() {
+        let s = Stub::new();
+        let e = format!("{:#}", s.source().keys("Prod").unwrap_err());
+        assert!(e.contains("Prod"), "{e}");
+        assert!(e.contains("Deploy, Other"), "{e}");
+        assert!(!s.steps().iter().any(|l| l.starts_with("argv: list items")));
+        assert_eq!(s.steps().last().unwrap(), "argv: lock");
+        assert_eq!(s.source().collections().unwrap(), ["Deploy", "Other"]);
+    }
+
+    #[test]
+    fn bw_errors_are_reported_without_account_or_secrets() {
+        let s = Stub::new();
+        s.put("status.json", r#"{"status":"locked"}"#);
+        s.put(
+            "fail-unlock",
+            "Invalid master password for fleet@example.com (POOLTIME_BW_PASSWORD=MASTER-PW-FAKE)\n",
+        );
+        let e = format!("{:#}", s.source().keys("Deploy").unwrap_err());
+        assert!(e.contains("run pooltime secrets setup"), "{e}");
+        assert!(e.contains("Invalid master password"), "{e}");
+        for bad in [
+            "fleet@example.com",
+            "example.com",
+            "POOLTIME_BW_PASSWORD",
+            "FAKE",
+        ] {
+            assert!(!e.contains(bad), "{bad} in {e}");
+        }
+
+        let s = Stub::new();
+        s.put(
+            "fail-login",
+            "client_id user.CLIENT-ID-FAKE / CLIENT-SECRET-FAKE refused for <fleet@example.com>",
+        );
+        let e = format!("{:#}", s.source().collections().unwrap_err());
+        assert!(e.contains("run pooltime secrets setup"), "{e}");
+        for bad in ["fleet@example.com", "FAKE"] {
+            assert!(!e.contains(bad), "{bad} in {e}");
+        }
+
+        let s = Stub::new();
+        s.put("fail-sync", "sync failed: session SESSION-FAKE expired\n");
+        let e = format!("{:#}", s.source().keys("Deploy").unwrap_err());
+        assert!(e.contains("sync"), "{e}");
+        assert!(!e.contains("FAKE"), "{e}");
+        // Still locked after a failure.
+        assert_eq!(s.steps().last().unwrap(), "argv: lock");
+    }
+
+    #[test]
+    fn bw_runs_in_the_private_state_folder() {
+        let s = Stub::new();
+        assert!(!s.state().exists());
+        s.source().collections().unwrap();
+        let mode = std::fs::metadata(s.state()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let dir = format!("dir={} ", s.state().display());
+        for l in s.log() {
+            assert!(l.contains(&dir), "{l}");
+        }
+        // An existing folder others could read is tightened.
+        std::fs::set_permissions(s.state(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        s.source().collections().unwrap();
+        let mode = std::fs::metadata(s.state()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn it_locks_after_reading() {
+        let s = items(r#"[{"name":"A","type":1,"login":{"password":"a-FAKE"}}]"#);
+        s.source().keys("Deploy").unwrap();
+        assert_eq!(
+            s.steps(),
+            [
+                "argv: status",
+                "argv: login --apikey",
+                "argv: unlock --raw --passwordenv POOLTIME_BW_PASSWORD",
+                "argv: sync",
+                "argv: list collections",
+                "argv: list items --collectionid c-deploy",
+                "argv: lock",
+            ]
+        );
+        let l = s.log();
+        assert!(l.last().unwrap().ends_with("session=SESSION-FAKE"));
+    }
+
+    #[test]
+    fn bw_is_found_on_the_path() {
+        let s = Stub::new();
+        let other = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([other.path(), s.tmp.path()]).unwrap();
+        assert_eq!(find_bw_in(Some(&path), &[]), Some(s.tmp.path().join("bw")));
+        assert_eq!(find_bw_in(Some(other.path().as_os_str()), &[]), None);
+        assert_eq!(
+            find_bw_in(None, &[s.tmp.path()]),
+            Some(s.tmp.path().join("bw"))
+        );
+    }
+}
