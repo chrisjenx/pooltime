@@ -11,7 +11,10 @@ use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use std::time::SystemTime;
+
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use super::{conversation, crons, git, ignored, pack, transfer, AgentMove, MoveCtx, MoveProfile};
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
@@ -126,6 +129,10 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 rec.job_id = Some(row.job_id.clone());
                 rec.workdir = Some(cwd.clone());
                 rec.was_running = running;
+                // Before anything is said to the session or stopped: a checkout that can't
+                // move fails the move with the session untouched (packing checks again).
+                let c = cwd.clone();
+                tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
                 rec.step = MoveStep::WindingDown;
                 rec.detail = None;
                 ctx.save(rec)?;
@@ -155,18 +162,20 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
             }
             MoveStep::Packing => {
                 let (cfg, r) = (prof.dir.clone(), rec.clone());
-                let (machine, out, bundle) = (
+                let (machine, out, bundle, carried) = (
                     ctx.machine.clone(),
                     ctx.file(&rec.id, "pack"),
                     ctx.file(&rec.id, "bundle"),
+                    ctx.file(&rec.id, CARRIED),
                 );
                 let held = ctx.packing.clone().lock_owned().await;
                 let packed = tokio::task::spawn_blocking(move || {
                     let _held = held;
-                    make_pack(&cfg, &r, &machine, &out, &bundle)
+                    make_pack(&cfg, &r, &machine, &out, &bundle, &carried)
                 })
                 .await??;
                 rec.ref_name = packed.code.wip_ref.clone();
+                rec.warning = unpushed_warning(&packed.code.other_unpushed);
                 rec.code = Some(packed.code);
                 rec.cron_ids = packed.cron_ids;
                 rec.skipped = packed.skipped;
@@ -187,7 +196,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     .context("uploading the pack")?;
                 rec.pack = Some(pack);
                 rec.step = MoveStep::Uploaded;
-                rec.detail = None;
+                rec.detail = rec.warning.clone();
                 ctx.save(rec)?;
                 let _ = std::fs::remove_file(&file);
                 return Ok(());
@@ -195,6 +204,18 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
             _ => return Ok(()),
         }
     }
+}
+
+/// Refuse a session folder whose checkout can't move: not in one, or in the middle of a
+/// rebase, merge and the like ([`git::refuse_reason`]).
+fn checkout_refusal(cwd: &Path) -> Result<PathBuf> {
+    let top = checkout_top(cwd)?.context(
+        "the session's folder is not in a git checkout; moving such a session is not supported",
+    )?;
+    if let Some(why) = git::refuse_reason(&top) {
+        bail!("{why}");
+    }
+    Ok(top)
 }
 
 /// Whether the session should be told to wind down: working, background work, or schedules.
@@ -322,6 +343,39 @@ fn answer_after(transcript: &Path, mark: u64) -> Option<Option<String>> {
     })
 }
 
+/// The extension of the list of ignored files a move's pack carried (`<id>.carried`).
+const CARRIED: &str = "carried";
+/// The extension of the folder the ignored files it did not carry are kept in (`<id>.left`).
+const LEFT: &str = "left";
+
+/// The ignored files a pack carried, and when they were picked (one changed after that is
+/// kept like one not carried).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Carried {
+    at: Option<SystemTime>,
+    files: Vec<PathBuf>,
+}
+
+/// The owner's warning about other local branches with unpushed commits, which stay here.
+fn unpushed_warning(branches: &[String]) -> Option<String> {
+    const SHOWN: usize = 5;
+    if branches.is_empty() {
+        return None;
+    }
+    let mut list = branches
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if branches.len() > SHOWN {
+        list.push_str(&format!(" and {} more", branches.len() - SHOWN));
+    }
+    Some(format!(
+        "other branches with unpushed commits stay on this machine, not moved: {list}"
+    ))
+}
+
 /// What [`make_pack`] made.
 struct Packed {
     code: git::CodeState,
@@ -337,18 +391,14 @@ fn make_pack(
     machine: &str,
     out: &Path,
     bundle: &Path,
+    carried: &Path,
 ) -> Result<Packed> {
     let sid = rec.session_id.as_str();
     let cwd = rec
         .workdir
         .clone()
         .context("the session's folder is not known")?;
-    let top = checkout_top(&cwd)?.context(
-        "the session's folder is not in a git checkout; moving such a session is not supported",
-    )?;
-    if let Some(why) = git::refuse_reason(&top) {
-        bail!("{why}");
-    }
+    let top = checkout_refusal(&cwd)?;
     let code = git::capture(&top, &cwd, &rec.id, sid)?;
     let transcript =
         conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
@@ -359,7 +409,14 @@ fn make_pack(
         written.sort();
         written.dedup();
     }
+    let picked_at = SystemTime::now();
     let sel = ignored::select(&top, &written);
+    let list = Carried {
+        at: Some(picked_at),
+        files: sel.files.clone(),
+    };
+    crate::fsutil::atomic_write(carried, &serde_json::to_vec(&list)?, 0o600)
+        .context("keeping the list of carried files")?;
     let conv = conversation::files(cfg, sid);
     let durable = crons::take_for(&cwd, sid);
     let session_crons: Vec<LiveCron> = {
@@ -386,7 +443,7 @@ fn make_pack(
         move_id: rec.id.clone(),
         session_id: sid.to_owned(),
         name,
-        model: None,
+        model: conversation::last_model(&transcript),
         from_machine: machine.to_owned(),
         old_cwd: cwd.clone(),
         code: Some(code.clone()),
@@ -429,6 +486,7 @@ fn step_word(s: MoveStep) -> &'static str {
 fn drop_leftovers(ctx: &MoveCtx, rec: &AgentMove) {
     let _ = std::fs::remove_file(ctx.file(&rec.id, "pack"));
     let _ = std::fs::remove_file(ctx.file(&rec.id, "bundle"));
+    let _ = std::fs::remove_file(ctx.file(&rec.id, CARRIED));
     let Some(cwd) = rec.workdir.as_deref().filter(|c| c.is_dir()) else {
         return;
     };
@@ -492,6 +550,24 @@ pub fn finish(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     }
 }
 
+/// What the done source says: what the move left here, if anything.
+fn done_note(ctx: &MoveCtx, rec: &AgentMove) -> Option<String> {
+    let left = (rec.left_files > 0).then(|| {
+        format!(
+            "{} ignored file{} not carried {} kept in {}",
+            rec.left_files,
+            if rec.left_files == 1 { "" } else { "s" },
+            if rec.left_files == 1 { "was" } else { "were" },
+            ctx.file(&rec.id, LEFT).display()
+        )
+    });
+    let notes: Vec<String> = [left, rec.warning.clone()].into_iter().flatten().collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// The detail of a move whose session came back here before the cleanup ran.
+pub const CAME_BACK: &str = "the session came back here";
+
 async fn finish_drive(ctx: &MoveCtx, id: &str) {
     let Some(mut rec) = ctx.moves.get(id) else {
         return;
@@ -513,7 +589,11 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     match res {
         Ok(Cleaned::Done) => {
             rec.step = MoveStep::Done;
-            rec.detail = None;
+            rec.detail = done_note(ctx, &rec);
+        }
+        Ok(Cleaned::CameBack) => {
+            rec.step = MoveStep::Done;
+            rec.detail = Some(CAME_BACK.into());
         }
         Ok(Cleaned::Kept(why)) => {
             tracing::warn!(move_id = %id, "a moved session's source is kept: {why}");
@@ -528,6 +608,9 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         }
     }
     let _ = std::fs::remove_file(ctx.file(id, "pack"));
+    if rec.step == MoveStep::Done {
+        let _ = std::fs::remove_file(ctx.file(id, CARRIED));
+    }
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
@@ -536,17 +619,28 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
 /// How a cleanup ended.
 enum Cleaned {
     Done,
+    /// The session was moved back here by a newer move: nothing of it is touched.
+    CameBack,
     /// The job and its folder stay (why): removing them would lose work.
     Kept(String),
 }
 
 /// Keep the moved work in `refs/pooltime/moved/…`, then remove the moved durable crons and the
 /// job with its worktree (`claude rm` removes the worktree Claude Code made for it, unpushed
-/// commits included), but only when the moved ref holds everything in that worktree.
+/// commits included), but only when the moved ref holds everything in that worktree, and once
+/// the ignored files the pack did not carry are kept in `<id>.left/`. A session moved back
+/// here since is never touched.
 async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Result<Cleaned> {
+    if ctx.moves.came_back(&rec.id) {
+        return Ok(Cleaned::CameBack);
+    }
     let sid = rec.session_id.clone();
     let cwd = rec.workdir.clone().filter(|c| c.is_dir());
-    let top = cwd.as_deref().and_then(|c| checkout_top(c).ok().flatten());
+    // A git error is not "no checkout": the cleanup is tried again.
+    let top = match cwd.as_deref() {
+        Some(c) => checkout_top(c).context("reading the session's checkout")?,
+        None => None,
+    };
     let kept_ref = |r: &AgentMove| {
         r.ref_name
             .as_deref()
@@ -585,9 +679,36 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         },
         _ => None,
     };
+    if let (Some(_), Some(top)) = (&worktree, &top) {
+        // The worktree goes with the job: what the pack did not carry is kept first.
+        let (t, list, to) = (
+            top.clone(),
+            ctx.file(&rec.id, CARRIED),
+            ctx.file(&rec.id, LEFT),
+        );
+        let kept = tokio::task::spawn_blocking(move || keep_left(&t, &list, &to)).await?;
+        match kept {
+            Ok(n) => {
+                if n != rec.left_files {
+                    rec.left_files = n;
+                    ctx.save(rec)?;
+                }
+            }
+            Err(e) => {
+                return Ok(Cleaned::Kept(format!(
+                    "the ignored files the move did not carry could not be kept ({e:#}); the \
+                     session's worktree stays: remove it by hand"
+                )))
+            }
+        }
+    }
     if let Some(job) = rec.job_id.clone() {
         let here =
             crate::fleet::claude::jobfiles::job_path(&prof.dir, &job).is_some_and(|p| p.is_dir());
+        // Looked at again right before: the session may have come back meanwhile.
+        if ctx.moves.came_back(&rec.id) {
+            return Ok(Cleaned::CameBack);
+        }
         if here {
             prof.cli
                 .remove_discarding(&job)
@@ -605,6 +726,70 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         crons::remove_from(&cwd, &rec.cron_ids).context("removing the moved schedules")?;
     }
     Ok(Cleaned::Done)
+}
+
+/// Copy the ignored files of the checkout `top` that the pack did not carry (per the list at
+/// `list`; none listed: all of them), or that changed after it was made, into `to` (private,
+/// files 0600, at their paths); build output is left. How many were kept.
+fn keep_left(top: &Path, list: &Path, to: &Path) -> Result<usize> {
+    let carried: Carried = match std::fs::read(list) {
+        Ok(b) => serde_json::from_slice(&b).context("reading the list of carried files")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Carried::default(),
+        Err(e) => return Err(anyhow::Error::from(e).context("reading the list of carried files")),
+    };
+    let carried_set: std::collections::BTreeSet<&Path> =
+        carried.files.iter().map(PathBuf::as_path).collect();
+    let mut n = 0;
+    for f in ignored::not_build(top) {
+        let src = top.join(&f.path);
+        let changed = match (carried.at, f.modified) {
+            (Some(at), Some(m)) => m > at,
+            _ => true,
+        };
+        if f.link.is_none() && carried_set.contains(f.path.as_path()) && !changed {
+            continue;
+        }
+        if !super::clean_rel(&f.path) {
+            continue;
+        }
+        let dest = to.join(&f.path);
+        crate::fleet::tls::create_private_dir(dest.parent().unwrap_or(to))?;
+        match &f.link {
+            Some(target) => {
+                let _ = std::fs::remove_file(&dest);
+                std::os::unix::fs::symlink(target, &dest)
+                    .with_context(|| format!("keeping a link in {}", to.display()))?;
+            }
+            None => copy_private(&src, &dest)
+                .with_context(|| format!("keeping a file in {}", to.display()))?,
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Copy `src` to `dest` (0600), through a temporary file beside it renamed over it.
+fn copy_private(src: &Path, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = dest.file_name().context("a file without a name")?;
+    let tmp = dest.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| -> Result<()> {
+        let mut from = std::fs::File::open(src)?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        std::io::copy(&mut from, &mut out)?;
+        out.sync_all()?;
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Whether the session's folder may go with its job.
@@ -745,5 +930,23 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
     rec.step = MoveStep::Aborted;
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_unpushed_branches_make_a_warning() {
+        assert_eq!(unpushed_warning(&[]), None);
+        assert_eq!(
+            unpushed_warning(&["stacked".into()]).as_deref(),
+            Some("other branches with unpushed commits stay on this machine, not moved: stacked")
+        );
+        let many: Vec<String> = (1..=7).map(|i| format!("b{i}")).collect();
+        assert!(unpushed_warning(&many)
+            .unwrap()
+            .ends_with("b1, b2, b3, b4, b5 and 2 more"));
     }
 }

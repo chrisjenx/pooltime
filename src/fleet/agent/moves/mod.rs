@@ -134,6 +134,18 @@ impl Moves {
         self.lock().get(id).map(|h| h.rec.clone())
     }
 
+    /// Whether the session of move `id` (this machine its source) came back here with a newer
+    /// move that started it here, or began to.
+    pub fn came_back(&self, id: &str) -> bool {
+        let held = self.lock();
+        held.get(id).is_some_and(|h| came_back(&held, &h.rec))
+    }
+
+    /// Whether any move held here is unfinished.
+    pub fn any_unfinished(&self) -> bool {
+        self.lock().values().any(|h| !h.rec.finished())
+    }
+
     /// The machine `session_id` is being moved to from here, while it is.
     pub fn moving(&self, session_id: &str) -> Option<String> {
         marked(&self.lock(), session_id).map(|r| r.peer.clone())
@@ -224,6 +236,9 @@ pub struct MoveCtx {
     /// Makes the agent report now.
     pub nudge: Arc<Notify>,
     pub timing: Timing,
+    /// The peers manager, when peers are on here: a moved session's stand-in goes before the
+    /// session is resumed here.
+    pub peers: Option<Arc<super::peers::PeerManager>>,
     /// The driver running for each move, by move id.
     active: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     /// Held while a pack is made (in a blocking task an abort can't stop): an abort cleans up
@@ -255,6 +270,7 @@ impl MoveCtx {
             profiles,
             nudge,
             timing: Timing::default(),
+            peers: None,
             active: Mutex::new(HashMap::new()),
             packing: Arc::default(),
         }
@@ -388,11 +404,27 @@ pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// The unfinished source move of `session_id`, while there is one.
+/// The unfinished source move of `session_id`, while there is one (and the session did not
+/// come back here since: see [`came_back`]).
 fn marked<'a>(held: &'a BTreeMap<String, Held>, session_id: &str) -> Option<&'a AgentMove> {
-    held.values()
-        .map(|h| &h.rec)
-        .find(|r| r.side == MoveSide::Source && r.session_id == session_id && !r.finished())
+    held.values().map(|h| &h.rec).find(|r| {
+        r.side == MoveSide::Source
+            && r.session_id == session_id
+            && !r.finished()
+            && !came_back(held, r)
+    })
+}
+
+/// Whether the session of the source move `rec` was moved back here by a newer move that
+/// started it here (or began to): the old move must then never stop, mark or remove it.
+fn came_back(held: &BTreeMap<String, Held>, rec: &AgentMove) -> bool {
+    rec.side == MoveSide::Source
+        && held.values().map(|h| &h.rec).any(|r| {
+            r.id != rec.id
+                && r.session_id == rec.session_id
+                && r.created_at > rec.created_at
+                && r.resumed_here()
+        })
 }
 
 #[cfg(test)]

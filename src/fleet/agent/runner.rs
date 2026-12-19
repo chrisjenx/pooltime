@@ -466,7 +466,9 @@ pub async fn run(
     };
     // Before anything runs: an unfinished move marks its session and holds updates again.
     let moves = Arc::new(super::moves::Moves::load(&state_dir(&cfg), updates.clone()));
-    let move_ctx = Arc::new(move_ctx(&cfg, &profiles, &link, &moves, &resend, &home));
+    let mut move_ctx = move_ctx(&cfg, &profiles, &link, &moves, &resend, &home);
+    move_ctx.peers = peers.clone();
+    let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
@@ -612,7 +614,7 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
-                report.moves = moves.progress();
+                report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {
                     report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);
                 }

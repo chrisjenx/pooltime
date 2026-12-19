@@ -17,6 +17,11 @@ use super::{AgentMove, MoveCtx, MoveProfile};
 use crate::fleet::agent::{clone, trust};
 use crate::fleet::proto::{valid_github_project, MoveSide, MoveStep, PackRef};
 
+/// How long no peers stand-in is made for a session resumed here (it is local by then).
+const STANDIN_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long the resume waits for a stopped stand-in of the session to go.
+const STANDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// What the note says when a session's schedules did not come back.
 pub const NOT_RESTORED: &str = "schedule not restored";
 
@@ -205,12 +210,17 @@ async fn unpack_steps(
 
     let repo = find_repo(ctx, rec, cmd, code.github.as_deref()).await?;
     let root = repo.join(".claude").join("worktrees");
-    let wt = match rec.workdir.clone().filter(|w| w.is_dir()) {
+    let wt = match rec.workdir.clone().filter(|w| rec.applied && w.is_dir()) {
         Some(w) => w,
         None => {
             rec.step = MoveStep::Unpacking;
             rec.detail = Some("fetching from the remote".into());
             ctx.save(rec)?;
+            if let Some(half) = rec.workdir.clone() {
+                // Cut off while it was made (an agent restart): made again from scratch.
+                let (r, b) = (repo.clone(), rec.branches_before.clone());
+                tokio::task::spawn_blocking(move || undo_half_made(&r, &half, &b)).await?;
+            }
             if let Err(e) = clone::fetch(&repo).await {
                 // The bundle may hold everything; `apply` says when it doesn't.
                 tracing::info!(move_id = %id, "fetching before a move's unpack: {e:#}");
@@ -219,8 +229,15 @@ async fn unpack_steps(
                 Some(n) => n.to_string_lossy().into_owned(),
                 None => pick_name(&root, &sid)?,
             };
-            let before = branches(&repo);
+            let before = match rec.workdir {
+                Some(_) if !rec.branches_before.is_empty() => {
+                    rec.branches_before.iter().cloned().collect()
+                }
+                _ => branches(&repo),
+            };
             rec.workdir = Some(root.join(&name));
+            rec.branches_before = before.iter().cloned().collect();
+            rec.applied = false;
             rec.detail = None;
             ctx.save(rec)?;
             let (r, b, c, ro) = (
@@ -235,6 +252,8 @@ async fn unpack_steps(
             rec.created_branch = branch.as_ref().is_some_and(|b| !before.contains(b));
             rec.ref_name = branch;
             rec.workdir = Some(wt.clone());
+            rec.applied = true;
+            rec.branches_before = Vec::new();
             ctx.save(rec)?;
             wt
         }
@@ -374,6 +393,43 @@ fn copy_ignored(src: &Path, wt: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove the worktree `wt` of `repo` (by git, else its folder and git's note of it).
+fn remove_worktree(repo: &Path, wt: &Path) {
+    if std::fs::symlink_metadata(wt).is_err() {
+        let _ = git_out(repo, &["worktree", "prune"]);
+        return;
+    }
+    let w = wt.to_string_lossy().into_owned();
+    if git_out(repo, &["worktree", "remove", "--force", &w]).is_err() {
+        let _ = std::fs::remove_dir_all(wt);
+        let _ = git_out(repo, &["worktree", "prune"]);
+    }
+}
+
+/// Drop the bundle's refs a worktree named `name` was made from.
+fn drop_incoming(repo: &Path, name: &str) {
+    let prefix = format!("refs/pooltime/incoming/{name}/");
+    if let Ok(refs) = git_out(repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
+        for r in refs.lines() {
+            let _ = git_out(repo, &["update-ref", "-d", r]);
+        }
+    }
+}
+
+/// Undo a worktree `wt` of `repo` that an agent restart cut off while it was made: the
+/// worktree, a branch it made (one not in `before`, the repo's branches before it) and the
+/// bundle's refs.
+fn undo_half_made(repo: &Path, wt: &Path, before: &[String]) {
+    let branch = git_out(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    remove_worktree(repo, wt);
+    if let Some(b) = branch.filter(|b| !before.is_empty() && !before.contains(b)) {
+        let _ = git_out(repo, &["update-ref", "-d", &format!("refs/heads/{b}")]);
+    }
+    if let Some(name) = wt.file_name() {
+        drop_incoming(repo, &name.to_string_lossy());
+    }
+}
+
 /// Undo what unpacking made here: the worktree (and its branch, when the move made it), the
 /// bundle's refs, the conversation files written, and the move's files.
 fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
@@ -382,24 +438,22 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
         let repo = wt.ancestors().nth(3).map(Path::to_path_buf);
         let name = wt.file_name().map(|n| n.to_string_lossy().into_owned());
         if let (Some(repo), Some(name)) = (repo, name) {
-            if wt.exists() {
-                let w = wt.to_string_lossy().into_owned();
-                if git_out(&repo, &["worktree", "remove", "--force", &w]).is_err() {
-                    let _ = std::fs::remove_dir_all(&wt);
-                    let _ = git_out(&repo, &["worktree", "prune"]);
+            if !rec.applied {
+                // Cut off while it was made: its branch, if it made one, is not known yet.
+                let before = std::mem::take(&mut rec.branches_before);
+                undo_half_made(&repo, &wt, &before);
+            } else {
+                if wt.exists() {
+                    remove_worktree(&repo, &wt);
                 }
-            }
-            if let (true, Some(b)) = (rec.created_branch, rec.ref_name.as_deref()) {
-                let _ = git_out(&repo, &["update-ref", "-d", &format!("refs/heads/{b}")]);
-            }
-            let prefix = format!("refs/pooltime/incoming/{name}/");
-            if let Ok(refs) = git_out(&repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
-                for r in refs.lines() {
-                    let _ = git_out(&repo, &["update-ref", "-d", r]);
+                if let (true, Some(b)) = (rec.created_branch, rec.ref_name.as_deref()) {
+                    let _ = git_out(&repo, &["update-ref", "-d", &format!("refs/heads/{b}")]);
                 }
+                drop_incoming(&repo, &name);
             }
         }
         rec.created_branch = false;
+        rec.applied = false;
     }
     if let Ok(p) = ctx.profile(rec.profile.as_deref()) {
         for f in rec.installed.drain(..) {
@@ -506,8 +560,8 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             .filter(|w| w.is_dir())
             .context("the session's new folder is gone")?;
         let new_cwd = folder_in(&wt, &code.rel_cwd);
-        let started_here = || started_in(&prof.dir, &job, &new_cwd);
-        match started_here() {
+        let started_here = |attempted| started_in(&prof.dir, &job, &new_cwd, attempted);
+        match started_here(rec.resume_attempted) {
             // A resume that ran before (the agent restarted after it, or it failed after
             // starting the job): it is running here; never removed, never started twice.
             Some(true) => {}
@@ -520,7 +574,14 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .context("removing an old job record of the session")?,
             None => {}
         }
-        if started_here() != Some(true) {
+        if started_here(rec.resume_attempted) != Some(true) {
+            if let Some(peers) = &ctx.peers {
+                // A stand-in for the session (the source's export may still list it for a
+                // while) would make Claude Code see it live and start a copy.
+                peers
+                    .release_session(&sid, STANDIN_HOLD, STANDIN_WAIT)
+                    .await;
+            }
             // Kept before the resume: from now on its outcome is unknown until the job is read.
             rec.resume_attempted = true;
             ctx.save(rec)?;
@@ -536,7 +597,7 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 )
                 .await;
             if let Err(e) = resumed {
-                if started_here() != Some(true) {
+                if started_here(rec.resume_attempted) != Some(true) {
                     return Err(e);
                 }
                 tracing::warn!(move_id = %rec.id, "the resume said {e:#}, but the session started");
@@ -555,14 +616,18 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
 
 /// Whether the profile at `cfg` has a job record `job`: `Some(true)` when it runs in
 /// `folder` (the moved session, started here), `Some(false)` when it is another folder's.
-fn started_in(cfg: &Path, job: &str, folder: &Path) -> Option<bool> {
+/// After a resume was tried here (`attempted`), a record that doesn't say its folder yet (no
+/// `state.json`, or no `cwd` in it) is the resume's: never taken for a stale one.
+fn started_in(cfg: &Path, job: &str, folder: &Path, attempted: bool) -> Option<bool> {
     let path = crate::fleet::claude::jobfiles::job_path(cfg, job)?;
     if !path.is_dir() {
         return None;
     }
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let cwd = crate::fleet::claude::state::read(cfg, job).and_then(|s| s.cwd);
-    Some(cwd.is_some_and(|c| canon(Path::new(&c)) == canon(folder)))
+    match crate::fleet::claude::state::read(cfg, job).and_then(|s| s.cwd) {
+        Some(c) => Some(canon(Path::new(&c)) == canon(folder)),
+        None => Some(attempted),
+    }
 }
 
 /// When the session had live session-only crons: wait for them to be armed again
@@ -651,6 +716,23 @@ fn resume_note(ctx: &MoveCtx, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
             s.push_str("; all changes are unstaged.");
         }
         None => s.push_str(" Detached HEAD; all changes are unstaged."),
+    }
+    if let Some(c) = m.code.as_ref().filter(|c| !c.other_unpushed.is_empty()) {
+        const SHOWN: usize = 10;
+        let mut list = c
+            .other_unpushed
+            .iter()
+            .take(SHOWN)
+            .map(|b| format!("`{b}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if c.other_unpushed.len() > SHOWN {
+            list.push_str(&format!(" and {} more", c.other_unpushed.len() - SHOWN));
+        }
+        s.push_str(&format!(
+            " Other local branches with unpushed commits stayed on {}: {list}.",
+            m.from_machine
+        ));
     }
     let mut schedules: Vec<String> = m
         .session_crons

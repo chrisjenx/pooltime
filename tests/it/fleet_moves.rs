@@ -431,10 +431,17 @@ async fn a_full_move_commits_when_the_target_is_prepared() {
             move_id: id.clone()
         }]
     );
-    // The target runs it: a new move of the session may start before the laptop cleans up.
+    // The target runs it, but a move back to the laptop waits for its cleanup (its stopped job
+    // is still there).
     let (code, out) = ask_move(&f, &view, "laptop").await;
-    assert_eq!(code, 202, "{out}");
-    let back = out["move_id"].as_str().unwrap().to_owned();
+    assert_eq!(code, 409, "{out}");
+    assert!(
+        out["error"]
+            .as_str()
+            .unwrap()
+            .contains("laptop has not cleaned up"),
+        "{out}"
+    );
     report_step(
         &f,
         &laptop,
@@ -447,6 +454,9 @@ async fn a_full_move_commits_when_the_target_is_prepared() {
     .await;
     let (_, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
     assert_eq!(rec["state"], "done");
+    let (code, out) = ask_move(&f, &view, "laptop").await;
+    assert_eq!(code, 202, "{out}");
+    let back = out["move_id"].as_str().unwrap().to_owned();
     let snap = snapshot(&f, &view).await;
     let row = snap
         .sessions

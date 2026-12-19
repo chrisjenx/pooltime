@@ -743,8 +743,15 @@ async fn redelivered_unpack_does_not_redo_steps() {
 #[tokio::test]
 async fn go_removes_stale_job_record_first() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
+    // Another branch with unpushed commits: it stays, and both sides say so.
+    git(&w.folder, &["branch", "stacked"]);
     let rec = w.prepared().await;
     let id = w.move_id();
+    let src = w.src.rec(&id);
+    assert_eq!(
+        src.detail.as_deref(),
+        Some("other branches with unpushed commits stay on this machine, not moved: stacked")
+    );
     write(
         &w.tgt.cfg.join("jobs").join(&w.job).join("state.json"),
         &json!({"sessionId": w.sid, "cwd": "/Users/me/old"}).to_string(),
@@ -769,6 +776,10 @@ async fn go_removes_stale_job_record_first() {
         "{line}"
     );
     assert!(line.contains("Branch `worktree-feat`"), "{line}");
+    assert!(
+        line.contains("Other local branches with unpushed commits stayed on laptop: `stacked`."),
+        "{line}"
+    );
     assert!(line.contains("`0 9 * * *` standup (durable)"), "{line}");
     // It runs in the new worktree.
     let log = std::fs::read_to_string(w.tgt.fake.join("calls.log")).unwrap();
@@ -1152,5 +1163,175 @@ async fn go_counts_a_started_job_when_the_resume_errs() {
     let calls = w.tgt.calls();
     assert!(!calls.iter().any(|c| c.starts_with("rm")), "{calls:?}");
     assert_eq!(calls.iter().filter(|c| c.starts_with("--bg")).count(), 1);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn skipped_ignored_files_survive_source_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // A recording too big to carry, a file a `-` rule leaves, and build output.
+    std::fs::write(w.folder.join("notes/recording.bin"), vec![7u8; 6 << 20]).unwrap();
+    write(&w.folder.join("notes/private/secret.md"), "mine\n");
+    write(&w.folder.join(".pooltime/move"), "-notes/private/\n");
+    let rec = w.uploaded().await;
+    assert!(
+        rec.skipped.iter().any(|s| s.path == "notes/recording.bin"),
+        "{:?}",
+        rec.skipped
+    );
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert!(!w.folder.exists());
+    let left = w.src.ctx.file(&id, "left");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&left), 0o700);
+    assert_eq!(mode(&left.join("notes")), 0o700);
+    let kept = left.join("notes/recording.bin");
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), 6 << 20);
+    assert_eq!(mode(&kept), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(left.join("notes/private/secret.md")).unwrap(),
+        "mine\n"
+    );
+    // What went with the pack, and build output, are not kept.
+    assert!(!left.join("notes/plan.md").exists());
+    assert!(!left.join("target").exists());
+    assert_eq!(rec.left_files, 2);
+    let detail = rec.detail.unwrap();
+    assert_eq!(
+        detail,
+        format!(
+            "2 ignored files not carried were kept in {}",
+            left.display()
+        )
+    );
+    assert!(!w.src.ctx.file(&id, "carried").exists());
+}
+
+#[tokio::test]
+async fn old_source_cleanup_never_touches_the_session_that_came_back() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    // The session moved back here with a newer move (an older server let it) and runs here.
+    let mut back = AgentMove::new("mbackbackbackback1", &w.sid, MoveSide::Target, "mini-1");
+    back.step = MoveStep::Resuming;
+    back.resume_attempted = true;
+    w.src.ctx.moves.put(&back).unwrap();
+    // It is not marked as moving away any more.
+    assert_eq!(lock::moving_to(&w.sid), None);
+    assert!(w.src.ctx.moves.came_back(&id));
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert_eq!(rec.detail.as_deref(), Some(source::CAME_BACK));
+    let calls = w.src.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("rm")), "{calls:?}");
+    assert!(w.folder.is_dir());
+    assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+#[tokio::test]
+async fn restart_mid_apply_redoes_it() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    // The agent stopped while the worktree was made: it is there, without the work.
+    let wt = w
+        .tgt_repo
+        .join(".claude/worktrees")
+        .join(format!("moved-{}", w.job));
+    let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    git(
+        &w.tgt_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worktree-feat",
+            wt.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let mut rec = AgentMove::new(&id, &w.sid, MoveSide::Target, "laptop");
+    rec.step = MoveStep::Unpacking;
+    rec.job_id = Some(w.job.clone());
+    rec.workdir = Some(wt.clone());
+    rec.branches_before = vec!["main".into()];
+    w.tgt.ctx.moves.put(&rec).unwrap();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.unwrap())).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert!(rec.applied);
+    assert_eq!(rec.workdir.as_deref(), Some(wt.as_path()));
+    // Made again whole: the work is there, on the session's branch, made by the move.
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert!(wt.join("src/lib.rs").is_file());
+    assert_eq!(rec.ref_name.as_deref(), Some("worktree-feat"));
+    assert!(rec.created_branch);
+    assert!(rec.branches_before.is_empty());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn mid_rebase_is_refused_before_anything_stops() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    let rebase = git(
+        &w.folder,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "rebase-merge",
+        ],
+    );
+    std::fs::create_dir_all(&rebase).unwrap();
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let err = rec.error.unwrap();
+    assert!(err.contains("in the middle of a rebase"), "{err}");
+    assert!(err.contains("left as it was"), "{err}");
+    // Not told to wind down, not stopped, not marked.
+    let calls = w.src.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("respawn") || c.starts_with("stop")),
+        "{calls:?}"
+    );
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+#[tokio::test]
+async fn go_after_a_resume_counts_a_job_without_its_folder_yet() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    // The resume ran and made the job; Claude Code had not written its state yet.
+    let mut r = rec.clone();
+    r.step = MoveStep::Resuming;
+    r.resume_attempted = true;
+    w.tgt.ctx.moves.put(&r).unwrap();
+    std::fs::create_dir_all(w.tgt.cfg.join("jobs").join(&w.job)).unwrap();
+    resume(&w.tgt.ctx);
+    let done = w.tgt.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+    let calls = w.tgt.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("rm") || c.starts_with("--bg")),
+        "{calls:?}"
+    );
     lock::clear_moving(&w.sid);
 }

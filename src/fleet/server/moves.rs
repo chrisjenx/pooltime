@@ -419,8 +419,13 @@ fn from_source(
                 r.source_done = true;
                 if r.target_done {
                     r.state = MoveStep::Done;
-                    // Cleaned up: its notes go, the target's warning stays.
-                    r.detail = r.target_warning.clone();
+                    // Cleaned up: its notes go; the target's warning and what the source says
+                    // it left (files kept aside, branches not moved) stay.
+                    let notes: Vec<String> = [r.target_warning.clone(), p.detail]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    r.detail = (!notes.is_empty()).then(|| notes.join("; "));
                     r.error = None;
                 }
             }
@@ -468,9 +473,13 @@ fn from_source(
                 }
             }
             MoveStep::Failed if r.state == MoveStep::Aborting => {
+                // A failure the abort began with was pushed then: once is enough.
+                let told = r.error.is_some();
                 r.state = MoveStep::Failed;
                 r.error = p.error.or(r.error.take());
-                out.push(MoveAction::Notify);
+                if !told {
+                    out.push(MoveAction::Notify);
+                }
             }
             MoveStep::Failed => {}
             // It still thinks the move is on: tell it again.
@@ -494,7 +503,8 @@ fn from_source(
             r.pack = Some(pack.clone());
             r.uploaded_at = Some(now);
             r.state = MoveStep::Uploaded;
-            r.detail = None;
+            // A warning of the source's (other branches not moved), else nothing.
+            r.detail = p.detail;
             r.skipped = p.skipped;
             let cmd = r.unpack_command(pack);
             send(r, MoveSide::Target, cmd, now, out);
@@ -627,7 +637,8 @@ fn tick(r: &mut MoveRecord, (now, resend): (SystemTime, Duration), out: &mut Vec
     if r.committed() {
         // No deadline back to the source after the commit.
         if !r.target_done {
-            if !r.target_started && due(r.target_sent_at, now, resend) {
+            // Go is idempotent: a target that started the job reports it running again.
+            if due(r.target_sent_at, now, resend) {
                 let cmd = Command::MoveGo {
                     move_id: r.id.clone(),
                 };
@@ -717,6 +728,25 @@ impl MoveStore {
         v
     }
 
+    /// Why a new move of `session_id` to `to` is refused, if it is: one of the session's moves is
+    /// under way, or `to` is the source of a committed move of it that has not cleaned up yet
+    /// (its stopped job is still there: the session would be stopped or removed again).
+    pub fn refuse_new(&self, session_id: &str, to: &str) -> Option<String> {
+        let moves = self.by_session(session_id);
+        if let Some(busy) = moves.iter().find(|r| r.in_progress()) {
+            return Some(format!("the session is already being moved to {}", busy.to));
+        }
+        moves
+            .iter()
+            .find(|r| r.committed() && !r.source_done && r.from == to)
+            .map(|_| {
+                format!(
+                    "machine {to} has not cleaned up after the session's last move away from it \
+                     (it may be offline); move it there once it has"
+                )
+            })
+    }
+
     /// Moves not yet ended.
     pub fn active(&self) -> Vec<&MoveRecord> {
         self.moves.values().filter(|r| !r.ended()).collect()
@@ -775,8 +805,13 @@ impl MoveStore {
     }
 }
 
+/// Ended moves whose source never confirmed its part (aborted while it was away) are kept this
+/// long, so the source is told to abort when it returns.
+pub const KEEP_UNCONFIRMED: Duration = Duration::from_secs(30 * 24 * 3600);
+
 fn keep(r: &MoveRecord, now: SystemTime) -> bool {
-    !r.ended() || since(r.updated_at, now) < KEEP_ENDED
+    let age = since(r.updated_at, now);
+    !r.ended() || age < KEEP_ENDED || (!r.source_done && age < KEEP_UNCONFIRMED)
 }
 
 /// A new move id: `m` and sixteen lowercase hex digits.
@@ -796,12 +831,8 @@ impl FleetState {
     pub(super) fn begin_move(self: &Arc<Self>, rec: MoveRecord) -> Result<(), String> {
         let rec = {
             let mut store = self.moves();
-            if let Some(busy) = store
-                .by_session(&rec.session_id)
-                .into_iter()
-                .find(|r| r.in_progress())
-            {
-                return Err(format!("the session is already being moved to {}", busy.to));
+            if let Some(why) = store.refuse_new(&rec.session_id, &rec.to) {
+                return Err(why);
             }
             let mut rec = rec;
             rec.source_sent_at = Some(rec.created_at);
@@ -1141,6 +1172,7 @@ mod tests {
         assert!(a.is_empty());
         let (r, a) = advance(&r, uploaded_event(), t0());
         assert_eq!(r.state, MoveStep::Uploaded);
+        assert_eq!(r.detail, None);
         assert_eq!(r.uploaded_at, Some(t0()));
         assert_eq!(r.pack, Some(pack()));
         let [MoveAction::Send { machine, command }] = a.as_slice() else {
@@ -1359,6 +1391,21 @@ mod tests {
         let (r, _) = advance(&r, src(MoveStep::Done), t0() + 8 * MIN);
         assert_eq!(r.state, MoveStep::Done);
         assert_eq!((r.detail.as_deref(), r.error.as_deref()), (None, None));
+        // What the done source says it left stays on the record, after the target's warning.
+        let mut left = progress(MoveSide::Source, MoveStep::Done);
+        left.detail = Some("2 ignored files not carried were kept in /Users/me/x.left".into());
+        let (r, _) = advance(
+            &running(Some("schedule not restored")),
+            MoveEvent::SourceReport(left),
+            t0() + 9 * MIN,
+        );
+        assert_eq!(
+            r.detail.as_deref(),
+            Some(
+                "schedule not restored; 2 ignored files not carried were kept in \
+                 /Users/me/x.left"
+            )
+        );
     }
 
     #[test]
@@ -1415,12 +1462,16 @@ mod tests {
         let (r, a) = advance(&r, MoveEvent::Tick, t0() + 90 * MIN);
         assert_eq!(sends(&a), vec![s("mini-1", "go")]);
         assert_eq!(r.state, MoveStep::Committed);
-        // A target that started the job is not sent Go again.
+        // A target that started the job is sent Go again too (it reports it running again)
+        // until it says it runs it.
         let mut started = progress(MoveSide::Target, MoveStep::Failed);
         started.started_job = true;
         let (r, _) = advance(&r, MoveEvent::TargetReport(started), t0() + 91 * MIN);
-        let (_, a) = advance(&r, MoveEvent::Tick, t0() + 120 * MIN);
-        assert!(a.is_empty());
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + 120 * MIN);
+        assert_eq!(sends(&a), vec![s("mini-1", "go")]);
+        let (r, _) = advance(&r, tgt(MoveStep::Running), t0() + 121 * MIN);
+        let (_, a) = advance(&r, MoveEvent::Tick, t0() + 125 * MIN);
+        assert_eq!(sends(&a), vec![s("laptop", "finish")]);
     }
 
     #[test]
@@ -1432,6 +1483,14 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some("the pack is too big"));
         assert_eq!(sends(&a), vec![s("laptop", "abort"), s("mini-1", "abort")]);
         assert!(a.contains(&MoveAction::Notify));
+        // The source then says it failed too: the failure was pushed once already.
+        let (failed, a) = advance(&r, src(MoveStep::Failed), t0() + MIN);
+        assert_eq!(failed.state, MoveStep::Failed);
+        assert!(!a.contains(&MoveAction::Notify), "{a:?}");
+        // After an owner's abort (nothing pushed), a failure is pushed.
+        let (asked, _) = advance(&rec(), MoveEvent::AbortRequested, t0());
+        let (_, a) = advance(&asked, src(MoveStep::Failed), t0() + MIN);
+        assert_eq!(a, vec![MoveAction::Notify]);
         let (r, _) = advance(&uploaded(), tgt(MoveStep::Failed), t0() + MIN);
         assert_eq!(r.state, MoveStep::Aborting);
         // The source aborting on its own (wind-down ran out) ends it at once.
@@ -1459,8 +1518,9 @@ mod tests {
         let (r, _) = advance(&r, MoveEvent::TargetReport(started), t0() + 2 * MIN);
         let (r, _) = advance(&r, tgt(MoveStep::Failed), t0() + 3 * MIN);
         assert!(r.target_started);
+        // Go goes again all the same (the target never starts it twice).
         let (_, a) = advance(&r, MoveEvent::Tick, t0() + 10 * MIN);
-        assert!(a.is_empty(), "{a:?}");
+        assert_eq!(sends(&a), vec![s("mini-1", "go")]);
     }
 
     #[test]
@@ -1555,10 +1615,25 @@ mod tests {
         old.id = "m1111111111111111".into();
         old.session_id = "s2".into();
         old.state = MoveStep::Aborted;
+        old.source_done = true;
         old.updated_at = now - KEEP_ENDED - MIN;
         store.moves.insert(old.id.clone(), old.clone());
+        // Aborted while its source was away, never confirmed: kept up to a month.
+        let mut away = old.clone();
+        away.id = "m5555555555555555".into();
+        away.source_done = false;
+        store.moves.insert(away.id.clone(), away.clone());
+        let mut gone = away.clone();
+        gone.id = "m6666666666666666".into();
+        gone.updated_at = now - KEEP_UNCONFIRMED - MIN;
+        store.moves.insert(gone.id.clone(), gone.clone());
         store.put(c.clone()).unwrap();
         assert!(store.get(&old.id).is_none(), "ended over a week ago: gone");
+        assert!(
+            store.get(&away.id).is_some(),
+            "the source still has to hear"
+        );
+        assert!(store.get(&gone.id).is_none(), "a month: gone all the same");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1576,6 +1651,29 @@ mod tests {
         assert_eq!(o["s1"].holder.as_deref(), Some("mini-1"));
         assert_eq!(o["s1"].moved_from.as_deref(), Some("laptop"));
         assert_eq!(o["s1"].moving.as_ref().unwrap().step, MoveStep::Committed);
+    }
+
+    #[test]
+    fn move_back_to_a_source_still_cleaning_up_is_refused() {
+        let mut store = MoveStore::open(None);
+        let (r, _) = advance(&running(None), src(MoveStep::CleaningUp), t0() + 3 * MIN);
+        store.put(r.clone()).unwrap();
+        // The target runs it: a move on elsewhere is fine, back to the source is not.
+        assert_eq!(store.refuse_new("s1", "mini-2"), None);
+        let why = store.refuse_new("s1", "laptop").unwrap();
+        assert!(why.contains("laptop has not cleaned up"), "{why}");
+        // Once the source is done, it may go back.
+        let (done, _) = advance(&r, src(MoveStep::Done), t0() + 4 * MIN);
+        store.put(done).unwrap();
+        assert_eq!(store.refuse_new("s1", "laptop"), None);
+        // A move under way refuses any other.
+        let mut other = rec();
+        other.id = "m4444444444444444".into();
+        store.put(other).unwrap();
+        assert!(store
+            .refuse_new("s1", "mini-2")
+            .unwrap()
+            .contains("already being moved to mini-1"));
     }
 
     #[test]

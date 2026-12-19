@@ -191,13 +191,28 @@ struct Spawned {
     input: mpsc::Sender<Bytes>,
 }
 
+/// Refuse a session being moved away (by any of the ids given): an attach could start it again
+/// here, or type into it while it winds down.
+fn refuse_moving(ids: &[&str]) -> anyhow::Result<()> {
+    if ids
+        .iter()
+        .any(|id| crate::fleet::claude::lock::moving_to(id).is_some())
+    {
+        anyhow::bail!("the session is moving");
+    }
+    Ok(())
+}
+
 /// Resolve `start`'s session and run its `claude attach` in a new PTY.
 async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> {
     if !plain_session_id(&start.session) {
         anyhow::bail!("that is not a session id");
     }
     let session = profiles.canonical(&start.session).await;
+    refuse_moving(&[&start.session, &session])?;
     let (info, p) = profiles.session(&session).await?;
+    // A view may name it by its job; the move marks it by its session id.
+    refuse_moving(&[&info.session_id, &info.job_id])?;
     let mut cmd = attach_command(
         &p.cli,
         &info.job_id,
@@ -471,6 +486,31 @@ mod tests {
         assert_eq!(p.id, "claude-a");
         let e = set.session("cccc3333").await.unwrap_err();
         assert!(e.to_string().contains("unknown session"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn attach_is_refused_while_the_session_is_moving() {
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        let cwd = fp.root().to_string_lossy().into_owned();
+        let sid = "a77ac400-0000-0000-0000-000000000001";
+        fp.sessions(0, &[("a77ac400", sid, &cwd)]);
+        let set = fp.set();
+        let start = |session: &str| Start {
+            session: session.into(),
+            cols: 80,
+            rows: 24,
+            term: "xterm".into(),
+            truecolor: false,
+        };
+        crate::fleet::claude::lock::set_moving(sid, "mini-1");
+        let e = spawn(&set, &start(sid)).await.err().unwrap();
+        assert_eq!(e.to_string(), "the session is moving");
+        crate::fleet::claude::lock::clear_moving(sid);
+        // Marked by its job id only (as an older record might): refused too.
+        crate::fleet::claude::lock::set_moving("a77ac400", "mini-1");
+        let e = spawn(&set, &start(sid)).await.err().unwrap();
+        assert_eq!(e.to_string(), "the session is moving");
+        crate::fleet::claude::lock::clear_moving("a77ac400");
     }
 
     #[tokio::test]

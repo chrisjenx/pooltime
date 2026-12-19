@@ -70,7 +70,34 @@ pub struct AgentMove {
     /// Target: the worktree's branch (`ref_name`) was made by the move.
     #[serde(default)]
     pub created_branch: bool,
+    /// Target: the code was put in the worktree (`workdir`) whole; until then a worktree there
+    /// is a half-made one (an agent restarted during it) and is made again.
+    #[serde(default)]
+    pub applied: bool,
+    /// Target: the repo's local branches before the worktree was made (kept while it is made,
+    /// so a half-made one's new branch is told from the owner's).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches_before: Vec<String>,
+    /// Source: how many ignored files the pack did not carry were kept in
+    /// `<agent folder>/moves/<id>.left/` before the session's worktree was removed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_files: usize,
+    /// Source: a warning for the owner about what the move leaves here (other branches with
+    /// unpushed commits), reported with the move's later steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// When this agent first heard of the move (older records: the epoch).
+    #[serde(default = "epoch")]
+    pub created_at: SystemTime,
     pub updated_at: SystemTime,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn epoch() -> SystemTime {
+    SystemTime::UNIX_EPOCH
 }
 
 impl AgentMove {
@@ -100,6 +127,11 @@ impl AgentMove {
             installed: Vec::new(),
             resume_attempted: false,
             created_branch: false,
+            applied: false,
+            branches_before: Vec::new(),
+            left_files: 0,
+            warning: None,
+            created_at: SystemTime::now(),
             updated_at: SystemTime::now(),
         }
     }
@@ -113,6 +145,17 @@ impl AgentMove {
             self.step,
             MoveStep::Done | MoveStep::Aborted | MoveStep::Failed | MoveStep::Unknown
         ) || (self.side == MoveSide::Target && self.step == MoveStep::Running)
+    }
+
+    /// Target: the session was started here, or may have been (a resume began).
+    pub fn resumed_here(&self) -> bool {
+        self.side == MoveSide::Target
+            && (self.started_job
+                || self.resume_attempted
+                || matches!(
+                    self.step,
+                    MoveStep::Resuming | MoveStep::Running | MoveStep::Done
+                ))
     }
 
     /// What the report says about it.

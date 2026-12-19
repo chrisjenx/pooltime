@@ -390,6 +390,8 @@ struct Registry {
     failures: HashMap<StandInKey, Backoff>,
     /// The last snapshot, re-applied by `tick`.
     last: Option<Vec<RemotePeer>>,
+    /// Session ids that get no stand-in until then (a moved session about to start here).
+    held_off: HashMap<String, Instant>,
 }
 
 impl Registry {
@@ -970,6 +972,9 @@ impl PeerManager {
         let mut work = Vec::new();
         let listed: HashSet<StandInKey> = peers.iter().map(key_of).collect();
         reg.failures.retain(|k, _| listed.contains(k));
+        let wall = Instant::now();
+        reg.held_off.retain(|_, until| wall < *until);
+        let held_off: HashSet<String> = reg.held_off.keys().cloned().collect();
         for (profile, live) in lives {
             let local: HashSet<&str> = live.iter().map(|l| l.session_id.as_str()).collect();
 
@@ -979,6 +984,7 @@ impl PeerManager {
                     p.entry.profile == profile.id
                         && !p.entry.session_id.is_empty()
                         && !local.contains(p.entry.session_id.as_str())
+                        && !held_off.contains(&p.entry.session_id)
                 })
                 .collect();
             wanted.sort_by(|a, b| {
@@ -1005,7 +1011,7 @@ impl PeerManager {
                     let Some(child) = reg.children.get_mut(&key) else {
                         continue;
                     };
-                    if local.contains(key.2.as_str()) {
+                    if local.contains(key.2.as_str()) || held_off.contains(&key.2) {
                         true
                     } else if let Some(p) = by_key.get(&key) {
                         child.missing_since = None;
@@ -1172,6 +1178,59 @@ impl PeerManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Make sure no stand-in here stands for `session_id` (a session moved here, about to be
+    /// resumed: Claude Code must not see another live entry with its id): stop any, make none
+    /// for `hold`, and wait up to `wait` for the stopped ones to go; entry files they leave are
+    /// removed. How many were stopped.
+    pub async fn release_session(&self, session_id: &str, hold: Duration, wait: Duration) -> usize {
+        let stopped: Vec<(PathBuf, u32)> = {
+            let _one = self.reconciling.lock().await;
+            let mut reg = self.shared.registry.lock().await;
+            reg.held_off
+                .insert(session_id.to_owned(), Instant::now() + hold);
+            let keys: Vec<StandInKey> = reg
+                .children
+                .keys()
+                .filter(|k| k.2 == session_id)
+                .cloned()
+                .collect();
+            let mut out = Vec::new();
+            for key in keys {
+                if let Some(child) = reg.children.remove(&key) {
+                    out.push((child.sessions_dir.clone(), child.pid));
+                    stop_child(&self.shared, &mut reg, child);
+                }
+            }
+            self.shared.sync_pids(&reg, false);
+            out
+        };
+        if stopped.is_empty() {
+            return 0;
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let gone = {
+                let reg = self.shared.registry.lock().await;
+                !stopped.iter().any(|s| reg.stopping.contains(s))
+            };
+            if gone || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let reg = self.shared.registry.lock().await;
+        for (dir, pid) in &stopped {
+            if !reg
+                .children
+                .values()
+                .any(|c| c.pid == *pid && c.sessions_dir == *dir)
+            {
+                remove_files(dir, *pid);
+            }
+        }
+        stopped.len()
     }
 
     /// Pids of the running stand-ins.
@@ -2295,6 +2354,42 @@ mod tests {
             .unwrap();
         assert_eq!(m.standins().await.len(), 1);
         assert_eq!(fake.spawned(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_released_session_loses_its_standin_and_gets_none() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let t0 = Instant::now();
+        let snapshot = [
+            peer("default", "laptop", "aaaa1111", 1),
+            peer("default", "laptop", "bbbb2222", 2),
+        ];
+        m.apply("r1", &snapshot, t0).await.unwrap();
+        let dir = tmp.0.join("default/sessions");
+        assert_eq!(entries(&dir).len(), 2);
+        let n = m
+            .release_session("aaaa1111", Duration::from_secs(60), Duration::from_secs(5))
+            .await;
+        assert_eq!(n, 1);
+        // Its entry is gone at once (not after the removal grace); the other stays.
+        let left = entries(&dir);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["sessionId"], "bbbb2222");
+        // The same snapshot again (the source's export not caught up yet) makes no new one.
+        m.apply("r1", &snapshot, t0 + Duration::from_secs(1))
+            .await
+            .unwrap();
+        m.tick(t0 + Duration::from_secs(2)).await;
+        assert_eq!(fake.spawned(), 2);
+        assert_eq!(m.standins().await.len(), 1);
+        // Nothing to release: nothing waits.
+        assert_eq!(
+            m.release_session("cccc3333", Duration::ZERO, Duration::from_secs(5))
+                .await,
+            0
+        );
     }
 
     #[tokio::test]

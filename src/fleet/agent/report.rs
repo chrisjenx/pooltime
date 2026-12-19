@@ -115,6 +115,21 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     caps
 }
 
+/// The moves part of a report: every move held here, and the `move` capability kept while one
+/// is unfinished (`unfinished`), whatever the Claude Code version: an update of Claude Code
+/// mid-move must not cut the move's later commands off. The server still checks both machines'
+/// versions before it starts a new move.
+pub fn add_moves(
+    report: &mut MachineReport,
+    moves: Vec<crate::fleet::proto::MoveProgress>,
+    unfinished: bool,
+) {
+    report.moves = moves;
+    if unfinished && !report.capabilities.iter().any(|c| c == capability::MOVE) {
+        report.capabilities.push(capability::MOVE.into());
+    }
+}
+
 /// The profiles part of a report: each profile (the default first), and the machine-level
 /// attach command older views use, which is the default profile's.
 pub fn add_profiles(
@@ -307,6 +322,30 @@ mod tests {
         cfg.rewind.any_claude_version = false;
         assert!(has_move(&cfg, Some(&tested)));
         assert!(!has_move(&cfg, Some("99.0.0")));
+    }
+
+    #[test]
+    fn move_capability_stays_while_a_move_is_unfinished() {
+        let caps = |unfinished: bool, v: &str| {
+            let mut r = build(
+                &cfg(),
+                &id(),
+                Some(v.into()),
+                Load::default(),
+                vec![],
+                Resources::default(),
+            );
+            add_moves(&mut r, Vec::new(), unfinished);
+            r.capabilities.iter().filter(|c| *c == "move").count()
+        };
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let tested = format!("{a}.{b}.{c}");
+        // Claude Code updated past the tested range mid-move: still listed, once.
+        assert_eq!(caps(true, "99.0.0"), 1);
+        assert_eq!(caps(true, &tested), 1);
+        // No move under way: the version decides.
+        assert_eq!(caps(false, "99.0.0"), 0);
+        assert_eq!(caps(false, &tested), 1);
     }
 
     fn id() -> Identity {

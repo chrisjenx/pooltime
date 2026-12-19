@@ -207,10 +207,10 @@ fn is_checkout(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(".git")).is_ok()
 }
 
-/// The regular files git calls ignored in `top`, relative, with their sizes. Ignored folders
-/// are walked here, skipping `.git`, other checkouts, folders a `-pattern` leaves and (unless a
-/// `+pattern` could want something in them) [`is_skip_dir`] folders.
-fn ignored_files(top: &Path, rules: &Rules) -> Vec<(PathBuf, u64)> {
+/// What git calls ignored in `top` that isn't a folder (regular files and symlinks), relative,
+/// with its metadata. Ignored folders are walked here, skipping other checkouts and the
+/// folders `prune` says.
+fn walk(top: &Path, prune: impl Fn(&Path) -> bool) -> Vec<(PathBuf, std::fs::Metadata)> {
     let Some(listed) = crate::fleet::git::git_out(
         top,
         &[
@@ -224,11 +224,6 @@ fn ignored_files(top: &Path, rules: &Rules) -> Vec<(PathBuf, u64)> {
         ],
     ) else {
         return Vec::new();
-    };
-    let prune = |rel: &Path| {
-        rel.file_name().is_some_and(|n| n == ".git")
-            || rules.check(rel, true) == Some(Rule::Leave)
-            || (!rules.has_carry() && rel.file_name().is_some_and(is_skip_dir))
     };
     let mut out = Vec::new();
     let mut stack = Vec::new();
@@ -245,8 +240,8 @@ fn ignored_files(top: &Path, rules: &Rules) -> Vec<(PathBuf, u64)> {
             continue;
         }
         if let Ok(m) = std::fs::symlink_metadata(top.join(&rel)) {
-            if m.is_file() {
-                out.push((rel, m.len()));
+            if m.is_file() || m.is_symlink() {
+                out.push((rel, m));
             }
         }
     }
@@ -267,12 +262,59 @@ fn ignored_files(top: &Path, rules: &Rules) -> Vec<(PathBuf, u64)> {
                 if !prune(&rel) {
                     stack.push(rel);
                 }
-            } else if m.is_file() {
-                out.push((rel, m.len()));
+            } else if m.is_file() || m.is_symlink() {
+                out.push((rel, m));
             }
         }
     }
     out
+}
+
+/// The ignored files (and symlinks) in `top` a move considers, skipping `.git`, folders a
+/// `-pattern` leaves and (unless a `+pattern` could want something in them) [`is_skip_dir`]
+/// folders.
+fn ignored_files(top: &Path, rules: &Rules) -> Vec<(PathBuf, std::fs::Metadata)> {
+    walk(top, |rel| {
+        rel.file_name().is_some_and(|n| n == ".git")
+            || rules.check(rel, true) == Some(Rule::Leave)
+            || (!rules.has_carry() && rel.file_name().is_some_and(is_skip_dir))
+    })
+}
+
+/// An ignored file of a checkout that isn't build output ([`not_build`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// Relative to the checkout.
+    pub path: PathBuf,
+    pub modified: Option<std::time::SystemTime>,
+    /// Where it points, when it is a symlink.
+    pub link: Option<PathBuf>,
+}
+
+/// Every ignored file and symlink of the checkout `top` but build output: those in
+/// [`is_skip_dir`] folders, `.DS_Store`, `.git` and other checkouts. The `.pooltime/move`
+/// rules don't apply: this is what the source keeps when it removes the checkout.
+pub fn not_build(top: &Path) -> Vec<Found> {
+    walk(top, |rel| {
+        rel.file_name()
+            .is_some_and(|n| n == ".git" || is_skip_dir(n))
+    })
+    .into_iter()
+    .filter(|(rel, _)| {
+        rel.file_name().is_some_and(|n| n != ".DS_Store")
+            && !rel
+                .parent()
+                .is_some_and(|p| p.components().any(|c| is_skip_dir(c.as_os_str())))
+    })
+    .map(|(rel, m)| Found {
+        link: m
+            .is_symlink()
+            .then(|| std::fs::read_link(top.join(&rel)).ok())
+            .flatten(),
+        modified: m.modified().ok(),
+        path: rel,
+    })
+    .collect()
 }
 
 /// Which ignored files of the checkout `top` to carry; `written` are the files the session
@@ -282,20 +324,30 @@ pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
     let written: BTreeSet<&Path> = written.iter().map(PathBuf::as_path).collect();
     let mut always = Vec::new();
     let mut rest = Vec::new();
-    for (rel, bytes) in ignored_files(top, &rules) {
-        match rules.check(&rel, false) {
-            Some(Rule::Leave) => continue,
-            Some(Rule::Carry) => {
-                always.push((rel, bytes));
-                continue;
-            }
-            None => {}
+    let mut links = Vec::new();
+    for (rel, meta) in ignored_files(top, &rules) {
+        let bytes = meta.len();
+        let rule = rules.check(&rel, false);
+        if rule == Some(Rule::Leave) {
+            continue;
         }
         let name = rel.file_name().unwrap_or_default().to_string_lossy();
         let in_skip_dir = rel
             .parent()
             .is_some_and(|p| p.components().any(|c| is_skip_dir(c.as_os_str())));
-        if in_skip_dir || name == ".DS_Store" || name.ends_with(".log") {
+        let noise = in_skip_dir || name == ".DS_Store" || name.ends_with(".log");
+        if meta.is_symlink() {
+            // Never carried (its target may be anywhere), but listed, unless it is noise.
+            if rule == Some(Rule::Carry) || !noise {
+                links.push((rel, bytes));
+            }
+            continue;
+        }
+        if rule == Some(Rule::Carry) {
+            always.push((rel, bytes));
+            continue;
+        }
+        if noise {
             continue;
         }
         if written.contains(rel.as_path()) || name.starts_with(".env") || name.contains(".local") {
@@ -313,6 +365,9 @@ pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
             why: why.to_owned(),
         })
     };
+    for (rel, bytes) in links {
+        skip(&mut sel, &rel, bytes, "symlink");
+    }
     let mut total = 0u64;
     always.sort_by_key(|(_, b)| *b);
     for (rel, bytes) in always {
@@ -495,7 +550,47 @@ mod tests {
         put(&top, ".claude/settings.local.json", 10);
         std::fs::create_dir_all(top.join("links")).unwrap();
         std::os::unix::fs::symlink(top.join("a.txt"), top.join("links/a")).unwrap();
-        assert_eq!(files(&select(&top, &[])), [".claude/settings.local.json"]);
+        let sel = select(&top, &[]);
+        assert_eq!(files(&sel), [".claude/settings.local.json"]);
+        // A symlink is not carried, but listed.
+        assert_eq!(sel.skipped.len(), 1);
+        assert_eq!(
+            (sel.skipped[0].path.as_str(), sel.skipped[0].why.as_str()),
+            ("links/a", "symlink")
+        );
+    }
+
+    #[test]
+    fn not_build_lists_every_ignored_file_but_build_output() {
+        let (_t, top) = repo(
+            "notes/
+target/
+.DS_Store
+*.log
+links/
+",
+        );
+        std::fs::create_dir_all(top.join(".pooltime")).unwrap();
+        std::fs::write(top.join(".pooltime/move"), "-notes/private/\n").unwrap();
+        put(&top, "notes/private/a.md", 10);
+        put(&top, "notes/big.bin", 6 << 20);
+        put(&top, "target/debug/x", 10);
+        put(&top, ".DS_Store", 10);
+        put(&top, "run.log", 10);
+        std::fs::create_dir_all(top.join("links")).unwrap();
+        std::os::unix::fs::symlink("../a.txt", top.join("links/a")).unwrap();
+        let mut got = not_build(&top);
+        got.sort_by(|a, b| a.path.cmp(&b.path));
+        let paths: Vec<String> = got
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            ["links/a", "notes/big.bin", "notes/private/a.md", "run.log"]
+        );
+        assert_eq!(got[0].link.as_deref(), Some(Path::new("../a.txt")));
+        assert!(got[1].link.is_none() && got[1].modified.is_some());
     }
 
     #[test]

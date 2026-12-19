@@ -344,6 +344,24 @@ fn says_ended(text: &str) -> bool {
     .any(|w| t.contains(w))
 }
 
+/// The model of the session's last answer (`message.model` of its last assistant row, not a
+/// subagent's), so the resume runs on the same one. Claude Code's own placeholder rows
+/// (`<synthetic>`) don't count.
+pub fn last_model(transcript: &Path) -> Option<String> {
+    rows(transcript)
+        .filter(|r| {
+            str_of(r, "type") == Some("assistant")
+                && r.get("isSidechain").and_then(Value::as_bool) != Some(true)
+        })
+        .filter_map(|r| {
+            r.get("message")
+                .and_then(|m| str_of(m, "model"))
+                .filter(|m| !m.starts_with('<'))
+                .map(str::to_owned)
+        })
+        .last()
+}
+
 /// Hints for the resume note: commands the session started in the background and the
 /// transcript never saw end — background Bash commands, `Monitor` calls, and MCP calls whose
 /// result says a task started. Conservative and partial by design; the latest
@@ -439,6 +457,25 @@ pub fn in_flight(transcript: &Path) -> Vec<InFlightCmd> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn last_model_is_the_last_main_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("t.jsonl");
+        let answer = |model: &str, side: bool| json!({"type": "assistant", "isSidechain": side, "message": {"model": model, "content": []}});
+        assert_eq!(last_model(&t), None);
+        write(
+            &t,
+            &lines(&[
+                answer("claude-opus-4-5", false),
+                json!({"type": "user", "message": {"model": "nope", "content": "hi"}}),
+                answer("claude-sonnet-4-5", false),
+                answer("claude-haiku-4-5", true),
+                answer("<synthetic>", false),
+            ]),
+        );
+        assert_eq!(last_model(&t).as_deref(), Some("claude-sonnet-4-5"));
+    }
 
     const SID: &str = "8e1b4946-9a00-4707-9744-fc42659b67c7";
 
