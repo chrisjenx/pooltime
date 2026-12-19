@@ -445,7 +445,7 @@ impl FleetAuth {
     fn redeem_at(&self, code: &str, now: i64) -> anyhow::Result<(String, Principal)> {
         let refuse = || anyhow!("invalid, used or expired join code");
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rows: Vec<(String, String, String, i64, Option<i64>)> = {
             let mut st =
                 tx.prepare("SELECT code_hash, role, name, expires_at, used_at FROM join_codes")?;
@@ -584,7 +584,7 @@ impl FleetAuth {
         }
         let token = format!("ptf_{}", random_hex(32));
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM tokens WHERE name = ?1", [name])?;
         tx.execute("DELETE FROM join_codes WHERE name = ?1", [name])?;
         tx.execute(
@@ -632,7 +632,7 @@ impl FleetAuth {
         let key = format!("ptk_{}", random_hex(32));
         let now = now_secs();
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE proxy_keys SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
             params![now, name],
@@ -711,7 +711,7 @@ impl FleetAuth {
     /// active view token.
     pub fn promote(&self, name: &str) -> anyhow::Result<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let count = |role: Role| -> rusqlite::Result<i64> {
             tx.query_row(
                 "SELECT COUNT(*) FROM tokens WHERE name = ?1 AND role = ?2 AND revoked_at IS NULL",
@@ -750,7 +750,7 @@ impl FleetAuth {
     ) -> anyhow::Result<()> {
         let prefs = prefs.map(serde_json::to_string).transpose()?;
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // REPLACE deletes and re-inserts, so the rowid orders tokens by their last registration.
         tx.execute(
             "INSERT OR REPLACE INTO push_tokens (token, name, role, platform, created_at, prefs)

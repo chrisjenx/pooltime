@@ -276,7 +276,7 @@ impl McpStore {
     /// used or expired.
     fn take_pending(&self, state: &str, now_ms: u64) -> anyhow::Result<Option<Pending>> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let hash = crate::fleet::sync::sha256_hex(state.as_bytes());
         let p = tx
             .query_row(
@@ -325,7 +325,7 @@ impl McpStore {
     /// finishes (a restart in between). One transaction.
     fn begin_adopting(&self, pending: &Grant) -> anyhow::Result<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let k = params![pending.profile, pending.name, pending.repo];
         tx.execute(
             "DELETE FROM mcp_adopting WHERE profile = ?1 AND name = ?2 AND repo = ?3",
@@ -364,7 +364,7 @@ impl McpStore {
     /// none. Whether anything was put back.
     fn restore_adopting(&self, k: &Key) -> anyhow::Result<bool> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let kp = params![k.0, k.1, k.2];
         let had: Option<bool> = tx
             .query_row(

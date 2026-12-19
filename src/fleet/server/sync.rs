@@ -194,7 +194,7 @@ impl SyncStore {
         now_ms: u64,
     ) -> anyhow::Result<Vec<SyncOutcome>> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut out = Vec::with_capacity(changes.len());
         let mut copies: Vec<(String, Vec<u8>)> = Vec::new();
         let mut size: (u64, u64) = tx.query_row(
