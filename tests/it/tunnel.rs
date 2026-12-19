@@ -13,15 +13,8 @@ use pooltime::fleet::tunnel::client::Dialer;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::fleet_rig::pinned_cert;
 use crate::fleet_server::{machine, start, Fleet};
-
-/// The server's certificate in a file, as an agent pins it.
-async fn pinned_cert(f: &Fleet, dir: &tempfile::TempDir) -> PathBuf {
-    let pem = tls::join_trust(&f.base, &f.fingerprint).await.unwrap();
-    let path = dir.path().join("server.pem");
-    std::fs::write(&path, pem).unwrap();
-    path
-}
 
 fn with_ports(mut m: MachineReport, caps: &[&str], ports: &[u16]) -> MachineReport {
     m.capabilities.extend(caps.iter().map(|c| c.to_string()));
@@ -327,9 +320,6 @@ mod e2e {
 
     use axum::extract::ws::{Message as AxMessage, WebSocketUpgrade};
     use axum::routing::{get, post};
-    use pooltime::fleet::agent::{self, AgentConfig};
-    use pooltime::fleet::claude::ClaudeCli;
-    use pooltime::fleet::server::auth::{CodeTrust, JOIN_TTL};
     use pooltime::fleet::tunnel::agent::pipe;
 
     use super::*;
@@ -472,15 +462,14 @@ esac
         cert: PathBuf,
         dev_port: u16,
         dev: std::process::Child,
-        stop: Option<tokio::sync::oneshot::Sender<()>>,
-        _dirs: Vec<tempfile::TempDir>,
+        agent: Option<crate::fleet_rig::Agent>,
+        _certs: tempfile::TempDir,
     }
 
     impl Drop for Rig {
         fn drop(&mut self) {
-            if let Some(s) = self.stop.take() {
-                let _ = s.send(());
-            }
+            // The agent stops first.
+            drop(self.agent.take());
             let _ = self.dev.kill();
             let _ = self.dev.wait();
         }
@@ -510,52 +499,13 @@ esac
     async fn rig() -> Rig {
         let f = start(Settings::default()).await;
         let (dev, dev_port) = spawn_dev_server().await;
-        let (fake, fleet_dir, certs) = (
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
-        );
-        let p = fake.path();
-        std::fs::write(p.join("claude.sh"), FAKE_CLAUDE).unwrap();
-        std::fs::create_dir(p.join("config")).unwrap();
-        std::fs::write(
-            p.join("agents.json"),
-            json!([{
-                "id": "aaaa1111", "sessionId": "aaaa1111-0000-0000-0000-000000000001",
-                "name": "dev", "cwd": "/nonexistent/app", "kind": "background",
-                "state": "working", "pid": std::process::id()
-            }])
-            .to_string(),
-        )
-        .unwrap();
-        let code = f
-            .auth
-            .auth
-            .create_join_code(
-                Role::Machine,
-                "laptop",
-                JOIN_TTL,
-                &f.base,
-                CodeTrust::Pinned(&f.fingerprint),
-            )
-            .unwrap();
-        agent::join(fleet_dir.path(), &code).await.unwrap();
-        let mut cfg = AgentConfig::load(fleet_dir.path()).unwrap();
-        let argv = vec!["sh".into(), p.join("claude.sh").to_string_lossy().into()];
-        cfg.claude = argv.clone();
-        cfg.auto_update = false;
-        cfg.cleanup.enabled = false;
-        let mut cli = ClaudeCli::new(argv);
-        cli.config_dir = Some(p.join("config"));
-        cli.env
-            .insert("FAKE_DIR".into(), p.to_string_lossy().into());
-        let (stop, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let _ = agent::run(cfg, cli, async {
-                let _ = rx.await;
-            })
-            .await;
-        });
+        let certs = tempfile::tempdir().unwrap();
+        let sessions = json!([{
+            "id": "aaaa1111", "sessionId": "aaaa1111-0000-0000-0000-000000000001",
+            "name": "dev", "cwd": "/nonexistent/app", "kind": "background",
+            "state": "working", "pid": std::process::id()
+        }]);
+        let agent = crate::fleet_rig::agent(&f, FAKE_CLAUDE, sessions, |_| {}).await;
         let view = f.join(Role::View, "phone").await;
         let cert = pinned_cert(&f, &certs).await;
         // The agent reports the dev server's port on its session.
@@ -577,8 +527,8 @@ esac
             cert,
             dev_port,
             dev,
-            stop: Some(stop),
-            _dirs: vec![fake, fleet_dir, certs],
+            agent: Some(agent),
+            _certs: certs,
         }
     }
 

@@ -25,8 +25,8 @@ pub enum FleetCmd {
 
 #[derive(Debug, Args)]
 pub struct OnboardArgs {
-    /// `[user@]host` to reach the machine with your ssh (keys or agent, no password); views
-    /// attach to its sessions with it too.
+    /// `[user@]host` to reach the machine with your ssh (keys or agent, no password); it is also
+    /// its ssh target, which views use only while the machine runs an older pooltime.
     pub target: String,
     /// The machine's name in the fleet (default: TARGET's host up to the first dot).
     #[arg(long)]

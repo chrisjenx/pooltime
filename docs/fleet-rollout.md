@@ -20,9 +20,10 @@ pooltime server join-url https://fleet.example.lan:3470   # once: the URL machin
 pooltime server add-machine mini-1 --ssh me@mini-1.example.lan --role heavy --repo app=https://github.com/me/app.git
 ```
 
-`--ssh` is the `[user@]host` views attach to the mini's sessions with. Without it the script sets
-the mini's own `user@hostname` (and `add-machine` warns), which only works where that name
-resolves from every view; change it later on the mini with `pooltime agent set --ssh TARGET`.
+Views open the mini's sessions through the fleet server, so `--ssh` is optional: it is the
+`[user@]host` for machines still on an older pooltime and for `pooltime fleet onboard`. Without it
+the script sets the mini's own `user@hostname` (and `add-machine` warns), which only works where
+that name resolves; change it later on the mini with `pooltime agent set --ssh TARGET`.
 `add-machine` also warns when the name is already an active machine (see below).
 
 `add-machine` prints the join code on stdout and, on stderr, a one-liner valid for 10 minutes:
@@ -243,8 +244,9 @@ pooltime agent set --repo app=/Users/me/git/app --repo-root /Users/me/git --ssh 
   Ansible: `pooltime_role` and `pooltime_capacity`. See
   [Placement](fleet.md#placement-and-resources), and set the projects' weights on the server
   (`pooltime server weights --set mobile-app=heavy`).
-- `--ssh` is how a view reaches this mini for `claude attach`. Check it from your workstation:
-  `ssh me@mini-1.example.lan true`.
+- `--ssh` is only for older agents and `pooltime fleet onboard`: a current agent opens sessions
+  through the fleet server (no ssh keys needed). `[attach] enabled = false` in its `agent.toml`
+  turns that off. If you use `--ssh`, check it from your workstation: `ssh me@mini-1.example.lan true`.
 - `--claude-config-dir DIR` when Claude Code here does not use `~/.claude` (see
   [Sandboxed setups](#sandboxed-and-test-setups)).
 - `pooltime agent set --auto-update off` stops the agent updating itself (`on` is the default; see
@@ -318,7 +320,7 @@ pooltime view --json | jq '.machines[] | select(.name == "mini-1") | {online, po
 ```
 
 `online: true` means the agent reported in the last 15 seconds. Then open `pooltime view`, start a
-session with `@mini-1`, open it (that tests `--ssh`) and remove it.
+session with `@mini-1`, open it (that tests the attach relay) and remove it.
 
 On the mini, when its profile points at the pool, check the status line reports that pool:
 
@@ -467,6 +469,6 @@ In Ansible, set `pooltime_home`, `pooltime_claude_config_dir` and `pooltime_serv
 | `gh` or `git push` fail in sessions, but work over SSH | they use the Keychain: `gh auth login --insecure-storage`, `gh auth setup-git`, a key without a passphrase |
 | machine offline in the view | `tail ~/.pooltime/logs/fleet-agent.log` on the mini; `pooltime server tokens` shows it active |
 | sessions don't start | the repo is trusted in that Claude config dir, and `claude` resolves in the service's `PATH` |
-| a view can't open sessions | `--ssh` target set and reachable from the view's machine with your keys (`pooltime agent set --ssh TARGET` on the mini) |
+| a view can't open sessions | the agent is current and `[attach] enabled` isn't `false` in its `agent.toml` (then it reports `attach`); on an older pooltime, the `--ssh` target set and reachable from the view's machine with your keys (`pooltime agent set --ssh TARGET` on the mini) |
 | `pooltime: command not found` in a new shell after setup | the setup put `~/.local/bin` on `PATH` in `~/.zprofile` or `~/.profile`: open a new login shell, or use the absolute path it printed |
 | `agent run`: another `pooltime agent run` is already running | stop the other one (the service, or a foreground run), or give this one its own `POOLTIME_HOME` |

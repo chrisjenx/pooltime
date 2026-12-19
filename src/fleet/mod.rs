@@ -2,6 +2,7 @@
 //! Nothing here runs unless a fleet command is used.
 
 pub mod agent;
+pub mod attach;
 pub mod claude;
 pub mod git;
 pub mod join;

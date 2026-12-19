@@ -55,6 +55,9 @@ pub mod capability {
     /// Clones a GitHub project it has no copy of before starting a session in it
     /// ([`super::Command::Dispatch`]'s `clone`).
     pub const CLONE: &str = "clone";
+    /// Opens `claude attach` for a session in a PTY and relays it to a view through the server
+    /// ([`super::Command::OpenAttach`]).
+    pub const ATTACH: &str = "attach";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -84,6 +87,14 @@ pub struct TunnelRequest {
 pub struct TunnelGrant {
     pub id: String,
     pub expires_in: u64,
+}
+
+/// `POST /fleet/v1/attach`: a view asks for one attach stream (a terminal into a session) to
+/// `machine`. The answer is a [`TunnelGrant`]: connect `/fleet/v1/attach/{id}/view` within
+/// `expires_in` seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttachRequest {
+    pub machine: String,
 }
 
 /// The largest file a view may upload to a session's machine.
@@ -676,6 +687,9 @@ pub mod server_capability {
     pub const CONFIG_SYNC: &str = "config_sync";
     /// Brokers MCP servers' sign-ins (`/fleet/v1/mcp/{profile}/{name}`, `/fleet/v1/mcp-broker`).
     pub const MCP_BROKER: &str = "mcp_broker";
+    /// Relays attach streams (`/fleet/v1/attach`): a view opens a session on a machine
+    /// reporting `attach` through the server only when the server lists this too.
+    pub const ATTACH: &str = "attach";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -1339,6 +1353,11 @@ pub enum Command {
         #[serde(default)]
         any_port: bool,
     },
+    /// Dial `/fleet/v1/attach/{id}/agent` and relay a terminal to a view: wait for its `start`
+    /// frame, then run `claude attach` for the session it names in a PTY.
+    OpenAttach {
+        id: String,
+    },
     /// Fetch the upload `upload_id` (`GET /fleet/v1/uploads/{id}/content`) into the session's
     /// folder, under `.pooltime-uploads/`, checking `size` and `sha256`; answer the path
     /// relative to that folder in the result's `path`.
@@ -1387,6 +1406,7 @@ impl Command {
             Command::Rewind { .. } | Command::RewindPoints { .. } => Some(capability::REWIND),
             Command::Judge { .. } | Command::Compare { .. } => Some(capability::JUDGE),
             Command::OpenTunnel { .. } => Some(capability::TUNNEL),
+            Command::OpenAttach { .. } => Some(capability::ATTACH),
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
             Command::Unsupported => None,
         }
@@ -2329,6 +2349,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn open_attach_round_trips_and_needs_attach_capability() {
+        assert_eq!(capability::ATTACH, "attach");
+        let cmd = Command::OpenAttach { id: "a1".into() };
+        assert_eq!(cmd.capability(), Some("attach"));
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(v, json!({"kind": "open_attach", "id": "a1"}));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        let req: AttachRequest = serde_json::from_value(json!({"machine": "mini-1"})).unwrap();
+        assert_eq!(req.machine, "mini-1");
     }
 
     #[test]

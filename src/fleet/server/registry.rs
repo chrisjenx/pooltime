@@ -107,6 +107,8 @@ pub enum TunnelRefusal {
     Offline(String),
     /// The machine's agent doesn't open tunnels (older, or `[tunnel] enabled = false`).
     NoTunnels(String),
+    /// The machine's agent doesn't open attach streams (older, or `[attach] enabled = false`).
+    NoAttach(String),
     /// `any_port` asked of a machine that doesn't allow it.
     NoAnyPort(String),
     /// No session on the machine lists the port.
@@ -119,6 +121,7 @@ impl std::fmt::Display for TunnelRefusal {
             TunnelRefusal::UnknownMachine(m) => write!(f, "no machine {m}"),
             TunnelRefusal::Offline(m) => write!(f, "machine {m} is offline"),
             TunnelRefusal::NoTunnels(m) => write!(f, "machine {m} does not open port tunnels"),
+            TunnelRefusal::NoAttach(m) => write!(f, "machine {m} does not open sessions"),
             TunnelRefusal::NoAnyPort(m) => write!(
                 f,
                 "machine {m} only opens ports its sessions listen on ([tunnel] any_port is off)"
@@ -189,6 +192,7 @@ impl Registry {
                 server_capability::PROFILES,
                 server_capability::TUNNEL,
                 server_capability::WEIGHTS,
+                server_capability::ATTACH,
             ]
             .map(String::from)
             .to_vec(),
@@ -494,6 +498,27 @@ impl Registry {
             .into_iter()
             .find(|s| s.info.session_id == session_id)
             .map(|s| s.machine)
+    }
+
+    /// Whether a view may open an attach stream to `machine`: it is online and its agent opens
+    /// them.
+    pub fn attach_allowed(&self, machine: &str, now: Instant) -> Result<(), TunnelRefusal> {
+        let e = self
+            .machines
+            .get(machine)
+            .ok_or_else(|| TunnelRefusal::UnknownMachine(machine.into()))?;
+        if !self.online(e, now) {
+            return Err(TunnelRefusal::Offline(machine.into()));
+        }
+        if !e
+            .report
+            .capabilities
+            .iter()
+            .any(|x| x == capability::ATTACH)
+        {
+            return Err(TunnelRefusal::NoAttach(machine.into()));
+        }
+        Ok(())
     }
 
     /// Whether a view may open a tunnel to `port` on `machine`: the machine is online, opens
@@ -854,11 +879,14 @@ mod tests {
         let t0 = Instant::now();
         let r = Registry::new(Duration::from_secs(15));
         let snap = r.snapshot(t0);
-        assert_eq!(snap.server_capabilities, ["profiles", "tunnel", "weights"]);
+        assert_eq!(
+            snap.server_capabilities,
+            ["profiles", "tunnel", "weights", "attach"]
+        );
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(
             v["server_capabilities"],
-            serde_json::json!(["profiles", "tunnel", "weights"])
+            serde_json::json!(["profiles", "tunnel", "weights", "attach"])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =

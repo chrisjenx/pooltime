@@ -1085,6 +1085,115 @@ fn attach_prefers_the_sessions_command() {
 }
 
 #[test]
+fn remote_launch_prefers_attach_then_ssh() {
+    use super::relay;
+    use std::path::Path;
+    let exe = Path::new("/Users/me/bin/pooltime");
+    let mut m = machine("mini-1", "mini-1", true);
+    m.capabilities = vec![capability::ATTACH.into()];
+    let mut s = sess("mini-1", "job-1", SessionState::Done, 60, "");
+    s.info.session_id = "s-1".into();
+    s.info.cwd = "/Users/me/app".into();
+    let server = [server_capability::ATTACH.to_string()];
+    let older_server: [String; 0] = [];
+    // The machine reports `attach`: through the fleet server, ssh target or not.
+    let attach: Vec<String> = [
+        "/Users/me/bin/pooltime",
+        "view",
+        "attach-pty",
+        "--machine=mini-1",
+        "--session=s-1",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(
+        super::remote_launch(&server, &m, &s, false, exe),
+        Ok(attach.clone())
+    );
+    let mut no_ssh = m.clone();
+    no_ssh.ssh = None;
+    assert_eq!(
+        super::remote_launch(&server, &no_ssh, &s, false, exe),
+        Ok(attach)
+    );
+    // A session id that is not plain never reaches the helper's command line.
+    let mut odd = s.clone();
+    odd.info.session_id = "s 1".into();
+    assert!(super::remote_launch(&server, &m, &odd, false, exe).is_err());
+    // An older agent: ssh, as before.
+    m.capabilities.clear();
+    let ssh = relay::ssh_argv(
+        &relay::ssh_mux_opts(),
+        "x@mini-1",
+        "/Users/me/app",
+        "claude",
+        "job-1",
+    )
+    .unwrap();
+    assert_eq!(
+        super::remote_launch(&server, &m, &s, false, exe),
+        Ok(ssh.clone())
+    );
+    // A newer agent behind an older fleet server (no attach relay there): ssh, as before.
+    m.capabilities = vec![capability::ATTACH.into()];
+    assert_eq!(
+        super::remote_launch(&older_server, &m, &s, false, exe),
+        Ok(ssh)
+    );
+    m.capabilities.clear();
+    // Neither: the status says what to do.
+    m.ssh = None;
+    assert_eq!(
+        super::remote_launch(&server, &m, &s, false, exe),
+        Err("it reports no ssh target (pooltime agent set --ssh)")
+    );
+    // This machine's own session: run here, whatever it reports.
+    m.capabilities = vec![capability::ATTACH.into()];
+    assert_eq!(
+        super::remote_launch(&server, &m, &s, true, exe),
+        Ok(relay::local_argv("claude", "job-1").unwrap())
+    );
+    // A job id that is not plain is refused before anything else.
+    s.info.job_id = "-x".into();
+    assert_eq!(
+        super::remote_launch(&server, &m, &s, false, exe),
+        Err("its job id is not plain")
+    );
+}
+
+#[test]
+fn only_ssh_machines_are_warmed_and_closed_after_sleep() {
+    use std::path::Path;
+    let exe = Path::new("/Users/me/bin/pooltime");
+    let mux = vec!["-o".to_string(), "ControlMaster=auto".to_string()];
+    let mut attach = machine("mini-1", "mini-1", true);
+    attach.capabilities = vec![capability::ATTACH.into()];
+    let ssh = machine("mini-2", "mini-2", true);
+    // Its Claude Code command is not plain: no spare, but its connection is still warmed.
+    let mut odd = machine("mini-3", "mini-3", true);
+    odd.claude_cmd = Some("claude; id".into());
+    let offline = machine("mini-4", "mini-4", false);
+    let here = machine("laptop", "laptop", true);
+    let machines = [attach, ssh, odd, offline, here];
+    let server = [server_capability::ATTACH.to_string()];
+    let plan = super::warm_plan(&server, &machines, Some("laptop"), Some(exe), &mux);
+    assert_eq!(plan.ssh, ["x@mini-2", "x@mini-3"]);
+    let keys: Vec<&str> = plan.wants.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(keys, ["attach\nmini-1", "x@mini-2\nclaude"]);
+    // No shared connections: no ssh spares, the attach one still.
+    let plan = super::warm_plan(&server, &machines, Some("laptop"), Some(exe), &[]);
+    assert_eq!(plan.wants.len(), 1);
+    // No path to the helper: the attach machine is warmed over ssh instead.
+    let plan = super::warm_plan(&server, &machines, Some("laptop"), None, &mux);
+    assert_eq!(plan.ssh, ["x@mini-1", "x@mini-2", "x@mini-3"]);
+    // An older fleet server (no attach relay): the attach machine is warmed over ssh too.
+    let plan = super::warm_plan(&[], &machines, Some("laptop"), Some(exe), &mux);
+    assert_eq!(plan.ssh, ["x@mini-1", "x@mini-2", "x@mini-3"]);
+    let keys: Vec<&str> = plan.wants.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(keys, ["x@mini-1\nclaude", "x@mini-2\nclaude"]);
+}
+
+#[test]
 fn json_output_honours_the_filter() {
     let names =
         |s: &Snapshot| -> Vec<String> { s.sessions.iter().map(|s| s.info.name.clone()).collect() };
@@ -3613,4 +3722,26 @@ fn the_cursor_follows_a_session_listed_under_a_new_id() {
     assert!(now.is_some());
     assert_ne!(now.as_deref(), Some("mini-1-decoy"));
     assert_ne!(now.as_deref(), Some("laptop-api refactor-resumed"));
+}
+
+#[test]
+fn the_helper_is_found_again_after_an_upgrade_replaced_it() {
+    use std::path::{Path, PathBuf};
+    let there = |p: &Path| p == Path::new("/opt/bin/pooltime");
+    let nothing = |_: &Path| false;
+    // Not replaced: as it is.
+    assert_eq!(
+        super::live_exe(PathBuf::from("/opt/bin/pooltime"), nothing),
+        Some(PathBuf::from("/opt/bin/pooltime"))
+    );
+    // Linux names a replaced binary "<path> (deleted)": the new one at the path is the helper.
+    assert_eq!(
+        super::live_exe(PathBuf::from("/opt/bin/pooltime (deleted)"), there),
+        Some(PathBuf::from("/opt/bin/pooltime"))
+    );
+    // Removed and not replaced: no helper (the view opens over ssh).
+    assert_eq!(
+        super::live_exe(PathBuf::from("/opt/bin/pooltime (deleted)"), nothing),
+        None
+    );
 }

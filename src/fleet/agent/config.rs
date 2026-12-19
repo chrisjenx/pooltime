@@ -87,6 +87,9 @@ pub struct AgentConfig {
     /// Port tunnels to this machine's loopback dev servers.
     #[serde(default, skip_serializing_if = "TunnelConfig::is_default")]
     pub tunnel: TunnelConfig,
+    /// Opening this machine's sessions in a view through the server (no ssh).
+    #[serde(default, skip_serializing_if = "AttachConfig::is_default")]
+    pub attach: AttachConfig,
     /// `[colors]`: folder (`~` allowed) → the colour a new session in it, or anywhere under it,
     /// gets (`/color`'s names); the deepest folder wins. See [`super::colors`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -187,6 +190,26 @@ impl Default for TunnelConfig {
 impl TunnelConfig {
     fn is_default(&self) -> bool {
         *self == TunnelConfig::default()
+    }
+}
+
+/// `[attach]`: a view opening this machine's sessions' `claude attach` through the fleet
+/// server, with no ssh (`docs/fleet.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttachConfig {
+    pub enabled: bool,
+}
+
+impl Default for AttachConfig {
+    fn default() -> Self {
+        AttachConfig { enabled: true }
+    }
+}
+
+impl AttachConfig {
+    fn is_default(&self) -> bool {
+        *self == AttachConfig::default()
     }
 }
 
@@ -295,6 +318,7 @@ impl AgentConfig {
             uploads: UploadsConfig::default(),
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),
+            attach: AttachConfig::default(),
             colors: BTreeMap::new(),
             mcp_broker: Default::default(),
             report_every: default_report_every(),
@@ -634,6 +658,23 @@ mod tests {
         std::fs::write(&path, format!("{text}\n[tunnel]\nany_port = true\n")).unwrap();
         let t = AgentConfig::load(dir.path()).unwrap().tunnel;
         assert!(t.enabled && t.any_port);
+    }
+
+    #[test]
+    fn attach_defaults_on_and_stays_out_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        assert!(c.attach.enabled);
+        c.save(dir.path()).unwrap();
+        let path = AgentConfig::path(dir.path());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("attach"), "{text}");
+        std::fs::write(&path, format!("{text}\n[attach]\nenabled = false\n")).unwrap();
+        let c = AgentConfig::load(dir.path()).unwrap();
+        assert!(!c.attach.enabled);
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[attach]"), "{text}");
     }
 
     #[test]

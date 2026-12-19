@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod assistant;
+pub mod attach_pty;
 pub mod client;
 pub mod clipboard;
 pub mod coalesce;
@@ -1034,24 +1035,134 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
     }
 }
 
-/// Keep each other online machine's shared ssh connection open, with a [`relay::Spare`]
-/// waiting on it, so opening a session there skips the handshake and the shell's start.
+/// Keep a [`relay::Spare`] waiting for each other online machine, so opening a session there
+/// skips the connection's set-up: the helper's link through the fleet server for machines
+/// that report `attach`, else the shared ssh connection (kept open) and a shell on it.
 fn warm_machines(app: &App) {
-    let here = app.local_machine();
-    let remote: Vec<(&str, &str)> = app
-        .snap
-        .machines
-        .iter()
-        .filter(|m| m.online && here != Some(m.name.as_str()))
-        .filter_map(|m| {
-            let ssh = m.ssh.as_deref().filter(|t| relay::ssh_target_ok(t))?;
-            Some((ssh, m.claude_cmd.as_deref().unwrap_or("claude")))
-        })
-        .collect();
-    for (ssh, _) in &remote {
+    let exe = helper_exe().ok();
+    let mux = relay::ssh_mux_opts();
+    let plan = warm_plan(
+        &app.snap.server_capabilities,
+        &app.snap.machines,
+        app.local_machine(),
+        exe.as_deref(),
+        &mux,
+    );
+    for ssh in &plan.ssh {
         relay::warm_ssh(ssh);
     }
-    relay::keep_spares(&remote);
+    relay::keep_spares(&plan.wants, &plan.ssh);
+}
+
+/// What [`warm_machines`] keeps up.
+struct WarmPlan {
+    /// The spares to keep.
+    wants: Vec<relay::SpareWant>,
+    /// The ssh targets whose shared connections are kept open (and closed after a sleep).
+    ssh: Vec<String>,
+}
+
+/// [`warm_machines`]' plan for `machines`, this one (`here`) aside: an attach spare for each
+/// online machine reporting `attach` behind a `server` that relays it (with `exe`, the
+/// helper, known); else its ssh target
+/// warmed, with an ssh spare when there are shared connections (`mux` not empty) and its
+/// Claude Code command is plain.
+fn warm_plan(
+    server: &[String],
+    machines: &[MachineInfo],
+    here: Option<&str>,
+    exe: Option<&Path>,
+    mux: &[String],
+) -> WarmPlan {
+    let mut plan = WarmPlan {
+        wants: Vec::new(),
+        ssh: Vec::new(),
+    };
+    for m in machines {
+        if !m.online || here == Some(m.name.as_str()) {
+            continue;
+        }
+        if let Some(exe) = exe.filter(|_| has_attach(server, m)) {
+            plan.wants.push(relay::attach_spare_want(exe, &m.name));
+            continue;
+        }
+        let Some(ssh) = m.ssh.as_deref().filter(|t| relay::ssh_target_ok(t)) else {
+            continue;
+        };
+        plan.ssh.push(ssh.to_owned());
+        // Without a private socket folder for shared connections, no ssh spares: each would
+        // be a full ssh handshake.
+        if !mux.is_empty() {
+            let claude = m.claude_cmd.as_deref().unwrap_or("claude");
+            plan.wants.extend(relay::ssh_spare_want(mux, ssh, claude));
+        }
+    }
+    plan
+}
+
+/// The helper's path (this binary), or why there is none.
+fn helper_exe() -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    live_exe(exe, |p| p.exists()).ok_or_else(|| "it was removed".to_owned())
+}
+
+/// `exe` (this binary's path) as something that still runs it: Linux names a binary an
+/// upgrade replaced `<path> (deleted)`, so the new one at `<path>` is used when it `exists`.
+/// None when there is none.
+fn live_exe(exe: std::path::PathBuf, exists: impl Fn(&Path) -> bool) -> Option<std::path::PathBuf> {
+    let Some(kept) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) else {
+        return Some(exe);
+    };
+    let kept = Path::new(kept);
+    exists(kept).then(|| kept.to_path_buf())
+}
+
+/// Whether `m` opens sessions through the fleet server ([`relay::attach_argv`]): it reports
+/// `attach` and the server (its `server` capabilities) relays attach streams. An older server
+/// has no relay, so its machines are opened over ssh.
+fn has_attach(server: &[String], m: &MachineInfo) -> bool {
+    use crate::fleet::proto::{capability, server_capability};
+    server.iter().any(|c| c == server_capability::ATTACH)
+        && m.capabilities.iter().any(|c| c == capability::ATTACH)
+}
+
+/// What opens `s` on `m`: `claude attach` here (`local`), else the helper `exe` through the
+/// fleet server when `m` reports `attach` and the `server` relays it, else ssh (older agents
+/// and servers). Err says why it can't.
+fn remote_launch(
+    server: &[String],
+    m: &MachineInfo,
+    s: &FleetSession,
+    local: bool,
+    exe: &Path,
+) -> Result<Vec<String>, &'static str> {
+    const NOT_PLAIN: &str = "its Claude Code command is not plain words";
+    let claude = attach_claude(s, m);
+    // An id that is not a plain job id could pass as an option to `claude attach`.
+    if !crate::fleet::claude::jobfiles::valid_job_id(&s.info.job_id) {
+        return Err("its job id is not plain");
+    }
+    if local {
+        return relay::local_argv(claude, &s.info.job_id).ok_or(NOT_PLAIN);
+    }
+    if has_attach(server, m) {
+        if !crate::fleet::attach::frame::plain_session_id(&s.info.session_id) {
+            return Err("its session id is not plain");
+        }
+        return Ok(relay::attach_argv(exe, &m.name, Some(&s.info.session_id)));
+    }
+    match &m.ssh {
+        Some(ssh) if !relay::ssh_target_ok(ssh) => Err("its ssh target is not a plain host"),
+        Some(ssh) => relay::ssh_argv(
+            &relay::ssh_mux_opts(),
+            ssh,
+            &s.info.cwd,
+            claude,
+            &s.info.job_id,
+        )
+        .ok_or(NOT_PLAIN),
+        None => Err("it reports no ssh target (pooltime agent set --ssh)"),
+    }
 }
 
 /// The Claude Code command that attaches to `s` on `m`: the session's own (pinned to its
@@ -1074,7 +1185,23 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         return Ok(());
     };
     let claude = attach_claude(s, m);
+    let server = app.snap.server_capabilities.clone();
     let local = app.local_machine() == Some(m.name.as_str());
+    // The helper is this binary; when it can't be found, this open goes over ssh instead.
+    let exe = helper_exe();
+    let ssh_only;
+    let m = match &exe {
+        Err(e) if !local && has_attach(&server, m) => {
+            relay::debug_log(&format!("no path to this binary ({e}); opening over ssh"));
+            ssh_only = MachineInfo {
+                capabilities: Vec::new(),
+                ..m.clone()
+            };
+            &ssh_only
+        }
+        _ => m,
+    };
+    let attach = !local && has_attach(&server, m);
     let links = app
         .links
         .as_ref()
@@ -1084,26 +1211,8 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         "open {} on {} local={local}",
         s.info.job_id, m.name
     ));
-    const NOT_PLAIN: &str = "its Claude Code command is not plain words";
-    let argv = match (&m.ssh, local) {
-        // An id that is not a plain job id could pass as an option to `claude attach`.
-        _ if !crate::fleet::claude::jobfiles::valid_job_id(&s.info.job_id) => {
-            Err("its job id is not plain")
-        }
-        (_, true) => relay::local_argv(claude, &s.info.job_id).ok_or(NOT_PLAIN),
-        (Some(ssh), false) if !relay::ssh_target_ok(ssh) => {
-            Err("its ssh target is not a plain host")
-        }
-        (Some(ssh), false) => relay::ssh_argv(
-            &relay::ssh_mux_opts(),
-            ssh,
-            &s.info.cwd,
-            claude,
-            &s.info.job_id,
-        )
-        .ok_or(NOT_PLAIN),
-        (None, false) => Err("it reports no ssh target (pooltime agent set --ssh)"),
-    };
+    let exe = exe.unwrap_or_default();
+    let argv = remote_launch(&server, m, s, local, &exe);
     let online = m.online;
     let paste_to = m.ssh.clone().filter(|_| !local);
     let argv = match argv {
@@ -1120,11 +1229,14 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     }
     let cwd = local.then_some(&s.info.cwd);
     // A remote session starts on the machine's waiting connection when there is one.
-    let spare = m
-        .ssh
-        .as_deref()
-        .filter(|_| !local)
-        .and_then(|ssh| relay::take_spare(ssh, claude));
+    let spare = if attach {
+        relay::take_spare(&relay::attach_spare_key(&m.name))
+    } else {
+        m.ssh
+            .as_deref()
+            .filter(|_| !local)
+            .and_then(|ssh| relay::take_spare(&relay::spare_key(ssh, claude)))
+    };
     relay::debug_log(&format!("spare ready: {}", spare.is_some()));
     app.select(&RowId::session(&s.info.session_id));
     // Say what is happening; the terminal keeps this frame up until the session has drawn.
@@ -1146,6 +1258,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
             spare,
             cwd: &s.info.cwd,
             job_id: &s.info.job_id,
+            session_id: &s.info.session_id,
             fallback: &argv,
         },
         None => relay::Launch::Fresh {

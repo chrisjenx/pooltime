@@ -131,6 +131,15 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/tunnels", post(super::tunnel::create))
         .route("/fleet/v1/tunnels/{id}/view", get(super::tunnel::view))
         .route("/fleet/v1/tunnels/{id}/agent", get(super::tunnel::agent))
+        .route("/fleet/v1/attach", post(super::tunnel::attach_create))
+        .route(
+            "/fleet/v1/attach/{id}/view",
+            get(super::tunnel::attach_view),
+        )
+        .route(
+            "/fleet/v1/attach/{id}/agent",
+            get(super::tunnel::attach_agent),
+        )
         .route("/fleet/v1/weights", get(weights_get).post(weights_set))
         .route("/fleet/v1/push", get(push_get))
         .route("/fleet/v1/push/register", post(push_register))
