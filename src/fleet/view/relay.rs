@@ -198,6 +198,47 @@ fn mux_opts_in(dir: &Path) -> Vec<String> {
     .collect()
 }
 
+/// The PNG at `png` copied to a private folder in the temp dir of the machine at `target`
+/// (over the shared connection, never asking anything); its path there, or `None`.
+pub fn send_image(mux: &[String], target: &str, png: &Path) -> Option<String> {
+    if !ssh_target_ok(target) {
+        return None;
+    }
+    let name = format!("{}.png", crate::util::random_hex(8));
+    let script = send_script(&name);
+    let file = std::fs::File::open(png).ok()?;
+    let mut cmd = Command::new("ssh");
+    cmd.args(mux)
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "--",
+            target,
+        ])
+        .arg(format!("sh -c {}", shell_quote(&script)))
+        .stdin(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = spawn_locked(&mut cmd, &[]).ok()?.wait_with_output().ok()?;
+    let path = String::from_utf8(out.stdout).ok()?;
+    let ok = out.status.success()
+        && path.starts_with('/')
+        && path.ends_with(&name)
+        && !path.chars().any(char::is_control);
+    ok.then_some(path)
+}
+
+/// The shell script [`send_image`] runs there: the PNG on its stdin saved as `name` in a
+/// private folder of the temp dir, and that file's path printed.
+fn send_script(name: &str) -> String {
+    format!(
+        "d=\"${{TMPDIR:-/tmp}}\"; d=\"${{d%/}}/pooltime-pasted\"; \
+         mkdir -p \"$d\" && chmod 700 \"$d\" && cat > \"$d/{name}\" && printf %s \"$d/{name}\""
+    )
+}
+
 /// Open the shared ssh connection to `target` in the background, so the first attach there is
 /// as quick as the rest. At most once every few minutes per target; failures are ignored (the
 /// attach makes its own connection and shows any error).
@@ -1253,6 +1294,30 @@ pub struct PtyIo<'a> {
     pub output: RawFd,
     pub size_from: Option<RawFd>,
     pub winch: Option<&'a AtomicBool>,
+    /// Ctrl+V in a session on another machine, whose Claude Code reads that machine's
+    /// clipboard: the view's clipboard image put there, as the path to paste; `None` (no image)
+    /// lets the key through.
+    pub paste: Option<PasteImage<'a>>,
+}
+
+/// See [`PtyIo::paste`].
+pub type PasteImage<'a> = &'a (dyn Fn() -> Option<String> + Sync);
+
+/// Ctrl+V pressed on its own: the raw byte, or its kitty keyboard or modifyOtherKeys form.
+fn is_ctrl_v(data: &[u8]) -> bool {
+    [
+        &b"\x16"[..],
+        b"\x1b[118;5u",
+        b"\x1b[118;5:1u",
+        b"\x1b[27;5;118~",
+    ]
+    .contains(&data)
+}
+
+/// `path` typed into the session as a bracketed paste, the way a terminal pastes text: Claude
+/// Code takes a pasted image file's path as the image.
+fn pasted_path(path: &str) -> Vec<u8> {
+    [&b"\x1b[200~"[..], path.as_bytes(), b"\x1b[201~"].concat()
 }
 
 /// The relay loop: until the user leaves or the child ends. Returns how it ended and whether
@@ -1270,6 +1335,7 @@ fn pump(
         output,
         size_from,
         winch,
+        paste,
     } = io;
     let mut buf = vec![0u8; 65536];
     let started = Instant::now();
@@ -1390,6 +1456,11 @@ fn pump(
                 Typed::Leave(end) => return Ok((end, false)),
                 Typed::Nothing => continue,
                 Typed::Keys { data, left_key } => {
+                    if let Some(path) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
+                        debug_log("pasted a clipboard image on the session's machine");
+                        write_all_fd(m, &pasted_path(&path))?;
+                        continue;
+                    }
                     if left_key {
                         left.press(now);
                         replies.expect(now + LEFT_REPLIES);
@@ -1977,6 +2048,7 @@ pub fn attach(
     launch: Launch,
     session: &str,
     links: Option<&Target>,
+    paste: Option<PasteImage>,
     mut interstitial: Option<Interstitial>,
 ) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
@@ -2000,6 +2072,7 @@ pub fn attach(
         output: 1,
         size_from: Some(0),
         winch: Some(&WINCH),
+        paste,
     };
     let size = winsize(0);
     let res = launch
@@ -2172,6 +2245,7 @@ mod tests {
             output,
             size_from: None,
             winch: None,
+            paste: None,
         }
     }
 
@@ -2357,6 +2431,71 @@ mod tests {
         assert!(read_until(output.r.as_raw_fd(), "UP").contains("UP"));
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
         assert_eq!(joined(h).unwrap(), End::Detached);
+    }
+
+    #[test]
+    fn ctrl_v_pastes_the_image_sent_to_the_sessions_machine_or_passes_through() {
+        assert!(is_ctrl_v(b"\x16") && is_ctrl_v(b"\x1b[118;5u") && is_ctrl_v(b"\x1b[27;5;118~"));
+        assert!(!is_ctrl_v(b"v") && !is_ctrl_v(b"\x16\x16") && !is_ctrl_v(b"\x1b[118;5:3u"));
+        for (image, want) in [
+            (
+                Some("/tmp/x/a.png"),
+                b"\x1b[200~/tmp/x/a.png\x1b[201~".to_vec(),
+            ),
+            (None, b"\x16".to_vec()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let got = dir.path().join("got");
+            let script = format!(
+                "stty raw -echo; echo READY; head -c {} > {}; echo DONE; sleep 0.2",
+                want.len(),
+                got.display()
+            );
+            let (input, output) = (pipe(), pipe());
+            let paste = move || image.map(str::to_owned);
+            let h = std::thread::spawn({
+                let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+                move || {
+                    let io = PtyIo {
+                        paste: Some(&paste),
+                        ..plain_io(i, o)
+                    };
+                    run_pty(&sh(&script), None, io, false, None)
+                }
+            });
+            read_until(output.r.as_raw_fd(), "READY");
+            write_all_fd(input.w.as_raw_fd(), b"\x16").unwrap();
+            read_until(output.r.as_raw_fd(), "DONE");
+            assert_eq!(std::fs::read(&got).unwrap(), want);
+            joined(h).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_image_lands_in_a_private_folder_and_its_path_comes_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Command::new("sh")
+            .args(["-c", &send_script("ab12.png")])
+            .env("TMPDIR", format!("{}/", tmp.path().display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                c.stdin.take().unwrap().write_all(b"\x89PNGdata")?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        let path = String::from_utf8(out.stdout).unwrap();
+        let want = tmp.path().join("pooltime-pasted/ab12.png");
+        assert_eq!(path, want.display().to_string());
+        assert_eq!(std::fs::read(&want).unwrap(), b"\x89PNGdata");
+        let mode = std::fs::metadata(want.parent().unwrap())
+            .unwrap()
+            .permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o700
+        );
     }
 
     #[test]
@@ -2646,6 +2785,7 @@ mod tests {
                     output: o,
                     size_from: Some(z),
                     winch: None,
+                    paste: None,
                 };
                 run_pty(&sh(&script), None, io, true, None)
             }

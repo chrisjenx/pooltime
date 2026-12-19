@@ -592,6 +592,11 @@ Opening and leaving are meant to feel like `claude agents`:
   protocol) reach your terminal at once, so its start-up gets its answers. A screen without a
   prompt box (a dialog) is shown once it settles, or after 3 s if it keeps changing; a session
   that has drawn nothing usable after 8 s is shown as it is.
+- `Ctrl+V` in a session on another machine pastes the image on *your* clipboard, though Claude
+  Code there reads that machine's: the view copies the image over the shared connection into a
+  private folder of that machine's temp dir (`pooltime-pasted`) and pastes its path, which
+  Claude Code takes as `[Image #n]`. With no image on your clipboard the key goes to the session
+  as it is.
 - The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
   leave with its own `Ctrl+Z` in the background (`Esc` if agent view is up), keeping anything
   typed in the prompt.

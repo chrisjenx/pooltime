@@ -291,6 +291,7 @@ impl Term {
                 output: out_w.as_raw_fd(),
                 size_from: Some(size_fd as RawFd),
                 winch: None,
+                paste: None,
             };
             let end = relay::run_pty(&argv, Some(&repo), io, false, None);
             drop((in_r, out_w));

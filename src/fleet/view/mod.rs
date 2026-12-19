@@ -1105,6 +1105,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         (None, false) => Err("it reports no ssh target (pooltime agent set --ssh)"),
     };
     let online = m.online;
+    let paste_to = m.ssh.clone().filter(|_| !local);
     let argv = match argv {
         Ok(argv) => argv,
         Err(why) => {
@@ -1159,7 +1160,22 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         term.draw(|f| ui::render_opening(f, app, s, w))?;
         Ok(())
     };
-    let res = relay::attach(launch, &session, links.as_ref(), Some(&mut opening));
+    // Claude Code on another machine reads that machine's clipboard: an image copied here goes
+    // there with Ctrl+V.
+    let paste = |target: &str| {
+        let png = clipboard::read_image(&clipboard::dir())?;
+        let sent = relay::send_image(&relay::ssh_mux_opts(), target, &png);
+        let _ = std::fs::remove_file(&png);
+        sent
+    };
+    let paste_remote = paste_to.as_deref().map(|t| move || paste(t));
+    let res = relay::attach(
+        launch,
+        &session,
+        links.as_ref(),
+        paste_remote.as_ref().map(|f| f as relay::PasteImage),
+        Some(&mut opening),
+    );
     let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
     let quick_exit = match &res {
