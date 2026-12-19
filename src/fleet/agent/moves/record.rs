@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::git::CodeState;
 use crate::fleet::proto::{MoveProgress, MoveSide, MoveStep, PackRef, Skipped};
 
 /// This agent's end of one move.
@@ -42,6 +43,30 @@ pub struct AgentMove {
     /// The target started the session's Claude Code job (it needs stopping to abort).
     #[serde(default)]
     pub started_job: bool,
+    /// The profile the session is in here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Source: move it without waiting for it to wind down.
+    #[serde(default)]
+    pub force: bool,
+    /// Source: the session's handover after the wind-down (kept for the pack; never reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
+    /// Source: the checkout as packed (its `top` is found again from `workdir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeState>,
+    /// Source: the ids of the durable crons moved (removed here at cleanup).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cron_ids: Vec<String>,
+    /// Source: the session was started again here after the move stopped it.
+    #[serde(default)]
+    pub respawned: bool,
+    /// Target: the conversation files written, relative to the profile's folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed: Vec<PathBuf>,
+    /// Target: the worktree's branch (`ref_name`) was made by the move.
+    #[serde(default)]
+    pub created_branch: bool,
     pub updated_at: SystemTime,
 }
 
@@ -63,18 +88,27 @@ impl AgentMove {
             ref_name: None,
             skipped: Vec::new(),
             started_job: false,
+            profile: None,
+            force: false,
+            handover: None,
+            code: None,
+            cron_ids: Vec::new(),
+            respawned: false,
+            installed: Vec::new(),
+            created_branch: false,
             updated_at: SystemTime::now(),
         }
     }
 
     /// Nothing more happens to it here: done, given up, or failed. A step this build doesn't
     /// know (a record a newer build left before a downgrade) counts too: nothing here can
-    /// drive it, and it must not keep the session marked or hold updates for ever.
+    /// drive it, and it must not keep the session marked or hold updates for ever. So does a
+    /// target running the session: its part is over.
     pub fn finished(&self) -> bool {
         matches!(
             self.step,
             MoveStep::Done | MoveStep::Aborted | MoveStep::Failed | MoveStep::Unknown
-        )
+        ) || (self.side == MoveSide::Target && self.step == MoveStep::Running)
     }
 
     /// What the report says about it.
@@ -202,5 +236,9 @@ mod tests {
             m.step = step;
             assert_eq!(m.finished(), done, "{step:?}");
         }
+        m.step = MoveStep::Running;
+        assert!(!m.finished());
+        m.side = MoveSide::Target;
+        assert!(m.finished());
     }
 }

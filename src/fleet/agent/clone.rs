@@ -65,6 +65,41 @@ async fn clone_from(root: &Path, project: &str, urls: &[String]) -> anyhow::Resu
     bail!("could not clone {project}: {}", errors.join("; "))
 }
 
+/// How long a fetch may take.
+const FETCH_FOR: Duration = Duration::from_secs(240);
+
+/// `git fetch` the remote `origin` of the repo at `dir` (a moved session's commits may be on it
+/// already), non-interactively, as a clone is.
+pub async fn fetch(dir: &Path) -> anyhow::Result<()> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["fetch", "--quiet", "--no-tags", "origin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(FETCH_FOR, cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("took over {}s", FETCH_FOR.as_secs()))?
+        .context("run git")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let last = err
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    bail!("git fetch failed ({}): {}", out.status, last.trim())
+}
+
 /// The record of the repos this agent cloned for sessions (absolute paths), in its state dir.
 fn record_file(state_dir: &Path) -> PathBuf {
     state_dir.join("cloned-repos.json")

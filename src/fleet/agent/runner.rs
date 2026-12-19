@@ -136,8 +136,9 @@ impl Backoff {
     }
 }
 
+/// The agent's connection to the fleet server.
 #[derive(Clone)]
-struct Link {
+pub struct Link {
     http: reqwest::Client,
     server: String,
     token: String,
@@ -161,14 +162,27 @@ impl Link {
         })
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    /// A server with plain HTTP and no tunnels (tests).
+    #[cfg(test)]
+    pub(crate) fn plain(server: &str, token: &str) -> Link {
+        Link {
+            http: reqwest::Client::new(),
+            server: server.trim_end_matches('/').to_owned(),
+            token: token.to_owned(),
+            dialer: None,
+            tunnels: TunnelLimit::default(),
+            attaches: TunnelLimit::new(MAX_ATTACHES),
+        }
+    }
+
+    pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.http
             .request(method, format!("{}{path}", self.server))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
             .bearer_auth(&self.token)
     }
 
-    async fn send(
+    pub(crate) async fn send(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -220,11 +234,14 @@ pub async fn run(
     let updates = Arc::new(super::update::Shared::default());
     // Before anything runs: an unfinished move marks its session and holds updates again.
     let moves = Arc::new(super::moves::Moves::load(&state_dir(&cfg), updates.clone()));
+    let move_ctx = Arc::new(move_ctx(&cfg, &profiles, &link, &moves, &resend, &home));
+    // Carried on where they were (an agent restarted mid-move); reported with the first report.
+    super::moves::resume(&move_ctx);
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
         _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves) => {}
-        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates) => {}
+        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx) => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker) => {}
@@ -238,6 +255,38 @@ pub async fn run(
     }
     tracing::info!("agent stopped");
     Ok(())
+}
+
+/// What the move drivers need: the profiles (the default first), the repos and the server.
+fn move_ctx(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    link: &Link,
+    moves: &Arc<super::moves::Moves>,
+    resend: &Arc<Notify>,
+    home: &Path,
+) -> super::moves::MoveCtx {
+    let default = profiles.default();
+    let mut list: Vec<&super::profiles::ProfileCli> = vec![default];
+    list.extend(profiles.all().iter().filter(|p| p.id != default.id));
+    let repos_cfg = cfg.clone();
+    super::moves::MoveCtx::new(
+        moves.clone(),
+        link.clone(),
+        cfg.machine.clone(),
+        state_dir(cfg),
+        home.to_path_buf(),
+        cfg.clone_root(),
+        Box::new(move || repos_cfg.all_repos()),
+        list.into_iter()
+            .map(|p| super::moves::MoveProfile {
+                id: p.id.clone(),
+                dir: p.dir.clone(),
+                cli: p.cli.clone(),
+            })
+            .collect(),
+        resend.clone(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1418,6 +1467,7 @@ async fn command_loop(
     ledger: &Arc<Ledger>,
     ports: &Arc<PortWatch>,
     updates: &Arc<super::update::Shared>,
+    move_ctx: &Arc<super::moves::MoveCtx>,
 ) {
     let mut backoff = Backoff::new();
     let mut running = JoinSet::new();
@@ -1443,13 +1493,16 @@ async fn command_loop(
                     let (profiles, cfg) = (profiles.clone(), cfg.clone());
                     let link = link.clone();
                     let (resend, refs, ledger) = (resend.clone(), refs.clone(), ledger.clone());
-                    let ports = ports.clone();
+                    let (ports, mctx) = (ports.clone(), move_ctx.clone());
                     let changes = changes_sessions(&queued.command);
                     // An update waits for it (restarting would cut it off).
                     let guard = changes.then(|| updates.command());
                     running.spawn(async move {
                         let _guard = guard;
-                        execute(&cfg, &profiles, &link, queued, &refs, &ledger, &ports).await;
+                        execute(
+                            &cfg, &profiles, &link, queued, &refs, &ledger, &ports, &mctx,
+                        )
+                        .await;
                         // Report the change now instead of on the next tick (a new session's
                         // answer already lists it, but its state comes from the reports).
                         if changes {
@@ -1566,6 +1619,7 @@ async fn transcript_for_files(cli: &ClaudeCli, session_id: &str) -> Option<PathB
     path
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     cfg: &AgentConfig,
     profiles: &Arc<ProfileSet>,
@@ -1574,6 +1628,7 @@ async fn execute(
     refs: &ClientRefs,
     ledger: &Ledger,
     ports: &PortWatch,
+    move_ctx: &Arc<super::moves::MoveCtx>,
 ) {
     // A dispatch or reply runs once even when handed out again after a restart, or to a second
     // agent process on this home; a finished one is answered again as before.
@@ -1591,7 +1646,7 @@ async fn execute(
         Claim::Run
     };
     let result = match claim {
-        Claim::Run => run_command(cfg, profiles, link, &queued, refs, ports).await,
+        Claim::Run => run_command(cfg, profiles, link, &queued, refs, ports, move_ctx).await,
         Claim::Done(result) => {
             tracing::info!(command = %queued.id, "command already ran: sending its answer again");
             // After a restart the refs are gone: put this start's back on its session.
@@ -1674,6 +1729,7 @@ async fn run_command(
     queued: &QueuedCommand,
     refs: &ClientRefs,
     ports: &PortWatch,
+    move_ctx: &Arc<super::moves::MoveCtx>,
 ) -> CommandResult {
     let started = Instant::now();
     // A view may name a resumed session by another of its ids: act on the one reported.
@@ -1715,6 +1771,11 @@ async fn run_command(
             };
             fetch_upload(cfg, profiles, link, session_id, &up).await
         }
+        command @ (Command::MoveStart { .. }
+        | Command::MoveUnpack { .. }
+        | Command::MoveGo { .. }
+        | Command::MoveFinish { .. }
+        | Command::MoveAbort { .. }) => run_move(profiles, move_ctx, command).await,
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask.
         command @ (Command::Transcript { .. }
@@ -1824,11 +1885,6 @@ async fn open_attach(
     })
 }
 
-/// How many times a fetch that made no progress is tried before giving up.
-const FETCH_TRIES: u32 = 5;
-/// One fetch request's limit; a cut one picks up where it was (a proxy may cut much sooner).
-const FETCH_TIMEOUT: Duration = Duration::from_secs(600);
-
 /// An upload to fetch ([`Command::FetchUpload`]).
 struct Upload<'a> {
     id: &'a str,
@@ -1881,60 +1937,7 @@ async fn fetch_upload(
         super::uploads::Incoming::begin(&folder, size, SystemTime::now())
     })
     .await??;
-    let path = format!("/fleet/v1/uploads/{}/content", up.id);
-    let mut failures = 0;
-    while incoming.written() < up.size {
-        let from = incoming.written();
-        let mut req = link
-            .request(reqwest::Method::GET, &path)
-            .timeout(FETCH_TIMEOUT);
-        if from > 0 {
-            req = req.header("range", format!("bytes={from}-"));
-        }
-        let got: anyhow::Result<()> = async {
-            let mut resp = req.send().await?;
-            let want = if from > 0 {
-                reqwest::StatusCode::PARTIAL_CONTENT
-            } else {
-                reqwest::StatusCode::OK
-            };
-            if resp.status() != want {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                let err = anyhow!("the server answered {status}: {}", text.trim());
-                // Its answer is final unless it says to come back.
-                return Err(if status.is_server_error() || status.as_u16() == 429 {
-                    err
-                } else {
-                    err.context(FinalFetchError)
-                });
-            }
-            while let Some(chunk) = resp.chunk().await? {
-                incoming.write(&chunk)?;
-            }
-            Ok(())
-        }
-        .await;
-        match got {
-            Ok(()) => {}
-            Err(e) if e.downcast_ref::<FinalFetchError>().is_some() => return Err(e),
-            Err(e) => {
-                failures = if incoming.written() > from {
-                    1
-                } else {
-                    failures + 1
-                };
-                if failures >= FETCH_TRIES {
-                    return Err(e.context("fetching the upload kept failing"));
-                }
-                tracing::debug!(
-                    "upload fetch cut at {} bytes ({e:#}); picking up",
-                    incoming.written()
-                );
-                tokio::time::sleep(Duration::from_millis(500) * failures).await;
-            }
-        }
-    }
+    super::moves::transfer::fetch_content(link, up.id, up.size, &mut incoming).await?;
     let (name, sha) = (up.name.to_owned(), up.sha256.to_owned());
     let rel = tokio::task::spawn_blocking(move || incoming.finish(&name, &sha)).await??;
     Ok(CommandResult {
@@ -1945,14 +1948,75 @@ async fn fetch_upload(
     })
 }
 
-/// The server refused a fetch for good (gone, not this machine's).
-#[derive(Debug)]
-struct FinalFetchError;
-
-impl std::fmt::Display for FinalFetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the server refused the fetch")
-    }
+/// Start (or report again) a move's step: each command only starts its driver, whose progress
+/// goes out in the reports; a command for a step done already answers ok again.
+async fn run_move(
+    profiles: &ProfileSet,
+    ctx: &Arc<super::moves::MoveCtx>,
+    command: &Command,
+) -> anyhow::Result<CommandResult> {
+    use super::moves::{source, target};
+    let session = match command {
+        Command::MoveStart {
+            move_id,
+            session_id,
+            to,
+            force,
+        } => {
+            let p = profiles.route(session_id).await?;
+            let cmd = source::StartCmd {
+                move_id: move_id.clone(),
+                session_id: session_id.clone(),
+                to: to.clone(),
+                force: *force,
+            };
+            source::start(ctx, &p.id, cmd)?;
+            Some(session_id.clone())
+        }
+        Command::MoveUnpack {
+            move_id,
+            session_id,
+            from,
+            pack,
+            name,
+            model,
+            profile,
+            repo,
+            clone,
+        } => {
+            let cmd = target::UnpackCmd {
+                move_id: move_id.clone(),
+                session_id: session_id.clone(),
+                from: from.clone(),
+                pack: pack.clone(),
+                name: name.clone(),
+                model: model.clone(),
+                profile: profile.clone(),
+                repo: repo.clone(),
+                clone: clone.clone(),
+            };
+            target::unpack(ctx, cmd)?;
+            Some(session_id.clone())
+        }
+        Command::MoveGo { move_id } => {
+            target::go(ctx, move_id)?;
+            None
+        }
+        Command::MoveFinish { move_id } => {
+            source::finish(ctx, move_id)?;
+            None
+        }
+        Command::MoveAbort { move_id } => {
+            super::moves::abort(ctx, move_id)?;
+            None
+        }
+        _ => bail!("not a move command"),
+    };
+    Ok(CommandResult {
+        ok: true,
+        session_id: session,
+        ..Default::default()
+    })
 }
 
 /// The profile a dispatch starts in: the one it names, else the default.
@@ -2395,7 +2459,7 @@ async fn handle(
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
-        | Command::MoveAbort { .. } => Ok(CommandResult::err("not implemented")),
+        | Command::MoveAbort { .. } => bail!("moves are run in run_command"),
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
@@ -2765,6 +2829,18 @@ esac
         };
         let ledger = Ledger::new(dir.path());
         let profiles = Arc::new(ProfileSet::new(&cfg, &cli, dir.path()).unwrap());
+        let moves = Arc::new(super::super::moves::Moves::load(
+            dir.path(),
+            Arc::new(super::super::update::Shared::default()),
+        ));
+        let mctx = Arc::new(move_ctx(
+            &cfg,
+            &profiles,
+            &link,
+            &moves,
+            &Arc::new(Notify::new()),
+            dir.path(),
+        ));
         execute(
             &cfg,
             &profiles,
@@ -2773,6 +2849,7 @@ esac
             &ClientRefs::default(),
             &ledger,
             &PortWatch::default(),
+            &mctx,
         )
         .await;
         assert_eq!(posts.load(Ordering::SeqCst), 3, "sent until taken");
@@ -3161,18 +3238,48 @@ esac
         }
 
         #[tokio::test]
-        async fn move_commands_are_not_implemented_yet() {
+        async fn move_commands_start_their_drivers_by_move_id() {
             let t = two();
-            let r = handle(
+            let dir = tempfile::tempdir().unwrap();
+            let moves = Arc::new(super::super::super::moves::Moves::load(
+                dir.path(),
+                Arc::new(super::super::super::update::Shared::default()),
+            ));
+            let link = Link::plain("http://127.0.0.1:9", "t");
+            let ctx = Arc::new(move_ctx(
                 &t.cfg,
                 &t.set,
-                &Command::MoveGo {
-                    move_id: "m0123456789abcdef".into(),
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!((r.ok, r.error.as_deref()), (false, Some("not implemented")));
+                &link,
+                &moves,
+                &Arc::new(Notify::new()),
+                dir.path(),
+            ));
+            let id = "m0123456789abcdef";
+            // A move this machine never heard of: nothing to start, finish or go on.
+            for cmd in [
+                Command::MoveGo { move_id: id.into() },
+                Command::MoveFinish { move_id: id.into() },
+            ] {
+                let e = run_move(&t.set, &ctx, &cmd).await.unwrap_err();
+                assert!(e.to_string().contains("no such move"), "{e}");
+            }
+            // A session not on this machine can't be moved from it.
+            let start = Command::MoveStart {
+                move_id: id.into(),
+                session_id: "cccc3333-0000-0000-0000-00000000000c".into(),
+                to: "mini-1".into(),
+                force: false,
+            };
+            assert!(run_move(&t.set, &ctx, &start).await.is_err());
+            // An abort is kept, so a late start is refused.
+            let abort = Command::MoveAbort { move_id: id.into() };
+            assert!(run_move(&t.set, &ctx, &abort).await.unwrap().ok);
+            assert_eq!(
+                moves.get(id).map(|m| m.step),
+                Some(crate::fleet::proto::MoveStep::Aborted)
+            );
+            // The command loop never runs them through `handle`.
+            assert!(handle(&t.cfg, &t.set, &abort).await.is_err());
         }
 
         #[tokio::test]

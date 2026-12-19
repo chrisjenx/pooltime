@@ -1091,6 +1091,13 @@ impl ClaudeCli {
     /// time, and a prompt queued while a respawn starts can be lost (seen with 2.1.346: the
     /// respawn rewrites the job's state over it). Once the service has the worker, a reply goes
     /// to it and waits while it loads, like any reply to a starting session, so it is let go.
+    /// `claude respawn <job>` for a session stopped by pooltime (a move's source after a
+    /// failure or an abort), as a rewind restarts one: whether it came back (or is still coming
+    /// back after a short wait).
+    pub(crate) async fn respawn_job(&self, job: &str) -> bool {
+        self.restart_after_rewind(job, None).await
+    }
+
     async fn restart_after_rewind(
         &self,
         job: &str,

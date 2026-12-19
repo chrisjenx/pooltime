@@ -4,8 +4,11 @@
 //!
 //! While a source's move of a session is unfinished the session is marked as moving
 //! ([`crate::fleet::claude::lock::set_moving`]): stops, removals and rewinds are refused, replies
-//! still go through. While any move here is unfinished, updates of the agent wait
-//! ([`super::update::Shared::hold_move`]).
+//! still go through until the move stops it. While any move here is unfinished, updates of the
+//! agent wait ([`super::update::Shared::hold_move`]).
+//!
+//! The drivers ([`source`], [`target`]) run each move's steps in the background, started by the
+//! server's commands ([`MoveCtx`]); progress goes out in the agent's report.
 
 pub mod conversation;
 pub mod crons;
@@ -13,19 +16,27 @@ pub mod git;
 pub mod ignored;
 pub mod pack;
 pub mod record;
+pub mod source;
+pub mod target;
+pub mod transfer;
 
-use std::collections::BTreeMap;
+#[cfg(test)]
+mod driver_tests;
+
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use tokio::sync::Notify;
 
 pub use record::AgentMove;
 
+pub use super::runner::Link;
 use super::update::{MoveGuard, Shared};
-use crate::fleet::claude::lock;
-use crate::fleet::proto::{MoveProgress, MoveSide};
+use crate::fleet::claude::{lock, ClaudeCli};
+use crate::fleet::proto::{MoveProgress, MoveSide, MoveStep};
 
 /// How long a finished move is kept (and reported) before it is forgotten.
 pub const KEEP_FINISHED: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -108,8 +119,13 @@ impl Moves {
         let hold = (!rec.finished()).then(|| self.updates.hold_move());
         let sid = rec.session_id.clone();
         held.insert(rec.id.clone(), Held { rec, _hold: hold });
-        match marked_peer(held, &sid) {
-            Some(peer) => lock::set_moving(&sid, &peer),
+        match marked(held, &sid) {
+            Some(r) => {
+                lock::set_moving(&sid, &r.peer);
+                if !matches!(r.step, MoveStep::Requested | MoveStep::WindingDown) {
+                    lock::set_move_stopped(&sid);
+                }
+            }
             None => lock::clear_moving(&sid),
         }
     }
@@ -120,7 +136,16 @@ impl Moves {
 
     /// The machine `session_id` is being moved to from here, while it is.
     pub fn moving(&self, session_id: &str) -> Option<String> {
-        marked_peer(&self.lock(), session_id)
+        marked(&self.lock(), session_id).map(|r| r.peer.clone())
+    }
+
+    /// Every unfinished move held (an agent's start carries them on).
+    pub fn unfinished(&self) -> Vec<AgentMove> {
+        self.lock()
+            .values()
+            .filter(|h| !h.rec.finished())
+            .map(|h| h.rec.clone())
+            .collect()
     }
 
     /// Every move held, for the report (by move id, so an unchanged set reads the same).
@@ -145,18 +170,221 @@ impl Moves {
     }
 }
 
-/// Where an unfinished source move of `session_id` takes it.
-fn marked_peer(held: &BTreeMap<String, Held>, session_id: &str) -> Option<String> {
+/// A profile a move acts in.
+#[derive(Clone, Debug)]
+pub struct MoveProfile {
+    pub id: String,
+    /// Its Claude Code folder.
+    pub dir: PathBuf,
+    pub cli: ClaudeCli,
+}
+
+/// How long the drivers wait, and how often they look.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// The longest a session may take to wind down before the move fails.
+    pub wind_down: Duration,
+    /// How often a winding-down session is looked at.
+    pub poll: Duration,
+    /// How long a resumed session's schedules may take to come back, each time.
+    pub verify: Duration,
+    /// How often they are looked for.
+    pub verify_poll: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            wind_down: Duration::from_secs(10 * 60),
+            poll: Duration::from_secs(5),
+            verify: Duration::from_secs(90),
+            verify_poll: Duration::from_secs(3),
+        }
+    }
+}
+
+/// The configured repos (name to folder), read when a target needs one.
+pub type RepoList = Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
+
+/// What the move drivers work with.
+pub struct MoveCtx {
+    pub moves: Arc<Moves>,
+    pub link: Link,
+    /// This machine's name in the fleet.
+    pub machine: String,
+    /// The agent's folder (records, packs while they are in use).
+    pub state_dir: PathBuf,
+    /// The home folder (for profiles' `.claude.json`).
+    pub home: PathBuf,
+    /// Where a repo the target lacks is cloned.
+    pub clone_root: PathBuf,
+    pub repos: RepoList,
+    /// The profiles served here, the default one first.
+    pub profiles: Vec<MoveProfile>,
+    /// Makes the agent report now.
+    pub nudge: Arc<Notify>,
+    pub timing: Timing,
+    /// The driver running for each move, by move id.
+    active: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+}
+
+impl MoveCtx {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        moves: Arc<Moves>,
+        link: Link,
+        machine: String,
+        state_dir: PathBuf,
+        home: PathBuf,
+        clone_root: PathBuf,
+        repos: RepoList,
+        profiles: Vec<MoveProfile>,
+        nudge: Arc<Notify>,
+    ) -> MoveCtx {
+        MoveCtx {
+            moves,
+            link,
+            machine,
+            state_dir,
+            home,
+            clone_root,
+            repos,
+            profiles,
+            nudge,
+            timing: Timing::default(),
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The profile `id` (the default one for `None`).
+    pub fn profile(&self, id: Option<&str>) -> Result<&MoveProfile> {
+        match id {
+            Some(id) => self
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .with_context(|| format!("profile {id} isn't served on {}", self.machine)),
+            None => self.profiles.first().context("no profile is served here"),
+        }
+    }
+
+    /// Keep `rec` (stamped now) and report it at once.
+    pub fn save(&self, rec: &mut AgentMove) -> Result<()> {
+        rec.updated_at = SystemTime::now();
+        let saved = self.moves.put(rec);
+        self.nudge.notify_one();
+        saved.context("saving the move's record")
+    }
+
+    /// Report again what this agent holds (a command it has done already came again).
+    pub fn report_again(&self) {
+        self.nudge.notify_one();
+    }
+
+    /// The move's files in the agent's folder: `<state>/moves/<id>.<ext>`.
+    pub fn file(&self, id: &str, ext: &str) -> PathBuf {
+        self.state_dir.join(DIR).join(format!("{id}.{ext}"))
+    }
+
+    /// Whether a driver of move `id` is running.
+    pub fn driving(&self, id: &str) -> bool {
+        self.active_lock().get(id).is_some_and(|h| !h.is_finished())
+    }
+
+    /// Run `driver` for move `id` in the background, unless one is running for it already.
+    pub fn spawn<F>(&self, id: &str, driver: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut active = self.active_lock();
+        active.retain(|_, h| !h.is_finished());
+        if active.contains_key(id) {
+            return;
+        }
+        active.insert(id.to_owned(), tokio::spawn(driver).abort_handle());
+    }
+
+    /// Stop move `id`'s running driver, if any, and run `driver` instead.
+    pub fn replace<F>(&self, id: &str, driver: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut active = self.active_lock();
+        if let Some(old) = active.remove(id) {
+            old.abort();
+        }
+        active.insert(id.to_owned(), tokio::spawn(driver).abort_handle());
+    }
+
+    fn active_lock(&self) -> MutexGuard<'_, HashMap<String, tokio::task::AbortHandle>> {
+        self.active.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Carry on the unfinished moves after the agent started: the source's own steps and cleanups,
+/// a target's resume and aborts. A target cut off while unpacking can't carry on (the command
+/// with the pack's details is gone): it undoes what it made and fails, so the server aborts the
+/// move and the source runs the session again.
+pub fn resume(ctx: &Arc<MoveCtx>) {
+    for rec in ctx.moves.unfinished() {
+        match (rec.side, rec.step) {
+            (MoveSide::Source, MoveStep::CleaningUp) => source::finish(ctx, &rec.id).map(drop),
+            (MoveSide::Source | MoveSide::Target, MoveStep::Aborting) => {
+                abort(ctx, &rec.id).map(drop)
+            }
+            (MoveSide::Source, s) if source::before_upload(s) => source::carry_on(ctx, &rec.id),
+            (MoveSide::Target, MoveStep::Resuming) => target::go(ctx, &rec.id).map(drop),
+            (MoveSide::Target, s) if target::unpacking(s) => target::cut_off(ctx, &rec.id),
+            _ => Ok(()),
+        }
+        .unwrap_or_else(|e| tracing::warn!(move_id = %rec.id, "carrying a move on: {e:#}"));
+    }
+}
+
+/// `MoveAbort`: give the move up on whichever side this agent is. A move it never heard of is
+/// kept as aborted, so a late command for it is refused.
+pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    match ctx.moves.get(id) {
+        Some(r) if r.side == MoveSide::Source => source::abort(ctx, id),
+        Some(_) => target::abort(ctx, id),
+        None => {
+            let mut rec = AgentMove::new(id, "", MoveSide::Unknown, "");
+            rec.step = MoveStep::Aborted;
+            ctx.save(&mut rec)
+        }
+    }
+}
+
+/// `git -C dir args…`'s trimmed stdout, or an error with git's first line.
+pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = crate::fleet::git::command()
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .context("running git (is git installed?)")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            err.lines().next().unwrap_or("").trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The unfinished source move of `session_id`, while there is one.
+fn marked<'a>(held: &'a BTreeMap<String, Held>, session_id: &str) -> Option<&'a AgentMove> {
     held.values()
         .map(|h| &h.rec)
         .find(|r| r.side == MoveSide::Source && r.session_id == session_id && !r.finished())
-        .map(|r| r.peer.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::proto::MoveStep;
 
     fn source(id: &str, sid: &str, step: MoveStep) -> AgentMove {
         let mut m = AgentMove::new(id, sid, MoveSide::Source, "mini-1");

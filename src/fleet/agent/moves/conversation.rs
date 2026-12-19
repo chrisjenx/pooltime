@@ -117,8 +117,14 @@ pub fn files(config_dir: &Path, session_id: &str) -> Vec<(PathBuf, PathBuf)> {
 /// Put the conversation unpacked in `pack_dir` (the folder [`super::pack::read`] unpacked into:
 /// its `conversation/` folder) into `config_dir`: the transcript and its folder under
 /// `projects/<slug(new_cwd)>/`, the others at their names. Files are written 0600, atomically;
-/// an existing copy (from an earlier move away from here) is replaced.
-pub fn install(config_dir: &Path, session_id: &str, new_cwd: &Path, pack_dir: &Path) -> Result<()> {
+/// an existing copy (from an earlier move away from here) is replaced. Returns the files written,
+/// relative to `config_dir` (also those written before a failure).
+pub fn install(
+    config_dir: &Path,
+    session_id: &str,
+    new_cwd: &Path,
+    pack_dir: &Path,
+) -> Result<Vec<PathBuf>> {
     if !valid_job_id(session_id) {
         bail!("not a session id");
     }
@@ -148,16 +154,31 @@ pub fn install(config_dir: &Path, session_id: &str, new_cwd: &Path, pack_dir: &P
     if !found {
         bail!("the pack has no transcript");
     }
-    for (rel, dest) in plan {
-        let to = config_dir.join(&dest);
-        if let Some(parent) = to.parent() {
-            create_dirs(parent)?;
+    let mut written = Vec::new();
+    let res = (|| -> Result<()> {
+        for (rel, dest) in plan {
+            let to = config_dir.join(&dest);
+            if let Some(parent) = to.parent() {
+                create_dirs(parent)?;
+            }
+            let bytes =
+                std::fs::read(conv.join(&rel)).context("reading the unpacked conversation")?;
+            crate::fsutil::atomic_write(&to, &bytes, 0o600)
+                .with_context(|| format!("writing {}", dest.display()))?;
+            written.push(dest);
         }
-        let bytes = std::fs::read(conv.join(&rel)).context("reading the unpacked conversation")?;
-        crate::fsutil::atomic_write(&to, &bytes, 0o600)
-            .with_context(|| format!("writing {}", dest.display()))?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => Ok(written),
+        Err(e) => {
+            // Nothing half-installed stays behind.
+            for d in &written {
+                let _ = std::fs::remove_file(config_dir.join(d));
+            }
+            Err(e)
+        }
     }
-    Ok(())
 }
 
 /// The transcript's rows, parsed (unreadable lines skipped).
@@ -515,8 +536,14 @@ mod tests {
         }
         let target = tmp.path().join("target-cfg");
         let new_cwd = Path::new("/Users/me/code/demo/.claude/worktrees/moved");
-        install(&target, SID, new_cwd, &pack).unwrap();
+        let written = install(&target, SID, new_cwd, &pack).unwrap();
         let dir = target.join("projects").join(slug(new_cwd));
+        assert_eq!(written.len(), 5);
+        assert!(written.contains(
+            &Path::new("projects")
+                .join(slug(new_cwd))
+                .join(format!("{SID}.jsonl"))
+        ));
         assert_eq!(
             std::fs::read_to_string(dir.join(format!("{SID}.jsonl"))).unwrap(),
             "{\"a\":1}\n"
