@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.23.1](https://github.com/chrisjenx/pooltime/compare/v1.23.0...v1.23.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **view:** Ctrl+V in a session on another machine pastes your clipboard image ([#162](https://github.com/chrisjenx/pooltime/issues/162)) ([560bf35](https://github.com/chrisjenx/pooltime/commit/560bf35b8ca1317fcbe65c2bbab602b6f7fa42c3))
+
 ## [1.23.0](https://github.com/chrisjenx/pooltime/compare/v1.22.1...v1.23.0) (2026-12-19)
 
 
