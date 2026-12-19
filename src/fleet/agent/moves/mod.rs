@@ -7,7 +7,11 @@
 //! still go through. While any move here is unfinished, updates of the agent wait
 //! ([`super::update::Shared::hold_move`]).
 
+pub mod conversation;
+pub mod crons;
 pub mod git;
+pub mod ignored;
+pub mod pack;
 pub mod record;
 
 use std::collections::BTreeMap;

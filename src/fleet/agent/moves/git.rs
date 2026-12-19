@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use super::record::valid_id;
 use crate::fleet::claude::jobfiles::valid_job_id;
@@ -18,9 +19,11 @@ use crate::fleet::claude::rewind::{snapshot_ref, utc_stamp};
 use crate::fleet::proto::valid_github_project;
 
 /// What the source's checkout holds for a moved session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeState {
-    /// The checkout's top folder (on the source).
+    /// The checkout's top folder (on the source). Not serialized: it means nothing on the target
+    /// (and names the source's home folder), so it reads back empty.
+    #[serde(skip)]
     pub top: PathBuf,
     /// The session's folder, relative to `top`.
     pub rel_cwd: PathBuf,

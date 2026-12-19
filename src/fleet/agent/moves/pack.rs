@@ -1,0 +1,527 @@
+//! The pack: one `tar` archive, zstd-compressed (level 3), carrying a moved session from the
+//! source to the target. Entries: `manifest.json` ([`Manifest`]), `code.bundle` (see
+//! [`super::git::bundle`]), `ignored/<path in the checkout>` (see [`super::ignored`]) and
+//! `conversation/<name>` (see [`super::conversation::files`]). Every file is 0600, the pack too.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use super::crons::DurableTask;
+use super::git::CodeState;
+use crate::fleet::claude::activity::LiveCron;
+use crate::fleet::proto::Skipped;
+
+/// The biggest pack sent.
+pub const PACK_MAX: u64 = 200 << 20;
+/// The manifest version this agent writes; it reads no newer one.
+pub const VERSION: u32 = 1;
+const ZSTD_LEVEL: i32 = 3;
+
+/// What the pack holds, and what the target needs to put the session back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub move_id: String,
+    pub session_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub from_machine: String,
+    /// The session's folder on the source.
+    pub old_cwd: PathBuf,
+    /// The checkout's state; `None` for a session outside git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeState>,
+    /// The ignored files carried, relative to the checkout.
+    #[serde(default)]
+    pub ignored: Vec<PathBuf>,
+    #[serde(default)]
+    pub skipped: Vec<Skipped>,
+    /// The conversation files' names in the pack (under `conversation/`).
+    #[serde(default)]
+    pub conversation: Vec<PathBuf>,
+    #[serde(default)]
+    pub durable_crons: Vec<DurableTask>,
+    /// The session-only crons live at the stop (the transcript brings them back by itself;
+    /// kept to check they were).
+    #[serde(default)]
+    pub session_crons: Vec<LiveCron>,
+    #[serde(default)]
+    pub in_flight: Vec<InFlightCmd>,
+    /// The session's own note for whoever picks it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
+}
+
+/// A command the session left running at the stop: a hint for the resume note.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InFlightCmd {
+    /// `bash`, `monitor` or `mcp`.
+    pub kind: String,
+    pub what: String,
+}
+
+/// Exactly `left` bytes of a file, an error when it ends before (a file shrinking while it is
+/// packed would otherwise break the archive).
+struct Exact<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Exact<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        let max = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "a file shrank while it was packed",
+            ));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+type Tar = tar::Builder<zstd::Encoder<'static, File>>;
+
+fn header(len: u64, mtime: u64) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Regular);
+    h.set_size(len);
+    h.set_mode(0o600);
+    h.set_mtime(mtime);
+    h
+}
+
+/// Add the file at `from` as `name`; `Ok(None)` when it is gone.
+fn add_file(tar: &mut Tar, from: &Path, name: &Path) -> Result<Option<u64>> {
+    let f = match File::open(from) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("opening a file to pack"),
+    };
+    let meta = f.metadata().context("reading a file to pack")?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let mut h = header(meta.len(), mtime);
+    tar.append_data(
+        &mut h,
+        name,
+        Exact {
+            inner: f,
+            left: meta.len(),
+        },
+    )
+    .context("packing a file")?;
+    Ok(Some(meta.len()))
+}
+
+/// What part of the pack a conversation file belongs to, for the over-the-cap message.
+fn conversation_part(name: &Path) -> &'static str {
+    let mut c = name.components().map(|c| c.as_os_str().to_string_lossy());
+    match (c.next().as_deref(), c.next(), c.next()) {
+        (Some("projects"), Some(_), None) => "transcript",
+        (Some("projects"), _, _) => "subagents and tool results",
+        (Some("file-history"), _, _) => "file history",
+        _ => "tasks",
+    }
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20))
+}
+
+/// Write the pack to `out` (0600, replacing it): the manifest, `bundle` (when there is one),
+/// `manifest.ignored` read from the checkout `top`, and the conversation files `conv` (where
+/// they are, their name). A file gone since it was chosen is left out. The pack's size is
+/// returned; one over [`PACK_MAX`] is deleted and the error names its three biggest parts.
+pub fn write(
+    manifest: &Manifest,
+    bundle: Option<&Path>,
+    top: Option<&Path>,
+    conv: &[(PathBuf, PathBuf)],
+    out: &Path,
+) -> Result<u64> {
+    write_capped(manifest, bundle, top, conv, out, PACK_MAX)
+}
+
+fn write_capped(
+    manifest: &Manifest,
+    bundle: Option<&Path>,
+    top: Option<&Path>,
+    conv: &[(PathBuf, PathBuf)],
+    out: &Path,
+    cap: u64,
+) -> Result<u64> {
+    let mut parts: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let res = (|| -> Result<u64> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(out)
+            .context("creating the pack")?;
+        crate::fsutil::ensure_mode(out, 0o600).context("creating the pack")?;
+        let enc = zstd::Encoder::new(file, ZSTD_LEVEL).context("starting zstd")?;
+        let mut tar = tar::Builder::new(enc);
+
+        let json = serde_json::to_vec_pretty(manifest)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut h = header(json.len() as u64, now);
+        tar.append_data(&mut h, "manifest.json", json.as_slice())
+            .context("packing the manifest")?;
+
+        if let Some(b) = bundle {
+            let n = add_file(&mut tar, b, Path::new("code.bundle"))?
+                .context("the code bundle is missing")?;
+            *parts.entry("code bundle").or_default() += n;
+        }
+        if !manifest.ignored.is_empty() {
+            let top = top.context("ignored files without a checkout")?;
+            for rel in &manifest.ignored {
+                if !clean_rel(rel) {
+                    bail!("an ignored file's path is not inside the checkout");
+                }
+                let n = add_file(&mut tar, &top.join(rel), &Path::new("ignored").join(rel))?;
+                *parts.entry("ignored files").or_default() += n.unwrap_or(0);
+            }
+        }
+        for (from, name) in conv {
+            if !clean_rel(name) {
+                bail!("a conversation file's name is not relative");
+            }
+            let n = add_file(&mut tar, from, &Path::new("conversation").join(name))?;
+            *parts.entry(conversation_part(name)).or_default() += n.unwrap_or(0);
+        }
+
+        let enc = tar.into_inner().context("finishing the pack")?;
+        let mut file = enc.finish().context("finishing the pack")?;
+        file.flush()?;
+        file.sync_all().context("finishing the pack")?;
+        let size = file.metadata()?.len();
+        if size > cap {
+            let mut big: Vec<(&str, u64)> = parts.iter().map(|(k, v)| (*k, *v)).collect();
+            big.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
+            let list: Vec<String> = big
+                .iter()
+                .take(3)
+                .map(|(k, v)| format!("{k} {}", mib(*v)))
+                .collect();
+            bail!(
+                "the pack is {}, over the {} limit; biggest parts (before compression): {}",
+                mib(size),
+                mib(cap),
+                list.join(", ")
+            );
+        }
+        Ok(size)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    res
+}
+
+/// Relative, with only plain components (no `..`, no root).
+fn clean_rel(p: &Path) -> bool {
+    !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// An entry's place: `manifest.json`, `code.bundle`, or under `ignored/` / `conversation/`.
+fn allowed(p: &Path) -> bool {
+    if !clean_rel(p) {
+        return false;
+    }
+    let mut c = p.components();
+    matches!(
+        (c.next().and_then(|c| c.as_os_str().to_str()), c.next()),
+        (Some("manifest.json" | "code.bundle"), None) | (Some("ignored" | "conversation"), Some(_))
+    )
+}
+
+/// Create `dir` and its missing parents 0700.
+fn create_dirs(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+/// Unpack `pack` into the folder `into` (files 0600) and return its manifest. An entry that is
+/// not a plain file at one of the pack's places (an absolute path, `..`, a link) is refused, as
+/// is a manifest of a newer version or naming paths outside the pack's places.
+pub fn read(pack: &Path, into: &Path) -> Result<Manifest> {
+    let file = File::open(pack).context("opening the pack")?;
+    let dec = zstd::Decoder::new(file).context("reading the pack")?;
+    let mut ar = tar::Archive::new(dec);
+    create_dirs(into).context("creating the unpack folder")?;
+    for entry in ar.entries().context("reading the pack")? {
+        let mut entry = entry.context("reading the pack")?;
+        let path = entry.path().context("reading the pack")?.into_owned();
+        let kind = entry.header().entry_type();
+        if kind.is_dir() && clean_rel(&path) {
+            continue;
+        }
+        if !allowed(&path) {
+            bail!("the pack has an entry outside its folders");
+        }
+        if !kind.is_file() {
+            bail!("the pack has an entry that is not a plain file");
+        }
+        let to = into.join(&path);
+        if let Some(parent) = to.parent() {
+            create_dirs(parent).context("unpacking")?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&to)
+            .context("unpacking")?;
+        io::copy(&mut entry, &mut f).context("unpacking")?;
+    }
+    let bytes = std::fs::read(into.join("manifest.json")).context("the pack has no manifest")?;
+    let m: Manifest = serde_json::from_slice(&bytes).context("reading the pack's manifest")?;
+    if m.version > VERSION {
+        bail!(
+            "the pack is version {}, newer than this pooltime reads ({VERSION})",
+            m.version
+        );
+    }
+    if !m
+        .ignored
+        .iter()
+        .chain(&m.conversation)
+        .all(|p| clean_rel(p))
+    {
+        bail!("the pack's manifest names a path outside the pack");
+    }
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SID: &str = "8e1b4946-9a00-4707-9744-fc42659b67c7";
+
+    fn put(p: &Path, body: &[u8]) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    fn manifest() -> Manifest {
+        Manifest {
+            version: VERSION,
+            move_id: "mv-1".into(),
+            session_id: SID.into(),
+            name: "fix-login".into(),
+            model: Some("opus".into()),
+            from_machine: "laptop".into(),
+            old_cwd: "/Users/me/git/demo/.claude/worktrees/w".into(),
+            code: Some(CodeState {
+                top: PathBuf::new(),
+                rel_cwd: "sub".into(),
+                branch: Some("worktree-w".into()),
+                head: "a".repeat(40),
+                upstream: None,
+                remote_url: Some("https://example.lan/me/demo.git".into()),
+                github: None,
+                wip: Some("b".repeat(40)),
+                wip_ref: Some(format!("refs/pooltime/moving/{SID}/mv-1")),
+                other_unpushed: vec!["stacked".into()],
+            }),
+            ignored: vec![".env".into(), "docs/plans/p.md".into()],
+            skipped: vec![Skipped {
+                path: "weird-out/big.bin".into(),
+                bytes: 6 << 20,
+                why: "over 5 MiB".into(),
+            }],
+            conversation: vec![format!("projects/{SID}.jsonl").into()],
+            durable_crons: vec![serde_json::from_value(json!({
+                "id": "8a662eff", "cron": "*/2 * * * *", "prompt": "TOCK",
+                "createdBySessionId": SID, "createdUnderSignIn": "none"
+            }))
+            .unwrap()],
+            session_crons: vec![LiveCron {
+                id: Some("8570e969".into()),
+                cron: "* * * * *".into(),
+                prompt: "check".into(),
+                recurring: true,
+                durable: false,
+            }],
+            in_flight: vec![InFlightCmd {
+                kind: "bash".into(),
+                what: "npm run dev".into(),
+            }],
+            handover: Some("halfway through the login fix".into()),
+        }
+    }
+
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn pack_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("top");
+        put(&top.join(".env"), b"KEY=placeholder\n");
+        put(&top.join("docs/plans/p.md"), b"# plan\n");
+        let bundle = tmp.path().join("code.bundle");
+        put(&bundle, b"bundle bytes");
+        let transcript = tmp.path().join("t.jsonl");
+        put(&transcript, b"{\"a\":1}\n");
+        let conv = vec![(
+            transcript.clone(),
+            PathBuf::from(format!("projects/{SID}.jsonl")),
+        )];
+        let out = tmp.path().join("pack.tar.zst");
+        let m = manifest();
+        let size = write(&m, Some(&bundle), Some(&top), &conv, &out).unwrap();
+        assert_eq!(size, std::fs::metadata(&out).unwrap().len());
+        assert_eq!(mode(&out), 0o600);
+
+        let into = tmp.path().join("unpacked");
+        let got = read(&out, &into).unwrap();
+        assert_eq!(got, m);
+        assert_eq!(got.code.as_ref().unwrap().top, PathBuf::new());
+        assert_eq!(
+            std::fs::read(into.join("code.bundle")).unwrap(),
+            b"bundle bytes"
+        );
+        assert_eq!(
+            std::fs::read(into.join("ignored/.env")).unwrap(),
+            b"KEY=placeholder\n"
+        );
+        assert_eq!(
+            std::fs::read(into.join("ignored/docs/plans/p.md")).unwrap(),
+            b"# plan\n"
+        );
+        let t = into.join(format!("conversation/projects/{SID}.jsonl"));
+        assert_eq!(std::fs::read(&t).unwrap(), b"{\"a\":1}\n");
+        assert_eq!(mode(&t), 0o600);
+
+        // The source's checkout folder is not in the manifest.
+        let json = std::fs::read_to_string(into.join("manifest.json")).unwrap();
+        assert!(!json.contains(top.to_str().unwrap()));
+    }
+
+    /// A pack with one entry named `name` (written raw, past tar's own checks).
+    fn raw_pack(out: &Path, name: &[u8], kind: tar::EntryType) {
+        let enc = zstd::Encoder::new(File::create(out).unwrap(), 3).unwrap();
+        let mut b = tar::Builder::new(enc);
+        let mut h = tar::Header::new_old();
+        h.as_old_mut().name[..name.len()].copy_from_slice(name);
+        h.set_entry_type(kind);
+        h.set_size(1);
+        h.set_mode(0o600);
+        h.set_cksum();
+        b.append(&h, &b"x"[..]).unwrap();
+        b.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn pack_rejects_path_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("p.tar.zst");
+        let into = tmp.path().join("in");
+        for name in [
+            &b"../evil"[..],
+            b"ignored/../../evil",
+            b"/tmp/evil",
+            b"other/x",
+        ] {
+            raw_pack(&out, name, tar::EntryType::Regular);
+            assert!(
+                read(&out, &into).is_err(),
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
+        assert!(!tmp.path().join("evil").exists());
+        raw_pack(&out, b"ignored/link", tar::EntryType::Symlink);
+        assert!(read(&out, &into).is_err());
+
+        // A manifest naming a path outside.
+        let mut m = manifest();
+        m.ignored = vec!["../x".into()];
+        assert!(write(&m, None, Some(tmp.path()), &[], &out).is_err());
+        let json = serde_json::to_vec(&m).unwrap();
+        let enc = zstd::Encoder::new(File::create(&out).unwrap(), 3).unwrap();
+        let mut b = tar::Builder::new(enc);
+        let mut h = header(json.len() as u64, 0);
+        b.append_data(&mut h, "manifest.json", json.as_slice())
+            .unwrap();
+        b.into_inner().unwrap().finish().unwrap();
+        assert!(read(&out, &tmp.path().join("in2")).is_err());
+    }
+
+    #[test]
+    fn pack_over_cap_names_biggest_parts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("top");
+        // Incompressible bytes.
+        let noise = |n: usize, seed: u64| {
+            let mut x = seed;
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect::<Vec<u8>>()
+        };
+        put(&top.join("data.bin"), &noise(300_000, 1));
+        let bundle = tmp.path().join("b");
+        put(&bundle, &noise(200_000, 2));
+        let fh = tmp.path().join("fh");
+        put(&fh, &noise(100_000, 3));
+        let t = tmp.path().join("t");
+        put(&t, &noise(10_000, 4));
+        let conv = vec![
+            (fh, PathBuf::from(format!("file-history/{SID}/x@v1"))),
+            (t, PathBuf::from(format!("projects/{SID}.jsonl"))),
+        ];
+        let mut m = manifest();
+        m.ignored = vec!["data.bin".into()];
+        let out = tmp.path().join("p.tar.zst");
+        let err = write_capped(&m, Some(&bundle), Some(&top), &conv, &out, 400_000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("over the"), "{err}");
+        let at = |s: &str| err.find(s).unwrap_or_else(|| panic!("{s} in {err}"));
+        assert!(at("ignored files") < at("code bundle"));
+        assert!(at("code bundle") < at("file history"));
+        assert!(!err.contains("transcript"), "only three: {err}");
+        assert!(!err.contains("data.bin"), "no file names: {err}");
+        assert!(!out.exists(), "an over-cap pack is deleted");
+        assert!(write_capped(&m, Some(&bundle), Some(&top), &conv, &out, 1 << 30).is_ok());
+    }
+}

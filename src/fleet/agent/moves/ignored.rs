@@ -1,0 +1,510 @@
+//! Which of a checkout's git-ignored files go with a moved session (the code itself goes as
+//! git objects, see [`super::git`]).
+//!
+//! Every ignored file is considered, then, in order:
+//! 1. the checkout's `.pooltime/move` file: a file matching a `+pattern` line is always carried,
+//!    one matching a `-pattern` line never (the last matching line wins);
+//! 2. files in a build or dependency folder ([`SKIP_DIRS`], [`BUILD_DIR_NAMES`]) at any depth,
+//!    `.DS_Store` and `*.log` are left (not listed as skipped: they are rebuilt or noise);
+//! 3. files the session wrote are always carried, whatever their size;
+//! 4. `.env*` and `*.local*` files are always carried;
+//! 5. the rest: each at most [`FILE_MAX`], smallest first until [`TOTAL_MAX`] in all (the
+//!    always-carried ones count towards it); the others are listed as skipped.
+//!
+//! The always-carried ones stop at the pack's cap ([`PACK_MAX`]). No file name is ever logged.
+//!
+//! `.pooltime/move` uses a subset of gitignore's pattern syntax, one pattern per line after its
+//! `+` or `-`: blank lines and `#` comments are ignored, and so are lines with neither prefix.
+//! - `*` matches any run of characters but `/`, `?` any one character but `/`;
+//! - `**` as a whole segment matches any number of folders (`**/x`, `x/**`, `a/**/b`);
+//! - a trailing `/` matches folders only (and so everything in them);
+//! - a pattern with a `/` at its start or in its middle is anchored at the checkout's top (a
+//!   leading `/` is dropped); one without matches a file or folder of that name at any depth;
+//! - a pattern matching a folder matches everything in it.
+//!
+//! No `!` negation, character classes or escapes.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use super::pack::PACK_MAX;
+use crate::fleet::agent::cleanup::BUILD_DIR_NAMES;
+use crate::fleet::proto::Skipped;
+
+/// Build output and dependency folders: never carried.
+pub const SKIP_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "build",
+    "dist",
+    "out",
+    ".gradle",
+    ".kotlin",
+    "DerivedData",
+    "Pods",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".build",
+    ".swiftpm",
+    ".idea",
+];
+
+/// The largest ignored file carried (unless always carried).
+pub const FILE_MAX: u64 = 5 << 20;
+/// The most ignored bytes carried in all.
+pub const TOTAL_MAX: u64 = 50 << 20;
+/// At most this many skipped files are listed (the biggest).
+const SKIPPED_MAX: usize = 50;
+
+/// The ignored files to carry, relative to the checkout, and those left out.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub files: Vec<PathBuf>,
+    /// Biggest first, at most 50.
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    Carry,
+    Leave,
+}
+
+struct Pattern {
+    rule: Rule,
+    /// Segments; `**` stands for any number of them.
+    segs: Vec<String>,
+    anchored: bool,
+    dir_only: bool,
+}
+
+/// The `.pooltime/move` rules.
+#[derive(Default)]
+struct Rules(Vec<Pattern>);
+
+impl Rules {
+    fn load(top: &Path) -> Rules {
+        std::fs::read_to_string(top.join(".pooltime").join("move"))
+            .map(|s| Rules::parse(&s))
+            .unwrap_or_default()
+    }
+
+    fn parse(text: &str) -> Rules {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            let (rule, pat) = match line.as_bytes().first() {
+                Some(b'+') => (Rule::Carry, &line[1..]),
+                Some(b'-') => (Rule::Leave, &line[1..]),
+                _ => continue,
+            };
+            let pat = pat.trim();
+            let dir_only = pat.ends_with('/');
+            let pat = pat.trim_end_matches('/');
+            let anchored = pat.contains('/');
+            let segs: Vec<String> = pat
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if segs.is_empty() {
+                continue;
+            }
+            out.push(Pattern {
+                rule,
+                segs,
+                anchored,
+                dir_only,
+            });
+        }
+        Rules(out)
+    }
+
+    fn has_carry(&self) -> bool {
+        self.0.iter().any(|p| p.rule == Rule::Carry)
+    }
+
+    /// The last rule matching `rel` (a folder when `is_dir`) or a folder it is in.
+    fn check(&self, rel: &Path, is_dir: bool) -> Option<Rule> {
+        let segs: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        self.0
+            .iter()
+            .rev()
+            .find(|p| {
+                (1..=segs.len()).any(|n| {
+                    let whole = n == segs.len();
+                    let dir = !whole || is_dir;
+                    if p.dir_only && !dir {
+                        return false;
+                    }
+                    let path = &segs[..n];
+                    if p.anchored {
+                        segs_match(&p.segs, path)
+                    } else {
+                        glob(&p.segs[0], &path[n - 1])
+                    }
+                })
+            })
+            .map(|p| p.rule)
+    }
+}
+
+/// Pattern segments against path segments, `**` matching any number of them.
+fn segs_match(pat: &[String], path: &[String]) -> bool {
+    match pat.split_first() {
+        None => path.is_empty(),
+        Some((p, rest)) if p == "**" => (0..=path.len()).any(|i| segs_match(rest, &path[i..])),
+        Some((p, rest)) => !path.is_empty() && glob(p, &path[0]) && segs_match(rest, &path[1..]),
+    }
+}
+
+/// One segment against a glob with `*` and `?`.
+fn glob(pat: &str, name: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+fn is_skip_dir(name: &OsStr) -> bool {
+    SKIP_DIRS
+        .iter()
+        .chain(BUILD_DIR_NAMES.iter())
+        .any(|d| name == *d)
+}
+
+/// A git checkout of its own inside the walked folder (a nested repo or worktree).
+fn is_checkout(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+/// The regular files git calls ignored in `top`, relative, with their sizes. Ignored folders
+/// are walked here, skipping `.git`, other checkouts, folders a `-pattern` leaves and (unless a
+/// `+pattern` could want something in them) [`is_skip_dir`] folders.
+fn ignored_files(top: &Path, rules: &Rules) -> Vec<(PathBuf, u64)> {
+    let Some(listed) = crate::fleet::git::git_out(
+        top,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let prune = |rel: &Path| {
+        rel.file_name().is_some_and(|n| n == ".git")
+            || rules.check(rel, true) == Some(Rule::Leave)
+            || (!rules.has_carry() && rel.file_name().is_some_and(is_skip_dir))
+    };
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    for entry in listed
+        .as_bytes()
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+    {
+        let rel = PathBuf::from(OsStr::from_bytes(entry));
+        if entry.ends_with(b"/") {
+            if !prune(&rel) {
+                stack.push(rel);
+            }
+            continue;
+        }
+        if let Ok(m) = std::fs::symlink_metadata(top.join(&rel)) {
+            if m.is_file() {
+                out.push((rel, m.len()));
+            }
+        }
+    }
+    while let Some(dir) = stack.pop() {
+        let abs = top.join(&dir);
+        if is_checkout(&abs) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&abs) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let rel = dir.join(e.file_name());
+            let Ok(m) = std::fs::symlink_metadata(top.join(&rel)) else {
+                continue;
+            };
+            if m.is_dir() {
+                if !prune(&rel) {
+                    stack.push(rel);
+                }
+            } else if m.is_file() {
+                out.push((rel, m.len()));
+            }
+        }
+    }
+    out
+}
+
+/// Which ignored files of the checkout `top` to carry; `written` are the files the session
+/// wrote, relative to `top` (see [`super::conversation::written_paths`]).
+pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
+    let rules = Rules::load(top);
+    let written: BTreeSet<&Path> = written.iter().map(PathBuf::as_path).collect();
+    let mut always = Vec::new();
+    let mut rest = Vec::new();
+    for (rel, bytes) in ignored_files(top, &rules) {
+        match rules.check(&rel, false) {
+            Some(Rule::Leave) => continue,
+            Some(Rule::Carry) => {
+                always.push((rel, bytes));
+                continue;
+            }
+            None => {}
+        }
+        let name = rel.file_name().unwrap_or_default().to_string_lossy();
+        let in_skip_dir = rel
+            .parent()
+            .is_some_and(|p| p.components().any(|c| is_skip_dir(c.as_os_str())));
+        if in_skip_dir || name == ".DS_Store" || name.ends_with(".log") {
+            continue;
+        }
+        if written.contains(rel.as_path()) || name.starts_with(".env") || name.contains(".local") {
+            always.push((rel, bytes));
+        } else {
+            rest.push((rel, bytes));
+        }
+    }
+
+    let mut sel = Selection::default();
+    let skip = |sel: &mut Selection, rel: &Path, bytes: u64, why: &str| {
+        sel.skipped.push(Skipped {
+            path: rel.to_string_lossy().into_owned(),
+            bytes,
+            why: why.to_owned(),
+        })
+    };
+    let mut total = 0u64;
+    always.sort_by_key(|(_, b)| *b);
+    for (rel, bytes) in always {
+        if total + bytes > PACK_MAX {
+            skip(&mut sel, &rel, bytes, "over the 200 MiB pack limit");
+        } else {
+            total += bytes;
+            sel.files.push(rel);
+        }
+    }
+    rest.sort_by_key(|(_, b)| *b);
+    for (rel, bytes) in rest {
+        if bytes > FILE_MAX {
+            skip(&mut sel, &rel, bytes, "over 5 MiB");
+        } else if total + bytes > TOTAL_MAX {
+            skip(&mut sel, &rel, bytes, "over 50 MiB total");
+        } else {
+            total += bytes;
+            sel.files.push(rel);
+        }
+    }
+    sel.files.sort();
+    sel.skipped
+        .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    sel.skipped.truncate(SKIPPED_MAX);
+    sel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    fn put(dir: &Path, rel: &str, bytes: usize) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![b'x'; bytes]).unwrap();
+    }
+
+    /// A checkout ignoring `ignore` (lines of `.gitignore`).
+    fn repo(ignore: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        git(&top, &["init", "-q"]);
+        std::fs::write(top.join(".gitignore"), ignore).unwrap();
+        std::fs::write(top.join("a.txt"), "a").unwrap();
+        (tmp, top)
+    }
+
+    fn files(sel: &Selection) -> Vec<String> {
+        sel.files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn large_unknown_ignored_dir_is_skipped_and_listed() {
+        let (_t, top) = repo("weird-out/\n*.bin\n");
+        put(&top, "weird-out/big.bin", 6 << 20);
+        put(&top, "weird-out/small.txt", 10);
+        put(&top, "mid.bin", 1 << 20);
+        let sel = select(&top, &[]);
+        assert_eq!(files(&sel), ["mid.bin", "weird-out/small.txt"]);
+        assert_eq!(
+            sel.skipped[0],
+            Skipped {
+                path: "weird-out/big.bin".into(),
+                bytes: 6 << 20,
+                why: "over 5 MiB".into()
+            }
+        );
+    }
+
+    #[test]
+    fn skip_dirs_never_carried() {
+        let (_t, top) = repo("node_modules/\nsub/\n*.log\n.DS_Store\n");
+        put(&top, "node_modules/x.js", 10);
+        put(&top, "sub/target/debug/x", 10);
+        put(&top, "sub/keep.txt", 10);
+        put(&top, "run.log", 10);
+        put(&top, ".DS_Store", 10);
+        let sel = select(&top, &[]);
+        assert_eq!(files(&sel), ["sub/keep.txt"]);
+        assert!(sel.skipped.is_empty());
+    }
+
+    #[test]
+    fn ignored_docs_carried() {
+        let (_t, top) = repo("docs/plans/\n");
+        put(&top, "docs/plans/p.md", 100);
+        assert_eq!(files(&select(&top, &[])), ["docs/plans/p.md"]);
+    }
+
+    #[test]
+    fn session_written_file_carried_past_file_limit() {
+        let (_t, top) = repo("gen/\n");
+        put(&top, "gen/model.bin", 6 << 20);
+        put(&top, "gen/other.bin", 6 << 20);
+        let sel = select(&top, &[PathBuf::from("gen/model.bin")]);
+        assert_eq!(files(&sel), ["gen/model.bin"]);
+        assert_eq!(sel.skipped.len(), 1);
+        assert_eq!(sel.skipped[0].path, "gen/other.bin");
+    }
+
+    #[test]
+    fn pooltime_move_file_plus_and_minus() {
+        let (_t, top) = repo("node_modules/\nnotes/\nbig/\n");
+        std::fs::create_dir_all(top.join(".pooltime")).unwrap();
+        std::fs::write(
+            top.join(".pooltime/move"),
+            "# what to carry\n+node_modules/.patches/\n-notes/private*\n+/big/**/*.bin\nplain\n",
+        )
+        .unwrap();
+        put(&top, "node_modules/.patches/fix.patch", 10);
+        put(&top, "node_modules/x.js", 10);
+        put(&top, "notes/private-1.md", 10);
+        put(&top, "notes/public.md", 10);
+        put(&top, "big/a/b/huge.bin", 6 << 20);
+        put(&top, "big/huge.txt", 6 << 20);
+        let sel = select(&top, &[]);
+        assert_eq!(
+            files(&sel),
+            [
+                "big/a/b/huge.bin",
+                "node_modules/.patches/fix.patch",
+                "notes/public.md"
+            ]
+        );
+        assert_eq!(sel.skipped.len(), 1);
+        assert_eq!(sel.skipped[0].path, "big/huge.txt");
+    }
+
+    #[test]
+    fn env_local_always_carried() {
+        let (_t, top) = repo(".env*\n*.local*\nfill/\n");
+        put(&top, ".env", 10);
+        put(&top, "app/.env.production", 10);
+        put(&top, "config.local.json", 6 << 20);
+        // Fillers past the total: the smallest go first, the rest are listed.
+        for i in 0..12 {
+            put(&top, &format!("fill/{i:02}.dat"), (4 << 20) + i);
+        }
+        let sel = select(&top, &[]);
+        let got = files(&sel);
+        assert!(got.contains(&".env".to_owned()));
+        assert!(got.contains(&"app/.env.production".to_owned()));
+        assert!(got.contains(&"config.local.json".to_owned()));
+        // 6 MiB always carried + 10 × 4 MiB fit; an 11th would pass 50 MiB.
+        let fill = got.iter().filter(|f| f.starts_with("fill/")).count();
+        assert_eq!(fill, 10);
+        assert_eq!(sel.skipped.len(), 2);
+        assert_eq!(sel.skipped[0].path, "fill/11.dat", "biggest first");
+        assert!(sel.skipped.iter().all(|s| s.why == "over 50 MiB total"));
+    }
+
+    #[test]
+    fn nested_checkouts_and_symlinks_not_walked() {
+        let (_t, top) = repo(".claude/\nlinks/\n");
+        let wt = top.join(".claude/worktrees/w");
+        std::fs::create_dir_all(&wt).unwrap();
+        git(&wt, &["init", "-q"]);
+        put(&wt, "inner.txt", 10);
+        put(&top, ".claude/settings.local.json", 10);
+        std::fs::create_dir_all(top.join("links")).unwrap();
+        std::os::unix::fs::symlink(top.join("a.txt"), top.join("links/a")).unwrap();
+        assert_eq!(files(&select(&top, &[])), [".claude/settings.local.json"]);
+    }
+
+    #[test]
+    fn patterns() {
+        let r = Rules::parse("+*.md\n+/top.txt\n+a/**/z\n+d/\n-d/no\n");
+        let c = |p: &str, dir| r.check(Path::new(p), dir);
+        assert_eq!(c("x/y/readme.md", false), Some(Rule::Carry));
+        assert_eq!(c("top.txt", false), Some(Rule::Carry));
+        assert_eq!(c("x/top.txt", false), None);
+        assert_eq!(c("a/z", false), Some(Rule::Carry));
+        assert_eq!(c("a/b/c/z", false), Some(Rule::Carry));
+        assert_eq!(c("a/b/c/z/in", false), Some(Rule::Carry));
+        assert_eq!(c("x/d/f", false), Some(Rule::Carry));
+        assert_eq!(c("x/d", false), None, "a file named d is no folder");
+        assert_eq!(c("d/no", false), Some(Rule::Leave));
+        assert_eq!(c("d/no/more", false), Some(Rule::Leave));
+        assert!(glob("a*b?c", "aXXbYc"));
+        assert!(!glob("a*b", "acbx"));
+        assert!(!glob("*.md", "md"));
+    }
+}
