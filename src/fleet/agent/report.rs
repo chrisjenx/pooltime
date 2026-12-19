@@ -68,8 +68,8 @@ fn load_cores() -> u32 {
         .unwrap_or(0)
 }
 
-/// The command kinds this agent runs; tunnels, uploads and attach as its `[tunnel]`, `[uploads]`
-/// and `[attach]` allow, and moves only on a Claude Code version they are tested with (the rewind
+/// The command kinds this agent runs; tunnels, uploads, attach and serving fetches as its
+/// `[tunnel]`, `[uploads]`, `[attach]` and `[actions]` allow (receiving a fetch always), and moves only on a Claude Code version they are tested with (the rewind
 /// range, or any with `[rewind] any_claude_version`; turning rewind off does not turn moves off).
 fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     let mut caps: Vec<String> = [
@@ -105,6 +105,10 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     if cfg.attach.enabled {
         caps.push(capability::ATTACH.into());
     }
+    if cfg.actions.fetch {
+        caps.push(capability::ACTIONS_FETCH.into());
+    }
+    caps.push(capability::ACTIONS_RECEIVE.into());
     let move_gate = crate::fleet::claude::rewind::Gate {
         enabled: true,
         ..cfg.rewind.gate()
@@ -393,10 +397,35 @@ mod tests {
                 "clone",
                 "tunnel",
                 "uploads",
-                "attach"
+                "attach",
+                "actions.fetch",
+                "actions.receive"
             ]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn capabilities_advertise_actions() {
+        let caps = |c: &AgentConfig| {
+            build(
+                c,
+                &id(),
+                None,
+                Load::default(),
+                vec![],
+                Resources::default(),
+            )
+            .capabilities
+        };
+        let mut c = cfg();
+        let on = caps(&c);
+        assert!(on.iter().any(|x| x == "actions.fetch"), "{on:?}");
+        assert!(on.iter().any(|x| x == "actions.receive"), "{on:?}");
+        c.actions.fetch = false;
+        let off = caps(&c);
+        assert!(!off.iter().any(|x| x == "actions.fetch"), "{off:?}");
+        assert!(off.iter().any(|x| x == "actions.receive"), "{off:?}");
     }
 
     #[test]

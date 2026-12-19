@@ -3,9 +3,15 @@
 //! given its own once its size and SHA-256 check out, so a session never sees half a file. In a
 //! git checkout the folder is listed in the repo's local `.git/info/exclude` (never committed);
 //! files older than [`KEEP`] are deleted whenever another arrives.
+//!
+//! Files fetched from another machine (`fleet_fetch`) arrive the same way into
+//! `<folder>/.pooltime-fetched/` ([`Incoming::begin_in`]), excluded from git too but kept. The
+//! file is never written through a link: the folder must be a plain one, and the name is taken
+//! with a hard link that fails on anything there, a planted symlink included.
 
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -18,7 +24,8 @@ pub const DIR: &str = ".pooltime-uploads";
 /// Uploads older than this are deleted when the next one arrives.
 pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// The line [`exclude`] adds to a repo's `info/exclude`.
+/// The line [`exclude`] adds to a repo's `info/exclude` for [`DIR`].
+#[cfg(test)]
 const EXCLUDE_LINE: &str = ".pooltime-uploads/";
 
 /// Temporary files start with this (hidden, and never a sanitized name, which has no leading dot).
@@ -65,9 +72,10 @@ fn candidates(name: &str) -> impl Iterator<Item = String> + '_ {
     std::iter::once(name.to_owned()).chain((2..).map(move |n| format!("{stem} ({n}){ext}")))
 }
 
-/// In a git checkout, list [`DIR`] in the repo's `info/exclude` unless it is there already.
-/// Whether it was added. Not a checkout: nothing to do.
-pub fn exclude(folder: &Path) -> anyhow::Result<bool> {
+/// In a git checkout, list `folder/<sub>` (a folder name such as [`DIR`]) in the repo's
+/// `info/exclude` as `<sub>/` unless it is there already. Whether it was added. Not a checkout:
+/// nothing to do.
+pub fn exclude(folder: &Path, sub: &str) -> anyhow::Result<bool> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(folder)
@@ -93,10 +101,12 @@ pub fn exclude(folder: &Path) -> anyhow::Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    if text
-        .lines()
-        .any(|l| matches!(l.trim(), EXCLUDE_LINE | DIR | "/.pooltime-uploads/"))
-    {
+    let line = format!("{sub}/");
+    let rooted = format!("/{sub}/");
+    if text.lines().any(|l| {
+        let l = l.trim();
+        l == line || l == sub || l == rooted
+    }) {
         return Ok(false);
     }
     if let Some(dir) = path.parent() {
@@ -112,11 +122,13 @@ pub fn exclude(folder: &Path) -> anyhow::Result<bool> {
     } else {
         "\n"
     };
-    write!(
-        f,
-        "{sep}# Files uploaded from the pooltime app (local only)\n{EXCLUDE_LINE}\n"
-    )
-    .with_context(|| format!("write {}", path.display()))?;
+    let what = if sub == DIR {
+        "Files uploaded from the pooltime app"
+    } else {
+        "Files pooltime fetched from other fleet machines"
+    };
+    write!(f, "{sep}# {what} (local only)\n{line}\n")
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(true)
 }
 
@@ -148,6 +160,8 @@ pub fn sweep(dir: &Path, now: SystemTime, keep: Duration) -> usize {
 /// named only by [`Incoming::finish`]. Dropped unfinished, the temporary file goes.
 pub struct Incoming {
     dir: PathBuf,
+    /// `dir`'s name in the session's folder.
+    sub: String,
     temp: PathBuf,
     file: Option<File>,
     hasher: Sha256,
@@ -159,26 +173,45 @@ impl Incoming {
     /// Get `folder/.pooltime-uploads` ready for a file of `size` bytes: made if missing, old
     /// uploads deleted, excluded from git.
     pub fn begin(folder: &Path, size: u64, now: SystemTime) -> anyhow::Result<Incoming> {
+        Incoming::begin_in(folder, DIR, size, now)
+    }
+
+    /// Get `folder/<sub>` (a plain folder name) ready for a file of `size` bytes: made if
+    /// missing (never through a link: one there is refused), excluded from git, and for
+    /// [`DIR`] old uploads deleted.
+    pub fn begin_in(
+        folder: &Path,
+        sub: &str,
+        size: u64,
+        now: SystemTime,
+    ) -> anyhow::Result<Incoming> {
         if !folder.is_dir() {
             bail!("the session's folder {} is not there", folder.display());
         }
-        let dir = folder.join(DIR);
-        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
-            bail!("{} is a symlink; not writing through it", dir.display());
+        let dir = folder.join(sub);
+        // `mkdir` never follows a link; whatever is there is checked next.
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", dir.display())),
         }
-        sweep(&dir, now, KEEP);
-        if let Err(e) = exclude(folder) {
-            tracing::warn!("could not exclude {DIR} from git: {e:#}");
+        plain_folder(&dir)?;
+        if sub == DIR {
+            sweep(&dir, now, KEEP);
+        }
+        if let Err(e) = exclude(folder, sub) {
+            tracing::warn!("could not exclude {sub} from git: {e:#}");
         }
         let temp = dir.join(format!("{TEMP_PREFIX}{}.part", crate::util::random_hex(8)));
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&temp)
             .with_context(|| format!("create {}", temp.display()))?;
         Ok(Incoming {
             dir,
+            sub: sub.to_owned(),
             temp,
             file: Some(file),
             hasher: Sha256::new(),
@@ -205,7 +238,8 @@ impl Incoming {
     }
 
     /// Check the size and `sha256`, then give the file its name (`name`, sanitized; ` (2)` and on
-    /// when taken). The path relative to the session's folder.
+    /// when taken, by anything, a link included: nothing there is replaced or followed). The path
+    /// relative to the session's folder.
     pub fn finish(mut self, name: &str, sha256: &str) -> anyhow::Result<String> {
         if self.written != self.size {
             bail!("got {} of the file's {} bytes", self.written, self.size);
@@ -218,26 +252,56 @@ impl Incoming {
         f.sync_all()
             .with_context(|| format!("sync {}", self.temp.display()))?;
         drop(f);
+        // The folder was checked when the file began; check again right before naming it.
+        plain_folder(&self.dir)?;
+        let sub = &self.sub;
         for cand in candidates(&sanitize(name)).take(10_000) {
             let target = self.dir.join(&cand);
-            // A hard link never replaces a file that is there: the name is free or it fails.
+            // A hard link never replaces what is there (nor follows a link there): the name is
+            // free or it fails.
             match std::fs::hard_link(&self.temp, &target) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&self.temp);
-                    return Ok(format!("{DIR}/{cand}"));
+                    return Ok(format!("{sub}/{cand}"));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) if !target.exists() && std::fs::symlink_metadata(&target).is_err() => {
-                    // No hard links here (some network or FAT volumes): rename instead.
+                Err(_) if std::fs::symlink_metadata(&target).is_err() => {
+                    // No hard links here (some network or FAT volumes): take the name with a new
+                    // file (fails on anything there, a link included), then rename onto it.
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&target)
+                    {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| format!("name {}", target.display()))
+                        }
+                    }
                     std::fs::rename(&self.temp, &target)
                         .with_context(|| format!("name {}", target.display()))?;
-                    return Ok(format!("{DIR}/{cand}"));
+                    return Ok(format!("{sub}/{cand}"));
                 }
                 Err(_) => continue,
             }
         }
         bail!("no free name for {name} in {}", self.dir.display())
     }
+}
+
+/// `dir` is a plain folder: not a link, not a file.
+fn plain_folder(dir: &Path) -> anyhow::Result<()> {
+    let meta =
+        std::fs::symlink_metadata(dir).with_context(|| format!("check {}", dir.display()))?;
+    if !meta.is_dir() {
+        bail!(
+            "{} is not a plain folder (a link or a file); not writing through it",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 impl Drop for Incoming {
@@ -393,6 +457,86 @@ mod tests {
         assert_eq!(files(&dir), ["new.mp4", "next.mp4"]);
     }
 
+    const FETCHED: &str = ".pooltime-fetched";
+
+    fn receive_in(folder: &Path, name: &str, data: &[u8]) -> anyhow::Result<String> {
+        let mut inc = Incoming::begin_in(folder, FETCHED, data.len() as u64, SystemTime::now())?;
+        inc.write(data)?;
+        inc.finish(name, &sha(data))
+    }
+
+    #[test]
+    fn fetching_the_same_name_twice_keeps_both() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            receive_in(d.path(), "a.txt", b"one").unwrap(),
+            ".pooltime-fetched/a.txt"
+        );
+        assert_eq!(
+            receive_in(d.path(), "a.txt", b"two").unwrap(),
+            ".pooltime-fetched/a (2).txt"
+        );
+        let dir = d.path().join(FETCHED);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(dir.join("a (2).txt")).unwrap(), b"two");
+        assert_eq!(files(&dir), ["a (2).txt", "a.txt"]);
+        assert!(!d.path().join(DIR).exists(), "uploads' folder untouched");
+    }
+
+    #[test]
+    fn a_planted_symlink_in_the_fetched_folder_is_not_followed() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join(FETCHED);
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink("../outside.txt", dir.join("a.txt")).unwrap();
+        assert_eq!(
+            receive_in(d.path(), "a.txt", b"data").unwrap(),
+            ".pooltime-fetched/a (2).txt"
+        );
+        assert!(!d.path().join("outside.txt").exists(), "link followed");
+        assert_eq!(std::fs::read(dir.join("a (2).txt")).unwrap(), b"data");
+        assert!(std::fs::symlink_metadata(dir.join("a.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn a_fetched_folder_that_is_a_link_or_file_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let elsewhere = d.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let folder = d.path().join("repo");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder.join(FETCHED)).unwrap();
+        let e = receive_in(&folder, "a.txt", b"x").unwrap_err();
+        assert!(e.to_string().contains("not a plain folder"), "{e}");
+        assert!(files(&elsewhere).is_empty());
+        let other = d.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join(FETCHED), "").unwrap();
+        assert!(receive_in(&other, "a.txt", b"x").is_err());
+    }
+
+    #[test]
+    fn a_git_checkout_excludes_the_fetched_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        receive_in(&repo, "a.txt", b"a").unwrap();
+        receive_in(&repo, "b.txt", b"b").unwrap();
+        let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(text.matches(".pooltime-fetched/").count(), 1, "{text}");
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let ok = std::process::Command::new("git")
             .arg("-C")
@@ -433,7 +577,7 @@ mod tests {
         // Not a checkout: nothing written anywhere.
         let plain = d.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert!(!exclude(&plain).unwrap());
+        assert!(!exclude(&plain, DIR).unwrap());
         assert!(!plain.join(".git").exists());
     }
 }
