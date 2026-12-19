@@ -23,6 +23,9 @@ pub const NUDGE_FOR: Duration = Duration::from_secs(30 * 60);
 const RATE: Duration = Duration::from_secs(60);
 /// How long the newest release is remembered (unauthenticated GitHub allows 60 lookups an hour).
 const LATEST_TTL: Duration = Duration::from_secs(10 * 60);
+/// An update request asks GitHub afresh, so a release that just landed is seen, but no more
+/// often than this.
+const FRESH_EVERY: Duration = Duration::from_secs(2 * 60);
 /// How long asking GitHub may take.
 const LATEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -58,7 +61,7 @@ pub struct RemoteUpdate {
     starter: Option<Arc<dyn Starter>>,
     running: Version,
     nudge: Mutex<Option<u64>>,
-    latest: tokio::sync::Mutex<Option<(Instant, Version)>>,
+    latest: tokio::sync::Mutex<Option<(tokio::time::Instant, Version)>>,
     last: Mutex<Option<(Instant, ServerUpdate)>>,
 }
 
@@ -86,26 +89,30 @@ impl RemoteUpdate {
         (now_ms.saturating_sub(n) < NUDGE_FOR.as_millis() as u64).then_some(n)
     }
 
-    async fn latest(&self) -> Option<Version> {
+    /// The newest release: remembered for [`LATEST_TTL`], or with `fresh` (an update request)
+    /// for [`FRESH_EVERY`]. A failed lookup falls back to the one remembered.
+    async fn latest(&self, fresh: bool) -> Option<Version> {
         let starter = self.starter.as_ref()?;
         let mut cached = self.latest.lock().await;
         if let Some((at, v)) = &*cached {
-            if at.elapsed() < LATEST_TTL {
+            let keep = if fresh { FRESH_EVERY } else { LATEST_TTL };
+            if at.elapsed() < keep {
                 return Some(v.clone());
             }
         }
+        let stale = cached.as_ref().map(|(_, v)| v.clone());
         match tokio::time::timeout(LATEST_TIMEOUT, starter.latest()).await {
             Ok(Ok(v)) => {
-                *cached = Some((Instant::now(), v.clone()));
+                *cached = Some((tokio::time::Instant::now(), v.clone()));
                 Some(v)
             }
             Ok(Err(e)) => {
                 tracing::warn!("fleet update: the newest release: {e:#}");
-                None
+                stale
             }
             Err(_) => {
                 tracing::warn!("fleet update: asking GitHub took over {LATEST_TIMEOUT:?}");
-                None
+                stale
             }
         }
     }
@@ -117,9 +124,19 @@ impl RemoteUpdate {
         agents_target: Option<String>,
         now_ms: u64,
     ) -> ServerUpdate {
+        self.status_with(policy, agents_target, now_ms, false).await
+    }
+
+    async fn status_with(
+        &self,
+        policy: &Policy,
+        agents_target: Option<String>,
+        now_ms: u64,
+        fresh: bool,
+    ) -> ServerUpdate {
         let target = match policy {
             Policy::Pinned(p) => Some(p.clone()),
-            _ => self.latest().await,
+            _ => self.latest(fresh).await,
         };
         ServerUpdate {
             running: self.running.to_string(),
@@ -158,7 +175,7 @@ impl RemoteUpdate {
                 }
             }
         }
-        let mut st = self.status(policy, agents_target, now_ms).await;
+        let mut st = self.status_with(policy, agents_target, now_ms, true).await;
         let target = st.target.as_deref().and_then(Version::parse);
         let installed = st.installed.as_deref().and_then(Version::parse);
         let (action, reason, start) = match (&self.starter, target) {
@@ -441,6 +458,85 @@ mod tests {
         let fake = Arc::new(fake);
         let r = RemoteUpdate::new(dir, Some(fake.clone() as Arc<dyn Starter>), v(running));
         (r, fake)
+    }
+
+    /// A [`Starter`] whose newest release changes, as when a release lands between two runs.
+    #[derive(Default)]
+    struct Moving {
+        latest: Mutex<Option<Version>>,
+        started: Mutex<Vec<bool>>,
+        asked: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl Starter for Moving {
+        async fn latest(&self) -> anyhow::Result<Version> {
+            *self.asked.lock().unwrap() += 1;
+            self.latest
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| anyhow!("offline"))
+        }
+        fn installed(&self) -> Option<Version> {
+            Some(v("1.26.0"))
+        }
+        fn blocked(&self) -> Option<String> {
+            None
+        }
+        fn start(&self, stale: bool) -> anyhow::Result<()> {
+            self.started.lock().unwrap().push(stale);
+            Ok(())
+        }
+        fn attempt(&self) -> Option<selfupdate::Attempt> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_request_sees_a_release_that_just_landed() {
+        let m = Arc::new(Moving::default());
+        *m.latest.lock().unwrap() = Some(v("1.26.0"));
+        let r = RemoteUpdate::new(None, Some(m.clone() as Arc<dyn Starter>), v("1.26.0"));
+        // Status (the view, the phone) is served from the cache.
+        r.status(&Policy::Server, None, 0).await;
+        assert_eq!(
+            r.request(&Policy::Server, None, true, 0)
+                .await
+                .action
+                .as_deref(),
+            Some("current")
+        );
+        // A release lands; the owner asks again right away.
+        *m.latest.lock().unwrap() = Some(v("1.26.1"));
+        tokio::time::pause();
+        tokio::time::advance(FRESH_EVERY).await;
+        let st = r.request(&Policy::Server, None, false, 0).await;
+        assert_eq!(st.target.as_deref(), Some("1.26.1"));
+        assert_eq!(st.action.as_deref(), Some("updating"));
+        assert_eq!(*m.started.lock().unwrap(), [false]);
+        // Plain status still uses the cache, and asks don't hammer GitHub.
+        let asked = *m.asked.lock().unwrap();
+        r.status(&Policy::Server, None, 0).await;
+        r.request(&Policy::Server, None, true, 0).await;
+        assert_eq!(
+            *m.asked.lock().unwrap(),
+            asked,
+            "within FRESH_EVERY: the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_fresh_lookup_falls_back_to_the_cached_release() {
+        let m = Arc::new(Moving::default());
+        *m.latest.lock().unwrap() = Some(v("1.26.1"));
+        let r = RemoteUpdate::new(None, Some(m.clone() as Arc<dyn Starter>), v("1.26.0"));
+        r.status(&Policy::Server, None, 0).await;
+        *m.latest.lock().unwrap() = None;
+        tokio::time::pause();
+        tokio::time::advance(FRESH_EVERY).await;
+        let st = r.request(&Policy::Server, None, true, 0).await;
+        assert_eq!(st.target.as_deref(), Some("1.26.1"));
     }
 
     #[tokio::test]
