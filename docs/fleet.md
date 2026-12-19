@@ -2172,6 +2172,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 | Scripts the status line or a hook runs | the same files in the config dir: a file at its top with a script extension (`statusline-command.sh`, `notify.sh`, `.py`, `.js`…) or under `scripts/` or `bin/`, named by the `statusLine` command, its inner one or a hook command; the executable bit kept |
 | [Default colours by folder](#default-colours-by-folder) | `[colors]` in the agent's `agent.toml`, home paths fitted to each machine |
 | Plugins | enabled plugins this machine lacks are installed, for the user or for a repo; a marketplace it doesn't know is added first |
+| Whether Claude Code's diff panel is closed | `plugins/store/cc-plugin-diff_builtin-*.json`, the built-in diff mod's own store: Claude Code opens the panel by itself once Claude edits a file in a terminal 144 columns wide or more, until you close it, so a panel you closed on one machine stays closed in sessions on the others (and one you open again with `/diff` opens there too). Other mods' stores stay on each machine |
 
 - **Project memory** is matched by repo: the repo's `origin` URL (`git@github.com:me/app.git` and
   `https://github.com/me/app` are the same repo), or for a folder with no origin its path inside
