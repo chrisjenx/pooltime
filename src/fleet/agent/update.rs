@@ -433,18 +433,40 @@ pub async fn check(
     };
     status.attempt_ms = Some(now_ms);
     tracing::info!(from = %ctx.current, to = %target, "updating pooltime");
+    // Each step can take minutes (`brew upgrade` up to half an hour): the report says which one
+    // runs, so `pooltime fleet update` shows more than "updating…".
+    let step = |what: String| {
+        tracing::info!("pooltime update: {what}");
+        shared.set_status(say(
+            status.clone(),
+            UpdateState::Behind,
+            Some(&target),
+            Some(what),
+        ));
+    };
     let installed = match &ctx.method {
         Method::Homebrew { brew } => {
             let r = async {
                 if !ctx.brew_no_auto_update {
+                    step(format!(
+                        "running `brew update` (up to {} min)",
+                        BREW_UPDATE_TIMEOUT.as_secs() / 60
+                    ));
                     sys.brew_update(brew).await?;
                 }
+                step(format!(
+                    "running `brew upgrade` (up to {} min)",
+                    BREW_UPGRADE_TIMEOUT.as_secs() / 60
+                ));
                 sys.brew_upgrade(brew).await
             }
             .await;
             r
         }
-        Method::Script { dir } => sys.install_release(dir, &target).await,
+        Method::Script { dir } => {
+            step(format!("downloading and installing {target}"));
+            sys.install_release(dir, &target).await
+        }
         _ => unreachable!("plan installs only Homebrew and standalone binaries"),
     };
     let failed = |status: MachineUpdate, why: String| {
@@ -496,6 +518,10 @@ pub async fn check(
         return Some(s);
     }
     let mut detail = format!("{} → {now}", ctx.current);
+    step(format!(
+        "{now} is installed; moving the pool service onto it (up to {} min)",
+        POOL_MOVE_TIMEOUT.as_secs() / 60
+    ));
     if let Err(e) = sys.move_pool(&bin).await {
         tracing::warn!("the pool service stays on its version: {e:#}");
         detail.push_str(&format!("; the pool service was not moved: {e:#}"));
@@ -1144,6 +1170,9 @@ mod tests {
         lock_dir: LockDir,
         /// A session turn starts while it installs.
         busy_after_install: Option<Arc<Shared>>,
+        /// The agent's shared state: each install step records what the report said then.
+        watch: Option<Arc<Shared>>,
+        reported: Mutex<Vec<String>>,
         calls: Mutex<Vec<String>>,
         saved: Mutex<Vec<MachineUpdate>>,
     }
@@ -1151,6 +1180,14 @@ mod tests {
     impl Fake {
         fn call(&self, c: impl Into<String>) {
             self.calls.lock().unwrap().push(c.into());
+            if let Some(d) = self
+                .watch
+                .as_ref()
+                .and_then(|sh| sh.status())
+                .and_then(|st| st.detail)
+            {
+                self.reported.lock().unwrap().push(d);
+            }
         }
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
@@ -1300,6 +1337,76 @@ mod tests {
         );
         assert_eq!(s.state, UpdateState::Behind);
         assert!(s.detail.unwrap().contains("HOMEBREW_NO_AUTO_UPDATE"));
+    }
+
+    #[tokio::test]
+    async fn the_report_says_which_install_step_runs() {
+        let shared = Arc::new(told("1.20.0"));
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            watch: Some(shared.clone()),
+            ..Default::default()
+        };
+        run(&sys, &ctx(brew(), "1.19.0"), &shared).await;
+        let reported = sys.reported.lock().unwrap().clone();
+        assert!(
+            reported
+                .iter()
+                .any(|d| d.starts_with("running `brew update`")),
+            "{reported:?}"
+        );
+        assert!(
+            reported
+                .iter()
+                .any(|d| d.starts_with("running `brew upgrade`")),
+            "{reported:?}"
+        );
+        assert!(
+            reported
+                .iter()
+                .any(|d| d.starts_with("1.20.0 is installed; moving the pool service")),
+            "{reported:?}"
+        );
+        // The interim status names the target and the attempt (what `fleet update` reads).
+        let interim = shared.status().unwrap();
+        assert_eq!(interim.state, UpdateState::Behind);
+        assert_eq!(interim.target.as_deref(), Some("1.20.0"));
+        assert_eq!(interim.attempt_ms, Some(1_000));
+
+        // HOMEBREW_NO_AUTO_UPDATE: no `brew update` to report.
+        let shared = Arc::new(told("1.20.0"));
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            watch: Some(shared.clone()),
+            ..Default::default()
+        };
+        let c = Ctx {
+            brew_no_auto_update: true,
+            ..ctx(brew(), "1.19.0")
+        };
+        run(&sys, &c, &shared).await;
+        let reported = sys.reported.lock().unwrap().clone();
+        assert!(
+            !reported.iter().any(|d| d.contains("`brew update`")),
+            "{reported:?}"
+        );
+        assert!(
+            reported.iter().any(|d| d.contains("`brew upgrade`")),
+            "{reported:?}"
+        );
+
+        let shared = Arc::new(told("1.20.0"));
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            watch: Some(shared.clone()),
+            ..Default::default()
+        };
+        run(&sys, &ctx(script(), "1.19.0"), &shared).await;
+        let reported = sys.reported.lock().unwrap().clone();
+        assert!(
+            reported.contains(&"downloading and installing 1.20.0".to_owned()),
+            "{reported:?}"
+        );
     }
 
     #[tokio::test]
