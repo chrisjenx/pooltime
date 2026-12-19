@@ -77,6 +77,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.drop
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
@@ -91,6 +94,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import dev.pooltime.core.drafts.AttachmentUi
+import dev.pooltime.core.drafts.QuestionDraft
 import dev.pooltime.core.util.nowMs
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -119,7 +123,8 @@ import androidx.compose.foundation.layout.FlowRow
  * folding the card (Hide, or "Reply in chat") brings the field back. [composer] draws the composer
  * with [top] above its field, the field shown only when `showField`. [onReplyInChat] runs once the
  * field is back (to focus it). [startFolded]: a card that appears while the user types in the
- * composer starts folded, so the field does not vanish under their fingers.
+ * composer starts folded, so the field does not vanish under their fingers. [savedPicks] and
+ * [onPicks] keep the question's picks outside the card (see [QuestionCard]).
  */
 @Composable
 fun AskOrReply(
@@ -130,6 +135,8 @@ fun AskOrReply(
     onAnswer: (String) -> Unit,
     startFolded: Boolean = false,
     onReplyInChat: () -> Unit = {},
+    savedPicks: (callId: String) -> QuestionDraft? = { null },
+    onPicks: (QuestionDraft) -> Unit = {},
     noCard: @Composable () -> Unit = {},
     composer: @Composable (showField: Boolean, top: @Composable () -> Unit) -> Unit,
 ) {
@@ -143,7 +150,7 @@ fun AskOrReply(
     }
     composer(!open) {
         when {
-            question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer)
+            question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply, savedPicks = savedPicks, onPicks = onPicks, onAnswer = onAnswer)
             plan != null -> PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer)
             else -> noCard()
         }
@@ -164,6 +171,10 @@ fun AskOrReply(
  *
  * Its "Other" text is its own: the composer never fills or picks it, and Submit never reads the
  * composer. [onReplyInChat], when given, shows "Reply in chat", which folds the card for the composer.
+ *
+ * The picks (and the tab shown) start from [savedPicks] and go to [onPicks] as they change, so the
+ * screen can keep them past this card: switching to another session and back drops the card and
+ * its saved state, but not what was picked.
  */
 @Composable
 fun QuestionCard(
@@ -172,12 +183,20 @@ fun QuestionCard(
     onLink: LinkHandler,
     fold: MutableState<Boolean> = rememberSaveable(call.id) { mutableStateOf(false) },
     onReplyInChat: (() -> Unit)? = null,
+    savedPicks: (callId: String) -> QuestionDraft? = { null },
+    onPicks: (QuestionDraft) -> Unit = {},
     onAnswer: (String) -> Unit,
 ) {
     val questions = remember(call.id) { questionsOf(call.input) }
-    // Kept through folding, rotating and the app being killed in the background.
-    var picks by rememberSaveable(call.id, stateSaver = PicksSaver) { mutableStateOf(Picks()) }
-    var page by rememberSaveable(call.id) { mutableIntStateOf(0) }
+    // Kept through folding and rotating here, and past this card (another session opened, the app
+    // killed) by whoever keeps [onPicks].
+    val saved = remember(call.id) { savedPicks(call.id) }
+    var picks by rememberSaveable(call.id, stateSaver = PicksSaver) { mutableStateOf(saved?.picks ?: Picks()) }
+    var page by rememberSaveable(call.id) { mutableIntStateOf(saved?.page ?: 0) }
+    val keep by rememberUpdatedState(onPicks)
+    LaunchedEffect(call.id) {
+        snapshotFlow { QuestionDraft(call.id, picks, page) }.drop(1).collect { keep(it) }
+    }
     val accent = LocalStatusColors.current.needsInput
     AskPanel(Modifier.testTag(QUESTION_CARD)) {
         if (fold.value || questions.isEmpty()) {

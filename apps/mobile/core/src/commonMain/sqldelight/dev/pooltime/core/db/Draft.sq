@@ -1,5 +1,6 @@
 -- What the user was typing in a composer, so it survives navigation, rotation and process death.
--- key: "session:<id>", "chat:<id>" or "new-session". Deleted only when a send succeeds.
+-- key: "session:<id>", "chat:<id>" or "new-session" (deleted only when a send succeeds), or
+-- "question:<id>": the picks on a session's open question card (deleted once answered or no longer open).
 CREATE TABLE draft (
     key TEXT NOT NULL PRIMARY KEY,
     text TEXT NOT NULL,

@@ -251,6 +251,9 @@ fun SessionDetailScreen(
                 onAnswer = { haptics.confirm(); vm.answer(it) },
                 startFolded = focus.focused,
                 onReplyInChat = { if (canReply && !ui.gone) focus.request() },
+                // Kept by the session, not the screen: opening another session and back keeps them.
+                savedPicks = vm::questionDraft,
+                onPicks = { vm.saveQuestion(it.callId, it.picks, it.page) },
                 noCard = {
                     BackgroundBar(transcript.background, transcript.live) { focus.leave(); background = true }
                     if (transcript.choices.isNotEmpty()) {
