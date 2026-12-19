@@ -2547,3 +2547,39 @@ fn a_machine_with_no_colours_takes_the_fleets() {
         Some("green")
     );
 }
+
+#[test]
+fn key_is_machine_local_for_config_sync() {
+    use crate::fleet::agent::peer_settings::{local_keys, LOCAL_KEY};
+    let f = fx();
+    write(
+        &settings(&f, 0),
+        r#"{"theme":"dark","crossSessionInbound":"accept"}"#,
+    );
+    write(
+        &settings(&f, 1),
+        r#"{"theme":"light","crossSessionInbound":"hold"}"#,
+    );
+    let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
+    for e in [&mut a, &mut b] {
+        e.set_extra_keys(local_keys(true));
+    }
+    pass(&f, &mut a);
+    assert!(
+        !server_text(&f).contains(LOCAL_KEY),
+        "the key reached the server"
+    );
+    pass(&f, &mut b);
+    let m = json(&settings(&f, 1));
+    assert_eq!(m["theme"], "dark");
+    assert_eq!(m[LOCAL_KEY], "hold");
+    // A change of the key on the mini does not go back to the laptop either.
+    write(
+        &settings(&f, 1),
+        r#"{"theme":"dark","crossSessionInbound":"accept"}"#,
+    );
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    assert_eq!(json(&settings(&f, 0))[LOCAL_KEY], "accept");
+    assert!(!server_text(&f).contains(LOCAL_KEY));
+}

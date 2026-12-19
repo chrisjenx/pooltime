@@ -156,6 +156,14 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     {
         lines.extend(peers);
     }
+    if super::peer_settings::wanted(&cfg.peers, &id, std::env::consts::OS) {
+        let settings = default_dir.join("settings.json");
+        if let Ok(line) =
+            tokio::task::spawn_blocking(move || super::peer_settings::describe(&settings)).await
+        {
+            lines.push(Check::ok(format!("peers: {line}")));
+        }
+    }
     Report { lines }
 }
 

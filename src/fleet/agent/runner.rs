@@ -774,6 +774,8 @@ async fn share_loop(
     let mut reported: Option<(usize, usize, bool)> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
     let mut plugin_notes: std::collections::BTreeMap<String, String> = Default::default();
+    let mut next_peer_settings = Instant::now();
+    let mut peer_settings_said: Option<String> = None;
     let mut next_trust = Instant::now();
     let mut next_repo_lines = Instant::now();
     // The settings as last read: repos added since the agent started count at once.
@@ -928,8 +930,40 @@ async fn share_loop(
                 deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
             }
         }
+        // `crossSessionInbound` while peers are on here: written into the default profile only,
+        // and this machine's own for config sync.
+        let peers_on = super::peer_settings::wanted(&fresh.peers, &profile, std::env::consts::OS);
+        if Instant::now() >= next_peer_settings {
+            next_peer_settings = Instant::now() + SECRETS_EVERY;
+            let (settings, state) = (
+                default.dir.join("settings.json"),
+                state_dir.join(format!("peer-settings-{profile}.json")),
+            );
+            match tokio::task::spawn_blocking(move || {
+                super::peer_settings::apply(&settings, &state, peers_on)
+            })
+            .await
+            {
+                Ok(Ok(super::peer_settings::SettingsOutcome::Written)) => {
+                    tracing::info!("peers: crossSessionInbound set to accept");
+                }
+                Ok(Ok(super::peer_settings::SettingsOutcome::Restored)) => {
+                    tracing::info!("peers: crossSessionInbound put back");
+                }
+                Ok(Ok(super::peer_settings::SettingsOutcome::OwnerValueKept(v))) => {
+                    if peer_settings_said.as_deref() != Some(v.as_str()) {
+                        tracing::info!("peers: crossSessionInbound is {v} (kept as it is)");
+                        peer_settings_said = Some(v);
+                    }
+                }
+                Ok(Ok(super::peer_settings::SettingsOutcome::Unchanged)) => {}
+                Ok(Err(e)) => tracing::warn!("peers: crossSessionInbound: {e:#}"),
+                Err(_) => {}
+            }
+        }
         let mut extra = super::sync::secret_keys(&secret_names);
         extra.extend(super::mcp::local_keys(&state_dir, &profile));
+        extra.extend(super::peer_settings::local_keys(peers_on));
         let status = if current.enabled() {
             lock_any(&sharer).set_extra_keys(extra);
             let repos: Vec<super::share::SharedRepo> = cfg
