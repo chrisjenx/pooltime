@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
@@ -63,7 +63,7 @@ fn run_to<O: Write + Send, E: Write + Send>(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("running {program}"))?;
-    CHILD.store(child.id() as i32, Ordering::SeqCst);
+    started(child.id() as i32);
     let child_out = child.stdout.take().context("the command's stdout")?;
     let child_err = child.stderr.take().context("the command's stderr")?;
     std::thread::scope(|s| {
@@ -102,14 +102,40 @@ fn pipe(mut from: impl Read, mut masker: Masker, mut to: impl Write) {
 static RUNNING: Mutex<()> = Mutex::new(());
 /// The running command's pid, or 0.
 static CHILD: AtomicI32 = AtomicI32::new(0);
+/// A signal to pass on that arrived before the command's pid was known, or 0.
+static PENDING: AtomicI32 = AtomicI32::new(0);
+/// `SIGINT` is passed on too (stdin is not a terminal).
+static FORWARD_INT: AtomicBool = AtomicBool::new(false);
 
-/// `SIGTERM` is passed on to the command. `SIGINT` (Ctrl-C) is not: the terminal already sends it
-/// to the command, which shares our process group, so this process only has to outlive it to
-/// pass on its last output and its exit code.
+/// Passes `SIGTERM` on to the command, and `SIGINT` too when stdin is not a terminal. With a
+/// terminal, Ctrl-C already reaches the command, which shares our process group, so passing it
+/// on would deliver it twice; this process only has to outlive the command to pass on its last
+/// output and its exit code. A signal that comes before the command's pid is known is kept for
+/// [`started`].
 extern "C" fn forward(sig: libc::c_int) {
+    if sig != libc::SIGTERM && !(sig == libc::SIGINT && FORWARD_INT.load(Ordering::SeqCst)) {
+        return;
+    }
+    // Recorded first, then taken by whichever of this handler and `started` sees the pid.
+    PENDING.store(sig, Ordering::SeqCst);
     let pid = CHILD.load(Ordering::SeqCst);
-    if sig == libc::SIGTERM && pid > 0 {
-        // SAFETY: kill(2) is async-signal-safe.
+    if pid > 0 {
+        let sig = PENDING.swap(0, Ordering::SeqCst);
+        if sig != 0 {
+            // SAFETY: kill(2) is async-signal-safe.
+            unsafe {
+                libc::kill(pid, sig);
+            }
+        }
+    }
+}
+
+/// Records the command's pid, and passes on a signal that came before it.
+fn started(pid: i32) {
+    CHILD.store(pid, Ordering::SeqCst);
+    let sig = PENDING.swap(0, Ordering::SeqCst);
+    if sig != 0 {
+        // SAFETY: plain kill(2) of our own child.
         unsafe {
             libc::kill(pid, sig);
         }
@@ -124,9 +150,13 @@ struct Forwarding {
 
 impl Forwarding {
     fn install() -> Forwarding {
+        use std::io::IsTerminal;
+        CHILD.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+        FORWARD_INT.store(!std::io::stdin().is_terminal(), Ordering::SeqCst);
         let mut previous = Vec::new();
         for sig in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: installing a handler that only reads an atomic and calls kill(2); `old`
+            // SAFETY: installing a handler that only uses atomics and kill(2); `old`
             // receives the previous action, restored on drop.
             unsafe {
                 let mut new: libc::sigaction = std::mem::zeroed();
@@ -146,6 +176,7 @@ impl Forwarding {
 impl Drop for Forwarding {
     fn drop(&mut self) {
         CHILD.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
         for (sig, old) in self.previous.drain(..) {
             // SAFETY: restoring the action saved in `install`.
             unsafe {
@@ -293,22 +324,65 @@ mod tests {
         out
     }
 
+    /// A `sleep` child, `CHILD` cleared, and forwarding of SIGINT set to `interrupts`.
+    fn sleeper(interrupts: bool) -> std::process::Child {
+        CHILD.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+        FORWARD_INT.store(interrupts, Ordering::SeqCst);
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    }
+
+    /// The signal that ended `child` within a second, or None if it is still running after
+    /// 300 ms (then it is killed).
+    fn ended_by(mut child: std::process::Child) -> Option<i32> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(300) {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.signal();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        None
+    }
+
     #[test]
     fn terminate_is_forwarded_to_the_command() {
         let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        CHILD.store(child.id() as i32, Ordering::SeqCst);
-        forward(libc::SIGINT);
-        assert_eq!(
-            child.try_wait().unwrap(),
-            None,
-            "SIGINT is left to the terminal"
-        );
+        let child = sleeper(true);
+        started(child.id() as i32);
         forward(libc::SIGTERM);
+        assert_eq!(ended_by(child), Some(libc::SIGTERM));
         CHILD.store(0, Ordering::SeqCst);
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    }
+
+    #[test]
+    fn interrupts_are_forwarded_without_a_terminal() {
+        let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let child = sleeper(true);
+        started(child.id() as i32);
+        forward(libc::SIGINT);
+        assert_eq!(ended_by(child), Some(libc::SIGINT));
+
+        // With a terminal, Ctrl-C already reaches the command through the process group.
+        let child = sleeper(false);
+        started(child.id() as i32);
+        forward(libc::SIGINT);
+        assert_eq!(ended_by(child), None);
+        CHILD.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_terminate_before_the_command_started_is_passed_on() {
+        let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let child = sleeper(true);
+        forward(libc::SIGTERM);
+        started(child.id() as i32);
+        assert_eq!(ended_by(child), Some(libc::SIGTERM));
+        CHILD.store(0, Ordering::SeqCst);
     }
 }

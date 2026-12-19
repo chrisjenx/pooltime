@@ -1,5 +1,9 @@
 //! Masking a command's output: each key's value, and its standard base64 (padded and unpadded)
-//! and URL-encoded forms, becomes `<redacted:NAME>`.
+//! and URL-encoded (upper- or lowercase hex) forms, becomes `<redacted:NAME>`.
+//!
+//! The masker is a guard rail, not a boundary. It does not catch, among others: `+` for a space
+//! in URL encoding, base64 wrapped across lines, base64 of a value together with other bytes
+//! (`user:TOKEN`), or any other transformation of a value.
 
 use super::Keys;
 
@@ -23,6 +27,8 @@ pub struct Masker {
     /// (pattern, its replacement), longest pattern first.
     patterns: Vec<(Vec<u8>, Vec<u8>)>,
     held: Vec<u8>,
+    /// How many leading bytes of `held` belong to a match already replaced in released output.
+    carried: usize,
 }
 
 impl Masker {
@@ -40,7 +46,8 @@ impl Masker {
                 raw.to_owned(),
                 STANDARD.encode(raw),
                 STANDARD_NO_PAD.encode(raw),
-                url_encode(raw),
+                url_encode(raw, false),
+                url_encode(raw, true),
             ];
             for (i, form) in forms.iter().enumerate() {
                 if forms[..i].contains(form) {
@@ -53,6 +60,7 @@ impl Masker {
         Masker {
             patterns,
             held: Vec::new(),
+            carried: 0,
         }
     }
 
@@ -67,45 +75,68 @@ impl Masker {
         self.scan(true)
     }
 
+    /// Every byte of `held` inside any pattern's match is covered; each run of covered bytes
+    /// becomes the replacement of the longest pattern matching where the run starts, so
+    /// overlapping values leave no byte of either. Unless `end`, the bytes from the first that
+    /// could start a longer pattern on are held back (fewer than the longest pattern), noting how
+    /// many of them a released run already covers.
     fn scan(&mut self, end: bool) -> Vec<u8> {
         let buf = std::mem::take(&mut self.held);
-        let mut out = Vec::with_capacity(buf.len());
-        let mut i = 0;
-        while i < buf.len() {
+        let n = buf.len();
+        let mut covered = vec![false; n];
+        covered[..self.carried.min(n)].fill(true);
+        let mut starts: Vec<Option<&[u8]>> = vec![None; n];
+        let mut hold = n;
+        for i in 0..n {
             let rest = &buf[i..];
-            // A longer pattern may still match once more output arrives.
-            if !end
+            if hold == n
+                && !end
                 && self
                     .patterns
                     .iter()
                     .any(|(p, _)| p.len() > rest.len() && p.starts_with(rest))
             {
-                self.held = rest.to_vec();
-                break;
+                hold = i;
             }
-            match self.patterns.iter().find(|(p, _)| rest.starts_with(p)) {
-                Some((p, replacement)) => {
-                    out.extend_from_slice(replacement);
-                    i += p.len();
-                }
-                None => {
-                    out.push(buf[i]);
-                    i += 1;
-                }
+            if let Some((p, replacement)) = self.patterns.iter().find(|(p, _)| rest.starts_with(p))
+            {
+                covered[i..i + p.len()].fill(true);
+                starts[i] = Some(replacement);
             }
         }
+        let mut out = Vec::with_capacity(hold);
+        for i in 0..hold {
+            if !covered[i] {
+                out.push(buf[i]);
+            } else if (i == 0 && self.carried == 0) || (i > 0 && !covered[i - 1]) {
+                // A run that starts here starts with a match (carried runs are already replaced).
+                out.extend_from_slice(starts[i].unwrap_or_default());
+            }
+        }
+        // The released run that reaches into the held bytes, if any.
+        self.carried = if hold > 0 && hold < n && covered[hold - 1] {
+            covered[hold..].iter().take_while(|c| **c).count()
+        } else {
+            0
+        };
+        self.held = buf[hold..].to_vec();
         out
     }
 }
 
-/// Percent-encoding of every byte outside the unreserved set (`A-Z a-z 0-9 - . _ ~`).
-fn url_encode(s: &str) -> String {
+/// Percent-encoding of every byte outside the unreserved set (`A-Z a-z 0-9 - . _ ~`), with
+/// lowercase hex digits if `lower`.
+fn url_encode(s: &str, lower: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push_str(&if lower {
+                format!("%{b:02x}")
+            } else {
+                format!("%{b:02X}")
+            });
         }
     }
     out
@@ -180,6 +211,28 @@ mod tests {
         let mut m = Masker::new(&k);
         assert_eq!(m.push(b"abcd"), b"");
         assert_eq!(m.finish(), b"<redacted:SHORT>");
+    }
+
+    #[test]
+    fn overlapping_values_leave_no_byte_of_either() {
+        let k = keys(&[("A", "wxyz"), ("B", "yzab12")]);
+        let mut m = Masker::new(&k);
+        assert_eq!(m.push(b"wxyzab12\n"), b"<redacted:A>\n");
+        // The same, split so that B is still incomplete when A is released.
+        let mut m = Masker::new(&k);
+        let mut out = m.push(b"wxyzab");
+        out.extend(m.push(b"12!"));
+        out.extend(m.finish());
+        assert_eq!(out, b"<redacted:A>!");
+    }
+
+    #[test]
+    fn lowercase_percent_hex_is_masked() {
+        let k = keys(&[("TOKEN", "tok/en")]);
+        let mut m = Masker::new(&k);
+        let mut out = m.push(b"tok%2fen tok%2Fen");
+        out.extend(m.finish());
+        assert_eq!(out, b"<redacted:TOKEN> <redacted:TOKEN>");
     }
 
     #[test]
