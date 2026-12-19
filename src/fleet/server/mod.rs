@@ -868,6 +868,12 @@ impl Hosted {
     }
 }
 
+/// Set on every accepted socket: terminal keystrokes and their echo are tiny frames that Nagle's
+/// algorithm would hold back.
+fn accept_tuned(tcp: &tokio::net::TcpStream) {
+    let _ = tcp.set_nodelay(true);
+}
+
 /// Serve `router` over TLS on `listener` until the task is dropped.
 pub async fn serve(
     listener: TcpListener,
@@ -878,7 +884,10 @@ pub async fn serve(
     loop {
         // Transient errors (ECONNABORTED, EMFILE) must not end the loop and take the server down.
         let tcp = match listener.accept().await {
-            Ok((tcp, _)) => tcp,
+            Ok((tcp, _)) => {
+                accept_tuned(&tcp);
+                tcp
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "fleet server accept failed");
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -904,6 +913,20 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accept_tuned_sets_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let _client = client.unwrap();
+        let (tcp, _) = accepted.unwrap();
+        assert!(!tcp.nodelay().unwrap());
+        accept_tuned(&tcp);
+        assert!(tcp.nodelay().unwrap());
+    }
 
     fn machine(state: &FleetState, caps: &[&str]) {
         state.registry().report(

@@ -2352,6 +2352,9 @@ async fn handle(
         }
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
+        Command::OpenAttach { .. } => Ok(CommandResult::err(
+            "this agent does not open attach streams yet",
+        )),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
@@ -2395,6 +2398,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
+        | Command::OpenAttach { .. }
         | Command::Unsupported => None,
     }
 }
@@ -2421,6 +2425,7 @@ fn session_of(command: &Command) -> Option<&str> {
         Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
+        | Command::OpenAttach { .. }
         | Command::Unsupported => None,
     }
 }
@@ -2439,6 +2444,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Judge { .. }
             | Command::Compare { .. }
             | Command::OpenTunnel { .. }
+            | Command::OpenAttach { .. }
             | Command::FetchUpload { .. }
             | Command::Unsupported
     )
@@ -2464,6 +2470,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Judge { .. } => "judge",
         Command::Compare { .. } => "compare",
         Command::OpenTunnel { .. } => "open_tunnel",
+        Command::OpenAttach { .. } => "open_attach",
         Command::FetchUpload { .. } => "fetch_upload",
         Command::Unsupported => "unsupported",
     }
@@ -2504,6 +2511,7 @@ fn target_of(command: &Command) -> &str {
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
         Command::OpenTunnel { .. } => "tunnel",
+        Command::OpenAttach { .. } => "attach",
         Command::Unsupported => "",
     }
 }

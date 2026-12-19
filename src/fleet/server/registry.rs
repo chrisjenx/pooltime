@@ -107,6 +107,8 @@ pub enum TunnelRefusal {
     Offline(String),
     /// The machine's agent doesn't open tunnels (older, or `[tunnel] enabled = false`).
     NoTunnels(String),
+    /// The machine's agent doesn't open attach streams (older, or `[attach] enabled = false`).
+    NoAttach(String),
     /// `any_port` asked of a machine that doesn't allow it.
     NoAnyPort(String),
     /// No session on the machine lists the port.
@@ -119,6 +121,7 @@ impl std::fmt::Display for TunnelRefusal {
             TunnelRefusal::UnknownMachine(m) => write!(f, "no machine {m}"),
             TunnelRefusal::Offline(m) => write!(f, "machine {m} is offline"),
             TunnelRefusal::NoTunnels(m) => write!(f, "machine {m} does not open port tunnels"),
+            TunnelRefusal::NoAttach(m) => write!(f, "machine {m} does not open sessions"),
             TunnelRefusal::NoAnyPort(m) => write!(
                 f,
                 "machine {m} only opens ports its sessions listen on ([tunnel] any_port is off)"
@@ -494,6 +497,27 @@ impl Registry {
             .into_iter()
             .find(|s| s.info.session_id == session_id)
             .map(|s| s.machine)
+    }
+
+    /// Whether a view may open an attach stream to `machine`: it is online and its agent opens
+    /// them.
+    pub fn attach_allowed(&self, machine: &str, now: Instant) -> Result<(), TunnelRefusal> {
+        let e = self
+            .machines
+            .get(machine)
+            .ok_or_else(|| TunnelRefusal::UnknownMachine(machine.into()))?;
+        if !self.online(e, now) {
+            return Err(TunnelRefusal::Offline(machine.into()));
+        }
+        if !e
+            .report
+            .capabilities
+            .iter()
+            .any(|x| x == capability::ATTACH)
+        {
+            return Err(TunnelRefusal::NoAttach(machine.into()));
+        }
+        Ok(())
     }
 
     /// Whether a view may open a tunnel to `port` on `machine`: the machine is online, opens

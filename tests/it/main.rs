@@ -11,6 +11,7 @@ mod support;
 
 mod accounts_transfer;
 mod analytics;
+mod attach;
 mod claude_code;
 mod claude_code_connect;
 mod claude_code_settings;
