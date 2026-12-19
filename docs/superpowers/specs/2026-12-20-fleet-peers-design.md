@@ -108,7 +108,9 @@ to S's socket with `from` = R'.
 - Hidden subcommand `pooltime agent peer` (handled before config load, like `agent mcp header`).
   The agent spawns one per published peer with stdin/stdout pipes and `process_group(0)`.
 - On start it: computes its own `procStart` (`TZ=UTC ps -o lstart= -p <self>`), binds
-  `<sock dir>/<own pid>.sock` (0600), writes the `.key` (0600) and then `<pid>.json` (atomic
+  `<sock dir>/<own pid>.sock` (0600; `<sock dir>` = the directory of a real local entry's
+  `messagingSocketPath` in that profile when one exists, else `/tmp/cc-socks`, created 0700 if
+  missing and refused if it isn't ours or is group/world-writable), writes the `.key` (0600) and then `<pid>.json` (atomic
   temp + rename) into the profile's `sessions/` dir, and reports `{"ready":{pid,sock}}` on stdout.
 - Pipe protocol (one JSON object per line):
   - agent → child: `{"update":{name,status}}` (rewrites the entry; bumps `updatedAt`,
@@ -153,14 +155,19 @@ when the agent has one (`project` match), else the profile owner's home. `starte
 - Capability `peers` (agent advertises it when the feature is on for at least one profile).
 - **Peer snapshot.** On every report (and when a machine goes offline), compute for each
   `peers`-capable machine M: every other online machine's `peers` entries in profiles M serves,
-  never M's own, never anything carrying the marker. When M's snapshot hash changes, enqueue
-  `Command::Peers { rev, peers }` to M, **replacing** any queued or in-flight `Peers` for M
+  never M's own, never anything carrying the marker. `rev` is a hash of the snapshot's
+  content (so it survives a server restart). Each report carries the `peers_rev` the agent last
+  applied (none after the agent starts, including an in-place re-exec); whenever it differs from
+  M's current `rev`, enqueue `Command::Peers { rev, peers }` to M, **replacing** any queued or in-flight `Peers` for M
   (coalesced; only the newest matters). Also sent after M's first report following a (re)connect.
 - **Route** `POST /fleet/v1/peers/send` (Machine role, version-gated, 2 MiB body limit):
   `{ profile, to_machine, to_session, from_session, line }`.
-  - Refuse: `to_machine` = caller; `to_session` not in `to_machine`'s latest `peers` for
-    `profile`; `from_session` not in the caller's `peers` for `profile`; line > 1 MiB; line not
-    valid JSON with `msgV: 1`.
+  - Refuse: `to_machine` = caller; `profile` not served by both machines; `to_machine` reports
+    `[peers] inbound = false`; `to_session` not seen in `to_machine`'s `peers` for `profile`
+    within the last 30 s; `from_session` likewise for the caller; line > 1 MiB; line not valid
+    JSON with `msgV: 1`. (The 30 s memory covers a target restarting between reports and a
+    sender started moments ago. The sending agent, on "unknown sender", posts a fresh report and
+    retries once after 3 s.)
   - Rate limit per sending machine (token bucket: 30 burst, 2/s refill) → 429 + Retry-After.
   - Enqueue `Command::PeerDeliver { profile, to_session, from_machine, from_session,
     from_name, hop: 1, line }` to `to_machine` and wait up to 75 s for the result; answer
@@ -194,7 +201,8 @@ One task per agent (`peers.rs`), driven by `Peers` commands and child events:
   **real local session** in the same profile (looked up live from `sessions/`). From a stand-in
   socket or unknown → drop and log (loop guard). POST `/fleet/v1/peers/send`. On an error
   answer (or no answer within 75 s, worded "not confirmed; it may still arrive, don't resend"),
-  write a notice back to the sender through R':
+  write a notice back to the sender through R' (at most one per (sender, target) per 5 min, so a
+  persistent failure can't ping-pong; the text ends "this is an automatic notice, don't reply"):
   `<cross-session-message from="uds:<R'>" from-name="<R'>" from-mode="<sender's mode>">[pooltime] message to <R'> not delivered: <reason></cross-session-message>`.
 - **PeerDeliver** on machine B (hop rule: only ever delivered locally, never relayed):
   1. `hop` must be 1 and `profile` served with peers on. Dedup by `msg_id` (LRU 1024 / 10 min;
@@ -241,6 +249,7 @@ them mismatched-mode messages are held for review, as Claude Code does locally.
 - The agent writes the MCP entry (name `pooltime-fleet`) into the default profile like the pool
   entry, with ownership tracking. Skipped when the server is pinned (Claude Code needs a publicly
   trusted URL), as the broker is.
+- The server checks `{profile}` is one the calling machine reports serving.
 - Trust: this is a new grant (dispatch was view-only). A machine opts out with
   `[peers] accept_starts = false` (reported; server refuses `fleet_start` to it).
 - Bounds (sessions can start sessions that start sessions): per calling machine at most 3 starts
@@ -256,6 +265,7 @@ them mismatched-mode messages are held for review, as Claude Code does locally.
 enabled = true            # default on (macOS only)
 # profiles = ["claude-personal"]   # default: every served profile
 accept_starts = true      # others may start sessions here through fleet_start
+inbound = true            # sessions on other machines may message sessions here
 ```
 
 `pooltime agent set --peers on|off`, `agent doctor` gets a peers section (gate, counts,
@@ -272,14 +282,14 @@ last error).
 - **A→B→A**: S@A messages R@B; R replies to S'; S receives with `from` = R' on A; no third hop.
 - **A↔B↔C**: B never forwards a `PeerDeliver` whose target isn't a real local session; a stand-in
   on B for C is never exported to A; inbound from a stand-in socket is dropped.
-- Stopped target wakes; unknown target → error notice to sender.
+- Stopped target → "not running" notice to sender; unknown target → error notice; notice rate cap.
+- Agent restart with an unchanged snapshot gets `Peers` again (rev mismatch).
 - Rename/status/restart/offline updates flow through to the child.
 - Peer messages leave assistant and push untouched.
 
 ## Left to the builder
 
-Module layout, crate choices, exact limits within the stated bounds, the restart primitive's
-shape, test harness design, doc wording in `docs/fleet.md`.
+Module layout, crate choices, exact limits within the stated bounds, test harness design, doc wording in `docs/fleet.md`.
 
 ## Builder check resolutions (2026-12-20)
 
@@ -295,3 +305,14 @@ A fresh builder read the spec against the code. Its questions and the answers no
 6. Same session id on two machines: keyed on (machine, session); the local session wins.
 7. `fleet_start` bounds: rate limits plus an 8-session cap. *My call.*
 8. Ordering and timeouts: serialised per target; timeout notice says it may still arrive.
+
+## Second builder check (2026-12-20)
+
+1. Trust: any machine token can now reach sessions elsewhere. Accepted by design (the owner asked
+   for exactly this); bounded by `[peers] inbound` / `accept_starts` per machine, the server's
+   profile checks and rate limits, and documented in `docs/fleet.md`. *My call.*
+2. Agent restarts the server can't see: reports carry `peers_rev`; mismatch → resend.
+3. Races at the route: 30 s memory of recently seen sessions; sender retries once after a report.
+4. Notice loops: one notice per (sender, target) per 5 min, "don't reply" wording.
+5. Socket directory: copied from real local entries; the first build task checks it.
+6. Stale text about waking stopped sessions removed.
