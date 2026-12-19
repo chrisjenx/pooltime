@@ -424,7 +424,7 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                 items(sec.sessions, key = { "s:${sec.key}:${it.sessionId}" }) { s ->
                     // Reorders (when the list thaws) animate, so a row is seen moving rather than swapped.
                     Box(Modifier.animateItem()) {
-                        SwipeActions(s, onPin = vm::togglePin, onStop = vm::stop) {
+                        SwipeActions(s, onPin = vm::togglePin) {
                             val tag = if (ui.tagRows) profileLabelOf(s, ui.profiles) else null
                             SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm)
                         }
@@ -522,15 +522,16 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
 }
 
 /**
- * Swipe a row right to pin or unpin it, left to stop it (M5c). The row springs back: the action is
- * applied (optimistically) and confirmed by a snackbar, never by removing the row from under the finger.
+ * Swipe a row right to pin or unpin it (M5c). The row springs back: the pin is applied
+ * (optimistically) and confirmed by a snackbar, never by removing the row from under the finger.
+ * There is no left swipe: it used to stop the session, which was too easy to do by accident. Stop is
+ * in the row's long-press menu and the session's own menu.
  */
 @Composable
-internal fun SwipeActions(s: FleetSession, onPin: (FleetSession) -> Unit, onStop: (FleetSession) -> Unit, content: @Composable () -> Unit) {
+internal fun SwipeActions(s: FleetSession, onPin: (FleetSession) -> Unit, content: @Composable () -> Unit) {
     val haptics by androidx.compose.runtime.rememberUpdatedState(rememberHaptics())
     val state = androidx.compose.material3.rememberSwipeToDismissBoxState()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val c = LocalStatusColors.current
     // SwipeToDismissBox runs onDismiss from a LaunchedEffect keyed on the lambda itself, while the
     // row is still swiped out. A lambda capturing `s` changes when the action's own optimistic
     // update comes back (the row stays in place: the list is frozen under the finger), so the
@@ -538,14 +539,11 @@ internal fun SwipeActions(s: FleetSession, onPin: (FleetSession) -> Unit, onStop
     // animation cancelling the last. One lambda for the row's life, reading the latest session.
     val current by androidx.compose.runtime.rememberUpdatedState(s)
     val pin by androidx.compose.runtime.rememberUpdatedState(onPin)
-    val stop by androidx.compose.runtime.rememberUpdatedState(onStop)
     val onDismiss: (androidx.compose.material3.SwipeToDismissBoxValue) -> Unit = remember(state) {
         { value ->
-            haptics.confirm()
-            when (value) {
-                androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd -> pin(current)
-                androidx.compose.material3.SwipeToDismissBoxValue.EndToStart -> stop(current)
-                else -> {}
+            if (value == androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd) {
+                haptics.confirm()
+                pin(current)
             }
             scope.launch { state.reset() }
         }
@@ -553,16 +551,14 @@ internal fun SwipeActions(s: FleetSession, onPin: (FleetSession) -> Unit, onStop
     androidx.compose.material3.SwipeToDismissBox(
         state = state,
         backgroundContent = {
-            val dir = state.dismissDirection
-            val (label, color, align) = when (dir) {
-                androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd -> Triple(if (s.pinned) "Unpin" else "Pin", MaterialTheme.colorScheme.primary, Alignment.CenterStart)
-                androidx.compose.material3.SwipeToDismissBoxValue.EndToStart -> Triple("Stop", c.failed, Alignment.CenterEnd)
-                else -> Triple("", androidx.compose.ui.graphics.Color.Transparent, Alignment.Center)
-            }
-            Box(Modifier.fillMaxSize().background(color.copy(alpha = 0.16f)).padding(horizontal = 24.dp), contentAlignment = align) {
-                Text(label, color = color, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            if (state.dismissDirection == androidx.compose.material3.SwipeToDismissBoxValue.StartToEnd) {
+                val color = MaterialTheme.colorScheme.primary
+                Box(Modifier.fillMaxSize().background(color.copy(alpha = 0.16f)).padding(horizontal = 24.dp), contentAlignment = Alignment.CenterStart) {
+                    Text(if (s.pinned) "Unpin" else "Pin", color = color, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
             }
         },
+        enableDismissFromEndToStart = false,
         onDismiss = onDismiss,
     ) { Box(Modifier.background(MaterialTheme.colorScheme.background)) { content() } }
 }
