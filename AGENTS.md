@@ -27,6 +27,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 scripts/check-docs.sh                         # runs ```sh run doc blocks, checks every documented subcommand exists
+scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines
 ```
 
 When you change proxy, streaming, routing or account-state behaviour, also run the differential
@@ -38,6 +39,29 @@ cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on macOS and Linux
 (arm64 and x86_64).
+
+### Leak check (this repository is public)
+
+`.github/workflows/leak-check.yml` runs on every PR and push to main:
+
+- `gitleaks`: [gitleaks](https://github.com/gitleaks/gitleaks) over the new commits, with the
+  default rules plus `.gitleaks.toml` (pooltime's `ptk_`/`ptf_` keys; known fake test credentials
+  are allowlisted there). Locally: `gitleaks git --redact .` or `gitleaks dir --redact .`.
+- `leak check`: `scripts/check-private-info.sh` over the lines the PR adds (and its tests,
+  `scripts/tests/check-private-info-test.sh`). It rejects private and tailnet IPv4 addresses
+  (use 192.0.2.0/24, 198.51.100.0/24 or 203.0.113.0/24 in examples), home paths other than
+  placeholders (`/Users/me`, `/home/user`; prefer `~`), emails other than `user@example.com`-style
+  ones, MAC addresses, JWTs, random-looking strings outside tests, and the owner's private terms
+  (machine, host, project and account names), which come from the `PRIVATE_TERMS` Actions secret
+  (one term per line, case-insensitive) and are only ever reported as `file:line: matches private
+  term #N`. Without the secret the job fails on main and same-repository PRs, and warns on forks.
+  Locally the terms come from `~/.config/pooltime/private-terms` (or `$PRIVATE_TERMS`); run
+  `scripts/check-private-info.sh --staged` before committing, `--base origin/main` for a branch,
+  `--all` for the whole tree.
+
+A placeholder that is fine everywhere goes in `.private-info-allow` (`allow <check> <glob>`, or
+`skip <check> <path-glob>` for files a check does not apply to). For a single line, end it with
+`pooltime-allow-private: <reason>`; the reason is required, and neither way exempts a private term.
 
 ## Architecture map
 
@@ -135,7 +159,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   `crate::test_support::ensure_callsites_stay_enabled()`.
 - MIT license. Conventional commits and PR titles (`feat(scope): ...`, `fix(...)`, `docs: ...`; the
   squash-merged PR title becomes the changelog line, see Releasing), one commit per change; never
-  commit tokens, credentials or real account emails.
+  commit tokens, credentials or real account emails (the leak check above enforces this).
 
 ## Releasing
 

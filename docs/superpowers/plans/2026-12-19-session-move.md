@@ -279,5 +279,5 @@
 
 - [ ] Release: merge the release-please PR once CI is green; confirm the tag, GitHub release and Homebrew tap update.
 - [ ] Laptop: `brew upgrade pooltime`, restart the fleet agent; `pooltime agent set --location local`.
-- [ ] Fleet server (LXC): owner-run deploy per homelab-infra (bump the pinned version); minis update via fleet auto-update; set `location = remote` on minis if unset.
+- [ ] Fleet server (LXC): owner-run deploy per the host's infra repo (bump the pinned version); minis update via fleet auto-update; set `location = remote` on minis if unset.
 - [ ] Live check: start a throwaway session on the laptop (`@laptop`), move it `@remote`, confirm it resumes, remembers, has its WIP and a session cron; move it back; clean up.
