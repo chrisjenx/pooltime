@@ -1035,9 +1035,12 @@ pooltime fleet move fix-login @remote     # the server picks among the machines 
 pooltime fleet move fix-login @local      # ... or tagged local
 pooltime fleet move fix-login mini-1 --force
 pooltime fleet move --abort fix-login     # give the move up, until it is committed
+pooltime fleet move --abort m0123456789abcdef   # ... by the move's id (its source is offline)
 ```
 
-The session is its id, the start of its id, or its name. `@remote` / `@local` pick a machine by
+The session is its id, the start of its id, or its name. `--abort` also takes the move's id (`m`
+and 16 hex digits, printed when the move starts): a session's row is gone while its machine is
+offline. `@remote` / `@local` pick a machine by
 the placement rules ([Targeting and grouping](#targeting-and-grouping)) among the online machines
 at that location, never the session's own. Tag a machine with `pooltime agent set --location
 local|remote` (see [New sessions](#new-sessions)): the laptop is `local` once you say so, a
@@ -1065,9 +1068,15 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    the session's Claude profile, or has an agent without the `move` capability; when either machine's
    Claude Code is outside rewind's tested range (2.1.346 up to, not including, 2.2.0), or the
    target's is older than the source's; when the session's folder is in no repo; and when the
-   target has no copy of the repo and can't clone it (the repo needs a GitHub remote).
-2. **Wind down.** The source marks the session as moving: stop, remove and rewind of it are
-   refused ("the session is being moved to mini-1"). Replies still go through. Pooltime tells the
+   target has no copy of the repo and can't clone it (the repo needs a GitHub remote). A move back
+   to a machine the session left is refused until that machine has cleaned up after the last move
+   (its stopped job is still there; it may be asleep). A Claude Code update on either machine
+   while a move runs doesn't stop that move: an agent keeps taking its commands until it ends.
+2. **Wind down.** The source first checks the checkout (see **What is refused** below): one that
+   can't move fails the move at once, before the session is told anything. Then
+   it marks the session as moving: stop, remove and rewind of it are refused ("the session is
+   being moved to mini-1"), and so is opening it (attach) from a view or the app ("the session is
+   moving"). Replies still go through. Pooltime tells the
    session it is about to move and asks it to finish or stop the current step, stop the background
    shells, dev servers and subagents it started, and answer with a short handover: what was running
    and what it needs to start again. The move waits for that answer and for the session to be idle,
@@ -1076,7 +1085,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    not asked.
 3. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
    Claude Code keeps under the session's id in the profile), the code, the schedules and the
-   ignored files. From here a failure restarts the session on the source.
+   ignored files. From here a failure restarts the session on the source. From the stop until the
+   session runs on the target, replies to it are refused ("the session is stopped while it moves
+   to mini-1"): one would start it again on the source.
 4. **Send.** The source uploads the pack to the fleet server in resumable chunks. After this the
    source isn't needed: the laptop can sleep. Its cleanup waits until it is back.
 5. **Unpack** (the target). It finds the repo, or clones it first as a new session on a machine
@@ -1090,9 +1101,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    records the move as committed: **that is the only moment ownership changes**, so there is never a
    second copy running. Before it, an abort is always safe and the session carries on at the source.
    After it, the source only cleans up. The target then resumes the session
-   (`claude --bg --resume`, same session and job id) with a first message saying it moved, where its
-   folder is now, that all changes are unstaged, what was running before the move, and its
-   handover. The server's row follows the session to the target.
+   (`claude --bg --resume`, same session and job id, on the model of its last answer) with a first
+   message saying it moved, where its folder is now, that all changes are unstaged, what was
+   running before the move, and its handover. The server's row follows the session to the target.
+   A failed start is tried again (every 2 minutes) on the target, never on the source.
 7. **Check the schedules.** After the resume the agent checks that Claude Code armed them again.
    When it can't tell that they are, the row warns `schedule not restored` and says so. It is
    never silent.
@@ -1104,6 +1116,13 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    "remove it by hand". A main checkout or another worktree is left exactly as it was, uncommitted
    changes included, so the same changes may sit in two places.
 
+   Before a worktree goes, the ignored files the pack did not carry (over a size limit, left by a
+   `-` line of `.pooltime/move`, symlinks, or changed after packing) are copied to
+   `<agent folder>/moves/<move id>.left/` on the source (`~/.pooltime/fleet/moves/…` by default),
+   at their paths, private to you. Build output isn't. The move's last step says "N ignored files
+   not carried were kept in <folder>". If that copy fails, the worktree stays and the row says
+   so. Pooltime never deletes that folder: look through it and delete it yourself.
+
 **Packing and the pack's size.** The code goes as git objects: a WIP commit of the whole work tree
 (tracked and untracked files that git doesn't ignore, built in a temporary index, so the checkout's
 own index and files are untouched), and a `git bundle` of the commits the target can't fetch from
@@ -1111,10 +1130,11 @@ the remote. A branch that is already pushed makes a tiny bundle. Nothing goes to
 limited to 200 MiB on the server; a pack over it fails the move at the packing step, and the error
 names its biggest parts (often untracked build output missing from `.gitignore`).
 
-**What is refused.** Before anything is stopped, the source checks its checkout and refuses when it
-is in the middle of a rebase, merge, cherry-pick or revert (finish or abort it first), when a
-submodule has commits on none of its remotes, or when files Git LFS tracks have changes or unpushed
-commits (LFS isn't carried: push them first).
+**What is refused.** Before the session is told to wind down, and again when it packs, the source
+checks its checkout and refuses when the folder is in no git checkout, when the checkout is in the
+middle of a rebase, merge, cherry-pick or revert (finish or abort it first), when a submodule has
+commits on none of its remotes, or when files Git LFS tracks have changes or unpushed commits (LFS
+isn't carried: push them first). The move fails at once and the session is left as it was.
 
 **Ignored files.** Plans, design notes, QA output and local config are often git-ignored, so every
 ignored file in the checkout is carried unless it is build output. In this order:
@@ -1128,8 +1148,9 @@ ignored file in the checkout is carried unless it is build output. In this order
    and `.env*` and `*.local*` files.
 4. Everything else, each file up to 5 MiB, smallest first until 50 MiB in all.
 
-Files over a limit are skipped. The move lists what it skipped and why, biggest first (50 at most),
-so a missing file shows up. The names of carried files are never logged.
+Files over a limit are skipped, and so are ignored symlinks. The move lists what it skipped and why,
+biggest first (50 at most), so a missing file shows up; the source keeps them when it cleans up
+(above). The names of carried files are never logged.
 
 To change that for one repo, add `.pooltime/move` at the checkout's top. One pattern per line, with
 a `+` (always carry, past the size limits and even inside a build folder) or a `-` (never carry).
@@ -1179,7 +1200,23 @@ the CLI; the app doesn't offer it.
   `/fleet/v1/uploads`.
 
 Session rows carry a `moving` field (`from`, `to`, step, started time and move id) while a move
-runs and after a failure or warning, for 30 minutes. A move's record is kept a week.
+runs and after a failure or warning, for 30 minutes. A move's record is kept a week after it ends;
+one aborted while its source was away is kept until the source confirms, up to 30 days, so the
+source is told when it returns.
+
+**When something is left over.**
+
+- **The source kept the session** ("remove it by hand"): its job and worktree stay and the session
+  stays marked as moving there, so pooltime's own remove of it is refused. On that machine, run
+  `claude rm <job id>` (Claude Code asks for `--discard-unpushed` when the worktree has commits on
+  no remote; the moved work is in the `refs/pooltime/moved/…` ref either way). The server asks
+  the source to finish again every 2 minutes; the next try finds the job gone and ends the move.
+- **The target keeps failing to start it** after the commit: the row shows the error and the
+  server sends the start again every 2 minutes. There is no supported way to run it on the source
+  again: the target owns it from the commit, and a second copy would follow. Fix what the error
+  names on the target (often its Claude Code or its profile), or start it there by hand:
+  `claude --bg --resume <session id>` in the new worktree (`<repo>/.claude/worktrees/moved-<job>`).
+  The next try sees it running and doesn't start it twice.
 
 **Limits.**
 
@@ -1190,7 +1227,7 @@ runs and after a failure or warning, for 30 minutes. A move's record is kept a w
   handover. MCP tasks are bound to the old client's session, so a task is restarted (a fresh watch
   of the same CI run), not continued.
 - Everything comes back unstaged, and stashes aren't carried. Other unpushed local branches (stacked
-  PRs, say) aren't carried either.
+  PRs, say) aren't carried either: the move warns with their names, and the session is told.
 - Only fleet background sessions move, and only while the source is online to pack. The folder must
   be in a git repo, and the target must have the repo or be able to clone it from GitHub; a repo it
   can't reach is refused.
