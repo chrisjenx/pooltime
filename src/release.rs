@@ -1,6 +1,7 @@
 //! Installing a pooltime release from its GitHub assets, without the install script: the
 //! tarball for this platform (`pooltime-X.Y.Z-<target>.tar.gz`), checked against the release's
-//! `SHA256SUMS`, unpacked, run once (`--version` must name the release) and only then renamed
+//! `SHA256SUMS`, whose signatures must check against the release keys built into this binary
+//! ([`ReleaseKeys`]), unpacked, run once (`--version` must name the release) and only then renamed
 //! over the installed binary. The binary it replaces is kept beside it as `pooltime.previous`,
 //! so an update that turns out bad can be undone ([`rollback`]).
 //!
@@ -19,6 +20,15 @@ use crate::version::Version;
 pub const RELEASE_BASE: &str = "https://github.com/chrisjenx/pooltime/releases/download";
 /// The checksum list every release carries.
 pub const SUMS: &str = "SHA256SUMS";
+/// The release's Ed25519 signature of [`SUMS`] (raw, 64 bytes).
+pub const SUMS_ED25519_SIG: &str = "SHA256SUMS.ed25519.sig";
+/// The release's ML-DSA-65 (FIPS 204) signature of [`SUMS`] (raw).
+pub const SUMS_MLDSA65_SIG: &str = "SHA256SUMS.mldsa65.sig";
+/// The first release whose [`SUMS`] is signed. Every earlier release has no signatures, so this
+/// binary can't install it: going back below this version takes `install.sh` with
+/// `POOLTIME_ALLOW_UNSIGNED=1`. (Signing ships in the release after 1.27.0; it adds features,
+/// so release-please makes it 1.28.0.)
+pub const FIRST_SIGNED_RELEASE: &str = "1.28.0";
 /// The kept binary an update replaced.
 pub const PREVIOUS: &str = "pooltime.previous";
 /// An asset is at most this big (a release tarball is about 15 MB).
@@ -142,11 +152,78 @@ impl Fetch for HttpFetch {
     }
 }
 
-/// The release tarball of `version` for `target`, checked against the release's `SHA256SUMS`.
-/// A tarball whose sum differs, or that the list doesn't name, is refused.
+/// The public keys every release's [`SUMS`] is signed with: an Ed25519 key and an ML-DSA-65 key
+/// (FIPS 204, safe against a quantum computer). A release is installed only when **both**
+/// signatures check, so neither a broken classical algorithm nor a flaw in the newer
+/// post-quantum one is enough to get a forged release installed. The keys are built into the
+/// binary (`packaging/release-keys/`), so the download site, the network or a compromised
+/// GitHub release can't change them; the private halves only sign, in the release workflow.
+pub struct ReleaseKeys {
+    /// `SubjectPublicKeyInfo` DER.
+    ed25519: Vec<u8>,
+    /// `SubjectPublicKeyInfo` DER.
+    mldsa65: Vec<u8>,
+}
+
+impl ReleaseKeys {
+    /// The keys pooltime's releases are signed with.
+    pub fn official() -> ReleaseKeys {
+        const ED25519: &str = include_str!("../packaging/release-keys/ed25519.pub.pem");
+        const MLDSA65: &str = include_str!("../packaging/release-keys/mldsa65.pub.pem");
+        ReleaseKeys {
+            ed25519: pem_der(ED25519).expect("the built-in Ed25519 release key is PEM"),
+            mldsa65: pem_der(MLDSA65).expect("the built-in ML-DSA-65 release key is PEM"),
+        }
+    }
+
+    /// Keys from `SubjectPublicKeyInfo` DER (tests sign with their own).
+    pub fn from_der(ed25519: Vec<u8>, mldsa65: Vec<u8>) -> ReleaseKeys {
+        ReleaseKeys { ed25519, mldsa65 }
+    }
+
+    /// Whether `ed25519_sig` and `mldsa65_sig` both sign `msg` with these keys.
+    pub fn verify(&self, msg: &[u8], ed25519_sig: &[u8], mldsa65_sig: &[u8]) -> anyhow::Result<()> {
+        use aws_lc_rs::signature::{UnparsedPublicKey, ED25519, ML_DSA_65};
+        UnparsedPublicKey::new(&ED25519, &self.ed25519)
+            .verify(msg, ed25519_sig)
+            .map_err(|_| anyhow!("its Ed25519 signature does not match pooltime's release key"))?;
+        UnparsedPublicKey::new(&ML_DSA_65, &self.mldsa65)
+            .verify(msg, mldsa65_sig)
+            .map_err(|_| {
+                anyhow!("its ML-DSA-65 signature does not match pooltime's release key")
+            })?;
+        Ok(())
+    }
+}
+
+/// Why `version` can't be installed by this binary when it predates signing
+/// ([`FIRST_SIGNED_RELEASE`]): it has no signatures to check.
+pub fn unsigned_release(version: &Version) -> Option<String> {
+    let floor = Version::parse(FIRST_SIGNED_RELEASE).expect("valid");
+    (*version < floor).then(|| {
+        format!(
+            "{version} is older than {floor}, the first signed release: pooltime installs only \
+             signed releases (install.sh with POOLTIME_ALLOW_UNSIGNED=1 can still install it)"
+        )
+    })
+}
+
+/// The DER of the first PEM block in `text`.
+fn pem_der(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let body = text.split("-----").nth(2)?;
+    let b64: String = body.split_whitespace().collect();
+    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+}
+
+/// The release tarball of `version` for `target`, checked against the release's `SHA256SUMS`
+/// after that list's signatures check against `keys`. A list without both signatures, or whose
+/// signatures don't check, is refused, and so is a tarball whose sum differs or that the list
+/// doesn't name.
 pub async fn download_verified(
     fetch: &dyn Fetch,
     base: &str,
+    keys: &ReleaseKeys,
     version: &Version,
     target: &str,
 ) -> anyhow::Result<Vec<u8>> {
@@ -155,6 +232,20 @@ pub async fn download_verified(
         .get(&format!("{base}/v{version}/{SUMS}"))
         .await
         .with_context(|| format!("downloading {SUMS} of {version}"))?;
+    let mut sigs = Vec::new();
+    for name in [SUMS_ED25519_SIG, SUMS_MLDSA65_SIG] {
+        sigs.push(
+            fetch
+                .get(&format!("{base}/v{version}/{name}"))
+                .await
+                .with_context(|| {
+                    format!("pooltime {version} has no signature ({name}); not installing")
+                })?,
+        );
+    }
+    keys.verify(&sums, &sigs[0], &sigs[1]).with_context(|| {
+        format!("{SUMS} of {version} is not signed by pooltime; not installing")
+    })?;
     let sums = String::from_utf8_lossy(&sums);
     let want = listed_sum(&sums, &asset)
         .ok_or_else(|| anyhow!("{SUMS} of {version} does not list {asset}; not installing"))?;
@@ -312,6 +403,7 @@ pub fn rollback(dir: &Path) -> anyhow::Result<PathBuf> {
 pub async fn install_release(
     fetch: &dyn Fetch,
     base: &str,
+    keys: &ReleaseKeys,
     dir: &Path,
     version: &Version,
     probe: Probe<'_>,
@@ -327,7 +419,7 @@ pub async fn install_release(
             previous: previous.is_file().then_some(previous),
         });
     }
-    let tarball = download_verified(fetch, base, version, target).await?;
+    let tarball = download_verified(fetch, base, keys, version, target).await?;
     install_tarball(dir, &tarball, version, probe)
 }
 
@@ -381,6 +473,54 @@ pub(crate) mod tests {
         std::fs::read(out).unwrap()
     }
 
+    /// A release signer with its own keys, standing in for the release workflow's.
+    pub(crate) struct Signer {
+        ed: aws_lc_rs::signature::Ed25519KeyPair,
+        ml: aws_lc_rs::signature::PqdsaKeyPair,
+    }
+
+    impl Signer {
+        pub(crate) fn new() -> Signer {
+            use aws_lc_rs::signature::{Ed25519KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
+            Signer {
+                ed: Ed25519KeyPair::generate().unwrap(),
+                ml: PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap(),
+            }
+        }
+
+        pub(crate) fn keys(&self) -> ReleaseKeys {
+            use aws_lc_rs::encoding::AsDer;
+            use aws_lc_rs::signature::KeyPair;
+            ReleaseKeys::from_der(
+                self.ed.public_key().as_der().unwrap().as_ref().to_vec(),
+                self.ml.public_key().as_der().unwrap().as_ref().to_vec(),
+            )
+        }
+
+        /// `(Ed25519, ML-DSA-65)` signatures of `msg`.
+        pub(crate) fn sign(&self, msg: &[u8]) -> (Vec<u8>, Vec<u8>) {
+            let mut ml = vec![0u8; 8192];
+            let n = self.ml.sign(msg, &mut ml).unwrap();
+            ml.truncate(n);
+            (self.ed.sign(msg).as_ref().to_vec(), ml)
+        }
+
+        /// Sign the `SHA256SUMS` `f` serves for `version` under base `B`.
+        pub(crate) fn sign_release(&self, f: &mut FakeFetch, version: &str) {
+            let (ed, ml) = self.sign(&f.bodies[&format!("B/v{version}/{SUMS}")]);
+            f.bodies
+                .insert(format!("B/v{version}/{SUMS_ED25519_SIG}"), ed);
+            f.bodies
+                .insert(format!("B/v{version}/{SUMS_MLDSA65_SIG}"), ml);
+        }
+    }
+
+    /// One signer for every test here (generating ML-DSA keys isn't free).
+    pub(crate) fn signer() -> &'static Signer {
+        static S: std::sync::OnceLock<Signer> = std::sync::OnceLock::new();
+        S.get_or_init(Signer::new)
+    }
+
     fn release(version: &str, tarball: &[u8], listed: Option<&str>) -> FakeFetch {
         let asset = asset_name(&v(version), "t");
         let sum = listed.map_or_else(|| sha256_hex(tarball), str::to_owned);
@@ -391,7 +531,86 @@ pub(crate) mod tests {
         );
         f.bodies
             .insert(format!("B/v{version}/{asset}"), tarball.to_vec());
+        signer().sign_release(&mut f, version);
         f
+    }
+
+    #[test]
+    fn the_built_in_release_keys_load_and_refuse_what_they_did_not_sign() {
+        let keys = ReleaseKeys::official();
+        // SubjectPublicKeyInfo: 12 + 32 bytes for Ed25519, 22 + 1952 for ML-DSA-65.
+        assert_eq!(keys.ed25519.len(), 44);
+        assert_eq!(keys.mldsa65.len(), 1974);
+        let (ed, ml) = signer().sign(b"SUMS");
+        assert!(keys.verify(b"SUMS", &ed, &ml).is_err());
+    }
+
+    #[test]
+    fn releases_from_before_signing_are_named_as_such() {
+        let e = unsigned_release(&v("1.27.0")).unwrap();
+        assert!(
+            e.contains("older than 1.28.0, the first signed release"),
+            "{e}"
+        );
+        assert!(unsigned_release(&v("1.20.0")).is_some());
+        assert_eq!(unsigned_release(&v(FIRST_SIGNED_RELEASE)), None);
+        assert_eq!(unsigned_release(&v("1.28.1")), None);
+        assert_eq!(unsigned_release(&v("2.0.0")), None);
+    }
+
+    #[test]
+    fn install_sh_carries_the_same_release_keys() {
+        let script = include_str!("../install.sh");
+        for key in [
+            include_str!("../packaging/release-keys/ed25519.pub.pem"),
+            include_str!("../packaging/release-keys/mldsa65.pub.pem"),
+        ] {
+            assert!(script.contains(key.trim()), "install.sh lacks {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_release_whose_signatures_do_not_check_is_refused() {
+        let tarball = fake_tarball("1.2.3");
+        let keys = signer().keys();
+        let refused = |f: FakeFetch| {
+            let keys = &keys;
+            async move {
+                format!(
+                    "{:#}",
+                    download_verified(&f, "B", keys, &v("1.2.3"), "t")
+                        .await
+                        .unwrap_err()
+                )
+            }
+        };
+
+        // No signatures at all (a release from before signing, or stripped).
+        let mut f = release("1.2.3", &tarball, None);
+        f.bodies.remove(&format!("B/v1.2.3/{SUMS_MLDSA65_SIG}"));
+        let e = refused(f).await;
+        assert!(e.contains("has no signature"), "{e}");
+
+        // The list changed after signing (a tarball swapped along with its sum).
+        let mut f = release("1.2.3", &tarball, None);
+        let sums = f.bodies.get_mut("B/v1.2.3/SHA256SUMS").unwrap();
+        sums[0] = b'1';
+        let e = refused(f).await;
+        assert!(e.contains("not signed by pooltime"), "{e}");
+
+        // Signed by someone else's keys.
+        let mut f = release("1.2.3", &tarball, None);
+        Signer::new().sign_release(&mut f, "1.2.3");
+        let e = refused(f).await;
+        assert!(e.contains("Ed25519 signature does not match"), "{e}");
+
+        // One good signature isn't enough: both algorithms must check.
+        let mut f = release("1.2.3", &tarball, None);
+        let other = Signer::new();
+        let (_, ml) = other.sign(&f.bodies["B/v1.2.3/SHA256SUMS"]);
+        f.bodies.insert(format!("B/v1.2.3/{SUMS_MLDSA65_SIG}"), ml);
+        let e = refused(f).await;
+        assert!(e.contains("ML-DSA-65 signature does not match"), "{e}");
     }
 
     #[test]
@@ -415,7 +634,7 @@ pub(crate) mod tests {
     async fn a_tarball_whose_checksum_differs_is_refused() {
         let tarball = fake_tarball("1.2.3");
         let f = release("1.2.3", &tarball, Some(&"f".repeat(64)));
-        let e = download_verified(&f, "B", &v("1.2.3"), "t")
+        let e = download_verified(&f, "B", &signer().keys(), &v("1.2.3"), "t")
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("checksum mismatch"), "{e:#}");
@@ -424,14 +643,17 @@ pub(crate) mod tests {
         let mut f = release("1.2.3", &tarball, None);
         f.bodies
             .insert("B/v1.2.3/SHA256SUMS".into(), b"nothing here\n".to_vec());
-        let e = download_verified(&f, "B", &v("1.2.3"), "t")
+        signer().sign_release(&mut f, "1.2.3");
+        let e = download_verified(&f, "B", &signer().keys(), &v("1.2.3"), "t")
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("does not list"), "{e:#}");
 
         let f = release("1.2.3", &tarball, None);
         assert_eq!(
-            download_verified(&f, "B", &v("1.2.3"), "t").await.unwrap(),
+            download_verified(&f, "B", &signer().keys(), &v("1.2.3"), "t")
+                .await
+                .unwrap(),
             tarball
         );
     }
@@ -494,18 +716,33 @@ pub(crate) mod tests {
             format!("{}  {asset}\n", sha256_hex(&tarball)).into_bytes(),
         );
         f.bodies.insert(format!("B/v1.2.3/{asset}"), tarball);
-        let done = install_release(&f, "B", dir.path(), &v("1.2.3"), &probe_version)
-            .await
-            .unwrap();
+        signer().sign_release(&mut f, "1.2.3");
+        let done = install_release(
+            &f,
+            "B",
+            &signer().keys(),
+            dir.path(),
+            &v("1.2.3"),
+            &probe_version,
+        )
+        .await
+        .unwrap();
         assert_eq!(done.previous, None);
         assert_eq!(probe_version(&done.bin), Some(v("1.2.3")));
 
         // A second run for the same version downloads nothing and keeps `pooltime.previous`.
         std::fs::write(dir.path().join(PREVIOUS), "older").unwrap();
         let asked = f.asked.lock().unwrap().len();
-        let again = install_release(&f, "B", dir.path(), &v("1.2.3"), &probe_version)
-            .await
-            .unwrap();
+        let again = install_release(
+            &f,
+            "B",
+            &signer().keys(),
+            dir.path(),
+            &v("1.2.3"),
+            &probe_version,
+        )
+        .await
+        .unwrap();
         assert_eq!(f.asked.lock().unwrap().len(), asked);
         assert_eq!(again.previous, Some(dir.path().join(PREVIOUS)));
         assert_eq!(std::fs::read(dir.path().join(PREVIOUS)).unwrap(), b"older");

@@ -5,7 +5,7 @@
 //!   an older version), the agent installs the target the way pooltime was installed here:
 //!   Homebrew runs `brew update` (skipped when `HOMEBREW_NO_AUTO_UPDATE` is set) and `brew
 //!   upgrade chrisjenx/tap/pooltime`; a standalone binary gets the release tarball, checked
-//!   against the release's `SHA256SUMS` and run once before it replaces the old one
+//!   against the release's signed `SHA256SUMS` ([`crate::release::ReleaseKeys`]) and run once before it replaces the old one
 //!   ([`crate::release`]). A binary this user can't write is reported as needing root; nothing
 //!   runs `sudo`. Builds from source never update.
 //! - **Then** a pool service on this machine moves onto the new binary without closing its port
@@ -281,6 +281,14 @@ pub fn plan(method: &Method, current: &Version, target: &Version, pinned: bool) 
             "{target} is older than {following}, the first release that follows the fleet's version"
         ));
     }
+    // A signed-era binary (this one, in practice) installs only signed releases: a pin from
+    // before signing would otherwise fail every hour with "has no signature".
+    let signed = Version::parse(crate::release::FIRST_SIGNED_RELEASE).expect("valid");
+    if *current >= signed {
+        if let Some(why) = crate::release::unsigned_release(target) {
+            return Plan::Blocked(why);
+        }
+    }
     match method {
         Method::Homebrew { .. } if target < current => Plan::Blocked(format!(
             "Homebrew installs only the newest release; it can't go back to {target}"
@@ -306,7 +314,8 @@ pub trait UpdateSys: Send + Sync {
     async fn brew_update(&self, brew: &Path) -> anyhow::Result<()>;
     /// `brew upgrade chrisjenx/tap/pooltime`.
     async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()>;
-    /// Download `version`, check it against the release's `SHA256SUMS` and install it in `dir`.
+    /// Download `version`, check it against the release's signed `SHA256SUMS` and install it in
+    /// `dir`.
     async fn install_release(&self, dir: &Path, version: &Version) -> anyhow::Result<()>;
     /// What `bin --version` says.
     async fn version_of(&self, bin: &Path) -> Option<Version>;
@@ -811,6 +820,7 @@ impl UpdateSys for RealSys {
         let tarball = crate::release::download_verified(
             &fetch,
             &base,
+            &crate::release::ReleaseKeys::official(),
             &version,
             crate::release::this_target().context("no release builds for this platform")?,
         )
@@ -997,6 +1007,21 @@ mod tests {
         assert_eq!(
             plan(&brew(), &v("1.19.0"), &v("1.20.0"), false),
             Plan::Install(v("1.20.0"))
+        );
+        // A signed-era binary can't go back to a release from before signing: it has no
+        // signatures, so it is blocked with the reason instead of failing every hour.
+        let signed = v(crate::release::FIRST_SIGNED_RELEASE);
+        assert!(matches!(
+            plan(&script(), &v("1.30.0"), &v("1.27.0"), true),
+            Plan::Blocked(w) if w.contains(&format!("older than {signed}, the first signed release"))
+        ));
+        assert_eq!(
+            plan(&script(), &v("1.30.0"), &signed, true),
+            Plan::Install(signed.clone())
+        );
+        assert_eq!(
+            plan(&script(), &v("1.27.0"), &signed, false),
+            Plan::Install(signed)
         );
     }
 

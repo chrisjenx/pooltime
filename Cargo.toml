@@ -1,8 +1,8 @@
 [workspace]
-members = [".", "harness", "crates/pooltime-plugin", "crates/pooltime-plugin-slack"]
+members = [".", "harness", "crates/pooltime-plugin", "crates/pooltime-plugin-slack", "crates/pooltime-release-sign"]
 # `cargo clippy --all-targets` / `cargo test` at the root also cover the harness (its unit tests
 # need neither bun nor bro; running it does, see harness/README.md).
-default-members = [".", "harness", "crates/pooltime-plugin", "crates/pooltime-plugin-slack"]
+default-members = [".", "harness", "crates/pooltime-plugin", "crates/pooltime-plugin-slack", "crates/pooltime-release-sign"]
 
 [package]
 name = "pooltime"
@@ -50,7 +50,9 @@ zstd = "0.14.5"
 tar = "0.4"
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "aws_lc_rs"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# prefer-post-quantum: TLS key exchange leads with X25519MLKEM768 (hybrid post-quantum), so
+# recorded traffic (tokens included) can't be decrypted later by a quantum computer.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 hyper = { version = "1.12.0", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "service", "http1", "http2"] }
 rustls-pki-types = "1.16.0"

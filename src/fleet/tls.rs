@@ -415,6 +415,16 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::TlsAcceptor;
 
+    /// Every TLS connection pooltime makes or serves (reqwest falls back to this same provider)
+    /// offers the hybrid post-quantum key exchange first (rustls' `prefer-post-quantum`).
+    #[test]
+    fn tls_key_exchange_leads_with_hybrid_post_quantum() {
+        assert_eq!(
+            provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
     async fn tls_echo(m: &TlsMaterial) -> u16 {
         let acceptor = TlsAcceptor::from(server_config(m).unwrap());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

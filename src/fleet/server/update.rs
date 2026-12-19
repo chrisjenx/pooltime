@@ -37,9 +37,24 @@ pub enum Policy {
 }
 
 impl Policy {
-    /// `server`, `latest` or a version (`1.20.0`, `v1.20.0`) no older than
-    /// [`FIRST_FOLLOWING_RELEASE`].
+    /// `server`, `latest` or a version (`1.28.0`, `v1.28.0`) no older than
+    /// [`FIRST_FOLLOWING_RELEASE`] or the first signed release
+    /// ([`crate::release::FIRST_SIGNED_RELEASE`]): this pooltime installs only signed releases,
+    /// so machines would fail to go to an older pin every hour.
     pub fn parse(s: &str) -> Result<Policy, String> {
+        let p = Policy::parse_saved(s)?;
+        if let Policy::Pinned(v) = &p {
+            if let Some(why) = crate::release::unsigned_release(v) {
+                return Err(why);
+            }
+        }
+        Ok(p)
+    }
+
+    /// As [`Policy::parse`], but a pin from before signing that was saved by an older release
+    /// still loads: its machines that run an older release stay on it, and newer ones report
+    /// why they can't go back to it ([`crate::fleet::agent::update::plan`]).
+    fn parse_saved(s: &str) -> Result<Policy, String> {
         match s.trim() {
             "server" => Ok(Policy::Server),
             "latest" => Ok(Policy::Latest),
@@ -93,7 +108,7 @@ pub fn load(fleet_dir: &Path) -> anyhow::Result<Policy> {
     };
     let j: PolicyJson =
         serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
-    Policy::parse(&j.target).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    Policy::parse_saved(&j.target).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
 pub fn save(fleet_dir: &Path, policy: &Policy) -> anyhow::Result<()> {
@@ -291,9 +306,16 @@ mod tests {
         assert_eq!(Policy::parse("server"), Ok(Policy::Server));
         assert_eq!(Policy::parse("latest"), Ok(Policy::Latest));
         assert_eq!(
-            Policy::parse("v1.20.0"),
-            Ok(Policy::Pinned(Version::parse("1.20.0").unwrap()))
+            Policy::parse("v1.28.0"),
+            Ok(Policy::Pinned(Version::parse("1.28.0").unwrap()))
         );
+        // Releases from before signing can't be installed by this pooltime.
+        assert!(Policy::parse("1.27.0")
+            .unwrap_err()
+            .contains("older than 1.28.0, the first signed release"));
+        assert!(Policy::parse("1.20.0")
+            .unwrap_err()
+            .contains("first signed release"));
         // 1.19.0 is the release before this code: its agents follow GitHub's newest release.
         assert!(Policy::parse("1.19.0")
             .unwrap_err()
@@ -320,6 +342,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(f.current(), Policy::Latest);
+        // A pin from before signing saved by an older release still loads.
+        std::fs::write(d.path().join(POLICY_FILE), r#"{"target": "1.25.0"}"#).unwrap();
+        assert_eq!(
+            load(d.path()).unwrap(),
+            Policy::Pinned(Version::parse("1.25.0").unwrap())
+        );
+        save(d.path(), &Policy::Latest).unwrap();
         // Broken: the last good one stays.
         std::fs::write(d.path().join(POLICY_FILE), "{").unwrap();
         filetime::set_file_mtime(

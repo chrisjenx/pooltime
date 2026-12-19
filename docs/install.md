@@ -21,8 +21,8 @@ Optional on macOS: `brew install terminal-notifier`, so clicking an alert opens 
 
 ## Install script
 
-Downloads the release binary for your platform, checks its sha256 and puts it in `~/.local/bin`.
-It never uses sudo.
+Downloads the release binary for your platform, checks the release's signatures and the binary's
+sha256, and puts it in `~/.local/bin`. It never uses sudo.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/chrisjenx/pooltime/main/install.sh | sh
@@ -33,8 +33,46 @@ curl -fsSL https://raw.githubusercontent.com/chrisjenx/pooltime/main/install.sh 
 | `POOLTIME_INSTALL_DIR` | `~/.local/bin` | where to put the binary |
 | `POOLTIME_VERSION` | latest release | pin a version, e.g. `1.0.0` |
 | `POOLTIME_RELEASE_BASE` | GitHub releases | download base URL (mirrors) |
+| `POOLTIME_ALLOW_UNSIGNED` | unset | `1` installs a release with no signatures (releases from before signing) |
 
 Prebuilt archives are also attached to each [GitHub release](https://github.com/chrisjenx/pooltime/releases).
+
+### Signed releases
+
+Every release's `SHA256SUMS` is signed twice: with Ed25519, and with ML-DSA-65 (the NIST
+post-quantum signature standard, FIPS 204) so that the signatures stay unforgeable once quantum
+computers can break Ed25519. The public keys are built into pooltime and `install.sh`, and kept in
+[`packaging/release-keys/`](../packaging/release-keys/). The private keys exist only as a
+release-workflow secret and in the owner's password manager.
+
+- `pooltime update`, a fleet agent following its server's version and `pooltime server
+  self-update` install a release only when **both** signatures check and the tarball matches
+  `SHA256SUMS`. A release with a missing or wrong signature is refused, wherever it was downloaded
+  from (GitHub, a `POOLTIME_RELEASE_BASE` mirror or anything in between).
+- `install.sh` checks the signatures with `openssl` where it can, found by checking a signature
+  of its own first: OpenSSL 3.5 or newer checks both, OpenSSL 3.0 to 3.4 Ed25519 only, and OpenSSL
+  1.1.1 (Debian 11, Ubuntu 20.04, RHEL 8) and LibreSSL (macOS's `/usr/bin/openssl`) neither; it
+  says which it skipped, and then relies on HTTPS and the checksum. A signature that is checked
+  and doesn't match stops the install; so does one that can't be downloaded. A release with none
+  (anything before 1.28.0) stops it unless `POOLTIME_ALLOW_UNSIGNED=1`.
+- pooltime itself can't install a release from before 1.28.0, the first signed one: a fleet pin
+  below it is refused, and an agent told to go to one reports why instead.
+- Homebrew installs check the formula's sha256 instead, which the release workflow writes from the
+  same `SHA256SUMS`.
+
+To check a download by hand (OpenSSL 3.5+):
+
+```sh
+for alg in ed25519 mldsa65; do
+  openssl pkeyutl -verify -pubin -inkey packaging/release-keys/$alg.pub.pem -rawin \
+    -in SHA256SUMS -sigfile SHA256SUMS.$alg.sig
+done
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+pooltime's own HTTPS connections (to the model providers, GitHub and the fleet server) offer the
+hybrid post-quantum key exchange X25519MLKEM768 first, so traffic recorded today can't be decrypted
+later by a quantum computer.
 
 ## From source
 
@@ -181,7 +219,7 @@ the way this binary was installed:
 | Installed with | `pooltime update` runs |
 |---|---|
 | Homebrew (`<prefix>/Cellar/pooltime/...`) | `brew upgrade chrisjenx/tap/pooltime` |
-| the install script (a `pooltime` binary in a directory you can write, e.g. `~/.local/bin`) | that release's `install.sh` for the same directory: download, sha256 check, atomic replace |
+| the install script (a `pooltime` binary in a directory you can write, e.g. `~/.local/bin`) | the release's tarball into the same directory: signatures and sha256 checked ([signed releases](#signed-releases)), the new binary run, atomic replace (the old one kept as `pooltime.previous`) |
 | `cargo install` (`~/.cargo/bin`) | nothing: it prints the `cargo install` command and exits 1 |
 | a build under a cargo `target/` directory, or anything else | nothing: it says what to do and exits 1 |
 

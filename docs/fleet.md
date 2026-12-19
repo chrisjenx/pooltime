@@ -2006,12 +2006,15 @@ is the server's own version. Change it on the server; a running server uses the 
 ```sh
 pooltime server update-policy                    # the target, self-update state, each machine's versions
 pooltime server update-policy --target latest    # the newest release, as each machine finds it
-pooltime server update-policy --target 1.20.0    # pin one version (machines newer than it go back)
+pooltime server update-policy --target 1.28.0    # pin one version (machines newer than it go back)
 pooltime server update-policy --target server    # back to the server's own version (the default)
 ```
 
-A pin must be 1.20.0 or newer: older agents don't follow their server and would update past it
-again. The policy is kept in `update-policy.json` in the server's fleet dir.
+A pin must be 1.28.0 or newer, the first signed release: pooltime installs only signed releases
+(see [install.md](install.md)), so machines couldn't go to an older one. (Older agents also don't
+follow their server: before 1.20.0 they would update past the pin again.) A pin from before
+signing that an older server saved still loads; machines on 1.28.0 or newer then report why they
+can't go to it instead of trying every hour. The policy is kept in `update-policy.json` in the server's fleet dir.
 
 ### How an agent updates
 
@@ -2027,8 +2030,10 @@ whenever the server's target changes, and every hour:
     Homebrew installs only the tap's newest release: a machine can end up newer than the target,
     and a pin older than the installed version is reported, not installed.
   - **A release tarball** (a standalone binary, e.g. `install.sh`'s `~/.local/bin`): the release's
-    `pooltime-X.Y.Z-<target>.tar.gz` is downloaded and checked against the release's `SHA256SUMS`
-    (a mismatch, or a list that doesn't name the file, is refused). The new binary must run and
+    `pooltime-X.Y.Z-<target>.tar.gz` is downloaded and checked against the release's `SHA256SUMS`,
+    whose Ed25519 and ML-DSA-65 signatures must check against the keys built into pooltime
+    ([signed releases](install.md#signed-releases)); a bad or missing signature, a mismatch, or a
+    list that doesn't name the file, is refused. The new binary must run and
     name the version (`--version`) before it replaces the old one, which is kept beside it as
     `pooltime.previous`.
   - **A binary this user can't write** (root-owned `/usr/local/bin`) is reported as "needs root";
@@ -2079,7 +2084,8 @@ It moves to the newest release, or with a pinned policy (`update-policy --target
 and never past it (and never back from a newer version). Carefully, because the pool must not go
 down:
 
-1. The release tarball is checked against `SHA256SUMS`, and the new binary must run and name the
+1. The release tarball is checked against the signed `SHA256SUMS` ([signed
+   releases](install.md#signed-releases)), and the new binary must run and name the
    release before it replaces the old one (kept as `pooltime.previous`). Any failure changes
    nothing.
 2. The pool moves onto it without closing its port (the supervisor re-executes in place, as
