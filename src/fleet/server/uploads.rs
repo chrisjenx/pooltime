@@ -333,11 +333,12 @@ impl Uploads {
         }
         let chunks = chunks_of(s.size, cfg.chunk_size);
         let received = if state == UploadState::Receiving {
+            // Without its chunk map it can't say which chunks it has: dropped (the orphan sweep
+            // deletes its data).
             std::fs::read(cfg.dir.join(format!("{id}.chunks")))
                 .ok()
                 .filter(|b| b.len() == chunks)
-                .map(|b| b.iter().map(|&c| c == 1).collect())
-                .unwrap_or_else(|| vec![false; chunks])
+                .map(|b| b.iter().map(|&c| c == 1).collect())?
         } else {
             vec![true; chunks]
         };
@@ -451,23 +452,35 @@ impl Uploads {
     /// Delete uploads untouched for the ttl (and the records of fetched ones as old), and move
     /// packs completed longer than the pack ttl ago.
     pub fn sweep(&self, now: Instant) {
-        let gone: Vec<String> = self
-            .lock()
+        let mut map = self.lock();
+        let gone: Vec<String> = map
             .iter()
             .filter(|(_, u)| u.expired(&self.cfg, now))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in gone {
-            self.remove(&id, now);
+        if gone.is_empty() {
+            return;
+        }
+        for id in &gone {
+            map.remove(id);
+        }
+        self.save(&map, now);
+        for id in &gone {
+            self.remove_files(id);
         }
     }
 
     fn remove(&self, id: &str, now: Instant) {
         let mut map = self.lock();
         map.remove(id);
+        self.save(&map, now);
+        self.remove_files(id);
+    }
+
+    /// Delete an upload's data and chunk map (after the index no longer lists it).
+    fn remove_files(&self, id: &str) {
         let _ = std::fs::remove_file(self.file(id));
         let _ = std::fs::remove_file(self.chunks_file(id));
-        self.save(&map, now);
     }
 
     /// The upload `id` of `owner` (sweeping first).
@@ -673,6 +686,7 @@ impl Uploads {
         f.seek(SeekFrom::Start(start)).map_err(io)?;
         f.write_all(bytes).map_err(io)?;
         // Marked in only once its data is written, so a restart never counts a chunk it lacks.
+        // Neither is fsynced: a power loss can cost a re-upload (`check` then finds a mismatch).
         let mut marks = open(self.chunks_file(id))?;
         marks.seek(SeekFrom::Start(index as u64)).map_err(io)?;
         marks.write_all(&[1]).map_err(io)?;
@@ -741,7 +755,9 @@ impl Uploads {
         if matches!(u.state, UploadState::Fetching | UploadState::Done) {
             return false;
         }
-        if u.kind == UploadKind::MovePack && u.machine != machine {
+        if u.kind == UploadKind::MovePack
+            && (u.machine != machine || u.state != UploadState::Complete)
+        {
             return false;
         }
         u.state = UploadState::Fetching;
@@ -773,12 +789,11 @@ impl Uploads {
         let mut map = self.lock();
         let Some(u) = map.get_mut(id) else { return };
         u.touched = now;
+        let done = outcome.is_ok();
         match outcome {
             Ok(path) => {
                 u.state = UploadState::Done;
                 u.path = Some(path);
-                let _ = std::fs::remove_file(self.file(id));
-                let _ = std::fs::remove_file(self.chunks_file(id));
             }
             Err(e) => {
                 u.state = UploadState::Failed;
@@ -786,7 +801,11 @@ impl Uploads {
                 u.told = false;
             }
         }
+        // Saved first: a crash in between leaves orphan files, which the next start deletes.
         self.save(&map, now);
+        if done {
+            self.remove_files(id);
+        }
     }
 
     /// Cancel: forget it and delete its data.
@@ -821,7 +840,8 @@ impl Uploads {
             let ready = match u.kind {
                 UploadKind::Session => u.state == UploadState::Fetching,
                 UploadKind::MovePack => {
-                    matches!(u.state, UploadState::Complete | UploadState::Fetching)
+                    u.completed.is_some()
+                        && matches!(u.state, UploadState::Complete | UploadState::Fetching)
                 }
             };
             if !ready {
@@ -1386,6 +1406,57 @@ mod tests {
         assert!(u.content("mini-1", &id, 0, now).is_ok());
         u.delete(SOURCE, &id, now).unwrap();
         assert!(!u.exists(&id));
+    }
+
+    #[test]
+    fn an_unchecked_pack_is_neither_fetched_nor_served() {
+        let d = tempfile::tempdir().unwrap();
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        let data = [5u8; 20];
+        let id = u
+            .create_pack(SOURCE, "mv1", "mini-1", &req(&data), now)
+            .unwrap()
+            .upload_id;
+        send_pack(&u, &id, &data, now);
+        assert!(!u.fetching(&id, "mini-1", now), "not checked yet");
+        assert!(matches!(
+            u.content("mini-1", &id, 0, now),
+            Err(UploadError::Conflict(_))
+        ));
+        u.check(SOURCE, &id, now).unwrap();
+        assert!(u.fetching(&id, "mini-1", now));
+        assert!(u.content("mini-1", &id, 0, now).is_ok());
+    }
+
+    #[test]
+    fn an_incomplete_upload_without_its_chunk_map_is_dropped_on_start() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = small(d.path());
+        let now = Instant::now();
+        let (lost, short) = {
+            let u = Uploads::new(cfg.clone()).unwrap();
+            let ids = [0u8, 1].map(|b| {
+                u.create("phone", "s", "m", &req(&[b; 40]), now)
+                    .unwrap()
+                    .upload_id
+            });
+            for id in &ids {
+                u.put_chunk("phone", id, 0, &[0; 16], now).unwrap();
+            }
+            (ids[0].clone(), ids[1].clone())
+        };
+        std::fs::remove_file(cfg.dir.join(format!("{lost}.chunks"))).unwrap();
+        std::fs::write(cfg.dir.join(format!("{short}.chunks")), [1u8]).unwrap();
+        let u = Uploads::new(cfg.clone()).unwrap();
+        for id in [&lost, &short] {
+            assert_eq!(
+                u.status("phone", id, Instant::now()),
+                Err(UploadError::NotFound)
+            );
+            assert!(!u.exists(id), "its data went too");
+        }
+        assert_eq!(u.held(), 0);
     }
 
     #[test]
