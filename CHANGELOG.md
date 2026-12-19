@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.25.0](https://github.com/chrisjenx/pooltime/compare/v1.24.0...v1.25.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** [@remote](https://github.com/remote) and [@local](https://github.com/local) machine targets ([#166](https://github.com/chrisjenx/pooltime/issues/166)) ([2aed95d](https://github.com/chrisjenx/pooltime/commit/2aed95d5900d017d478f78557d40866705d665b8))
+* **fleet:** sessions talk across machines ([#170](https://github.com/chrisjenx/pooltime/issues/170)) ([aa08182](https://github.com/chrisjenx/pooltime/commit/aa0818255decea241125285ab2b6e18fefc6e43e))
+
+
+### Bug Fixes
+
+* **view:** opening a session leaves nothing in the shell's scrollback ([#168](https://github.com/chrisjenx/pooltime/issues/168)) ([d24d2f1](https://github.com/chrisjenx/pooltime/commit/d24d2f1b2e215d1e3f7e2c674185972a16e4565d))
+
 ## [1.24.0](https://github.com/chrisjenx/pooltime/compare/v1.23.1...v1.24.0) (2026-12-19)
 
 
