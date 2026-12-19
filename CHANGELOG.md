@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.28.0](https://github.com/chrisjenx/pooltime/compare/v1.27.0...v1.28.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** sessions copy files from another machine with fleet_fetch ([#188](https://github.com/chrisjenx/pooltime/issues/188)) ([5eb519e](https://github.com/chrisjenx/pooltime/commit/5eb519e0616e3428ced265b558de3eaeaf680708))
+* releases are signed (Ed25519 + post-quantum ML-DSA-65) and pooltime installs only signed releases ([#183](https://github.com/chrisjenx/pooltime/issues/183)) ([c32c404](https://github.com/chrisjenx/pooltime/commit/c32c404e5485a52948e0127ecf9b3cc7fcfe54ff))
+
+
+### Bug Fixes
+
+* **app:** a laptop session's conversation and files open instead of loading forever ([#191](https://github.com/chrisjenx/pooltime/issues/191)) ([6635cee](https://github.com/chrisjenx/pooltime/commit/6635ceefeda0a957862687dc2c064fdf3e10a15f))
+* **fleet:** session moves return home, keep file modes, and can start from inside a session ([#193](https://github.com/chrisjenx/pooltime/issues/193)) ([735b1be](https://github.com/chrisjenx/pooltime/commit/735b1be8bea75eb6578d4f196d97f428297770a2))
+
 ## [1.27.0](https://github.com/chrisjenx/pooltime/compare/v1.26.2...v1.27.0) (2026-12-19)
 
 
