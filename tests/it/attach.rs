@@ -7,20 +7,13 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use pooltime::fleet::server::auth::Role;
 use pooltime::fleet::server::Settings;
-use pooltime::fleet::tls::{self, Trust};
+use pooltime::fleet::tls::Trust;
 use pooltime::fleet::tunnel::client::Dialer;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::fleet_rig::pinned_cert;
 use crate::fleet_server::{machine, start, Fleet};
-
-/// The server's certificate in a file, as an agent pins it.
-async fn pinned_cert(f: &Fleet, dir: &tempfile::TempDir) -> PathBuf {
-    let pem = tls::join_trust(&f.base, &f.fingerprint).await.unwrap();
-    let path = dir.path().join("server.pem");
-    std::fs::write(&path, pem).unwrap();
-    path
-}
 
 fn with_caps(caps: &[&str]) -> pooltime::fleet::proto::MachineReport {
     let mut m = machine("laptop", &["app"], 1);
@@ -216,4 +209,226 @@ async fn attach_grant_refuses_an_offline_machine() {
         body["error"].as_str().unwrap().contains("offline"),
         "{body}"
     );
+}
+
+/// With a real agent and a fake Claude Code whose `attach` prints its argv, folder, `TERM` and
+/// size, echoes lines as `got:<line>`, prints its size again on `size`, and exits 3 on `q`.
+mod e2e {
+    use pooltime::fleet::attach::frame::Control;
+    use pooltime::fleet::tunnel::client::Ws;
+
+    use super::*;
+
+    const FAKE_CLAUDE: &str = r#"case "$1" in
+  --version) echo "2.1.99 (Claude Code)" ;;
+  agents) cat "$FAKE_DIR/agents.json" ;;
+  attach)
+    touch "$FAKE_DIR/attached"
+    trap 'echo hup > "$FAKE_DIR/hup"; exit 129' HUP
+    echo "argv=$* cwd=$PWD term=$TERM size=$(stty size)"
+    while IFS= read -r line; do
+      case "$line" in
+        q) exit 3 ;;
+        size) echo "size=$(stty size)" ;;
+        *) echo "got:$line" ;;
+      esac
+    done ;;
+esac
+"#;
+
+    const SESSION: &str = "aaaa1111-0000-0000-0000-000000000001";
+
+    struct Rig {
+        f: Fleet,
+        view: String,
+        cert: PathBuf,
+        agent: crate::fleet_rig::Agent,
+        /// The session's folder.
+        work: tempfile::TempDir,
+        _certs: tempfile::TempDir,
+    }
+
+    /// A scratch server and an agent with one session (job `aaaa1111`, in the fake's folder),
+    /// `[attach] enabled` as given, once the session is reported.
+    async fn rig(enabled: bool) -> Rig {
+        let f = start(Settings::default()).await;
+        let certs = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let sessions = json!([{
+            "id": "aaaa1111", "sessionId": SESSION,
+            "name": "dev", "cwd": work.path().canonicalize().unwrap(), "kind": "background",
+            "state": "working", "pid": std::process::id()
+        }]);
+        let agent =
+            crate::fleet_rig::agent(&f, FAKE_CLAUDE, sessions, |c| c.attach.enabled = enabled)
+                .await;
+        let view = f.join(Role::View, "phone").await;
+        let cert = pinned_cert(&f, &certs).await;
+        crate::support::eventually("the session is reported", || async {
+            let snap: Value = f
+                .req("GET", "/fleet/v1/sessions", Some(&view), None)
+                .await
+                .json()
+                .await
+                .unwrap_or(Value::Null);
+            snap["sessions"][0]["session_id"] == SESSION
+        })
+        .await;
+        Rig {
+            f,
+            view,
+            cert,
+            agent,
+            work,
+            _certs: certs,
+        }
+    }
+
+    /// A grant and the view's websocket, sending `start` for `session`.
+    async fn open(r: &Rig, session: &str) -> Ws {
+        let (status, body) = grant(&r.f, &r.view, "laptop").await;
+        assert_eq!(status, 200, "{body}");
+        let id = body["id"].as_str().unwrap();
+        let mut ws = Dialer::new(&r.f.base, Trust::Pinned, &r.cert, &r.view)
+            .unwrap()
+            .dial(&format!("/fleet/v1/attach/{id}/view"))
+            .await
+            .unwrap();
+        let start = Control::Start {
+            session: session.into(),
+            cols: 100,
+            rows: 30,
+            term: "screen-256color".into(),
+        };
+        ws.send(Message::Text(start.to_text().into()))
+            .await
+            .unwrap();
+        ws
+    }
+
+    /// Terminal output until it contains `needle`; everything read so far.
+    async fn output_until(ws: &mut Ws, needle: &str) -> String {
+        let mut out = String::new();
+        while !out.contains(needle) {
+            match next_data(ws).await {
+                Message::Binary(b) => out.push_str(&String::from_utf8_lossy(&b)),
+                other => panic!("{other:?} before {needle:?} in {out:?}"),
+            }
+        }
+        out
+    }
+
+    async fn keys(ws: &mut Ws, bytes: &[u8]) {
+        ws.send(Message::Binary(bytes.to_vec().into()))
+            .await
+            .unwrap();
+    }
+
+    /// The next control frame, skipping terminal output.
+    async fn next_control(ws: &mut Ws) -> Control {
+        loop {
+            match next_data(ws).await {
+                Message::Binary(_) => continue,
+                Message::Text(t) => return Control::parse(&t).expect("a control frame"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    async fn closes(ws: &mut Ws) {
+        loop {
+            match next_data(ws).await {
+                Message::Binary(_) => continue,
+                Message::Close(_) => return,
+                other => panic!("{other:?} instead of a close"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_runs_the_sessions_own_command() {
+        let r = rig(true).await;
+        let mut ws = open(&r, SESSION).await;
+        let out = output_until(&mut ws, "size=30 100").await;
+        assert!(out.contains("argv=attach aaaa1111 "), "{out}");
+        assert!(out.contains("term=screen-256color "), "{out}");
+        let cwd = r.work.path().canonicalize().unwrap();
+        assert!(out.contains(&format!("cwd={} ", cwd.display())), "{out}");
+        keys(&mut ws, b"hi\r").await;
+        output_until(&mut ws, "got:hi").await;
+        let size = Control::Size {
+            cols: 120,
+            rows: 40,
+        };
+        ws.send(Message::Text(size.to_text().into())).await.unwrap();
+        keys(&mut ws, b"size\r").await;
+        output_until(&mut ws, "size=40 120").await;
+        keys(&mut ws, b"q\r").await;
+        assert_eq!(next_control(&mut ws).await, Control::Exit { code: 3 });
+        closes(&mut ws).await;
+        crate::support::eventually("attach forgotten", || async {
+            r.f.auth.tunnel_count() == 0
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn start_for_unknown_or_bad_session_is_refused() {
+        let r = rig(true).await;
+        for (session, says) in [
+            ("bbbb2222-0000-0000-0000-000000000002", "unknown session"),
+            ("../aaaa1111", "not a session id"),
+        ] {
+            let mut ws = open(&r, session).await;
+            match next_control(&mut ws).await {
+                Control::Error { message } => assert!(message.contains(says), "{message}"),
+                other => panic!("{other:?}"),
+            }
+            closes(&mut ws).await;
+        }
+        assert!(!r.agent.fake_dir().join("attached").exists());
+    }
+
+    #[tokio::test]
+    async fn attach_off_in_config_is_refused() {
+        let r = rig(false).await;
+        let snap: Value =
+            r.f.req("GET", "/fleet/v1/sessions", Some(&r.view), None)
+                .await
+                .json()
+                .await
+                .unwrap();
+        let caps = &snap["machines"][0]["capabilities"];
+        assert!(
+            caps.as_array().unwrap().iter().any(|c| c == "dispatch"),
+            "{caps}"
+        );
+        assert!(
+            !caps.as_array().unwrap().iter().any(|c| c == "attach"),
+            "{caps}"
+        );
+        let (status, body) = grant(&r.f, &r.view, "laptop").await;
+        assert_eq!(status, 409, "{body}");
+    }
+
+    #[tokio::test]
+    async fn link_loss_hangs_up_the_child() {
+        let r = rig(true).await;
+        let mut ws = open(&r, SESSION).await;
+        output_until(&mut ws, "size=30 100").await;
+        ws.close(None).await.unwrap();
+        drop(ws);
+        let hup = r.agent.fake_dir().join("hup");
+        crate::support::until(
+            "the child is hung up",
+            Duration::from_secs(3),
+            Duration::from_millis(50),
+            async || hup.exists().then_some(()),
+        )
+        .await;
+        crate::support::eventually("attach forgotten", || async {
+            r.f.auth.tunnel_count() == 0
+        })
+        .await;
+    }
 }

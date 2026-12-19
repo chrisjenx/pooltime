@@ -1,0 +1,450 @@
+//! The agent's half of an attach stream: wait for the view's `start`, resolve the session from
+//! this agent's own listing, run its profile's `claude attach <job>` in a PTY and relay it.
+//! Each runs in a task of its own; the child is hung up when the link goes.
+
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+
+use super::frame::{plain_session_id, plain_term, Control};
+use super::pty;
+use crate::fleet::agent::profiles::ProfileSet;
+use crate::fleet::claude::ClaudeCli;
+use crate::fleet::tunnel::client::{Dialer, Ws};
+
+/// Attach streams open at once on one agent: the server's per-machine limit.
+pub const MAX_ATTACHES: usize = 32;
+/// An idle stream (a view's spare) waits this long for its `start`.
+const START_WAIT: Duration = Duration::from_secs(30 * 60);
+/// The server pings every 5 s; silence for this long means the link is gone.
+const SILENT: Duration = Duration::from_secs(15);
+/// How long a hung-up child has before it is killed.
+const HANGUP_GRACE: Duration = Duration::from_secs(2);
+/// How long output still coming after the child has ended is waited for.
+const DRAIN: Duration = Duration::from_secs(2);
+/// Bytes read from the PTY per frame.
+const CHUNK: usize = 16 << 10;
+
+/// The command that attaches to job `job_id`: the profile's own Claude Code (`argv`, `env`)
+/// plus `attach <job>`, with `TERM` = `term`, in `cwd` (home when that folder is gone). No
+/// shell.
+pub fn attach_command(cli: &ClaudeCli, job_id: &str, cwd: &Path, term: &str) -> Command {
+    let (program, base) = cli
+        .argv
+        .split_first()
+        .map_or(("claude", &[][..]), |(p, b)| (p.as_str(), b));
+    let mut cmd = Command::new(program);
+    cmd.args(base)
+        .arg("attach")
+        .arg(job_id)
+        .envs(&cli.env)
+        .env("TERM", term);
+    if cwd.is_dir() {
+        cmd.current_dir(cwd);
+    } else if let Some(home) = crate::config::home_dir() {
+        cmd.current_dir(home);
+    }
+    cmd
+}
+
+/// Open attach stream `id`: dial the server's agent half, then run it in a task of its own
+/// holding `place` (one of [`MAX_ATTACHES`]). Returns once the websocket is open.
+pub async fn open(
+    machine: &str,
+    dialer: &Dialer,
+    id: &str,
+    profiles: Arc<ProfileSet>,
+    place: OwnedSemaphorePermit,
+) -> anyhow::Result<()> {
+    let ws = dialer.dial(&format!("/fleet/v1/attach/{id}/agent")).await?;
+    let machine = machine.to_owned();
+    tracing::info!(%machine, "attach started");
+    tokio::spawn(async move {
+        let t0 = Instant::now();
+        run(ws, profiles, place).await;
+        tracing::info!(
+            %machine,
+            secs = t0.elapsed().as_secs(),
+            "attach ended"
+        );
+    });
+    Ok(())
+}
+
+/// One attach stream, start to end: everything it opened is closed and its child reaped
+/// when this returns.
+pub async fn run(ws: Ws, profiles: Arc<ProfileSet>, place: OwnedSemaphorePermit) {
+    let _place = place;
+    serve(ws, &profiles).await;
+}
+
+/// What a view's `start` asks for.
+struct Start {
+    session: String,
+    cols: u16,
+    rows: u16,
+    term: String,
+}
+
+async fn serve<S>(ws: WebSocketStream<S>, profiles: &ProfileSet)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut tx, mut rx) = ws.split();
+    let Some(start) = wait_for_start(&mut rx).await else {
+        let _ = tokio::time::timeout(SILENT, tx.close()).await;
+        return;
+    };
+    let spawned = match spawn(profiles, &start).await {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = Control::Error {
+                message: format!("{e:#}"),
+            };
+            let _ = tokio::time::timeout(SILENT, async {
+                let _ = tx.send(Message::Text(msg.to_text().into())).await;
+                let _ = tx.close().await;
+            })
+            .await;
+            return;
+        }
+    };
+    relay(spawned, &mut tx, &mut rx).await;
+    let _ = tokio::time::timeout(SILENT, tx.close()).await;
+}
+
+/// The view's `start`: binary frames before it are dropped, other text ignored. `None` when
+/// the link goes or nothing comes for [`START_WAIT`].
+async fn wait_for_start<R, E>(rx: &mut R) -> Option<Start>
+where
+    R: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + START_WAIT;
+    loop {
+        let wait = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(SILENT);
+        if wait.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(wait, rx.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                if let Some(Control::Start {
+                    session,
+                    cols,
+                    rows,
+                    term,
+                }) = Control::parse(&t)
+                {
+                    return Some(Start {
+                        session,
+                        cols,
+                        rows,
+                        term,
+                    });
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) => return None,
+            Ok(Some(Ok(_))) => {}
+            // Silent for too long, or out of time.
+            Err(_) => return None,
+        }
+    }
+}
+
+/// A child on a PTY, and the threads that move its bytes.
+struct Spawned {
+    master: OwnedFd,
+    child: ChildGuard,
+    /// The child's exit status, from the thread that reaps it.
+    exited: oneshot::Receiver<std::io::Result<ExitStatus>>,
+    /// Reads of the PTY, in order; ends when the PTY does.
+    output: mpsc::Receiver<Vec<u8>>,
+    /// Keys for the PTY, in order; dropping it ends the writer.
+    input: mpsc::Sender<Bytes>,
+}
+
+/// Resolve `start`'s session and run its `claude attach` in a new PTY.
+async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> {
+    if !plain_session_id(&start.session) {
+        anyhow::bail!("that is not a session id");
+    }
+    let session = profiles.canonical(&start.session).await;
+    let (info, p) = profiles.session(&session).await?;
+    let mut cmd = attach_command(
+        &p.cli,
+        &info.job_id,
+        Path::new(&info.cwd),
+        plain_term(&start.term),
+    );
+    let size = pty::winsize(start.cols, start.rows);
+    let (master, child) = tokio::task::spawn_blocking(move || {
+        let (master, slave) = pty::open_pty(Some(size))?;
+        let child = pty::spawn_in_pty(&mut cmd, slave)?;
+        // `cmd` holds the slave as stdio: release it so the master sees the child's end.
+        drop(cmd);
+        std::io::Result::Ok((master, child))
+    })
+    .await
+    .context("starting claude attach")?
+    .context("starting claude attach")?;
+    let pid = child.id() as libc::pid_t;
+    let done = Arc::new(AtomicBool::new(false));
+    let (exit_tx, exited) = oneshot::channel();
+    {
+        let done = done.clone();
+        let mut child = child;
+        std::thread::spawn(move || {
+            let status = child.wait();
+            done.store(true, Ordering::SeqCst);
+            let _ = exit_tx.send(status);
+        });
+    }
+    let (out_tx, output) = mpsc::channel::<Vec<u8>>(16);
+    let reader = master.try_clone().context("starting claude attach")?;
+    std::thread::spawn(move || {
+        let mut f = std::fs::File::from(reader);
+        let mut buf = vec![0u8; CHUNK];
+        // The master reads EIO once no process holds the PTY's other end.
+        while let Ok(n) = f.read(&mut buf) {
+            if n == 0 || out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let (input, mut in_rx) = mpsc::channel::<Bytes>(64);
+    let writer = master.try_clone().context("starting claude attach")?;
+    std::thread::spawn(move || {
+        let mut f = std::fs::File::from(writer);
+        while let Some(b) = in_rx.blocking_recv() {
+            if f.write_all(&b).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Spawned {
+        master,
+        child: ChildGuard { pid, done },
+        exited,
+        output,
+        input,
+    })
+}
+
+/// Move bytes between the child and the view until one of them ends: the child's end sends
+/// what it still wrote, then `exit`; the link's end (closed, silent for [`SILENT`], or taking
+/// nothing for as long) hangs the child up.
+async fn relay<T, R, E>(mut s: Spawned, tx: &mut T, rx: &mut R)
+where
+    T: futures_util::Sink<Message> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+{
+    let mut output_open = true;
+    let mut heard = tokio::time::Instant::now();
+    let status = loop {
+        tokio::select! {
+            status = &mut s.exited => break Some(status),
+            chunk = s.output.recv(), if output_open => match chunk {
+                Some(b) => {
+                    let sent = tokio::time::timeout(SILENT, tx.send(Message::Binary(b.into())));
+                    if !matches!(sent.await, Ok(Ok(()))) {
+                        break None;
+                    }
+                }
+                None => output_open = false,
+            },
+            msg = rx.next() => {
+                heard = tokio::time::Instant::now();
+                match msg {
+                    Some(Ok(Message::Binary(b))) => {
+                        // A child that takes no keys for this long is as good as gone.
+                        let sent = tokio::time::timeout(SILENT, s.input.send(b));
+                        if !matches!(sent.await, Ok(Ok(()))) {
+                            break None;
+                        }
+                    }
+                    Some(Ok(Message::Text(t))) => {
+                        if let Some(Control::Size { cols, rows }) = Control::parse(&t) {
+                            pty::set_size(s.master.as_raw_fd(), cols, rows);
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break None,
+                    Some(Ok(_)) => {}
+                }
+            },
+            _ = tokio::time::sleep_until(heard + SILENT) => break None,
+        }
+    };
+    let Some(status) = status else {
+        // The link is gone: hang up, as sshd does.
+        s.child.hang_up(s.exited).await;
+        return;
+    };
+    // The child has ended: what it wrote last still goes out, for a little while.
+    let stuck = output_open && {
+        let drain = async {
+            while let Some(b) = s.output.recv().await {
+                if tx.send(Message::Binary(b.into())).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(DRAIN, drain).await.is_err()
+    };
+    if stuck {
+        // Something it started still holds the PTY: end the rest of its group.
+        // SAFETY: plain kill of the group the child led (it lives on in its other members).
+        unsafe { libc::kill(-s.child.pid, libc::SIGKILL) };
+    }
+    let code = match status {
+        Ok(Ok(st)) => exit_code(st),
+        _ => 1,
+    };
+    let exit = Message::Text(Control::Exit { code }.to_text().into());
+    let _ = tokio::time::timeout(SILENT, tx.send(exit)).await;
+}
+
+/// A child's exit status as a shell reports it: its code, or 128 + the signal that ended it.
+fn exit_code(st: ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    st.code()
+        .or_else(|| st.signal().map(|s| 128 + s))
+        .unwrap_or(1)
+}
+
+/// Signal the process group `pid` leads, unless it has been reaped (its pid may be someone
+/// else's after that).
+fn signal_group(pid: libc::pid_t, reaped: &AtomicBool, sig: libc::c_int) {
+    if !reaped.load(Ordering::SeqCst) {
+        // SAFETY: plain kill of the child's process group.
+        unsafe { libc::kill(-pid, sig) };
+    }
+}
+
+/// The child (leading its own session and process group). Dropped before it has been reaped
+/// (the task cancelled), it is hung up and then killed from a thread of its own.
+struct ChildGuard {
+    pid: libc::pid_t,
+    /// Set once the child has been reaped.
+    done: Arc<AtomicBool>,
+}
+
+impl ChildGuard {
+    /// SIGHUP, then SIGKILL after [`HANGUP_GRACE`]; returns once it is reaped.
+    async fn hang_up(&self, mut exited: oneshot::Receiver<std::io::Result<ExitStatus>>) {
+        signal_group(self.pid, &self.done, libc::SIGHUP);
+        if tokio::time::timeout(HANGUP_GRACE, &mut exited)
+            .await
+            .is_err()
+        {
+            signal_group(self.pid, &self.done, libc::SIGKILL);
+            let _ = exited.await;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        let (pid, done) = (self.pid, self.done.clone());
+        std::thread::spawn(move || {
+            signal_group(pid, &done, libc::SIGHUP);
+            let t0 = Instant::now();
+            while t0.elapsed() < HANGUP_GRACE && !done.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            signal_group(pid, &done, libc::SIGKILL);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::agent::profiles::fake::FakeProfiles;
+
+    #[test]
+    fn attach_command_has_no_shell_and_its_profile_env() {
+        let fp = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let set = fp.set();
+        let p = set.get("claude-b").unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cmd = attach_command(&p.cli, "aaaa1111", work.path(), "screen-256color");
+        assert_eq!(cmd.get_program(), fp.argv()[0].as_str());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["attach", "aaaa1111"]);
+        let env: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(fp.dir(1).to_str().unwrap())
+        );
+        assert_eq!(env.get("TERM").map(String::as_str), Some("screen-256color"));
+        assert_eq!(cmd.get_current_dir(), Some(work.path()));
+        // A folder that is gone: home instead.
+        let cmd = attach_command(&p.cli, "aaaa1111", Path::new("/nonexistent/app"), "xterm");
+        assert_eq!(cmd.get_current_dir(), crate::config::home_dir().as_deref());
+    }
+
+    #[tokio::test]
+    async fn session_lookup_refuses_bad_job_ids() {
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        let cwd = fp.root().to_string_lossy().into_owned();
+        fp.sessions(
+            0,
+            &[
+                ("a;b", "bbbb2222-0000-0000-0000-000000000002", &cwd),
+                ("aaaa1111", "aaaa1111-0000-0000-0000-000000000001", &cwd),
+            ],
+        );
+        let set = fp.set();
+        let e = set
+            .session("bbbb2222-0000-0000-0000-000000000002")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("job"), "{e}");
+        let (info, p) = set
+            .session("aaaa1111-0000-0000-0000-000000000001")
+            .await
+            .unwrap();
+        assert_eq!(info.job_id, "aaaa1111");
+        assert_eq!(p.id, "claude-a");
+        let e = set.session("cccc3333").await.unwrap_err();
+        assert!(e.to_string().contains("unknown session"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn session_lookup_refuses_a_session_in_two_profiles() {
+        let fp = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let cwd = fp.root().to_string_lossy().into_owned();
+        let row = [(
+            "aaaa1111",
+            "aaaa1111-0000-0000-0000-000000000001",
+            cwd.as_str(),
+        )];
+        fp.sessions(0, &row);
+        fp.sessions(1, &row);
+        let set = fp.set();
+        let e = set
+            .session("aaaa1111-0000-0000-0000-000000000001")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("more than one profile"), "{e}");
+    }
+}

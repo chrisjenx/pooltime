@@ -25,6 +25,7 @@ mod count_tokens;
 mod docs;
 mod fleet_agent;
 mod fleet_push;
+mod fleet_rig;
 mod fleet_server;
 mod fleet_sync;
 mod fleet_uploads;

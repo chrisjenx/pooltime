@@ -18,6 +18,7 @@ use super::judge;
 use super::ledger::{Claim, Ledger};
 use super::profiles::ProfileSet;
 use super::report::{self, Identity, Sent};
+use crate::fleet::attach::host::MAX_ATTACHES;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
@@ -144,6 +145,8 @@ struct Link {
     dialer: Option<Dialer>,
     /// Places for open tunnels.
     tunnels: TunnelLimit,
+    /// Places for open attach streams.
+    attaches: TunnelLimit,
 }
 
 impl Link {
@@ -154,6 +157,7 @@ impl Link {
             token: cfg.token.clone(),
             dialer: Some(Dialer::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token)?),
             tunnels: TunnelLimit::default(),
+            attaches: TunnelLimit::new(MAX_ATTACHES),
         })
     }
 
@@ -1560,7 +1564,7 @@ async fn transcript_for_files(cli: &ClaudeCli, session_id: &str) -> Option<PathB
 
 async fn execute(
     cfg: &AgentConfig,
-    profiles: &ProfileSet,
+    profiles: &Arc<ProfileSet>,
     link: &Link,
     queued: QueuedCommand,
     refs: &ClientRefs,
@@ -1661,7 +1665,7 @@ where
 
 async fn run_command(
     cfg: &AgentConfig,
-    profiles: &ProfileSet,
+    profiles: &Arc<ProfileSet>,
     link: &Link,
     queued: &QueuedCommand,
     refs: &ClientRefs,
@@ -1675,6 +1679,7 @@ async fn run_command(
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
         }
+        Command::OpenAttach { id } => open_attach(cfg, link, profiles, id).await,
         Command::TranscriptWatch {
             session_id,
             after,
@@ -1777,6 +1782,38 @@ async fn open_tunnel(
         .as_ref()
         .context("this agent can't dial its server's websockets")?;
     crate::fleet::tunnel::agent::open(cfg, dialer, id, port, any_port, &owned, place).await?;
+    Ok(CommandResult {
+        ok: true,
+        ..Default::default()
+    })
+}
+
+/// Open attach stream `id` (a view opening one of this machine's sessions): refused when
+/// `[attach]` is off or [`MAX_ATTACHES`] are open; ok once its websocket is.
+async fn open_attach(
+    cfg: &AgentConfig,
+    link: &Link,
+    profiles: &Arc<ProfileSet>,
+    id: &str,
+) -> anyhow::Result<CommandResult> {
+    if !cfg.attach.enabled {
+        bail!(
+            "opening sessions through the server is off on {}",
+            cfg.machine
+        );
+    }
+    let place = link.attaches.take(&cfg.machine).map_err(|_| {
+        anyhow::anyhow!(
+            "{} already has {MAX_ATTACHES} sessions open through the server; close some and \
+             try again",
+            cfg.machine
+        )
+    })?;
+    let dialer = link
+        .dialer
+        .as_ref()
+        .context("this agent can't dial its server's websockets")?;
+    crate::fleet::attach::host::open(&cfg.machine, dialer, id, profiles.clone(), place).await?;
     Ok(CommandResult {
         ok: true,
         ..Default::default()
@@ -2352,9 +2389,7 @@ async fn handle(
         }
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
-        Command::OpenAttach { .. } => Ok(CommandResult::err(
-            "this agent does not open attach streams yet",
-        )),
+        Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
@@ -2686,6 +2721,7 @@ esac
             token: cfg.token.clone(),
             dialer: None,
             tunnels: TunnelLimit::default(),
+            attaches: TunnelLimit::new(MAX_ATTACHES),
         };
         let queued = QueuedCommand {
             id: "cmd-1".into(),
@@ -2694,7 +2730,7 @@ esac
             },
         };
         let ledger = Ledger::new(dir.path());
-        let profiles = ProfileSet::new(&cfg, &cli, dir.path()).unwrap();
+        let profiles = Arc::new(ProfileSet::new(&cfg, &cli, dir.path()).unwrap());
         execute(
             &cfg,
             &profiles,

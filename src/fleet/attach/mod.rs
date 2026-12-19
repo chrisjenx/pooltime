@@ -2,4 +2,5 @@
 //! ([`frame`]) and the PTY spawning both ends of it share with the local attach relay ([`pty`]).
 
 pub mod frame;
+pub mod host;
 pub mod pty;
