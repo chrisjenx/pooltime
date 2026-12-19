@@ -2783,7 +2783,7 @@ pub fn find_pooltime(home: &Path) -> Option<PathBuf> {
             .find(|f| f.is_file())
         })
         .or_else(|| {
-            std::env::current_exe()
+            crate::fsutil::current_bin()
                 .ok()
                 .filter(|e| e.file_name().is_some_and(|n| n == "pooltime"))
         })
