@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.22.1](https://github.com/chrisjenx/pooltime/compare/v1.22.0...v1.22.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **statusline:** repos with their own status line still show the pool line ([#156](https://github.com/chrisjenx/pooltime/issues/156)) ([17ab9f1](https://github.com/chrisjenx/pooltime/commit/17ab9f1da7f12ed48bdd36398a68bb424647f067))
+
 ## [1.22.0](https://github.com/chrisjenx/pooltime/compare/v1.21.0...v1.22.0) (2026-12-19)
 
 
