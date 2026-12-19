@@ -456,29 +456,54 @@ pub fn wrapper_command(bin: &Path, id: &str, home: Option<&Path>) -> String {
 /// [`wrapper_command`] writes (optional `POOLTIME_HOME=<word> `, one word naming the binary, then
 /// ` statusline --wrap <id>`), whatever binary or home it names. Never snapshotted as the user's.
 pub fn is_wrapper(v: &Value, id: &str) -> bool {
-    let Some(c) = v.get("command").and_then(Value::as_str) else {
-        return false;
-    };
+    pooltime_args(v).is_some_and(|rest| rest == format!(" statusline --wrap {}", sh_word(id)))
+}
+
+/// What follows the launcher (`[POOLTIME_HOME=<word> ]<binary word>`) in a `statusLine` command
+/// shaped like the ones pooltime writes; `None` for any other value.
+fn pooltime_args(v: &Value) -> Option<&str> {
+    let c = v.get("command")?.as_str()?;
     let c = match c.strip_prefix("POOLTIME_HOME=") {
-        Some(rest) => match take_word(rest).and_then(|r| r.strip_prefix(' ')) {
-            Some(r) => r,
-            None => return false,
-        },
+        Some(rest) => take_word(rest)?.strip_prefix(' ')?,
         None => c,
     };
-    take_word(c).is_some_and(|rest| rest == format!(" statusline --wrap {}", sh_word(id)))
+    take_word(c)
+}
+
+/// The arguments of the local-scope wrapper ([`project_command`]).
+const PROJECT_ARGS: &str = " statusline --project";
+
+/// The `statusLine` pooltime puts in a repo's `.claude/settings.local.json`:
+/// `[POOLTIME_HOME=<home> ]<bin> statusline --project`. It names no profile: the running session's
+/// is found from Claude Code's environment, so one file serves every profile that opens the repo.
+pub fn project_command(bin: &Path, home: Option<&Path>) -> String {
+    let env = home.map_or(String::new(), |h| {
+        format!("POOLTIME_HOME={} ", sh_word(&h.to_string_lossy()))
+    });
+    format!("{env}{}{PROJECT_ARGS}", sh_word(&bin.to_string_lossy()))
+}
+
+/// Whether `v` is the local-scope wrapper ([`project_command`]), whatever binary or home it names.
+pub fn is_project_wrapper(v: &Value) -> bool {
+    pooltime_args(v) == Some(PROJECT_ARGS)
+}
+
+/// Whether `v` is a status line pooltime wrote, for any profile or scope: never run as the
+/// "original" (it would only run pooltime again).
+pub fn is_pooltime_line(v: &Value) -> bool {
+    pooltime_args(v).is_some_and(|a| a == PROJECT_ARGS || a.starts_with(" statusline --wrap "))
 }
 
 /// The data dir to name in the wrapper: `paths.home` unless it is the default
 /// (`$HOME/.pooltime`).
-fn non_default_home(paths: &Paths) -> Option<&Path> {
+pub(crate) fn non_default_home(paths: &Paths) -> Option<&Path> {
     let default = crate::config::home_dir().map(|h| h.join(".pooltime"));
     (default.as_deref() != Some(paths.home.as_path())).then_some(paths.home.as_path())
 }
 
 /// The wrapper `statusLine`: the user's own object (`base`) with `type` and `command` replaced,
 /// so its other fields (`padding`, ...) are kept; just `{type, command}` otherwise.
-fn wrapper_value(base: &Value, command: &str) -> Value {
+pub(crate) fn wrapper_value(base: &Value, command: &str) -> Value {
     let mut obj = match base {
         Value::Object(m) => m.clone(),
         _ => Map::new(),
@@ -507,7 +532,13 @@ pub fn install(p: &Profile, paths: &Paths, bin: &Path) -> anyhow::Result<WriteOu
     })?;
     match failure {
         Some(e) => Err(e),
-        None => Ok(outcome),
+        None => {
+            // Repos with a status line of their own hide this one: they get theirs wrapped too.
+            if let Some(home) = crate::config::home_dir() {
+                super::repo_statusline::refresh_logged(p, &home, &[]);
+            }
+            Ok(outcome)
+        }
     }
 }
 
@@ -552,6 +583,9 @@ pub fn restore(p: &Profile, paths: &Paths) -> anyhow::Result<WriteOutcome> {
         SnapshotState::Present(s) => s.statusline_prior,
         _ => return Ok(WriteOutcome::Unchanged),
     };
+    if let Some(home) = crate::config::home_dir() {
+        super::repo_statusline::release_logged(p, &home, &[]);
+    }
     patch_json(&p.settings_json, |settings| {
         if !settings
             .get("statusLine")
@@ -768,6 +802,35 @@ mod tests {
         assert_eq!(parts(&spaced, "it's").bin, Path::new("/My Apps/pooltime"));
         assert_eq!(parts(&cmd, "claude-work").home, None);
         assert!(wrapper_parts(&line(&cmd), "other").is_none());
+    }
+
+    #[test]
+    fn project_command_is_recognised_and_names_no_profile() {
+        let bin = Path::new("/opt/homebrew/bin/pooltime");
+        let cmd = project_command(bin, None);
+        assert_eq!(cmd, "/opt/homebrew/bin/pooltime statusline --project");
+        let homed = project_command(Path::new("/My Apps/pooltime"), Some(Path::new("/tmp/h")));
+        assert_eq!(
+            homed,
+            "POOLTIME_HOME=/tmp/h '/My Apps/pooltime' statusline --project"
+        );
+        for c in [&cmd, &homed] {
+            assert!(is_project_wrapper(&line(c)), "{c}");
+            assert!(is_pooltime_line(&line(c)), "{c}");
+            assert!(!is_wrapper(&line(c), "default"), "{c}");
+        }
+        let user = wrapper_command(bin, "claude-personal", None);
+        assert!(!is_project_wrapper(&line(&user)));
+        assert!(is_pooltime_line(&line(&user)));
+        for other in [
+            "bash \"$CLAUDE_PROJECT_DIR/.claude/statusline.sh\"",
+            "ccline && pooltime statusline --project",
+            "pooltime statusline --project --x",
+            "pooltime statusline",
+        ] {
+            assert!(!is_project_wrapper(&line(other)), "{other}");
+            assert!(!is_pooltime_line(&line(other)), "{other}");
+        }
     }
 
     #[test]

@@ -131,6 +131,11 @@ pub enum Command {
         /// (started in the background by the status line itself).
         #[arg(long, hide = true, conflicts_with = "wrap")]
         probe_remote: bool,
+        /// Stand in for a repo's own status line (what pooltime puts in its
+        /// .claude/settings.local.json): run it and add the segment when the session's profile
+        /// shows it.
+        #[arg(long, conflicts_with_all = ["wrap", "probe_remote"])]
+        project: bool,
     },
     /// Fleet server: run it and manage which machines and views may join.
     #[command(subcommand)]
@@ -224,12 +229,17 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
         return code;
     };
     // Runs on every status line refresh: no runtime, no network.
-    if let Command::Statusline { wrap, probe_remote } = command {
+    if let Command::Statusline {
+        wrap,
+        probe_remote,
+        project,
+    } = command
+    {
         if probe_remote {
             crate::claude_code::remote::probe_remote_now(&paths)?;
             return Ok(0);
         }
-        return Ok(statusline::run(&paths, wrap));
+        return Ok(statusline::run(&paths, wrap, project));
     }
     if let Command::Serve(ServeFlags {
         reexec_probe: true, ..

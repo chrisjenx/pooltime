@@ -563,11 +563,16 @@ pub async fn sync_once(state: &AppState) -> anyhow::Result<Vec<(String, WriteOut
     crate::background::blocking(move || {
         let mut out = Vec::new();
         let mcp = mcp.as_ref().map(|(u, t)| (u.as_str(), t.as_str()));
+        let home = crate::config::home_dir();
         for p in connected {
             // The catalog fetch above can take a while: a profile `connect --remote` (or a
             // disconnect) took off the list meanwhile must not be pulled back here.
             if !still_registered(&paths, &p.id) {
                 continue;
+            }
+            // Repos opened since, or whose own status line came or went.
+            if let Some(home) = &home {
+                super::repo_statusline::refresh_logged(&p, home, &[]);
             }
             match sync_profile(&paths, &p, &url, &key, catalog.as_deref(), mcp) {
                 Ok(WriteOutcome::GaveUp) => {

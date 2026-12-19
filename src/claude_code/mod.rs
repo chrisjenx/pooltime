@@ -9,6 +9,7 @@ pub mod mcp;
 mod pins;
 mod profile;
 pub mod remote;
+pub mod repo_statusline;
 mod safe_write;
 mod scrub;
 mod settings_env;
