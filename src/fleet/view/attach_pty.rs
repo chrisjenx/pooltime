@@ -1,0 +1,424 @@
+//! `pooltime view attach-pty`: a session on another machine in this terminal, through the fleet
+//! server. It is to an agent's attach stream what ssh is to sshd: the view's relay runs it in a
+//! PTY, it puts that terminal in raw mode and moves bytes both ways, sends the terminal's size,
+//! and reconnects when the link goes.
+//!
+//! Nothing secret is on its command line (the token comes from `view.toml`), and it logs
+//! nothing: no bytes, no session ids.
+
+use std::future::Future;
+use std::io::{Read, Write};
+use std::time::Duration;
+
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use tokio::signal::unix::{signal, Signal, SignalKind};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
+
+use super::client::{Client, ViewConfig};
+use crate::fleet::attach::frame::{plain_session_id, plain_term, Control};
+use crate::fleet::tunnel::client::{Dialer, Ws};
+
+/// The server pings every 5 s: nothing at all for this long means the link is gone.
+const SILENT: Duration = Duration::from_secs(15);
+/// Reconnecting is given up this long after the link went.
+const GIVE_UP: Duration = Duration::from_secs(60);
+/// Bytes read from stdin at once.
+const CHUNK: usize = 16 << 10;
+/// A spare's line longer than this is not a session id.
+const LINE_MAX: usize = 256;
+const NOT_AN_ID: &str = "that is not a session id";
+
+/// How long to wait before reconnect attempt `attempt` (from 0): 0.2, 0.5, 1, 2, then 4 s.
+pub fn backoff(attempt: u32) -> Duration {
+    Duration::from_millis(match attempt {
+        0 => 200,
+        1 => 500,
+        2 => 1000,
+        3 => 2000,
+        _ => 4000,
+    })
+}
+
+/// What a spare has read so far: `None` until a whole line (`\n`, or `\r` as Enter sends it on
+/// a raw terminal); then the session id and the keys after it, or why it is refused.
+fn spare_line(buf: &[u8]) -> Option<Result<(String, Vec<u8>), String>> {
+    let Some(end) = buf.iter().position(|&b| b == b'\n' || b == b'\r') else {
+        return (buf.len() > LINE_MAX).then(|| Err(NOT_AN_ID.to_owned()));
+    };
+    let mut rest = &buf[end + 1..];
+    if buf[end] == b'\r' && rest.first() == Some(&b'\n') {
+        rest = &rest[1..];
+    }
+    match std::str::from_utf8(&buf[..end]) {
+        Ok(id) if plain_session_id(id) => Some(Ok((id.to_owned(), rest.to_vec()))),
+        _ => Some(Err(NOT_AN_ID.to_owned())),
+    }
+}
+
+/// `COLORTERM` as passed on: `truecolor` when this terminal says it does 24-bit colour, else
+/// nothing.
+fn colorterm(env: Option<&str>) -> Option<String> {
+    matches!(env, Some("truecolor" | "24bit")).then(|| "truecolor".to_owned())
+}
+
+/// Open `session` (`None`: a spare, which connects first and then reads the session id as one
+/// line from stdin) on `machine`. The session's exit code; 1 when it could not be opened or the
+/// link could not be got back.
+pub async fn run(cfg: ViewConfig, machine: &str, session: Option<&str>) -> anyhow::Result<i32> {
+    // First: a spare's line must not be echoed.
+    let _tty = RawTty::enter();
+    let link = Link {
+        client: Client::new(&cfg)?,
+        dialer: Dialer::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token)?,
+        machine,
+    };
+    let mut h = Helper {
+        link,
+        input: Input::stdin(),
+        winch: signal(SignalKind::window_change())?,
+        term: plain_term(&std::env::var("TERM").unwrap_or_default()).to_owned(),
+        colorterm: colorterm(std::env::var("COLORTERM").ok().as_deref()),
+        session: session.map(str::to_owned),
+        line: Vec::new(),
+        wrote: false,
+    };
+    Ok(h.run().await)
+}
+
+/// How a connection ended.
+enum End {
+    /// The session ended with this code.
+    Exit(i32),
+    /// It cannot go on, for this reason.
+    Error(String),
+    /// The link went before the session ended.
+    Lost,
+}
+
+/// The way to the agent: a grant, then the view's websocket.
+struct Link<'a> {
+    client: Client,
+    dialer: Dialer,
+    machine: &'a str,
+}
+
+impl Link<'_> {
+    async fn connect(&self) -> anyhow::Result<Ws> {
+        let grant = self.client.attach_grant(self.machine).await?;
+        self.dialer
+            .dial(&format!("/fleet/v1/attach/{}/view", grant.id))
+            .await
+    }
+}
+
+struct Helper<'a> {
+    link: Link<'a>,
+    input: Input,
+    winch: Signal,
+    term: String,
+    colorterm: Option<String>,
+    /// The session, once known (a spare's comes from its first line).
+    session: Option<String>,
+    /// A spare's line so far.
+    line: Vec<u8>,
+    /// Whether anything was written to the terminal.
+    wrote: bool,
+}
+
+impl Helper<'_> {
+    async fn run(&mut self) -> i32 {
+        let mut ws = match self.link.connect().await {
+            Ok(ws) => ws,
+            Err(e) => return self.fail(&format!("{e:#}")),
+        };
+        // Keys go through at once on the first connection: they are for this session.
+        let mut live = true;
+        loop {
+            match self.pump(ws, live).await {
+                End::Exit(code) => return code,
+                End::Error(message) => return self.fail(&message),
+                End::Lost => {}
+            }
+            ws = match self.reconnect().await {
+                Some(ws) => ws,
+                None => return self.fail(&format!("lost the connection to {}", self.link.machine)),
+            };
+            // Keys typed at a dead screen are dropped until the new attach shows something:
+            // the new stream holds what it is sent until the agent joins, and none of it may
+            // reach the session.
+            live = false;
+        }
+    }
+
+    /// Get the link back: a fresh grant and websocket, tried on [`backoff`] for up to
+    /// [`GIVE_UP`]; keys typed meanwhile are dropped. `None` when it could not.
+    async fn reconnect(&mut self) -> Option<Ws> {
+        let deadline = Instant::now() + GIVE_UP;
+        for attempt in 0.. {
+            let wait = backoff(attempt);
+            if Instant::now() + wait >= deadline {
+                break;
+            }
+            self.input
+                .dropping(&mut self.winch, tokio::time::sleep(wait))
+                .await;
+            let left = deadline.saturating_duration_since(Instant::now());
+            let tried = tokio::time::timeout(left, self.link.connect());
+            if let Ok(Ok(ws)) = self.input.dropping(&mut self.winch, tried).await {
+                return Some(ws);
+            }
+        }
+        None
+    }
+
+    /// Run one connection until it ends. `live`: whether keys go through before the agent has
+    /// sent anything.
+    async fn pump(&mut self, ws: Ws, mut live: bool) -> End {
+        let (mut tx, mut rx) = ws.split();
+        if let Some(session) = self.session.clone() {
+            if !self.start(&mut tx, session).await {
+                return End::Lost;
+            }
+        }
+        let mut heard = Instant::now();
+        loop {
+            tokio::select! {
+                msg = rx.next() => {
+                    heard = Instant::now();
+                    match msg {
+                        Some(Ok(Message::Binary(b))) => {
+                            live = true;
+                            if self.out(&b).is_err() {
+                                // Nobody is reading this terminal any more.
+                                close(tx, rx).await;
+                                return End::Exit(1);
+                            }
+                        }
+                        Some(Ok(Message::Text(t))) => match Control::parse(&t) {
+                            Some(Control::Exit { code }) => return End::Exit(code),
+                            Some(Control::Error { message }) => return End::Error(message),
+                            _ => {}
+                        },
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => return End::Lost,
+                        // Pings are answered by the websocket itself.
+                        Some(Ok(_)) => {}
+                    }
+                }
+                keys = self.input.rx.recv(), if !self.input.closed => {
+                    let Some(keys) = keys else {
+                        // The terminal is gone (hung up).
+                        close(tx, rx).await;
+                        return End::Exit(1);
+                    };
+                    if self.session.is_some() {
+                        if live && !send(&mut tx, Message::Binary(keys.into())).await {
+                            return End::Lost;
+                        }
+                        continue;
+                    }
+                    self.line.extend_from_slice(&keys);
+                    match spare_line(&self.line) {
+                        None => {}
+                        Some(Err(why)) => {
+                            close(tx, rx).await;
+                            return End::Error(why);
+                        }
+                        Some(Ok((session, rest))) => {
+                            self.line.clear();
+                            self.session = Some(session.clone());
+                            if !self.start(&mut tx, session).await {
+                                return End::Lost;
+                            }
+                            if live
+                                && !rest.is_empty()
+                                && !send(&mut tx, Message::Binary(rest.into())).await
+                            {
+                                return End::Lost;
+                            }
+                        }
+                    }
+                }
+                _ = self.winch.recv() => {
+                    if self.session.is_some() {
+                        let (cols, rows) = tty_size();
+                        let size = Control::Size { cols, rows }.to_text();
+                        if !send(&mut tx, Message::Text(size.into())).await {
+                            return End::Lost;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(heard + SILENT) => return End::Lost,
+            }
+        }
+    }
+
+    /// Send `start` for `session`, at the terminal's size now.
+    async fn start(&self, tx: &mut Tx, session: String) -> bool {
+        let (cols, rows) = tty_size();
+        let start = Control::Start {
+            session,
+            cols,
+            rows,
+            term: self.term.clone(),
+            colorterm: self.colorterm.clone(),
+        };
+        send(tx, Message::Text(start.to_text().into())).await
+    }
+
+    /// Terminal output, as it comes.
+    fn out(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.wrote = true;
+        let mut out = std::io::stdout().lock();
+        out.write_all(bytes)?;
+        out.flush()
+    }
+
+    /// Print `message` as the last line (the terminal is raw: `\r\n`), and exit 1.
+    fn fail(&mut self, message: &str) -> i32 {
+        let lead = if self.wrote { "\r\n" } else { "" };
+        let _ = self.out(format!("{lead}{message}\r\n").as_bytes());
+        1
+    }
+}
+
+type Tx = SplitSink<Ws, Message>;
+
+/// Send one frame; `false` when the link did not take it within [`SILENT`].
+async fn send(tx: &mut Tx, msg: Message) -> bool {
+    matches!(tokio::time::timeout(SILENT, tx.send(msg)).await, Ok(Ok(())))
+}
+
+/// Close the websocket, briefly.
+async fn close(tx: Tx, rx: SplitStream<Ws>) {
+    if let Ok(mut ws) = tx.reunite(rx) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
+    }
+}
+
+/// Stdin, read by a thread of its own: each read is one message.
+struct Input {
+    rx: mpsc::Receiver<Vec<u8>>,
+    /// Stdin has ended.
+    closed: bool,
+}
+
+impl Input {
+    fn stdin() -> Input {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        // A plain thread, not the runtime's: it stays blocked in a read when the helper ends.
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Input { rx, closed: false }
+    }
+
+    /// Await `f`, dropping whatever is typed (and resizes: the size is read again at `start`)
+    /// meanwhile.
+    async fn dropping<F: Future>(&mut self, winch: &mut Signal, f: F) -> F::Output {
+        tokio::pin!(f);
+        loop {
+            tokio::select! {
+                out = &mut f => return out,
+                keys = self.rx.recv(), if !self.closed => self.closed = keys.is_none(),
+                _ = winch.recv() => {}
+            }
+        }
+    }
+}
+
+/// The terminal's size (columns, rows); 80x24 when it says none.
+fn tty_size() -> (u16, u16) {
+    // SAFETY: TIOCGWINSZ only writes the winsize it is given.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    if ok && ws.ws_col > 0 && ws.ws_row > 0 {
+        (ws.ws_col, ws.ws_row)
+    } else {
+        (80, 24)
+    }
+}
+
+/// Stdin in raw mode with no echo while this lives (when it is a terminal); restored on drop.
+struct RawTty(Option<libc::termios>);
+
+impl RawTty {
+    fn enter() -> RawTty {
+        // SAFETY: tcgetattr only writes the termios it is given; cfmakeraw edits a copy.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut t) != 0 {
+                return RawTty(None);
+            }
+            let saved = t;
+            libc::cfmakeraw(&mut t);
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) != 0 {
+                return RawTty(None);
+            }
+            RawTty(Some(saved))
+        }
+    }
+}
+
+impl Drop for RawTty {
+    fn drop(&mut self) {
+        if let Some(saved) = &self.0 {
+            // SAFETY: restoring the settings tcgetattr gave.
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_schedule() {
+        let ms: Vec<u128> = (0..7).map(|a| backoff(a).as_millis()).collect();
+        assert_eq!(ms, [200, 500, 1000, 2000, 4000, 4000, 4000]);
+    }
+
+    #[test]
+    fn spare_line_must_be_a_plain_id() {
+        assert_eq!(spare_line(b"abc-1"), None);
+        assert_eq!(
+            spare_line(b"abc-123\n"),
+            Some(Ok(("abc-123".into(), Vec::new())))
+        );
+        // Enter on a raw terminal, and keys already typed after it.
+        assert_eq!(
+            spare_line(b"abc-123\rhi"),
+            Some(Ok(("abc-123".into(), b"hi".to_vec())))
+        );
+        for bad in [&b"a b\n"[..], b"\x1b[A\n", b"\n", b"../x\n"] {
+            assert!(matches!(spare_line(bad), Some(Err(_))), "{bad:?}");
+        }
+        // No line in sight.
+        assert!(matches!(spare_line(&[b'a'; LINE_MAX + 1]), Some(Err(_))));
+    }
+
+    #[test]
+    fn colorterm_is_passed_on_only_for_truecolor() {
+        assert_eq!(colorterm(Some("truecolor")).as_deref(), Some("truecolor"));
+        assert_eq!(colorterm(Some("24bit")).as_deref(), Some("truecolor"));
+        for other in [None, Some(""), Some("yes"), Some("truecolor;x")] {
+            assert_eq!(colorterm(other), None, "{other:?}");
+        }
+    }
+}

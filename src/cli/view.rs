@@ -99,6 +99,19 @@ pub enum ViewCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Open a session on MACHINE through the fleet server, in this terminal (what the view runs
+    /// in place of ssh). Exits with the session's code.
+    #[command(hide = true)]
+    AttachPty {
+        #[arg(long)]
+        machine: String,
+        /// The session's id.
+        #[arg(long, conflicts_with = "spare", required_unless_present = "spare")]
+        session: Option<String>,
+        /// Connect first, then read the session id as one line from stdin.
+        #[arg(long)]
+        spare: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -158,6 +171,12 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         return Ok(0);
     }
     let cfg = ViewConfig::load(&dir)?;
+    if let Some(ViewCmd::AttachPty {
+        machine, session, ..
+    }) = &args.cmd
+    {
+        return view::attach_pty::run(cfg, machine, session.as_deref()).await;
+    }
     match args.cmd {
         Some(ViewCmd::Status { json }) => {
             return crate::cli::status::run(&pool_client(&cfg)?, json).await;
@@ -660,6 +679,50 @@ mod tests {
             Cli::try_parse_from(["pooltime", "assistant", "--all-profiles", "--profile", "x"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn attach_pty_takes_a_session_or_spare() {
+        let v = Cli::try_parse_from([
+            "pooltime",
+            "attach-pty",
+            "--machine",
+            "mini-1",
+            "--session",
+            "abc-1",
+        ])
+        .unwrap()
+        .view;
+        assert!(matches!(
+            v.cmd,
+            Some(ViewCmd::AttachPty { ref machine, session: Some(ref s), spare: false })
+                if machine == "mini-1" && s == "abc-1"
+        ));
+        let v = Cli::try_parse_from(["pooltime", "attach-pty", "--machine", "m", "--spare"])
+            .unwrap()
+            .view;
+        assert!(matches!(
+            v.cmd,
+            Some(ViewCmd::AttachPty {
+                session: None,
+                spare: true,
+                ..
+            })
+        ));
+        for argv in [
+            &["pooltime", "attach-pty", "--machine", "m"][..],
+            &[
+                "pooltime",
+                "attach-pty",
+                "--machine",
+                "m",
+                "--spare",
+                "--session",
+                "s",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
     }
 
     #[test]

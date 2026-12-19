@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod assistant;
+pub mod attach_pty;
 pub mod client;
 pub mod clipboard;
 pub mod coalesce;

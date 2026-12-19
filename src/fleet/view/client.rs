@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::fleet::join::redeem;
-use crate::fleet::proto::{CommandResult, PastedImage, Snapshot, PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::proto::{
+    AttachRequest, CommandResult, PastedImage, Snapshot, TunnelGrant, PROTOCOL_VERSION,
+    VERSION_HEADER,
+};
 use crate::fleet::tls;
 use crate::fsutil::atomic_write;
 use crate::sse::SseParser;
@@ -468,6 +471,23 @@ impl Client {
             )
             .await?;
         Ok((o.machine, o.result))
+    }
+
+    /// `POST /attach`: a grant for one attach stream (a terminal into a session) to `machine`.
+    /// A refusal (unknown, offline, no `attach`, at a limit) is a
+    /// [`crate::fleet::retry::Refused`] with the server's status and message.
+    pub async fn attach_grant(&self, machine: &str) -> anyhow::Result<TunnelGrant> {
+        let resp = self
+            .request(reqwest::Method::POST, "/attach")
+            .timeout(Duration::from_secs(15))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&AttachRequest {
+                machine: machine.to_owned(),
+            })?)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
     }
 
     /// A session's open question, latest text and recent tool calls, read on its machine.

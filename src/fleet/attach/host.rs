@@ -39,8 +39,14 @@ const CHUNK: usize = 16 << 10;
 
 /// The command that attaches to job `job_id`: the profile's own Claude Code (`argv`, `env`)
 /// plus `attach <job>`, with `TERM` = `term`, in `cwd` (home when that folder is gone). No
-/// shell.
-pub fn attach_command(cli: &ClaudeCli, job_id: &str, cwd: &Path, term: &str) -> Command {
+/// shell. `COLORTERM=truecolor` when `truecolor` (the view's terminal said so), else none.
+pub fn attach_command(
+    cli: &ClaudeCli,
+    job_id: &str,
+    cwd: &Path,
+    term: &str,
+    truecolor: bool,
+) -> Command {
     let (program, base) = cli
         .argv
         .split_first()
@@ -51,6 +57,11 @@ pub fn attach_command(cli: &ClaudeCli, job_id: &str, cwd: &Path, term: &str) -> 
         .arg(job_id)
         .envs(&cli.env)
         .env("TERM", term);
+    if truecolor {
+        cmd.env("COLORTERM", "truecolor");
+    } else {
+        cmd.env_remove("COLORTERM");
+    }
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     } else if let Some(home) = crate::config::home_dir() {
@@ -96,6 +107,8 @@ struct Start {
     cols: u16,
     rows: u16,
     term: String,
+    /// The view's terminal does 24-bit colour.
+    truecolor: bool,
 }
 
 async fn serve<S>(ws: WebSocketStream<S>, profiles: &ProfileSet)
@@ -146,6 +159,7 @@ where
                     cols,
                     rows,
                     term,
+                    colorterm,
                 }) = Control::parse(&t)
                 {
                     return Some(Start {
@@ -153,6 +167,7 @@ where
                         cols,
                         rows,
                         term,
+                        truecolor: colorterm.as_deref() == Some("truecolor"),
                     });
                 }
             }
@@ -188,6 +203,7 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         &info.job_id,
         Path::new(&info.cwd),
         plain_term(&start.term),
+        start.truecolor,
     );
     let size = pty::winsize(start.cols, start.rows);
     // Every descriptor is made before the child is spawned: nothing after it can fail and
@@ -385,7 +401,7 @@ mod tests {
         let set = fp.set();
         let p = set.get("claude-b").unwrap();
         let work = tempfile::tempdir().unwrap();
-        let cmd = attach_command(&p.cli, "aaaa1111", work.path(), "screen-256color");
+        let cmd = attach_command(&p.cli, "aaaa1111", work.path(), "screen-256color", false);
         assert_eq!(cmd.get_program(), fp.argv()[0].as_str());
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["attach", "aaaa1111"]);
@@ -400,8 +416,34 @@ mod tests {
         assert_eq!(env.get("TERM").map(String::as_str), Some("screen-256color"));
         assert_eq!(cmd.get_current_dir(), Some(work.path()));
         // A folder that is gone: home instead.
-        let cmd = attach_command(&p.cli, "aaaa1111", Path::new("/nonexistent/app"), "xterm");
+        let cmd = attach_command(
+            &p.cli,
+            "aaaa1111",
+            Path::new("/nonexistent/app"),
+            "xterm",
+            false,
+        );
         assert_eq!(cmd.get_current_dir(), crate::config::home_dir().as_deref());
+    }
+
+    /// `COLORTERM` of `cmd`: `None` unset, `Some(None)` removed, `Some(Some(v))` set.
+    fn colorterm(cmd: &Command) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == "COLORTERM")
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn attach_command_sets_colorterm_only_for_truecolor() {
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        let set = fp.set();
+        let p = set.get("claude-a").unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cmd = attach_command(&p.cli, "aaaa1111", work.path(), "xterm", true);
+        assert_eq!(colorterm(&cmd), Some(Some("truecolor".into())));
+        // Not the view's: whatever this agent was started with doesn't reach the child either.
+        let cmd = attach_command(&p.cli, "aaaa1111", work.path(), "xterm", false);
+        assert_eq!(colorterm(&cmd), Some(None));
     }
 
     #[tokio::test]

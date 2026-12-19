@@ -211,8 +211,8 @@ async fn attach_grant_refuses_an_offline_machine() {
     );
 }
 
-/// With a real agent and a fake Claude Code whose `attach` prints its argv, folder, `TERM` and
-/// size, echoes lines as `got:<line>`, prints its size again on `size`, and exits 3 on `q`.
+/// With a real agent and a fake Claude Code whose `attach` prints its argv, folder, `TERM`,
+/// size and `COLORTERM`, echoes lines as `got:<line>`, prints its size again on `size`, and exits 3 on `q`.
 mod e2e {
     use pooltime::fleet::attach::frame::Control;
     use pooltime::fleet::tunnel::client::Ws;
@@ -225,7 +225,7 @@ mod e2e {
   attach)
     touch "$FAKE_DIR/attached"
     trap 'echo hup > "$FAKE_DIR/hup"; exit 129' HUP
-    echo "argv=$* cwd=$PWD term=$TERM size=$(stty size)"
+    echo "argv=$* cwd=$PWD term=$TERM size=$(stty size) colorterm=${COLORTERM:-none}"
     while IFS= read -r line; do
       case "$line" in
         q) exit 3 ;;
@@ -299,6 +299,7 @@ esac
             cols: 100,
             rows: 30,
             term: "screen-256color".into(),
+            colorterm: None,
         };
         ws.send(Message::Text(start.to_text().into()))
             .await
@@ -430,5 +431,215 @@ esac
             r.f.auth.tunnel_count() == 0
         })
         .await;
+    }
+
+    /// `pooltime view attach-pty` (the built binary) in a PTY of 100x30, as the view's relay
+    /// runs it: a view joined to the rig's server in a scratch `POOLTIME_HOME`, `TERM` =
+    /// `screen-256color`, and `env` besides.
+    struct Helper {
+        child: std::process::Child,
+        master: std::os::fd::OwnedFd,
+        out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        _home: tempfile::TempDir,
+    }
+
+    async fn helper(r: &Rig, args: &[&str], env: &[(&str, &str)]) -> Helper {
+        use pooltime::fleet::attach::pty;
+        use pooltime::fleet::server::auth::{CodeTrust, JOIN_TTL};
+        use std::io::Read;
+
+        let home = tempfile::tempdir().unwrap();
+        let code =
+            r.f.auth
+                .auth
+                .create_join_code(
+                    Role::View,
+                    "desk",
+                    JOIN_TTL,
+                    &r.f.base,
+                    CodeTrust::Pinned(&r.f.fingerprint),
+                )
+                .unwrap();
+        pooltime::fleet::view::client::join(&home.path().join("fleet"), &code)
+            .await
+            .unwrap();
+        let (master, slave) = pty::open_pty(Some(pty::winsize(100, 30))).unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        cmd.env("POOLTIME_HOME", home.path())
+            .env("TERM", "screen-256color")
+            .env_remove("COLORTERM")
+            .envs(env.iter().copied())
+            .args(["view", "attach-pty", "--machine", "laptop"])
+            .args(args);
+        let child = crate::support::procs::gated(|| pty::spawn_in_pty(&mut cmd, slave)).unwrap();
+        // `cmd` holds the slave as stdio: release it so the master sees the helper's end.
+        drop(cmd);
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reader = std::fs::File::from(master.try_clone().unwrap());
+        let sink = out.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            // EIO once the helper (the slave's last holder) is gone.
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Helper {
+            child,
+            master,
+            out,
+            _home: home,
+        }
+    }
+
+    impl Helper {
+        fn output(&self) -> String {
+            String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
+        }
+
+        /// Everything it printed, once that contains `needle`.
+        async fn shows(&self, needle: &str) -> String {
+            crate::support::until(
+                needle,
+                Duration::from_secs(15),
+                Duration::from_millis(20),
+                async || {
+                    let out = self.output();
+                    out.contains(needle).then_some(out)
+                },
+            )
+            .await
+        }
+
+        /// Type `bytes` at it.
+        fn keys(&self, bytes: &[u8]) {
+            use std::io::Write;
+            use std::os::fd::AsFd;
+            let mut f = std::fs::File::from(self.master.as_fd().try_clone_to_owned().unwrap());
+            f.write_all(bytes).unwrap();
+        }
+
+        /// Resize its terminal, as the view's relay does.
+        fn resize(&self, cols: u16, rows: u16) {
+            use std::os::fd::AsRawFd;
+            pooltime::fleet::attach::pty::set_size(self.master.as_raw_fd(), cols, rows);
+            // SAFETY: plain kill of our own child.
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGWINCH) };
+        }
+
+        async fn exit_code(&mut self) -> Option<i32> {
+            let child = &mut self.child;
+            crate::support::until(
+                "the helper exits",
+                Duration::from_secs(15),
+                Duration::from_millis(20),
+                async || child.try_wait().unwrap(),
+            )
+            .await
+            .code()
+        }
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helper_relays_a_session() {
+        let r = rig(true).await;
+        let mut h = helper(&r, &["--session", SESSION], &[("COLORTERM", "24bit")]).await;
+        let out = h.shows("size=30 100").await;
+        assert!(out.contains("argv=attach aaaa1111 "), "{out}");
+        assert!(out.contains("term=screen-256color "), "{out}");
+        h.shows("colorterm=truecolor").await;
+        h.keys(b"hi\r");
+        h.shows("got:hi").await;
+        h.resize(120, 40);
+        // The resize and the keys go separately: ask until the new size has arrived.
+        crate::support::until(
+            "the new size",
+            Duration::from_secs(15),
+            Duration::from_millis(200),
+            async || {
+                h.keys(b"size\r");
+                h.output().contains("size=40 120").then_some(())
+            },
+        )
+        .await;
+        h.keys(b"q\r");
+        assert_eq!(h.exit_code().await, Some(3));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helper_spare_waits_for_its_session() {
+        let r = rig(true).await;
+        let mut h = helper(&r, &["--spare"], &[]).await;
+        crate::support::eventually("the spare is connected", || async {
+            r.f.auth.tunnel_count() == 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!r.agent.fake_dir().join("attached").exists());
+        h.keys(format!("{SESSION}\n").as_bytes());
+        let out = h.shows("size=30 100").await;
+        assert!(out.contains("argv=attach aaaa1111 "), "{out}");
+        assert!(out.contains("colorterm=none"), "{out}");
+        h.keys(b"hi\r");
+        h.shows("got:hi").await;
+        h.keys(b"q\r");
+        assert_eq!(h.exit_code().await, Some(3));
+        // Read with no echo.
+        assert!(!h.output().contains(SESSION), "{}", h.output());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helper_shows_an_error_and_exits_1() {
+        let r = rig(true).await;
+        let mut h = helper(
+            &r,
+            &["--session", "bbbb2222-0000-0000-0000-000000000002"],
+            &[],
+        )
+        .await;
+        assert_eq!(h.exit_code().await, Some(1));
+        let out = h.shows("unknown session").await;
+        let last = out.trim_end().lines().last().unwrap_or_default();
+        assert!(last.contains("unknown session"), "{out:?}");
+        assert!(out.ends_with("\r\n"), "{out:?}");
+        assert!(!r.agent.fake_dir().join("attached").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnects_after_the_agent_restarts() {
+        let mut r = rig(true).await;
+        let mut h = helper(&r, &["--session", SESSION], &[]).await;
+        h.shows("size=30 100").await;
+        // As an agent restart does: its process (here its runtime) ends, and with it the
+        // attach and its websocket.
+        r.agent.stop().await;
+        h.keys(b"gone1\r");
+        // And once more while it reconnects (its new stream waits for an agent).
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        h.keys(b"gone2\r");
+        r.agent.restart().await;
+        crate::support::until(
+            "a second attach",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            async || (h.output().matches("argv=attach").count() == 2).then_some(()),
+        )
+        .await;
+        h.keys(b"hi\r");
+        h.shows("got:hi").await;
+        h.keys(b"q\r");
+        assert_eq!(h.exit_code().await, Some(3));
+        let out = h.output();
+        assert!(!out.contains("gone"), "{out}");
     }
 }

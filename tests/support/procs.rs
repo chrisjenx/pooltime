@@ -35,6 +35,13 @@ pub fn spawn(c: &mut Command) -> Child {
     c.spawn().unwrap()
 }
 
+/// Run `f` (which spawns a child some other way) as [`spawn`] would: never concurrently with
+/// [`free_port`].
+pub fn gated<T>(f: impl FnOnce() -> T) -> T {
+    let _g = SPAWN_GATE.read().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 /// `c.output()` through [`spawn`]: stdout and stderr captured (set stdin yourself).
 pub fn output(c: &mut Command) -> Output {
     spawn(c.stdout(Stdio::piped()).stderr(Stdio::piped()))

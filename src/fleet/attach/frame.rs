@@ -14,6 +14,10 @@ pub enum Control {
         cols: u16,
         rows: u16,
         term: String,
+        /// `truecolor` when the view's terminal says so (its `COLORTERM`); anything else is
+        /// ignored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colorterm: Option<String>,
     },
     /// View to agent: the view's terminal was resized.
     Size { cols: u16, rows: u16 },
@@ -66,11 +70,24 @@ mod tests {
             cols: 100,
             rows: 30,
             term: "xterm-256color".into(),
+            colorterm: None,
         };
         assert_eq!(
             start.to_text(),
             r#"{"t":"start","session":"abc-1","cols":100,"rows":30,"term":"xterm-256color"}"#
         );
+        let truecolor = Control::Start {
+            session: "abc-1".into(),
+            cols: 100,
+            rows: 30,
+            term: "xterm-256color".into(),
+            colorterm: Some("truecolor".into()),
+        };
+        assert_eq!(
+            truecolor.to_text(),
+            r#"{"t":"start","session":"abc-1","cols":100,"rows":30,"term":"xterm-256color","colorterm":"truecolor"}"#
+        );
+        assert_eq!(Control::parse(&truecolor.to_text()), Some(truecolor));
         assert_eq!(
             Control::Size { cols: 80, rows: 24 }.to_text(),
             r#"{"t":"size","cols":80,"rows":24}"#

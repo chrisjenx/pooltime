@@ -2,6 +2,7 @@
 //! given `FAKE_DIR`), for the tunnel and attach tests.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use pooltime::fleet::agent::{self, AgentConfig};
 use pooltime::fleet::claude::ClaudeCli;
@@ -19,11 +20,41 @@ pub async fn pinned_cert(f: &Fleet, dir: &tempfile::TempDir) -> PathBuf {
     path
 }
 
-/// A running agent; stopped when dropped.
+/// A running agent; stopped when dropped. It runs on a runtime of its own, as in a process of
+/// its own: stopping it ends every task it started (its attach streams too), as an agent
+/// restart does.
 pub struct Agent {
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    running: Option<Running>,
+    cfg: AgentConfig,
+    cli: ClaudeCli,
     fake: tempfile::TempDir,
     _fleet_dir: tempfile::TempDir,
+}
+
+struct Running {
+    stop: tokio::sync::oneshot::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// Run `agent::run` on a runtime of its own, in a thread; the runtime is shut down once it
+/// returns.
+fn launch(cfg: AgentConfig, cli: ClaudeCli) -> Running {
+    let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _ = agent::run(cfg, cli, async {
+                let _ = rx.await;
+            })
+            .await;
+        });
+        rt.shutdown_timeout(Duration::from_secs(2));
+    });
+    Running { stop, thread }
 }
 
 impl Agent {
@@ -31,12 +62,29 @@ impl Agent {
     pub fn fake_dir(&self) -> PathBuf {
         self.fake.path().canonicalize().unwrap()
     }
+
+    /// Stop it as its process ending would: everything it runs ends, its websockets close.
+    pub async fn stop(&mut self) {
+        if let Some(r) = self.running.take() {
+            let _ = r.stop.send(());
+            tokio::task::spawn_blocking(move || r.thread.join())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// Start it again (stopped first), with the same fleet folder and config.
+    pub async fn restart(&mut self) {
+        self.stop().await;
+        self.running = Some(launch(self.cfg.clone(), self.cli.clone()));
+    }
 }
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        if let Some(s) = self.stop.take() {
-            let _ = s.send(());
+        if let Some(r) = self.running.take() {
+            let _ = r.stop.send(());
         }
     }
 }
@@ -77,15 +125,10 @@ pub async fn agent(
     cli.config_dir = Some(p.join("config"));
     cli.env
         .insert("FAKE_DIR".into(), p.to_string_lossy().into());
-    let (stop, rx) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = agent::run(cfg, cli, async {
-            let _ = rx.await;
-        })
-        .await;
-    });
     Agent {
-        stop: Some(stop),
+        running: Some(launch(cfg.clone(), cli.clone())),
+        cfg,
+        cli,
         fake,
         _fleet_dir: fleet_dir,
     }
