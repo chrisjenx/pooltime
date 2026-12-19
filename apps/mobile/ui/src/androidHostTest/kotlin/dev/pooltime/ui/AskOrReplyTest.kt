@@ -3,10 +3,17 @@ package dev.pooltime.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.isSelectable
+import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -18,6 +25,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
+import dev.pooltime.core.drafts.QuestionDraft
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.core.transcript.ToolCall
 import dev.pooltime.ui.components.COMPOSER_FIELD
@@ -107,6 +115,36 @@ class AskOrReplyTest {
         rule.onNodeWithContentDescription("Hide the plan").performClick()
         rule.onNodeWithTag(COMPOSER_FIELD).assertIsDisplayed()
         rule.onNodeWithText("Plan ready").assertIsDisplayed()
+    }
+
+    @Test
+    fun picksComeBackAfterSwitchingSessions() {
+        // Kept outside the card, as the session's ViewModel keeps them (QuestionDraft).
+        val saved = HashMap<String, QuestionDraft>()
+        var session by mutableStateOf("s1")
+        rule.setContent {
+            PooltimeTheme(ThemeMode.Light) {
+                Box(Modifier.width(411.dp)) {
+                    // Another session's screen replaces this one, as opening it from the list does.
+                    if (session == "s1") {
+                        AskOrReply(
+                            ask(), null, busy = false, onLink = {}, onAnswer = {},
+                            savedPicks = { saved[it] }, onPicks = { saved[it.callId] = it },
+                        ) { showField, top -> composer(showField, top) }
+                    } else {
+                        AskOrReply(null, null, busy = false, onLink = {}, onAnswer = {}) { showField, top -> composer(showField, top) }
+                    }
+                }
+            }
+        }
+        rule.onNodeWithTag("question-other").performScrollTo().performTextInput("Skip it for now")
+        rule.runOnIdle { session = "s2" }
+        rule.onAllNodesWithTag(QUESTION_CARD).assertCountEquals(0)
+        rule.runOnIdle { session = "s1" }
+        // Back on the first session: Other is still chosen, with its text, and Submit is ready.
+        rule.onNodeWithTag("question-other").assertTextEquals("Skip it for now")
+        rule.onAllNodes(isSelectable() and isSelected()).assertCountEquals(1)
+        rule.onNodeWithTag(QUESTION_SUBMIT).assertIsEnabled()
     }
 
     @Test

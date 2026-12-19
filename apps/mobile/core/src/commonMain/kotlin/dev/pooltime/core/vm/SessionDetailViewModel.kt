@@ -22,6 +22,11 @@ import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.drafts.AttachmentUi
 import dev.pooltime.core.drafts.DraftFile
+import dev.pooltime.core.drafts.QuestionDraft
+import dev.pooltime.core.drafts.clearQuestionDraft
+import dev.pooltime.core.drafts.questionDraft
+import dev.pooltime.core.drafts.questionDraftStale
+import dev.pooltime.core.drafts.saveQuestionDraft
 import dev.pooltime.core.drafts.UPLOAD_INTERRUPTED
 import dev.pooltime.core.drafts.attachmentsOf
 import dev.pooltime.core.drafts.expandTokens
@@ -50,6 +55,7 @@ import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.mentionSuggestions
 import dev.pooltime.core.transcript.sessionCommands
 import dev.pooltime.core.transcript.openPlan
+import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.openQuestion
 import dev.pooltime.core.transcript.closingChoices
 import dev.pooltime.core.transcript.PendingReply
@@ -500,7 +506,30 @@ class SessionDetailViewModel(
         val t = transcript.value
         val id = t.question?.id ?: t.plan?.id
         // No "sent" note: the answer shows in the conversation. Errors still do.
-        act(null, after = { id?.let { i -> answered.update { it + i } } }) { repo.reply(currentId, text.trim()) }
+        act(null, after = {
+            id?.let { i -> answered.update { it + i } }
+            drafts.clearQuestionDraft(sessionId)
+        }) { repo.reply(currentId, text.trim()) }
+    }
+
+    /**
+     * What was picked on question card [callId] (and the tab shown), kept outside the screen so
+     * switching sessions or the app being killed does not lose it; null when nothing was.
+     */
+    fun questionDraft(callId: String): QuestionDraft? = drafts.questionDraft(sessionId)?.takeIf { it.callId == callId }
+
+    /** Keep what is picked on question card [callId] (until it is answered or no longer open). */
+    fun saveQuestion(callId: String, picks: Picks, page: Int) = drafts.saveQuestionDraft(sessionId, QuestionDraft(callId, picks, page))
+
+    init {
+        // Picks for a question that is no longer open (answered elsewhere, the turn ended, or
+        // another question came) go.
+        viewModelScope.launch {
+            transcript.collect { t ->
+                val saved = drafts.questionDraft(sessionId) ?: return@collect
+                if (questionDraftStale(saved.callId, t.question?.id, settled = t.loaded && !t.cached)) drafts.clearQuestionDraft(sessionId)
+            }
+        }
     }
 
     /** A file the transcript links to, from the session's machine. */

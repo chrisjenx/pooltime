@@ -54,6 +54,9 @@ data class Draft(
 object DraftKeys {
     fun session(id: String) = "session:$id"
     fun chat(id: String) = "chat:$id"
+
+    /** The picks on a session's open question card ([QuestionDraft]). */
+    fun question(sessionId: String) = "question:$sessionId"
     const val NEW_SESSION = "new-session"
 }
 
