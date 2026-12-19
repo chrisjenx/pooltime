@@ -1083,6 +1083,11 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
         if let Some(f) = m.load.mem_free {
             health.push(format!("mem {:.0}% free", f * 100.0));
         }
+        // The kernel says the machine is short of memory, whatever the free share reads.
+        let pressed = m.online && m.load.mem_pressure == Some(true);
+        if pressed {
+            health.push("memory pressure".to_owned());
+        }
         let r = &m.resources;
         let mut disk_low = false;
         if let (Some(free), Some(total)) = (r.disk_free_bytes, r.disk_total_bytes) {
@@ -1102,7 +1107,7 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
                 } else {
                     "offline".to_owned()
                 },
-                if disk_low {
+                if disk_low || pressed {
                     Style::new().fg(AMBER)
                 } else {
                     grey()

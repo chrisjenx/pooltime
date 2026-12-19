@@ -392,9 +392,11 @@ enabled = true                    # false: take no uploads (the app offers no Fi
 [attach]                          # see "Opening a session"
 enabled = true                    # false: not offered here; views then use ssh if the machine has a target
 
-[actions]                         # see "Fetching files from another machine"
+[actions]                         # see "Fetching files from another machine" and "Showing an app"
 fetch = true                      # false: other machines' sessions can't fetch files from here
 fetch_roots = []                  # folders (~ allowed) served besides the repos and repo roots
+show_apps = true                  # default true on macOS: install and launch apps sent here in the Android emulator
+android_avd = ""                  # the AVD to start when no emulator runs (default: the first listed)
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -494,7 +496,8 @@ all profiles, then each profile the fleet knows, then all again.
   [What a session is doing](#what-a-session-is-doing)).
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
-- **Machines**: each machine's load, memory, free disk, Claude Code and pooltime versions, session
+- **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
+  in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
   the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
 
@@ -1892,7 +1895,7 @@ yet (so a burst of starts spreads out), plus the new session.
 ```text
 score = busy weight / capacity
       + 1-minute load average / cores
-      + (1 - free memory fraction) * 2
+      + (1 - available memory fraction) * 2   (cached files count as available; Linux MemAvailable)
       + 0.25 if any swap is in use          (macOS keeps swap long after memory pressure ends)
       + the custom probe's number           (agent set --probe)
       + a disk penalty: 0 at 20% free disk or more, rising to 1 when the disk is full
@@ -3116,7 +3119,7 @@ including ones that run without prompts. See the trust note below.
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, plus `fleet_fetch` and `fleet_action_status` (below):
+tools, plus `fleet_fetch`, `fleet_show_app` and `fleet_action_status` (below):
 
 - `fleet_machines`: the online machines that serve the profile, with role, load and whether each
   accepts `fleet_start`.
@@ -3202,8 +3205,9 @@ folder. Fetched files are yours:
 nothing sweeps `.pooltime-fetched/`, so delete them when you are done, or add the folder to
 `.gitignore`.
 
-**Limits.** One machine may have at most 4 fetches running at once; a fifth is refused with
-`too many fetches running from this machine (4); wait for one to finish`. A fetch needs both
+**Limits.** One machine may have at most 4 fetches or app installs running at once; a fifth is
+refused with
+`too many fetches or app installs running from this machine (4); wait for one to finish`. A fetch needs both
 agents to be new enough (the machine with the file lists `actions.fetch`, the asking one
 `actions.receive`); the tool says which one is not.
 
@@ -3217,6 +3221,55 @@ fetch_roots = ["~/Documents/shared"]   # served besides the repos and repo roots
 
 Restart the agent after changing them. A root that is not absolute (or `~/…` with no home known)
 is ignored.
+
+### Showing an app on another machine: `fleet_show_app`
+
+A session can install and launch an Android app it built in another fleet machine's Android
+emulator. For example, when you ask a session on a mini to "put the APK on the emulator on my
+laptop", the app opens on the laptop's screen.
+
+- `fleet_show_app { machine, artifact }`: `artifact` is the absolute path of an `.apk` on the
+  calling machine. The answer is `Installed <package> on <machine> in its Android emulator
+  <device> and launched it.`, adding `(it started the emulator first)` when none was running.
+  Otherwise it gives the reason it failed. As with `fleet_fetch`, an install that is not done
+  after 45 seconds answers `in progress (<id>)` for `fleet_action_status`.
+
+How it travels: the reverse of a fetch.
+1. The calling machine checks the app and uploads it to the fleet server.
+2. The target's agent downloads it and checks its sha256. It keeps it under its own name
+   (`<action id>.apk` in the agent's state folder, never the sender's name).
+3. The agent installs and launches it, then deletes the file whatever happened.
+4. The server deletes its copy once the app is installed, when the action fails, or an hour after
+   the upload at the latest.
+
+Android installs never ask for approval, because the emulator is a VM.
+
+**What can be sent.** Only an `.apk` (of at most 500 MiB) inside a session place on the calling
+machine: a repo or repo root, or the repo or worktree of a session running there. The same
+credentials and `.claude` exclusions as for a fetch apply, and links are resolved before the
+check. Anything else is refused with a message starting `not sent:`.
+
+**On the target**, the agent:
+
+1. Finds the Android SDK: `$ANDROID_HOME`, then `$ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`
+   (where Android Studio puts it). The agent's own environment counts, so on a Mac the default
+   folder is usually the one found.
+2. Reads the app's package and launcher activity with the SDK's `aapt2` (build-tools), or its
+   package with `apkanalyzer` (cmdline-tools). A package name that is not a plain Java name is
+   refused before anything is installed.
+3. Uses the first running emulator `adb devices` lists. If none runs, it starts the AVD named in
+   `[actions] android_avd`, or the first one `emulator -list-avds` lists, with its window shown.
+   It then waits up to 3 minutes for it to boot. The emulator keeps running afterwards.
+4. Runs `adb install -r`, then launches the app's launcher activity, or uses
+   `monkey -p <package> -c android.intent.category.LAUNCHER 1` when the activity isn't known.
+
+Every SDK tool runs with a plain argument list (never a shell) and a time limit. One app is
+installed at a time on each machine; a second request answers at once that the machine is busy.
+
+**Limits and versions.** The target must list `actions.show_app` (it does unless
+`[actions] show_apps = false`, and only on macOS by default), and the calling machine must list
+`actions.send`. The tool says which one is missing. An emulator window opened earlier is not
+brought to the front.
 
 ### Peers: trust and limits
 
@@ -3343,7 +3396,8 @@ memory only while passing it on. An image pasted into a prompt or reply goes the
 the view to the session's machine with that prompt; the agent saves it in a private folder in its
 temp dir. A file uploaded from the phone app goes the same way, through the server's disk: it waits
 there (at most an hour) until the machine fetches it into the session's `.pooltime-uploads/`
-folder, then the server deletes it.
+folder, then the server deletes it. A file fetched with `fleet_fetch`, or an app sent with
+`fleet_show_app`, goes the same way between two machines, at a session's request.
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the

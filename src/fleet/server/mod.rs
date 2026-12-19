@@ -52,6 +52,9 @@ pub struct Settings {
     pub action_wait: Duration,
     /// How long the target of a `fleet_fetch` has to hash and upload the file.
     pub action_fetch_wait: Duration,
+    /// How long each machine of a `fleet_show_app` has for its part: the requester to hash and
+    /// upload the app, the target to fetch it, start an emulator, install and launch it.
+    pub show_app_wait: Duration,
     /// The pool's inference URL as machines reach it: when set, a joining machine also gets its
     /// own proxy key (the daemon's `[fleet] inference_url`).
     pub inference_url: Option<String>,
@@ -220,6 +223,9 @@ pub const ACTION_WAIT: Duration = Duration::from_secs(45);
 /// Default [`Settings::action_fetch_wait`].
 pub const ACTION_FETCH_WAIT: Duration = Duration::from_secs(5 * 60);
 
+/// Default [`Settings::show_app_wait`].
+pub const SHOW_APP_WAIT: Duration = Duration::from_secs(15 * 60);
+
 /// Default [`Settings::sse_keepalive`].
 pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
@@ -230,6 +236,7 @@ impl Default for Settings {
             command_wait: Duration::from_secs(60),
             action_wait: ACTION_WAIT,
             action_fetch_wait: ACTION_FETCH_WAIT,
+            show_app_wait: SHOW_APP_WAIT,
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),

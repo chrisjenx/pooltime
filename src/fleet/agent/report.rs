@@ -111,6 +111,10 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         caps.push(capability::ACTIONS_FETCH.into());
     }
     caps.push(capability::ACTIONS_RECEIVE.into());
+    caps.push(capability::ACTIONS_SEND.into());
+    if cfg.actions.show_apps {
+        caps.push(capability::ACTIONS_SHOW_APP.into());
+    }
     let move_gate = crate::fleet::claude::rewind::Gate {
         enabled: true,
         ..cfg.rewind.gate()
@@ -377,34 +381,37 @@ mod tests {
             .claude_cmd
             .as_deref()
             .is_some_and(|c| c.ends_with("env X=1 claude")));
-        assert_eq!(
-            r.capabilities,
-            [
-                "dispatch",
-                "stop",
-                "remove",
-                "pin",
-                "rename",
-                "order",
-                "reply",
-                "files",
-                "images",
-                "peek",
-                "model",
-                "transcript",
-                "list_files",
-                "rewind",
-                "profiles",
-                "judge",
-                "clone",
-                "home_folder",
-                "tunnel",
-                "uploads",
-                "attach",
-                "actions.fetch",
-                "actions.receive"
-            ]
-        );
+        let mut want = vec![
+            "dispatch",
+            "stop",
+            "remove",
+            "pin",
+            "rename",
+            "order",
+            "reply",
+            "files",
+            "images",
+            "peek",
+            "model",
+            "transcript",
+            "list_files",
+            "rewind",
+            "profiles",
+            "judge",
+            "clone",
+            "home_folder",
+            "tunnel",
+            "uploads",
+            "attach",
+            "actions.fetch",
+            "actions.receive",
+            "actions.send",
+        ];
+        // `[actions] show_apps` is on by default on macOS only.
+        if cfg!(target_os = "macos") {
+            want.push("actions.show_app");
+        }
+        assert_eq!(r.capabilities, want);
         assert_eq!(r.protocol, PROTOCOL_VERSION);
     }
 
@@ -425,10 +432,16 @@ mod tests {
         let on = caps(&c);
         assert!(on.iter().any(|x| x == "actions.fetch"), "{on:?}");
         assert!(on.iter().any(|x| x == "actions.receive"), "{on:?}");
+        assert!(on.iter().any(|x| x == "actions.send"), "{on:?}");
+        c.actions.show_apps = true;
+        assert!(caps(&c).iter().any(|x| x == "actions.show_app"));
         c.actions.fetch = false;
+        c.actions.show_apps = false;
         let off = caps(&c);
         assert!(!off.iter().any(|x| x == "actions.fetch"), "{off:?}");
+        assert!(!off.iter().any(|x| x == "actions.show_app"), "{off:?}");
         assert!(off.iter().any(|x| x == "actions.receive"), "{off:?}");
+        assert!(off.iter().any(|x| x == "actions.send"), "{off:?}");
     }
 
     #[test]
