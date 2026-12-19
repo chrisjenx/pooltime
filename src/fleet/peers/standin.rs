@@ -156,6 +156,18 @@ async fn send_line<W: AsyncWrite + Unpin>(out: &mut W, msg: &FromChild) -> std::
 pub async fn run<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send + 'static>(
     sessions_dir: &Path,
     sock_dir: &Path,
+    input: R,
+    output: W,
+) -> anyhow::Result<()> {
+    run_as(std::process::id(), sessions_dir, sock_dir, input, output).await
+}
+
+/// [`run`] publishing as process `pid` (its entry, key and socket name). Only tests pass
+/// another live process's pid, to run several stand-ins of one sessions dir in-process.
+pub(crate) async fn run_as<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send + 'static>(
+    pid: u32,
+    sessions_dir: &Path,
+    sock_dir: &Path,
     mut input: R,
     output: W,
 ) -> anyhow::Result<()> {
@@ -182,7 +194,6 @@ pub async fn run<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send + 'static
 
     // Before anything is published, so a SIGTERM from here on is always a clean stop.
     let mut term = signal(SignalKind::terminate()).context("watch for SIGTERM")?;
-    let pid = std::process::id();
     let proc_start = proc_start(pid)?;
     let socket = sock_dir.join(format!("{pid}.sock"));
     let _ = std::fs::remove_file(&socket);

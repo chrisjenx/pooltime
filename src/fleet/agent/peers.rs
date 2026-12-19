@@ -1710,6 +1710,10 @@ async fn relay_once(relay: &dyn Relay, req: SendRequest) -> Result<(), RelayErro
 }
 
 #[cfg(all(test, unix))]
+#[path = "peers_fleet_tests.rs"]
+mod fleet_tests;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::fleet::peers::entry::{self, EntryTemplate, StandIn};
@@ -1721,15 +1725,15 @@ mod tests {
     use tokio::sync::Notify;
 
     /// `/tmp/ptp-<8 hex>` (the 104-byte socket path limit rules out the usual temp dirs).
-    struct Tmp(PathBuf);
+    pub(super) struct Tmp(pub(super) PathBuf);
     impl Tmp {
-        fn new() -> Tmp {
+        pub(super) fn new() -> Tmp {
             let p = PathBuf::from(format!("/tmp/ptp-{}", crate::util::random_hex(4)));
             std::fs::create_dir(&p).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
             Tmp(p)
         }
-        fn sub(&self, name: &str) -> PathBuf {
+        pub(super) fn sub(&self, name: &str) -> PathBuf {
             let p = self.0.join(name);
             std::fs::create_dir_all(&p).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1929,7 +1933,7 @@ mod tests {
     }
 
     /// Every `<pid>.json` in `dir`, parsed.
-    fn entries(dir: &Path) -> Vec<Value> {
+    pub(super) fn entries(dir: &Path) -> Vec<Value> {
         let mut out: Vec<Value> = std::fs::read_dir(dir)
             .unwrap()
             .flatten()
@@ -1947,7 +1951,7 @@ mod tests {
         out
     }
 
-    async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+    pub(super) async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
         for _ in 0..500 {
             if ok() {
                 return;
@@ -2298,7 +2302,7 @@ mod tests {
     }
 
     /// Kills the child when dropped.
-    struct Guard(std::process::Child);
+    pub(super) struct Guard(pub(super) std::process::Child);
     impl Drop for Guard {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -2651,7 +2655,12 @@ mod tests {
     }
 
     /// A line as Claude Code writes it, from `from_sock`.
-    fn peer_line(from_sock: &Path, msg_id: &str, body: &str, mode: Option<&str>) -> String {
+    pub(super) fn peer_line(
+        from_sock: &Path,
+        msg_id: &str,
+        body: &str,
+        mode: Option<&str>,
+    ) -> String {
         let from = format!("uds:{}", from_sock.display());
         let mode = mode.map_or(String::new(), |m| format!(" from-mode=\"{m}\""));
         json!({
@@ -2668,13 +2677,13 @@ mod tests {
         (profile.into(), machine.into(), sid.into())
     }
 
-    fn content_of(line: &str) -> String {
+    pub(super) fn content_of(line: &str) -> String {
         let v: Value = serde_json::from_str(line).unwrap();
         v["message"]["content"].as_str().unwrap().to_string()
     }
 
     /// The socket of the stand-in entry for `sid` in `dir`.
-    fn standin_sock(dir: &Path, sid: &str) -> PathBuf {
+    pub(super) fn standin_sock(dir: &Path, sid: &str) -> PathBuf {
         let e = entries(dir)
             .into_iter()
             .find(|e| e["sessionId"] == sid)
