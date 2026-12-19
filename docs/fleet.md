@@ -675,7 +675,13 @@ That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
 - A colour a session already has is never replaced, and a session whose colour you reset
   (`/color default`) is not coloured again: the agent remembers which sessions it has handled in
   `fleet/session-colors.json` (the newest 5,000).
-- A running agent picks up changed folders when it restarts.
+- A running agent picks up changed folders within seconds, no restart needed.
+- With [config sync through the fleet server](#through-the-fleet-server) on, the folders are the
+  same on every machine: set them on any machine and the others follow, so a session gets its
+  colour wherever it starts. Home paths are swapped for each machine's own home
+  (`~/git/example-app` on the laptop is `~/git/example-app` on a mini whatever its user is called);
+  a folder outside home is shared as it is. Folders set on different machines merge, and a
+  machine that first syncs keeps its own folders too (the fleet's colour wins where both name one).
 
 ### Quick reply, pins, order, removal
 
@@ -1823,6 +1829,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 | Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) unless `[share] repo_permissions = true`, and pooltime's own `statusLine` there (`pooltime statusline --project`) always does: each machine puts its own in |
 | The status line inside pooltime's | the command the pooltime status line runs before its own part, so every machine shows the same line |
 | Scripts the status line or a hook runs | the same files in the config dir: a file at its top with a script extension (`statusline-command.sh`, `notify.sh`, `.py`, `.js`…) or under `scripts/` or `bin/`, named by the `statusLine` command, its inner one or a hook command; the executable bit kept |
+| [Default colours by folder](#default-colours-by-folder) | `[colors]` in the agent's `agent.toml`, home paths fitted to each machine |
 | Plugins | enabled plugins this machine lacks are installed, for the user or for a repo; a marketplace it doesn't know is added first |
 
 - **Project memory** is matched by repo: the repo's `origin` URL (`git@github.com:me/app.git` and

@@ -6,6 +6,10 @@
 //! already has is never replaced, and a session the user resets (`/color default`) is not
 //! coloured again. Which sessions were handled is kept, bounded, in `session-colors.json` in
 //! the agent's folder, so a restart does not colour them again either.
+//!
+//! With config sync through the fleet server the folders are the same on every machine
+//! (`config/project-colors.json` in the bundle, home paths marked), and a running agent picks
+//! up a change to `[colors]` (its own or a synced one) within a pass.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,8 +61,36 @@ pub fn parse_project_color(s: &str) -> anyhow::Result<(String, &'static str)> {
     Ok((resolve_dir(dir).to_string_lossy().into_owned(), color))
 }
 
+/// `[colors]` as the sync bundle holds it: a JSON object of folder → colour, sorted, with
+/// this machine's home swapped for [`super::share::HOME_MARK`]; entries with an unknown colour
+/// left out.
+pub fn to_shared(colors: &BTreeMap<String, String>, home: &str) -> Vec<u8> {
+    let shared: BTreeMap<String, &str> = colors
+        .iter()
+        .filter(|(d, _)| !d.trim().is_empty())
+        .filter_map(|(d, c)| Some((super::share::mark_home(d, home), color_name(c)?)))
+        .collect();
+    let text = serde_json::to_string_pretty(&shared).unwrap_or_else(|_| "{}".into());
+    (text + "\n").into_bytes()
+}
+
+/// The bundle's colours as `[colors]` here: home paths this machine's, unknown colours left
+/// out.
+pub fn from_shared(body: &[u8], home: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let text = std::str::from_utf8(body).context("not UTF-8")?;
+    let v: BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(text).context("shared colours are not a JSON object")?;
+    Ok(v.into_iter()
+        .filter_map(|(d, c)| {
+            let c = color_name(c.as_str()?)?;
+            let d = d.replace(super::share::HOME_MARK, home);
+            (!d.trim().is_empty()).then(|| (d, c.to_owned()))
+        })
+        .collect())
+}
+
 /// The configured folders and their colours.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Rules(Vec<(PathBuf, &'static str)>);
 
 impl Rules {
@@ -97,10 +129,18 @@ impl Rules {
     }
 }
 
+fn stamp(file: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let m = std::fs::metadata(file).ok()?;
+    Some((m.modified().ok(), m.len()))
+}
+
 /// Default colours being applied: the rules, and the sessions already handled.
 pub struct Painter {
     rules: Rules,
     file: PathBuf,
+    /// `agent.toml`, and its (mtime, size) when the rules were last read from it.
+    config: PathBuf,
+    config_stamp: Option<(Option<std::time::SystemTime>, u64)>,
     /// Session id → when it was handled (unix ms): coloured here, or seen with a colour.
     handled: HashMap<String, u64>,
     /// Sessions seen without a colour and matching no folder (the rules don't change while the
@@ -116,11 +156,38 @@ impl Painter {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let config = super::config::AgentConfig::path(state_dir);
         Painter {
             rules: Rules::new(colors),
             file,
+            config_stamp: stamp(&config),
+            config,
             handled,
             unmatched: HashSet::new(),
+        }
+    }
+
+    /// Take up a changed `[colors]` in `agent.toml` (`pooltime agent set --project-color`, or
+    /// a synced change) without a restart.
+    fn refresh(&mut self) {
+        let now = stamp(&self.config);
+        if now.is_none() || now == self.config_stamp {
+            return;
+        }
+        self.config_stamp = now;
+        let Some(dir) = self.config.parent() else {
+            return;
+        };
+        match super::config::AgentConfig::load(dir) {
+            Ok(cfg) => {
+                let rules = Rules::new(&cfg.colors);
+                if rules != self.rules {
+                    tracing::info!("default colours changed: {} folders", rules.0.len());
+                    self.rules = rules;
+                    self.unmatched.clear();
+                }
+            }
+            Err(e) => tracing::debug!("default colours: {e:#}"),
         }
     }
 
@@ -133,6 +200,7 @@ impl Painter {
         dir_of: impl Fn(Option<&str>) -> Option<PathBuf>,
         now_ms: u64,
     ) {
+        self.refresh();
         if self.rules.is_empty() {
             return;
         }
@@ -458,5 +526,29 @@ mod tests {
         assert!(!p.handled.contains_key("s0") && p.handled.contains_key("s5009"));
         p.save().unwrap();
         assert_eq!(f.painter().handled.len(), KEEP);
+    }
+
+    #[test]
+    fn a_changed_agent_toml_is_taken_up_without_a_restart() {
+        let f = fixture();
+        let a = &f.profiles[0];
+        let write_cfg = |colors: &[(&Path, &str)]| {
+            let mut cfg: super::super::config::AgentConfig =
+                toml::from_str("server = \"s\"\ntoken = \"t\"\nmachine = \"m\"\ncert = \"/c\"\n")
+                    .unwrap();
+            cfg.colors = rules(colors);
+            cfg.save(&f.state).unwrap();
+        };
+        write_cfg(&[]);
+        let mut p = Painter::new(&BTreeMap::new(), &f.state);
+        job(a, "j1", json!({"cwd": "x"}));
+        let mut s = vec![session("s1", "j1", &f.repo, "a")];
+        p.apply(&mut s, f.dir_of(), 1);
+        assert_eq!(color_of(a, "j1"), Value::Null);
+        // Set (by hand or by a sync) while the agent runs.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_cfg(&[(&f.repo, "orange")]);
+        p.apply(&mut s, f.dir_of(), 2);
+        assert_eq!(color_of(a, "j1"), "orange");
     }
 }

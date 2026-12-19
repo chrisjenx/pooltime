@@ -2427,3 +2427,123 @@ fn a_repos_pooltime_status_line_stays_on_each_machine() {
     assert_eq!(json(&local(&lap_repo))["statusLine"]["command"], lap_line);
     assert_eq!(json(&local(&lap_repo))["model"], "opus");
 }
+
+/// Machine `i`'s `agent.toml` with `colors` (folder → colour).
+fn agent_toml(f: &Fx, i: usize, colors: &[(String, &str)]) -> PathBuf {
+    let dir = f.homes[i].join(".pooltime/fleet");
+    let mut cfg: super::super::config::AgentConfig = toml::from_str(
+        "server = \"https://fleet.example.test\"\ntoken = \"t\"\nmachine = \"m\"\ncert = \"/c\"\n",
+    )
+    .unwrap();
+    cfg.colors = colors
+        .iter()
+        .map(|(d, c)| (d.clone(), (*c).to_owned()))
+        .collect();
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.save(&dir).unwrap();
+    super::super::config::AgentConfig::path(&dir)
+}
+
+fn colors_of(file: &Path) -> BTreeMap<String, String> {
+    super::super::config::AgentConfig::load(file.parent().unwrap())
+        .unwrap()
+        .colors
+}
+
+#[test]
+fn default_session_colours_reach_every_machine_under_its_own_home() {
+    let f = fx();
+    let at = |i: usize, rel: &str| f.homes[i].join(rel).to_string_lossy().into_owned();
+    let lap = agent_toml(
+        &f,
+        0,
+        &[
+            (at(0, "git/app"), "green"),
+            ("/opt/src/tool".into(), "blue"),
+        ],
+    );
+    // The mini had one of its own before syncing colours, and one the laptop names too.
+    let mini = agent_toml(
+        &f,
+        1,
+        &[(at(1, "git/web"), "cyan"), (at(1, "git/app"), "red")],
+    );
+    let (mut a, mut b) = (engine(&f, 0, false), engine(&f, 1, false));
+    pass(&f, &mut a);
+    assert!(server_text(&f).contains(&format!("{HOME_MARK}/git/app")));
+    assert!(!server_text(&f).contains(&f.homes[0].display().to_string()));
+    // First contact on the mini: every folder either side has, the fleet's colour where both
+    // name one; nothing of the mini's is lost.
+    pass(&f, &mut b);
+    let want: BTreeMap<String, String> = [
+        (at(1, "git/app"), "green"),
+        (at(1, "git/web"), "cyan"),
+        ("/opt/src/tool".to_owned(), "blue"),
+    ]
+    .into_iter()
+    .map(|(d, c)| (d, c.to_owned()))
+    .collect();
+    assert_eq!(colors_of(&mini), want);
+    // The rest of the mini's agent.toml is untouched.
+    let mini_cfg = super::super::config::AgentConfig::load(mini.parent().unwrap()).unwrap();
+    assert_eq!(mini_cfg.server, "https://fleet.example.test");
+    // The union goes back to the laptop, under its own home.
+    pass(&f, &mut a);
+    assert_eq!(
+        colors_of(&lap).get(&at(0, "git/web")).map(String::as_str),
+        Some("cyan")
+    );
+    assert_eq!(colors_of(&lap).len(), 3);
+
+    // A later change on either machine spreads: the mini recolours one folder while the laptop
+    // adds another; both land on both.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut m = colors_of(&mini);
+    m.insert(at(1, "git/web"), "pink".into());
+    let m: Vec<(String, &str)> = m.iter().map(|(d, c)| (d.clone(), c.as_str())).collect();
+    agent_toml(&f, 1, &m);
+    let mut l = colors_of(&lap);
+    l.insert(at(0, "git/new"), "yellow".into());
+    let l: Vec<(String, &str)> = l.iter().map(|(d, c)| (d.clone(), c.as_str())).collect();
+    agent_toml(&f, 0, &l);
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    for (i, file) in [(0, &lap), (1, &mini)] {
+        let c = colors_of(file);
+        assert_eq!(
+            c.get(&at(i, "git/web")).map(String::as_str),
+            Some("pink"),
+            "{i}"
+        );
+        assert_eq!(
+            c.get(&at(i, "git/new")).map(String::as_str),
+            Some("yellow"),
+            "{i}"
+        );
+        assert_eq!(c.len(), 4, "{i}: {c:?}");
+    }
+}
+
+#[test]
+fn a_machine_with_no_colours_takes_the_fleets() {
+    let f = fx();
+    let lap = agent_toml(
+        &f,
+        0,
+        &[(f.homes[0].join("git/app").display().to_string(), "green")],
+    );
+    let mini = agent_toml(&f, 1, &[]);
+    let (mut a, mut b) = (engine(&f, 0, false), engine(&f, 1, false));
+    // The empty machine reaches the server first: it never wipes the laptop's.
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(colors_of(&lap).len(), 1);
+    assert_eq!(
+        colors_of(&mini)
+            .get(&f.homes[1].join("git/app").display().to_string())
+            .map(String::as_str),
+        Some("green")
+    );
+}
