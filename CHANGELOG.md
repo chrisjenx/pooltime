@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.29.0](https://github.com/chrisjenx/pooltime/compare/v1.28.0...v1.29.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** sessions install and launch an Android app on another machine's emulator with fleet_show_app ([#194](https://github.com/chrisjenx/pooltime/issues/194)) ([9a5c306](https://github.com/chrisjenx/pooltime/commit/9a5c306695ccfdbe23cbf95a7d55392ea46931aa))
+
+
+### Bug Fixes
+
+* **fleet:** count cached files as free memory, show memory pressure in the view ([#195](https://github.com/chrisjenx/pooltime/issues/195)) ([f95abea](https://github.com/chrisjenx/pooltime/commit/f95abeaacafadc572b06c9adca26b8c4a245198d))
+
 ## [1.28.0](https://github.com/chrisjenx/pooltime/compare/v1.27.0...v1.28.0) (2026-12-19)
 
 
