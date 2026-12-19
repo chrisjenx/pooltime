@@ -402,7 +402,7 @@ fun SessionDetailScreen(
                 if (offlineText != null) {
                     OfflineBanner(offlineText, Modifier.testTag(OFFLINE_BANNER))
                 } else if (!typing) {
-                    LinkBanner(if (transcript.unsupported) ui.link else transcript.link) {}
+                    LinkBanner(if (transcript.unsupported) ui.link else transcript.link) { if (!transcript.unsupported) vm.retryTranscript() }
                 }
                 // The ports its processes listen on, opened in the in-app browser through the fleet.
                 if (!typing && s != null && ui.tunnels) {
@@ -444,7 +444,7 @@ fun SessionDetailScreen(
             return@Scaffold
         }
         CompositionLocalProvider(LocalPromptActions provides promptActions) {
-            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder)
+            TranscriptList(transcript, links, vm::loadOlder, vm::loadSubagent, Modifier.padding(pad).fillMaxSize(), onRetryOlder = vm::retryOlder, onRetry = vm::retryTranscript)
         }
     }
     }

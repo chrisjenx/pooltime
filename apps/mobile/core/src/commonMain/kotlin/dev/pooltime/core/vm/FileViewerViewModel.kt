@@ -23,7 +23,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 sealed interface FileUi {
     data object Loading : FileUi
@@ -71,6 +75,11 @@ class FileViewerViewModel(
     val session: String = "",
     private val media: MediaCache? = null,
     private val settings: SettingsRepository? = null,
+    /**
+     * Longest the file may take to come before the viewer gives up with Try again, whatever the
+     * request's own limits (a page's assets each fail by themselves).
+     */
+    private val loadTimeout: Duration = 90.seconds,
 ) : ViewModel() {
     private val _ui = MutableStateFlow<FileUi>(FileUi.Loading)
     val ui: StateFlow<FileUi> = _ui.asStateFlow()
@@ -148,7 +157,7 @@ class FileViewerViewModel(
         viewModelScope.launch {
             _ui.value = try {
                 val api = connection.api() ?: error("not joined")
-                val fetched = api.fileAt(machine, path, session)
+                val fetched = withTimeout(loadTimeout) { api.fileAt(machine, path, session) }
                 val bytes = fetched.bytes
                 val real = fetched.at ?: path
                 _shownPath.value = real
@@ -171,6 +180,8 @@ class FileViewerViewModel(
                     FileKind.Video, FileKind.Audio -> FileUi.Loaded(kind, bytes, mediaExt = ext)
                     else -> FileUi.Loaded(kind, bytes)
                 }
+            } catch (e: TimeoutCancellationException) {
+                FileUi.Failed("$machine didn't send the file in ${loadTimeout.inWholeSeconds} s")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
