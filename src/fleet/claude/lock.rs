@@ -22,16 +22,36 @@ pub const WAIT: Duration = Duration::from_secs(30);
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
-/// Sessions being moved away from this machine, by session id: the machine they go to.
-static MOVING: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+/// Sessions being moved away from this machine, by session id: the machine they go to, and
+/// whether the move has stopped them.
+static MOVING: LazyLock<Mutex<HashMap<String, (String, bool)>>> = LazyLock::new(Default::default);
 
-fn moving() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+fn moving() -> std::sync::MutexGuard<'static, HashMap<String, (String, bool)>> {
     MOVING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Mark `session_id` as being moved to machine `to`.
+/// Mark `session_id` as being moved to machine `to` (not stopped yet: replies still go through).
 pub fn set_moving(session_id: &str, to: &str) {
-    moving().insert(session_id.to_owned(), to.to_owned());
+    moving().insert(session_id.to_owned(), (to.to_owned(), false));
+}
+
+/// The move of a marked `session_id` stopped it (or is about to): from now on replies are
+/// refused too, since one would start it again here while it moves.
+pub fn set_move_stopped(session_id: &str) {
+    if let Some(m) = moving().get_mut(session_id) {
+        m.1 = true;
+    }
+}
+
+/// Refuse a reply to a session a move has stopped (by any of the ids given).
+pub fn refuse_reply_if_stopped(ids: &[&str]) -> Result<()> {
+    let m = moving();
+    match ids.iter().find_map(|id| m.get(*id).filter(|(_, s)| *s)) {
+        Some((to, _)) => {
+            bail!("the session is stopped while it moves to {to}; reply once it runs there")
+        }
+        None => Ok(()),
+    }
 }
 
 /// The move of `session_id` ended (or never started here).
@@ -41,7 +61,7 @@ pub fn clear_moving(session_id: &str) {
 
 /// The machine `session_id` is being moved to, while it is.
 pub fn moving_to(session_id: &str) -> Option<String> {
-    moving().get(session_id).cloned()
+    moving().get(session_id).map(|(to, _)| to.clone())
 }
 
 /// Refuse a stop, removal or rewind of a session being moved (by any of the ids given).
@@ -140,7 +160,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("being moved to mini-1"), "{err}");
+        // Replies go through until the move stops it.
+        assert!(refuse_reply_if_stopped(&["lock-test-moving-2"]).is_ok());
+        set_move_stopped("lock-test-moving-2");
+        let err = refuse_reply_if_stopped(&["x", "lock-test-moving-2"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("stopped while it moves to mini-1"), "{err}");
         clear_moving("lock-test-moving-2");
         assert!(refuse_if_moving(&["lock-test-moving-2"]).is_ok());
+        assert!(refuse_reply_if_stopped(&["lock-test-moving-2"]).is_ok());
+        // Unmarked sessions are never flagged.
+        set_move_stopped("lock-test-moving-3");
+        assert!(refuse_reply_if_stopped(&["lock-test-moving-3"]).is_ok());
     }
 }

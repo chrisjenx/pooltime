@@ -90,6 +90,26 @@ impl ClaudeCli {
         cwd: Option<&Path>,
         timeout: Duration,
     ) -> Result<String> {
+        let out = self.run_capture(args, cwd, timeout).await?;
+        if !out.status.success() {
+            let first = out.stderr.lines().next().unwrap_or("").trim();
+            bail!(
+                "claude {} failed ({}): {first}",
+                shown_args(args),
+                out.status
+            );
+        }
+        Ok(out.stdout)
+    }
+
+    /// Run the CLI with `args`, killed after `timeout`; its exit status and output whatever the
+    /// status (an error only when it could not run or took too long).
+    pub(crate) async fn run_capture(
+        &self,
+        args: &[&str],
+        cwd: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Ran> {
         let (program, base) = self
             .argv
             .split_first()
@@ -121,17 +141,19 @@ impl ClaudeCli {
             .await
             .map_err(|_| anyhow!("claude {} timed out", args.first().copied().unwrap_or("")))?
             .with_context(|| format!("running {program}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first = stderr.lines().next().unwrap_or("").trim();
-            bail!(
-                "claude {} failed ({}): {first}",
-                shown_args(args),
-                out.status
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(Ran {
+            status: out.status,
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
     }
+}
+
+/// A finished run of the CLI ([`ClaudeCli::run_capture`]).
+pub(crate) struct Ran {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 /// `args` for an error message: what follows `--` (a session's prompt, the user's own text) is
