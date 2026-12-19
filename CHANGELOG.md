@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.26.2](https://github.com/chrisjenx/pooltime/compare/v1.26.1...v1.26.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **fleet:** `fleet update` sees a release that just landed ([#179](https://github.com/chrisjenx/pooltime/issues/179)) ([0ff17e0](https://github.com/chrisjenx/pooltime/commit/0ff17e0a535a05b7593723c6954aaec2eb5d9237))
+* **fleet:** session moves keep what was running, survive flaky networks and never leave two copies ([#177](https://github.com/chrisjenx/pooltime/issues/177)) ([c0c8f4c](https://github.com/chrisjenx/pooltime/commit/c0c8f4c333ad4dfb005f900638e8021fa52b5282))
+
 ## [1.26.1](https://github.com/chrisjenx/pooltime/compare/v1.26.0...v1.26.1) (2026-12-19)
 
 
