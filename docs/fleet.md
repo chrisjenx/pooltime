@@ -603,11 +603,15 @@ fleet server older than the relay (it doesn't list `attach` in its capabilities)
 `ssh -t <ssh target>` as before, so `--ssh` is only needed for those machines and for
 `pooltime fleet onboard`.
 
-If the link drops (a laptop asleep, a network change, a server or agent restart), the view
-reconnects by itself and the session's screen is redrawn; keys typed meanwhile are dropped, not
-replayed. It gives up after a minute, saying why; a machine that refuses the session (at its limit
-of attach streams, say) ends it at once with its reason. A lost link ends only the attach client,
-never the session. The ssh details below apply to machines opened over ssh.
+If the link drops (a laptop asleep, a network change, a server or agent restart, or the machine
+failing to reach the server for a moment), the view reconnects by itself and the session's screen
+is redrawn; keys typed meanwhile are dropped, not replayed. It gives up after a minute, saying why;
+a machine that refuses the session (at its limit of attach streams, say) ends it at once with its
+reason. A lost link ends only the attach client, never the session: an agent updating itself
+closes its `claude attach` processes before it restarts, and the view opens the session again
+on the new agent. At most 64 attach streams are open per view token (shared by every view window
+on that computer, each keeping a waiting connection per machine) and 32 per machine. The ssh
+details below apply to machines opened over ssh.
 
 Opening and leaving are meant to feel like `claude agents`:
 

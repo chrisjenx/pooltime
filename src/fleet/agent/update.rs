@@ -875,6 +875,11 @@ impl UpdateSys for RealSys {
     }
 
     fn restart(&self, bin: &Path) -> anyhow::Error {
+        // The exec ends the threads that reap the sessions' `claude attach`: hang them up first.
+        let hung_up = crate::fleet::attach::host::hang_up_children();
+        if hung_up > 0 {
+            tracing::info!(hung_up, "attach streams closed for the restart");
+        }
         let err = std::process::Command::new(bin)
             .args(std::env::args_os().skip(1))
             .exec();
