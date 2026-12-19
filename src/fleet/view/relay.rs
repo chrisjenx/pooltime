@@ -3,7 +3,10 @@
 
 use std::io::{self, Write};
 use std::num::NonZeroU16;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+// The tests below make descriptors themselves.
+#[cfg(test)]
+use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::escapes::{early_query, pieces, reply_kind, whole_len, Queries, Replies};
 use super::links::{tail_len, Rewrite, Target};
+use crate::fleet::attach::pty::{cloexec_pipe, open_pty, spawn_in_pty, spawn_locked};
 use crate::util::shell_quote;
 
 pub const DETACH_KEY: u8 = 0x1d;
@@ -586,123 +590,16 @@ fn winsize(fd: RawFd) -> Option<libc::winsize> {
     (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut ws) } == 0).then_some(ws)
 }
 
-/// Held (written) while descriptors are made and marked close-on-exec, and (read) while a
-/// child is spawned, so no child can inherit one in between: an ssh that becomes the shared
-/// connection's master lives on in the background, and would keep a PTY or a keeper's pipe
-/// open. (macOS has no `pipe2`/`O_CLOEXEC` for these.)
-static FD_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-fn set_cloexec(fd: &OwnedFd) {
-    // SAFETY: plain fcntl on a descriptor we own.
-    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-}
-
-/// A pipe whose ends are close-on-exec from the start (for every child spawned here).
-fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let _g = FD_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors pipe returns.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe returned two fresh descriptors that nothing else owns.
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    set_cloexec(&r);
-    set_cloexec(&w);
-    Ok((r, w))
-}
-
-/// Spawn `cmd` while no descriptor is being made ([`FD_LOCK`]). The child keeps only its
-/// stdio and `keep`: anything else it got from this process is closed as it execs. On macOS
-/// `Command::spawn` makes its own exec-status pipe in two steps too, outside any lock of ours,
-/// and reads it until the child execs; a child forked by another spawn in between would hold
-/// that pipe open, and the first spawn would wait for that child to end (a session: forever).
-/// So would anything another thread made meanwhile (a `Stdio::piped` waiting for its end).
-fn spawn_locked(cmd: &mut Command, keep: &'static [RawFd]) -> io::Result<Child> {
-    let max = fd_limit();
-    // SAFETY: only async-signal-safe calls (fcntl) between fork and exec; runs after any
-    // `pre_exec` the caller added, so descriptors it moved into `keep` are left alone.
-    unsafe {
-        cmd.pre_exec(move || {
-            close_on_exec_from(3, max, keep);
-            Ok(())
-        });
-    }
-    let _g = FD_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    cmd.spawn()
-}
-
-/// One past the highest descriptor a child could have been handed (capped: descriptors are
-/// numbered from the lowest free, so this many are never all open).
-fn fd_limit() -> RawFd {
-    // SAFETY: plain query.
-    let n = unsafe { libc::getdtablesize() };
-    n.clamp(256, 1 << 16)
-}
-
-/// Mark every descriptor in `from..max` but `keep` close-on-exec. Between fork and exec: only
-/// fcntl, and only where the flag is missing (macOS forbids some changes to guarded ones).
-fn close_on_exec_from(from: RawFd, max: RawFd, keep: &[RawFd]) {
-    for fd in from..max {
-        if keep.contains(&fd) {
-            continue;
-        }
-        // SAFETY: fcntl on a number that may not be open just fails with EBADF.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
-}
-
-fn open_pty(size: Option<libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
-    let _g = FD_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    let (mut master, mut slave) = (0, 0);
-    let ws = size.as_ref().map_or(std::ptr::null(), |w| w as *const _);
-    // SAFETY: both out-pointers are valid; the winsize is only read.
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            ws as *mut _,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openpty returned two fresh descriptors that nothing else owns.
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    // The child gets the slave as its stdio (copies without the flag).
-    set_cloexec(&master);
-    set_cloexec(&slave);
-    Ok((master, slave))
-}
-
 fn spawn(argv: &[String], cwd: Option<&Path>, slave: OwnedFd) -> io::Result<Child> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::other("empty command"))?;
     let mut cmd = Command::new(prog);
-    cmd.args(args)
-        .stdin(Stdio::from(slave.try_clone()?))
-        .stdout(Stdio::from(slave.try_clone()?))
-        .stderr(Stdio::from(slave));
+    cmd.args(args);
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    // SAFETY: only async-signal-safe calls between fork and exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-            Ok(())
-        });
-    }
-    spawn_locked(&mut cmd, &[])
+    spawn_in_pty(&mut cmd, slave)
 }
 
 fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
