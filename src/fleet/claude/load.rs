@@ -162,9 +162,14 @@ pub fn parse_macos_sysctl(s: &str) -> (Option<f64>, Option<f64>) {
     (load1, swap)
 }
 
-/// Free memory as Activity Monitor counts it, from `vm_stat` and `hw.memsize` (bytes): what is
-/// neither used (app memory, wired, compressed) nor caching files. `memory_pressure`'s "free
-/// percentage" counts most of that as reclaimable and reads far higher.
+/// Available memory, from `vm_stat` and `hw.memsize` (bytes): what is not used by apps, wired
+/// or held by the compressor (Activity Monitor's "Memory Used"). Cached files count as
+/// available: macOS fills spare RAM with them and drops them as soon as memory is needed, so a
+/// machine fresh off a big build reads nearly full by "Memory Free" while it has plenty of room.
+/// This is the same measure as Linux's `MemAvailable`. `memory_pressure`'s "free percentage"
+/// (`kern.memorystatus_level`) is not this: it counts every page that is not wired or compressed,
+/// app memory included, so it reads far higher; how short of memory a machine is comes from the
+/// kernel's pressure level ([`Load::mem_pressure`]) instead.
 pub fn parse_vm_stat(s: &str, total_bytes: u64) -> Option<f64> {
     let page: u64 = s
         .split("page size of ")
@@ -184,9 +189,8 @@ pub fn parse_vm_stat(s: &str, total_bytes: u64) -> Option<f64> {
     let purgeable = pages("Pages purgeable")?;
     let app = pages("Anonymous pages")?.saturating_sub(purgeable);
     let used = app + pages("Pages wired down")? + pages("Pages occupied by compressor")?;
-    let cached = pages("File-backed pages")? + purgeable;
     let total = total_bytes / page.max(1);
-    (total > 0).then(|| (total.saturating_sub(used + cached) as f64 / total as f64).clamp(0.0, 1.0))
+    (total > 0).then(|| (total.saturating_sub(used) as f64 / total as f64).clamp(0.0, 1.0))
 }
 
 /// `total = 2048.00M  used = 12.50M  free = ...` → used in MB.
@@ -251,8 +255,9 @@ mod tests {
     }
 
     #[test]
-    fn vm_stat_free_is_what_is_neither_used_nor_caching_files() {
-        // A 128 GiB machine with about a quarter free (Activity Monitor's numbers).
+    fn vm_stat_available_counts_cached_files_as_available() {
+        // A 128 GiB machine: about 63% used by apps, wired and compressed; the rest free or caching
+        // files, all of it available.
         let out = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
                    Pages free:                                  2073347.\n\
                    Pages wired down:                             390422.\n\
@@ -261,7 +266,17 @@ mod tests {
                    Anonymous pages:                             3966706.\n\
                    Pages occupied by compressor:                 928414.\n";
         let free = parse_vm_stat(out, 128 << 30).unwrap();
-        assert!((free - 0.254).abs() < 0.001, "{free}");
+        assert!((free - 0.372).abs() < 0.001, "{free}");
+        // Mostly file cache (a 64 GiB mini after builds): 21% "free", 84% available.
+        let cached = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                      Pages free:                                   829151.\n\
+                      Pages wired down:                             123867.\n\
+                      Pages purgeable:                                9218.\n\
+                      File-backed pages:                           2654221.\n\
+                      Anonymous pages:                              536507.\n\
+                      Pages occupied by compressor:                    733.\n";
+        let available = parse_vm_stat(cached, 64 << 30).unwrap();
+        assert!((available - 0.845).abs() < 0.001, "{available}");
         assert_eq!(parse_vm_stat("nothing", 128 << 30), None);
         assert_eq!(parse_vm_stat(out, 0), None);
     }
