@@ -102,5 +102,9 @@ class QueuedCompactTest {
     fun imageTagsAndSpacingDoNotStopAMatch() {
         val p = pendingReply(3, "[Image #1]\nHere is how it looks now", 1, now = 0, items = emptyList())
         assertEquals(emptyList(), unseenReplies(listOf(p), items, now = 1, working = true))
+        // The queued row of an image-only reply, as an older agent sent it: the image's path in the text.
+        val img = pendingReply(4, "[Image #1]", 1, now = 0, items = emptyList())
+        val queued = listOf(Item.UserText("q", "[Image #1] [Image: source: /tmp/pooltime-images/ab-1.jpg]", 0, null, "", queued = true))
+        assertEquals(emptyList(), unseenReplies(listOf(img), queued, now = 1, working = true))
     }
 }
