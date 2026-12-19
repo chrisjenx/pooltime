@@ -1,0 +1,362 @@
+//! What other machines' sessions may do here: the policy for `fleet_fetch`, as pure functions
+//! (the command handlers in the agent call them before touching a file).
+//!
+//! Serving a file ([`served_file`]) is limited to this machine's repos and repo roots plus
+//! `[actions] fetch_roots`, and never reaches credentials. Receiving one ([`destination`]) only
+//! ever writes into `.pooltime-fetched/` of a folder in a session's own places, so a compromised
+//! machine can't plant hooks or settings into a repo.
+
+use std::path::{Component, Path, PathBuf};
+
+use super::config::AgentConfig;
+use super::files;
+use super::uploads::plain_name;
+use crate::fleet::proto::ACTION_FILE_MAX;
+
+/// The folder a fetched file lands in, inside the folder the session named.
+pub const FETCHED_DIR: &str = ".pooltime-fetched";
+
+/// The file at `path` on this machine (`~` meaning `home`) that a fetch may read, resolved.
+///
+/// The `[actions] fetch = false` check lives here, so no caller can forget it. The path must be
+/// absolute, resolve (links followed) to a regular file of at most [`ACTION_FILE_MAX`] bytes
+/// under a repo, a repo root or a `fetch_roots` folder, and be neither a credentials file
+/// ([`files::sensitive`]) nor inside a `.claude*` folder or a never-shared hidden folder of home.
+/// Errors start `not shared:`, `too big:` or `no such file:`.
+pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    if !cfg.actions.fetch {
+        return Err(
+            "not shared: this machine doesn't serve fleet_fetch ([actions] fetch = false)".into(),
+        );
+    }
+    let given = files::expand_tilde(path, home);
+    if !given.is_absolute() {
+        return Err(format!("not shared: {path} is not an absolute path"));
+    }
+    if files::sensitive(&given) || hidden_private(&given, home) {
+        return Err(format!(
+            "not shared: {path} is a credentials or settings file"
+        ));
+    }
+    let real = given
+        .canonicalize()
+        .map_err(|_| format!("no such file: {path}"))?;
+    if files::sensitive(&real) || hidden_private(&real, home) {
+        return Err(format!(
+            "not shared: {path} is a credentials or settings file"
+        ));
+    }
+    let mut roots = files::repo_roots(cfg);
+    roots.extend(
+        cfg.actions
+            .fetch_roots
+            .iter()
+            .map(|r| files::expand_tilde(r, home)),
+    );
+    if !files::covered(&files::resolved(&roots), &real, home) {
+        return Err(format!(
+            "not shared: {path} is not in a repo, repo root or [actions] fetch_roots folder on this machine"
+        ));
+    }
+    let meta = std::fs::metadata(&real).map_err(|_| format!("no such file: {path}"))?;
+    if !meta.is_file() {
+        return Err(format!("not shared: {path} is not a regular file"));
+    }
+    if meta.len() > ACTION_FILE_MAX {
+        return Err(format!(
+            "too big: {path} is {} MiB; the limit is {} MiB",
+            meta.len() >> 20,
+            ACTION_FILE_MAX >> 20
+        ));
+    }
+    Ok(real)
+}
+
+/// Whether `p` is in a `.claude*` folder, or in a never-shared hidden folder directly in home
+/// (`.ssh`, `.config`, `.pooltime`, …), whatever the roots say.
+fn hidden_private(p: &Path, home: Option<&Path>) -> bool {
+    let claude = p.components().any(|c| match c {
+        Component::Normal(n) => n
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(".claude"),
+        _ => false,
+    });
+    claude
+        || files::private_top(p, home)
+            .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|n| files::never_shared(&n))
+}
+
+/// Where a file fetched onto this machine goes: `<to>/.pooltime-fetched` (not created here) and
+/// the file's name made plain ([`sanitize_name`]). `to` (`~` meaning `home`) must be an existing
+/// folder that, once resolved, lies inside one of `places` (the session places, resolved) and
+/// not inside `.git`, a `.claude*` folder or a [`files::sensitive`] path.
+pub fn destination(
+    to: &str,
+    places: &[PathBuf],
+    name: &str,
+    home: Option<&Path>,
+) -> Result<(PathBuf, String), String> {
+    let name = sanitize_name(name);
+    if name.is_empty() {
+        return Err("the file has no usable name".into());
+    }
+    let given = files::expand_tilde(to, home);
+    if !given.is_absolute() {
+        return Err(format!("{to} is not an absolute folder path"));
+    }
+    let real = given
+        .canonicalize()
+        .map_err(|_| format!("no folder at {to}"))?;
+    if !real.is_dir() {
+        return Err(format!("{to} is not a folder"));
+    }
+    let protected = real.components().any(|c| match c {
+        Component::Normal(n) => {
+            let n = n.to_string_lossy().to_ascii_lowercase();
+            n == ".git" || n.starts_with(".claude")
+        }
+        _ => false,
+    });
+    if protected || files::sensitive(&real) {
+        return Err(format!(
+            "{to} is inside .git, a .claude folder or a credentials folder; fetched files never go there"
+        ));
+    }
+    if !files::covered(places, &real, home) {
+        return Err(format!(
+            "{to} is not in one of this session's folders; fetched files only go into those"
+        ));
+    }
+    Ok((real.join(FETCHED_DIR), name))
+}
+
+/// `name` as a plain file name: its last path component, no control characters, no leading dots.
+/// Empty when nothing is left.
+pub fn sanitize_name(name: &str) -> String {
+    plain_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Setup {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        cfg: AgentConfig,
+    }
+
+    /// A home with `git/` as a repo root, and `git/app` a repo.
+    fn setup() -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join("git/app")).unwrap();
+        let mut cfg = AgentConfig::new("s".into(), "t".into(), "mini-1".into(), "/c".into());
+        cfg.repo_roots = vec![home.join("git").to_string_lossy().into_owned()];
+        Setup {
+            _dir: dir,
+            home,
+            cfg,
+        }
+    }
+
+    fn write(path: &Path, text: &str) -> String {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn fetch(s: &Setup, path: &str) -> Result<PathBuf, String> {
+        served_file(&s.cfg, path, Some(&s.home))
+    }
+
+    #[test]
+    fn a_file_in_a_repo_or_fetch_root_is_served() {
+        let mut s = setup();
+        let p = write(&s.home.join("git/app/notes.txt"), "hi");
+        assert_eq!(fetch(&s, &p).unwrap(), s.home.join("git/app/notes.txt"));
+        let q = write(&s.home.join("Documents/spec.pdf"), "pdf");
+        assert!(fetch(&s, &q).unwrap_err().starts_with("not shared:"));
+        s.cfg.actions.fetch_roots = vec!["~/Documents".into()];
+        assert_eq!(fetch(&s, &q).unwrap(), s.home.join("Documents/spec.pdf"));
+        // `~` in the request means this machine's home too.
+        assert_eq!(
+            fetch(&s, "~/Documents/spec.pdf").unwrap(),
+            s.home.join("Documents/spec.pdf")
+        );
+    }
+
+    #[test]
+    fn a_file_outside_shared_roots_is_not_shared() {
+        let s = setup();
+        let p = write(&s.home.join("other/x.txt"), "x");
+        let err = fetch(&s, &p).unwrap_err();
+        assert!(err.starts_with("not shared:"), "{err}");
+        let err = fetch(&s, "git/app/notes.txt").unwrap_err();
+        assert!(
+            err.starts_with("not shared:") && err.contains("absolute"),
+            "{err}"
+        );
+        // A folder is not a file.
+        let err = fetch(&s, &s.home.join("git/app").to_string_lossy()).unwrap_err();
+        assert!(err.starts_with("not shared:"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_file_is_named() {
+        let s = setup();
+        let p = s
+            .home
+            .join("git/app/gone.txt")
+            .to_string_lossy()
+            .into_owned();
+        let err = fetch(&s, &p).unwrap_err();
+        assert!(err.starts_with("no such file:"), "{err}");
+    }
+
+    #[test]
+    fn a_symlink_out_of_a_shared_root_is_refused() {
+        let s = setup();
+        let secret = write(&s.home.join("other/x.txt"), "x");
+        let link = s.home.join("git/app/link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let err = fetch(&s, &link.to_string_lossy()).unwrap_err();
+        assert!(err.starts_with("not shared:"), "{err}");
+        // A link that stays inside the root is fine.
+        let inner = write(&s.home.join("git/app/inner.txt"), "i");
+        let ok = s.home.join("git/app/ok.txt");
+        std::os::unix::fs::symlink(&inner, &ok).unwrap();
+        assert_eq!(fetch(&s, &ok.to_string_lossy()).unwrap(), Path::new(&inner));
+    }
+
+    #[test]
+    fn credentials_in_a_repo_are_never_served() {
+        let s = setup();
+        for name in [".env", "id_rsa", "deploy/server.pem", ".ssh/config"] {
+            let p = write(&s.home.join("git/app").join(name), "secret");
+            let err = fetch(&s, &p).unwrap_err();
+            assert!(err.starts_with("not shared:"), "{name}: {err}");
+        }
+        // Claude's own folders in a repo, and the never-shared hidden folders of home, even when
+        // a fetch root names them.
+        let c = write(&s.home.join("git/app/.claude/settings.json"), "{}");
+        assert!(fetch(&s, &c).unwrap_err().starts_with("not shared:"));
+        let mut s = s;
+        s.cfg.actions.fetch_roots = vec!["~/.config/tool".into(), "~/.claude-work".into()];
+        for p in [
+            write(&s.home.join(".config/tool/a.toml"), "a"),
+            write(&s.home.join(".claude-work/projects/a.jsonl"), "a"),
+        ] {
+            let err = fetch(&s, &p).unwrap_err();
+            assert!(err.starts_with("not shared:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_file_over_25_mib_is_too_big() {
+        let s = setup();
+        let p = s.home.join("git/app/big.bin");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(ACTION_FILE_MAX).unwrap();
+        assert!(fetch(&s, &p.to_string_lossy()).is_ok());
+        f.set_len(ACTION_FILE_MAX + 1).unwrap();
+        let err = fetch(&s, &p.to_string_lossy()).unwrap_err();
+        assert!(err.starts_with("too big:"), "{err}");
+    }
+
+    /// The `fetch = false` check is in `served_file` itself, so a handler can't skip it.
+    #[test]
+    fn fetch_off_refuses_everything() {
+        let mut s = setup();
+        let p = write(&s.home.join("git/app/notes.txt"), "hi");
+        assert!(fetch(&s, &p).is_ok());
+        s.cfg.actions.fetch = false;
+        let err = fetch(&s, &p).unwrap_err();
+        assert_eq!(
+            err,
+            "not shared: this machine doesn't serve fleet_fetch ([actions] fetch = false)"
+        );
+    }
+
+    fn folder(s: &Setup, rel: &str) -> String {
+        let p = s.home.join(rel);
+        std::fs::create_dir_all(&p).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_destination_in_a_session_place_is_the_fetched_folder() {
+        let s = setup();
+        let place = s.home.join("git/app");
+        let to = folder(&s, "git/app/docs");
+        let (dir, name) = destination(&to, &[place.clone()], "a/b.txt", Some(&s.home)).unwrap();
+        assert_eq!(dir, place.join("docs").join(FETCHED_DIR));
+        assert_eq!(name, "b.txt");
+        // The place itself, and `~` for home.
+        let (dir, _) = destination(&place.to_string_lossy(), &[place.clone()], "x", None).unwrap();
+        assert_eq!(dir, place.join(FETCHED_DIR));
+        let (dir, _) = destination("~/git/app", &[place.clone()], "x", Some(&s.home)).unwrap();
+        assert_eq!(dir, place.join(FETCHED_DIR));
+    }
+
+    #[test]
+    fn a_destination_in_git_or_claude_or_outside_session_places_is_refused() {
+        let s = setup();
+        let place = s.home.join("git/app");
+        let places = [place.clone()];
+        let refused = |to: &str| destination(to, &places, "f.txt", Some(&s.home)).unwrap_err();
+        for to in [
+            folder(&s, "git/app/.git/hooks"),
+            folder(&s, "git/app/.git"),
+            folder(&s, "git/app/.claude"),
+            folder(&s, "git/app/.claude/commands"),
+            folder(&s, "git/app/.ssh"),
+        ] {
+            let err = refused(&to);
+            assert!(err.contains("never go there"), "{to}: {err}");
+        }
+        for to in [folder(&s, "git/other"), folder(&s, "Documents")] {
+            let err = refused(&to);
+            assert!(err.contains("only go into those"), "{to}: {err}");
+        }
+        // A link from the place to somewhere else resolves outside.
+        let out = folder(&s, "elsewhere");
+        let link = s.home.join("git/app/out");
+        std::os::unix::fs::symlink(&out, &link).unwrap();
+        refused(&link.to_string_lossy());
+        // `..` climbing out is judged after resolving.
+        let sneaky = format!("{}/docs/../../other", place.display());
+        std::fs::create_dir_all(place.join("docs")).unwrap();
+        folder(&s, "git/other");
+        refused(&sneaky);
+        // Not there, not a folder, not absolute.
+        refused(&place.join("nope").to_string_lossy());
+        let file = write(&place.join("a.txt"), "a");
+        refused(&file);
+        refused("git/app");
+        // Nothing left of the name.
+        assert!(
+            destination(&place.to_string_lossy(), &places, "..", Some(&s.home))
+                .unwrap_err()
+                .contains("name")
+        );
+    }
+
+    #[test]
+    fn names_are_sanitised() {
+        for (raw, want) in [
+            ("../a", "a"),
+            (".env", "env"),
+            ("a/b.txt", "b.txt"),
+            ("C:\\x\\movie.mov", "movie.mov"),
+            ("bad\u{0}na\u{1b}me.txt", "badname.txt"),
+            ("..", ""),
+            ("/", ""),
+            ("", ""),
+        ] {
+            assert_eq!(sanitize_name(raw), want, "{raw:?}");
+        }
+    }
+}

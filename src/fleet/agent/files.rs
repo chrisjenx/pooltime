@@ -46,7 +46,7 @@ const NEVER_SHARED: [&str; 10] = [
     ".codex",
 ];
 
-fn never_shared(name: &str) -> bool {
+pub(crate) fn never_shared(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with(".claude") || NEVER_SHARED.contains(&n.as_str())
 }
@@ -351,13 +351,13 @@ fn guard(p: &Path, shown: &str) -> Result<(), String> {
 }
 
 /// `roots`, resolved (missing ones left out).
-fn resolved(roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn resolved(roots: &[PathBuf]) -> Vec<PathBuf> {
     roots.iter().filter_map(|r| r.canonicalize().ok()).collect()
 }
 
 /// The folder directly in `home` that holds `p` when it is hidden (`.claude`, `.pooltime`,
 /// `.ssh`, …) or `Library`: config and credentials live there.
-fn private_top(p: &Path, home: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn private_top(p: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let home = home?;
     let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     let first = p.strip_prefix(&home).ok()?.components().next()?;
@@ -369,7 +369,7 @@ fn private_top(p: &Path, home: Option<&Path>) -> Option<PathBuf> {
 /// `~/Library`) only a root inside that folder counts (a session's job folder), never a broad one
 /// such as a repo root configured as `~`, which would otherwise expose Claude's credentials or
 /// pooltime's agent config.
-fn covered(roots: &[PathBuf], p: &Path, home: Option<&Path>) -> bool {
+pub(crate) fn covered(roots: &[PathBuf], p: &Path, home: Option<&Path>) -> bool {
     let top = private_top(p, home);
     roots
         .iter()
@@ -378,7 +378,7 @@ fn covered(roots: &[PathBuf], p: &Path, home: Option<&Path>) -> bool {
 
 /// `path` with a leading `~` (alone or as `~/…`) replaced by `home`: transcripts show paths that
 /// way, and a view can't know this machine's home.
-fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
+pub(crate) fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
     match (path, home) {
         ("~", Some(home)) => home.to_path_buf(),
         (p, Some(home)) if p.starts_with("~/") => home.join(&p[2..]),

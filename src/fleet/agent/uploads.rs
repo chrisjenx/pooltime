@@ -28,8 +28,8 @@ const TEMP_PREFIX: &str = ".incoming-";
 const MAX_NAME: usize = 200;
 
 /// `name` as a plain file name: its last path component only, no control characters, no leading
-/// dots (so never `..` or a hidden file), at most [`MAX_NAME`] bytes; `upload` when nothing is left.
-pub fn sanitize(name: &str) -> String {
+/// dots (so never `..` or a hidden file), at most [`MAX_NAME`] bytes; empty when nothing is left.
+pub fn plain_name(name: &str) -> String {
     let base = name
         .rsplit(['/', '\\'])
         .find(|s| !s.trim().is_empty())
@@ -43,7 +43,12 @@ pub fn sanitize(name: &str) -> String {
         }
         out.push(c);
     }
-    let out = out.trim_end().to_owned();
+    out.trim_end().to_owned()
+}
+
+/// [`plain_name`], or `upload` when nothing is left.
+pub fn sanitize(name: &str) -> String {
+    let out = plain_name(name);
     if out.is_empty() {
         "upload".into()
     } else {
