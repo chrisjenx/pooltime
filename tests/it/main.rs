@@ -11,6 +11,7 @@ mod support;
 
 mod accounts_transfer;
 mod analytics;
+mod attach;
 mod claude_code;
 mod claude_code_connect;
 mod claude_code_settings;
@@ -25,6 +26,7 @@ mod docs;
 mod fleet_agent;
 mod fleet_peer;
 mod fleet_push;
+mod fleet_rig;
 mod fleet_server;
 mod fleet_sync;
 mod fleet_uploads;

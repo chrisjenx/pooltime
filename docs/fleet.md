@@ -102,8 +102,9 @@ code; with no argument it shows the current one, `--clear` goes back to the adve
 add `-k --pinnedpubkey sha256//…`, the server key's hash; the `|| echo` makes a failed fetch fail
 with a reason instead of running nothing). The link is the secret, so it is printed with a leading
 space that keeps it out of shell history where the shell ignores such lines. The options `--role`, `--capacity`,
-`--repo NAME=GIT_URL`, `--profile DIR`, `--gui` and `--ssh` go into the script (without `--ssh`
-views attach with the machine's own `user@hostname`, and `add-machine` warns). On a machine that
+`--repo NAME=GIT_URL`, `--profile DIR`, `--gui` and `--ssh` go into the script (`--ssh` is only for
+[opening sessions](#opening-a-session) on machines running an older pooltime; without it the script
+sets the machine's own `user@hostname`, and `add-machine` warns). On a machine that
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
 profile it set up; `--no-share` and `--no-secrets` leave either off, and `add-machine` says which
@@ -172,11 +173,12 @@ file instead, and `--code-file -` from stdin, so it stays out of the process lis
 |---|---|
 | `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
 | `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
-| `--ssh [USER@]HOST` | how a view on another machine reaches this one to open a session. Without it, other machines can list this machine's sessions but not open them |
+| `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
+| `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
 | `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
@@ -375,6 +377,9 @@ any_claude_version = false        # true: try on Claude Code versions outside th
 [uploads]                         # see "Uploads from the phone app"
 enabled = true                    # false: take no uploads (the app offers no File for this machine)
 
+[attach]                          # see "Opening a session"
+enabled = true                    # false: not offered here; views then use ssh if the machine has a target
+
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
 max_gb = 20
@@ -560,13 +565,28 @@ lookups for 1 to 10 minutes, depending on the reason.
 
 ### Opening a session
 
-Opening runs `claude attach` in the session's own folder: locally on this machine, or over
-`ssh -t <ssh target>` for another machine, using that machine's own Claude Code command and config
-dir. "This machine" is the one named in the view's own `agent.toml`; a view without one opens
-every session over ssh. You get the real Claude Code screen. `←` on an empty prompt returns to the list; `Ctrl+]`
-leaves from anywhere. Neither stops the session. The server is never in this path: the terminal
-talks to the machine directly over SSH, so a server restart never freezes a session you are typing
-in.
+Opening runs `claude attach` in the session's own folder: locally on this machine, or on another
+machine through the fleet server, using that machine's own Claude Code command and config dir.
+"This machine" is the one named in the view's own `agent.toml`; a view without one opens every
+session through the server. You get the real Claude Code screen. `←` on an empty prompt returns to
+the list; `Ctrl+]` leaves from anywhere. Neither stops the session.
+
+For a machine whose agent reports the `attach` capability, the view needs only its own token: no ssh
+keys, `authorized_keys` or `~/.ssh/config`. The agent runs `claude attach <job>` in a PTY and the
+server relays the terminal between the two (one small frame per keystroke, no batching). The view
+names only the session; the agent picks the command, profile and folder from its own state, and
+nothing the view sends reaches a shell. `[attach] enabled = false` in the machine's `agent.toml`
+turns it off there (the machine stops reporting `attach` and the view then uses ssh if it has a
+target, else cannot open sessions on it). A machine on an older pooltime, or any machine behind a
+fleet server older than the relay (it doesn't list `attach` in its capabilities), is opened over
+`ssh -t <ssh target>` as before, so `--ssh` is only needed for those machines and for
+`pooltime fleet onboard`.
+
+If the link drops (a laptop asleep, a network change, a server or agent restart), the view
+reconnects by itself and the session's screen is redrawn; keys typed meanwhile are dropped, not
+replayed. It gives up after a minute, saying why; a machine that refuses the session (at its limit
+of attach streams, say) ends it at once with its reason. A lost link ends only the attach client,
+never the session. The ssh details below apply to machines opened over ssh.
 
 Opening and leaving are meant to feel like `claude agents`:
 
@@ -592,6 +612,11 @@ Opening and leaving are meant to feel like `claude agents`:
   protocol) reach your terminal at once, so its start-up gets its answers. A screen without a
   prompt box (a dialog) is shown once it settles, or after 3 s if it keeps changing; a session
   that has drawn nothing usable after 8 s is shown as it is.
+- `Ctrl+V` in a session on another machine pastes the image on *your* clipboard, though Claude
+  Code there reads that machine's: the view copies the image over the shared connection into a
+  private folder of that machine's temp dir (`pooltime-pasted`) and pastes its path, which
+  Claude Code takes as `[Image #n]`. With no image on your clipboard the key goes to the session
+  as it is.
 - The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
   leave with its own `Ctrl+Z` in the background (`Esc` if agent view is up), keeping anything
   typed in the prompt.
@@ -630,6 +655,16 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
   `~/git`), and is trusted in Claude Code for the profile the session starts in (the agent's own
   grant, never synced as yours: nobody is at the machine to accept the trust prompt). An older agent can't clone: the hint line names the machines that have the repo,
   and `Enter` keeps the prompt.
+- `@remote` / `@local` lets the server pick among the online machines at that location (the
+  agent's `location`; a machine that never set one is `remote`), by the rules below, and clones
+  the repo there when none of them has it. Completions offer both while the online machines are
+  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1 (least
+  loaded remote machine · busy 2/8 …)`), or `no remote machine online`. A machine named `remote`
+  or `local` is meant by the word only while no machine is tagged with that location.
+  `pooltime view start --machine @remote` does the same, and so does the phone app (`@remote` in the
+  prompt, or "Any remote machine" in its Machine picker; see [mobile.md](mobile.md#where-a-session-goes)).
+  Sessions are `remote` until the agent says otherwise, so on the laptop run
+  `pooltime agent set --location local`.
 - `/command` starts the session with a slash command or skill. Completions list the target repo's
   commands and skills first, then the target machine's own (for the profile new sessions start
   in), then Claude Code's built-in ones. The agent lists what Claude Code's own `/` menu would:
@@ -1565,12 +1600,14 @@ The lowest score wins, equal scores take turns, after these rules:
 There is no queue: when every machine is over capacity, the session still starts on the least bad
 one, with a warning. A machine asked for (`@machine`, `Ctrl+O`, a machine picked in the app) is
 always used when it is online, has the repo and can start sessions, with the same warning when it
-is over capacity or short of memory.
+is over capacity or short of memory. `@remote` / `@local` keeps the machines at that location and
+applies the rules above among them (rule `location`).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
-heavy project kept off the light machines, light project on a light machine, all busy: least bad,
-all short of memory: least bad, asked for, the only machine that can take it). The view's status
+least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
+machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
+asked for, the only machine that can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
 
@@ -1647,7 +1684,36 @@ pooltime agent cleanup             # do it now
 
 The fleet server is the version authority: every machine's agent keeps its pooltime on the
 server's version by itself, so the fleet stays in step. Update the server (and its pool) and the
-machines follow within the hour.
+machines follow within the hour, or at once with `pooltime fleet update`.
+
+### Update everything from any machine
+
+From a joined admin view (any machine where `pooltime view` runs as an admin):
+
+```sh
+pooltime fleet update            # the server's host first, then every machine, with progress
+pooltime fleet update --check    # what would happen; nothing changes
+pooltime fleet update --no-wait  # ask, and return without following the machines
+```
+
+- **The server's host** updates itself to the newest release (or the fleet's pin) in the
+  background, as `pooltime server self-update` does: the download is checked, the pool moves onto
+  the new binary without closing its port (the old binary is put back if it can't), and the fleet
+  server's service restarts. If the newest release is installed but an older one still runs, it
+  only moves and restarts. A host that can't update itself this way (Homebrew, a root-owned or
+  source-built binary, no pool or fleet server service to restart, or macOS without the
+  self-update timer: `pooltime server self-update --timer on` once) is reported with what to do.
+- **Every machine's agent** is asked to update now (for 30 minutes after the command): it doesn't
+  wait for session turns (sessions keep running; only a command changing sessions still holds it
+  for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
+  Restarting an agent does cut its open port tunnels, uploads in flight and transcript watches,
+  and the fleet server's restart briefly breaks brokered MCP calls.
+- **Progress:** one line per machine listed when the command started, as it changes; it ends
+  when the server and every machine are there. Machines that are offline, have auto-update off or
+  run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
+  who is still behind and why, and exits 1.
+- **First time:** a server older than this command answers that it can't be updated from here;
+  run `pooltime server self-update` on its host once.
 
 ### What the machines follow
 
@@ -2604,7 +2670,8 @@ machine token through the same `headersHelper` as the other fleet entries. It ha
 - `fleet_start`: starts a session. `project` and `prompt` are required; `name`, `machine` and
   `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's `git remote`, or a
   repo name the fleet knows. Without `machine`, the server places it as for the view's new
-  sessions, among the machines that accept starts. The session starts in the same profile, shows
+  sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
+  placed the same way among the machines at that location. The session starts in the same profile, shows
   in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that asked), and pushes
   like any other session.
 
@@ -2673,12 +2740,18 @@ state of `crossSessionInbound` and the last relay error.
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
   or overlay (Tailscale, WireGuard) over the open internet. [Remote access](remote-access.md)
   covers Tailscale and reverse proxies step by step.
-- **Opening sessions** uses your own SSH (keys, Tailscale SSH or OpenSSH). The server never sees
-  that traffic. The view runs the SSH target and Claude Code command a machine reports, with your
-  keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused, and so
+- **Opening sessions** goes through the fleet server for machines reporting `attach` (when the
+  server relays it too): it carries the
+  terminal bytes between the view and the agent without logging them (only open and close, view,
+  machine and byte counts). A joined view can then drive `claude attach` on any such machine (`!`
+  commands and permission prompts included) as the agent's user, as ssh gave; `[attach] enabled =
+  false` turns it off per machine. For older agents the view uses your own SSH (keys, Tailscale SSH
+  or OpenSSH), which the server never sees, and runs the SSH target and Claude Code command a
+  machine reports, with your keys: only join machines you trust. A target that isn't a plain `[user@]host` is refused, and so
   is a Claude Code command that isn't plain words (letters, digits and `_./=@:+%,-`, the first not
   starting with `-`); each word is quoted for the remote shell. Only the view's own `agent.toml`
-  makes a machine local: a machine reporting the view's host name is still opened over ssh.
+  makes a machine local: a machine reporting the view's host name is still opened remotely, through
+  the server when it reports `attach` and the server relays it, else over ssh.
   PR links open only when they are plain `http(s)://` URLs.
 - **Assistant text on the server.** With the assistant on (`[fleet.assistant] enabled`), the server
   stores text derived from sessions at level `watch` and above: the question a session is stuck on,
@@ -2829,4 +2902,5 @@ come back when it restarts).
 - **Workspace trust.** A new session can't start in a folder Claude Code doesn't trust on that
   machine yet; open Claude Code there once and accept.
 - **Sessions don't move** between machines.
-- **Opening a remote session needs SSH** from the view's machine to the agent's `--ssh` target.
+- **Opening a session on a machine on an older pooltime needs SSH** from the view's machine to the
+  agent's `--ssh` target. A current agent needs none.

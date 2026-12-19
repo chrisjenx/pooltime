@@ -77,7 +77,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                "Tip: @machine and @repo/sub/folder in the prompt pick where it runs.",
+                "Tip: @machine (or @remote, @local) and @repo/sub/folder in the prompt pick where it runs.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp, start = 4.dp),
@@ -100,8 +100,10 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
             Gap(12)
             Picker(
                 label = "Machine",
-                value = ui.machine ?: "Automatic (most headroom)",
+                value = ui.machine?.let { m -> if (m in ui.locations) "Any ${m.removePrefix("@")} machine" else m }
+                    ?: "Automatic (most headroom)",
                 options = listOf("Automatic (most headroom)" to null) +
+                    ui.locations.map { "Any ${it.removePrefix("@")} machine" to it } +
                     ui.machines.filter { it.online && it.canDispatch }.map { it.name to it.name },
                 onPick = vm::setMachine,
             )

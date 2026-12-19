@@ -111,6 +111,8 @@ pub enum TunnelRefusal {
     Offline(String),
     /// The machine's agent doesn't open tunnels (older, or `[tunnel] enabled = false`).
     NoTunnels(String),
+    /// The machine's agent doesn't open attach streams (older, or `[attach] enabled = false`).
+    NoAttach(String),
     /// `any_port` asked of a machine that doesn't allow it.
     NoAnyPort(String),
     /// No session on the machine lists the port.
@@ -123,6 +125,7 @@ impl std::fmt::Display for TunnelRefusal {
             TunnelRefusal::UnknownMachine(m) => write!(f, "no machine {m}"),
             TunnelRefusal::Offline(m) => write!(f, "machine {m} is offline"),
             TunnelRefusal::NoTunnels(m) => write!(f, "machine {m} does not open port tunnels"),
+            TunnelRefusal::NoAttach(m) => write!(f, "machine {m} does not open sessions"),
             TunnelRefusal::NoAnyPort(m) => write!(
                 f,
                 "machine {m} only opens ports its sessions listen on ([tunnel] any_port is off)"
@@ -197,6 +200,7 @@ impl Registry {
                 server_capability::PROFILES,
                 server_capability::TUNNEL,
                 server_capability::WEIGHTS,
+                server_capability::ATTACH,
             ]
             .map(String::from)
             .to_vec(),
@@ -428,6 +432,7 @@ impl Registry {
                 pooltime_version: e.report.pooltime_version.clone(),
                 profiles: e.report.profiles.clone(),
                 role: e.report.role,
+                location: e.report.location,
                 capacity: e.report.capacity.or(e.report.max_sessions),
                 update: e.report.update.clone(),
             })
@@ -517,6 +522,27 @@ impl Registry {
             .map(|s| s.machine)
     }
 
+    /// Whether a view may open an attach stream to `machine`: it is online and its agent opens
+    /// them.
+    pub fn attach_allowed(&self, machine: &str, now: Instant) -> Result<(), TunnelRefusal> {
+        let e = self
+            .machines
+            .get(machine)
+            .ok_or_else(|| TunnelRefusal::UnknownMachine(machine.into()))?;
+        if !self.online(e, now) {
+            return Err(TunnelRefusal::Offline(machine.into()));
+        }
+        if !e
+            .report
+            .capabilities
+            .iter()
+            .any(|x| x == capability::ATTACH)
+        {
+            return Err(TunnelRefusal::NoAttach(machine.into()));
+        }
+        Ok(())
+    }
+
     /// Whether a view may open a tunnel to `port` on `machine`: the machine is online, opens
     /// tunnels, and one of its sessions lists the port (or `any_port` is asked and allowed).
     pub fn tunnel_allowed(
@@ -583,14 +609,14 @@ impl Registry {
             .flatten()
     }
 
-    /// Pick a machine for a new session in `repo`, and say why; one picked automatically must
-    /// also list `needs` (a forced one that lacks it is refused when the command is queued).
+    /// Pick a machine for a new session in `repo`, and say why; one picked automatically (or
+    /// by location) must also list `needs` (a forced one that lacks it is refused when the command is queued).
     /// Queue the dispatch with [`Registry::enqueue_placed`] (under the same lock) so its weight
     /// counts on the machine.
     pub fn place(
         &mut self,
         repo: &str,
-        requested: Option<&str>,
+        requested: placement::Target<'_>,
         needs: &str,
         now: Instant,
     ) -> Result<Placement, PlacementError> {
@@ -602,7 +628,7 @@ impl Registry {
     pub fn place_among(
         &mut self,
         repo: &str,
-        requested: Option<&str>,
+        requested: placement::Target<'_>,
         needs: &str,
         now: Instant,
         allowed: &dyn Fn(&MachineReport) -> bool,
@@ -612,7 +638,8 @@ impl Registry {
             .iter()
             .filter(|(_, e)| allowed(&e.report))
             .filter(|(_, e)| {
-                requested.is_some() || e.report.capabilities.iter().any(|c| c == needs)
+                matches!(requested, placement::Target::Machine(_))
+                    || e.report.capabilities.iter().any(|c| c == needs)
             })
             .map(|(name, e)| Candidate {
                 name,
@@ -900,6 +927,7 @@ fn plain_ref(s: &mut SessionInfo) {
 
 #[cfg(test)]
 mod tests {
+    use super::placement::Target;
     use super::*;
     use crate::fleet::proto::{Repo, SessionInfo};
 
@@ -983,11 +1011,14 @@ mod tests {
         let t0 = Instant::now();
         let r = Registry::new(Duration::from_secs(15));
         let snap = r.snapshot(t0);
-        assert_eq!(snap.server_capabilities, ["profiles", "tunnel", "weights"]);
+        assert_eq!(
+            snap.server_capabilities,
+            ["profiles", "tunnel", "weights", "attach"]
+        );
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(
             v["server_capabilities"],
-            serde_json::json!(["profiles", "tunnel", "weights"])
+            serde_json::json!(["profiles", "tunnel", "weights", "attach"])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =
@@ -1401,7 +1432,9 @@ mod tests {
         machine: Option<&str>,
         now: Instant,
     ) -> (Placement, String) {
-        let p = r.place("app", machine, "dispatch", now).unwrap();
+        let p = r
+            .place("app", placement::parse_target(machine), "dispatch", now)
+            .unwrap();
         let (id, _rx) = r.enqueue_placed(&p, dispatch_cmd(), now).unwrap();
         (p, id)
     }
@@ -1420,7 +1453,9 @@ mod tests {
         assert_eq!(r.clone_for("has", "app"), None, "it has a copy");
         assert_eq!(r.clone_for("mini", "app").as_deref(), Some("acme/app"));
         assert_eq!(r.clone_for("mini", "acme/app").as_deref(), Some("acme/app"));
-        let p = r.place("acme/app", Some("mini"), "dispatch", t0).unwrap();
+        let p = r
+            .place("acme/app", Target::Machine("mini"), "dispatch", t0)
+            .unwrap();
         assert_eq!(p.machine, "mini");
         // The dispatch carrying it goes only to an agent that clones.
         let mut cmd = dispatch_cmd();
@@ -1449,7 +1484,9 @@ mod tests {
         // Round robin alone would also alternate; check the weight is what counts.
         let machines: Vec<&str> = picks.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(machines, ["a", "b", "a", "b"]);
-        let p = r.place("app", Some("a"), "dispatch", t0).unwrap();
+        let p = r
+            .place("app", Target::Machine("a"), "dispatch", t0)
+            .unwrap();
         assert_eq!(p.busy, 9.0, "two placed on it, plus this one");
 
         // A report listing a session nobody dispatched retires nothing.
@@ -1466,7 +1503,9 @@ mod tests {
         r.report("a", working(&["other"]), t1);
         // other (3) + two placed (6) + this one (3).
         assert_eq!(
-            r.place("app", Some("a"), "dispatch", t1).unwrap().busy,
+            r.place("app", Target::Machine("a"), "dispatch", t1)
+                .unwrap()
+                .busy,
             12.0
         );
 
@@ -1475,7 +1514,9 @@ mod tests {
         r.report("a", working(&["other", "s1"]), t1);
         // other (3) + s1 (3) + one still placed (3) + this one (3).
         assert_eq!(
-            r.place("app", Some("a"), "dispatch", t1).unwrap().busy,
+            r.place("app", Target::Machine("a"), "dispatch", t1)
+                .unwrap()
+                .busy,
             12.0
         );
 
@@ -1485,8 +1526,32 @@ mod tests {
         still.capacity = Some(12);
         r.report("a", still.clone(), late);
         r.report("b", still, late);
-        let z = r.place("app", Some("a"), "dispatch", late).unwrap();
+        let z = r
+            .place("app", Target::Machine("a"), "dispatch", late)
+            .unwrap();
         assert_eq!(z.busy, 3.0, "s1 is not working; nothing placed lately");
+    }
+
+    #[test]
+    fn a_location_target_picks_among_tagged_machines_that_list_the_need() {
+        use crate::fleet::proto::MachineLocation;
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut laptop = report(&[]);
+        laptop.location = Some(MachineLocation::Local);
+        r.report("laptop", laptop, t0);
+        r.report("mini-1", report(&[]), t0);
+        let remote = Target::Location(MachineLocation::Remote);
+        let p = r.place("app", remote, "dispatch", t0).unwrap();
+        assert_eq!(
+            (p.machine.as_str(), p.rule.as_str()),
+            ("mini-1", "location")
+        );
+        // A remote machine whose agent lacks the capability is not a candidate.
+        assert!(matches!(
+            r.place("app", remote, "images", t0),
+            Err(PlacementError::NoLocation { .. })
+        ));
     }
 
     #[test]
@@ -1496,13 +1561,19 @@ mod tests {
         r.report("a", report(&[]), t0);
         let (p, id) = place_and_queue(&mut r, None, t0);
         assert_eq!(p.busy, 2.0);
-        assert_eq!(r.place("app", None, "dispatch", t0).unwrap().busy, 4.0);
+        assert_eq!(
+            r.place("app", Target::Auto, "dispatch", t0).unwrap().busy,
+            4.0
+        );
         let failed = CommandResult {
             ok: false,
             ..CommandResult::default()
         };
         assert!(r.complete("a", &id, failed, t0));
-        assert_eq!(r.place("app", None, "dispatch", t0).unwrap().busy, 2.0);
+        assert_eq!(
+            r.place("app", Target::Auto, "dispatch", t0).unwrap().busy,
+            2.0
+        );
 
         let (id, _rx) = r.enqueue("a", dispatch_cmd(), t0).unwrap();
         assert!(r.complete("a", &id, ok_dispatch("s9"), t0));

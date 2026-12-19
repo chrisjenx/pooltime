@@ -2133,7 +2133,12 @@ impl App {
                 let draft = (self.input.text.clone(), self.input_images.clone());
                 self.input.clear();
                 self.set_status("starting…", false, now);
-                let machine = req.machine.clone().or_else(|| self.sticky_place(&repo));
+                // `@remote` / `@local` leaves the pick to the server (and ctrl+o's choice aside).
+                let machine = match req.location {
+                    Some(_) => None,
+                    None => req.machine.clone().or_else(|| self.sticky_place(&repo)),
+                };
+                let sent = machine.clone().or_else(|| req.machine_field());
                 let client_ref = format!("{}-{}", self.ref_prefix, self.next_ref);
                 self.next_ref += 1;
                 let profile = self.dispatch_profile(machine.as_deref());
@@ -2150,7 +2155,7 @@ impl App {
                     subdir,
                     name: req.name(),
                     prompt: req.prompt,
-                    machine,
+                    machine: sent,
                     attach,
                     images,
                     client_ref,
@@ -2220,10 +2225,11 @@ impl App {
         pick_repo(&self.new_session(), &self.snap, self.here.as_ref()).ok()
     }
 
-    /// Where the next new session goes, for the header.
+    /// Where the next new session goes, for the header: none when the server picks (also for
+    /// `@remote` / `@local`, see [`App::location_hint`]).
     pub fn placement(&self) -> Option<String> {
         let req = self.new_session();
-        if req.machine.is_some() {
+        if req.machine.is_some() || req.location.is_some() {
             return req.machine;
         }
         match self.target() {
@@ -2327,9 +2333,94 @@ impl App {
         ))
     }
 
-    /// Whether the placement comes from an `@machine` in the typed text.
+    /// Whether the placement comes from an `@machine` (or `@remote` / `@local`) in the typed
+    /// text.
     pub fn placement_from_mention(&self) -> bool {
-        self.new_session().machine.is_some()
+        let req = self.new_session();
+        req.machine.is_some() || req.location.is_some()
+    }
+
+    /// Where a typed `@remote` / `@local` would most likely send the next session, for the hint:
+    /// `@remote → mini-1 (least loaded remote machine · busy 2/8 …)` by the server's rule run on
+    /// what the view knows (`detail` false: without the parenthesis), just `@remote` when that
+    /// can't say, or `no remote machine online`.
+    pub fn location_hint(&self, detail: bool) -> Option<String> {
+        use crate::fleet::proto::MachineReport;
+        use crate::fleet::server::placement::{choose, Candidate, Request, Target, Weights};
+        let location = self.new_session().location?;
+        let word = location.as_str();
+        if !self
+            .snap
+            .machines
+            .iter()
+            .any(|m| m.online && m.effective_location() == location)
+        {
+            return Some(format!("no {word} machine online"));
+        }
+        let at = format!("@{word}");
+        let Some((repo, _)) = self.target() else {
+            return Some(at);
+        };
+        let reports: Vec<MachineReport> = self
+            .snap
+            .machines
+            .iter()
+            .map(|m| MachineReport {
+                machine: m.name.clone(),
+                capabilities: m.capabilities.clone(),
+                repos: m.repos.clone(),
+                load: m.load.clone(),
+                resources: m.resources.clone(),
+                role: m.role,
+                location: m.location,
+                capacity: m.capacity,
+                sessions: self
+                    .snap
+                    .sessions
+                    .iter()
+                    .filter(|s| s.machine == m.name)
+                    .map(|s| s.info.clone())
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        let candidates: Vec<Candidate<'_>> = self
+            .snap
+            .machines
+            .iter()
+            .zip(&reports)
+            .map(|(m, report)| Candidate {
+                name: &m.name,
+                report,
+                online: m.online,
+                pending: 0.0,
+            })
+            .collect();
+        // The view doesn't know the server's project weights: every project counts as medium.
+        let weights = Weights::new();
+        let picked = choose(
+            &candidates,
+            &Request {
+                repo: &repo,
+                requested: Target::Location(location),
+                weights: &weights,
+                round_robin: 0,
+            },
+        );
+        Some(match picked {
+            Ok(p) => {
+                let why = p
+                    .summary
+                    .strip_prefix(&format!("{}: ", p.machine))
+                    .unwrap_or(&p.summary);
+                if detail {
+                    format!("{at} → {} ({why})", p.machine)
+                } else {
+                    format!("{at} → {}", p.machine)
+                }
+            }
+            Err(_) => at,
+        })
     }
 }
 
@@ -2413,6 +2504,7 @@ mod tests {
             profiles: vec![],
             capacity: None,
             role: None,
+            location: None,
         }
     }
 
@@ -3220,6 +3312,43 @@ mod tests {
         a.input.clear();
         a.handle_key(ctrl('o'), now);
         assert_eq!(a.placement(), None);
+    }
+
+    #[test]
+    fn at_remote_sends_the_location_and_hints_the_likely_machine() {
+        use crate::fleet::proto::MachineLocation;
+        let (mut a, now) = (app(), Instant::now());
+        let mut snap = a.snap.clone();
+        snap.machines[0].location = Some(MachineLocation::Local);
+        a.set_snapshot(snap);
+        // ctrl+o's choice is set aside by the location.
+        a.handle_key(ctrl('o'), now);
+        assert_eq!(a.placement().as_deref(), Some("a"));
+        type_text(&mut a, "@remote fix it", now);
+        assert_eq!(a.placement(), None);
+        assert!(a.placement_from_mention());
+        assert_eq!(a.place_passed_over(), None);
+        let hint = a.location_hint(true).unwrap();
+        assert!(
+            hint.starts_with("@remote → b (least loaded remote machine · busy 2/8"),
+            "{hint}"
+        );
+        assert_eq!(a.location_hint(false).as_deref(), Some("@remote → b"));
+        assert!(matches!(
+            a.handle_key(key(KeyCode::Enter), now),
+            Action::Dispatch { machine: Some(ref m), .. } if m == "@remote"
+        ));
+        // Without a remote machine online, the hint says so.
+        let mut snap = a.snap.clone();
+        snap.machines[1].location = Some(MachineLocation::Local);
+        a.set_snapshot(snap);
+        type_text(&mut a, "@remote go", now);
+        assert_eq!(
+            a.location_hint(true).as_deref(),
+            Some("no remote machine online")
+        );
+        a.input.clear();
+        assert_eq!(a.location_hint(true), None);
     }
 
     #[test]

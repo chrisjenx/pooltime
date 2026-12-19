@@ -128,7 +128,7 @@ fn tools() -> Value {
                     "project": { "type": "string", "description": "The project as owner/repo[/subdir] (from `git remote get-url origin`), or a repo name the fleet knows" },
                     "prompt": { "type": "string", "description": "What the new session should do" },
                     "name": { "type": "string", "description": "A short name for the session (default: from the prompt)" },
-                    "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines); default: the server picks" },
+                    "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the server picks" },
                     "model": { "type": "string", "description": "A model alias or id (default: the machine's)" },
                 },
                 "required": ["project", "prompt"],
@@ -214,7 +214,15 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
     };
     let machine = arg(args, "machine").map(str::to_owned);
     let now = Instant::now();
-    if let Some(m) = &machine {
+    // `@remote` / `@local` are left to placement, which keeps to the machines that take starts
+    // and serve the profile; a named machine is checked here, to say why it can't.
+    let named = machine.as_deref().filter(|m| {
+        matches!(
+            super::super::placement::parse_target(Some(m)),
+            super::super::placement::Target::Machine(_)
+        )
+    });
+    if let Some(m) = named {
         let reg = state.registry();
         let Some(r) = reg.report_of(m).filter(|_| reg.is_online(m, now)) else {
             return tool_error(format!(
@@ -676,6 +684,53 @@ mod tests {
         assert_eq!(r["isError"], true);
         assert!(result_text(&r).contains("profile \"work\""), "{r}");
         assert!(state.registry().take_commands("mini-1").is_empty());
+    }
+
+    #[tokio::test]
+    async fn fleet_start_location_targets_keep_to_machines_that_take_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        // All three are untagged (remote); only mini-1 takes starts and has the repo.
+        let (task, seen) = answer(&state, "mini-1");
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"project": "acme/app", "prompt": "go", "machine": "@remote"}),
+        )
+        .await;
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(result_text(&r).contains("on mini-1"), "{r}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(state.registry().take_commands("mini-2").is_empty());
+        // No machine at @local.
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"project": "acme/app", "prompt": "go", "machine": "@local"}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        // With mini-1 no longer taking starts, @remote never falls to mini-2.
+        state
+            .registry()
+            .report("mini-1", machine(NO_STARTS, true), Instant::now());
+        let r = call(
+            &state,
+            "personal",
+            &laptop,
+            json!({"project": "acme/app", "prompt": "go", "machine": "@remote"}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            result_text(&r).starts_with("the session didn't start:"),
+            "{r}"
+        );
+        assert!(state.registry().take_commands("mini-2").is_empty());
     }
 
     #[tokio::test]

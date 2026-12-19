@@ -1,12 +1,39 @@
 package dev.pooltime.core.sessions
 
+import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.MachineLocation
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.effectiveLocation
 
 private const val NAME_WORDS = 5
 
-/** What `@words` can name: machines, and repos by folder name or GitHub project. */
+/** A request's `machine` that names a location rather than a machine: `@remote` or `@local`. */
+fun locationTarget(location: String): String = "@$location"
+
+/** The location a request's [machine] names (`@remote` / `@local`, any case); null for a machine name. */
+fun targetLocation(machine: String?): String? {
+    if (machine == null || !machine.startsWith('@')) return null
+    return MachineLocation.ALL.firstOrNull { it.equals(machine.substring(1), ignoreCase = true) }
+}
+
+/** Whether [m] is what a request's [machine] names: all of them for null, those at a location, or one by name. */
+fun MachineInfo.matchesTarget(machine: String?): Boolean =
+    machine == null || targetLocation(machine)?.let { effectiveLocation == it } ?: (name == machine)
+
+/**
+ * The `@remote` / `@local` choices to offer: a location only when the online machines are at
+ * both, so there is a choice to make.
+ */
+fun locationChoices(snap: Snapshot): List<String> {
+    val online = snap.machines.filter { it.online }
+    return MachineLocation.ALL.filter { l -> online.count { it.effectiveLocation == l }.let { it > 0 && it < online.size } }
+}
+
+/** What `@words` can name: machines, locations, and repos by folder name or GitHub project. */
 class Targets private constructor(
     val machines: List<String>,
+    /** The locations some machine is tagged with (an untagged one is not counted). */
+    private val tags: Set<String>,
     /** (what the user types, what placement goes by: the project when there is one). */
     private val repos: List<Pair<String, String>>,
 ) {
@@ -26,6 +53,17 @@ class Targets private constructor(
         return null
     }
 
+    /** What `@word` means as a machine: `@remote` / `@local` (a location), else a machine's name. */
+    internal fun machine(word: String): String? {
+        val named = machines.firstOrNull { it.equals(word, ignoreCase = true) }
+        val location = MachineLocation.ALL.firstOrNull { it.equals(word, ignoreCase = true) }
+        return when {
+            // A machine named `remote` wins only while no machine is tagged with the location.
+            location != null && (named == null || location in tags) -> locationTarget(location)
+            else -> named
+        }
+    }
+
     companion object {
         fun of(snap: Snapshot): Targets {
             val repos = mutableListOf<Pair<String, String>>()
@@ -37,13 +75,14 @@ class Targets private constructor(
                     if ('/' in p) repos += p.substringAfter('/') to target
                 }
             }
-            return Targets(snap.machines.map { it.name }, repos)
+            return Targets(snap.machines.map { it.name }, snap.machines.filter { it.location != null }.map { it.effectiveLocation }.toSet(), repos)
         }
     }
 }
 
-/** A new-session request: `@machine` and `@repo[/sub]` pulled out of the prompt. */
+/** A new-session request: `@machine` (or `@remote` / `@local`) and `@repo[/sub]` pulled out of the prompt. */
 data class NewSessionRequest(
+    /** A machine's name, or `@remote` / `@local` for the server to pick a machine there. */
     val machine: String? = null,
     val repo: String? = null,
     val subdir: String? = null,
@@ -75,7 +114,7 @@ data class NewSessionRequest(
                 if (tok.startsWith('@')) {
                     val w = tok.substring(1)
                     if (machine == null) {
-                        val m = t.machines.firstOrNull { it.equals(w, ignoreCase = true) }
+                        val m = t.machine(w)
                         if (m != null) {
                             machine = m
                             continue
@@ -110,7 +149,7 @@ data class RepoChoice(val target: String, val label: String, val machines: List<
 fun repoChoices(snap: Snapshot, machine: String? = null): List<RepoChoice> {
     val by = LinkedHashMap<String, MutableList<String>>()
     val labels = HashMap<String, String>()
-    for (m in snap.machines.filter { it.online && (machine == null || it.name == machine) }) {
+    for (m in snap.machines.filter { it.online && it.matchesTarget(machine) }) {
         for (r in m.repos) {
             val target = r.project ?: r.name
             labels.getOrPut(target) { r.project ?: r.name }
@@ -124,7 +163,7 @@ fun repoChoices(snap: Snapshot, machine: String? = null): List<RepoChoice> {
 /** The repo (and folder) a request goes to: the one named, else the only one there is. */
 fun pickRepo(req: NewSessionRequest, snap: Snapshot): Result<Pair<String, String?>> {
     req.repo?.let { return Result.success(it to req.subdir) }
-    val names = snap.machines.filter { it.online && (req.machine == null || it.name == req.machine) }
+    val names = snap.machines.filter { it.online && it.matchesTarget(req.machine) }
         .flatMap { m -> m.repos.map { it.name } }.distinct().sorted()
     return when (names.size) {
         1 -> Result.success(names[0] to null)

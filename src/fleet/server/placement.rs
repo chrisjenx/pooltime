@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use crate::fleet::proto::{
-    capability, placement_rule, valid_github_project, ActivityKind, MachineReport, MachineRole,
-    Placement, SessionInfo, SessionState,
+    capability, effective_location, placement_rule, valid_github_project, ActivityKind,
+    MachineLocation, MachineReport, MachineRole, Placement, SessionInfo, SessionState,
 };
 
 /// Capacity of a machine whose agent says neither `capacity` nor `max_sessions`.
@@ -44,12 +44,34 @@ pub struct Candidate<'a> {
     pub pending: f64,
 }
 
+/// Where a session was asked to go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target<'a> {
+    /// Any machine: the rules pick.
+    Auto,
+    /// This machine, used as is when it qualifies.
+    Machine(&'a str),
+    /// The rules pick among the machines at this location (`@remote` / `@local`).
+    Location(MachineLocation),
+}
+
+/// The target a request's `machine` names: `@remote` or `@local` (any case) is a location,
+/// anything else a machine name, none automatic.
+pub fn parse_target(s: Option<&str>) -> Target<'_> {
+    match s {
+        None => Target::Auto,
+        Some(m) if m.eq_ignore_ascii_case("@remote") => Target::Location(MachineLocation::Remote),
+        Some(m) if m.eq_ignore_ascii_case("@local") => Target::Location(MachineLocation::Local),
+        Some(m) => Target::Machine(m),
+    }
+}
+
 /// What to place.
 pub struct Request<'a> {
     /// A repo name or GitHub project.
     pub repo: &'a str,
-    /// A machine asked for: used as is when it qualifies.
-    pub requested: Option<&'a str>,
+    /// Where it was asked to go.
+    pub requested: Target<'a>,
     pub weights: &'a Weights,
     /// Equal scores rotate with this (a counter the caller bumps per placement).
     pub round_robin: usize,
@@ -65,6 +87,15 @@ pub enum PlacementError {
     },
     NoCapability(String),
     NoCandidate {
+        repo: String,
+    },
+    /// No online machine at the location asked for can take it.
+    NoLocation {
+        location: MachineLocation,
+    },
+    /// Machines at the location are online, but none has the repo or can clone it.
+    NoLocationRepo {
+        location: MachineLocation,
         repo: String,
     },
 }
@@ -92,6 +123,20 @@ impl std::fmt::Display for PlacementError {
             }
             PlacementError::NoCandidate { repo } => {
                 write!(f, "no online machine with repo {repo} can take a session")
+            }
+            PlacementError::NoLocationRepo { location, repo } => {
+                write!(
+                    f,
+                    "no online {} machine has repo {repo} or can clone it",
+                    location.as_str()
+                )
+            }
+            PlacementError::NoLocation { location } => {
+                write!(
+                    f,
+                    "no online {} machine can take this session",
+                    location.as_str()
+                )
             }
         }
     }
@@ -327,8 +372,16 @@ fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> 
         .zip(r.resources.mem_total_bytes)
         .map(|(f, t)| (f.clamp(0.0, 1.0) * t as f64) as u64);
     let pressure = under_pressure(r);
+    let location_what;
     let what = match rule {
         placement_rule::REQUESTED => "asked for",
+        placement_rule::LOCATION => {
+            location_what = format!(
+                "least loaded {} machine",
+                effective_location(c.report).as_str()
+            );
+            &location_what
+        }
         placement_rule::ONLY_CHOICE => "the only machine that can take it",
         placement_rule::KEPT_OFF_LIGHT => "heavy project kept off the light machines",
         placement_rule::LIGHT_PREFERRED => "light project on a light machine",
@@ -398,7 +451,10 @@ fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> 
 
 /// Pick the machine for `req.repo`, and say why. A requested machine is used as is when it
 /// qualifies (online, has the repo, can dispatch), with a warning when it is over capacity or
-/// short of memory. Otherwise, among the online machines that have the repo and can dispatch:
+/// short of memory. A location (`@remote` / `@local`) keeps only the online machines there
+/// that can dispatch, those with the repo (else those that can clone it, as a requested
+/// machine may), then follows the rules below with the rule `location`. Otherwise, among the
+/// online machines that have the repo and can dispatch:
 ///
 /// 1. a machine short of disk only when every one is;
 /// 2. a machine under memory pressure only when every one is;
@@ -414,55 +470,90 @@ pub fn choose(
     let repo = req.repo;
     let weight = repo_weight(req.weights, candidates, repo);
     let busy_of = |c: &Candidate<'_>| active_weight(req.weights, c.report) + c.pending + weight;
-    if let Some(name) = req.requested {
-        let c = candidates
-            .iter()
-            .find(|c| c.name == name)
-            .ok_or_else(|| PlacementError::UnknownMachine(name.into()))?;
-        if !c.online {
-            return Err(PlacementError::Offline(name.into()));
-        }
-        if !has_repo(c.report, repo)
-            && !(can_clone(c.report) && clone_source(candidates, repo).is_some())
-        {
-            return Err(PlacementError::NoRepo {
-                machine: Some(name.into()),
-                repo: repo.into(),
-            });
-        }
-        if !can_dispatch(c.report) {
-            return Err(PlacementError::NoCapability(name.into()));
-        }
-        return Ok(explain(
-            c,
-            placement_rule::REQUESTED,
-            weight,
-            busy_of(c),
-            false,
-        ));
-    }
-    let with_repo: Vec<&Candidate<'_>> = candidates
-        .iter()
-        .filter(|c| c.online && has_repo(c.report, repo))
-        .collect();
-    if with_repo.is_empty() {
-        let any = candidates.iter().any(|c| has_repo(c.report, repo));
-        return Err(if any {
-            PlacementError::NoCandidate { repo: repo.into() }
-        } else {
-            PlacementError::NoRepo {
-                machine: None,
-                repo: repo.into(),
+    let mut able: Vec<&Candidate<'_>> = match req.requested {
+        Target::Machine(name) => {
+            let c = candidates
+                .iter()
+                .find(|c| c.name == name)
+                .ok_or_else(|| PlacementError::UnknownMachine(name.into()))?;
+            if !c.online {
+                return Err(PlacementError::Offline(name.into()));
             }
-        });
-    }
-    let mut able: Vec<&Candidate<'_>> = with_repo
-        .into_iter()
-        .filter(|c| can_dispatch(c.report))
-        .collect();
-    if able.is_empty() {
-        return Err(PlacementError::NoCandidate { repo: repo.into() });
-    }
+            if !has_repo(c.report, repo)
+                && !(can_clone(c.report) && clone_source(candidates, repo).is_some())
+            {
+                return Err(PlacementError::NoRepo {
+                    machine: Some(name.into()),
+                    repo: repo.into(),
+                });
+            }
+            if !can_dispatch(c.report) {
+                return Err(PlacementError::NoCapability(name.into()));
+            }
+            return Ok(explain(
+                c,
+                placement_rule::REQUESTED,
+                weight,
+                busy_of(c),
+                false,
+            ));
+        }
+        Target::Location(location) => {
+            let here: Vec<&Candidate<'_>> = candidates
+                .iter()
+                .filter(|c| {
+                    c.online && effective_location(c.report) == location && can_dispatch(c.report)
+                })
+                .collect();
+            if here.is_empty() {
+                return Err(PlacementError::NoLocation { location });
+            }
+            // The machines with a copy; with none, those that can clone it (as a requested
+            // machine may).
+            let with_repo: Vec<&Candidate<'_>> = here
+                .iter()
+                .copied()
+                .filter(|c| has_repo(c.report, repo))
+                .collect();
+            let able = if with_repo.is_empty() && clone_source(candidates, repo).is_some() {
+                here.into_iter().filter(|c| can_clone(c.report)).collect()
+            } else {
+                with_repo
+            };
+            if able.is_empty() {
+                return Err(PlacementError::NoLocationRepo {
+                    location,
+                    repo: repo.into(),
+                });
+            }
+            able
+        }
+        Target::Auto => {
+            let with_repo: Vec<&Candidate<'_>> = candidates
+                .iter()
+                .filter(|c| c.online && has_repo(c.report, repo))
+                .collect();
+            if with_repo.is_empty() {
+                let any = candidates.iter().any(|c| has_repo(c.report, repo));
+                return Err(if any {
+                    PlacementError::NoCandidate { repo: repo.into() }
+                } else {
+                    PlacementError::NoRepo {
+                        machine: None,
+                        repo: repo.into(),
+                    }
+                });
+            }
+            let able: Vec<&Candidate<'_>> = with_repo
+                .into_iter()
+                .filter(|c| can_dispatch(c.report))
+                .collect();
+            if able.is_empty() {
+                return Err(PlacementError::NoCandidate { repo: repo.into() });
+            }
+            able
+        }
+    };
     let only = able.len() == 1;
     // A machine short of disk only takes the session when every machine is.
     if able.iter().any(|c| !low_disk(c.report)) {
@@ -511,7 +602,9 @@ pub fn choose(
     let mut tied: Vec<&Scored<'_>> = scored.iter().filter(|s| s.score - best < 1e-9).collect();
     tied.sort_by(|a, b| a.c.name.cmp(b.c.name));
     let won = tied[req.round_robin % tied.len()];
-    let rule = if all_pressed && !only {
+    let rule = if matches!(req.requested, Target::Location(_)) {
+        placement_rule::LOCATION
+    } else if all_pressed && !only {
         placement_rule::ALL_UNDER_PRESSURE
     } else if all_busy && !only {
         placement_rule::ALL_BUSY
@@ -596,7 +689,7 @@ mod tests {
             &c,
             &Request {
                 repo,
-                requested,
+                requested: parse_target(requested),
                 weights,
                 round_robin: rr,
             },
@@ -1154,7 +1247,7 @@ mod tests {
                 &c,
                 &Request {
                     repo: "mobile-app",
-                    requested: None,
+                    requested: Target::Auto,
                     weights: &owner_weights(),
                     round_robin: rr * 7,
                 },
@@ -1204,5 +1297,106 @@ mod tests {
         // An unknown role from a newer agent reads as heavy.
         let r: MachineReport = serde_json::from_value(serde_json::json!({"role": "gpu"})).unwrap();
         assert_eq!(r.role, Some(MachineRole::Heavy));
+    }
+    fn at(r: &MachineReport, loc: MachineLocation) -> MachineReport {
+        let mut r = r.clone();
+        r.location = Some(loc);
+        r
+    }
+
+    #[test]
+    fn parse_target_reads_locations_and_machine_names() {
+        assert_eq!(parse_target(None), Target::Auto);
+        assert_eq!(
+            parse_target(Some("@remote")),
+            Target::Location(MachineLocation::Remote)
+        );
+        assert_eq!(
+            parse_target(Some("@LOCAL")),
+            Target::Location(MachineLocation::Local)
+        );
+        assert_eq!(parse_target(Some("remote")), Target::Machine("remote"));
+        assert_eq!(parse_target(Some("@mini-1")), Target::Machine("@mini-1"));
+        assert_eq!(parse_target(Some("mini-1")), Target::Machine("mini-1"));
+    }
+
+    #[test]
+    fn location_target_only_considers_tagged_machines() {
+        let laptop = at(&report(&["app"], &["dispatch"]), MachineLocation::Local);
+        let mut mini = at(&report(&["app"], &["dispatch"]), MachineLocation::Remote);
+        run(&mut mini, "app", 2);
+        let m = [("laptop", &laptop, true), ("mini-1", &mini, true)];
+        // Unasked, the idle laptop wins.
+        assert_eq!(pick(&m, "app", None, 0).unwrap(), "laptop");
+        let p = place(&m, "app", Some("@remote"), 0, &Weights::new()).unwrap();
+        assert_eq!(p.machine, "mini-1");
+        assert_eq!(p.rule, placement_rule::LOCATION);
+        assert!(p.summary.starts_with("mini-1:"), "{}", p.summary);
+        assert_eq!(pick(&m, "app", Some("@local"), 0).unwrap(), "laptop");
+        // An untagged machine is remote.
+        let plain = report(&["app"], &["dispatch"]);
+        let m = [("laptop", &laptop, true), ("mini-1", &plain, true)];
+        assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-1");
+    }
+
+    #[test]
+    fn location_target_without_candidates_errors() {
+        let laptop = at(&report(&["app"], &["dispatch"]), MachineLocation::Local);
+        let other = at(&report(&["app"], &["dispatch"]), MachineLocation::Local);
+        let m = [("laptop", &laptop, true), ("other", &other, true)];
+        let e = pick(&m, "app", Some("@remote"), 0).unwrap_err();
+        assert_eq!(
+            e,
+            PlacementError::NoLocation {
+                location: MachineLocation::Remote
+            }
+        );
+        assert_eq!(
+            e.to_string(),
+            "no online remote machine can take this session"
+        );
+        // An offline one does not count.
+        let mini = report(&["app"], &["dispatch"]);
+        let m = [("laptop", &laptop, true), ("mini-1", &mini, false)];
+        assert!(matches!(
+            pick(&m, "app", Some("@remote"), 0),
+            Err(PlacementError::NoLocation { .. })
+        ));
+    }
+
+    #[test]
+    fn location_target_uses_clone_fallback_like_requested() {
+        let laptop = at(&report(&["app"], &["dispatch"]), MachineLocation::Local);
+        let mut mini = report(&[], &["dispatch", capability::CLONE]);
+        mini.location = Some(MachineLocation::Remote);
+        let m = [("laptop", &laptop, true), ("mini-1", &mini, true)];
+        let p = place(&m, "app", Some("@remote"), 0, &Weights::new()).unwrap();
+        assert_eq!(p.machine, "mini-1");
+        assert_eq!(p.rule, placement_rule::LOCATION);
+        // One that cannot clone is refused.
+        let bare = report(&[], &["dispatch"]);
+        let m = [("laptop", &laptop, true), ("mini-1", &bare, true)];
+        let e = pick(&m, "app", Some("@remote"), 0).unwrap_err();
+        assert_eq!(
+            e,
+            PlacementError::NoLocationRepo {
+                location: MachineLocation::Remote,
+                repo: "app".into()
+            }
+        );
+        assert_eq!(
+            e.to_string(),
+            "no online remote machine has repo app or can clone it"
+        );
+        // A machine with a copy beats one that would clone.
+        let has = report(&["app"], &["dispatch"]);
+        let mut busy_has = has.clone();
+        run(&mut busy_has, "app", 2);
+        let m = [
+            ("laptop", &laptop, true),
+            ("mini-1", &mini, true),
+            ("mini-2", &busy_has, true),
+        ];
+        assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-2");
     }
 }

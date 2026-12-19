@@ -57,7 +57,7 @@ pub enum ViewCmd {
         repo: String,
         /// The task.
         prompt: String,
-        /// The machine to start it on.
+        /// The machine to start it on, or `@remote` / `@local` for the server to pick one there.
         #[arg(long, value_name = "M")]
         machine: Option<String>,
         /// Its name; by default the prompt's first words.
@@ -98,6 +98,22 @@ pub enum ViewCmd {
         id: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Open a session on MACHINE through the fleet server, in this terminal (what the view runs
+    /// in place of ssh). Exits with the session's code.
+    #[command(hide = true)]
+    AttachPty {
+        #[arg(long)]
+        machine: String,
+        /// The session's id.
+        #[arg(long, conflicts_with = "spare", required_unless_present = "spare")]
+        session: Option<String>,
+        /// Connect first, then read the session id as one line from stdin.
+        #[arg(long)]
+        spare: bool,
+        /// Give up reconnecting after this many seconds.
+        #[arg(long, hide = true, default_value_t = view::attach_pty::GIVE_UP.as_secs())]
+        give_up_secs: u64,
     },
 }
 
@@ -158,6 +174,16 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         return Ok(0);
     }
     let cfg = ViewConfig::load(&dir)?;
+    if let Some(ViewCmd::AttachPty {
+        machine,
+        session,
+        give_up_secs,
+        ..
+    }) = &args.cmd
+    {
+        let give_up = std::time::Duration::from_secs(*give_up_secs);
+        return view::attach_pty::run(cfg, machine, session.as_deref(), give_up).await;
+    }
     match args.cmd {
         Some(ViewCmd::Status { json }) => {
             return crate::cli::status::run(&pool_client(&cfg)?, json).await;
@@ -434,6 +460,7 @@ impl Answer {
 fn default_name(prompt: &str) -> String {
     view::model::NewSession {
         machine: None,
+        location: None,
         repo: None,
         subdir: None,
         prompt: prompt.to_owned(),
@@ -660,6 +687,59 @@ mod tests {
             Cli::try_parse_from(["pooltime", "assistant", "--all-profiles", "--profile", "x"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn attach_pty_takes_a_session_or_spare() {
+        let v = Cli::try_parse_from([
+            "pooltime",
+            "attach-pty",
+            "--machine",
+            "mini-1",
+            "--session",
+            "abc-1",
+        ])
+        .unwrap()
+        .view;
+        assert!(matches!(
+            v.cmd,
+            Some(ViewCmd::AttachPty { ref machine, session: Some(ref s), spare: false, give_up_secs: 60 })
+                if machine == "mini-1" && s == "abc-1"
+        ));
+        let v = Cli::try_parse_from(["pooltime", "attach-pty", "--machine", "m", "--spare"])
+            .unwrap()
+            .view;
+        assert!(matches!(
+            v.cmd,
+            Some(ViewCmd::AttachPty {
+                session: None,
+                spare: true,
+                ..
+            })
+        ));
+        for argv in [
+            &["pooltime", "attach-pty", "--machine", "m"][..],
+            &[
+                "pooltime",
+                "attach-pty",
+                "--machine",
+                "m",
+                "--spare",
+                "--session",
+                "s",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+        // As the view passes them: joined, so a value starting with `-` is still a value.
+        let v = Cli::try_parse_from(["pooltime", "attach-pty", "--machine=-m", "--session=-x1"])
+            .unwrap()
+            .view;
+        assert!(matches!(
+            v.cmd,
+            Some(ViewCmd::AttachPty { ref machine, session: Some(ref s), .. })
+                if machine == "-m" && s == "-x1"
+        ));
     }
 
     #[test]

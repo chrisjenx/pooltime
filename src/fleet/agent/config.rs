@@ -64,6 +64,10 @@ pub struct AgentConfig {
     /// projects off it while a heavy machine has room).
     #[serde(default, skip_serializing_if = "is_heavy")]
     pub role: crate::fleet::proto::MachineRole,
+    /// `local` (the machine the owner works at: a laptop) or `remote`. Unset is not written and
+    /// counts as `remote`; a headless service install sets `remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<crate::fleet::proto::MachineLocation>,
     /// Project weight units this machine carries; unset derives it from the hardware.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<u32>,
@@ -87,6 +91,9 @@ pub struct AgentConfig {
     /// Port tunnels to this machine's loopback dev servers.
     #[serde(default, skip_serializing_if = "TunnelConfig::is_default")]
     pub tunnel: TunnelConfig,
+    /// Opening this machine's sessions in a view through the server (no ssh).
+    #[serde(default, skip_serializing_if = "AttachConfig::is_default")]
+    pub attach: AttachConfig,
     /// `[colors]`: folder (`~` allowed) → the colour a new session in it, or anywhere under it,
     /// gets (`/color`'s names); the deepest folder wins. See [`super::colors`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -229,6 +236,26 @@ impl PeersConfig {
     }
 }
 
+/// `[attach]`: a view opening this machine's sessions' `claude attach` through the fleet
+/// server, with no ssh (`docs/fleet.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttachConfig {
+    pub enabled: bool,
+}
+
+impl Default for AttachConfig {
+    fn default() -> Self {
+        AttachConfig { enabled: true }
+    }
+}
+
+impl AttachConfig {
+    fn is_default(&self) -> bool {
+        *self == AttachConfig::default()
+    }
+}
+
 /// `[uploads]`: files a view uploads into a session's folder (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -326,6 +353,7 @@ impl AgentConfig {
             custom_probe: None,
             max_sessions: default_max_sessions(),
             role: Default::default(),
+            location: None,
             capacity: None,
             auto_update: default_auto_update(),
             cleanup: CleanupConfig::default(),
@@ -334,6 +362,7 @@ impl AgentConfig {
             uploads: UploadsConfig::default(),
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),
+            attach: AttachConfig::default(),
             colors: BTreeMap::new(),
             mcp_broker: Default::default(),
             peers: PeersConfig::default(),
@@ -701,6 +730,23 @@ mod tests {
     }
 
     #[test]
+    fn attach_defaults_on_and_stays_out_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        assert!(c.attach.enabled);
+        c.save(dir.path()).unwrap();
+        let path = AgentConfig::path(dir.path());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("attach"), "{text}");
+        std::fs::write(&path, format!("{text}\n[attach]\nenabled = false\n")).unwrap();
+        let c = AgentConfig::load(dir.path()).unwrap();
+        assert!(!c.attach.enabled);
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[attach]"), "{text}");
+    }
+
+    #[test]
     fn debug_hides_the_token() {
         let c = AgentConfig::new("s".into(), "secret-token".into(), "m".into(), "/c".into());
         assert!(!format!("{c:?}").contains("secret-token"));
@@ -932,5 +978,22 @@ mod tests {
         let back = AgentConfig::load(dir.path()).unwrap();
         assert_eq!(back.role, crate::fleet::proto::MachineRole::Light);
         assert_eq!(back.capacity, Some(4));
+    }
+
+    #[test]
+    fn location_round_trips_and_unset_is_omitted() {
+        use crate::fleet::proto::MachineLocation;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(!text.contains("location"), "{text}");
+        assert_eq!(AgentConfig::load(dir.path()).unwrap().location, None);
+        c.location = Some(MachineLocation::Local);
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(text.contains("location = \"local\""), "{text}");
+        let back = AgentConfig::load(dir.path()).unwrap();
+        assert_eq!(back.location, Some(MachineLocation::Local));
     }
 }

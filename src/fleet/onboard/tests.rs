@@ -112,6 +112,7 @@ fn machine(name: &str, online: bool, repos: &[&str], profiles: &[&str]) -> Machi
         resources: Default::default(),
         pooltime_version: Some("1.9.0".into()),
         role: None,
+        location: None,
         capacity: None,
         profiles: profiles
             .iter()

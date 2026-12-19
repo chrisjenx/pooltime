@@ -8,6 +8,7 @@ pub mod peers;
 pub mod placement;
 pub mod push;
 pub mod registry;
+pub mod remote_update;
 pub mod routes;
 pub mod sync;
 pub mod transcripts;
@@ -80,6 +81,9 @@ pub struct Settings {
     /// The fleet dir holding the update policy and the machines' versions ([`update`]).
     /// `None`: the default policy, versions kept in memory only.
     pub update_dir: Option<PathBuf>,
+    /// How this server updates its own host for `pooltime fleet update`. `None`: it can't
+    /// (`POST /fleet/v1/update` answers `blocked`).
+    pub update_starter: Option<remote_update::StarterRef>,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -190,6 +194,7 @@ impl Default for Settings {
             sync_dir: None,
             mcp_dir: None,
             update_dir: None,
+            update_starter: None,
         }
     }
 }
@@ -233,6 +238,8 @@ pub struct FleetState {
     peer_sends: Mutex<peers::RateLimit>,
     /// `fleet_start`'s rate limits and running sessions ([`peers::Starts`]).
     fleet_starts: Mutex<peers::Starts>,
+    /// `pooltime fleet update`: the host's update and the nudge.
+    pub remote_update: remote_update::RemoteUpdate,
 }
 
 /// How many machine join codes one admin may make per [`JOIN_CODE_WINDOW`] through the API.
@@ -341,7 +348,13 @@ impl FleetState {
         }
         let update_policy = update::PolicyFile::new(settings.update_dir.clone());
         let versions = update::VersionBook::open(settings.update_dir.as_deref());
+        let remote_update = remote_update::RemoteUpdate::new(
+            settings.update_dir.clone(),
+            settings.update_starter.as_ref().map(|s| s.0.clone()),
+            crate::version::Version::parse(env!("CARGO_PKG_VERSION")).expect("own version"),
+        );
         Arc::new(FleetState {
+            remote_update,
             update_policy: Mutex::new(update_policy),
             versions: Mutex::new(versions),
             auth,
@@ -550,6 +563,11 @@ impl FleetState {
         self.tunnels().len()
     }
 
+    /// Tunnels and attach streams whose machine has joined (spliced).
+    pub fn open_tunnel_count(&self) -> usize {
+        self.tunnels().open_count()
+    }
+
     fn bump(&self) {
         self.changed.send_modify(|v| *v += 1);
     }
@@ -650,7 +668,17 @@ impl FleetState {
             .unwrap_or_else(|e| e.into_inner())
             .current();
         let machines = self.registry().machine_infos(Instant::now());
-        update::fleet_update(&policy, env!("CARGO_PKG_VERSION"), &machines)
+        let mut u = update::fleet_update(&policy, env!("CARGO_PKG_VERSION"), &machines);
+        u.nudge_ms = self.remote_update.nudge_ms(crate::util::now_ms());
+        u
+    }
+
+    /// The update policy now.
+    pub fn update_policy(&self) -> update::Policy {
+        self.update_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current()
     }
 
     /// Keep `machine`'s versions from its report ([`update::VersionBook`]).
@@ -807,6 +835,12 @@ impl Hosted {
                 sync_dir: Some(fleet_dir.to_path_buf()),
                 mcp_dir: Some(fleet_dir.to_path_buf()),
                 update_dir: Some(fleet_dir.to_path_buf()),
+                update_starter: fleet_dir
+                    .parent()
+                    .and_then(|home| {
+                        remote_update::RealStarter::capture(&crate::config::Paths::under(home))
+                    })
+                    .map(remote_update::StarterRef),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,
@@ -895,6 +929,12 @@ impl Hosted {
     }
 }
 
+/// Set on every accepted socket: terminal keystrokes and their echo are tiny frames that Nagle's
+/// algorithm would hold back.
+fn accept_tuned(tcp: &tokio::net::TcpStream) {
+    let _ = tcp.set_nodelay(true);
+}
+
 /// Serve `router` over TLS on `listener` until the task is dropped.
 pub async fn serve(
     listener: TcpListener,
@@ -905,7 +945,10 @@ pub async fn serve(
     loop {
         // Transient errors (ECONNABORTED, EMFILE) must not end the loop and take the server down.
         let tcp = match listener.accept().await {
-            Ok((tcp, _)) => tcp,
+            Ok((tcp, _)) => {
+                accept_tuned(&tcp);
+                tcp
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "fleet server accept failed");
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -931,6 +974,20 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accept_tuned_sets_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let _client = client.unwrap();
+        let (tcp, _) = accepted.unwrap();
+        assert!(!tcp.nodelay().unwrap());
+        accept_tuned(&tcp);
+        assert!(tcp.nodelay().unwrap());
+    }
 
     fn machine(state: &FleetState, caps: &[&str]) {
         state.registry().report(

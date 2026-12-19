@@ -117,7 +117,7 @@ fun takesProfile(snap: Snapshot, m: MachineInfo): Boolean =
 fun profileOptions(snap: Snapshot, machine: String?): List<ProfileOption> {
     val seen = LinkedHashMap<String, Seen>()
     snap.machines
-        .filter { it.online && Capability.DISPATCH in it.capabilities && (machine == null || it.name == machine) && takesProfile(snap, it) }
+        .filter { it.online && Capability.DISPATCH in it.capabilities && it.matchesTarget(machine) && takesProfile(snap, it) }
         .forEach { seen.addMachine(it) }
     return ordered(seen.values).map { ProfileOption(it.id, it.label ?: it.id, it.default) }
 }

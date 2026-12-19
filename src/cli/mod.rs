@@ -8,6 +8,7 @@ pub mod client;
 pub mod connect;
 pub mod doctor;
 pub mod fleet;
+pub mod fleet_update;
 pub mod import;
 pub mod logs;
 pub mod models;

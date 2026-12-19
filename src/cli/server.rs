@@ -133,6 +133,10 @@ pub enum ServerCmd {
         /// on macOS); `off`: remove it.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off, conflicts_with_all = ["check", "yes"])]
         timer: Option<bool>,
+        /// With the newest release installed already, still move the pool and restart the
+        /// fleet server onto it (they may run an older one; `pooltime fleet update` asks for this).
+        #[arg(long)]
+        restart_stale: bool,
     },
 }
 
@@ -584,7 +588,12 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             (None, None) => anyhow::bail!("say which file, or --deleted-since TIME"),
         },
         ServerCmd::UpdatePolicy { target } => update_policy(paths, target),
-        ServerCmd::SelfUpdate { check, yes, timer } => {
+        ServerCmd::SelfUpdate {
+            check,
+            yes,
+            timer,
+            restart_stale,
+        } => {
             if let Some(on) = timer {
                 println!("{}", crate::fleet::selfupdate::set_timer(paths, on)?);
                 return Ok(0);
@@ -598,6 +607,7 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
                 policy: crate::fleet::server::update::load(&dir)?,
                 tty: std::io::stdin().is_terminal(),
                 now_ms: crate::util::now_ms(),
+                restart_stale,
             };
             let sys = crate::fleet::selfupdate::RealSys {
                 paths: paths.clone(),

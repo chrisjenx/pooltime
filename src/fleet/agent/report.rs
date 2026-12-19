@@ -51,6 +51,7 @@ pub fn build(
         max_sessions: Some(capacity),
         profiles: Vec::new(),
         role: Some(cfg.role),
+        location: cfg.location,
         capacity: Some(capacity),
         update: None,
         peers: Vec::new(),
@@ -66,7 +67,8 @@ fn load_cores() -> u32 {
         .unwrap_or(0)
 }
 
-/// The command kinds this agent runs; tunnels and uploads as its `[tunnel]` and `[uploads]` allow.
+/// The command kinds this agent runs; tunnels, uploads and attach as its `[tunnel]`, `[uploads]`
+/// and `[attach]` allow.
 fn capabilities(cfg: &AgentConfig) -> Vec<String> {
     let mut caps: Vec<String> = [
         capability::DISPATCH,
@@ -97,6 +99,9 @@ fn capabilities(cfg: &AgentConfig) -> Vec<String> {
     }
     if cfg.uploads.enabled {
         caps.push(capability::UPLOADS.into());
+    }
+    if cfg.attach.enabled {
+        caps.push(capability::ATTACH.into());
     }
     caps
 }
@@ -165,6 +170,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         max_sessions,
         profiles,
         role,
+        location,
         capacity,
         update,
         peers,
@@ -184,6 +190,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *max_sessions == b.max_sessions
         && *profiles == b.profiles
         && *role == b.role
+        && *location == b.location
         && *capacity == b.capacity
         && *update == b.update
         && *peers == b.peers
@@ -254,6 +261,9 @@ mod tests {
         assert!(has(&c, "tunnel") && has(&c, "tunnel_any_port"));
         c.tunnel.enabled = false;
         assert!(!has(&c, "tunnel") && !has(&c, "tunnel_any_port"));
+        assert!(has(&c, "attach"));
+        c.attach.enabled = false;
+        assert!(!has(&c, "attach"));
     }
 
     fn id() -> Identity {
@@ -300,7 +310,8 @@ mod tests {
                 "judge",
                 "clone",
                 "tunnel",
-                "uploads"
+                "uploads",
+                "attach"
             ]
         );
         assert_eq!(r.protocol, PROTOCOL_VERSION);

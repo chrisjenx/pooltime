@@ -21,12 +21,27 @@ pub enum FleetCmd {
     /// repos, installs its service and lists what is left to do at the console. Safe to run
     /// again: the script checks before each step.
     Onboard(OnboardArgs),
+    /// Update the whole fleet to the newest release (or the fleet's pin): the fleet server's
+    /// host first (a release tarball install updates itself, moving the pool without closing its
+    /// port), then every machine's agent at once, without waiting for session turns (sessions
+    /// keep running). Follows each machine until it is there. Needs a joined admin view.
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Only say what would happen; change nothing.
+    #[arg(long)]
+    pub check: bool,
+    /// Ask, print the server's answer and return without following the machines.
+    #[arg(long)]
+    pub no_wait: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct OnboardArgs {
-    /// `[user@]host` to reach the machine with your ssh (keys or agent, no password); views
-    /// attach to its sessions with it too.
+    /// `[user@]host` to reach the machine with your ssh (keys or agent, no password); it is also
+    /// its ssh target, which views use only while the machine runs an older pooltime.
     pub target: String,
     /// The machine's name in the fleet (default: TARGET's host up to the first dot).
     #[arg(long)]
@@ -145,6 +160,7 @@ impl FleetApi for ViewApi {
 
 pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
     match cmd {
+        FleetCmd::Update(args) => update(paths, args).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
             let system = cfg.trust == Trust::System;
@@ -212,6 +228,158 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
                     1
                 }
             })
+        }
+    }
+}
+
+/// `pooltime fleet update`.
+async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
+    use super::fleet_update::{Machine, Server, Watch, GIVE_UP, POLL_EVERY, UNREACHABLE_FOR};
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+    let cfg = ViewConfig::load(&paths.fleet_dir())?;
+    let client = Client::new(&cfg)?;
+    // The machines to follow: those listed now (the list is empty for a while after the
+    // server restarts).
+    let mut names: Vec<String> = client
+        .snapshot()
+        .await?
+        .machines
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    names.sort();
+    let answer = match client.update_fleet(args.check).await {
+        Ok(a) => a,
+        Err(e) => {
+            let Some(r) = refused(&e) else { return Err(e) };
+            match r.status.as_u16() {
+                404 => {
+                    let v = client.server_version().await.ok().flatten();
+                    println!(
+                        "the fleet server runs {}, which can't be updated from here: on its host, \
+                         run `pooltime server self-update` once (from then on, `pooltime fleet \
+                         update` does it)",
+                        v.as_deref().unwrap_or("an older pooltime")
+                    );
+                }
+                403 => println!(
+                    "this view ({}) isn't an admin of the fleet server: there, `pooltime server promote {}`",
+                    cfg.name, cfg.name
+                ),
+                _ => println!("the fleet server refused: {}", r.message),
+            }
+            return Ok(1);
+        }
+    };
+    let action = answer.action.as_deref().unwrap_or("");
+    let target = answer.target.as_deref().unwrap_or("?");
+    let said = match action {
+        "current" => format!("server: {} is the newest ({target})", answer.running),
+        "updating" => format!("server: {} → {target}", answer.running),
+        "restarting" => format!(
+            "server: {target} is installed but {} runs: restarting onto it",
+            answer.running
+        ),
+        _ => format!(
+            "server: {} stays ({action}): {}",
+            answer.running,
+            answer.reason.as_deref().unwrap_or("")
+        ),
+    };
+    if args.check {
+        println!(
+            "{said}{}",
+            if action == "updating" || action == "restarting" {
+                " (would)"
+            } else {
+                ""
+            }
+        );
+        println!("machines: {}", names.join(", "));
+        return Ok(0);
+    }
+    println!("{said}");
+    let server_moves = matches!(action, "updating" | "restarting");
+    let Some(since) = answer.nudge_ms else {
+        return Ok(1);
+    };
+    println!("every machine's agent was asked to update now");
+    if args.no_wait {
+        return Ok(0);
+    }
+    let mut watch = Watch::new(names, since, server_moves);
+    let started = Instant::now();
+    let mut last_ok = Instant::now();
+    let mut shown: BTreeMap<String, String> = BTreeMap::new();
+    let mut said_down = false;
+    let mut show = |key: &str, line: &str| {
+        if shown.get(key).map(String::as_str) != Some(line) {
+            println!("{line}");
+            shown.insert(key.to_owned(), line.to_owned());
+        }
+    };
+    loop {
+        tokio::time::sleep(POLL_EVERY).await;
+        let polled = async {
+            let st = client.server_update().await?;
+            let snap = client.snapshot().await?;
+            anyhow::Ok((st, snap))
+        }
+        .await;
+        let (st, snap) = match polled {
+            Ok(x) => {
+                last_ok = Instant::now();
+                said_down = false;
+                x
+            }
+            Err(_) if last_ok.elapsed() < UNREACHABLE_FOR => {
+                if !said_down {
+                    println!("server restarting…");
+                    said_down = true;
+                }
+                continue;
+            }
+            Err(e) => {
+                println!("the fleet server has been unreachable for {UNREACHABLE_FOR:?}: {e:#}");
+                return Ok(1);
+            }
+        };
+        let server = watch.server(&st);
+        match &server {
+            Server::Waiting(l) | Server::Done(l) | Server::Failed(l) => show("", l),
+        }
+        let goal = watch.agents_target(&st);
+        let machines = watch.machines(goal.as_ref(), &snap.machines, Instant::now());
+        for (name, m) in &machines {
+            show(name, m.line());
+        }
+        let server_done = !matches!(server, Server::Waiting(_));
+        let all = machines.iter().all(|(_, m)| m.finished());
+        if server_done && all {
+            let failed = matches!(server, Server::Failed(_))
+                || machines
+                    .iter()
+                    .any(|(_, m)| matches!(m, Machine::Failed(_)));
+            println!(
+                "{}",
+                if failed {
+                    "done, with failures above"
+                } else {
+                    "the fleet is up to date"
+                }
+            );
+            return Ok(i32::from(failed));
+        }
+        if started.elapsed() >= GIVE_UP {
+            println!("\nstill not there after {GIVE_UP:?}:");
+            for (_, m) in machines.iter().filter(|(_, m)| !m.finished()) {
+                println!("  {}", m.line());
+            }
+            if let Server::Waiting(l) = &server {
+                println!("  {l}");
+            }
+            return Ok(1);
         }
     }
 }

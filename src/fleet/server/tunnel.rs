@@ -4,6 +4,10 @@
 //! ([`crate::fleet::tunnel::splice`]). Ids are random, single-use and pair within
 //! [`PAIR_WITHIN`]. Nothing of what goes through is logged; only open and close, with the
 //! machine, port and byte counts.
+//!
+//! Attach streams (a terminal into a session, `POST /fleet/v1/attach`) pair the same way, with
+//! [`Command::OpenAttach`], tighter limits and a shorter ping, and are logged with the view, the
+//! machine and byte counts (never the session or any bytes).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +25,7 @@ use super::auth::Role;
 use super::registry::TunnelRefusal;
 use super::routes::{authorize, ApiError};
 use super::FleetState;
-use crate::fleet::proto::{Command, CommandResult, TunnelGrant, TunnelRequest};
+use crate::fleet::proto::{AttachRequest, Command, CommandResult, TunnelGrant, TunnelRequest};
 use crate::fleet::tunnel::splice::{close_reason, splice, End};
 
 /// A grant not connected by its view within this long is void; a view not joined by its agent
@@ -38,6 +42,15 @@ pub const DEAD_AFTER: Duration = Duration::from_secs(60);
 /// The largest websocket frame or message either half may send; the splice holds at most one
 /// per direction.
 pub const FRAME_LIMIT: usize = 1 << 20;
+/// Concurrent attach streams (granted or open) one view may have: a spare per machine, and the
+/// sessions it watches. Counted apart from port tunnels, so spares never starve a browser.
+pub const ATTACH_PER_VIEW: usize = 16;
+/// Concurrent attach streams (granted or open) to one machine.
+pub const ATTACH_PER_MACHINE: usize = 32;
+/// Attach halves are pinged this often: a terminal should notice a dead link quickly.
+pub const ATTACH_PING: Duration = Duration::from_secs(5);
+/// An attach half heard nothing from for this long is closed.
+pub const ATTACH_DEAD_AFTER: Duration = Duration::from_secs(15);
 /// What the view hears when the agent never connects.
 pub const NO_ANSWER: &str = "the machine didn't answer";
 
@@ -50,10 +63,40 @@ enum Stage {
     Open,
 }
 
+/// What a pairing is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A TCP connection to a port on the machine.
+    Port { port: u16, any_port: bool },
+    /// A terminal into one of the machine's sessions.
+    Attach,
+}
+
+impl Kind {
+    /// What the view hears when the machine refuses this kind of stream without saying why.
+    pub fn refused(self) -> &'static str {
+        match self {
+            Kind::Port { .. } => "the machine refused the tunnel",
+            Kind::Attach => "the machine refused to open the session",
+        }
+    }
+
+    fn same_as(self, other: Kind) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+
+    /// (per view, per machine) concurrent grants of this kind.
+    fn limits(self) -> (usize, usize) {
+        match self {
+            Kind::Port { .. } => (PER_VIEW, PER_MACHINE),
+            Kind::Attach => (ATTACH_PER_VIEW, ATTACH_PER_MACHINE),
+        }
+    }
+}
+
 struct Tunnel {
     machine: String,
-    port: u16,
-    any_port: bool,
+    kind: Kind,
     view: String,
     /// When it was granted, or when its view connected once it has.
     since: Instant,
@@ -80,8 +123,8 @@ pub enum Limit {
 #[derive(Debug)]
 pub struct Claimed {
     pub machine: String,
-    pub port: u16,
-    pub any_port: bool,
+    pub view: String,
+    pub kind: Kind,
     pub agent: oneshot::Receiver<WebSocket>,
 }
 
@@ -107,20 +150,36 @@ impl Tunnels {
         });
     }
 
-    /// A new single-use id for `view`'s tunnel to `port` on `machine`.
+    /// A new single-use id for `view`'s pairing of `kind` with `machine`. Limits count only
+    /// grants of the same kind.
     pub fn grant(
         &mut self,
         view: &str,
         machine: &str,
-        port: u16,
-        any_port: bool,
+        kind: Kind,
         now: Instant,
     ) -> Result<String, Limit> {
         self.purge(now);
-        if self.map.values().filter(|t| t.view == view).count() >= PER_VIEW {
+        let (per_view, per_machine) = kind.limits();
+        let same = |t: &&Tunnel| t.kind.same_as(kind);
+        if self
+            .map
+            .values()
+            .filter(same)
+            .filter(|t| t.view == view)
+            .count()
+            >= per_view
+        {
             return Err(Limit::View);
         }
-        if self.map.values().filter(|t| t.machine == machine).count() >= PER_MACHINE {
+        if self
+            .map
+            .values()
+            .filter(same)
+            .filter(|t| t.machine == machine)
+            .count()
+            >= per_machine
+        {
             return Err(Limit::Machine);
         }
         let id = new_id();
@@ -128,8 +187,7 @@ impl Tunnels {
             id.clone(),
             Tunnel {
                 machine: machine.into(),
-                port,
-                any_port,
+                kind,
                 view: view.into(),
                 since: now,
                 stage: Stage::Granted,
@@ -153,8 +211,8 @@ impl Tunnels {
         t.since = now;
         Ok(Claimed {
             machine: t.machine.clone(),
-            port: t.port,
-            any_port: t.any_port,
+            view: t.view.clone(),
+            kind: t.kind,
             agent: rx,
         })
     }
@@ -187,17 +245,26 @@ impl Tunnels {
         self.map.len()
     }
 
+    /// Those whose two halves are joined (spliced).
+    pub fn open_count(&self) -> usize {
+        self.map
+            .values()
+            .filter(|t| matches!(t.stage, Stage::Open))
+            .count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 }
 
 /// Wait for the agent's half: it arrives, or the agent answers the command with an error (its
-/// message), or nothing happens within `wait`.
+/// message, else `refused`), or nothing happens within `wait` ([`NO_ANSWER`]).
 pub async fn await_agent(
     agent: oneshot::Receiver<WebSocket>,
     result: oneshot::Receiver<CommandResult>,
     wait: Duration,
+    refused: &str,
 ) -> Result<WebSocket, String> {
     let deadline = tokio::time::Instant::now() + wait;
     let mut agent = std::pin::pin!(agent);
@@ -205,7 +272,7 @@ pub async fn await_agent(
         ws = &mut agent => return ws.map_err(|_| NO_ANSWER.to_owned()),
         r = result => match r {
             Ok(r) if !r.ok => {
-                return Err(r.error.unwrap_or_else(|| "the machine refused the tunnel".into()))
+                return Err(r.error.unwrap_or_else(|| refused.to_owned()))
             }
             // Answered ok (it dialed already, or is about to), or the command was dropped.
             _ => {}
@@ -249,14 +316,24 @@ pub async fn create(
         .map_err(|e| {
             let status = match e {
                 TunnelRefusal::UnknownMachine(_) => StatusCode::NOT_FOUND,
-                TunnelRefusal::Offline(_) | TunnelRefusal::NoTunnels(_) => StatusCode::CONFLICT,
+                TunnelRefusal::Offline(_)
+                | TunnelRefusal::NoTunnels(_)
+                | TunnelRefusal::NoAttach(_) => StatusCode::CONFLICT,
                 TunnelRefusal::NoAnyPort(_) | TunnelRefusal::NotOwned(..) => StatusCode::FORBIDDEN,
             };
             ApiError::new(status, e.to_string())
         })?;
     let id = state
         .tunnels()
-        .grant(&p.name, &req.machine, req.port, req.any_port, now)
+        .grant(
+            &p.name,
+            &req.machine,
+            Kind::Port {
+                port: req.port,
+                any_port: req.any_port,
+            },
+            now,
+        )
         .map_err(|l| {
             let what = match l {
                 Limit::View => format!("{PER_VIEW} tunnels are open for this view"),
@@ -298,38 +375,127 @@ async fn close_with(mut ws: WebSocket, code: u16, reason: &str) {
     .await;
 }
 
+/// `POST /fleet/v1/attach` (view): a grant for one attach stream.
+pub async fn attach_create(
+    State(state): State<Arc<FleetState>>,
+    headers: HeaderMap,
+    Json(req): Json<AttachRequest>,
+) -> Result<Json<TunnelGrant>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    // An attach drives a session as the agent's user: only a view someone joined opens one.
+    if p.is_internal() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "attaching to sessions needs a joined view's token",
+        ));
+    }
+    let now = Instant::now();
+    state
+        .registry()
+        .attach_allowed(&req.machine, now)
+        .map_err(|e| {
+            let status = match e {
+                TunnelRefusal::UnknownMachine(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::CONFLICT,
+            };
+            ApiError::new(status, e.to_string())
+        })?;
+    let id = state
+        .tunnels()
+        .grant(&p.name, &req.machine, Kind::Attach, now)
+        .map_err(|l| {
+            let what = match l {
+                Limit::View => format!("{ATTACH_PER_VIEW} attach streams are open for this view"),
+                Limit::Machine => {
+                    format!(
+                        "{ATTACH_PER_MACHINE} attach streams are open to {}",
+                        req.machine
+                    )
+                }
+            };
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, format!("{what}; try again"))
+        })?;
+    Ok(Json(TunnelGrant {
+        id,
+        expires_in: PAIR_WITHIN.as_secs(),
+    }))
+}
+
 /// `GET /fleet/v1/tunnels/{id}/view` (view, websocket).
 pub async fn view(
+    state: State<Arc<FleetState>>,
+    headers: HeaderMap,
+    id: Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    view_for(state, headers, id, ws, false).await
+}
+
+/// `GET /fleet/v1/attach/{id}/view` (view, websocket).
+pub async fn attach_view(
+    state: State<Arc<FleetState>>,
+    headers: HeaderMap,
+    id: Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    view_for(state, headers, id, ws, true).await
+}
+
+async fn view_for(
     State(state): State<Arc<FleetState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     ws: WebSocketUpgrade,
+    attach: bool,
 ) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::View)?;
     let claimed = state
         .tunnels()
         .claim_view(&id, &p.name, Instant::now())
         .map_err(refused)?;
+    // A grant of one kind is not for the other's route; it is spent either way.
+    if matches!(claimed.kind, Kind::Attach) != attach {
+        state.tunnels().remove(&id);
+        return Err(refused(Refused::Unknown));
+    }
     let ws = ws.max_message_size(FRAME_LIMIT).max_frame_size(FRAME_LIMIT);
-    Ok(ws.on_upgrade(move |socket| view_side(state, id, claimed, socket)))
+    Ok(ws.on_upgrade(move |socket| pair(state, id, claimed, socket)))
 }
 
-async fn view_side(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebSocket) {
+/// The view half is connected: queue the command to the machine, wait for its half, splice
+/// the two, and log the open and the close (never what went through).
+async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebSocket) {
     let Claimed {
         machine,
-        port,
-        any_port,
+        view,
+        kind,
         agent,
     } = claimed;
+    // What differs between the kinds: the command, the log label and the splice's timing.
+    let (command, label, port, ping, dead) = match kind {
+        Kind::Port { port, any_port } => (
+            Command::OpenTunnel {
+                id: id.clone(),
+                port,
+                any_port,
+            },
+            "tunnel",
+            Some(port),
+            PING,
+            DEAD_AFTER,
+        ),
+        Kind::Attach => (
+            Command::OpenAttach { id: id.clone() },
+            "attach",
+            None,
+            ATTACH_PING,
+            ATTACH_DEAD_AFTER,
+        ),
+    };
     let mut cleanup = Cleanup {
         state: state.clone(),
         id: id.clone(),
         command: None,
-    };
-    let command = Command::OpenTunnel {
-        id: id.clone(),
-        port,
-        any_port,
     };
     let queued = state.registry().enqueue(&machine, command, Instant::now());
     let result = match queued {
@@ -342,16 +508,16 @@ async fn view_side(state: Arc<FleetState>, id: String, claimed: Claimed, socket:
             return;
         }
     };
-    let agent = match await_agent(agent, result, PAIR_WITHIN).await {
+    let agent = match await_agent(agent, result, PAIR_WITHIN, kind.refused()).await {
         Ok(a) => a,
         Err(reason) => {
-            tracing::info!(%machine, port, reason = %reason, "tunnel not opened");
+            tracing::info!(%view, %machine, port, reason = %reason, "{label} not opened");
             close_with(socket, axum::extract::ws::close_code::ERROR, &reason).await;
             return;
         }
     };
-    tracing::info!(%machine, port, "tunnel open");
-    let stats = splice(socket, agent, PING, DEAD_AFTER).await;
+    tracing::info!(%view, %machine, port, "{label} open");
+    let stats = splice(socket, agent, ping, dead).await;
     let end = match stats.end {
         End::AClosed(_) => "view closed",
         End::BClosed(_) => "machine closed",
@@ -359,14 +525,25 @@ async fn view_side(state: Arc<FleetState>, id: String, claimed: Claimed, socket:
         End::BDead => "machine stopped answering",
     };
     tracing::info!(
+        %view,
         %machine,
         port,
         up = stats.a_to_b,
         down = stats.b_to_a,
         end,
-        "tunnel closed"
+        "{label} closed"
     );
     drop(cleanup);
+}
+
+/// `GET /fleet/v1/attach/{id}/agent` (the named machine's token, websocket).
+pub async fn attach_agent(
+    state: State<Arc<FleetState>>,
+    headers: HeaderMap,
+    id: Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    agent(state, headers, id, ws).await
 }
 
 /// `GET /fleet/v1/tunnels/{id}/agent` (the named machine's token, websocket).
@@ -389,6 +566,11 @@ pub async fn agent(
 mod tests {
     use super::*;
 
+    const PORT: Kind = Kind::Port {
+        port: 5173,
+        any_port: false,
+    };
+
     #[test]
     fn ids_are_random_128_bit_hex() {
         let (a, b) = (new_id(), new_id());
@@ -398,10 +580,22 @@ mod tests {
     }
 
     #[test]
+    fn only_joined_pairs_count_as_open() {
+        let t0 = Instant::now();
+        let mut t = Tunnels::default();
+        let id = t.grant("phone", "laptop", PORT, t0).unwrap();
+        assert_eq!(t.open_count(), 0);
+        let _c = t.claim_view(&id, "phone", t0).unwrap();
+        assert_eq!((t.len(), t.open_count()), (1, 0));
+        let _tx = t.claim_agent(&id, "laptop").unwrap();
+        assert_eq!(t.open_count(), 1);
+    }
+
+    #[test]
     fn unknown_or_used_id_is_refused() {
         let t0 = Instant::now();
         let mut t = Tunnels::default();
-        let id = t.grant("phone", "laptop", 5173, false, t0).unwrap();
+        let id = t.grant("phone", "laptop", PORT, t0).unwrap();
         assert_eq!(
             t.claim_view("nope", "phone", t0).unwrap_err(),
             Refused::Unknown
@@ -413,10 +607,8 @@ mod tests {
         );
         assert_eq!(t.claim_agent(&id, "laptop").unwrap_err(), Refused::Unknown);
         let c = t.claim_view(&id, "phone", t0).unwrap();
-        assert_eq!(
-            (c.machine.as_str(), c.port, c.any_port),
-            ("laptop", 5173, false)
-        );
+        assert_eq!(c.machine, "laptop");
+        assert_eq!(c.kind, PORT);
         // Single use.
         assert_eq!(
             t.claim_view(&id, "phone", t0).unwrap_err(),
@@ -433,7 +625,7 @@ mod tests {
     fn an_unused_grant_expires_after_30s() {
         let t0 = Instant::now();
         let mut t = Tunnels::default();
-        let id = t.grant("phone", "laptop", 5173, false, t0).unwrap();
+        let id = t.grant("phone", "laptop", PORT, t0).unwrap();
         let late = t0 + PAIR_WITHIN + Duration::from_secs(1);
         assert_eq!(
             t.claim_view(&id, "phone", late).unwrap_err(),
@@ -447,23 +639,62 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Tunnels::default();
         for _ in 0..PER_VIEW {
-            t.grant("phone", "laptop", 5173, false, t0).unwrap();
+            t.grant("phone", "laptop", PORT, t0).unwrap();
         }
         assert_eq!(
-            t.grant("phone", "laptop", 5173, false, t0).unwrap_err(),
+            t.grant("phone", "laptop", PORT, t0).unwrap_err(),
             Limit::View
         );
         for _ in PER_VIEW..PER_MACHINE {
-            t.grant("tablet", "laptop", 5173, false, t0).unwrap();
+            t.grant("tablet", "laptop", PORT, t0).unwrap();
         }
         assert_eq!(
-            t.grant("other", "laptop", 5173, false, t0).unwrap_err(),
+            t.grant("other", "laptop", PORT, t0).unwrap_err(),
             Limit::Machine
         );
-        assert!(t.grant("other", "mini", 5173, false, t0).is_ok());
+        assert!(t.grant("other", "mini", PORT, t0).is_ok());
         // Expired grants free their places.
         let late = t0 + PAIR_WITHIN;
-        assert!(t.grant("phone", "laptop", 5173, false, late).is_ok());
+        assert!(t.grant("phone", "laptop", PORT, late).is_ok());
+    }
+
+    #[test]
+    fn attach_limits_are_separate_from_port_tunnels() {
+        let t0 = Instant::now();
+        let mut t = Tunnels::default();
+        for _ in 0..PER_VIEW {
+            t.grant("phone", "laptop", PORT, t0).unwrap();
+        }
+        assert_eq!(t.grant("phone", "laptop", PORT, t0), Err(Limit::View));
+        // Port tunnels at their limit don't starve attach.
+        for _ in 0..ATTACH_PER_VIEW {
+            t.grant("phone", "laptop", Kind::Attach, t0).unwrap();
+        }
+        assert_eq!(
+            t.grant("phone", "laptop", Kind::Attach, t0),
+            Err(Limit::View)
+        );
+        // Attach streams count per machine among attach streams only: 16 are the phone's, so 16
+        // more from other views fill laptop.
+        for _ in 0..ATTACH_PER_VIEW {
+            t.grant("tablet", "laptop", Kind::Attach, t0).unwrap();
+        }
+        assert_eq!(
+            t.grant("other", "laptop", Kind::Attach, t0),
+            Err(Limit::Machine)
+        );
+        assert!(t.grant("other", "mini", Kind::Attach, t0).is_ok());
+        assert_eq!(ATTACH_PER_MACHINE, 2 * ATTACH_PER_VIEW);
+    }
+
+    #[test]
+    fn claim_reports_kind() {
+        let t0 = Instant::now();
+        let mut t = Tunnels::default();
+        let id = t.grant("phone", "laptop", Kind::Attach, t0).unwrap();
+        let c = t.claim_view(&id, "phone", t0).unwrap();
+        assert_eq!(c.kind, Kind::Attach);
+        assert_eq!((c.machine.as_str(), c.view.as_str()), ("laptop", "phone"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -471,7 +702,7 @@ mod tests {
         let (_agent_tx, agent_rx) = oneshot::channel::<WebSocket>();
         let (_result_tx, result_rx) = oneshot::channel::<CommandResult>();
         let t0 = tokio::time::Instant::now();
-        let err = await_agent(agent_rx, result_rx, PAIR_WITHIN)
+        let err = await_agent(agent_rx, result_rx, PAIR_WITHIN, PORT.refused())
             .await
             .unwrap_err();
         assert_eq!(err, NO_ANSWER);
@@ -487,7 +718,7 @@ mod tests {
             .unwrap();
         let t0 = tokio::time::Instant::now();
         assert_eq!(
-            await_agent(agent_rx, result_rx, PAIR_WITHIN)
+            await_agent(agent_rx, result_rx, PAIR_WITHIN, PORT.refused())
                 .await
                 .unwrap_err(),
             NO_ANSWER
@@ -504,11 +735,34 @@ mod tests {
             .unwrap();
         let t0 = tokio::time::Instant::now();
         assert_eq!(
-            await_agent(agent_rx, result_rx, PAIR_WITHIN)
+            await_agent(agent_rx, result_rx, PAIR_WITHIN, PORT.refused())
                 .await
                 .unwrap_err(),
             "nothing is listening on 5173 on laptop"
         );
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_without_a_reason_is_said_for_its_kind() {
+        for (kind, said) in [
+            (PORT, "the machine refused the tunnel"),
+            (Kind::Attach, "the machine refused to open the session"),
+        ] {
+            let (_agent_tx, agent_rx) = oneshot::channel::<WebSocket>();
+            let (result_tx, result_rx) = oneshot::channel::<CommandResult>();
+            result_tx
+                .send(CommandResult {
+                    ok: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                await_agent(agent_rx, result_rx, PAIR_WITHIN, kind.refused())
+                    .await
+                    .unwrap_err(),
+                said
+            );
+        }
     }
 }

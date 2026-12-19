@@ -63,6 +63,9 @@ pub mod capability {
     pub const PEERS_INBOUND: &str = "peers_inbound";
     /// Starts sessions on request of a peer on another machine.
     pub const PEERS_STARTS: &str = "peers_starts";
+    /// Opens `claude attach` for a session in a PTY and relays it to a view through the server
+    /// ([`super::Command::OpenAttach`]).
+    pub const ATTACH: &str = "attach";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -92,6 +95,14 @@ pub struct TunnelRequest {
 pub struct TunnelGrant {
     pub id: String,
     pub expires_in: u64,
+}
+
+/// `POST /fleet/v1/attach`: a view asks for one attach stream (a terminal into a session) to
+/// `machine`. The answer is a [`TunnelGrant`]: connect `/fleet/v1/attach/{id}/view` within
+/// `expires_in` seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttachRequest {
+    pub machine: String,
 }
 
 /// The largest file a view may upload to a session's machine.
@@ -205,6 +216,45 @@ impl MachineRole {
             MachineRole::Heavy => "heavy",
             MachineRole::Light => "light",
         }
+    }
+}
+
+/// Where a machine sits relative to the person using it: `local` is the one they work at (a
+/// laptop), `remote` one they reach over the network (a mini). An older agent, a machine that
+/// never set it, or an unknown value is `remote`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineLocation {
+    Local,
+    #[default]
+    #[serde(other)]
+    Remote,
+}
+
+impl MachineLocation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MachineLocation::Local => "local",
+            MachineLocation::Remote => "remote",
+        }
+    }
+}
+
+/// The location a report stands for: unset is `remote`.
+pub fn effective_location(r: &MachineReport) -> MachineLocation {
+    resolve_location(r.location)
+}
+
+/// The one rule for an untagged machine, for reports and for the rows a view shows: unset is
+/// `remote`.
+fn resolve_location(location: Option<MachineLocation>) -> MachineLocation {
+    location.unwrap_or_default()
+}
+
+impl MachineInfo {
+    /// The location this machine stands for: unset is `remote` (as [`effective_location`]).
+    pub fn effective_location(&self) -> MachineLocation {
+        resolve_location(self.location)
     }
 }
 
@@ -537,6 +587,10 @@ pub struct MachineReport {
     /// `heavy` (the default) or `light` (a laptop). `None` from older agents: heavy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<MachineRole>,
+    /// `local` (the machine the owner works at) or `remote`. `None` from older agents and
+    /// machines that never set it: remote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<MachineLocation>,
     /// Project weight units the machine carries before it counts as full (a heavy project is
     /// 3, a medium one 2, a light one 1). `None` from older agents: `max_sessions` is used.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -643,6 +697,8 @@ pub mod placement_rule {
     pub const ALL_BUSY: &str = "all_busy";
     /// Every machine was short of memory: the least bad one.
     pub const ALL_UNDER_PRESSURE: &str = "all_under_pressure";
+    /// The least loaded machine at the location asked for (`@remote` / `@local`).
+    pub const LOCATION: &str = "location";
 }
 
 /// Server view of a session: the machine currently holding it plus its info.
@@ -680,6 +736,9 @@ pub struct MachineInfo {
     /// [`MachineReport::role`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<MachineRole>,
+    /// [`MachineReport::location`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<MachineLocation>,
     /// [`MachineReport::capacity`], else its `max_sessions` (older agents).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<u32>,
@@ -722,6 +781,9 @@ pub mod server_capability {
     pub const CONFIG_SYNC: &str = "config_sync";
     /// Brokers MCP servers' sign-ins (`/fleet/v1/mcp/{profile}/{name}`, `/fleet/v1/mcp-broker`).
     pub const MCP_BROKER: &str = "mcp_broker";
+    /// Relays attach streams (`/fleet/v1/attach`): a view opens a session on a machine
+    /// reporting `attach` through the server only when the server lists this too.
+    pub const ATTACH: &str = "attach";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -1124,6 +1186,60 @@ pub struct FleetUpdate {
     /// The newest Claude Code any online machine reports, to compare this machine's with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_code_newest: Option<String>,
+    /// When an admin last ran `pooltime fleet update` (unix ms), sent for 30 minutes after it:
+    /// update now, without waiting for session turns, and retry soon. Older agents ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudge_ms: Option<u64>,
+}
+
+/// The fleet server's own update, for `pooltime fleet update` (`GET`/`POST /fleet/v1/update`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerUpdate {
+    /// This server process's version.
+    pub running: String,
+    /// The binary installed on its host now, when it can tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+    /// Where the host goes: the pin, else the newest release. `None`: GitHub couldn't be asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// What machines' agents are told to run (`FleetUpdate.version`; `None` under `latest`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_target: Option<String>,
+    pub policy: TargetPolicy,
+    /// The host's last self-update (`self-update.json`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<SelfUpdateAttempt>,
+    /// The nudge agents are being sent, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nudge_ms: Option<u64>,
+    /// A `POST`'s outcome: `current`, `updating`, `restarting`, `blocked` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Why, for `blocked` and `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One self-update of the server's host, as `self-update.json` keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfUpdateAttempt {
+    pub at_ms: u64,
+    pub from: String,
+    pub to: String,
+    /// `updated`, or why not.
+    pub result: String,
+    pub ok: bool,
+}
+
+/// `POST /fleet/v1/update`'s body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateRequest {
+    /// Say what would happen; start nothing, nudge nobody.
+    pub check: bool,
 }
 
 /// Where a machine's pooltime updates stand ([`MachineReport::update`]).
@@ -1389,6 +1505,11 @@ pub enum Command {
         #[serde(default)]
         any_port: bool,
     },
+    /// Dial `/fleet/v1/attach/{id}/agent` and relay a terminal to a view: wait for its `start`
+    /// frame, then run `claude attach` for the session it names in a PTY.
+    OpenAttach {
+        id: String,
+    },
     /// Fetch the upload `upload_id` (`GET /fleet/v1/uploads/{id}/content`) into the session's
     /// folder, under `.pooltime-uploads/`, checking `size` and `sha256`; answer the path
     /// relative to that folder in the result's `path`.
@@ -1455,6 +1576,7 @@ impl Command {
             Command::Rewind { .. } | Command::RewindPoints { .. } => Some(capability::REWIND),
             Command::Judge { .. } | Command::Compare { .. } => Some(capability::JUDGE),
             Command::OpenTunnel { .. } => Some(capability::TUNNEL),
+            Command::OpenAttach { .. } => Some(capability::ATTACH),
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
             Command::Peers { .. } | Command::PeerDeliver { .. } => Some(capability::PEERS),
             Command::Unsupported => None,
@@ -1790,6 +1912,34 @@ mod tests {
     }
 
     #[test]
+    fn location_parses_unknown_as_remote() {
+        let loc = |s: &str| serde_json::from_str::<MachineLocation>(s).unwrap();
+        assert_eq!(loc(r#""local""#), MachineLocation::Local);
+        assert_eq!(loc(r#""remote""#), MachineLocation::Remote);
+        assert_eq!(loc(r#""moon""#), MachineLocation::Remote);
+        assert_eq!(MachineLocation::default(), MachineLocation::Remote);
+        assert_eq!(MachineLocation::Local.as_str(), "local");
+        assert_eq!(MachineLocation::Remote.as_str(), "remote");
+    }
+
+    #[test]
+    fn report_without_location_is_remote() {
+        let r: MachineReport = serde_json::from_value(serde_json::json!({"machine": "m"})).unwrap();
+        assert_eq!(r.location, None);
+        assert_eq!(effective_location(&r), MachineLocation::Remote);
+        let r: MachineReport =
+            serde_json::from_value(serde_json::json!({"machine": "m", "location": "local"}))
+                .unwrap();
+        assert_eq!(effective_location(&r), MachineLocation::Local);
+        let none = serde_json::to_value(&MachineReport {
+            machine: "m".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(none.get("location").is_none());
+    }
+
+    #[test]
     fn report_round_trips() {
         let report = MachineReport {
             update: None,
@@ -1805,6 +1955,7 @@ mod tests {
             capabilities: vec!["dispatch".into(), "stop".into()],
             profiles: vec![],
             role: Some(MachineRole::Light),
+            location: Some(MachineLocation::Local),
             capacity: Some(5),
             repos: vec![Repo {
                 name: "app".into(),
@@ -2400,6 +2551,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn open_attach_round_trips_and_needs_attach_capability() {
+        assert_eq!(capability::ATTACH, "attach");
+        let cmd = Command::OpenAttach { id: "a1".into() };
+        assert_eq!(cmd.capability(), Some("attach"));
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(v, json!({"kind": "open_attach", "id": "a1"}));
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        let req: AttachRequest = serde_json::from_value(json!({"machine": "mini-1"})).unwrap();
+        assert_eq!(req.machine, "mini-1");
     }
 
     #[test]

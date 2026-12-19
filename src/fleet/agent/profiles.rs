@@ -251,6 +251,48 @@ impl ProfileSet {
             .ok_or_else(|| anyhow!("unknown session {session_id}"))
     }
 
+    /// A session to attach to and its profile: from the last good listings, else one fresh
+    /// listing. Refused when unknown, listed by two profiles, or its job id is not one that can
+    /// go in an argv.
+    pub async fn session(&self, session_id: &str) -> anyhow::Result<(SessionInfo, ProfileCli)> {
+        let found = match self.last_listed(session_id)? {
+            Some(found) => Some(found),
+            None => {
+                self.list().await;
+                self.last_listed(session_id)?
+            }
+        };
+        let (info, p) = found.ok_or_else(|| anyhow!("unknown session {session_id}"))?;
+        if !crate::fleet::claude::jobfiles::valid_job_id(&info.job_id) {
+            bail!("session {session_id} has no job id that can be attached to");
+        }
+        Ok((info, p.clone()))
+    }
+
+    /// `session_id`'s row and profile in the last good listings, refusing one listed by two
+    /// profiles (now or in the route table, as [`Self::route`] does).
+    fn last_listed(&self, session_id: &str) -> anyhow::Result<Option<(SessionInfo, &ProfileCli)>> {
+        let dup = || {
+            anyhow!(
+                "session {session_id} is listed by more than one profile; refusing to act on it"
+            )
+        };
+        if locked(&self.table).dups.contains(session_id) {
+            return Err(dup());
+        }
+        let last = locked(&self.last_good);
+        let mut hits = self.profiles.iter().filter_map(|p| {
+            let (_, rows) = last.get(&p.id)?;
+            let row = rows.iter().find(|s| s.session_id == session_id)?;
+            Some((row.clone(), p))
+        });
+        let first = hits.next();
+        if hits.next().is_some() {
+            return Err(dup());
+        }
+        Ok(first)
+    }
+
     /// Make the routes of listing `generation` the table, unless a newer listing's already
     /// is. Whether it did.
     fn install(

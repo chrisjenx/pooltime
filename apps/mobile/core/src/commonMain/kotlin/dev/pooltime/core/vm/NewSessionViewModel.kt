@@ -19,6 +19,8 @@ import dev.pooltime.core.drafts.removeOwnLine
 import dev.pooltime.core.sessions.NewSessionRequest
 import dev.pooltime.core.sessions.RepoChoice
 import dev.pooltime.core.sessions.Targets
+import dev.pooltime.core.sessions.locationChoices
+import dev.pooltime.core.sessions.locationTarget
 import dev.pooltime.core.sessions.repoChoices
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -48,12 +50,14 @@ data class NewSessionUi(
     /** A repo picked in the list (`project` or name); `@repo` in the prompt wins over it. */
     val repo: String? = null,
     val subdir: String = "",
-    /** null = let the server place it. */
+    /** A machine's name, `@remote` / `@local` for any machine there, or null to let the server place it. */
     val machine: String? = null,
     val name: String = "",
     val images: List<PastedImage> = emptyList(),
     val repos: List<RepoChoice> = emptyList(),
     val machines: List<MachineChoice> = emptyList(),
+    /** `@remote` / `@local`, offered while the online machines are at both locations. */
+    val locations: List<String> = emptyList(),
     /** A profile picked in the form; null follows the list's filter. */
     val pickedProfile: String? = null,
     /** The profiles the session can start in; the picker shows when there are two or more. */
@@ -95,6 +99,7 @@ class NewSessionViewModel(
         l.copy(
             repos = snap?.let { repoChoices(it, l.machine) }.orEmpty(),
             machines = snap?.machines?.map { MachineChoice(it.name, it.online, Capability.DISPATCH in it.capabilities) }.orEmpty(),
+            locations = snap?.let(::locationChoices)?.map(::locationTarget).orEmpty(),
             profiles = options,
             // Nothing named: the agent starts it in its default.
             profile = target?.profile ?: options.firstOrNull { it.default }?.id ?: options.firstOrNull()?.id,
