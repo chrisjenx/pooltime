@@ -425,6 +425,19 @@ mod tests {
     }
 
     #[test]
+    fn agent_set_peers_takes_on_or_off() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());
+        for (word, want) in [("on", true), ("off", false)] {
+            let cli = parse(&["agent", "set", "--peers", word]).unwrap();
+            let Some(Command::Agent(agent::AgentCmd::Set { peers, .. })) = cli.command else {
+                panic!("not agent set");
+            };
+            assert_eq!(peers, Some(want));
+        }
+        assert!(parse(&["agent", "set", "--peers", "maybe"]).is_err());
+    }
+
+    #[test]
     fn config_sync_flags_parse_on_their_own() {
         let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());
         assert!(parse(&["agent", "share", "--confirm-deletes"]).is_ok());

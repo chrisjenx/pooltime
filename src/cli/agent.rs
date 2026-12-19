@@ -125,6 +125,11 @@ pub enum AgentCmd {
         /// (`off`): see `pooltime agent doctor` for where it stands.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         auto_update: Option<bool>,
+        /// List the sessions on the other machines as local peers here, so `SendMessage`
+        /// reaches them (`on`, the default; macOS only), or not (`off`). See `[peers]` in
+        /// docs/fleet.md.
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        peers: Option<bool>,
     },
     /// MCP servers the fleet server signs in to once for every machine (`pooltime server mcp`):
     /// sign one in again from here, list them, or choose whether this machine uses them
@@ -1176,10 +1181,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             capacity,
             trust,
             auto_update,
+            peers,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
             if let Some(on) = auto_update {
                 cfg.auto_update = on;
+            }
+            if let Some(on) = peers {
+                cfg.peers.enabled = on;
             }
             let new_repos: Vec<String> = repos.iter().map(|(n, _)| n.clone()).collect();
             let placing = role.is_some() || capacity.is_some();
@@ -1258,6 +1267,16 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                         "auto-update on: the agent keeps pooltime on the fleet server's version (restart the agent to apply)"
                     } else {
                         "auto-update off: update pooltime yourself with `pooltime update` (restart the agent to apply)"
+                    }
+                );
+            }
+            if let Some(on) = peers {
+                println!(
+                    "{}",
+                    if on {
+                        "peers on: other machines' sessions are listed here as peers (restart the agent to apply)"
+                    } else {
+                        "peers off: no stand-ins for other machines' sessions (restart the agent to apply)"
                     }
                 );
             }

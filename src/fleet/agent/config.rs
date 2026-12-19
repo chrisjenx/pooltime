@@ -94,6 +94,9 @@ pub struct AgentConfig {
     /// `[mcp_broker]`: whether the fleet server's brokered MCP servers are used here.
     #[serde(default, skip_serializing_if = "super::mcp::BrokerConfig::is_default")]
     pub mcp_broker: super::mcp::BrokerConfig,
+    /// `[peers]`: sessions on other machines listed as local peers (macOS only).
+    #[serde(default, skip_serializing_if = "PeersConfig::is_default")]
+    pub peers: PeersConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -187,6 +190,42 @@ impl Default for TunnelConfig {
 impl TunnelConfig {
     fn is_default(&self) -> bool {
         *self == TunnelConfig::default()
+    }
+}
+
+/// `[peers]`: other machines' sessions as local peers (`docs/fleet.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeersConfig {
+    /// Publish stand-ins for other machines' sessions (macOS only).
+    pub enabled: bool,
+    /// Profile ids peered; empty = every served profile.
+    pub profiles: Vec<String>,
+    /// Others may start sessions here through `fleet_start`.
+    pub accept_starts: bool,
+    /// Sessions on other machines may message sessions here.
+    pub inbound: bool,
+}
+
+impl Default for PeersConfig {
+    fn default() -> Self {
+        PeersConfig {
+            enabled: true,
+            profiles: Vec::new(),
+            accept_starts: true,
+            inbound: true,
+        }
+    }
+}
+
+impl PeersConfig {
+    pub fn is_default(&self) -> bool {
+        *self == PeersConfig::default()
+    }
+
+    /// Whether profile `id` is peered (by the `profiles` filter only).
+    pub fn wants_profile(&self, id: &str) -> bool {
+        self.profiles.is_empty() || self.profiles.iter().any(|p| p == id)
     }
 }
 
@@ -297,6 +336,7 @@ impl AgentConfig {
             tunnel: TunnelConfig::default(),
             colors: BTreeMap::new(),
             mcp_broker: Default::default(),
+            peers: PeersConfig::default(),
             report_every: default_report_every(),
         }
     }
@@ -634,6 +674,30 @@ mod tests {
         std::fs::write(&path, format!("{text}\n[tunnel]\nany_port = true\n")).unwrap();
         let t = AgentConfig::load(dir.path()).unwrap().tunnel;
         assert!(t.enabled && t.any_port);
+    }
+
+    #[test]
+    fn peers_config_defaults_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        let p = &c.peers;
+        assert!(p.enabled && p.accept_starts && p.inbound && p.profiles.is_empty());
+        assert!(p.wants_profile("claude-personal"));
+        c.save(dir.path()).unwrap();
+        let path = AgentConfig::path(dir.path());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("peers"), "{text}");
+        std::fs::write(
+            &path,
+            format!("{text}\n[peers]\nprofiles = [\"claude-personal\"]\ninbound = false\n"),
+        )
+        .unwrap();
+        let loaded = AgentConfig::load(dir.path()).unwrap();
+        let p = &loaded.peers;
+        assert!(p.enabled && p.accept_starts && !p.inbound);
+        assert!(p.wants_profile("claude-personal") && !p.wants_profile("claude-work"));
+        loaded.save(dir.path()).unwrap();
+        assert_eq!(AgentConfig::load(dir.path()).unwrap().peers, loaded.peers);
     }
 
     #[test]

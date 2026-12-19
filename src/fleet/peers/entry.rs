@@ -237,7 +237,8 @@ fn is_cc_socks_dir(name: &str) -> bool {
     }
 }
 
-fn socket_under_cc_socks(socket: &Path) -> bool {
+/// Whether `socket` is directly in a `cc-socks` or `cc-socks-<n>` dir.
+pub fn socket_under_cc_socks(socket: &Path) -> bool {
     socket
         .parent()
         .and_then(|p| p.file_name())
@@ -256,6 +257,25 @@ pub fn read_live(
     dir: &Path,
     skip_pids: &HashSet<u32>,
     proc_start_of: &dyn Fn(u32) -> Option<String>,
+) -> Vec<LiveEntry> {
+    read_entries(dir, skip_pids, proc_start_of, true)
+}
+
+/// [`read_live`] keeping entries whose socket is outside a `cc-socks` dir (the version gate
+/// refuses a profile that has any).
+pub fn read_live_any_socket(
+    dir: &Path,
+    skip_pids: &HashSet<u32>,
+    proc_start_of: &dyn Fn(u32) -> Option<String>,
+) -> Vec<LiveEntry> {
+    read_entries(dir, skip_pids, proc_start_of, false)
+}
+
+fn read_entries(
+    dir: &Path,
+    skip_pids: &HashSet<u32>,
+    proc_start_of: &dyn Fn(u32) -> Option<String>,
+    cc_socks_only: bool,
 ) -> Vec<LiveEntry> {
     let mut out = Vec::new();
     for (pid, path) in entry_files(dir) {
@@ -286,7 +306,7 @@ pub fn read_live(
         let Some(socket) = str_field(&v, "messagingSocketPath").map(PathBuf::from) else {
             continue;
         };
-        if !socket_under_cc_socks(&socket) {
+        if cc_socks_only && !socket_under_cc_socks(&socket) {
             continue;
         }
         let Some(session_id) = str_field(&v, "sessionId").filter(|s| !s.is_empty()) else {

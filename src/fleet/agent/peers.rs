@@ -22,7 +22,8 @@ use tokio::time::Instant;
 
 use crate::fleet::peers::entry::LiveEntry;
 use crate::fleet::peers::entry::{
-    marked_entries, proc_start, read_live, remove_files, template_from, EntryTemplate,
+    marked_entries, proc_start, read_live, read_live_any_socket, remove_files,
+    socket_under_cc_socks, template_from, EntryTemplate, MIN_CLAUDE_VERSION, PEER_PROTOCOL,
 };
 use crate::fleet::peers::line;
 use crate::fleet::peers::standin::{sock_dir_or, FromChild, ToChild, FALLBACK_SOCK_DIR};
@@ -563,6 +564,48 @@ fn local_proc_start(pid: u32) -> Option<String> {
     proc_start(pid).ok()
 }
 
+/// The stand-ins a running agent recorded in its `peers.json` that are still alive (for
+/// `agent doctor`, from another process).
+pub fn running_standins(state_file: &Path) -> HashSet<u32> {
+    read_state(state_file)
+        .into_iter()
+        .filter(|&p| signallable(p) && command_of(p).as_deref().is_some_and(is_peer_command))
+        .collect()
+}
+
+/// The live real entries of a sessions dir as the version gate sees them (any socket dir),
+/// leaving out `standins` (for `agent doctor`).
+pub fn gate_entries(sessions_dir: &Path, standins: &HashSet<u32>) -> Vec<LiveEntry> {
+    read_live_any_socket(sessions_dir, standins, &local_proc_start)
+}
+
+/// Whether a profile may have peers: its Claude Code is at least 2.1.353 and every live real
+/// entry (if any) speaks `peerProtocol` 1 with its socket in a `cc-socks` dir. Err says why not.
+pub fn peers_gate(profile_cc_version: Option<&str>, live: &[LiveEntry]) -> Result<(), String> {
+    use crate::version::Version;
+    let Some(v) = profile_cc_version else {
+        return Err("Claude Code's version is unknown".into());
+    };
+    let (Some(have), Some(min)) = (Version::parse(v), Version::parse(MIN_CLAUDE_VERSION)) else {
+        return Err(format!("Claude Code version {v} is not understood"));
+    };
+    if have < min {
+        return Err(format!(
+            "Claude Code {v} is older than {MIN_CLAUDE_VERSION}"
+        ));
+    }
+    if let Some(l) = live.iter().find(|l| l.peer_protocol != Some(PEER_PROTOCOL)) {
+        return Err(match l.peer_protocol {
+            Some(p) => format!("a live session speaks peer protocol {p}, not {PEER_PROTOCOL}"),
+            None => "a live session has no peer protocol".into(),
+        });
+    }
+    if live.iter().any(|l| !socket_under_cc_socks(&l.socket)) {
+        return Err("a live session's socket is not in a cc-socks dir".into());
+    }
+    Ok(())
+}
+
 /// Keeps the stand-in children in step with the server's `Peers` snapshots. All state is behind
 /// internal locks: share it as `Arc<PeerManager>`.
 ///
@@ -588,6 +631,9 @@ pub struct PeerManager {
     /// fair).
     targets: StdMutex<HashMap<(String, String), TargetLock>>,
     report_wanted: Arc<Notify>,
+    /// Profiles that passed the version gate last ([`PeerManager::refresh_gate`]); None (all)
+    /// until it first runs.
+    active: StdMutex<Option<HashSet<String>>>,
 }
 
 impl PeerManager {
@@ -614,6 +660,7 @@ impl PeerManager {
             seen: StdMutex::new(Seen::default()),
             targets: StdMutex::new(HashMap::new()),
             report_wanted: Arc::new(Notify::new()),
+            active: StdMutex::new(None),
         }
     }
 
@@ -622,6 +669,99 @@ impl PeerManager {
     pub fn with_fallback_sock_dir(mut self, dir: PathBuf) -> Self {
         self.fallback_sock_dir = dir;
         self
+    }
+
+    /// Every profile it was made with (gated off or not).
+    pub fn profiles(&self) -> &[PeerProfile] {
+        &self.profiles
+    }
+
+    fn is_active(&self, id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|a| a.contains(id))
+    }
+
+    /// The profiles that passed the gate last (all of them before it first runs).
+    fn active_profiles(&self) -> Vec<&PeerProfile> {
+        self.profiles
+            .iter()
+            .filter(|p| self.is_active(&p.id))
+            .collect()
+    }
+
+    /// Whether any profile passed the gate last.
+    pub fn any_active(&self) -> bool {
+        !self.active_profiles().is_empty()
+    }
+
+    /// Run [`peers_gate`] for each profile with its Claude Code version (`versions` by profile
+    /// id; a missing one is unknown) and its live real entries, and keep only the passing
+    /// profiles on: a gated-off profile's stand-ins stop at the next apply or tick, it exports
+    /// nothing and takes no messages. Runs `ps`: call it off the async threads.
+    pub fn refresh_gate(
+        &self,
+        versions: &HashMap<String, Option<String>>,
+    ) -> Vec<(String, Result<(), String>)> {
+        self.gate(versions)
+            .into_iter()
+            .map(|(p, r, _)| (p.id.clone(), r))
+            .collect()
+    }
+
+    /// [`PeerManager::refresh_gate`], then the passing profiles' live sessions (what
+    /// [`PeerManager::export`] gives), reading each profile's entries once. None when no profile
+    /// passes. Runs `ps`: call it off the async threads.
+    pub fn gate_and_export(
+        &self,
+        versions: &HashMap<String, Option<String>>,
+    ) -> Option<Vec<PeerEntry>> {
+        let mut any = false;
+        let mut out = Vec::new();
+        for (p, r, live) in self.gate(versions) {
+            if r.is_ok() {
+                any = true;
+                // Passing means every socket is in a cc-socks dir: `live` is what `read_live`
+                // would give.
+                out.extend(live.into_iter().map(|l| peer_entry(&p.id, l)));
+            }
+        }
+        any.then_some(out)
+    }
+
+    fn gate(
+        &self,
+        versions: &HashMap<String, Option<String>>,
+    ) -> Vec<(&PeerProfile, Result<(), String>, Vec<LiveEntry>)> {
+        let skip = self.standin_pids();
+        let results: Vec<(&PeerProfile, Result<(), String>, Vec<LiveEntry>)> = self
+            .profiles
+            .iter()
+            .map(|p| {
+                let live = read_live_any_socket(&p.sessions_dir, &skip, &local_proc_start);
+                let version = versions.get(&p.id).cloned().flatten();
+                (p, peers_gate(version.as_deref(), &live), live)
+            })
+            .collect();
+        let on: HashSet<String> = results
+            .iter()
+            .filter(|(_, r, _)| r.is_ok())
+            .map(|(p, _, _)| p.id.clone())
+            .collect();
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for (p, r, _) in &results {
+            let id = &p.id;
+            let was = active.as_ref().is_none_or(|a| a.contains(id));
+            match r {
+                Err(why) if was => tracing::info!("peers off for profile {id}: {why}"),
+                Ok(()) if !was => tracing::info!("peers on for profile {id}"),
+                _ => {}
+            }
+        }
+        *active = Some(on);
+        results
     }
 
     /// Before anything spawns: SIGTERM leftover `pooltime agent peer` processes (pids from the
@@ -776,7 +916,8 @@ impl PeerManager {
         let listed: HashSet<StandInKey> = peers.iter().map(key_of).collect();
         reg.failures.retain(|k, _| listed.contains(k));
         let standin_pids = reg.pids();
-        for profile in &self.profiles {
+        let active = self.active_profiles();
+        for &profile in &active {
             let live = read_live(&profile.sessions_dir, &standin_pids, &local_proc_start);
             let local: HashSet<&str> = live.iter().map(|l| l.session_id.as_str()).collect();
 
@@ -877,8 +1018,8 @@ impl PeerManager {
                 count += 1;
             }
         }
-        // Children of profiles no longer served (none today: profiles are fixed at start).
-        let served: HashSet<&str> = self.profiles.iter().map(|p| p.id.as_str()).collect();
+        // Children of profiles no longer served or gated off.
+        let served: HashSet<&str> = active.iter().map(|p| p.id.as_str()).collect();
         let stray: Vec<StandInKey> = reg
             .children
             .keys()
@@ -1027,23 +1168,28 @@ impl PeerManager {
     /// Live real entries per profile, minus stand-ins (for the report).
     pub fn export(&self) -> Vec<PeerEntry> {
         let skip = self.standin_pids();
-        self.profiles
-            .iter()
+        self.active_profiles()
+            .into_iter()
             .flat_map(|p| {
                 read_live(&p.sessions_dir, &skip, &local_proc_start)
                     .into_iter()
-                    .map(|l| PeerEntry {
-                        profile: p.id.clone(),
-                        session_id: l.session_id,
-                        job_id: l.job_id,
-                        name: l.name,
-                        status: l.status,
-                        kind: l.kind,
-                        cwd: l.cwd,
-                        started_at: l.started_at,
-                    })
+                    .map(|l| peer_entry(&p.id, l))
             })
             .collect()
+    }
+}
+
+/// A live entry as the report exports it (never its socket).
+fn peer_entry(profile: &str, l: LiveEntry) -> PeerEntry {
+    PeerEntry {
+        profile: profile.to_string(),
+        session_id: l.session_id,
+        job_id: l.job_id,
+        name: l.name,
+        status: l.status,
+        kind: l.kind,
+        cwd: l.cwd,
+        started_at: l.started_at,
     }
 }
 
@@ -1161,7 +1307,9 @@ fn failure_reason(e: &RelayError) -> String {
 
 impl PeerManager {
     fn profile(&self, id: &str) -> Option<&PeerProfile> {
-        self.profiles.iter().find(|p| p.id == id)
+        self.profiles
+            .iter()
+            .find(|p| p.id == id && self.is_active(&p.id))
     }
 
     async fn child_ref(&self, key: &StandInKey) -> Option<ChildRef> {
@@ -1814,6 +1962,89 @@ mod tests {
             "name": "local", "jobId": "j", "status": "busy",
         });
         std::fs::write(dir.join(format!("{pid}.json")), v.to_string()).unwrap();
+    }
+
+    fn gate_entry(socket: &str, protocol: Option<u64>) -> LiveEntry {
+        LiveEntry {
+            pid: 1,
+            session_id: "s".into(),
+            job_id: String::new(),
+            name: String::new(),
+            status: String::new(),
+            kind: String::new(),
+            cwd: String::new(),
+            started_at: None,
+            socket: PathBuf::from(socket),
+            peer_protocol: protocol,
+            version: None,
+            entrypoint: None,
+            pid_domain: None,
+        }
+    }
+
+    #[test]
+    fn gate_refuses_old_claude_and_other_protocols() {
+        let ok = gate_entry("/tmp/cc-socks/1.sock", Some(1));
+        assert!(peers_gate(Some("2.1.352"), &[]).is_err());
+        assert!(peers_gate(None, &[]).is_err());
+        assert!(peers_gate(Some("not a version"), &[]).is_err());
+        assert_eq!(peers_gate(Some("2.1.353"), &[]), Ok(()));
+        assert_eq!(peers_gate(Some("2.2.0"), std::slice::from_ref(&ok)), Ok(()));
+        let other = gate_entry("/tmp/cc-socks/2.sock", Some(2));
+        assert!(peers_gate(Some("2.1.353"), &[ok.clone(), other]).is_err());
+        let none = gate_entry("/tmp/cc-socks/3.sock", None);
+        assert!(peers_gate(Some("2.1.353"), &[none]).is_err());
+        let elsewhere = gate_entry("/var/run/x/4.sock", Some(1));
+        let err = peers_gate(Some("2.1.353"), &[ok, elsewhere]).unwrap_err();
+        assert!(err.contains("cc-socks"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_profile_failing_the_gate_spawns_and_exports_nothing() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default", "work"], fake.clone());
+        let versions = HashMap::from([
+            ("default".to_string(), Some("2.1.352".to_string())),
+            ("work".to_string(), Some("2.1.353".to_string())),
+        ]);
+        let gate = m.refresh_gate(&versions);
+        assert!(gate.iter().any(|(id, r)| id == "default" && r.is_err()));
+        assert!(gate.iter().any(|(id, r)| id == "work" && r.is_ok()));
+        assert!(m.any_active());
+        let peers = [
+            peer("default", "mini-1", "aaaa1111-0000", 10),
+            peer("work", "mini-2", "bbbb2222-0000", 20),
+        ];
+        m.apply("r1", &peers, Instant::now()).await.unwrap();
+        assert_eq!(fake.spawned(), 1);
+        assert_eq!(
+            m.standins().await,
+            vec![("work".into(), "mini-2".into(), "bbbb2222-0000".into())]
+        );
+        put_real_entry(
+            &tmp.0.join("default/sessions"),
+            &tmp,
+            std::process::id(),
+            "l-1",
+        );
+        assert!(m.export().is_empty(), "a gated-off profile exports nothing");
+        assert_eq!(m.gate_and_export(&versions), Some(vec![]));
+        let both = HashMap::from([
+            ("default".to_string(), Some("2.1.353".to_string())),
+            ("work".to_string(), Some("2.1.353".to_string())),
+        ]);
+        let exported = m.gate_and_export(&both).unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].session_id, "l-1");
+        assert_eq!(m.export(), exported);
+
+        // Both off: the running stand-in goes, and nothing is on.
+        let off = HashMap::from([("work".to_string(), None)]);
+        assert_eq!(m.gate_and_export(&off), None);
+        assert!(!m.any_active());
+        m.tick(Instant::now()).await;
+        assert!(m.standins().await.is_empty());
     }
 
     #[tokio::test]
