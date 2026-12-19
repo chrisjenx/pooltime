@@ -116,6 +116,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.koin.compose.viewmodel.koinViewModel
 
+/** SPIKE ONLY (model/effort mockups): a model pill per session; null shows none. */
+val LocalModelPillMock = androidx.compose.runtime.staticCompositionLocalOf<(FleetSession) -> String?> { { null } }
+
 @Composable
 fun SessionsScreen(
     selectedId: String? = null,
@@ -536,6 +539,7 @@ private fun SessionRow(
                             modifier = Modifier.weight(1f, fill = false),
                         )
                         if (profileTag != null) Pill(profileTag, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.testTag(PROFILE_TAG))
+                        LocalModelPillMock.current(s)?.let { Pill(it, MaterialTheme.colorScheme.tertiary) }
                         val prs = prsOf(s)
                         if (prs.size == 1) Pill("#${prs[0].number}", prColor(prs[0]))
                         if (prs.size > 1) Pill("${prs.size} PRs", prColor(prs[0]))
