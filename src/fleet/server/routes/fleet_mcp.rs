@@ -173,7 +173,7 @@ fn tools() -> Value {
                 "properties": {
                     "machine": { "type": "string", "description": "The machine that has the file (see fleet_machines)" },
                     "path": { "type": "string", "description": "The file's absolute path on that machine" },
-                    "to": { "type": "string", "description": "A folder of this session's (its working directory, or one inside its repo or worktree) to put the file in" },
+                    "to": { "type": "string", "description": "An absolute folder path on this machine to put the file in: this session's working directory, or a folder inside its repo or worktree" },
                 },
                 "required": ["machine", "path", "to"],
                 "additionalProperties": false,
@@ -665,7 +665,9 @@ async fn run_fetch(
         action_id: row.id.clone(),
         path: row.path.clone(),
     };
-    let file = match state.call(&row.target, fetch, wait).await {
+    // Hashing and uploading up to 25 MiB takes longer than a command's usual wait.
+    let fetch_wait = state.settings.action_fetch_wait;
+    let file = match state.call(&row.target, fetch, fetch_wait).await {
         Ok(r) if r.ok => match r.action_file {
             Some(f) => f,
             None => return fail(&row.target, "its agent sent no file".into()),
@@ -1697,7 +1699,9 @@ mod tests {
         };
         let r = status(state.clone(), laptop.clone(), id.clone()).await;
         assert_eq!(result_text(&r), t);
-        // Now both machines answer.
+        // Both machines answer, the target later than a command's usual 60 s wait: hashing and
+        // uploading the file may take that long.
+        tokio::time::sleep(Duration::from_secs(30)).await;
         let (task, _) = answer_fetch(&state, fetched_file());
         let mut done = None;
         for _ in 0..1000 {

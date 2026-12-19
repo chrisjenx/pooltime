@@ -41,19 +41,29 @@ pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result
             "not shared: {path} is a credentials or settings file"
         ));
     }
-    let real = given
-        .canonicalize()
-        .map_err(|_| format!("no such file: {path}"))?;
+    let roots = served_roots(cfg, home);
+    let Ok(real) = given.canonicalize() else {
+        // Saying "no such file" outside the served folders would tell whether a file exists
+        // there: only a path plainly in one (no `.` or `..`) is said to be missing.
+        let plain = given
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+        let in_root = plain
+            && (files::covered(&roots, &given, home)
+                || files::covered(&files::resolved(&roots), &given, home));
+        return Err(if in_root {
+            format!("no such file: {path}")
+        } else {
+            not_in_roots(path)
+        });
+    };
     if files::sensitive(&real) || hidden_private(&real, home) {
         return Err(format!(
             "not shared: {path} is a credentials or settings file"
         ));
     }
-    let roots = served_roots(cfg, home);
     if !files::covered(&files::resolved(&roots), &real, home) {
-        return Err(format!(
-            "not shared: {path} is not in a repo, repo root or [actions] fetch_roots folder on this machine"
-        ));
+        return Err(not_in_roots(path));
     }
     let meta = std::fs::metadata(&real).map_err(|_| format!("no such file: {path}"))?;
     if !meta.is_file() {
@@ -67,6 +77,12 @@ pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result
         ));
     }
     Ok(real)
+}
+
+fn not_in_roots(path: &str) -> String {
+    format!(
+        "not shared: {path} is not in a repo, repo root or [actions] fetch_roots folder on this machine"
+    )
 }
 
 /// The folders a fetch may read from: the repos and repo roots plus `[actions] fetch_roots`
@@ -276,6 +292,21 @@ mod tests {
             .into_owned();
         let err = fetch(&s, &p).unwrap_err();
         assert!(err.starts_with("no such file:"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_file_outside_the_roots_is_not_shared_like_one_that_exists() {
+        let s = setup();
+        write(&s.home.join("other/there.txt"), "x");
+        for name in [
+            "other/there.txt",
+            "other/gone.txt",
+            "git/app/../../other/gone.txt",
+        ] {
+            let p = s.home.join(name).to_string_lossy().into_owned();
+            let err = fetch(&s, &p).unwrap_err();
+            assert!(err.starts_with("not shared:"), "{name}: {err}");
+        }
     }
 
     #[test]

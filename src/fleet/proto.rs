@@ -69,8 +69,8 @@ pub mod capability {
     /// Moves a session to another machine ([`super::Command::MoveStart`] and the commands after
     /// it); only listed on a Claude Code version the move is tested with.
     pub const MOVE: &str = "move";
-    /// Serves a file to another machine ([`super::Command::ActionFetch`]); only listed when the
-    /// machine's owner turned it on and named the folders it may share.
+    /// Serves a file to another machine ([`super::Command::ActionFetch`]) from its repos, repo
+    /// roots and `[actions] fetch_roots`; listed unless the owner set `[actions] fetch = false`.
     pub const ACTIONS_FETCH: &str = "actions.fetch";
     /// Takes a file another machine fetched for it ([`super::Command::ActionReceive`]).
     pub const ACTIONS_RECEIVE: &str = "actions.receive";
@@ -1708,8 +1708,8 @@ pub enum Command {
         path: String,
     },
     /// Destination of a cross-machine fetch: fetch the upload `upload_id` (checking `size` and
-    /// `sha256`) and put it at `to`, a session's folder or a path; answer the path it landed at
-    /// in the result's `path`.
+    /// `sha256`) into `<to>/.pooltime-fetched/`, `to` being a folder in one of the machine's
+    /// session places; answer the absolute path it landed at in the result's `path`.
     ActionReceive {
         action_id: String,
         upload_id: String,

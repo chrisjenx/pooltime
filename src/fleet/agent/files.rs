@@ -256,8 +256,9 @@ const SENSITIVE_DIRS: [&str; 7] = [
 ];
 /// File names never sent (unless they end `.example`, `.sample` or `.template`): credentials,
 /// environment files and browsers' saved logins and cookies.
-const SENSITIVE_NAMES: [&str; 13] = [
+const SENSITIVE_NAMES: [&str; 14] = [
     ".netrc",
+    ".credentials.json",
     ".git-credentials",
     ".npmrc",
     ".pypirc",
@@ -1807,7 +1808,7 @@ mod tests {
         (d, repo)
     }
 
-    const SENSITIVE: [&str; 27] = [
+    const SENSITIVE: [&str; 29] = [
         ".ssh/id_x",
         ".SSH/notes.txt",
         ".gnupg/pubring.kbx",
@@ -1835,6 +1836,8 @@ mod tests {
         "login.keychain-db",
         ".git/config",
         ".git/modules/sub/config",
+        ".credentials.json",
+        "app/.CREDENTIALS.json",
     ];
 
     #[test]

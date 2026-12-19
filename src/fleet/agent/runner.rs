@@ -2550,26 +2550,21 @@ async fn action_receive(
 }
 
 /// The session places of this machine, resolved, where a fetched file may go: the repos and repo
-/// roots, the job folders of every profile's sessions, and the git work trees of those running
-/// (as a [`file_scope`] gathers them, across all profiles).
+/// roots, and the git work trees of the sessions running (as a [`file_scope`] gathers them,
+/// across all profiles). Job folders are left out: they sit in a `~/.claude*` profile, where a
+/// fetched file never goes.
 async fn session_places(cfg: &AgentConfig, profiles: &ProfileSet) -> Vec<PathBuf> {
-    let mut roots = super::files::repo_roots(cfg);
+    let repos = absolute_repo_roots(cfg);
+    let mut roots = repos.clone();
     let mut folders: Vec<String> = Vec::new();
     let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
     protected.extend(profiles.all().iter().map(|p| p.dir.clone()));
     for p in profiles.all() {
         match sessions_for_files(&p.cli).await {
-            Ok(sessions) => {
-                roots.extend(super::files::job_roots(
-                    &p.dir,
-                    sessions.iter().map(|s| s.job_id.as_str()),
-                ));
-                folders.extend(running_folders(&sessions));
-            }
+            Ok(sessions) => folders.extend(running_folders(&sessions)),
             Err(e) => tracing::warn!(profile = %p.id, "claude agents failed: {e:#}"),
         }
     }
-    let repos = super::files::repo_roots(cfg);
     let shared = super::files::share_hidden(cfg);
     tokio::task::spawn_blocking(move || {
         let home = crate::config::home_dir();
@@ -2581,10 +2576,19 @@ async fn session_places(cfg: &AgentConfig, profiles: &ProfileSet) -> Vec<PathBuf
             &protected,
             super::files::git_toplevel,
         ));
+        roots.retain(|r| r.is_absolute());
         super::files::resolved(&roots)
     })
     .await
     .unwrap_or_default()
+}
+
+/// The repos and repo roots that are absolute paths: a relative one (`.`, `git`) would mean the
+/// agent's working folder, so it is ignored, as for the folders a fetch serves.
+fn absolute_repo_roots(cfg: &AgentConfig) -> Vec<PathBuf> {
+    let mut roots = super::files::repo_roots(cfg);
+    roots.retain(|r| r.is_absolute());
+    roots
 }
 
 /// The folders (`cwd` and the one each started in) of the sessions working or blocked now.
@@ -3370,6 +3374,13 @@ mod tests {
     use super::{parse_version, start_dir};
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn relative_repo_roots_are_no_session_place() {
+        let mut cfg = AgentConfig::new("s".into(), "t".into(), "mini-1".into(), "/c".into());
+        cfg.repo_roots = vec![".".into(), "git".into(), "/Users/me/git".into()];
+        assert_eq!(absolute_repo_roots(&cfg), [PathBuf::from("/Users/me/git")]);
+    }
 
     #[test]
     fn an_upload_is_refused_when_turned_off_or_too_big() {
