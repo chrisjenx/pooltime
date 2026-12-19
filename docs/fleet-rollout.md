@@ -348,17 +348,19 @@ they keep working with the laptop off.
 
    Within 15 seconds the laptop's files are on the server: `pooltime server sync` there shows the
    profile and its file count.
-2. **Once, on the server:** the secrets MCP servers read from the environment. The github plugin
-   needs a GitHub token:
+2. **Once:** let the laptop publish its command-line sign-ins (`gh`: `GH_TOKEN` for `gh` and git,
+   `GITHUB_PERSONAL_ACCESS_TOKEN` for the github plugin), so no machine needs a sign-in of its
+   own:
 
    ```sh
-   gh auth token | pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN
-   pooltime server secret list
+   pooltime server secret allow-adopt laptop      # on the server
+   pooltime agent credentials adopt --auto on     # on the laptop
+   pooltime server secret list                    # on the server: adopted from laptop (gh)
    ```
 
-   Run `gh auth token` where `gh` is signed in (pipe it over SSH: `gh auth token | ssh me@server
-   'pooltime server secret set GITHUB_PERSONAL_ACCESS_TOKEN'`). Any token with the scopes the
-   plugin needs works; a fine-grained one limited to your repos is safer than your login's.
+   Other secrets MCP servers read from the environment go in with `pooltime server secret set NAME`
+   (see [Command-line sign-ins from the laptop](fleet.md#command-line-sign-ins-from-the-laptop) for
+   other tools).
 3. **On each mini:**
 
    ```sh

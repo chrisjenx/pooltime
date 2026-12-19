@@ -828,6 +828,10 @@ async fn share_loop(
     // fleet server, a Keychain item) never holds up the rest of this loop.
     let mut adopt_task: Option<(tokio::task::JoinHandle<Vec<String>>, Instant)> = None;
     let mut next_adopt = Instant::now();
+    // A running credentials pass (`[credentials] adopt`), its own task, and what it last said.
+    let mut cred_task: Option<tokio::task::JoinHandle<Vec<String>>> = None;
+    let mut next_cred = Instant::now();
+    let mut cred_said: Vec<String> = Vec::new();
     let mut adopt_slow_said = false;
     let mut adopted_seen = super::adopt::adopted(&state_dir, &profile);
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json;
@@ -976,6 +980,44 @@ async fn share_loop(
                 })),
                 Instant::now(),
             ));
+        }
+        // Command-line sign-ins made here (gh, …), published as the fleet's secrets.
+        if let Some(h) = &cred_task {
+            if h.is_finished() {
+                if let Some(h) = cred_task.take() {
+                    if let Ok(lines) = h.await {
+                        for l in &lines {
+                            if !cred_said.contains(l) && !l.contains(": unchanged since") {
+                                tracing::info!("credentials: {l}");
+                            }
+                        }
+                        cred_said = lines;
+                    }
+                }
+            }
+        }
+        if link.is_some()
+            && fresh.credentials.adopt
+            && cred_task.is_none()
+            && Instant::now() >= next_cred
+        {
+            next_cred = Instant::now() + SECRETS_EVERY;
+            let (c, state, home) = (fresh.clone(), state_dir.clone(), home.clone());
+            cred_task = Some(tokio::spawn(async move {
+                let reader = super::credentials::CommandReader::new(&home);
+                let sender = super::credentials::HttpSender { cfg: &c };
+                let r = super::credentials::run(&super::credentials::Pass {
+                    tools: super::credentials::tools(&c.credentials),
+                    state_dir: &state,
+                    reader: &reader,
+                    sender: &sender,
+                    now_ms: crate::util::now_ms(),
+                    dry_run: false,
+                    force: false,
+                })
+                .await;
+                super::credentials::describe(&r)
+            }));
         }
         // Brokered MCP servers (the fleet server's sign-ins), in the default profile.
         if let Some(link) = link {

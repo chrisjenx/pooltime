@@ -226,10 +226,18 @@ pub enum SecretCmd {
         #[arg(long, value_name = "NAMES", value_delimiter = ',')]
         machines: Vec<String>,
     },
-    /// List the secrets' names and when each was set (never values).
+    /// List the secrets' names, when each was set and where it came from (never values).
     List,
     /// Remove NAME; agents take it out of their settings within a minute.
     Rm { name: String },
+    /// Let MACHINE publish its own command-line sign-ins (gh, and the tools its agent.toml
+    /// names) as secrets for every machine (`pooltime agent credentials adopt` there).
+    AllowAdopt {
+        machine: String,
+        /// Take the permission back (what it published stays; `secret rm` removes it).
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -517,6 +525,14 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
                     let _ = store.allow_adopter(&name, None, false);
                 }
             }
+            // Nor may it publish its sign-ins as secrets.
+            if role.is_none_or(|r| r == Role::Machine)
+                && dir.join(crate::fleet::server::sync::DB_FILE).exists()
+            {
+                if let Ok(store) = crate::fleet::server::sync::SyncStore::open(&dir) {
+                    let _ = store.allow_secret_adopter(&name, false, crate::util::now_ms());
+                }
+            }
             Ok(0)
         }
         ServerCmd::Service(ServiceCmd::Install(args)) => {
@@ -664,7 +680,33 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
                 } else {
                     r.machines.join(", ")
                 };
-                println!("{:<40} set {}  for {to}", r.name, when(r.updated_ms));
+                let from = match &r.adopted {
+                    Some((m, tool)) => format!("  adopted from {m} ({tool})"),
+                    None => String::new(),
+                };
+                println!("{:<40} set {}  for {to}{from}", r.name, when(r.updated_ms));
+            }
+            let adopters = store.secret_adopters()?;
+            if !adopters.is_empty() {
+                println!("may adopt their own sign-ins: {}", adopters.join(", "));
+            }
+            Ok(0)
+        }
+        SecretCmd::AllowAdopt { machine, off } => {
+            anyhow::ensure!(
+                off || open_auth(dir)?
+                    .active_names(Role::Machine)?
+                    .contains(&machine),
+                "no machine named {machine} holds an active token (pooltime server tokens)"
+            );
+            store.allow_secret_adopter(&machine, !off, crate::util::now_ms())?;
+            if off {
+                println!("{machine} may no longer publish its sign-ins as secrets");
+            } else {
+                println!(
+                    "{machine} may publish its own command-line sign-ins as secrets for every \
+                     machine (pooltime agent credentials adopt there); revoking it takes this away"
+                );
             }
             Ok(0)
         }
@@ -889,7 +931,7 @@ pub(crate) fn read_secret_value(name: &str) -> anyhow::Result<String> {
 }
 
 /// `ms` since the epoch as an RFC 3339 UTC time.
-fn when(ms: u64) -> String {
+pub(crate) fn when(ms: u64) -> String {
     time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .ok()
         .and_then(|t| {

@@ -924,6 +924,36 @@ impl std::fmt::Debug for SecretsAnswer {
     }
 }
 
+/// `POST /fleet/v1/secrets/adopt`: a sign-in a machine's agent read from a command-line tool
+/// (`gh auth token`, …), to hand to every machine as secrets. Credentials: never logged.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretAdoptRequest {
+    /// The tool it came from (`gh`), for `pooltime server secret list`.
+    pub tool: String,
+    /// Environment variable name to value.
+    pub values: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SecretAdoptRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretAdoptRequest")
+            .field("tool", &self.tool)
+            .field("names", &self.values.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// What the server did with an adopted sign-in's names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretAdoptAnswer {
+    /// Stored: new, or a new value.
+    pub changed: Vec<String>,
+    /// Already held this value from this machine.
+    pub unchanged: Vec<String>,
+}
+
 /// One MCP server the fleet server signs in to (`GET /fleet/v1/mcp-broker`). Never a token.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
