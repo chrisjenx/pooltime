@@ -282,10 +282,14 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         moving: None,
         moved_from: None,
         turn_origin: None,
+        // A pooltime peer stand-in for the session (moved to another machine, its job not yet
+        // removed here) shares its ids, so Claude Code may list the stand-in's pid on the job:
+        // that is not the session running here.
         pid: obj
             .get("pid")
             .and_then(Value::as_u64)
-            .and_then(|p| u32::try_from(p).ok()),
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| !crate::fleet::peers::entry::is_standin(&config_dir.join("sessions"), *p)),
         extra: serde_json::Map::new(),
     };
     Some(Row {
@@ -456,6 +460,42 @@ mod tests {
         assert_eq!(list[1].name, "waiter");
         assert_eq!(list[1].pin_order, Some(1));
         assert_eq!(list[1].order, None);
+    }
+
+    #[test]
+    fn a_peer_stand_in_is_not_the_jobs_process() {
+        // After a move the source keeps the job until cleanup, and its peer manager may stand
+        // in for the session (now on the target) with the same session and job ids: Claude
+        // Code then lists the stand-in's pid on the job. It is not the session running here.
+        let json = r#"[
+          {"pid":4242,"id":"moved001","cwd":"/Users/me/a","kind":"background","startedAt":1,
+           "sessionId":"s-moved","name":"moved","status":"idle","state":"working"},
+          {"pid":4343,"id":"real0001","cwd":"/Users/me/b","kind":"background","startedAt":2,
+           "sessionId":"s-real","name":"real","status":"idle","state":"working"}
+        ]"#;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("4242.json"),
+            r#"{"pid":4242,"sessionId":"s-moved","jobId":"moved001","pooltimePeer":{"machine":"mini-2","v":1}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("4343.json"),
+            r#"{"pid":4343,"sessionId":"s-real","jobId":"real0001"}"#,
+        )
+        .unwrap();
+        let rows = parse_rows(json, dir.path()).unwrap();
+        let moved = rows
+            .iter()
+            .find(|r| r.info.session_id == "s-moved")
+            .unwrap();
+        assert!(!moved.running);
+        assert_eq!(moved.info.pid, None);
+        let real = rows.iter().find(|r| r.info.session_id == "s-real").unwrap();
+        assert!(real.running);
+        assert_eq!(real.info.pid, Some(4343));
     }
 
     #[test]

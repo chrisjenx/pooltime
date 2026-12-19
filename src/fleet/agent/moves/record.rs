@@ -70,6 +70,12 @@ pub struct AgentMove {
     /// Target: a resume of the session was started (it may run here even without `started_job`).
     #[serde(default)]
     pub resume_attempted: bool,
+    /// Target: the session went back to the checkout it left here (not a new worktree): that
+    /// checkout as it was left, and what the move changed in it (undone by an abort).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<super::git::Home>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_applied: Option<super::git::HomeApplied>,
     /// Target: the worktree's branch (`ref_name`) was made by the move.
     #[serde(default)]
     pub created_branch: bool,
@@ -176,6 +182,8 @@ impl AgentMove {
             respawned: false,
             installed: Vec::new(),
             resume_attempted: false,
+            home: None,
+            home_applied: None,
             created_branch: false,
             applied: false,
             branches_before: Vec::new(),
