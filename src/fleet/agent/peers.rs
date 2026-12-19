@@ -880,11 +880,16 @@ impl PeerManager {
         self.reconcile(&peers, now).await;
     }
 
-    /// Plan under the lock, spawn outside it (a few at a time), then insert what is still wanted.
+    /// Read the served profiles' live sessions off the async threads (it runs `ps`) and without
+    /// the registry lock, plan under the lock, spawn outside it (a few at a time), then insert
+    /// what is still wanted.
     async fn reconcile(&self, peers: &[RemotePeer], now: Instant) {
+        let Some(lives) = self.read_lives().await else {
+            return;
+        };
         let work = {
             let mut reg = self.shared.registry.lock().await;
-            self.plan(&mut reg, peers, now)
+            self.plan(&mut reg, peers, now, &lives)
         };
         if work.is_empty() {
             return;
@@ -935,15 +940,37 @@ impl PeerManager {
         }
     }
 
-    /// Stops and updates now; returns the spawns to run.
-    fn plan(&self, reg: &mut Registry, peers: &[RemotePeer], now: Instant) -> Vec<SpawnWork> {
+    /// The profiles that passed the gate, each with its live real sessions (leaving out the
+    /// stand-ins, which are also marked). Runs `ps` on a blocking thread; None if that failed.
+    async fn read_lives(&self) -> Option<Vec<(PeerProfile, Vec<LiveEntry>)>> {
+        let active: Vec<PeerProfile> = self.active_profiles().into_iter().cloned().collect();
+        let skip = self.standin_pids();
+        tokio::task::spawn_blocking(move || {
+            active
+                .into_iter()
+                .map(|p| {
+                    let live = read_live(&p.sessions_dir, &skip, &local_proc_start);
+                    (p, live)
+                })
+                .collect()
+        })
+        .await
+        .inspect_err(|e| tracing::warn!("peer manager: could not read live sessions: {e}"))
+        .ok()
+    }
+
+    /// Stops and updates now; returns the spawns to run. `lives` is [`PeerManager::read_lives`].
+    fn plan(
+        &self,
+        reg: &mut Registry,
+        peers: &[RemotePeer],
+        now: Instant,
+        lives: &[(PeerProfile, Vec<LiveEntry>)],
+    ) -> Vec<SpawnWork> {
         let mut work = Vec::new();
         let listed: HashSet<StandInKey> = peers.iter().map(key_of).collect();
         reg.failures.retain(|k, _| listed.contains(k));
-        let standin_pids = reg.pids();
-        let active = self.active_profiles();
-        for &profile in &active {
-            let live = read_live(&profile.sessions_dir, &standin_pids, &local_proc_start);
+        for (profile, live) in lives {
             let local: HashSet<&str> = live.iter().map(|l| l.session_id.as_str()).collect();
 
             let mut wanted: Vec<&RemotePeer> = peers
@@ -1011,7 +1038,7 @@ impl PeerManager {
 
             let mut count = reg.count(&profile.id);
             let mut sock_dir: Option<PathBuf> = None;
-            let template = template_from(&live);
+            let template = template_from(live);
             for p in &wanted {
                 if count >= MAX_PER_PROFILE {
                     break;
@@ -1022,7 +1049,7 @@ impl PeerManager {
                 }
                 let dir = match &sock_dir {
                     Some(d) => d.clone(),
-                    None => match sock_dir_or(&live, &self.fallback_sock_dir) {
+                    None => match sock_dir_or(live, &self.fallback_sock_dir) {
                         Ok(d) => sock_dir.insert(d).clone(),
                         Err(e) => {
                             tracing::warn!(
@@ -1044,7 +1071,7 @@ impl PeerManager {
             }
         }
         // Children of profiles no longer served or gated off.
-        let served: HashSet<&str> = active.iter().map(|p| p.id.as_str()).collect();
+        let served: HashSet<&str> = lives.iter().map(|(p, _)| p.id.as_str()).collect();
         let stray: Vec<StandInKey> = reg
             .children
             .keys()
