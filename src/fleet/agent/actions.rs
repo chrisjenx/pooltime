@@ -29,6 +29,9 @@ pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result
             "not shared: this machine doesn't serve fleet_fetch ([actions] fetch = false)".into(),
         );
     }
+    if home.is_none() {
+        return Err("not shared: this machine's home folder is unknown".into());
+    }
     let given = files::expand_tilde(path, home);
     if !given.is_absolute() {
         return Err(format!("not shared: {path} is not an absolute path"));
@@ -85,10 +88,11 @@ fn served_roots(cfg: &AgentConfig, home: Option<&Path>) -> Vec<PathBuf> {
 /// Case is ignored, as on macOS's file system.
 ///
 /// - A `.claude*` folder directly in `home` (the `~/.claude*` profiles) always is. With no `home`
-///   that can't be told apart from a repo's, so only the next rule applies.
-/// - Anywhere else, only `.claude/worktrees/<name>/` is let through, where Claude Code keeps its
-///   git worktrees: those three components are skipped and the rest of the path is checked in
-///   turn, so a worktree's own `.claude/commands` still is.
+///   that can't be told apart from a repo's, so [`served_file`] and [`destination`] refuse
+///   everything then.
+/// - Anywhere else, only `.claude/worktrees/<name>/` is let through (`<name>` not itself
+///   `.claude*`), where Claude Code keeps its git worktrees: those three components are skipped
+///   and the rest of the path is checked in turn, so a worktree's own `.claude/commands` still is.
 /// - Any other `.claude*` component is (`.claude/commands`, `.claude-x`, …).
 fn in_claude_folder(p: &Path, home: Option<&Path>) -> bool {
     let top_is_claude = files::private_top(p, home)
@@ -111,7 +115,7 @@ fn in_claude_folder(p: &Path, home: Option<&Path>) -> bool {
     while i < names.len() {
         if names[i] == ".claude"
             && names.get(i + 1).is_some_and(|n| n == "worktrees")
-            && i + 2 < names.len()
+            && names.get(i + 2).is_some_and(|n| !n.starts_with(".claude"))
         {
             i += 3;
             continue;
@@ -146,6 +150,9 @@ pub fn destination(
     let name = sanitize_name(name);
     if name.is_empty() {
         return Err("the file has no usable name".into());
+    }
+    if home.is_none() {
+        return Err("not allowed: this machine's home folder is unknown".into());
     }
     let given = files::expand_tilde(to, home);
     if !given.is_absolute() {
@@ -315,16 +322,11 @@ mod tests {
         // The tests run in the crate's folder: a `.` or `src` root would serve it.
         let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
         s.cfg.actions.fetch_roots = vec![".".into(), "src".into(), "~/Documents".into()];
-        for home in [Some(s.home.as_path()), None] {
-            let err = served_file(&s.cfg, manifest, home).unwrap_err();
-            assert!(err.contains("is not in a repo, repo root"), "{err}");
-        }
-        // With no home, `~/Documents` stays relative and serves nothing either.
-        let q = write(&s.home.join("Documents/spec.pdf"), "pdf");
-        assert!(served_file(&s.cfg, &q, None).is_err());
+        let err = fetch(&s, manifest).unwrap_err();
+        assert!(err.contains("is not in a repo, repo root"), "{err}");
         // A relative repo root is ignored the same way.
         s.cfg.repo_roots = vec![".".into()];
-        let err = served_file(&s.cfg, manifest, None).unwrap_err();
+        let err = fetch(&s, manifest).unwrap_err();
         assert!(err.contains("is not in a repo, repo root"), "{err}");
         // Which roots count, checked directly too.
         s.cfg.repo_roots = vec![
@@ -389,7 +391,7 @@ mod tests {
             &place.to_string_lossy(),
             std::slice::from_ref(&place),
             "x",
-            None,
+            Some(&s.home),
         )
         .unwrap();
         assert_eq!(dir, place.join(FETCHED_DIR));
@@ -523,6 +525,43 @@ mod tests {
         s.cfg.actions.fetch_roots = vec!["~/.claude-x".into()];
         let p = write(&s.home.join(".claude-x/worktrees/w/a.txt"), "a");
         assert!(fetch(&s, &p).unwrap_err().starts_with("not shared:"));
+    }
+
+    /// Without a home folder the `~/.claude*` and never-shared rules can't be applied, so
+    /// nothing is served or received.
+    #[test]
+    fn an_unknown_home_refuses_everything() {
+        let s = setup();
+        let p = write(&s.home.join("git/app/notes.txt"), "hi");
+        let err = served_file(&s.cfg, &p, None).unwrap_err();
+        assert_eq!(err, "not shared: this machine's home folder is unknown");
+        let w = write(&s.home.join(".claude/worktrees/w/a.txt"), "a");
+        assert!(served_file(&s.cfg, &w, None)
+            .unwrap_err()
+            .starts_with("not shared:"));
+        let place = s.home.join("git/app");
+        let places = [place.clone()];
+        let err = destination(&place.to_string_lossy(), &places, "f.txt", None).unwrap_err();
+        assert_eq!(err, "not allowed: this machine's home folder is unknown");
+        let wt = folder(&s, ".claude/worktrees/w");
+        let err =
+            destination(&wt, &[s.home.join(".claude/worktrees/w")], "f.txt", None).unwrap_err();
+        assert!(err.starts_with("not allowed:"), "{err}");
+        // `served_roots` has nothing to say about home; relative roots are still dropped.
+        let mut s = s;
+        s.cfg.actions.fetch_roots = vec!["~/x".into()];
+        assert!(served_roots(&s.cfg, None).iter().all(|r| r.is_absolute()));
+    }
+
+    #[test]
+    fn a_worktree_name_may_not_be_a_claude_folder() {
+        let s = setup();
+        let places = [s.home.join("git/app")];
+        for rel in [".claude/worktrees/.claude/x", ".claude/worktrees/.Claude-x"] {
+            let to = folder(&s, &format!("git/app/{rel}"));
+            let err = destination(&to, &places, "f.txt", Some(&s.home)).unwrap_err();
+            assert!(err.contains("never go there"), "{to}: {err}");
+        }
     }
 
     #[test]
