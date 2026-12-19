@@ -1,0 +1,66 @@
+# gitleaks configuration: the default rules plus allowlists for this repository's known fake
+# credentials. CI (`.github/workflows/leak-check.yml`) scans every commit a PR adds and every push
+# to main; run it locally with `gitleaks git --redact .` (whole history) or
+# `gitleaks dir --redact .` (working tree).
+#
+# Only allowlist values that are fake by construction (test fixtures, documentation examples,
+# code that names a PEM marker). Never allowlist a real credential: rotate it instead.
+
+title = "pooltime"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake credentials used by the redaction and secret-scanner tests"
+regexTarget = "match"
+regexes = [
+    # The scanner tests' made-up token and its prefixes.
+    '''Zq8Rt2Lm9X''',
+    # Sequential hex/alnum strings no real generator produces.
+    '''a1b2c3d4e5f6g7h8''',
+    '''0123456789abcdef0123456789abcdef''',
+    '''abcdef123456''',
+    # A JWT whose payload and signature say FAKE.
+    '''FAKEsignatureFAKE''',
+    # AWS's documented example secret key prefix.
+    '''wJalrXUtnFEMI/K7MDENG''',
+    # `curl -u` with an obviously fake password or a format placeholder.
+    '''curl -u admin:pw123''',
+    '''curl -u me:\{tok\}''',
+]
+
+[[allowlists]]
+description = "Code that names PEM markers to parse or redact them, not a key"
+condition = "AND"
+regexTarget = "line"
+regexes = [
+    '''const (BEGIN|END): &str = "-----(BEGIN|END) PRIVATE KEY-----"''',
+    '''out\.push_str\("-----(BEGIN|END) PRIVATE KEY-----"\)''',
+]
+paths = [
+    '''(^|/)src/redact\.rs$''',
+    '''(^|/)src/fleet/server/push/fcm\.rs$''',
+]
+
+[[allowlists]]
+description = "Dashboard test fixture: project and session keys are made-up hash prefixes"
+paths = [
+    '''(^|/)tests/support/fixtures/dashboard\.json$''',
+]
+
+# pooltime's own fleet and view keys (`ptk_`/`ptf_` + 64 hex digits).
+[[rules]]
+id = "pooltime-key"
+description = "pooltime fleet or view key"
+regex = '''\bpt[kf]_[0-9a-f]{64}\b'''
+keywords = ["ptk_", "ptf_"]
+
+[[rules.allowlists]]
+description = "The private-info check's test fixture"
+paths = ['''(^|/)scripts/tests/private-info/''']
+
+[[rules.allowlists]]
+description = "Made-up keys that are mostly zeros (test fixtures)"
+regexTarget = "match"
+regexes = ['''pt[kf]_0{16}''']

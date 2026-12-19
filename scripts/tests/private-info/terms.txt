@@ -1,0 +1,4 @@
+nothing private on this line
+ssh into Contoso-Lab-mini today
+see https://WIDGETNET.example.com/x
+user@example.com is fine, contoso-lab is not, even with an exemption # pooltime-allow-private: test
