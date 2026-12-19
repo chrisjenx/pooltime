@@ -25,13 +25,21 @@ only mean "somewhere remote", and placement should pick the mini.
 - **`@remote` / `@local`.** Each machine is tagged `local` or `remote`. `@remote` (and
   `@local`) work wherever `@machine` works today, in new sessions and as a move target, and
   placement picks among the tagged machines.
-- **Bulk.** Move every session of a machine (e.g. "laptop → @remote") in one action, before
-  closing the lid.
+- **Ongoing work keeps going.** Schedules (`CronCreate`, `/loop`), long-running MCP tasks and
+  watch loops move with the session and carry on on the target. The common case: build
+  something on the laptop, then move it to a mini to watch CI with `babysit` / `ship` and keep
+  going while the laptop is off.
+- **Same identity.** Ids are relinked on every machine, the server, the view and the app, so
+  the moved session is the same session everywhere (pins, colour, name, push, peers).
 
 ## Non-goals
 
-- Live migration of running work. Background shells, subagents, dev servers, port tunnels and
-  running builds do not travel. The session is wound down first and comes back idle.
+- Live migration of processes. Background shells, subagents, dev servers, port tunnels and
+  running builds are stopped on the source. What the session still needs is started again on
+  the target, from the handover (step 3) and the carried schedules (step 5), not copied as
+  running processes.
+- Bulk moves ("everything on the laptop → @remote"). The owner expects them to be rare (long
+  work shouldn't start on the laptop at all). A later addition on top of single moves.
 - Build output, dependency folders and caches (`target/`, `node_modules/`, `build/`, `.gradle/`,
   DerivedData…). The target rebuilds them.
 - Rewind history from before the move. Claude Code's file snapshots stay on the source. On the
@@ -96,13 +104,16 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
 2. **Lock** (source agent). Takes the session's lock, the same one rewind uses. While held,
    replies, stops, removals and rewinds of that session are refused with "the session is being
    moved to mini-a". The row shows **Moving → mini-a · <step>**.
-3. **Wind down** (source agent). If the session is idle and has no background work, skip.
-   Otherwise send it a system-style message: *"This session is about to move to another
-   machine. Stop any background shells, dev servers and subagents you started, finish or stop
-   the current step, then reply 'ready to move'."* Then wait until it is idle with no background
-   work (the existing activity heuristic), up to a limit (default 10 minutes). On timeout the
-   move fails and the session is unlocked, untouched. `force` skips the wait and stops whatever
-   is running.
+3. **Wind down and hand over** (source agent). Send the session a message: *"This session is
+   about to move to another machine. Finish or stop the current step. Stop the background
+   shells, dev servers and subagents you started. Then reply with a short handover: what was
+   running, and what you need to start again on the new machine to carry on (for example 'watch
+   CI run 123 for PR 45', 'dev server on :3000')."* Schedules and loops are **not** cancelled:
+   pooltime carries them (step 5). Wait until the session is idle with no background work (the
+   existing activity heuristic), up to a limit (default 10 minutes). The handover reply is kept
+   for step 8. On timeout the move fails and the session is unlocked, untouched. `force` skips
+   the wait and stops whatever is running, with no handover. An idle session with no
+   background work and no schedule skips the message.
 4. **Stop** (source). `claude stop`. From here on, a failure restarts the session on the source
    (`claude respawn`), as rewind does.
 5. **Pack** (source). Everything goes into one pack file:
@@ -118,6 +129,10 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
      - a `git bundle` of the commits the target cannot fetch: HEAD and the WIP commit, minus
        what the source sees on its remote-tracking refs. A branch already pushed makes a tiny
        bundle.
+   - **Ongoing work:** the session's schedules and loops, with their prompts, intervals and
+     next fire times, wherever Claude Code keeps them (session-only crons, durable scheduled
+     tasks, `/loop` state; the spike finds where). Also its in-flight MCP tasks (server, task
+     id). They are re-armed on the target in step 8, not left to the model.
    - **Local files:** git-ignored files in the checkout that are local config, not build
      output. Included: files whose name starts with `.env` or contains `.local` (`.env.local`,
      `settings.local.json`, `local.properties`, `.claude/settings.local.json`). Each must be at
@@ -134,10 +149,12 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
    upload, but into a durable machine → machine pack store (see "Unknown outcomes and
    restarts").
 7. **Unpack** (target agent).
-   - Repo: find it, else clone it (the existing clone-on-dispatch path: GitHub, SSH then HTTPS).
-     Fetch from the remote, then fetch the bundle. *(My call:)* the move is refused at step 1
-     for a repo with no GitHub remote that the target lacks. Such a repo would need its whole
-     history bundled. A target that already has the repo works whatever the remote is.
+   - Repo: find it, else clone it first, the same way a new session on a machine without the
+     repo does (clone-on-dispatch: GitHub, SSH then HTTPS). A brand-new machine only needs to be
+     joined to the fleet. Fetch from the remote, then fetch the bundle. A repo the target can't
+     clone (no GitHub remote, or one the target can't reach) is created from a **full bundle**
+     of its history, in the agent's `clone_root`. This is the one case allowed past the pack cap,
+     up to a larger limit (default 2 GiB), and the move's progress says so.
    - Folder: **always a new linked worktree** in the target's repo, on the session's branch, at
      the WIP state. The WIP commit's changes are put back in the work tree as uncommitted
      changes, so the session sees exactly what it left. The target's main checkout and any
@@ -151,22 +168,31 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
      `projects/<folder for the new path>/`. Paths inside the history are left as they were.
    - Trust the new folder for the profile, as clone-on-dispatch does.
 8. **Resume** (target). Start the session as a background job resuming the transcript, with the
-   same name and model, and a first message: *"[pooltime] This session moved from laptop to
-   mini-a. Your folder is now `<path>` (was `<old path>`). Branch `<b>`. Background shells and
-   servers from before the move are not running; start again what you still need. Rebuild
-   anything that needs build output."* The target agent reports the new row; the server links
-   it to the old session (same `client_ref`, a `moved_from` field) so the view and app keep it
-   selected, with its pins, colour and push subscriptions.
+   same name and model. Re-arm its schedules and loops, and reconnect its MCP tasks (resume
+   polling by task id where the MCP server allows it, else the handover says to restart them).
+   Then send a first message: *"[pooltime] This session moved from laptop to mini-a. Your
+   folder is now `<path>` (was `<old path>`). Branch `<b>`. Your schedules are running again:
+   <list>. Background shells and servers from before the move are not running. Your handover
+   was: <handover>. Start again what you still need, and rebuild anything that needs build
+   output."* The target confirms back to the server only after it checks the session is
+   running, the transcript is complete (same last message as the pack), and each schedule is
+   armed again. Only that confirmation finishes the move.
+   - **Ids.** Wherever the session's id changes (session id, job id, transcript name), it is
+     relinked everywhere: on the server and in every view and app (pins, colour, name,
+     `client_ref`, push subscriptions, rewind points, the cross-machine peer list) and on both
+     machines. The moved session is the same session to the owner. A `moved_from` field keeps
+     the history.
    - **Must verify first (spike):** how to start a *new* background job onto an existing
      transcript copied from another machine. Candidates: `claude --bg --resume <id>`, or
      `--bg` plus `--resume` with `--fork-session`. Whether the session keeps its id or gets a new
      one decides how the server links the rows. Rewind already proves `claude -p --resume`
      reads a transcript by id from `projects/<folder>/`. The spike also checks whether a
      schedule (`CronCreate` / `/loop`) comes back on resume.
-   - *Fallback (my call):* a new or forked session id is fine. The server re-links the row by
-     move id, carrying pins, colour, name and push subscriptions across. If no form of resume
-     takes a copied transcript at all, the build stops and comes back to the owner.
-9. **Clean up the source** (only after the target reports the session running).
+   - The spike also checks that relinking (keeping the same id, or rewriting ids when Claude
+     Code insists on a new one) causes no trouble in Claude Code itself, for example with
+     `claude agents`, `respawn`, rewind or peer messaging. If no form of resume takes a copied
+     transcript at all, the build stops and comes back to the owner.
+9. **Clean up the source** (only after the target's confirmation in step 8).
    - `claude rm` the source job.
    - The WIP commit becomes a ref `refs/pooltime/moved/<session>/<UTC time>` in the source repo,
      never deleted by pooltime, like rewind refs.
@@ -183,19 +209,21 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
     target's worktree is kept and reported for the owner to delete (the source still has
     everything).
 
-### Unknown outcomes and restarts *(my call, from the builder check)*
+### Unknown outcomes and restarts
 
-**Rule: never two copies.** When in doubt, the session stays stopped and is flagged for the
-owner. It is never respawned on a guess.
+**Rule: the original wins until the copy confirms** (owner's rule). The source session is the
+original. It is stopped during the move but never removed until the target has confirmed in
+step 8 that it has everything and is running. Until then, any doubt resolves to the original.
 
-- **Fencing.** The server gives each move an id and a single "resume grant". The target checks
-  the grant with the server just before it starts the session, and starts it only if the move
-  has not been aborted. Once the grant is taken, the server never tells the source to respawn
-  unless the target later confirms it never started the session (or stopped it).
-- **Lost ack.** Say the target went offline or its ack was lost after the grant was taken. The
-  move then shows **"Moved? — unknown"**, with the source session stopped (not removed) and
-  both places named. When the target comes back, it reports what it did and the move finishes or
-  aborts on its own. The owner can also pick a side by hand: resume here, or resume there.
+- **Fencing.** The server gives each move an id and records the move's state. The target
+  checks with the server just before it starts the session, and again before it confirms. If
+  the move has been aborted by then, it stops its copy and removes its worktree. So a target
+  that was offline, or lost its ack, and comes back later never keeps a second copy running.
+- **Timeouts.** If the target does not confirm within a limit (default 15 minutes after the
+  pack is sent), the server aborts the move. The source respawns the original, and the target
+  cleans up whenever it next reports.
+- **Owner override.** A stuck move can be aborted by hand from the view, app or CLI, with the
+  same effect.
 - **Durable records.** Both agents keep a move record on disk (`moves/<move id>.json` under
   the agent home). The in-memory session lock is rebuilt from it at agent start, so an agent
   restarted mid-move (crash, sleep, self-update) carries on or aborts cleanly. A session is
@@ -207,25 +235,6 @@ owner. It is never respawned on a guess.
   so a server restart resumes the transfer. A server-wide cap (default 1 GiB of packs held at
   once) refuses new moves when full. Packs are deleted on unpack or after 24 hours.
 
-### Bulk move
-
-`POST /fleet/v1/machines/{name}/move-all {"to": "@remote", "force": false}`, plus `pooltime
-fleet move --all laptop @remote` and an action in the view and app. The server moves sessions
-up to 2 at once, each placed separately, so `@remote` spreads them by
-load. Idle sessions are included, and so are scheduled ones (see below).
-
-Busy sessions *(my call)*: a bulk move sends the wind-down message to **every** busy session
-at once at the start, rather than two at a time. That way the waits overlap and the whole bulk
-move takes about one wind-down limit (10 minutes), not one per session. A session still busy
-at the limit is reported as **skipped (busy)** and left running, untouched. `force` stops them
-instead. It reports per session: moved, failed with why, or skipped as busy.
-
-Scheduled sessions *(my call, depends on the spike)*: if Claude Code brings a session's
-schedule back on resume, nothing more is needed. If it doesn't, the resume note tells Claude to
-re-create its schedule. After the resume, the agent checks (with the existing `session_cron`
-detection) that a schedule exists again, and if not flags the session as
-**"schedule not restored"** in the view and app. It never fails silently.
-
 ### Where it appears
 
 - **View (TUI):** a "Move to…" action on a session (key to be picked by the builder, shown in
@@ -234,8 +243,8 @@ detection) that a schedule exists again, and if not flags the session as
   / `@local` in new-session prompts.
 - **App:** the same action in the session menu; the step shown on the session; a push when a
   move finishes or fails (existing push plumbing).
-- **CLI:** `pooltime fleet move <session> <target>` and `--all <machine> <target>` (admin or
-  view token).
+- **CLI:** `pooltime fleet move <session> <target>` and `pooltime fleet move --abort
+  <session>` (admin or view token).
 
 ### Protocol and compatibility
 
@@ -253,8 +262,10 @@ detection) that a schedule exists again, and if not flags the session as
 - After the move, rewinding the **code** to a prompt from before the move is not possible (the
   snapshots stayed on the source). Conversation rewinds still work.
 - Claude Code's per-session state outside the transcript (todo lists, plan files under the
-  profile) is carried only where it is keyed by session id and found by the spike. Anything
-  else starts fresh.
+  profile) is carried where the spike finds it keyed by session id. Anything else starts
+  fresh.
+- An MCP task whose server can't be re-polled from the target is restarted from the handover,
+  not continued.
 - MCP servers, plugins and settings come from the target's own profile (already kept in step by
   fleet config sync).
 - A session whose folder is outside any git checkout can't be moved (step 5).
@@ -264,14 +275,16 @@ detection) that a schedule exists again, and if not flags the session as
 - Unit: pack contents (WIP commit via a temporary index, bundle excludes fetched commits, local
   file selection and caps, build folders excluded), unpack into a new worktree with an existing
   checkout untouched, step state machine on the server (each failure point → expected end
-  state), `@remote` / `@local` parsing and resolution, bulk scheduling.
+  state), `@remote` / `@local` parsing and resolution, schedule capture and re-arm, id relinking.
 - Integration with fake `claude` and two agents in temp dirs (no network): a full move, a
-  move failing at each step, a server restart mid-move.
+  move failing at each step, a server restart mid-move, a target that comes back after the
+  move was aborted, a repo the target has to create from a full bundle.
 - Manual: laptop → mini over LAN and over VPN, mini → laptop, mini → mini. Done on the sandbox
   mini setup, never the live profiles until the owner OKs it.
 
 ## Left to the builder
 
-The spike in step 8. The exact command split and the server's move-state storage. The
+The spike (step 8: resume of a copied transcript, id relinking, where schedules, loops and
+MCP tasks live and how to re-arm them). The exact command split and the server's move-state storage. The
 wind-down message wording and timeout. The local-file pattern list. Keys in the TUI. The
 default for `location`.
