@@ -25,10 +25,19 @@ pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Progress the target reported this recently (downloading, cloning, unpacking) holds the
 /// prepare deadline off.
 pub const PROGRESS_FRESH: Duration = Duration::from_secs(5 * 60);
+/// A start on the target failing after the commit is pushed ("Move stuck") again this often
+/// while it keeps failing.
+pub const STUCK_REMIND: Duration = Duration::from_secs(30 * 60);
 /// A command a side has not acted on is sent again this often (each is idempotent per move).
 pub const RESEND_EVERY: Duration = Duration::from_secs(2 * 60);
 /// A move that ended with an error or a warning shows it on the session's row this long.
 pub const SHOW_FAILED: Duration = Duration::from_secs(30 * 60);
+/// A target unpacking (no transfer, only local work) without a change of its step or detail
+/// this long is taken as hung, however alive its agent is.
+pub const UNPACK_STALL: Duration = Duration::from_secs(15 * 60);
+/// However alive and busy its target, a move not prepared this long after its upload is given
+/// up.
+pub const PREPARE_CAP: Duration = Duration::from_secs(2 * 3600);
 /// An owner's abort of a move whose source has been unheard of this long ends it at once.
 pub const SOURCE_AWAY: Duration = Duration::from_secs(10 * 60);
 /// [`MoveRecord::detail`] of a move aborted while its source was away.
@@ -127,6 +136,17 @@ pub struct MoveRecord {
     /// Ignored files the pack left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<Skipped>,
+    /// When "Move stuck" was last pushed (a start failing on the target after the commit).
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stuck_notified_at: Option<SystemTime>,
+    /// When the target last reported this move (held in memory only: a server restarted takes
+    /// the record as just seen).
+    #[serde(skip)]
+    pub target_seen_at: Option<SystemTime>,
 }
 
 /// What can happen to a move.
@@ -202,6 +222,16 @@ impl MoveRecord {
             source_sent_at: None,
             target_sent_at: None,
             skipped: Vec::new(),
+            stuck_notified_at: None,
+            target_seen_at: None,
+        }
+    }
+
+    /// The record without what is held in memory only (to tell a change worth writing).
+    fn durable(&self) -> MoveRecord {
+        MoveRecord {
+            target_seen_at: None,
+            ..self.clone()
         }
     }
 
@@ -532,11 +562,15 @@ fn from_target(
 ) {
     // Once started, always started: Go is never sent to a job that ran.
     r.target_started |= p.started_job;
+    // Heard from: a target still downloading or cloning holds the prepare deadline off.
+    r.target_seen_at = Some(now);
     if r.committed() {
         match p.step {
             MoveStep::Resuming if r.state == MoveStep::Committed => {
                 r.state = MoveStep::Resuming;
                 r.detail = p.detail;
+                // Trying again: no longer failed.
+                r.error = None;
             }
             MoveStep::Running | MoveStep::Done if !r.target_done => {
                 r.target_done = true;
@@ -566,6 +600,11 @@ fn from_target(
                     r.state = MoveStep::Committed;
                 }
                 r.detail = None;
+                // The owner hears of it (it is retried, but may never work by itself).
+                if due(r.stuck_notified_at, now, STUCK_REMIND) {
+                    r.stuck_notified_at = Some(now);
+                    out.push(MoveAction::Notify);
+                }
             }
             _ => {}
         }
@@ -644,6 +683,14 @@ fn tick(r: &mut MoveRecord, (now, resend): (SystemTime, Duration), out: &mut Vec
                 };
                 send(r, MoveSide::Target, cmd, now, out);
             }
+            // Still failing (no report since): reminded, not more often than every 30 min.
+            if r.error.is_some()
+                && r.stuck_notified_at.is_some()
+                && due(r.stuck_notified_at, now, STUCK_REMIND)
+            {
+                r.stuck_notified_at = Some(now);
+                out.push(MoveAction::Notify);
+            }
         } else if !r.source_done && due(r.source_sent_at, now, resend) {
             let cmd = Command::MoveFinish {
                 move_id: r.id.clone(),
@@ -662,7 +709,15 @@ fn tick(r: &mut MoveRecord, (now, resend): (SystemTime, Duration), out: &mut Vec
     let Some(uploaded) = r.uploaded_at else {
         return;
     };
-    let progressing = target_progress(r.state) && since(r.updated_at, now) <= PROGRESS_FRESH;
+    // Not heard from since a restart: taken as just seen.
+    let seen = *r.target_seen_at.get_or_insert(now);
+    // Heard from only says its agent is alive: an unpack that changed nothing for a while is
+    // hung (git runs there without timeouts), and nothing goes on for ever.
+    let stalled = r.state == MoveStep::Unpacking && since(r.updated_at, now) > UNPACK_STALL;
+    let progressing = target_progress(r.state)
+        && since(seen, now) <= PROGRESS_FRESH
+        && !stalled
+        && since(uploaded, now) <= PREPARE_CAP;
     if since(uploaded, now) > PREPARE_TIMEOUT && !progressing {
         let error = format!(
             "machine {} did not get the session ready within {} minutes",
@@ -772,6 +827,11 @@ impl MoveStore {
         self.moves.retain(|_, r| keep(r, now));
     }
 
+    /// Keep `rec` in memory only (it differs from the record on disk in nothing written).
+    fn hold(&mut self, rec: MoveRecord) {
+        self.moves.insert(rec.id.clone(), rec);
+    }
+
     /// What session rows show of the moves at `now`: who holds a moved session (the target of
     /// its last committed move), where it came from, and its newest move while that is under
     /// way, or for [`SHOW_FAILED`] after it ended (or its target took over) with an error or a
@@ -871,7 +931,11 @@ impl FleetState {
             let old = store.get(id)?.clone();
             let resend = self.settings.move_timing.resend;
             let (new, actions) = advance_every(&old, ev, SystemTime::now(), resend);
-            if new == old {
+            if new.durable() == old.durable() {
+                // Only when the target was last heard from changed: kept, not written.
+                if new != old {
+                    store.hold(new.clone());
+                }
                 (new, actions, false)
             } else {
                 if let Err(e) = store.put(new.clone()) {
@@ -1455,7 +1519,7 @@ mod tests {
         let (r, a) = advance(&r, MoveEvent::TargetReport(failed), t0() + 2 * MIN);
         assert_eq!(r.state, MoveStep::Committed);
         assert_eq!(r.error.as_deref(), Some("claude did not start"));
-        assert!(a.is_empty(), "{a:?}");
+        assert_eq!(a, vec![MoveAction::Notify], "only the stuck push");
         let (r, a) = advance(&r, MoveEvent::Tick, t0() + 4 * MIN);
         assert_eq!(sends(&a), vec![s("mini-1", "go")]);
         // A deadline never hands it back to the source.
@@ -1472,6 +1536,151 @@ mod tests {
         let (r, _) = advance(&r, tgt(MoveStep::Running), t0() + 121 * MIN);
         let (_, a) = advance(&r, MoveEvent::Tick, t0() + 125 * MIN);
         assert_eq!(sends(&a), vec![s("laptop", "finish")]);
+    }
+
+    #[test]
+    fn a_failed_start_after_commit_pushes_once_then_every_30_min() {
+        let notifies = |a: &[MoveAction]| a.iter().filter(|x| **x == MoveAction::Notify).count();
+        let failed = || {
+            let mut p = progress(MoveSide::Target, MoveStep::Failed);
+            p.error = Some("claude did not start".into());
+            MoveEvent::TargetReport(p)
+        };
+        let r = committed();
+        let (r, a) = advance(&r, failed(), t0() + 2 * MIN);
+        assert_eq!(notifies(&a), 1);
+        assert_eq!(r.stuck_notified_at, Some(t0() + 2 * MIN));
+        // The error (it may name folders) only with names on.
+        let n = crate::fleet::server::push::move_notice(&r, false);
+        assert_eq!(n.title, "Move stuck");
+        assert_eq!(n.body, "could not start on mini-1");
+        let n = crate::fleet::server::push::move_notice(&r, true);
+        assert_eq!(n.body, "could not start on mini-1: claude did not start");
+        // Failing again (each retry, each report) within 30 minutes: no more pushes.
+        let (r, a) = advance(&r, failed(), t0() + 5 * MIN);
+        assert_eq!(notifies(&a), 0);
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + 20 * MIN);
+        assert_eq!(notifies(&a), 0);
+        // Past 30 minutes still failing: once more, by a tick or a report.
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + 33 * MIN);
+        assert_eq!(notifies(&a), 1);
+        let (r, a) = advance(&r, failed(), t0() + 40 * MIN);
+        assert_eq!(notifies(&a), 0);
+        let (r, a) = advance(&r, failed(), t0() + 64 * MIN);
+        assert_eq!(notifies(&a), 1);
+        // Trying again clears the error: no reminder while it resumes.
+        let (r, _) = advance(&r, tgt(MoveStep::Resuming), t0() + 65 * MIN);
+        assert_eq!(r.error, None);
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + 100 * MIN);
+        assert_eq!(notifies(&a), 0);
+        // Running at last: "Moved to".
+        let (r, a) = advance(&r, tgt(MoveStep::Running), t0() + 101 * MIN);
+        assert_eq!(notifies(&a), 1);
+        assert_eq!(
+            crate::fleet::server::push::move_notice(&r, false).title,
+            "Moved to mini-1"
+        );
+        // A record written before this field reads without it.
+        let mut v = serde_json::to_value(committed()).unwrap();
+        v.as_object_mut().unwrap().remove("stuck_notified_at");
+        let old: MoveRecord = serde_json::from_value(v).unwrap();
+        assert_eq!(old.stuck_notified_at, None);
+    }
+
+    #[test]
+    fn a_live_target_extends_the_prepare_deadline() {
+        let mut p = progress(MoveSide::Target, MoveStep::Downloading);
+        p.detail = Some("downloading 10% (20/200 MiB)".into());
+        let (mut r, _) = advance(&uploaded(), MoveEvent::TargetReport(p.clone()), t0() + MIN);
+        // Reporting the same line every few minutes (a slow download whose detail is
+        // throttled, or a clone): it is alive, so the deadline waits.
+        for m in [4, 8, 12, 16, 20, 24, 28] {
+            (r, _) = advance(&r, MoveEvent::TargetReport(p.clone()), t0() + m * MIN);
+            let (next, a) = advance(&r, MoveEvent::Tick, t0() + m * MIN + MIN / 2);
+            assert_eq!(next.state, MoveStep::Downloading, "{m} min: {a:?}");
+            r = next;
+        }
+        assert_eq!(
+            r.updated_at,
+            t0() + MIN,
+            "the same line changes nothing written"
+        );
+        // Just seen is not written: the store keeps it in memory only.
+        assert_eq!(
+            r.durable(),
+            MoveRecord {
+                target_seen_at: None,
+                ..r.clone()
+            }
+        );
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("target_seen_at"), "{json}");
+    }
+
+    #[test]
+    fn a_hung_unpack_on_a_live_target_is_cut_off() {
+        // Unpacking says the same thing for long while its agent keeps reporting.
+        let p = progress(MoveSide::Target, MoveStep::Unpacking);
+        let (mut r, _) = advance(
+            &uploaded(),
+            MoveEvent::TargetReport(p.clone()),
+            t0() + 2 * MIN,
+        );
+        for m in (4..=16).step_by(2) {
+            (r, _) = advance(&r, MoveEvent::TargetReport(p.clone()), t0() + m * MIN);
+            let (next, a) = advance(&r, MoveEvent::Tick, t0() + m * MIN);
+            assert_eq!(next.state, MoveStep::Unpacking, "{m} min: {a:?}");
+            r = next;
+        }
+        // Past the deadline and 15 minutes without a change: given up, alive or not.
+        (r, _) = advance(&r, MoveEvent::TargetReport(p), t0() + 18 * MIN);
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + 18 * MIN);
+        assert_eq!(r.state, MoveStep::Aborting, "{a:?}");
+        assert!(a.contains(&MoveAction::Notify));
+    }
+
+    #[test]
+    fn a_move_is_given_up_two_hours_after_its_upload() {
+        // A clone that keeps saying how long it has run, with its agent alive throughout.
+        let mut r = uploaded();
+        let mut m = 1;
+        while m <= 120 {
+            let mut p = progress(MoveSide::Target, MoveStep::Cloning);
+            p.detail = Some(format!("cloning o/repo ({m}m)"));
+            (r, _) = advance(&r, MoveEvent::TargetReport(p), t0() + m * MIN);
+            let (next, a) = advance(&r, MoveEvent::Tick, t0() + m * MIN);
+            assert_eq!(next.state, MoveStep::Cloning, "{m} min: {a:?}");
+            r = next;
+            m += 3;
+        }
+        let mut p = progress(MoveSide::Target, MoveStep::Cloning);
+        p.detail = Some("cloning o/repo (121m)".into());
+        (r, _) = advance(&r, MoveEvent::TargetReport(p), t0() + 121 * MIN);
+        let (r, _) = advance(&r, MoveEvent::Tick, t0() + 121 * MIN);
+        assert_eq!(r.state, MoveStep::Aborting);
+    }
+
+    #[test]
+    fn a_silent_target_does_not() {
+        let mut p = progress(MoveSide::Target, MoveStep::Cloning);
+        p.detail = Some("cloning o/repo (2m)".into());
+        let (r, _) = advance(&uploaded(), MoveEvent::TargetReport(p), t0() + 12 * MIN);
+        let (r, _) = advance(&r, MoveEvent::Tick, t0() + 16 * MIN);
+        assert_eq!(r.state, MoveStep::Cloning);
+        // Silent for over 5 minutes past the deadline: given up.
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + 17 * MIN + MIN / 2);
+        assert_eq!(r.state, MoveStep::Aborting, "{a:?}");
+        assert!(r.error.as_deref().unwrap().contains("15 minutes"));
+        // A server restarted (nothing in memory) takes the target as just seen.
+        let mut p = progress(MoveSide::Target, MoveStep::Cloning);
+        p.detail = Some("cloning o/repo (2m)".into());
+        let (mut r, _) = advance(&uploaded(), MoveEvent::TargetReport(p), t0() + 12 * MIN);
+        r.target_seen_at = None;
+        let (r, _) = advance(&r, MoveEvent::Tick, t0() + 20 * MIN);
+        assert_eq!(r.state, MoveStep::Cloning);
+        assert_eq!(r.target_seen_at, Some(t0() + 20 * MIN));
+        let (r, _) = advance(&r, MoveEvent::Tick, t0() + 26 * MIN);
+        assert_eq!(r.state, MoveStep::Aborting);
     }
 
     #[test]
@@ -1644,7 +1853,8 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let again = MoveStore::open(Some(d.path()));
-        assert_eq!(again.get(&c.id), Some(&c));
+        // All but when the target was last heard from (memory only).
+        assert_eq!(again.get(&c.id), Some(&c.durable()));
         assert_eq!(again.by_session("s1").len(), 1);
         assert_eq!(again.active().len(), 1);
         let o = again.overlay(SystemTime::now());

@@ -25,6 +25,9 @@ const STANDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// What the note says when a session's schedules did not come back.
 pub const NOT_RESTORED: &str = "schedule not restored";
 
+/// How often a clone's elapsed time is written into the move's detail.
+const CLONE_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// [`crate::fleet::proto::Command::MoveUnpack`], kept beside the record while the target
 /// unpacks (a restarted agent carries on with it).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,7 +178,16 @@ async fn unpack_steps(
         rec.detail = None;
         ctx.save(rec)?;
         if !pack_file.is_file() {
-            transfer::download_pack(&ctx.link, &cmd.pack, &pack_file).await?;
+            let mut last = std::time::Instant::now();
+            let mut progress = |done: u64, total: u64| {
+                if last.elapsed() >= super::source::PROGRESS_EVERY {
+                    last = std::time::Instant::now();
+                    rec.detail = Some(format!("downloading {}", transfer::percent(done, total)));
+                    let _ = ctx.save(rec);
+                }
+            };
+            transfer::download_pack(&ctx.link, &cmd.pack, &pack_file, &mut progress).await?;
+            rec.detail = None;
         }
         rec.step = MoveStep::Unpacking;
         ctx.save(rec)?;
@@ -240,6 +252,20 @@ async fn unpack_steps(
             rec.applied = false;
             rec.detail = None;
             ctx.save(rec)?;
+            // The session's branch as the repo has it: one the move fast-forwards is moved back
+            // by an abort.
+            let tip_before = code.branch.as_deref().and_then(|b| {
+                git_out(
+                    &repo,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{b}"),
+                    ],
+                )
+                .ok()
+            });
             let (r, b, c, ro) = (
                 repo.clone(),
                 dir.join("code.bundle"),
@@ -250,6 +276,15 @@ async fn unpack_steps(
                 tokio::task::spawn_blocking(move || git::apply(&r, &b, &c, &ro, &name)).await??;
             let branch = git_out(&wt, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
             rec.created_branch = branch.as_ref().is_some_and(|b| !before.contains(b));
+            let fast_forwarded = !rec.created_branch
+                && branch.is_some()
+                && branch.as_deref() == code.branch.as_deref()
+                && tip_before.as_deref().is_some_and(|t| t != code.head);
+            (rec.ff_from, rec.ff_to) = if fast_forwarded {
+                (tip_before, Some(code.head.clone()))
+            } else {
+                (None, None)
+            };
             rec.ref_name = branch;
             rec.workdir = Some(wt.clone());
             rec.applied = true;
@@ -269,8 +304,19 @@ async fn unpack_steps(
     rec.installed = installed;
     ctx.save(rec)?;
     if !manifest.durable_crons.is_empty() {
-        crons::write_into(&new_cwd, &manifest.durable_crons, &new_cwd)
-            .context("writing the session's durable schedules")?;
+        // At the session's folder, or at the checkout's top where the source had them there.
+        let at_top = &manifest.extra.durable_top_ids;
+        let (top, here): (Vec<_>, Vec<_>) = manifest
+            .durable_crons
+            .iter()
+            .cloned()
+            .partition(|t| at_top.contains(&t.id));
+        for (place, tasks) in [(&new_cwd, here), (&wt, top)] {
+            if !tasks.is_empty() {
+                crons::write_into(place, &tasks, place)
+                    .context("writing the session's durable schedules")?;
+            }
+        }
     }
     let file = trust::claude_json(&prof.dir, &ctx.home);
     trust::grant(&file, &ctx.state_dir, &prof.id, std::slice::from_ref(&wt))
@@ -327,9 +373,33 @@ async fn find_repo(
     rec.step = MoveStep::Cloning;
     rec.detail = Some(format!("cloning {project}"));
     ctx.save(rec)?;
-    let dir = clone::clone(&ctx.clone_root, &project).await?;
+    // A clone says no percent: its time so far, now and then.
+    let started = std::time::Instant::now();
+    let cloning = clone::clone(&ctx.clone_root, &project);
+    tokio::pin!(cloning);
+    let mut tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + CLONE_REFRESH, CLONE_REFRESH);
+    let dir = loop {
+        tokio::select! {
+            done = &mut cloning => break done?,
+            _ = tick.tick() => {
+                rec.detail = Some(format!("cloning {project} ({})", elapsed(started.elapsed())));
+                ctx.save(rec)?;
+            }
+        }
+    };
     clone::remember(&ctx.state_dir, &dir)?;
     Ok(dir)
+}
+
+/// `40s`, `2m`, `1h 5m`.
+fn elapsed(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
 }
 
 /// The new worktree's name: `moved-<first 8 of the session id>`, then `-2`, `-3`… while taken.
@@ -358,7 +428,7 @@ fn branches(repo: &Path) -> BTreeSet<String> {
 }
 
 /// Put the carried ignored files (unpacked under `src`) in the worktree `wt` at their paths
-/// (0600), leaving any file already there alone.
+/// (0600, or 0700 when the owner could run it), leaving any file already there alone.
 fn copy_ignored(src: &Path, wt: &Path) -> Result<()> {
     fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
@@ -387,8 +457,14 @@ fn copy_ignored(src: &Path, wt: &Path) -> Result<()> {
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).context("making an ignored file's folder")?;
         }
-        let bytes = std::fs::read(src.join(&rel)).context("reading an unpacked file")?;
-        crate::fsutil::atomic_write(&to, &bytes, 0o600).context("writing an ignored file")?;
+        let from = src.join(&rel);
+        let bytes = std::fs::read(&from).context("reading an unpacked file")?;
+        let exec = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&from).is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
+        };
+        crate::fsutil::atomic_write(&to, &bytes, if exec { 0o700 } else { 0o600 })
+            .context("writing an ignored file")?;
     }
     Ok(())
 }
@@ -452,6 +528,17 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
                 }
                 if let (true, Some(b)) = (rec.created_branch, rec.ref_name.as_deref()) {
                     let _ = git_out(&repo, &["update-ref", "-d", &format!("refs/heads/{b}")]);
+                }
+                // A branch the move fast-forwarded goes back, unless it moved on since.
+                if let (Some(b), Some(from), Some(to)) = (
+                    rec.ref_name.as_deref(),
+                    rec.ff_from.take(),
+                    rec.ff_to.take(),
+                ) {
+                    let _ = git_out(
+                        &repo,
+                        &["update-ref", &format!("refs/heads/{b}"), &from, &to],
+                    );
                 }
                 drop_incoming(&repo, &name);
             }
@@ -589,7 +676,7 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             // Kept before the resume: from now on its outcome is unknown until the job is read.
             rec.resume_attempted = true;
             ctx.save(rec)?;
-            let note = resume_note(ctx, &manifest, rec, &new_cwd);
+            let note = resume_note(&ctx.machine, &manifest, rec, &new_cwd);
             let resumed = prof
                 .cli
                 .resume_bg(
@@ -615,8 +702,39 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     rec.detail = verify_schedules(ctx, prof, &manifest, &job).await;
     rec.step = MoveStep::Running;
     ctx.save(rec)?;
+    let (cfg, j, extra) = (prof.dir.clone(), job.clone(), manifest.extra.clone());
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || keep_looks(&cfg, &j, &extra)).await {
+        tracing::warn!(move_id = %rec.id, "keeping a moved session's pin, colour or order: {e:#}");
+    }
     let _ = std::fs::remove_file(ctx.file(&rec.id, "manifest.json"));
     Ok(())
+}
+
+/// Give the job `job` here the pin, colour and place in its group the session had on the
+/// source (a colour it has already is kept).
+fn keep_looks(cfg: &Path, job: &str, extra: &pack::Extra) -> Result<()> {
+    use crate::fleet::claude::{jobfiles, pins};
+    let mut errors = Vec::new();
+    if extra.pinned {
+        if let Err(e) = pins::set(cfg, job, true) {
+            errors.push(format!("pin: {e:#}"));
+        }
+    }
+    if let Some(c) = extra.color.as_deref() {
+        if let Err(e) = jobfiles::set_color_if_unset(cfg, job, c) {
+            errors.push(format!("colour: {e:#}"));
+        }
+    }
+    if let Some(o) = extra.order {
+        if let Err(e) = jobfiles::set_order(cfg, job, o) {
+            errors.push(format!("order: {e:#}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("{}", errors.join("; "))
+    }
 }
 
 /// Whether the profile at `cfg` has a job record `job`: `Some(true)` when it runs in
@@ -649,12 +767,15 @@ async fn verify_schedules(
     manifest: &Manifest,
     job: &str,
 ) -> Option<String> {
+    // Waited for and flagged: only the ones the transcript re-arms. The cancelled ones are
+    // asked for in the note, and listed again here once it is asked anyway.
     if manifest.session_crons.is_empty() || armed(ctx, prof, job).await {
         return None;
     }
     let list: Vec<String> = manifest
         .session_crons
         .iter()
+        .chain(manifest.extra.cancelled_crons.iter().filter(|c| !c.durable))
         .map(|c| {
             format!(
                 "cron `{}`, {}, prompt: {}",
@@ -665,7 +786,8 @@ async fn verify_schedules(
         })
         .collect();
     let text = format!(
-        "[pooltime] Re-create these schedules exactly with CronCreate: {}",
+        "[pooltime] Your schedules did not come back after the move. Check CronList first; \
+         create only the missing ones, exactly, with CronCreate: {}",
         list.join("; ")
     );
     if let Err(e) = prof.cli.reply_session(&manifest.session_id, &text).await {
@@ -704,12 +826,12 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// The first message of the moved session.
-fn resume_note(ctx: &MoveCtx, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> String {
+/// The first message of the moved session, now on `machine`.
+fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> String {
     let mut s = format!(
         "[pooltime] This session moved from {} to {}. Your folder is now `{}` (was `{}`).",
         m.from_machine,
-        ctx.machine,
+        machine,
         new_cwd.display(),
         m.old_cwd.display()
     );
@@ -726,6 +848,14 @@ fn resume_note(ctx: &MoveCtx, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
             s.push_str("; all changes are unstaged.");
         }
         None => s.push_str(" Detached HEAD; all changes are unstaged."),
+    }
+    if m.extra.stashes > 0 {
+        s.push_str(&format!(
+            " {} git stash entr{} stayed on {} (they did not move).",
+            m.extra.stashes,
+            if m.extra.stashes == 1 { "y" } else { "ies" },
+            m.from_machine
+        ));
     }
     if let Some(c) = m.code.as_ref().filter(|c| !c.other_unpushed.is_empty()) {
         const SHOWN: usize = 10;
@@ -755,9 +885,36 @@ fn resume_note(ctx: &MoveCtx, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
     }));
     if !schedules.is_empty() {
         s.push_str(&format!(
-            " Your schedules are running again: {}.",
+            " Your schedules should re-arm: {}. Check CronList and re-create only what is \
+             missing.",
             schedules.join("; ")
         ));
+    }
+    if !m.extra.cancelled_crons.is_empty() {
+        let list: Vec<String> = m
+            .extra
+            .cancelled_crons
+            .iter()
+            .map(|c| {
+                format!(
+                    "`{}` {}{}",
+                    c.cron,
+                    c.prompt,
+                    if c.durable { " (durable)" } else { "" }
+                )
+            })
+            .collect();
+        s.push_str(&format!(
+            " You cancelled these schedules while winding down; re-create them with \
+             CronCreate: {}.",
+            list.join("; ")
+        ));
+    }
+    if m.extra.wakeup_pending {
+        s.push_str(
+            " You had a self-paced loop wake-up pending; it did not move. Schedule it again \
+             (ScheduleWakeup) if you still need it.",
+        );
     }
     if !m.in_flight.is_empty() {
         let list: Vec<String> = m
@@ -839,5 +996,72 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
     rec.step = MoveStep::Aborted;
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::claude::activity::LiveCron;
+
+    fn manifest() -> Manifest {
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "move_id": "m1",
+            "session_id": "8e1b4946-9a00-4707-9744-fc42659b67c7",
+            "name": "fix-login",
+            "from_machine": "laptop",
+            "old_cwd": "/Users/me/git/demo",
+            "session_crons": [{"id": "8570e969", "cron": "*/5 * * * *", "prompt": "check CI"}],
+            "durable_crons": [{"id": "c1", "cron": "0 9 * * *", "prompt": "standup",
+                               "createdBySessionId": "8e1b4946-9a00-4707-9744-fc42659b67c7"}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_note_says_what_should_re_arm_and_what_did_not_move() {
+        let rec = AgentMove::new("m1", "s", MoveSide::Target, "laptop");
+        let mut m = manifest();
+        let note = resume_note("mini-1", &m, &rec, Path::new("/Users/me/code/demo"));
+        assert!(
+            note.contains(
+                "Your schedules should re-arm: `*/5 * * * *` check CI; `0 9 * * *` standup \
+                 (durable). Check CronList and re-create only what is missing."
+            ),
+            "{note}"
+        );
+        assert!(!note.contains("running again"), "{note}");
+        assert!(!note.contains("wake-up"), "{note}");
+        assert!(!note.contains("stash"), "{note}");
+
+        m.extra.cancelled_crons = vec![LiveCron {
+            id: Some("feed0001".into()),
+            cron: "*/2 * * * *".into(),
+            prompt: "watch the deploy".into(),
+            recurring: true,
+            durable: false,
+        }];
+        m.extra.wakeup_pending = true;
+        m.extra.stashes = 2;
+        let note = resume_note("mini-1", &m, &rec, Path::new("/Users/me/code/demo"));
+        assert!(
+            note.contains(
+                "You cancelled these schedules while winding down; re-create them with \
+                 CronCreate: `*/2 * * * *` watch the deploy."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "You had a self-paced loop wake-up pending; it did not move. Schedule it again \
+                 (ScheduleWakeup) if you still need it."
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains("2 git stash entries stayed on laptop (they did not move)."),
+            "{note}"
+        );
     }
 }

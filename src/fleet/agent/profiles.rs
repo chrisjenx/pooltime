@@ -647,6 +647,7 @@ case "$1" in
     mkdir -p "$CLAUDE_CONFIG_DIR/jobs/$job"
     printf '{"sessionId":"%s","name":"new","state":"working","cwd":"%s"}' "$(cat "$CLAUDE_CONFIG_DIR/bg-session" 2>/dev/null || echo ffff6666-0000-0000-0000-00000000000f)" "$PWD" > "$CLAUDE_CONFIG_DIR/jobs/$job/state.json"
     printf 'backgrounded · %s · placed\n  claude agents ...\n' "$job" ;;
+  attach) [ -f "$CLAUDE_CONFIG_DIR/attach-wait" ] && sleep 20 ;;
   *) true ;;
 esac
 "#;

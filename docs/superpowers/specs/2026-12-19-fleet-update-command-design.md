@@ -68,8 +68,10 @@ does). Request `{ "check": bool }`. Answer: the status above plus `action`:
 Not `check`: the request records a nudge (below) in every case except `blocked` on a failed
 start, so `current`/`blocked` still hurry the agents (the main use under `latest`, under a pin, or
 after the timer already moved the server). Rate limit: one non-`check` request per 60 s; a second
-in the window gets the first answer. The newest release is cached 10 minutes (unauthenticated
-GitHub allows 60 lookups an hour). Logged as a fleet audit line.
+in the window gets the first answer. The newest release is cached 10 minutes for status
+(unauthenticated GitHub allows 60 lookups an hour); an update request (`check` or not) asks
+afresh, at most every 2 minutes, so a release that just landed is seen, and a failed lookup falls
+back to the cached answer. Logged as a fleet audit line.
 
 **Starting it detached** (behind a `Starter` trait; tests never run either):
 

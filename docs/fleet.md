@@ -1024,7 +1024,7 @@ not part of `prompt`.
 ## Moving a session
 
 A session can move to another machine with its conversation, its code and its schedules, and carry
-on there as the same session: same id, name, pins and colour. The common case is a long job that
+on there as the same session: same id, name, pin, colour and place in its group. The common case is a long job that
 should outlive the laptop (it sleeps, goes offline, travels) and moves to a mini; the other way
 works too, and so does mini to mini. Design:
 `docs/superpowers/specs/2026-12-19-session-move-design.md`.
@@ -1052,12 +1052,16 @@ server is too old to move sessions.
 
 **What the owner sees.** The session's row says `moving → mini-1 · packing`, and the step changes as
 it goes: winding down, stopping, packing, uploading, downloading, cloning (when the target lacks the
-repo), unpacking, prepared, resuming, running, cleaning up, done. `pooltime fleet move` prints each
+repo), unpacking, prepared, resuming, running, cleaning up, done. Uploads and downloads show how far
+they are (`uploading 37% (74/200 MiB)`, `downloading 37% (…)`, every few seconds), and a clone how
+long it has run (`cloning owner/repo (2m)`, every 30 seconds). `pooltime fleet move` prints each
 step and follows it. It exits 0 once the target has run the session for 30 seconds, even when the
 source's cleanup is still pending (the laptop may be asleep); it then prints the cleanup's state.
 It exits 1 when the move fails or is aborted. A failed or aborted move keeps its error on the row
 for 30 minutes, and so does a warning on a finished one (`schedule not restored`). The app sends a
-push, "Moved to mini-1" or "Move failed".
+push, "Moved to mini-1" or "Move failed". When the session can't start on the target after the
+commit, it pushes "Move stuck" ("could not start on mini-1", with the error when pushes include
+names) at once, then again every 30 minutes while it keeps failing.
 
 **What happens.** The server coordinates; each agent step is a command that is allowed to take
 minutes, and progress comes back in the agents' reports. Move state is kept on the server and in a
@@ -1076,27 +1080,45 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    can't move fails the move at once, before the session is told anything. Then
    it marks the session as moving: stop, remove and rewind of it are refused ("the session is
    being moved to mini-1"), and so is opening it (attach) from a view or the app ("the session is
-   moving"). Replies still go through. Pooltime tells the
-   session it is about to move and asks it to finish or stop the current step, stop the background
-   shells, dev servers and subagents it started, and answer with a short handover: what was running
-   and what it needs to start again. The move waits for that answer and for the session to be idle,
-   up to 10 minutes (schedules waiting to fire don't count as busy). On a timeout the move fails
-   and the session is left running, untouched. A session with nothing running and no schedule is
-   not asked.
+   moving"); a view or app that has it open already is closed with "the session is moving to
+   mini-1". Replies still go through. First the source notes what the session has running and
+   scheduled (also with `--force`), so the resume can say so even after the session stops it.
+   Then pooltime tells the session it is about to move and asks it to finish or stop the current
+   step, stop the background shells, dev servers and subagents it started, leave its schedules and
+   loops (`CronCreate`, `/loop`) alone since they move with it, and answer with a short handover:
+   what was running and what it needs to start again. The move waits for that answer (a reply
+   after the message, not before it) and for the session to be idle, up to 10 minutes (schedules
+   waiting to fire don't count as busy). On a timeout the move fails and the session is left
+   running, and told the move was cancelled. A session with nothing running and no schedule is not
+   asked. An agent restarted while it waits doesn't ask again.
 3. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
-   Claude Code keeps under the session's id in the profile), the code, the schedules and the
-   ignored files. From here a failure restarts the session on the source. From the stop until the
-   session runs on the target, replies to it are refused ("the session is stopped while it moves
-   to mini-1"): one would start it again on the source.
-4. **Send.** The source uploads the pack to the fleet server in resumable chunks. After this the
-   source isn't needed: the laptop can sleep. Its cleanup waits until it is back.
+   Claude Code keeps under the session's id in the profile), the code, the schedules, the ignored
+   files, and the session's pin, colour and place in its group. From here a failure restarts the
+   session on the source. From the stop until the session runs on the target, replies to it are
+   refused ("the session is stopped while it moves to mini-1"): one would start it again on the
+   source. The stop waits for a reply already under way to finish, and a reply that was waiting
+   behind it is refused. If anything starts the session again on the source before the upload
+   ends, the move fails and leaves it running there ("the session started again during the
+   move"); if it runs there after the commit, the cleanup stops that copy and says so.
+
+   A move that fails or is aborted after the session was told to wind down tells it: "The move to
+   mini-1 was cancelled (<why>). You are still on laptop in the same folder. Start again what you
+   stopped and carry on."
+4. **Send.** The source uploads the pack to the fleet server in resumable chunks. A dropped
+   connection (a VPN reconnecting, a change of network) is tried again, with pauses growing to 30
+   seconds; the upload, and the target's download, give up only after 10 minutes in which nothing
+   got through, or at once when the server refuses for good. After this the source isn't needed:
+   the laptop can sleep. Its cleanup waits until it is back.
 5. **Unpack** (the target). It finds the repo, or clones it first as a new session on a machine
    without the repo does, and fetches the bundle. The code goes into **a new linked worktree**
    under `<repo>/.claude/worktrees/`, on the session's branch, with the work in progress put back
-   as uncommitted changes. If that branch exists on the target at another commit, or is checked out
-   there, the worktree gets `<branch>-moved-<n>` instead. The target's main checkout and its other
-   worktrees are never touched. The transcript goes into the target profile, the ignored files into
-   the new worktree, and the folder is trusted for the profile.
+   as uncommitted changes. If that branch exists on the target behind the session's commit and is
+   checked out nowhere (a session moved there and back, say), it is fast-forwarded and used, so the
+   branch keeps its name, upstream and PR; an abort moves it back. If it has commits of its own, or
+   is checked out there, the worktree gets `<branch>-moved-<n>` instead. The target's main checkout
+   and its other worktrees are never touched. The transcript goes into the target profile, the
+   ignored files into the new worktree (a file its owner could run stays runnable), and the folder
+   is trusted for the profile.
 6. **Prepare, commit, go.** The target reports `prepared`. Nothing runs there yet. The server then
    records the move as committed: **that is the only moment ownership changes**, so there is never a
    second copy running. Before it, an abort is always safe and the session carries on at the source.
@@ -1104,11 +1126,15 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    (`claude --bg --resume`, same session and job id, with the `--model` and `--effort` it was
    started with, else the model of its last answer) with a first
    message saying it moved, where its folder is now, that all changes are unstaged, what was
-   running before the move, and its handover. The server's row follows the session to the target.
-   A failed start is tried again (every 2 minutes) on the target, never on the source.
+   running before the wind-down, the schedules that should re-arm (to check with `CronList`,
+   re-creating only what is missing), any it cancelled while winding down (to re-create), a
+   self-paced loop's wake-up that did not move (to schedule again with `ScheduleWakeup`), stashes
+   left on the source, and its handover. Its pin, colour and place in its group are set again.
+   The server's row follows the session to the target. A failed start is tried again (every 2
+   minutes) on the target, never on the source.
 7. **Check the schedules.** After the resume the agent checks that Claude Code armed them again.
-   When it can't tell that they are, the row warns `schedule not restored` and says so. It is
-   never silent.
+   When it can't tell that they are, it asks the session once to check `CronList` and create only
+   the missing ones; still missing, the row warns `schedule not restored`. It is never silent.
 8. **Clean up the source.** Whenever the source is next online: `claude rm` of its job, and the
    moved work is kept in a ref `refs/pooltime/moved/<session>/<UTC time>` in the source repo, which
    pooltime never deletes (`git for-each-ref refs/pooltime/moved` lists them). A worktree that
@@ -1175,15 +1201,21 @@ folder a `-` line leaves isn't looked into, so a later `+` for a file in it can'
 **Schedules.** Crons and loops made with `CronCreate` or `/loop` live in the session's transcript,
 so Claude Code arms them again by itself on the resume; slots missed while the session was moving
 are not caught up. A project's durable schedules in `.claude/scheduled_tasks.json` that the session
-created are carried with their ids and written into the new worktree's file (and removed from the
-source's at cleanup), so each slot fires once.
+created are carried with their ids, so each slot fires once. They are looked for in the session's
+folder, its checkout's top and the main checkout's root, and written into the session's folder on
+the target (at the checkout's top when that is where the source had them), then removed from the
+source's file at cleanup. For a session in a main checkout (which stays after the move) they leave
+its file at the stop, so no other session there runs them meanwhile, and go back if the move
+fails or is aborted. A self-paced loop's pending wake-up (`ScheduleWakeup`) is not carried: the
+session is told to schedule it again.
 
 **Abort.** `pooltime fleet move --abort SESSION`, `Ctrl+G` in the view, or **Abort move** in the
 app, until the move is committed. The target stops and deletes what it made, the source respawns
 the session, and the pack is deleted. A move older than 15 minutes since its upload without the
-target reporting `prepared` aborts by itself (longer while the target is still reporting progress
-cloning or unpacking). Aborting while the source has been offline for over 10 minutes ends the move
-at once; the source is told when it returns. After the commit an abort is refused (`409`); the
+target reporting `prepared` aborts by itself, unless the target is still downloading, cloning or
+unpacking and has reported in the last 5 minutes. Even then, an unpack whose step hasn't changed
+for 15 minutes counts as hung, and no move waits more than 2 hours after its upload. Aborting while the source has been offline for
+over 10 minutes ends the move at once; the source is told when it returns. After the commit an abort is refused (`409`); the
 session is the target's.
 
 **`--force`** skips the wind-down: whatever is running stops now, with no handover. It also lets a
@@ -1213,8 +1245,9 @@ source is told when it returns.
   `claude rm <job id>` (Claude Code asks for `--discard-unpushed` when the worktree has commits on
   no remote; the moved work is in the `refs/pooltime/moved/…` ref either way). The server asks
   the source to finish again every 2 minutes; the next try finds the job gone and ends the move.
-- **The target keeps failing to start it** after the commit: the row shows the error and the
-  server sends the start again every 2 minutes. There is no supported way to run it on the source
+- **The target keeps failing to start it** after the commit: the row shows the error, a "Move
+  stuck" push says so (again every 30 minutes while it lasts), and the server sends the start
+  again every 2 minutes. There is no supported way to run it on the source
   again: the target owns it from the commit, and a second copy would follow. Fix what the error
   names on the target (often its Claude Code or its profile), or start it there by hand:
   `claude --bg --resume <session id>` in the session's own folder on the target. That is the new
@@ -1230,8 +1263,9 @@ source is told when it returns.
   on the source. The session is told what was running and starts again what it needs from its
   handover. MCP tasks are bound to the old client's session, so a task is restarted (a fresh watch
   of the same CI run), not continued.
-- Everything comes back unstaged, and stashes aren't carried. Other unpushed local branches (stacked
-  PRs, say) aren't carried either: the move warns with their names, and the session is told.
+- Everything comes back unstaged, and stashes aren't carried (the session is told how many stayed).
+  Other unpushed local branches (stacked PRs, say) aren't carried either: the move warns with their
+  names, and the session is told.
 - Only fleet background sessions move, and only while the source is online to pack. The folder must
   be in a git repo, and the target must have the repo or be able to clone it from GitHub; a repo it
   can't reach is refused.
@@ -2795,7 +2829,8 @@ machine's report as before.
 A Claude Code session on one fleet machine can see the sessions on the other machines and message
 them, through Claude Code's own tools. Claude doesn't need to know the fleet exists. A session on
 `mini-a` shows up in `laptop`'s `ListAgents` and takes `SendMessage` like a local one. Sessions can
-also start new fleet sessions with the `fleet_start` tool. It is on by default and macOS only.
+also start new fleet sessions with the `fleet_start` tool, and stop or remove them with
+`fleet_stop` and `fleet_remove`. It is on by default and macOS only.
 
 ### What appears
 
@@ -2888,11 +2923,11 @@ are not written: in them, messages across modes are held for review, as Claude C
 sessions. This setting means a session on any fleet machine can wake sessions here in any mode,
 including ones that run without prompts. See the trust note below.
 
-### Starting sessions: `fleet_start` and `fleet_machines`
+### Starting and ending sessions: `fleet_start`, `fleet_machines`, `fleet_stop`, `fleet_remove`
 
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
-machine token through the same `headersHelper` as the other fleet entries. It has two tools:
+machine token through the same `headersHelper` as the other fleet entries. It has four tools:
 
 - `fleet_machines`: the online machines that serve the profile, with role, load and whether each
   accepts `fleet_start`.
@@ -2903,6 +2938,14 @@ machine token through the same `headersHelper` as the other fleet entries. It ha
   placed the same way among the machines at that location. The session starts in the same
   profile, shows in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that
   asked), and pushes like any other session.
+- `fleet_stop`: stops a session in the same profile, on whichever machine holds it (as Stop in
+  the view: `claude stop`). Its worktree and transcript stay.
+- `fleet_remove`: removes a session in the same profile (as Remove in the view: `claude rm`). The
+  machine refuses one whose worktree has commits that are on no remote, and the tool says why.
+
+Both take `session`: the session id `fleet_start` answered, its job id, or its exact name (when
+only one session has it). This lets a session clean up after the ones it started, for example
+removing a helper once its pull request is merged.
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
@@ -2915,7 +2958,9 @@ yours (as for the pool's entry).
   `accept_starts` on, and that is the default. The prompt becomes a real session there, under that
   machine's own Claude Code settings. Machines you don't want to take starts set
   `[peers] accept_starts = false` (`pooltime agent doctor` shows the state). The server also
-  refuses `fleet_start` for a profile the calling machine doesn't serve. Likewise any machine can
+  refuses `fleet_start` for a profile the calling machine doesn't serve. The same holds for
+  `fleet_stop` and `fleet_remove`: any machine that serves a profile can stop or remove any of
+  that profile's sessions on every machine, not just the ones it started. Likewise any machine can
   message sessions on every machine with `inbound` on, in the profiles both serve; set
   `inbound = false` where that is not wanted.
 - **Starts are bounded**, because sessions can start sessions that start sessions: each machine may

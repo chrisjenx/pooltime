@@ -1,6 +1,7 @@
 //! `POST /fleet/v1/fleet-mcp/{profile}`: the fleet server's own MCP for Claude Code sessions,
-//! with `fleet_start` (start a session on a machine, or one the server picks) and
-//! `fleet_machines` (which machines serve the profile). Claude Code has no native tool that
+//! with `fleet_start` (start a session on a machine, or one the server picks),
+//! `fleet_machines` (which machines serve the profile), and `fleet_stop` / `fleet_remove` (end a
+//! session in the profile, such as one it started, or itself, once its work is done). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -20,7 +21,7 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 
 use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
-use crate::fleet::proto::capability;
+use crate::fleet::proto::{capability, Command};
 use crate::fleet::server::peers;
 use crate::fleet::server::FleetState;
 
@@ -79,6 +80,10 @@ async fn handle(
             match params.get("name").and_then(Value::as_str) {
                 Some("fleet_start") => fleet_start(&state, &caller, &profile, &args).await,
                 Some("fleet_machines") => fleet_machines(&state, &caller, &profile),
+                Some("fleet_stop") => fleet_end(&state, &caller, &profile, &args, End::Stop).await,
+                Some("fleet_remove") => {
+                    fleet_end(&state, &caller, &profile, &args, End::Remove).await
+                }
                 Some(other) => {
                     return Ok(rpc_error(
                         id,
@@ -113,7 +118,9 @@ fn initialize(params: &Value) -> Value {
         "instructions": "The pooltime fleet: fleet_machines lists the machines serving this \
             Claude Code profile (role, load, whether they take starts); fleet_start starts a new \
             session in a project on one of them (or one the fleet server picks). A started \
-            session shows in ListAgents and takes SendMessage like any other.",
+            session shows in ListAgents and takes SendMessage like any other. fleet_stop and \
+            fleet_remove end a session in this profile (one you started, or your own) once its \
+            work is done.",
     })
 }
 
@@ -140,7 +147,28 @@ fn tools() -> Value {
             "description": "List the online fleet machines serving this Claude Code profile: role, load, and whether each accepts sessions started through fleet_start.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
         },
+        {
+            "name": "fleet_stop",
+            "description": "Stop a Claude Code session in this profile on any fleet machine (one you started with fleet_start, or your own): its process ends, it stays listed and can be resumed. Name it by the session id fleet_start answered, its 8-character job id, or its exact name.",
+            "inputSchema": session_schema(),
+        },
+        {
+            "name": "fleet_remove",
+            "description": "Remove a Claude Code session in this profile from its fleet machine for good, stopping it first if it runs: for one you started that has finished and whose work is merged, or your own. Claude Code refuses while its worktree holds commits on no remote. Name it by the session id fleet_start answered, its 8-character job id, or its exact name.",
+            "inputSchema": session_schema(),
+        },
     ]})
+}
+
+fn session_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "session": { "type": "string", "description": "The session id (from fleet_start), its 8-character job id, or its exact name" },
+        },
+        "required": ["session"],
+        "additionalProperties": false,
+    })
 }
 
 fn text(t: impl Into<String>, is_error: bool) -> Value {
@@ -309,6 +337,139 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         ),
         false,
     )
+}
+
+/// What [`fleet_end`] does to a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Stop,
+    Remove,
+}
+
+impl End {
+    fn tool(self) -> &'static str {
+        match self {
+            End::Stop => "fleet_stop",
+            End::Remove => "fleet_remove",
+        }
+    }
+}
+
+/// Whether a live row is in `profile`: its own profile, or (a session from an agent that names
+/// none) its machine serves it.
+fn in_profile(state: &FleetState, s: &crate::fleet::proto::FleetSession, profile: &str) -> bool {
+    match s.info.profile.as_deref() {
+        Some(p) => p == profile,
+        None => state
+            .registry()
+            .report_of(&s.machine)
+            .is_some_and(|r| peers::serves(r, profile)),
+    }
+}
+
+/// The live session in `profile` that `name` names: its session id, its job id, or its exact
+/// name (one session only).
+fn find_session(
+    state: &FleetState,
+    profile: &str,
+    name: &str,
+) -> Result<crate::fleet::proto::FleetSession, String> {
+    let rows: Vec<_> = state
+        .snapshot()
+        .sessions
+        .into_iter()
+        .filter(|s| in_profile(state, s, profile))
+        .collect();
+    if let Some(s) = rows
+        .iter()
+        .find(|s| s.info.session_id == name || (!s.info.job_id.is_empty() && s.info.job_id == name))
+    {
+        return Ok(s.clone());
+    }
+    let named: Vec<_> = rows.iter().filter(|s| s.info.name == name).collect();
+    match named.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!(
+            "no running fleet session in this profile is {name:?} (use the session id fleet_start answered, its job id, or its exact name)"
+        )),
+        many => Err(format!(
+            "{} sessions are named {name:?}: name one by its session id ({})",
+            many.len(),
+            many.iter()
+                .map(|s| format!("{} on {}", s.info.session_id, s.machine))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// `fleet_stop` / `fleet_remove`: end a session in `profile`, on whichever machine holds it.
+async fn fleet_end(
+    state: &FleetState,
+    caller: &str,
+    profile: &str,
+    args: &Value,
+    end: End,
+) -> Value {
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let Some(name) = arg(args, "session") else {
+        return tool_error(format!(
+            "{} needs `session`: the session id, its job id, or its exact name",
+            end.tool()
+        ));
+    };
+    let row = match find_session(state, profile, name) {
+        Ok(r) => r,
+        Err(e) => return tool_error(e),
+    };
+    let id = row.info.session_id.clone();
+    let command = match end {
+        End::Stop => Command::Stop {
+            session_id: id.clone(),
+        },
+        End::Remove => Command::Remove {
+            session_id: id.clone(),
+        },
+    };
+    let shown = if row.info.name.is_empty() {
+        id.clone()
+    } else {
+        format!("\"{}\"", row.info.name)
+    };
+    match state
+        .call(&row.machine, command, state.settings.command_wait)
+        .await
+    {
+        Ok(r) if r.ok => {
+            let done = match end {
+                End::Stop => "Stopped",
+                End::Remove => "Removed",
+            };
+            text(
+                format!("{done} {shown} on {} (session {id}).", row.machine),
+                false,
+            )
+        }
+        Ok(r) => tool_error(format!(
+            "machine {} couldn't {} {shown}: {}",
+            row.machine,
+            match end {
+                End::Stop => "stop",
+                End::Remove => "remove",
+            },
+            r.error
+                .as_deref()
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or("no reason given")
+        )),
+        Err(crate::fleet::server::CallError::Enqueue(e)) => tool_error(e.to_string()),
+        Err(crate::fleet::server::CallError::Timeout) => tool_error(format!(
+            "machine {} did not answer in time; check the session with ListAgents before trying again",
+            row.machine
+        )),
+    }
 }
 
 /// A `fleet_start`'s running slot ([`peers::Starts::admit`]): given back when dropped, unless
@@ -540,6 +701,154 @@ mod tests {
         r["content"][0]["text"].as_str().unwrap()
     }
 
+    async fn call_tool(state: &Arc<FleetState>, token: &str, tool: &str, args: Value) -> Value {
+        let v = rpc(
+            state,
+            "personal",
+            token,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": tool, "arguments": args}}),
+        )
+        .await;
+        v["result"].clone()
+    }
+
+    fn row(id: &str, job: &str, name: &str, profile: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            session_id: id.into(),
+            job_id: job.into(),
+            name: name.into(),
+            profile: profile.map(Into::into),
+            ..SessionInfo::default()
+        }
+    }
+
+    /// `three` with mini-1 holding sessions (stop and remove capable), a second profile's too.
+    fn with_sessions(state: &Arc<FleetState>) -> String {
+        let laptop = three(state);
+        let mut m = machine(
+            &[STARTS, &[capability::STOP, capability::REMOVE]].concat(),
+            true,
+        );
+        m.profiles.push(ProfileInfo {
+            id: "work".into(),
+            ..ProfileInfo::default()
+        });
+        m.sessions = vec![
+            row("s-1111", "11111111", "watch slack", Some("personal")),
+            row("s-2222", "22222222", "twin", Some("personal")),
+            row("s-3333", "33333333", "twin", Some("personal")),
+            row("s-4444", "44444444", "work thing", Some("work")),
+        ];
+        state.registry().report("mini-1", m, Instant::now());
+        laptop
+    }
+
+    /// Answer every Stop/Remove for `machine` (`ok`, or refused); the commands seen.
+    fn answer_ends(
+        state: &Arc<FleetState>,
+        machine: &'static str,
+        ok: bool,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<Command>>>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (state, seen2) = (state.clone(), seen.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let cmds = state.registry().take_commands(machine);
+                for q in cmds {
+                    seen2.lock().unwrap().push(q.command.clone());
+                    let r = CommandResult {
+                        ok,
+                        error: (!ok).then(|| "its worktree has commits on no remote".into()),
+                        ..CommandResult::default()
+                    };
+                    state.registry().complete(machine, &q.id, r, Instant::now());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        (task, seen)
+    }
+
+    #[tokio::test]
+    async fn fleet_stop_and_remove_end_a_session_in_the_profile_by_id_job_or_name() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        for (tool, arg, want) in [
+            (
+                "fleet_stop",
+                "s-1111",
+                Command::Stop {
+                    session_id: "s-1111".into(),
+                },
+            ),
+            (
+                "fleet_stop",
+                "11111111",
+                Command::Stop {
+                    session_id: "s-1111".into(),
+                },
+            ),
+            (
+                "fleet_remove",
+                "watch slack",
+                Command::Remove {
+                    session_id: "s-1111".into(),
+                },
+            ),
+        ] {
+            let (task, seen) = answer_ends(&state, "mini-1", true);
+            let r = call_tool(&state, &laptop, tool, json!({"session": arg})).await;
+            task.abort();
+            assert_eq!(*seen.lock().unwrap(), [want], "{tool} {arg}");
+            assert_eq!(r["isError"], false, "{r}");
+            assert!(
+                result_text(&r).contains("on mini-1 (session s-1111)"),
+                "{r}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_end_refuses_other_profiles_ambiguous_names_and_says_why_a_machine_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let r = call_tool(&state, &laptop, "fleet_stop", json!({"session": "s-4444"})).await;
+        assert_eq!(r["isError"], true, "another profile's session: {r}");
+        let r = call_tool(&state, &laptop, "fleet_remove", json!({"session": "twin"})).await;
+        assert_eq!(r["isError"], true);
+        assert!(result_text(&r).contains("2 sessions are named"), "{r}");
+        let r = call_tool(&state, &laptop, "fleet_remove", json!({})).await;
+        assert_eq!(r["isError"], true);
+        assert!(result_text(&r).contains("needs `session`"), "{r}");
+        let (task, _) = answer_ends(&state, "mini-1", false);
+        let r = call_tool(
+            &state,
+            &laptop,
+            "fleet_remove",
+            json!({"session": "s-2222"}),
+        )
+        .await;
+        task.abort();
+        assert_eq!(r["isError"], true);
+        assert!(result_text(&r).contains("commits on no remote"), "{r}");
+        // A caller outside the profile can't use them at all.
+        let r = rpc(
+            &state,
+            "nobody",
+            &laptop,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "fleet_stop", "arguments": {"session": "s-1111"}}}),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], true);
+    }
+
     #[tokio::test]
     async fn tools_list_has_fleet_start_and_fleet_machines() {
         let d = tempfile::tempdir().unwrap();
@@ -554,7 +863,16 @@ mod tests {
         .await;
         let tools = v["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["fleet_start", "fleet_machines"]);
+        assert_eq!(
+            names,
+            [
+                "fleet_start",
+                "fleet_machines",
+                "fleet_stop",
+                "fleet_remove"
+            ]
+        );
+        assert_eq!(tools[2]["inputSchema"]["required"], json!(["session"]));
         assert_eq!(
             tools[0]["inputSchema"]["required"],
             json!(["project", "prompt"])

@@ -302,8 +302,9 @@ that are online and serve the session's Claude profile are listed, never its own
 finishes what it is doing first. The step shows on the session's row and under its bar (`moving →
 mini-1 · packing`), with an error in red and a warning (`schedule not restored`) in amber. Until
 the move is committed, **Abort move** keeps the session where it was. A push says "Moved to
-mini-1" or "Move failed". The action is hidden when the fleet server can't move sessions. A forced
-move (stop whatever runs, or go to an older Claude Code) is only in the CLI: `pooltime fleet move`.
+mini-1", "Move failed", or "Move stuck" when the session can't start on the target after the
+commit (repeated every 30 minutes while it lasts). The action is hidden when the fleet server
+can't move sessions. A forced move (stop whatever runs, or go to an older Claude Code) is only in the CLI: `pooltime fleet move`.
 
 ## Shortcuts and sharing
 

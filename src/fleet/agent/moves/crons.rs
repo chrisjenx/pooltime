@@ -85,6 +85,62 @@ pub fn take_for(project: &Path, session_id: &str) -> Vec<DurableTask> {
         .collect()
 }
 
+/// The folders whose `.claude/scheduled_tasks.json` may hold a session's durable crons: its
+/// own folder `cwd`, its checkout's top `top`, and the main checkout's root (the git common
+/// dir's parent, for a linked worktree), each once.
+pub fn places(cwd: &Path, top: &Path) -> Vec<PathBuf> {
+    let main = super::git_out(
+        top,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .map(PathBuf::from)
+    .filter(|c| c.file_name().is_some_and(|n| n == ".git"))
+    .and_then(|c| c.parent().map(Path::to_path_buf));
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in [Some(cwd.to_path_buf()), Some(top.to_path_buf()), main]
+        .into_iter()
+        .flatten()
+    {
+        if !out.iter().any(|o| canon(o) == canon(&p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The durable crons `session_id` created in any of `places`, each with the folder whose file
+/// holds it; an id in two files counts once (the first).
+pub fn take_from(places: &[PathBuf], session_id: &str) -> Vec<(PathBuf, DurableTask)> {
+    let mut out: Vec<(PathBuf, DurableTask)> = Vec::new();
+    for p in places {
+        for t in take_for(p, session_id) {
+            if !out.iter().any(|(_, o)| o.id == t.id) {
+                out.push((p.clone(), t));
+            }
+        }
+    }
+    out
+}
+
+/// Put `tasks` back into `project`'s file as they were (one whose id is there already is left).
+pub fn restore(project: &Path, tasks: &[DurableTask]) -> Result<()> {
+    let mut file = load(project)?.unwrap_or_default();
+    let mut changed = false;
+    for t in tasks {
+        if file.tasks.iter().any(|e| id_of(e) == Some(&t.id)) {
+            continue;
+        }
+        file.tasks.push(serde_json::to_value(t)?);
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    save(project, &file)
+}
+
 /// Put `tasks` into `project`'s file (an entry with the same id is replaced, others are kept),
 /// each with `createdInProject` set to `new_project`.
 pub fn write_into(project: &Path, tasks: &[DurableTask], new_project: &Path) -> Result<()> {
@@ -201,6 +257,82 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0]["id"], "feed0001");
         remove_from(&tmp.path().join("none"), &["x".into()]).unwrap();
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = crate::fleet::git::command()
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn durable_crons_are_found_in_the_folder_the_top_and_the_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "one"]);
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "w", ".claude/worktrees/w"],
+        );
+        let top = repo.join(".claude/worktrees/w");
+        let cwd = top.join("sub");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let places = places(&cwd, &top);
+        assert_eq!(places, [cwd.clone(), top.clone(), repo.clone()]);
+        // In the main checkout's own folder: one place.
+        assert_eq!(super::places(&repo, &repo), std::slice::from_ref(&repo));
+
+        put(&cwd, json!({"tasks": [entry("c-cwd", SID)]}));
+        put(
+            &top,
+            json!({"tasks": [entry("c-top", SID), entry("c-cwd", SID)]}),
+        );
+        put(
+            &repo,
+            json!({"tasks": [entry("c-main", SID), entry("x", "other")]}),
+        );
+        let got = take_from(&places, SID);
+        let ids: Vec<(&Path, &str)> = got
+            .iter()
+            .map(|(p, t)| (p.as_path(), t.id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (cwd.as_path(), "c-cwd"),
+                (top.as_path(), "c-top"),
+                (repo.as_path(), "c-main")
+            ]
+        );
+
+        // Taken out and put back as they were.
+        let main: Vec<DurableTask> = vec![got[2].1.clone()];
+        remove_from(&repo, &["c-main".into()]).unwrap();
+        assert_eq!(tasks(&repo).len(), 1);
+        restore(&repo, &main).unwrap();
+        restore(&repo, &main).unwrap();
+        let back = tasks(&repo);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[1]["createdInProject"], "/Users/me/git/demo");
     }
 
     #[test]
