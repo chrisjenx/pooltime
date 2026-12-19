@@ -3746,3 +3746,215 @@ fn the_helper_is_found_again_after_an_upgrade_replaced_it() {
         None
     );
 }
+
+/// The fleet with moves on: the server and laptop, mini-1 and mini-2 (remote, profile
+/// `default`) can move; mini-3 serves another profile.
+fn movable() -> App {
+    use crate::fleet::proto::{server_capability, MachineLocation, ProfileInfo};
+    let mut snap = fleet();
+    snap.server_capabilities = vec![server_capability::MOVE.into()];
+    let profile = |id: &str| ProfileInfo {
+        id: id.into(),
+        label: id.into(),
+        ..Default::default()
+    };
+    let mut mini2 = machine("mini-2", "mini-2.local", true);
+    mini2.profiles = vec![profile("default")];
+    let mut mini3 = machine("mini-3", "mini-3.local", true);
+    mini3.profiles = vec![profile("work")];
+    snap.machines.push(mini2);
+    snap.machines.push(mini3);
+    for m in &mut snap.machines {
+        m.capabilities = vec!["dispatch".into(), "move".into()];
+        if m.profiles.is_empty() {
+            m.profiles = vec![profile("default")];
+        }
+    }
+    snap.machines[0].location = Some(MachineLocation::Local);
+    for s in &mut snap.sessions {
+        s.info.profile = Some("default".into());
+        s.info.cwd = "/r/app".into();
+    }
+    let mut a = App::new(Some("laptop".into()));
+    a.connected = true;
+    a.local_cc = Some("2.1.333 (Claude Code)".into());
+    a.set_snapshot(snap);
+    a
+}
+
+fn ctrl_g(a: &mut App) -> super::app::Action {
+    a.handle_key(
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        Instant::now(),
+    )
+}
+
+fn moving(to: &str, step: crate::fleet::proto::MoveStep) -> crate::fleet::proto::Moving {
+    crate::fleet::proto::Moving {
+        move_id: "m0123456789abcdef".into(),
+        to: to.into(),
+        from: "laptop".into(),
+        step,
+        detail: None,
+        error: None,
+        started_at: "2026-12-19T10:00:00Z".into(),
+    }
+}
+
+#[test]
+fn ctrl_g_opens_move_picker_without_own_machine() {
+    let mut a = movable();
+    a.select(&RowId::session("laptop-api refactor"));
+    assert!(screen(&a, 120, 30).contains("ctrl+g"), "the hint names it");
+    ctrl_g(&mut a);
+    let pick = a.move_pick.as_ref().expect("the picker is open");
+    let labels: Vec<&str> = pick.choices.iter().map(|c| c.label.as_str()).collect();
+    // Not laptop (its own), not mini-04 (offline), not mini-3 (another profile).
+    assert_eq!(labels, ["@remote", "@local", "mini-1", "mini-2"]);
+    let shown = screen(&a, 120, 30);
+    assert!(shown.contains("❯ @remote"), "{shown}");
+    assert!(shown.contains("mini-2"), "{shown}");
+    assert!(shown.contains("busy"), "placement line: {shown}");
+    assert!(shown.contains("esc to cancel"), "{shown}");
+    // Esc closes it, nothing sent.
+    let esc = a.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        Instant::now(),
+    );
+    assert_eq!(esc, super::app::Action::None);
+    assert!(a.move_pick.is_none());
+
+    // An older server can't move: no hint, and the key says so.
+    let mut old = movable();
+    old.snap.server_capabilities.clear();
+    old.select(&RowId::session("laptop-api refactor"));
+    ctrl_g(&mut old);
+    assert!(old.move_pick.is_none());
+    assert!(!screen(&old, 120, 30).contains("ctrl+g to move"));
+}
+
+#[test]
+fn picker_choice_sends_move() {
+    use super::app::Action;
+    let mut a = movable();
+    a.select(&RowId::session("laptop-api refactor"));
+    ctrl_g(&mut a);
+    let now = Instant::now();
+    a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), now);
+    a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), now);
+    match a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now) {
+        Action::Move { session, to } => {
+            assert_eq!(session.info.session_id, "laptop-api refactor");
+            assert_eq!(to, "mini-1");
+        }
+        other => panic!("not a move: {other:?}"),
+    }
+    assert!(a.move_pick.is_none());
+    // `@remote` goes as the word, for the server to place.
+    ctrl_g(&mut a);
+    match a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now) {
+        Action::Move { to, .. } => assert_eq!(to, "@remote"),
+        other => panic!("not a move: {other:?}"),
+    }
+}
+
+#[test]
+fn moving_row_shows_step() {
+    use crate::fleet::proto::MoveStep;
+    let rgb = |r, g, b| Color::Rgb(r, g, b);
+    let mut a = movable();
+    let mut snap = a.snap.clone();
+    let at = |snap: &Snapshot, name: &str| {
+        snap.sessions
+            .iter()
+            .position(|s| s.info.name == name)
+            .unwrap()
+    };
+    let i = at(&snap, "api refactor");
+    snap.sessions[i].info.moving = Some(moving("mini-1", MoveStep::Packing));
+    let i = at(&snap, "flaky test hunt");
+    let mut failed = moving("mini-2", MoveStep::Aborted);
+    failed.error = Some("the pack is too big".into());
+    snap.sessions[i].info.moving = Some(failed);
+    let i = at(&snap, "Docs: tidy README");
+    let mut warned = moving("mini-1", MoveStep::Done);
+    warned.detail = Some("schedule not restored".into());
+    snap.sessions[i].info.moving = Some(warned);
+    let i = at(&snap, "mac studio speedup");
+    let mut cloning = moving("mini-2", MoveStep::Cloning);
+    cloning.from = "mini-1".into();
+    cloning.detail = Some("fetching 40%".into());
+    snap.sessions[i].info.moving = Some(cloning);
+    a.set_snapshot(snap);
+    let shown = screen(&a, 120, 30);
+    assert!(shown.contains("moving → mini-1 · packing"), "{shown}");
+    assert!(
+        shown.contains("moving → mini-2 · cloning · fetching 40%"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("move failed: the pack is too big"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("moved from laptop · schedule not restored"),
+        "{shown}"
+    );
+    let buf = rendered(&a, 120, 30);
+    let (x, y) = find(&buf, "move failed");
+    assert_eq!(buf[(x, y)].fg, rgb(0xe5, 0x53, 0x4b), "error in red");
+    let (x, y) = find(&buf, "moved from laptop");
+    assert_eq!(buf[(x, y)].fg, rgb(0xff, 0xc1, 0x07), "warning in amber");
+    let (x, y) = find(&buf, "moving → mini-2");
+    assert_eq!(
+        buf[(x, y)].fg,
+        rgb(0xff, 0xc1, 0x07),
+        "a detail is a warning"
+    );
+}
+
+#[test]
+fn ctrl_g_on_moving_session_offers_abort() {
+    use super::app::Action;
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    let mut snap = a.snap.clone();
+    let i = snap
+        .sessions
+        .iter()
+        .position(|s| s.info.name == "api refactor")
+        .unwrap();
+    snap.sessions[i].info.moving = Some(moving("mini-1", MoveStep::Uploading));
+    a.set_snapshot(snap.clone());
+    a.select(&RowId::session("laptop-api refactor"));
+    ctrl_g(&mut a);
+    let labels: Vec<&str> = a
+        .move_pick
+        .as_ref()
+        .unwrap()
+        .choices
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert_eq!(labels, ["abort move"]);
+    assert!(screen(&a, 120, 30).contains("abort move"));
+    let now = Instant::now();
+    match a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now) {
+        Action::AbortMove { session, move_id } => {
+            assert_eq!(session.info.session_id, "laptop-api refactor");
+            assert_eq!(move_id, "m0123456789abcdef");
+        }
+        other => panic!("not an abort: {other:?}"),
+    }
+    // Once committed it can't be aborted: no picker, the status says why.
+    snap.sessions[i].info.moving = Some(moving("mini-1", MoveStep::Resuming));
+    a.set_snapshot(snap.clone());
+    ctrl_g(&mut a);
+    assert!(a.move_pick.is_none());
+    assert!(screen(&a, 120, 30).contains("already moved"));
+    // A move that ended offers a new one.
+    snap.sessions[i].info.moving = Some(moving("mini-1", MoveStep::Aborted));
+    a.set_snapshot(snap);
+    ctrl_g(&mut a);
+    assert_eq!(a.move_pick.as_ref().unwrap().choices[0].label, "@remote");
+}

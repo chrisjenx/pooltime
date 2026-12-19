@@ -11,7 +11,8 @@ use ratatui::Frame;
 use super::app::{App, Pointer};
 use super::model::{
     age, badge_rgb, done_but_working, glyph, pad, pr_cell, pr_tone, row_age, scroll_offset,
-    state_group, state_label, summary, truncate, Entry, Group, Head, PrTone, RowId, ViewMode,
+    state_group, state_label, summary, truncate, Entry, Group, Head, MoveTone, PrTone, RowId,
+    ViewMode,
 };
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
@@ -190,6 +191,15 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
+    } else if let Some(m) = &s.info.moving {
+        let (text, tone) = super::model::move_note(m);
+        let style = match tone {
+            MoveTone::Busy => Style::new().fg(LAVENDER),
+            MoveTone::Warning => Style::new().fg(AMBER),
+            MoveTone::Error => Style::new().fg(RED),
+            MoveTone::Quiet => grey(),
+        };
+        (text, style)
     } else if let Some(note) = app.assistant_note(s, now_ms) {
         (note, grey())
     } else if app.mode == ViewMode::Folder {
@@ -513,6 +523,18 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
     if app.renaming.is_some() {
         return "enter to save · esc to cancel".into();
     }
+    if let Some(pick) = &app.move_pick {
+        let name = app
+            .snap
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == pick.session_id)
+            .map_or("", |s| s.info.name.as_str());
+        return match pick.choices.first() {
+            Some(c) if c.to.is_none() => format!("{name}: enter to abort the move · esc to cancel"),
+            _ => format!("move {name}: ↑/↓ to choose · enter to move · esc to cancel"),
+        };
+    }
     if app.peek {
         return if app.reply.is_empty() {
             "enter to open · space to close · ctrl+x to remove"
@@ -547,6 +569,10 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         } else {
             format!("{fold} · ? for shortcuts")
         };
+    }
+    if app.can_move() && width >= 90 {
+        return "enter to open · space to reply · ctrl+x to remove · ctrl+g to move · ? for shortcuts"
+            .into();
     }
     "enter to open · space to reply · ctrl+x to remove · ? for shortcuts".into()
 }
@@ -623,7 +649,12 @@ fn help_cells(app: &App) -> [&'static str; 16] {
         "ctrl+f to find",
         "ctrl+j for newline",
         "opt+1-9 to open",
-        "? to close",
+        // The close key is `?` (or esc) again; the move key takes its place where it works.
+        if app.can_move() {
+            "ctrl+g to move"
+        } else {
+            "? to close"
+        },
         "ctrl+o to choose machine",
         "ctrl+] to leave a session",
         "ctrl+v to paste an image",
@@ -1289,7 +1320,18 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let inner_w = peek_inner(area.width);
     let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
     let input = input_lines(app, area.width);
-    let suggestions = app.suggestions();
+    // The ctrl+g picker lists where it goes in the completions' place.
+    let suggestions = match &app.move_pick {
+        Some(pick) => pick
+            .choices
+            .iter()
+            .map(|c| super::model::Suggestion {
+                text: c.label.clone(),
+                detail: c.detail.clone(),
+            })
+            .collect(),
+        None => app.suggestions(),
+    };
     // The reply's completions go in the peek box, under the reply line.
     let (reply_suggestions, suggestions) = if peek_parts.is_some() {
         (suggestions, Vec::new())
@@ -1419,7 +1461,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         frame.render_widget(
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
-                app.sugg_index,
+                app.move_pick.as_ref().map_or(app.sugg_index, |p| p.index),
                 SUGGESTIONS_SHOWN,
                 width,
             )),

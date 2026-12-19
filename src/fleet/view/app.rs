@@ -9,9 +9,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventK
 use super::assistant::{self, Scope};
 use super::input::Input;
 use super::model::{
-    command_suggestions, entries, file_suggestions, mention_suggestions, pick_repo, session_repo,
-    word_at, Entry, Filter, GroupKey, Head, NewSession, ProfileFilter, RowId, Suggestion, Targets,
-    ViewMode,
+    command_suggestions, entries, file_suggestions, mention_suggestions, move_phase, pick_repo,
+    session_repo, step_words, word_at, Entry, Filter, GroupKey, Head, MovePhase, NewSession,
+    ProfileFilter, RowId, Suggestion, Targets, ViewMode,
 };
 use crate::config::{Care, Level};
 use crate::fleet::proto::{capability, server_capability, FleetSession, SessionInfo, Snapshot};
@@ -141,6 +141,34 @@ pub enum Action {
         id: i64,
         text: Option<String>,
     },
+    /// Move a session to `to`: a machine, `@remote` or `@local` (ctrl+g).
+    Move {
+        session: FleetSession,
+        to: String,
+    },
+    /// Give up a session's move before it is committed.
+    AbortMove {
+        session: FleetSession,
+        move_id: String,
+    },
+}
+
+/// The ctrl+g picker: where a session can move to, or the abort of its move.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovePick {
+    pub session_id: String,
+    pub choices: Vec<MoveChoice>,
+    pub index: usize,
+}
+
+/// One line of the [`MovePick`]: what it says and does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoveChoice {
+    pub label: String,
+    /// Where it would land and how loaded that is (the placement summary), or why not.
+    pub detail: String,
+    /// The target sent (`mini-1`, `@remote`), or `None` for the abort.
+    pub to: Option<String>,
 }
 
 /// What is under the mouse pointer.
@@ -326,6 +354,8 @@ pub struct App {
     /// The session being renamed, and the name so far. Snapshots never touch it: what is typed
     /// stays, even when the session renames itself meanwhile.
     pub renaming: Option<(String, Input)>,
+    /// The ctrl+g picker, while open.
+    pub move_pick: Option<MovePick>,
     /// The name the rename started from: Enter on it unchanged renames nothing.
     rename_from: String,
     pub help: bool,
@@ -416,6 +446,7 @@ impl App {
             input_images: Vec::new(),
             reply_images: Vec::new(),
             renaming: None,
+            move_pick: None,
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
@@ -1319,6 +1350,9 @@ impl App {
         if self.renaming.is_some() {
             return self.rename_key(key, now);
         }
+        if self.move_pick.is_some() {
+            return self.move_pick_key(key, now);
+        }
         let peeking = self.peek;
         let action = self.key_in_view(key, now, second_esc);
         if self.peek != peeking {
@@ -1717,6 +1751,10 @@ impl App {
                 Action::None
             }
             KeyCode::Char('x') if ctrl => self.ctrl_x(now),
+            KeyCode::Char('g') if ctrl => {
+                self.open_move_pick(now);
+                Action::None
+            }
             KeyCode::Char('t') if ctrl => self.toggle_pin(now),
             KeyCode::Char('r') if ctrl => {
                 if let Some(s) = self.selected_session() {
@@ -2361,29 +2399,7 @@ impl App {
         let Some((repo, _)) = self.target() else {
             return Some(at);
         };
-        let reports: Vec<MachineReport> = self
-            .snap
-            .machines
-            .iter()
-            .map(|m| MachineReport {
-                machine: m.name.clone(),
-                capabilities: m.capabilities.clone(),
-                repos: m.repos.clone(),
-                load: m.load.clone(),
-                resources: m.resources.clone(),
-                role: m.role,
-                location: m.location,
-                capacity: m.capacity,
-                sessions: self
-                    .snap
-                    .sessions
-                    .iter()
-                    .filter(|s| s.machine == m.name)
-                    .map(|s| s.info.clone())
-                    .collect(),
-                ..Default::default()
-            })
-            .collect();
+        let reports: Vec<MachineReport> = self.machine_reports();
         let candidates: Vec<Candidate<'_>> = self
             .snap
             .machines
@@ -2421,6 +2437,249 @@ impl App {
             }
             Err(_) => at,
         })
+    }
+}
+
+impl App {
+    /// What the view knows of each machine (in fleet order), as the reports placement reads.
+    fn machine_reports(&self) -> Vec<crate::fleet::proto::MachineReport> {
+        self.snap
+            .machines
+            .iter()
+            .map(|m| crate::fleet::proto::MachineReport {
+                machine: m.name.clone(),
+                capabilities: m.capabilities.clone(),
+                repos: m.repos.clone(),
+                load: m.load.clone(),
+                resources: m.resources.clone(),
+                role: m.role,
+                location: m.location,
+                capacity: m.capacity,
+                sessions: self
+                    .snap
+                    .sessions
+                    .iter()
+                    .filter(|s| s.machine == m.name)
+                    .map(|s| s.info.clone())
+                    .collect(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// The fleet server moves sessions: an older one doesn't, and ctrl+g is hidden.
+    pub fn can_move(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::MOVE)
+    }
+
+    /// Ctrl+G on a session: where it can move to, or the abort of the move it is in.
+    fn open_move_pick(&mut self, now: Instant) {
+        if !self.can_move() {
+            self.set_status(
+                "the fleet server can't move sessions: update pooltime there",
+                true,
+                now,
+            );
+            return;
+        }
+        let Some(s) = self
+            .selected_session()
+            .filter(|s| !is_starting(&s.info.session_id))
+            .cloned()
+        else {
+            return;
+        };
+        let choices = match s.info.moving.as_ref() {
+            Some(m) => match move_phase(m.step) {
+                MovePhase::Abortable => vec![MoveChoice {
+                    label: "abort move".into(),
+                    detail: format!(
+                        "keep it on {} (moving to {}: {})",
+                        m.from,
+                        m.to,
+                        step_words(m.step)
+                    ),
+                    to: None,
+                }],
+                MovePhase::Committed => {
+                    let text = format!("already moved to {}: it can't be aborted now", m.to);
+                    self.set_status(text, true, now);
+                    return;
+                }
+                MovePhase::Aborting => {
+                    self.set_status("the move is being aborted", false, now);
+                    return;
+                }
+                MovePhase::Over => self.move_choices(&s),
+            },
+            None => self.move_choices(&s),
+        };
+        self.move_pick = Some(MovePick {
+            session_id: s.info.session_id.clone(),
+            choices,
+            index: 0,
+        });
+        self.peek = false;
+        self.help = false;
+    }
+
+    /// Where `s` can move: `@remote`, `@local`, then each online machine (not its own) whose
+    /// agent moves sessions and serves its profile, with the placement summary of each.
+    fn move_choices(&self, s: &FleetSession) -> Vec<MoveChoice> {
+        use crate::fleet::proto::{effective_location, valid_github_project, MachineLocation};
+        use crate::fleet::server::placement::{
+            choose, repo_name, session_keys, Candidate, Request, Target, Weights,
+        };
+        let reports = self.machine_reports();
+        // The repo as the server keys it for the move (its GitHub project, else its name).
+        let repo = reports
+            .iter()
+            .find(|r| r.machine == s.machine)
+            .and_then(|r| {
+                let keys = session_keys(r, &s.info);
+                keys.iter()
+                    .find(|k| valid_github_project(k))
+                    .or_else(|| keys.iter().find(|k| repo_name(r, k).is_some()))
+                    .map(|k| (*k).to_owned())
+            });
+        let profile = s.info.profile.as_deref();
+        // Every machine stays a candidate (a clone's source may be any), only those that can
+        // take it online.
+        let candidates: Vec<Candidate<'_>> = self
+            .snap
+            .machines
+            .iter()
+            .zip(&reports)
+            .map(|(m, report)| Candidate {
+                name: &m.name,
+                report,
+                online: m.online
+                    && m.name != s.machine
+                    && m.capabilities.iter().any(|c| c == capability::MOVE)
+                    && profile.is_none_or(|p| m.profiles.iter().any(|x| x.id == p)),
+                pending: 0.0,
+            })
+            .collect();
+        // The view doesn't know the server's project weights: every project counts as medium.
+        let weights = Weights::new();
+        let place = |requested| {
+            repo.as_deref().map(|repo| {
+                choose(
+                    &candidates,
+                    &Request {
+                        repo,
+                        requested,
+                        weights: &weights,
+                        round_robin: 0,
+                    },
+                )
+            })
+        };
+        let mut out = Vec::new();
+        for loc in [MachineLocation::Remote, MachineLocation::Local] {
+            let at = format!("@{}", loc.as_str());
+            let there = candidates
+                .iter()
+                .any(|c| c.online && effective_location(c.report) == loc);
+            let detail = match place(Target::Location(loc)) {
+                _ if !there => format!("no other {} machine can take it", loc.as_str()),
+                Some(Ok(p)) => {
+                    let why = p
+                        .summary
+                        .strip_prefix(&format!("{}: ", p.machine))
+                        .unwrap_or(&p.summary);
+                    format!("→ {} ({why})", p.machine)
+                }
+                Some(Err(e)) => e.to_string(),
+                None => "the server picks the machine".into(),
+            };
+            out.push(MoveChoice {
+                label: at.clone(),
+                detail,
+                to: Some(at),
+            });
+        }
+        for c in candidates.iter().filter(|c| c.online) {
+            let detail = match place(Target::Machine(c.name)) {
+                // `mini-1: asked for · busy 2/8 · …`: the load, after who picked it.
+                Some(Ok(p)) => p
+                    .summary
+                    .split(" · ")
+                    .skip(1)
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                Some(Err(e)) => e.to_string(),
+                None => String::new(),
+            };
+            out.push(MoveChoice {
+                label: c.name.to_owned(),
+                detail,
+                to: Some(c.name.to_owned()),
+            });
+        }
+        out
+    }
+
+    /// Keys while the ctrl+g picker is open.
+    fn move_pick_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let Some(pick) = self.move_pick.as_mut() else {
+            return Action::None;
+        };
+        let n = pick.choices.len();
+        match key.code {
+            KeyCode::Up if n > 0 => pick.index = (pick.index + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab if n > 0 => pick.index = (pick.index + 1) % n,
+            KeyCode::Enter => {
+                let Some(pick) = self.move_pick.take() else {
+                    return Action::None;
+                };
+                let Some(choice) = pick.choices.get(pick.index) else {
+                    return Action::None;
+                };
+                let Some(session) = self
+                    .snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.info.session_id == pick.session_id)
+                    .cloned()
+                else {
+                    self.set_status("that session is gone", true, now);
+                    return Action::None;
+                };
+                return match (&choice.to, &session.info.moving) {
+                    (Some(to), _) => {
+                        self.set_status(
+                            format!("moving {} to {to}…", session.info.name),
+                            false,
+                            now,
+                        );
+                        Action::Move {
+                            session,
+                            to: to.clone(),
+                        }
+                    }
+                    (None, Some(m)) => {
+                        let move_id = m.move_id.clone();
+                        self.set_status(
+                            format!("aborting the move of {}…", session.info.name),
+                            false,
+                            now,
+                        );
+                        Action::AbortMove { session, move_id }
+                    }
+                    (None, None) => Action::None,
+                };
+            }
+            KeyCode::Esc => self.move_pick = None,
+            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_pick = None
+            }
+            _ => {}
+        }
+        Action::None
     }
 }
 
