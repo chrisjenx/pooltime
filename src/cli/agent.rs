@@ -131,6 +131,17 @@ pub enum AgentCmd {
     /// (by default every machine but a `light` one, the laptop that signs in itself).
     #[command(subcommand)]
     Mcp(AgentMcpCmd),
+    /// The stand-in process of one remote Claude Code session (spawned by the agent, which
+    /// speaks JSON lines to it on stdin/stdout; see `fleet::peers::standin`).
+    #[command(hide = true)]
+    Peer {
+        /// The profile's `sessions/` folder to publish the peer entry in.
+        #[arg(long)]
+        sessions_dir: PathBuf,
+        /// Where to bind the peer's socket.
+        #[arg(long)]
+        sock_dir: PathBuf,
+    },
     /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
     /// to start in a folder whose trust prompt nobody accepted.
     Trust {
@@ -940,6 +951,21 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
 }
 
 pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
+    // The stand-in loads no config: it only speaks to the agent that spawned it.
+    if let AgentCmd::Peer {
+        sessions_dir,
+        sock_dir,
+    } = cmd
+    {
+        crate::fleet::peers::standin::run(
+            &sessions_dir,
+            &sock_dir,
+            tokio::io::BufReader::new(tokio::io::stdin()),
+            tokio::io::stdout(),
+        )
+        .await?;
+        return Ok(0);
+    }
     let dir = paths.fleet_dir();
     match cmd {
         AgentCmd::Join { code, code_file } => {
@@ -1238,6 +1264,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
+        AgentCmd::Peer { .. } => unreachable!("answered above"),
         AgentCmd::Mcp(cmd) => agent_mcp(&dir, cmd).await,
         AgentCmd::Trust { repos, all } => {
             let cfg = AgentConfig::load(&dir)?;

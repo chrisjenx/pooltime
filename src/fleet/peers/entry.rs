@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -46,7 +47,7 @@ pub fn key_file_name(pid: u32, proc_start: &str) -> String {
 }
 
 /// Fields copied from a real local entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryTemplate {
     pub version: String,
     pub entrypoint: String,
@@ -127,7 +128,22 @@ fn private_file_options() -> std::fs::OpenOptions {
     o
 }
 
-/// Write the key file (0600, `create_new`), then `<pid>.json` (temp + rename, 0600).
+/// Rewrite only `<pid>.json` (temp + rename, 0600), leaving the key file and its token alone.
+/// For updates after [`write_files`].
+pub fn write_entry(sessions_dir: &Path, pid: u32, entry: &Value) -> Result<()> {
+    let tmp = sessions_dir.join(format!("{pid}.json.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    private_file_options()
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(entry.to_string().as_bytes()))
+        .context("write entry file")?;
+    std::fs::rename(&tmp, sessions_dir.join(format!("{pid}.json")))
+        .context("publish entry file")?;
+    Ok(())
+}
+
+/// Write the key file (0600, `create_new`) with a new token, then the entry. Once, at start;
+/// updates use [`write_entry`] so the token stays put.
 pub fn write_files(sessions_dir: &Path, s: &StandIn, entry: &Value) -> Result<()> {
     std::fs::create_dir_all(sessions_dir).context("create sessions dir")?;
     let key_path = sessions_dir.join(key_file_name(s.pid, &s.proc_start));
@@ -143,15 +159,7 @@ pub fn write_files(sessions_dir: &Path, s: &StandIn, entry: &Value) -> Result<()
         .and_then(|mut f| f.write_all(key.to_string().as_bytes()))
         .context("write key file")?;
 
-    let tmp = sessions_dir.join(format!("{}.json.tmp", s.pid));
-    let _ = std::fs::remove_file(&tmp);
-    private_file_options()
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(entry.to_string().as_bytes()))
-        .context("write entry file")?;
-    std::fs::rename(&tmp, sessions_dir.join(format!("{}.json", s.pid)))
-        .context("publish entry file")?;
-    Ok(())
+    write_entry(sessions_dir, s.pid, entry)
 }
 
 /// Remove the entry and every `<pid>.*.key`. Best effort.
@@ -466,6 +474,26 @@ mod tests {
         assert!(!dir.path().join("4242.json.tmp").exists());
         // Rewriting (a status update) works over the existing files.
         write_files(dir.path(), &s, &s.entry_json(2, 1, 2)).unwrap();
+    }
+
+    #[test]
+    fn write_entry_leaves_the_key_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stand_in();
+        write_files(dir.path(), &s, &s.entry_json(1, 1, 1)).unwrap();
+        let key = dir.path().join(key_file_name(s.pid, &s.proc_start));
+        let before = std::fs::read(&key).unwrap();
+        let next = s.entry_json(2, 1, 2);
+        write_entry(dir.path(), s.pid, &next).unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), before);
+        let ep = dir.path().join("4242.json");
+        let e: Value = serde_json::from_str(&std::fs::read_to_string(&ep).unwrap()).unwrap();
+        assert_eq!(e, next);
+        assert_eq!(
+            std::fs::metadata(&ep).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!dir.path().join("4242.json.tmp").exists());
     }
 
     #[test]
