@@ -583,8 +583,9 @@ fleet server older than the relay (it doesn't list `attach` in its capabilities)
 
 If the link drops (a laptop asleep, a network change, a server or agent restart), the view
 reconnects by itself and the session's screen is redrawn; keys typed meanwhile are dropped, not
-replayed. It gives up after a minute, saying why. A lost link ends only the attach client, never the
-session. The ssh details below apply to machines opened over ssh.
+replayed. It gives up after a minute, saying why; a machine that refuses the session (at its limit
+of attach streams, say) ends it at once with its reason. A lost link ends only the attach client,
+never the session. The ssh details below apply to machines opened over ssh.
 
 Opening and leaving are meant to feel like `claude agents`:
 

@@ -735,43 +735,52 @@ esac
         assert!(!h.output().contains(SESSION), "{}", h.output());
     }
 
-    /// An agent that refuses every attach it is asked for: the server closes each new stream
-    /// with its reason before anything starts. The helper must not take that for a link it got
-    /// back: one budget runs over all of them, and it gives up saying why.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn helper_gives_up_when_every_new_stream_is_refused() {
+    /// A scripted machine that answers every attach it is asked for with `answer` (an error,
+    /// or none) without ever joining the stream; counts what it was asked in `asked`.
+    async fn answering(
+        f: &Fleet,
+        token: &str,
+        answer: Option<&str>,
+        asked: &std::sync::atomic::AtomicUsize,
+    ) {
         use pooltime::fleet::proto::{Command as FleetCommand, CommandResult, QueuedCommand};
+        loop {
+            let cmds: Vec<QueuedCommand> = f
+                .req("GET", "/fleet/v1/commands?wait=5", Some(token), None)
+                .await
+                .json()
+                .await
+                .unwrap_or_default();
+            for c in cmds {
+                if matches!(c.command, FleetCommand::OpenAttach { .. }) {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let no = CommandResult {
+                        ok: false,
+                        error: answer.map(str::to_owned),
+                        ..Default::default()
+                    };
+                    let path = format!("/fleet/v1/commands/{}/result", c.id);
+                    f.req("POST", &path, Some(token), Some(json!(no))).await;
+                }
+            }
+        }
+    }
+
+    /// A machine that refuses the attach (its limit, say): the server closes the stream with
+    /// the machine's reason before anything starts, and the helper ends at once saying it,
+    /// rather than asking again until its budget runs out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helper_ends_at_once_when_the_machine_refuses() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let f = start(Settings::default()).await;
         let laptop = f.join(Role::Machine, "laptop").await;
         f.report(&laptop, &with_caps(&["attach"])).await;
         let asked = AtomicUsize::new(0);
-        let refuse = async {
-            loop {
-                let cmds: Vec<QueuedCommand> = f
-                    .req("GET", "/fleet/v1/commands?wait=5", Some(&laptop), None)
-                    .await
-                    .json()
-                    .await
-                    .unwrap_or_default();
-                for c in cmds {
-                    if matches!(c.command, FleetCommand::OpenAttach { .. }) {
-                        asked.fetch_add(1, Ordering::SeqCst);
-                        let no = CommandResult {
-                            ok: false,
-                            error: Some("too many attach streams here".into()),
-                            ..Default::default()
-                        };
-                        let path = format!("/fleet/v1/commands/{}/result", c.id);
-                        f.req("POST", &path, Some(&laptop), Some(json!(no))).await;
-                    }
-                }
-            }
-        };
+        let refuse = answering(&f, &laptop, Some("too many attach streams here"), &asked);
         let t0 = std::time::Instant::now();
         let check = async {
-            let mut h = helper(&f, &["--session", SESSION, "--give-up-secs", "3"], &[]).await;
+            let mut h = helper(&f, &["--session", SESSION, "--give-up-secs", "60"], &[]).await;
             assert_eq!(h.exit_code().await, Some(1));
             h.output()
         };
@@ -780,8 +789,64 @@ esac
             _ = refuse => unreachable!(),
         };
         let last = out.trim_end().lines().last().unwrap_or_default().to_owned();
+        assert_eq!(last, "too many attach streams here", "{out:?}");
+        assert!(out.ends_with("\r\n"), "{out:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    }
+
+    /// A refusal with no reason of its own is still a refusal, said in attach's words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_without_a_reason_says_the_machine_refused_the_session() {
+        use std::sync::atomic::AtomicUsize;
+
+        let f = start(Settings::default()).await;
+        let laptop = f.join(Role::Machine, "laptop").await;
+        f.report(&laptop, &with_caps(&["attach"])).await;
+        let asked = AtomicUsize::new(0);
+        let refuse = answering(&f, &laptop, None, &asked);
+        let check = async {
+            let mut h = helper(&f, &["--session", SESSION, "--give-up-secs", "60"], &[]).await;
+            assert_eq!(h.exit_code().await, Some(1));
+            h.output()
+        };
+        let out = tokio::select! {
+            out = check => out,
+            _ = refuse => unreachable!(),
+        };
+        let last = out.trim_end().lines().last().unwrap_or_default().to_owned();
+        assert_eq!(last, "the machine refused to open the session", "{out:?}");
+    }
+
+    /// New streams that never get going without the machine refusing them (here each closed
+    /// with the server's "didn't answer", as when the machine never joins): the helper must
+    /// not take one for a link it got back. One budget runs over all of them, and it gives up
+    /// saying why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helper_gives_up_when_no_new_stream_is_answered() {
+        use pooltime::fleet::server::tunnel::NO_ANSWER;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let f = start(Settings::default()).await;
+        let laptop = f.join(Role::Machine, "laptop").await;
+        f.report(&laptop, &with_caps(&["attach"])).await;
+        let asked = AtomicUsize::new(0);
+        // The server's own no-answer close takes 30 s a stream; the machine saying the same
+        // makes it come at once.
+        let silent = answering(&f, &laptop, Some(NO_ANSWER), &asked);
+        let t0 = std::time::Instant::now();
+        let check = async {
+            let mut h = helper(&f, &["--session", SESSION, "--give-up-secs", "3"], &[]).await;
+            assert_eq!(h.exit_code().await, Some(1));
+            h.output()
+        };
+        let out = tokio::select! {
+            out = check => out,
+            _ = silent => unreachable!(),
+        };
+        let last = out.trim_end().lines().last().unwrap_or_default().to_owned();
         assert!(
-            last.contains("lost the connection to laptop: too many attach streams here"),
+            last.contains(&format!("lost the connection to laptop: {NO_ANSWER}")),
             "{out:?}"
         );
         // 3 s: the first stream, then tries after 0.2, 0.5 and 1 s (2 s more would pass it).

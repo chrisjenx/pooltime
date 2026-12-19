@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::client::{Client, ViewConfig};
 use crate::fleet::attach::frame::{plain_session_id, plain_term, Control};
+use crate::fleet::server::tunnel::NO_ANSWER;
 use crate::fleet::tunnel::client::{Dialer, Ws};
 
 /// The server pings every 5 s once the stream is paired: nothing at all for this long then
@@ -60,6 +61,12 @@ fn spare_line(buf: &[u8]) -> Option<Result<(String, Vec<u8>), String>> {
         Ok(id) if plain_session_id(id) => Some(Ok((id.to_owned(), rest.to_vec()))),
         _ => Some(Err(NOT_AN_ID.to_owned())),
     }
+}
+
+/// Whether a stream closed before pairing with `reason` was refused (by the machine, or the
+/// server for it), rather than not answered.
+fn refusal(reason: &str) -> bool {
+    reason != NO_ANSWER
 }
 
 /// `COLORTERM` as passed on: `truecolor` when this terminal says it does 24-bit colour, else
@@ -109,7 +116,8 @@ pub async fn run(
 enum End {
     /// The helper ends with this code (the session's, or 1 when the terminal went).
     Exit(i32),
-    /// It cannot go on, for this reason.
+    /// It cannot go on, for this reason: the agent's error, or the machine refused the stream
+    /// (the server closed it, before pairing, with the machine's reason).
     Error(String),
     /// The link went before the session ended. `live`: the stream had got going (the agent
     /// had sent something); `reason`: the server's, when it closed it with one.
@@ -312,7 +320,7 @@ impl Helper<'_> {
             tokio::select! {
                 msg = rx.next() => {
                     heard = Instant::now();
-                    paired = true;
+                    let was_paired = std::mem::replace(&mut paired, true);
                     match msg {
                         Some(Ok(Message::Binary(b))) => {
                             live = true;
@@ -332,6 +340,14 @@ impl Helper<'_> {
                             let reason = frame
                                 .map(|f| f.reason.to_string())
                                 .filter(|r| !r.is_empty());
+                            // Closed with a reason before anything else came: the server could
+                            // not pair it. Unless the machine just didn't answer, it refused,
+                            // and asking again would only be refused again.
+                            if !was_paired {
+                                if let Some(why) = reason.as_deref().filter(|r| refusal(r)) {
+                                    return End::Error(why.to_owned());
+                                }
+                            }
                             return lost(going, reason);
                         }
                         Some(Err(_)) | None => return lost(going, None),
@@ -527,6 +543,13 @@ mod tests {
         }
         // No line in sight.
         assert!(matches!(spare_line(&[b'a'; LINE_MAX + 1]), Some(Err(_))));
+    }
+
+    #[test]
+    fn only_an_unanswered_stream_is_not_a_refusal() {
+        assert!(!refusal(NO_ANSWER));
+        assert!(refusal("too many attach streams here"));
+        assert!(refusal("the machine refused to open the session"));
     }
 
     #[test]

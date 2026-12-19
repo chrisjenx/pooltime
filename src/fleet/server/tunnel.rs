@@ -73,6 +73,14 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// What the view hears when the machine refuses this kind of stream without saying why.
+    pub fn refused(self) -> &'static str {
+        match self {
+            Kind::Port { .. } => "the machine refused the tunnel",
+            Kind::Attach => "the machine refused to open the session",
+        }
+    }
+
     fn same_as(self, other: Kind) -> bool {
         std::mem::discriminant(&self) == std::mem::discriminant(&other)
     }
@@ -243,11 +251,12 @@ impl Tunnels {
 }
 
 /// Wait for the agent's half: it arrives, or the agent answers the command with an error (its
-/// message), or nothing happens within `wait`.
+/// message, else `refused`), or nothing happens within `wait` ([`NO_ANSWER`]).
 pub async fn await_agent(
     agent: oneshot::Receiver<WebSocket>,
     result: oneshot::Receiver<CommandResult>,
     wait: Duration,
+    refused: &str,
 ) -> Result<WebSocket, String> {
     let deadline = tokio::time::Instant::now() + wait;
     let mut agent = std::pin::pin!(agent);
@@ -255,7 +264,7 @@ pub async fn await_agent(
         ws = &mut agent => return ws.map_err(|_| NO_ANSWER.to_owned()),
         r = result => match r {
             Ok(r) if !r.ok => {
-                return Err(r.error.unwrap_or_else(|| "the machine refused the tunnel".into()))
+                return Err(r.error.unwrap_or_else(|| refused.to_owned()))
             }
             // Answered ok (it dialed already, or is about to), or the command was dropped.
             _ => {}
@@ -491,7 +500,7 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
             return;
         }
     };
-    let agent = match await_agent(agent, result, PAIR_WITHIN).await {
+    let agent = match await_agent(agent, result, PAIR_WITHIN, kind.refused()).await {
         Ok(a) => a,
         Err(reason) => {
             tracing::info!(%view, %machine, port, reason = %reason, "{label} not opened");
@@ -673,7 +682,7 @@ mod tests {
         let (_agent_tx, agent_rx) = oneshot::channel::<WebSocket>();
         let (_result_tx, result_rx) = oneshot::channel::<CommandResult>();
         let t0 = tokio::time::Instant::now();
-        let err = await_agent(agent_rx, result_rx, PAIR_WITHIN)
+        let err = await_agent(agent_rx, result_rx, PAIR_WITHIN, PORT.refused())
             .await
             .unwrap_err();
         assert_eq!(err, NO_ANSWER);
@@ -689,7 +698,7 @@ mod tests {
             .unwrap();
         let t0 = tokio::time::Instant::now();
         assert_eq!(
-            await_agent(agent_rx, result_rx, PAIR_WITHIN)
+            await_agent(agent_rx, result_rx, PAIR_WITHIN, PORT.refused())
                 .await
                 .unwrap_err(),
             NO_ANSWER
@@ -706,11 +715,34 @@ mod tests {
             .unwrap();
         let t0 = tokio::time::Instant::now();
         assert_eq!(
-            await_agent(agent_rx, result_rx, PAIR_WITHIN)
+            await_agent(agent_rx, result_rx, PAIR_WITHIN, PORT.refused())
                 .await
                 .unwrap_err(),
             "nothing is listening on 5173 on laptop"
         );
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_without_a_reason_is_said_for_its_kind() {
+        for (kind, said) in [
+            (PORT, "the machine refused the tunnel"),
+            (Kind::Attach, "the machine refused to open the session"),
+        ] {
+            let (_agent_tx, agent_rx) = oneshot::channel::<WebSocket>();
+            let (result_tx, result_rx) = oneshot::channel::<CommandResult>();
+            result_tx
+                .send(CommandResult {
+                    ok: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                await_agent(agent_rx, result_rx, PAIR_WITHIN, kind.refused())
+                    .await
+                    .unwrap_err(),
+                said
+            );
+        }
     }
 }
