@@ -202,7 +202,8 @@ pub struct Repo {
 pub struct Load {
     pub cores: u32,
     pub load1: Option<f64>,
-    /// Free memory as a 0-1 fraction.
+    /// Available memory as a 0-1 fraction: not used by apps, wired or compressed (cached files
+    /// count as available, as in Linux's `MemAvailable`).
     pub mem_free: Option<f64>,
     pub swap_used_mb: Option<f64>,
     /// Output of the operator's custom probe command.

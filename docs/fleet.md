@@ -482,7 +482,8 @@ all profiles, then each profile the fleet knows, then all again.
   [What a session is doing](#what-a-session-is-doing)).
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
-- **Machines**: each machine's load, memory, free disk, Claude Code and pooltime versions, session
+- **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
+  in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
   the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
 
@@ -1871,7 +1872,7 @@ yet (so a burst of starts spreads out), plus the new session.
 ```text
 score = busy weight / capacity
       + 1-minute load average / cores
-      + (1 - free memory fraction) * 2
+      + (1 - available memory fraction) * 2   (cached files count as available; Linux MemAvailable)
       + 0.25 if any swap is in use          (macOS keeps swap long after memory pressure ends)
       + the custom probe's number           (agent set --probe)
       + a disk penalty: 0 at 20% free disk or more, rising to 1 when the disk is full
