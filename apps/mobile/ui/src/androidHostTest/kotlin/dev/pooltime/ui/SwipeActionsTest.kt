@@ -7,11 +7,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.proto.FleetSession
@@ -43,7 +45,6 @@ class SwipeActionsTest {
 
     private var session by mutableStateOf(FakeFleet.sessions().first().copy(pinned = false))
     private val pins = mutableListOf<Boolean>()
-    private var stops = 0
 
     private fun show() = rule.setContent {
         KoinApplicationPreview(application = { modules(FakeFleet.module()) }) {
@@ -52,7 +53,6 @@ class SwipeActionsTest {
                 session,
                 // What the list does: the row shows the flipped pin at once.
                 onPin = { s -> pins += !s.pinned; session = s.copy(pinned = !s.pinned) },
-                onStop = { s -> stops++; session = s.copy(finishedAt = (s.finishedAt ?: 0) + 1) },
             ) { Text(session.name, Modifier.fillMaxWidth().height(64.dp).testTag(ROW)) }
         }
         }
@@ -63,30 +63,45 @@ class SwipeActionsTest {
         repeat(180) { rule.mainClock.advanceTimeByFrame() }
     }
 
-    private fun swipe(right: Boolean) {
+    private fun swipeRowRight() {
         rule.mainClock.autoAdvance = false
-        rule.onNodeWithTag(ROW).performTouchInput { if (right) swipeRight() else swipeLeft() }
+        rule.onNodeWithTag(ROW).performTouchInput { swipeRight() }
         settle()
     }
 
     @Test
     fun aSwipeRightPinsOnceThenUnpinsOnce() {
         show()
-        swipe(right = true)
+        swipeRowRight()
         assertEquals("one swipe, one pin", listOf(true), pins)
         assertTrue(session.pinned)
 
-        swipe(right = true)
+        swipeRowRight()
         assertEquals("the second swipe unpins, once", listOf(true, false), pins)
         assertTrue(!session.pinned)
     }
 
+    /**
+     * A left swipe stopped the session, and it was too easy to do by accident. Now the row does not
+     * move left at all: no red "Stop" under the finger, and nothing runs when it lets go (the row
+     * has no stop action to run; stopping is in the long-press menu and the session's own menu).
+     */
     @Test
-    fun aSwipeLeftStopsOnce() {
+    fun aSwipeLeftDoesNothing() {
         show()
-        swipe(right = false)
-        assertEquals(1, stops)
+        rule.mainClock.autoAdvance = false
+        val before = rule.onNodeWithTag(ROW).getUnclippedBoundsInRoot().left
+        rule.onNodeWithTag(ROW).performTouchInput {
+            down(centerRight - Offset(8f, 0f))
+            moveBy(Offset(-width * 0.6f, 0f))
+        }
+        settle()
+        rule.onNodeWithText("Stop").assertDoesNotExist()
+        assertEquals("the row stays put", before, rule.onNodeWithTag(ROW).getUnclippedBoundsInRoot().left)
+        rule.onNodeWithTag(ROW).performTouchInput { up() }
+        settle()
         assertTrue(pins.isEmpty())
+        assertTrue(!session.pinned)
     }
 
     private companion object {
