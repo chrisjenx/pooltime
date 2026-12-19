@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "harness"
-version = "1.23.1"
+version = "1.24.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime"
-version = "1.23.1"
+version = "1.24.0"
 dependencies = [
  "age",
  "anyhow",
@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-plugin"
-version = "1.23.1"
+version = "1.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-plugin-slack"
-version = "1.23.1"
+version = "1.24.0"
 dependencies = [
  "anyhow",
  "async-trait",
