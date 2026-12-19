@@ -178,7 +178,12 @@ struct Starting {
     open: bool,
     /// The sessions listed when it was started: none of them is it.
     listed_before: HashSet<String>,
+    /// What was typed, put back in the input when the start fails.
+    draft: Draft,
 }
+
+/// A prompt as typed: its text and the pasted images its `[Image #id]` tags refer to.
+type Draft = (String, Vec<(u32, PathBuf)>);
 
 impl Starting {
     fn is(&self, s: &FleetSession) -> bool {
@@ -919,6 +924,51 @@ impl App {
         self.keep_starting(now);
         self.select_pending(now);
         self.fix_selection();
+    }
+
+    /// The fleet could not start `client_ref`: its row goes, and what was typed comes back to
+    /// the input (before anything typed since, its images renumbered after theirs).
+    pub fn start_failed(&mut self, client_ref: &str, now: Instant) {
+        if let Some(i) = self
+            .starting
+            .iter()
+            .position(|s| s.client_ref == client_ref)
+        {
+            let (text, images) = std::mem::take(&mut self.starting[i].draft);
+            self.restore_draft(text, images);
+        }
+        self.started(client_ref, None, now);
+    }
+
+    fn restore_draft(&mut self, mut text: String, mut images: Vec<(u32, PathBuf)>) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.input.is_empty() {
+            self.input_images = images;
+            self.input.set(&text);
+            return;
+        }
+        let base = self
+            .input_images
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(0);
+        if base > 0 {
+            // Highest first, so `#1` is not rewritten inside an already renumbered `#11`.
+            images.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (id, _) in &mut images {
+                text = text.replace(
+                    &format!("[Image #{id}]"),
+                    &format!("[Image #{}]", *id + base),
+                );
+                *id += base;
+            }
+        }
+        let typed = std::mem::take(&mut self.input.text);
+        self.input.set(&format!("{text}\n{typed}"));
+        self.input_images.extend(images);
     }
 
     /// The fleet answered the start `client_ref`: `new` is the session, none when it could not
@@ -2074,7 +2124,13 @@ impl App {
             return Action::None;
         }
         match pick_repo(&req, &self.snap, self.here.as_ref()) {
+            Ok((repo, _)) if self.lacks_repo(req.machine.as_deref(), &repo).is_some() => {
+                let why = self.lacks_repo(req.machine.as_deref(), &repo);
+                self.set_status(why.unwrap_or_default(), true, now);
+                Action::None
+            }
             Ok((repo, subdir)) => {
+                let draft = (self.input.text.clone(), self.input_images.clone());
                 self.input.clear();
                 self.set_status("starting…", false, now);
                 let machine = req.machine.clone().or_else(|| self.sticky_place(&repo));
@@ -2087,7 +2143,7 @@ impl App {
                     machine: machine.clone(),
                     profile: profile.clone(),
                 };
-                self.show_starting(row, &client_ref, now);
+                self.show_starting(row, &client_ref, draft, now);
                 let images = referenced(&req.prompt, std::mem::take(&mut self.input_images));
                 Action::Dispatch {
                     repo,
@@ -2109,7 +2165,7 @@ impl App {
     }
 
     /// Put the new session in the list at once, selected, as Claude Code's agent view does.
-    fn show_starting(&mut self, new: Placeholder, client_ref: &str, now: Instant) {
+    fn show_starting(&mut self, new: Placeholder, client_ref: &str, draft: Draft, now: Instant) {
         let Placeholder {
             name,
             repo,
@@ -2149,6 +2205,7 @@ impl App {
             real: None,
             open: false,
             listed_before,
+            draft,
         });
         self.selected = Some(RowId::session(&id));
         self.fix_selection();
@@ -2189,6 +2246,37 @@ impl App {
         (!lacks).then(|| place.to_owned())
     }
 
+    /// Why `machine` (named with `@machine`) can't take a session in `repo`: it is listed and
+    /// has no clone of it. Said before Enter, and Enter keeps the prompt.
+    fn lacks_repo(&self, machine: Option<&str>, repo: &str) -> Option<String> {
+        let m = self
+            .snap
+            .machines
+            .iter()
+            .find(|m| Some(m.name.as_str()) == machine)?;
+        if super::model::machine_has_repo(m, repo) {
+            return None;
+        }
+        let short = repo.rsplit_once('/').map_or(repo, |(_, r)| r);
+        let others: Vec<&str> = self
+            .snap
+            .machines
+            .iter()
+            .filter(|o| o.online && super::model::machine_has_repo(o, repo))
+            .map(|o| o.name.as_str())
+            .collect();
+        Some(if others.is_empty() {
+            format!("{} doesn't have {short}", m.name)
+        } else {
+            format!(
+                "{} doesn't have {short}: drop @{} or use @{}",
+                m.name,
+                m.name,
+                others.join(" or @")
+            )
+        })
+    }
+
     /// The machine chosen with ctrl+o when the next session passes it over (it lacks the repo).
     pub fn place_passed_over(&self) -> Option<String> {
         if self.placement_from_mention() {
@@ -2202,6 +2290,12 @@ impl App {
     /// machine doesn't serve the profile the view shows.
     pub fn placement_warning(&self) -> Option<String> {
         let m = self.placement()?;
+        if let Some(why) = self
+            .target()
+            .and_then(|(repo, _)| self.lacks_repo(Some(&m), &repo))
+        {
+            return Some(why);
+        }
         let profile = self.dispatch_profile(Some(&m))?;
         let info = self.snap.machines.iter().find(|x| x.name == m)?;
         if info.profiles.is_empty() || info.profiles.iter().any(|p| p.id == profile) {
@@ -3135,10 +3229,54 @@ mod tests {
         ));
         // The choice stays for the next session.
         assert_eq!(a.place.as_deref(), Some("a"));
-        // An @machine is what was asked for, even without the repo.
-        type_text(&mut a, "fix it @demo @a", now);
+        // An @machine is what was asked for, even without the repo: said before Enter, and
+        // Enter keeps the prompt instead of sending it to be refused.
+        type_text(&mut a, "fix it @demo @a ", now);
         assert_eq!(a.placement().as_deref(), Some("a"));
         assert_eq!(a.place_passed_over(), None);
+        let w = a.placement_warning().unwrap();
+        assert_eq!(w, "a doesn't have demo: drop @a or use @b");
+        let started = a.starting.len();
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        assert_eq!(a.input.text, "fix it @demo @a ");
+        assert_eq!(a.starting.len(), started, "nothing sent");
+        assert_eq!(a.status.as_ref().map(|s| s.text.as_str()), Some(w.as_str()));
+    }
+
+    #[test]
+    fn a_failed_start_puts_the_prompt_back() {
+        let (mut a, now) = (app(), Instant::now());
+        a.add_image(PathBuf::from("/tmp/x.png"), now);
+        type_text(&mut a, "fix it @app", now);
+        let Action::Dispatch { client_ref, .. } = a.handle_key(key(KeyCode::Enter), now) else {
+            panic!("dispatched")
+        };
+        assert!(a.input.is_empty());
+        a.start_failed(&client_ref, now);
+        assert_eq!(a.input.text, "[Image #1] fix it @app");
+        assert_eq!(a.input_images, vec![(1, PathBuf::from("/tmp/x.png"))]);
+        assert!(a.starting.is_empty());
+        assert!(a
+            .snap
+            .sessions
+            .iter()
+            .all(|s| !is_starting(&s.info.session_id)));
+
+        // Typed since: the failed prompt goes first, its images renumbered after the new ones.
+        let Action::Dispatch { client_ref, .. } = a.handle_key(key(KeyCode::Enter), now) else {
+            panic!("dispatched")
+        };
+        a.add_image(PathBuf::from("/tmp/y.png"), now);
+        type_text(&mut a, "next", now);
+        a.start_failed(&client_ref, now);
+        assert_eq!(a.input.text, "[Image #2] fix it @app\n[Image #1] next");
+        assert_eq!(
+            a.input_images,
+            vec![
+                (1, PathBuf::from("/tmp/y.png")),
+                (2, PathBuf::from("/tmp/x.png"))
+            ]
+        );
     }
 
     #[test]
