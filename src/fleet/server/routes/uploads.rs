@@ -37,7 +37,7 @@ impl From<UploadError> for ApiError {
     }
 }
 
-fn uploads(state: &FleetState) -> Result<&Uploads, ApiError> {
+pub(super) fn uploads(state: &FleetState) -> Result<&Uploads, ApiError> {
     state.uploads.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,

@@ -89,7 +89,8 @@ impl Default for Gate {
     }
 }
 
-fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+/// `major.minor.patch` of a version string (`2.1.353 (Claude Code)`).
+pub(crate) fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
     let mut it = v
         .trim()
         .split(|c: char| !c.is_ascii_digit())

@@ -630,6 +630,21 @@ impl Uploads {
         Ok(id)
     }
 
+    /// The move `owner`'s upload `id` is the pack of (none for a view's upload), and its status.
+    pub fn pack_info(
+        &self,
+        owner: &str,
+        id: &str,
+        now: Instant,
+    ) -> Result<(Option<String>, UploadStatus), UploadError> {
+        self.with_owned(owner, id, now, |u| {
+            let move_id = (u.kind == UploadKind::MovePack)
+                .then(|| u.move_id.clone())
+                .flatten();
+            Ok((move_id, self.status_of(id, u)))
+        })
+    }
+
     pub fn status(&self, owner: &str, id: &str, now: Instant) -> Result<UploadStatus, UploadError> {
         self.with_owned(owner, id, now, |u| Ok(self.status_of(id, u)))
     }

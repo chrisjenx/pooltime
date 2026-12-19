@@ -19,7 +19,7 @@ use tokio::sync::{oneshot, Notify};
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
     capability, server_capability, Command, CommandResult, FleetSession, MachineInfo,
-    MachineReport, Placement, QueuedCommand, SessionInfo, Snapshot,
+    MachineReport, Moving, Placement, QueuedCommand, SessionInfo, Snapshot,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -133,6 +133,17 @@ impl std::fmt::Display for TunnelRefusal {
     }
 }
 
+/// What a session's rows show of its moves ([`super::moves::MoveStore::overlay`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MoveOverlay {
+    /// The machine that holds the session since a committed move, whatever others report.
+    pub holder: Option<String>,
+    /// The move under way.
+    pub moving: Option<Moving>,
+    /// Where its last committed move came from, for the holder's row.
+    pub moved_from: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum EnqueueError {
     Offline(String),
@@ -168,6 +179,8 @@ pub struct Registry {
     weights: Weights,
     /// Why each session the server started lately went where it did, by session id.
     placements: HashMap<String, (Placement, Instant)>,
+    /// Sessions' moves, by session id.
+    moves: HashMap<String, MoveOverlay>,
 }
 
 /// The last snapshot as JSON, valid while `version` and each machine's online state hold.
@@ -198,7 +211,23 @@ impl Registry {
             .to_vec(),
             weights: Weights::new(),
             placements: HashMap::new(),
+            moves: HashMap::new(),
         }
+    }
+
+    /// Show sessions' moves (and who holds a moved session) from now on.
+    pub fn set_moves(&mut self, moves: HashMap<String, MoveOverlay>) {
+        if self.moves != moves {
+            self.moves = moves;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Whether `machine` has reported and is not stale.
+    pub fn is_online(&self, machine: &str, now: Instant) -> bool {
+        self.machines
+            .get(machine)
+            .is_some_and(|e| self.online(e, now))
     }
 
     /// Use these project weights for placements from now on.
@@ -446,8 +475,13 @@ impl Registry {
     /// that claimed it first holds it (and receives its commands) until it stops reporting the id
     /// or goes offline, so a later reporter can't take over a live session. Ties go to the
     /// machine whose name sorts first.
+    ///
+    /// A session moved by a committed move is held by its target, whatever else reports it:
+    /// until the target lists it, the row another machine reports is shown on the target (and
+    /// not at all while the target is offline).
     fn sessions(&self, now: Instant) -> Vec<FleetSession> {
         let mut by_id: BTreeMap<&str, (Instant, FleetSession)> = BTreeMap::new();
+        let mut handed: Vec<(&str, &SessionInfo)> = Vec::new();
         for (name, e) in self.machines.iter().filter(|(_, e)| self.online(e, now)) {
             let reported = e
                 .report
@@ -467,6 +501,15 @@ impl Registry {
                 })
                 .map(|(s, at)| (s, *at));
             for (s, claimed) in reported.chain(provisional) {
+                if let Some(holder) = self
+                    .moves
+                    .get(&s.session_id)
+                    .and_then(|m| m.holder.as_deref())
+                    .filter(|h| *h != name)
+                {
+                    handed.push((holder, s));
+                    continue;
+                }
                 let earlier = by_id
                     .get(s.session_id.as_str())
                     .is_none_or(|(at, _)| claimed < *at);
@@ -489,16 +532,46 @@ impl Registry {
                 }
             }
         }
+        for (holder, s) in handed {
+            if !by_id.contains_key(s.session_id.as_str()) && self.is_online(holder, now) {
+                by_id.insert(
+                    &s.session_id,
+                    (
+                        now,
+                        FleetSession {
+                            machine: holder.to_owned(),
+                            info: s.clone(),
+                            placement: None,
+                        },
+                    ),
+                );
+            }
+        }
         let mut out: Vec<FleetSession> = by_id.into_values().map(|(_, s)| s).collect();
+        for row in &mut out {
+            let Some(m) = self.moves.get(&row.info.session_id) else {
+                continue;
+            };
+            if m.moving.is_some() {
+                row.info.moving = m.moving.clone();
+            }
+            if row.info.moved_from.is_none() && m.holder.as_deref() == Some(row.machine.as_str()) {
+                row.info.moved_from = m.moved_from.clone();
+            }
+        }
         out.sort_by(|a, b| (&a.machine, &a.info.session_id).cmp(&(&b.machine, &b.info.session_id)));
         out
     }
 
     pub fn holder(&self, session_id: &str, now: Instant) -> Option<String> {
+        self.session(session_id, now).map(|s| s.machine)
+    }
+
+    /// `session_id`'s row as views see it, with the machine holding it.
+    pub fn session(&self, session_id: &str, now: Instant) -> Option<FleetSession> {
         self.sessions(now)
             .into_iter()
             .find(|s| s.info.session_id == session_id)
-            .map(|s| s.machine)
     }
 
     /// Whether a view may open an attach stream to `machine`: it is online and its agent opens
@@ -599,12 +672,25 @@ impl Registry {
         needs: &str,
         now: Instant,
     ) -> Result<Placement, PlacementError> {
+        self.place_where(repo, requested, needs, |_, _| true, now)
+    }
+
+    /// [`Registry::place`] among the machines `fits` (by name and last report) lets in too.
+    pub fn place_where(
+        &mut self,
+        repo: &str,
+        requested: placement::Target<'_>,
+        needs: &str,
+        fits: impl Fn(&str, &MachineReport) -> bool,
+        now: Instant,
+    ) -> Result<Placement, PlacementError> {
         let candidates: Vec<Candidate<'_>> = self
             .machines
             .iter()
-            .filter(|(_, e)| {
-                matches!(requested, placement::Target::Machine(_))
-                    || e.report.capabilities.iter().any(|c| c == needs)
+            .filter(|(name, e)| {
+                (matches!(requested, placement::Target::Machine(_))
+                    || e.report.capabilities.iter().any(|c| c == needs))
+                    && fits(name, &e.report)
             })
             .map(|(name, e)| Candidate {
                 name,
@@ -914,6 +1000,39 @@ mod tests {
         assert_eq!(r.holder("s1", s(4)), Some("a".into()));
         r.report("b", report(&["s1"]), s(5));
         assert_eq!(r.holder("s1", s(5)), Some("a".into()));
+    }
+
+    #[test]
+    fn a_committed_move_hands_the_session_to_its_target() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("laptop", report(&["s1"]), s(0));
+        r.report("mini-1", report(&[]), s(0));
+        let v = r.version();
+        r.set_moves(HashMap::from([(
+            "s1".to_string(),
+            MoveOverlay {
+                holder: Some("mini-1".into()),
+                moving: None,
+                moved_from: Some("laptop".into()),
+            },
+        )]));
+        assert_ne!(r.version(), v, "views see it");
+        // The target doesn't list it yet: the laptop's row shows on the target.
+        let rows = r.snapshot(s(1)).sessions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].machine, "mini-1");
+        assert_eq!(rows[0].info.moved_from.as_deref(), Some("laptop"));
+        assert_eq!(r.holder("s1", s(1)), Some("mini-1".into()));
+        // It does: its own row, whoever claimed the id first.
+        r.report("mini-1", report(&["s1"]), s(2));
+        assert_eq!(r.snapshot(s(2)).sessions.len(), 1);
+        assert_eq!(r.holder("s1", s(2)), Some("mini-1".into()));
+        // The target offline: no row, and nothing goes to the laptop.
+        r.report("laptop", report(&["s1"]), s(20));
+        assert!(r.snapshot(s(20)).sessions.is_empty());
+        assert_eq!(r.holder("s1", s(20)), None);
     }
 
     #[test]

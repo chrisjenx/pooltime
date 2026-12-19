@@ -757,6 +757,8 @@ pub mod server_capability {
     /// Relays attach streams (`/fleet/v1/attach`): a view opens a session on a machine
     /// reporting `attach` through the server only when the server lists this too.
     pub const ATTACH: &str = "attach";
+    /// Moves sessions between machines (`POST /fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`).
+    pub const MOVE: &str = "move";
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
