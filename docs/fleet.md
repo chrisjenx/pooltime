@@ -621,7 +621,14 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 
 - `@repo` picks the repo, by folder name, GitHub `owner/repo`, or just the repo part of it.
 - `@repo/sub/folder` starts the session in that folder inside the repo (when it exists there).
-- `@machine` runs it on that machine. It must be online and have the repo.
+- `@machine` runs it on that machine. It must be online. A machine without the repo clones it
+  first (agents of this version on): from GitHub, the project another machine's copy comes from,
+  over SSH (the machine's own GitHub key), then HTTPS. The hint line says `mini will clone
+  owner/repo first`. When no machine has a GitHub copy, it asks for one: add `@owner/repo` (an
+  owner some machine already has projects from) or `@github.com/owner/repo` (any owner). The
+  clone goes into the agent's `clone_root` (default: its first `repo_roots` folder, else
+  `~/git`). An older agent can't clone: the hint line names the machines that have the repo,
+  and `Enter` keeps the prompt.
 - `/command` starts the session with a slash command or skill. Completions list the target repo's
   commands and skills first, then the target machine's own (for the profile new sessions start
   in), then Claude Code's built-in ones. The agent lists what Claude Code's own `/` menu would:
@@ -631,6 +638,8 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
   `user-invocable: false` or turned `off` in `skillOverrides`. MCP server prompts are not listed
   (they are known only to a running session).
 - Any other `@word` stays in the prompt.
+
+If the fleet refuses the start, the prompt and its pasted images come back to the input.
 
 `Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
 over it. A session whose repo that machine doesn't have is placed automatically instead, on a

@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use crate::fleet::proto::{
-    capability, placement_rule, ActivityKind, MachineReport, MachineRole, Placement, SessionInfo,
-    SessionState,
+    capability, placement_rule, valid_github_project, ActivityKind, MachineReport, MachineRole,
+    Placement, SessionInfo, SessionState,
 };
 
 /// Capacity of a machine whose agent says neither `capacity` nor `max_sessions`.
@@ -289,6 +289,22 @@ pub fn repo_name<'a>(r: &'a MachineReport, repo: &str) -> Option<&'a str> {
         .map(|x| x.name.as_str())
 }
 
+fn can_clone(r: &MachineReport) -> bool {
+    r.capabilities.iter().any(|c| c == capability::CLONE)
+}
+
+/// The GitHub project a machine without `repo` clones: the one any machine's copy of it (by
+/// name or project) comes from, else `repo` itself when it is an `owner/repo`.
+pub fn clone_source(candidates: &[Candidate<'_>], repo: &str) -> Option<String> {
+    candidates
+        .iter()
+        .flat_map(|c| &c.report.repos)
+        .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
+        .find_map(|r| r.project.clone())
+        .or_else(|| valid_github_project(repo).then(|| repo.to_owned()))
+        .filter(|p| valid_github_project(p))
+}
+
 fn can_dispatch(r: &MachineReport) -> bool {
     r.capabilities.iter().any(|c| c == capability::DISPATCH)
 }
@@ -406,7 +422,9 @@ pub fn choose(
         if !c.online {
             return Err(PlacementError::Offline(name.into()));
         }
-        if !has_repo(c.report, repo) {
+        if !has_repo(c.report, repo)
+            && !(can_clone(c.report) && clone_source(candidates, repo).is_some())
+        {
             return Err(PlacementError::NoRepo {
                 machine: Some(name.into()),
                 repo: repo.into(),
@@ -808,6 +826,39 @@ mod tests {
             pick(&m, "app", Some("zzz"), 0),
             Err(PlacementError::UnknownMachine("zzz".into()))
         );
+    }
+
+    #[test]
+    fn a_requested_machine_that_clones_takes_a_repo_it_lacks() {
+        let has = report(&["app"], &["dispatch"]);
+        let cloner = report(&["lib"], &["dispatch", "clone"]);
+        let m = [("has", &has, true), ("cloner", &cloner, true)];
+        let cands: Vec<Candidate<'_>> = m
+            .iter()
+            .map(|(name, report, online)| Candidate {
+                name,
+                report,
+                online: *online,
+                pending: 0.0,
+            })
+            .collect();
+        // By name or project: the project `has`'s copy comes from.
+        for repo in ["app", "acme/app"] {
+            assert_eq!(pick(&m, repo, Some("cloner"), 0).unwrap(), "cloner");
+            assert_eq!(clone_source(&cands, repo).as_deref(), Some("acme/app"));
+        }
+        // An owner/repo no machine has is cloned as written; a bare name is not.
+        assert_eq!(pick(&m, "acme/new", Some("cloner"), 0).unwrap(), "cloner");
+        assert_eq!(
+            clone_source(&cands, "acme/new").as_deref(),
+            Some("acme/new")
+        );
+        assert!(matches!(
+            pick(&m, "nothing", Some("cloner"), 0),
+            Err(PlacementError::NoRepo { .. })
+        ));
+        // Placed automatically, a session still goes where the repo is.
+        assert_eq!(pick(&m, "app", None, 0).unwrap(), "has");
     }
 
     // The owner's fleet: a light laptop (16 cores, 128 GB: capacity 5) and two heavy minis

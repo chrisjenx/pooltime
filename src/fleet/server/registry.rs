@@ -541,6 +541,27 @@ impl Registry {
         placement::repo_name(&e.report, repo).map(str::to_owned)
     }
 
+    /// What `machine` clones to start in `repo` (a name or a GitHub project): none when it has
+    /// a copy, else the GitHub project another machine's copy comes from (or `repo` itself).
+    pub fn clone_for(&self, machine: &str, repo: &str) -> Option<String> {
+        self.repo_name(machine, repo)
+            .is_none()
+            .then(|| {
+                let candidates: Vec<Candidate<'_>> = self
+                    .machines
+                    .iter()
+                    .map(|(name, e)| Candidate {
+                        name,
+                        report: &e.report,
+                        online: true,
+                        pending: 0.0,
+                    })
+                    .collect();
+                placement::clone_source(&candidates, repo)
+            })
+            .flatten()
+    }
+
     /// Pick a machine for a new session in `repo`, and say why; one picked automatically must
     /// also list `needs` (a forced one that lacks it is refused when the command is queued).
     /// Queue the dispatch with [`Registry::enqueue_placed`] (under the same lock) so its weight
@@ -1086,6 +1107,7 @@ mod tests {
             model: None,
             client_ref: None,
             profile: None,
+            clone: None,
         }
     }
 
@@ -1240,6 +1262,7 @@ mod tests {
             model: None,
             client_ref: None,
             profile: None,
+            clone: None,
         }
     }
 
@@ -1252,6 +1275,31 @@ mod tests {
         let p = r.place("app", machine, "dispatch", now).unwrap();
         let (id, _rx) = r.enqueue_placed(&p, dispatch_cmd(), now).unwrap();
         (p, id)
+    }
+
+    #[test]
+    fn a_machine_without_the_repo_clones_it_from_where_another_machine_got_it() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut has = report(&[]);
+        has.repos[0].project = Some("acme/app".into());
+        r.report("has", has, t0);
+        let mut mini = report(&[]);
+        mini.repos.clear();
+        mini.capabilities.push(capability::CLONE.into());
+        r.report("mini", mini, t0);
+        assert_eq!(r.clone_for("has", "app"), None, "it has a copy");
+        assert_eq!(r.clone_for("mini", "app").as_deref(), Some("acme/app"));
+        assert_eq!(r.clone_for("mini", "acme/app").as_deref(), Some("acme/app"));
+        let p = r.place("acme/app", Some("mini"), "dispatch", t0).unwrap();
+        assert_eq!(p.machine, "mini");
+        // The dispatch carrying it goes only to an agent that clones.
+        let mut cmd = dispatch_cmd();
+        if let Command::Dispatch { clone, .. } = &mut cmd {
+            *clone = Some("acme/app".into());
+        }
+        assert!(r.enqueue("mini", cmd.clone(), t0).is_ok());
+        assert!(r.enqueue("has", cmd, t0).is_err());
     }
 
     #[test]
