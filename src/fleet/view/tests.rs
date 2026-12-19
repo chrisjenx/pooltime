@@ -38,6 +38,7 @@ fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
         profiles: vec![],
         capacity: None,
         role: None,
+        location: None,
     }
 }
 

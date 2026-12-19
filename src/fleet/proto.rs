@@ -211,6 +211,45 @@ impl MachineRole {
     }
 }
 
+/// Where a machine sits relative to the person using it: `local` is the one they work at (a
+/// laptop), `remote` one they reach over the network (a mini). An older agent, a machine that
+/// never set it, or an unknown value is `remote`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineLocation {
+    Local,
+    #[default]
+    #[serde(other)]
+    Remote,
+}
+
+impl MachineLocation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MachineLocation::Local => "local",
+            MachineLocation::Remote => "remote",
+        }
+    }
+}
+
+/// The location a report stands for: unset is `remote`.
+pub fn effective_location(r: &MachineReport) -> MachineLocation {
+    resolve_location(r.location)
+}
+
+/// The one rule for an untagged machine, for reports and for the rows a view shows: unset is
+/// `remote`.
+fn resolve_location(location: Option<MachineLocation>) -> MachineLocation {
+    location.unwrap_or_default()
+}
+
+impl MachineInfo {
+    /// The location this machine stands for: unset is `remote` (as [`effective_location`]).
+    pub fn effective_location(&self) -> MachineLocation {
+        resolve_location(self.location)
+    }
+}
+
 /// Disk, memory and worktree state of a machine, plus what the agent's cleanup removed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -535,6 +574,10 @@ pub struct MachineReport {
     /// `heavy` (the default) or `light` (a laptop). `None` from older agents: heavy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<MachineRole>,
+    /// `local` (the machine the owner works at) or `remote`. `None` from older agents and
+    /// machines that never set it: remote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<MachineLocation>,
     /// Project weight units the machine carries before it counts as full (a heavy project is
     /// 3, a medium one 2, a light one 1). `None` from older agents: `max_sessions` is used.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -608,6 +651,8 @@ pub mod placement_rule {
     pub const ALL_BUSY: &str = "all_busy";
     /// Every machine was short of memory: the least bad one.
     pub const ALL_UNDER_PRESSURE: &str = "all_under_pressure";
+    /// The least loaded machine at the location asked for (`@remote` / `@local`).
+    pub const LOCATION: &str = "location";
 }
 
 /// Server view of a session: the machine currently holding it plus its info.
@@ -645,6 +690,9 @@ pub struct MachineInfo {
     /// [`MachineReport::role`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<MachineRole>,
+    /// [`MachineReport::location`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<MachineLocation>,
     /// [`MachineReport::capacity`], else its `max_sessions` (older agents).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<u32>,
@@ -1795,6 +1843,34 @@ mod tests {
     }
 
     #[test]
+    fn location_parses_unknown_as_remote() {
+        let loc = |s: &str| serde_json::from_str::<MachineLocation>(s).unwrap();
+        assert_eq!(loc(r#""local""#), MachineLocation::Local);
+        assert_eq!(loc(r#""remote""#), MachineLocation::Remote);
+        assert_eq!(loc(r#""moon""#), MachineLocation::Remote);
+        assert_eq!(MachineLocation::default(), MachineLocation::Remote);
+        assert_eq!(MachineLocation::Local.as_str(), "local");
+        assert_eq!(MachineLocation::Remote.as_str(), "remote");
+    }
+
+    #[test]
+    fn report_without_location_is_remote() {
+        let r: MachineReport = serde_json::from_value(serde_json::json!({"machine": "m"})).unwrap();
+        assert_eq!(r.location, None);
+        assert_eq!(effective_location(&r), MachineLocation::Remote);
+        let r: MachineReport =
+            serde_json::from_value(serde_json::json!({"machine": "m", "location": "local"}))
+                .unwrap();
+        assert_eq!(effective_location(&r), MachineLocation::Local);
+        let none = serde_json::to_value(&MachineReport {
+            machine: "m".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(none.get("location").is_none());
+    }
+
+    #[test]
     fn report_round_trips() {
         let report = MachineReport {
             update: None,
@@ -1808,6 +1884,7 @@ mod tests {
             capabilities: vec!["dispatch".into(), "stop".into()],
             profiles: vec![],
             role: Some(MachineRole::Light),
+            location: Some(MachineLocation::Local),
             capacity: Some(5),
             repos: vec![Repo {
                 name: "app".into(),

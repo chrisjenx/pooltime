@@ -309,7 +309,22 @@ data class MachineInfo(
     val role: String? = null,
     /** How many weighted sessions it takes before it counts as busy; null from older agents. */
     val capacity: Int? = null,
+    /** `local` (where the owner works) or `remote`; null from older agents and machines that never set it. */
+    val location: String? = null,
 )
+
+/** Where a machine is ([MachineInfo.location]); `@remote` and `@local` in a request name one. */
+object MachineLocation {
+    const val LOCAL = "local"
+    const val REMOTE = "remote"
+
+    /** The locations a request may name, in the order they are offered. */
+    val ALL = listOf(REMOTE, LOCAL)
+}
+
+/** Its location: unset or any value but `local` (a newer agent's) is `remote`. */
+val MachineInfo.effectiveLocation: String
+    get() = if (location == MachineLocation.LOCAL) MachineLocation.LOCAL else MachineLocation.REMOTE
 
 @Serializable
 data class Snapshot(

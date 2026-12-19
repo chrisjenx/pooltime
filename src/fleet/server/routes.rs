@@ -847,7 +847,12 @@ async fn dispatch(
     let (placed, id, rx, cloning) = {
         let mut reg = state.registry();
         let now = Instant::now();
-        let placed = reg.place(&req.repo, req.machine.as_deref(), needs, now)?;
+        let placed = reg.place(
+            &req.repo,
+            super::placement::parse_target(req.machine.as_deref()),
+            needs,
+            now,
+        )?;
         let clone = reg.clone_for(&placed.machine, &req.repo);
         let cloning = clone.is_some();
         let repo = reg

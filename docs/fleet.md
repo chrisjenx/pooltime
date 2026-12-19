@@ -178,6 +178,7 @@ file instead, and `--code-file -` from stdin, so it stays out of the process lis
 | `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
+| `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
 | `--capacity N\|auto` | how much work the machine carries, in project weight units (heavy project 3, medium 2, light 1). `auto` (the default) derives it from the hardware: `min(cores / 1.5, memory GB / 5)`, halved for `--role light`; an 18-core 64 GB mini gets 12, a 16-core 128 GB laptop 10, or 5 as `light`. A number is used as is, never halved |
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
@@ -654,6 +655,16 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
   `~/git`), and is trusted in Claude Code for the profile the session starts in (the agent's own
   grant, never synced as yours: nobody is at the machine to accept the trust prompt). An older agent can't clone: the hint line names the machines that have the repo,
   and `Enter` keeps the prompt.
+- `@remote` / `@local` lets the server pick among the online machines at that location (the
+  agent's `location`; a machine that never set one is `remote`), by the rules below, and clones
+  the repo there when none of them has it. Completions offer both while the online machines are
+  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1 (least
+  loaded remote machine · busy 2/8 …)`), or `no remote machine online`. A machine named `remote`
+  or `local` is meant by the word only while no machine is tagged with that location.
+  `pooltime view start --machine @remote` does the same, and so does the phone app (`@remote` in the
+  prompt, or "Any remote machine" in its Machine picker; see [mobile.md](mobile.md#where-a-session-goes)).
+  Sessions are `remote` until the agent says otherwise, so on the laptop run
+  `pooltime agent set --location local`.
 - `/command` starts the session with a slash command or skill. Completions list the target repo's
   commands and skills first, then the target machine's own (for the profile new sessions start
   in), then Claude Code's built-in ones. The agent lists what Claude Code's own `/` menu would:
@@ -1589,12 +1600,14 @@ The lowest score wins, equal scores take turns, after these rules:
 There is no queue: when every machine is over capacity, the session still starts on the least bad
 one, with a warning. A machine asked for (`@machine`, `Ctrl+O`, a machine picked in the app) is
 always used when it is online, has the repo and can start sessions, with the same warning when it
-is over capacity or short of memory.
+is over capacity or short of memory. `@remote` / `@local` keeps the machines at that location and
+applies the rules above among them (rule `location`).
 
 **Why it went there.** Every placement says why, with the numbers it decided on:
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
-heavy project kept off the light machines, light project on a light machine, all busy: least bad,
-all short of memory: least bad, asked for, the only machine that can take it). The view's status
+least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
+machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
+asked for, the only machine that can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
 
