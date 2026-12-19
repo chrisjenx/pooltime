@@ -1882,3 +1882,39 @@ async fn cancelled_crons_alone_are_not_waited_for() {
     assert!(!calls.iter().any(|c| c.starts_with("respawn")), "{calls:?}");
     lock::clear_moving(&w.sid);
 }
+
+#[tokio::test]
+async fn a_move_waits_for_a_reply_restart_in_flight() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let id = w.move_id();
+    let key = w.src.ctx.profiles[0].cli.canonical_id(&w.sid).await;
+    // A reply's restart of the session goes on in the background.
+    let restart = lock::restarting(&key);
+    w.start(true);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while w.src.rec(&id).step != MoveStep::Stopping {
+        assert!(std::time::Instant::now() < until, "never came to the stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));
+    drop(restart);
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    assert!(w.src.calls().iter().any(|c| c.starts_with("stop")));
+    lock::clear_moving(&w.sid);
+
+    // One that never ends: the move gives up, saying why.
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let key = w.src.ctx.profiles[0].cli.canonical_id(&w.sid).await;
+    let _stuck = lock::restarting(&key);
+    w.start(true);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let err = rec.error.unwrap();
+    assert!(
+        err.contains("a reply to the session is still restarting it; try again"),
+        "{err}"
+    );
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));
+}

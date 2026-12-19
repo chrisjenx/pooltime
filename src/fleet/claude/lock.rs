@@ -135,6 +135,53 @@ fn moving_message(to: &str) -> String {
     format!("the session is being moved to {to}")
 }
 
+/// Restarts in flight that deliver a reply, by session lock key (how many).
+static RESTARTING: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+
+fn restarts() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
+    RESTARTING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A reply's restart of a session in flight: marked until dropped (the restart ended, however
+/// it ended). Only a move's stop looks at it ([`wait_restarts`]); replies, stops and rewinds
+/// don't.
+pub struct Restarting(String);
+
+impl Drop for Restarting {
+    fn drop(&mut self) {
+        let mut m = restarts();
+        if let Some(n) = m.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Mark session `key` as being restarted to deliver a reply, until the guard is dropped.
+pub fn restarting(key: &str) -> Restarting {
+    *restarts().entry(key.to_owned()).or_default() += 1;
+    Restarting(key.to_owned())
+}
+
+/// Whether a reply's restart of session `key` is in flight.
+pub fn is_restarting(key: &str) -> bool {
+    restarts().contains_key(key)
+}
+
+/// Wait (up to `max`) until no reply's restart of session `key` is in flight.
+pub async fn wait_restarts(key: &str, max: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + max;
+    while is_restarting(key) {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("a reply to the session is still restarting it; try again");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
 fn lock_of(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     let mut m = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
     // Forget locks nobody holds or waits for.
@@ -199,6 +246,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("being rewound"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_restart_marker_lasts_while_any_restart_does() {
+        let k = "lock-test-restarting";
+        assert!(!is_restarting(k));
+        let a = restarting(k);
+        let b = restarting(k);
+        drop(a);
+        assert!(is_restarting(k));
+        let err = wait_restarts(k, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("still restarting"), "{err}");
+        let waiting = tokio::spawn(async move { wait_restarts(k, Duration::from_secs(5)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(b);
+        waiting.await.unwrap().unwrap();
+        assert!(!is_restarting(k));
     }
 
     #[tokio::test]

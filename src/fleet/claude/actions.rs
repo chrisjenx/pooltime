@@ -357,7 +357,7 @@ impl ClaudeCli {
         let key = self.canonical_id(session_id).await;
         // Not once a move stopped it: waking it would leave two copies.
         super::lock::refuse_reply_if_stopped(&[session_id, &key])?;
-        let turn = super::lock::wait_for(&key, super::lock::WAIT.min(left())).await?;
+        let _turn = super::lock::wait_for(&key, super::lock::WAIT.min(left())).await?;
         // Again with the lock: a move may have stopped it while this reply waited its turn.
         super::lock::refuse_reply_if_stopped(&[session_id, &key])?;
         timing.lock = Some(step.elapsed());
@@ -414,10 +414,10 @@ impl ClaudeCli {
                 tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
                     .await??;
                 self.restart_to_deliver(
+                    &key,
                     &job_id,
                     &format!("{missed:?}"),
                     RESTART_WAIT.min(left()),
-                    turn,
                 )
                 .await
             }
@@ -435,20 +435,23 @@ impl ClaudeCli {
     /// take a while to come back, so after [`RESTART_WAIT`] the restart carries on in the
     /// background (up to [`RESTART_TIMEOUT`]) and the reply counts as sent.
     ///
-    /// `turn` (the session's lock) is held until the restart ends, also when it carries on in
-    /// the background: a move's stop waits for it, so it never finds the session stopped and
-    /// then sees it come back. Nothing the restart runs takes the lock.
+    /// The session (lock key `key`) is marked as restarting until the restart ends, also when
+    /// it carries on in the background ([`super::lock::restarting`]): a move's stop waits for
+    /// that, so it never finds the session stopped and then sees it come back. The session's
+    /// lock itself is let go when the reply answers, so other replies are not held up.
     async fn restart_to_deliver(
         &self,
+        key: &str,
         job_id: &str,
         why: &str,
         wait: std::time::Duration,
-        turn: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<()> {
         let (cli, job, why) = (self.clone(), job_id.to_owned(), why.to_owned());
         let started = std::time::Instant::now();
+        // Marked before the reply lets the lock go.
+        let marked = super::lock::restarting(key);
         let restart = tokio::spawn(async move {
-            let _turn = turn;
+            let _marked = marked;
             let res = cli
                 .run_for(&["respawn", &job], None, RESTART_TIMEOUT)
                 .await
@@ -935,6 +938,36 @@ esac
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(respawned.exists(), "the restart was cut short");
+    }
+
+    #[tokio::test]
+    async fn a_second_reply_during_a_slow_restart_is_not_refused() {
+        let fake = Fake::new();
+        let sid = "e32fa35d-1111-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("state.json"), r#"{"name":"n","state":"done"}"#).unwrap();
+        let mut slow = fake.cli();
+        slow.env.insert("SLOW_RESPAWN".into(), "3".into());
+        let key = slow.canonical_id(sid).await;
+        slow.reply_session(sid, "first").await.unwrap();
+        // Its restart goes on in the background, marked; the session's lock is free.
+        assert!(super::super::lock::is_restarting(&key));
+        let t0 = std::time::Instant::now();
+        slow.reply_session(sid, "second").await.unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(1500),
+            "not held up by the first restart: {:?}",
+            t0.elapsed()
+        );
+        let queued = std::fs::read_to_string(job.join("state.json")).unwrap();
+        assert!(queued.contains(r"first\nsecond"), "{queued}");
+        // The marker goes when the restarts end.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::super::lock::is_restarting(&key) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!super::super::lock::is_restarting(&key));
     }
 
     /// A job resumed onto a new transcript: `claude agents` lists it under that transcript's id

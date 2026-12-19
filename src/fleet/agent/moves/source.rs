@@ -33,6 +33,14 @@ handover: what was running, and what you need to start again on the new machine 
 /// How the wind-down message starts: its user row in the transcript is found by it.
 const WIND_DOWN_START: &str = "This session is about to move to another machine.";
 
+/// How long the stop waits for a reply's restart of the session to end (a restart is given up
+/// after 180 s).
+const RESTART_HOLD: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(2)
+} else {
+    std::time::Duration::from_secs(200)
+};
+
 /// The longest reason a session is given for a move called off.
 const REASON_MAX: usize = 300;
 
@@ -190,6 +198,8 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     let _turn = lock::wait(&key)
                         .await
                         .map_err(|_| anyhow::anyhow!("a reply to the session did not finish"))?;
+                    // A reply's restart going on in the background would bring it back.
+                    lock::wait_restarts(&key, RESTART_HOLD).await?;
                     let running = match prof.cli.session_row(&sid).await {
                         Ok((_, r)) => r,
                         Err(_) => rec.was_running,
