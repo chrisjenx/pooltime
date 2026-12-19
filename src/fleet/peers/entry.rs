@@ -331,6 +331,14 @@ fn read_entries(
     out
 }
 
+/// Whether `<sessions_dir>/<pid>.json` is a stand-in's entry (it carries the marker).
+pub fn is_standin(sessions_dir: &Path, pid: u32) -> bool {
+    std::fs::read_to_string(sessions_dir.join(format!("{pid}.json")))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v.get("pooltimePeer").is_some())
+}
+
 /// Every `<pid>.json` carrying the stand-in marker: (pid, entry path).
 pub fn marked_entries(dir: &Path) -> Vec<(u32, PathBuf)> {
     entry_files(dir)

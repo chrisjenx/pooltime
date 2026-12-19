@@ -428,7 +428,7 @@ fn branches(repo: &Path) -> BTreeSet<String> {
 }
 
 /// Put the carried ignored files (unpacked under `src`) in the worktree `wt` at their paths
-/// (0600, or 0700 when the owner could run it), leaving any file already there alone.
+/// with the mode they were unpacked with, leaving any file already there alone.
 fn copy_ignored(src: &Path, wt: &Path) -> Result<()> {
     fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
@@ -459,11 +459,11 @@ fn copy_ignored(src: &Path, wt: &Path) -> Result<()> {
         }
         let from = src.join(&rel);
         let bytes = std::fs::read(&from).context("reading an unpacked file")?;
-        let exec = {
+        let mode = {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&from).is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
+            std::fs::metadata(&from).map_or(0o600, |m| m.permissions().mode())
         };
-        crate::fsutil::atomic_write(&to, &bytes, if exec { 0o700 } else { 0o600 })
+        crate::fsutil::atomic_write(&to, &bytes, super::pack::carried_mode(mode))
             .context("writing an ignored file")?;
     }
     Ok(())

@@ -988,6 +988,11 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         Ok(Cleaned::Done) => {
             rec.step = MoveStep::Done;
             rec.detail = done_note(ctx, &rec);
+            // Moved here not long ago, its stand-in may still be held off: it runs elsewhere
+            // now, so stand in for it there at once.
+            if let Some(peers) = &ctx.peers {
+                peers.unhold(&rec.session_id).await;
+            }
         }
         Ok(Cleaned::CameBack) => {
             rec.step = MoveStep::Done;
