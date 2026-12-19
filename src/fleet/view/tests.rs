@@ -3723,3 +3723,25 @@ fn the_cursor_follows_a_session_listed_under_a_new_id() {
     assert_ne!(now.as_deref(), Some("mini-1-decoy"));
     assert_ne!(now.as_deref(), Some("laptop-api refactor-resumed"));
 }
+
+#[test]
+fn the_helper_is_found_again_after_an_upgrade_replaced_it() {
+    use std::path::{Path, PathBuf};
+    let there = |p: &Path| p == Path::new("/opt/bin/pooltime");
+    let nothing = |_: &Path| false;
+    // Not replaced: as it is.
+    assert_eq!(
+        super::live_exe(PathBuf::from("/opt/bin/pooltime"), nothing),
+        Some(PathBuf::from("/opt/bin/pooltime"))
+    );
+    // Linux names a replaced binary "<path> (deleted)": the new one at the path is the helper.
+    assert_eq!(
+        super::live_exe(PathBuf::from("/opt/bin/pooltime (deleted)"), there),
+        Some(PathBuf::from("/opt/bin/pooltime"))
+    );
+    // Removed and not replaced: no helper (the view opens over ssh).
+    assert_eq!(
+        super::live_exe(PathBuf::from("/opt/bin/pooltime (deleted)"), nothing),
+        None
+    );
+}

@@ -1039,7 +1039,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
 /// skips the connection's set-up: the helper's link through the fleet server for machines
 /// that report `attach`, else the shared ssh connection (kept open) and a shell on it.
 fn warm_machines(app: &App) {
-    let exe = std::env::current_exe().ok();
+    let exe = helper_exe().ok();
     let mux = relay::ssh_mux_opts();
     let plan = warm_plan(
         &app.snap.server_capabilities,
@@ -1098,6 +1098,23 @@ fn warm_plan(
         }
     }
     plan
+}
+
+/// The helper's path (this binary), or why there is none.
+fn helper_exe() -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    live_exe(exe, |p| p.exists()).ok_or_else(|| "it was removed".to_owned())
+}
+
+/// `exe` (this binary's path) as something that still runs it: Linux names a binary an
+/// upgrade replaced `<path> (deleted)`, so the new one at `<path>` is used when it `exists`.
+/// None when there is none.
+fn live_exe(exe: std::path::PathBuf, exists: impl Fn(&Path) -> bool) -> Option<std::path::PathBuf> {
+    let Some(kept) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) else {
+        return Some(exe);
+    };
+    let kept = Path::new(kept);
+    exists(kept).then(|| kept.to_path_buf())
 }
 
 /// Whether `m` opens sessions through the fleet server ([`relay::attach_argv`]): it reports
@@ -1171,7 +1188,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let server = app.snap.server_capabilities.clone();
     let local = app.local_machine() == Some(m.name.as_str());
     // The helper is this binary; when it can't be found, this open goes over ssh instead.
-    let exe = std::env::current_exe();
+    let exe = helper_exe();
     let ssh_only;
     let m = match &exe {
         Err(e) if !local && has_attach(&server, m) => {
