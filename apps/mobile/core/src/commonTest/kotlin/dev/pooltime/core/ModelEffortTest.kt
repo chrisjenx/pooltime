@@ -22,6 +22,8 @@ import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.ModelInfo
+import dev.pooltime.core.proto.ModelChange
+import dev.pooltime.core.fixtures.Fixtures
 import dev.pooltime.core.proto.PendingModel
 import dev.pooltime.core.proto.ProfileInfo
 import dev.pooltime.core.proto.ServerCapability
@@ -163,6 +165,31 @@ class ModelEffortTest {
     fun aModelChangesAnswerSaysWhenItApplies() {
         val out = FleetJson.decodeFromString(CommandOutcome.serializer(), """{"machine":"mini-a","result":{"ok":true,"model_change":"after_turn"}}""")
         assertEquals("after_turn", out.result.modelChange)
+    }
+
+    @Test
+    fun theServersOwnFixturesDecode() {
+        val snap = FleetJson.decodeFromString(Snapshot.serializer(), Fixtures.snapshotJson)
+        val mini1 = snap.machines.first { it.name == "mini-1" }
+        assertTrue(Capability.SESSION_MODEL in mini1.capabilities)
+        assertEquals("opus", mini1.profiles.first { it.id == "claude-personal" }.defaultModel)
+        assertNull(mini1.profiles.first { it.id == "claude-work" }.defaultModel)
+        val withInfo = snap.sessions.filter { it.modelInfo != null }.associateBy { it.state }
+        val working = withInfo.getValue(SessionState.Working).modelInfo!!
+        assertEquals(ModelLabel("Sonnet 5.5", "high"), buttonLabel(working))
+        val blocked = withInfo.getValue(SessionState.Blocked).modelInfo!!
+        assertEquals(PendingModel("haiku", "low", blocked.pending!!.since), blocked.pending)
+        assertEquals(ModelLabel("Opus 5.5"), buttonLabel(blocked))
+        val done = withInfo.getValue(SessionState.Done).modelInfo!!
+        assertEquals("CLAUDE_CODE_EFFORT_LEVEL", done.effortFixedBy)
+        // Sonnet on a profile whose default is Opus: the list shows it.
+        assertEquals("Sonnet 5.5", modelPill(withInfo.getValue(SessionState.Working), snap))
+        // Older agents' rows (mini-2) carry none.
+        assertTrue(snap.sessions.filter { it.machine == "mini-2" }.all { it.modelInfo == null })
+
+        val out = FleetJson.decodeFromString(CommandOutcome.serializer(), Fixtures.modelOutcomeJson)
+        assertEquals(ModelChange.AFTER_TURN, out.result.modelChange)
+        assertTrue(out.result.ok)
     }
 
     private val jsonHeaders = headersOf(HttpHeaders.ContentType, "application/json")

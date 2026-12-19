@@ -433,10 +433,10 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                         val offline = ui.offline[s.sessionId]
                         // Nothing can be sent to an offline session: no swipe to pin, no menu.
                         if (offline != null) {
-                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, offline)
+                            SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, offline, ui.modelPills[s.sessionId])
                         } else {
                             SwipeActions(s, onPin = vm::togglePin) {
-                                SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm)
+                                SessionRow(s, now, ui.mode == ViewMode.Folder, s.sessionId == selectedId, tag, onOpen, vm, modelTag = ui.modelPills[s.sessionId])
                             }
                         }
                     }
@@ -447,6 +447,9 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
 }
 
 private val Icons.AutoMirroredKeyboardArrowRight get() = Icons.Default.KeyboardArrowRight
+
+/** Test tag of a row's model pill. */
+const val MODEL_TAG = "model-tag"
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -459,6 +462,8 @@ private fun SessionRow(
     onOpen: (FleetSession) -> Unit,
     vm: SessionsViewModel,
     offline: OfflineMark? = null,
+    /** Its model, when off its profile's default. */
+    modelTag: String? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     val haptics = rememberHaptics()
@@ -536,6 +541,7 @@ private fun SessionRow(
                             modifier = Modifier.weight(1f, fill = false),
                         )
                         if (profileTag != null) Pill(profileTag, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.testTag(PROFILE_TAG))
+                        if (modelTag != null) Pill(modelTag, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.testTag(MODEL_TAG))
                         val prs = prsOf(s)
                         if (prs.size == 1) Pill("#${prs[0].number}", prColor(prs[0]))
                         if (prs.size > 1) Pill("${prs.size} PRs", prColor(prs[0]))
