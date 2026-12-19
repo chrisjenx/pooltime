@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.27.0](https://github.com/chrisjenx/pooltime/compare/v1.26.2...v1.27.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** command-line sign-ins on the laptop (gh, and any tool you name) reach every machine ([#186](https://github.com/chrisjenx/pooltime/issues/186)) ([5931f29](https://github.com/chrisjenx/pooltime/commit/5931f297adbb967ef9f6dd66fd8608dfc688fabb))
+* **fleet:** sessions can stop and remove fleet sessions with fleet_stop and fleet_remove ([#180](https://github.com/chrisjenx/pooltime/issues/180)) ([72a6b5b](https://github.com/chrisjenx/pooltime/commit/72a6b5bd66345385a90e57a773608df245fb8e0c))
+* **fleet:** sessions on a machine that went offline stay listed and reconnect when it's back ([#176](https://github.com/chrisjenx/pooltime/issues/176)) ([eeb55ce](https://github.com/chrisjenx/pooltime/commit/eeb55cecc24c0641cc3e643e785f9a989a3e5358))
+
+
+### Bug Fixes
+
+* **fleet:** a diff panel closed on one machine stays closed on the others ([#182](https://github.com/chrisjenx/pooltime/issues/182)) ([1dc5bb8](https://github.com/chrisjenx/pooltime/commit/1dc5bb8940ce7bd6d5e429d7394f12e65433ad22))
+* **fleet:** fleet update says when the server is stuck behind the newest release ([#178](https://github.com/chrisjenx/pooltime/issues/178)) ([cf16a0b](https://github.com/chrisjenx/pooltime/commit/cf16a0b67b3d36f62680d1a170aa082f0a86b15e))
+* **fleet:** the attach relay retries a failed dial-back, reaps its sessions before an agent restart, and fits several view windows ([#185](https://github.com/chrisjenx/pooltime/issues/185)) ([3c27165](https://github.com/chrisjenx/pooltime/commit/3c27165ff921b0c5f4d9dc85781199f69546e2f4))
+
 ## [1.26.2](https://github.com/chrisjenx/pooltime/compare/v1.26.1...v1.26.2) (2026-12-19)
 
 
