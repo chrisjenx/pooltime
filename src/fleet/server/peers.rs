@@ -17,6 +17,10 @@ use crate::fleet::proto::{capability, MachineReport, PeerEntry, RemotePeer};
 /// How long the server remembers a session it saw in a machine's `peers` (a target restarting
 /// between reports, a sender started moments ago).
 pub const RECENT_FOR: Duration = Duration::from_secs(30);
+/// A machine still reporting an older rev this long after its snapshot was queued gets it again.
+pub const RESEND_MISSED: Duration = Duration::from_secs(30);
+/// A restarted agent (no rev) is sent the snapshot again only this long after the last time.
+pub const RESEND_RESTARTED: Duration = Duration::from_secs(5);
 /// The longest message line the server relays.
 pub const MAX_LINE: usize = 1 << 20;
 /// The send route's body limit.
@@ -67,6 +71,7 @@ pub fn snapshot_for(reg: &Registry, m: &str, now: Instant) -> Vec<RemotePeer> {
             r.peers
                 .iter()
                 .filter(|e| !e.session_id.is_empty() && mine.contains(e.profile.as_str()))
+                .filter(|e| served(r).contains(e.profile.as_str()))
                 .map(move |e| RemotePeer {
                     machine: name.clone(),
                     entry: e.clone(),
@@ -118,12 +123,23 @@ pub(super) fn sync(reg: &mut Registry, reporter: Option<&str>, now: Instant) -> 
         let rev = rev_of(&snap);
         let applied = reg.report_of(m).and_then(|r| r.peers_rev.clone());
         let sent = reg.peers_sent(m);
+        let same = sent == Some(rev.as_str());
+        let reporting = reporter == Some(m.as_str());
+        // How long ago this very snapshot was queued for `m`.
+        let since = reg
+            .peers_sent_at(m)
+            .filter(|_| same)
+            .map(|at| now.saturating_duration_since(at));
         let send = match applied.as_deref() {
             Some(a) if a == rev => false,
-            None if reporter == Some(m.as_str()) && !snap.is_empty() => true,
+            // Its agent just started: again, unless it was queued moments ago.
+            None if reporting && !snap.is_empty() => since.is_none_or(|d| d >= RESEND_RESTARTED),
             // A fresh agent has no stand-ins: an empty snapshot only goes to replace one sent.
             None if sent.is_none() => !snap.is_empty(),
-            _ => sent != Some(rev.as_str()),
+            // Still on an older one well after this was queued: it was lost (given up after
+            // too many deliveries, or refused); send it again.
+            _ if reporting && since.is_some_and(|d| d >= RESEND_MISSED) => true,
+            _ => !same,
         };
         if send {
             due.push((m.clone(), rev, snap));
@@ -540,9 +556,12 @@ mod tests {
         applied.peers_rev = Some(rev.clone());
         reg.report("laptop", applied, now);
         assert!(reg.deliver("laptop").is_empty());
-        // The agent restarted: no rev applied. It gets the snapshot again, every time.
+        // The agent restarted: no rev applied. It gets the snapshot again, every time (at
+        // most once per RESEND_RESTARTED).
+        let now = now + RESEND_RESTARTED;
         reg.report("laptop", machine(BOTH, &["p"], vec![]), now);
         assert_eq!(peers_cmds(&reg.deliver("laptop")), vec![rev.clone()]);
+        let now = now + RESEND_RESTARTED;
         reg.report("laptop", machine(BOTH, &["p"], vec![]), now);
         assert_eq!(peers_cmds(&reg.deliver("laptop")), vec![rev.clone()]);
         // A report with an old rev (not the one last queued) gets it again too.
@@ -577,6 +596,88 @@ mod tests {
         reg.touch("laptop", t2);
         reg.sweep_peers(t2);
         assert_eq!(peers_cmds(&reg.deliver("laptop")), [rev_of(&[])]);
+    }
+
+    #[test]
+    fn a_snapshot_an_agent_missed_is_sent_again_after_30s_not_before() {
+        let mut reg = Registry::new(Duration::from_secs(3600));
+        let t0 = Instant::now();
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s1", "a")]),
+            t0,
+        );
+        let mut old = machine(BOTH, &["p"], vec![]);
+        old.peers_rev = Some("old".into());
+        reg.report("laptop", old.clone(), t0);
+        let rev = peers_cmds(&reg.deliver("laptop"))[0].clone();
+        // Handed out until given up, never acked or applied.
+        for _ in 1..crate::fleet::server::registry::MAX_DELIVERIES {
+            reg.deliver("laptop");
+        }
+        assert!(reg.deliver("laptop").is_empty(), "given up");
+        reg.report("laptop", old.clone(), t0 + Duration::from_secs(29));
+        assert!(reg.deliver("laptop").is_empty(), "not before 30 s");
+        reg.report("laptop", old.clone(), t0 + Duration::from_secs(30));
+        assert_eq!(peers_cmds(&reg.deliver("laptop")), vec![rev.clone()]);
+        // Another machine's report doesn't re-send it: only the stale machine's own does.
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s1", "a")]),
+            t0 + Duration::from_secs(70),
+        );
+        let again = reg.deliver("laptop");
+        assert_eq!(
+            peers_cmds(&again),
+            vec![rev],
+            "the in-flight copy, handed out again"
+        );
+    }
+
+    #[test]
+    fn a_restarted_agent_is_not_sent_the_same_snapshot_twice_within_5s() {
+        let mut reg = Registry::new(Duration::from_secs(3600));
+        let t0 = Instant::now();
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s1", "a")]),
+            t0,
+        );
+        reg.report("laptop", machine(BOTH, &["p"], vec![]), t0);
+        let first = reg.deliver("laptop");
+        assert_eq!(peers_cmds(&first).len(), 1);
+        reg.ack("laptop", &[first[0].id.clone()]);
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![]),
+            t0 + Duration::from_secs(4),
+        );
+        assert!(reg.deliver("laptop").is_empty(), "damped");
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![]),
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(peers_cmds(&reg.deliver("laptop")).len(), 1);
+    }
+
+    #[test]
+    fn a_snapshot_leaves_out_entries_in_profiles_their_machine_does_not_serve() {
+        let mut reg = Registry::new(STALE);
+        let now = Instant::now();
+        reg.report("laptop", machine(BOTH, &["p", "q"], vec![]), now);
+        reg.report(
+            "mini-1",
+            machine(
+                BOTH,
+                &["p"],
+                vec![entry("p", "s1", "a"), entry("q", "s2", "b")],
+            ),
+            now,
+        );
+        let snap = snapshot_for(&reg, "laptop", now);
+        let ids: Vec<&str> = snap.iter().map(|p| p.entry.session_id.as_str()).collect();
+        assert_eq!(ids, ["s1"]);
     }
 
     fn send_body(to: &str, to_session: &str, from_session: &str) -> SendBody {

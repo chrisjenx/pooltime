@@ -58,8 +58,9 @@ struct Entry {
     /// so a burst of dispatches spreads out. Each goes when a report lists the session its
     /// dispatch started, the dispatch fails, or after [`PROVISIONAL_FOR`].
     placed: Vec<Placed>,
-    /// The rev of the last [`Command::Peers`] queued for this machine since it came online.
-    peers_sent: Option<String>,
+    /// The rev of the last [`Command::Peers`] queued for this machine since it came online, and
+    /// when.
+    peers_sent: Option<(String, Instant)>,
 }
 
 /// A dispatch [`Registry::enqueue_placed`] queued, until its session shows up in a report.
@@ -799,7 +800,20 @@ impl Registry {
 
     /// The rev of the last `Peers` queued for `machine` since it came online.
     pub fn peers_sent(&self, machine: &str) -> Option<&str> {
-        self.machines.get(machine)?.peers_sent.as_deref()
+        self.machines
+            .get(machine)?
+            .peers_sent
+            .as_ref()
+            .map(|(r, _)| r.as_str())
+    }
+
+    /// When the last `Peers` for `machine` was queued ([`Registry::peers_sent`]).
+    pub fn peers_sent_at(&self, machine: &str) -> Option<Instant> {
+        self.machines
+            .get(machine)?
+            .peers_sent
+            .as_ref()
+            .map(|(_, at)| *at)
     }
 
     /// Queue `Peers { rev, peers }` for `machine`, dropping any queued or in-flight `Peers` for
@@ -839,7 +853,7 @@ impl Registry {
         // Nobody waits for the answer: the agent's next report carries the rev it applied.
         if self.enqueue(machine, command, now).is_ok() {
             if let Some(e) = self.machines.get_mut(machine) {
-                e.peers_sent = Some(rev);
+                e.peers_sent = Some((rev, now));
             }
         }
     }

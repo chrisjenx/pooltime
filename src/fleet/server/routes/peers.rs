@@ -18,9 +18,10 @@ use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
 
 pub(super) fn routes() -> Router<Shared> {
+    // The body is read here, so an oversized one gets a JSON error like every other refusal.
     Router::new().route(
         "/fleet/v1/peers/send",
-        post(send).layer(axum::extract::DefaultBodyLimit::max(SEND_LIMIT)),
+        post(send).layer(axum::extract::DefaultBodyLimit::disable()),
     )
 }
 
@@ -29,22 +30,26 @@ fn refused(r: SendRefusal) -> ApiError {
     ApiError::new(status, r.to_string())
 }
 
+/// No machine names: the text is shown to the sending session.
+fn call_error(e: CallError) -> ApiError {
+    match e {
+        CallError::Enqueue(EnqueueError::Offline(_)) => refused(SendRefusal::UnknownTarget),
+        CallError::Enqueue(EnqueueError::Unsupported(_)) => refused(SendRefusal::Inbound),
+        CallError::Timeout => ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the target machine did not answer within 75 s; the message may still arrive",
+        ),
+    }
+}
+
 async fn send(
     axum::extract::State(state): axum::extract::State<Shared>,
     headers: axum::http::HeaderMap,
-    body: bytes::Bytes,
+    body: axum::body::Body,
 ) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
-    let req: SendBody = json_body(
-        &body,
-        r#"{"profile":…,"to_machine":…,"to_session":…,"from_session":…,"line":…}"#,
-    )?;
     let now = Instant::now();
-    let from_name = {
-        let reg = state.registry();
-        validate_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
-        sender_name(&reg, &p.name, &req)
-    };
+    // Every attempt costs a token, refused or not, before any parsing.
     let taken = state
         .peer_sends
         .lock()
@@ -62,6 +67,18 @@ async fn send(
         }
         return Ok(resp);
     }
+    let body = axum::body::to_bytes(body, SEND_LIMIT)
+        .await
+        .map_err(|_| refused(SendRefusal::TooBig))?;
+    let req: SendBody = json_body(
+        &body,
+        r#"{"profile":…,"to_machine":…,"to_session":…,"from_session":…,"line":…}"#,
+    )?;
+    let from_name = {
+        let reg = state.registry();
+        validate_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
+        sender_name(&reg, &p.name, &req)
+    };
     let command = crate::fleet::proto::Command::PeerDeliver {
         profile: req.profile,
         to_session: req.to_session,
@@ -81,14 +98,7 @@ async fn send(
                 .filter(|e| !e.trim().is_empty())
                 .unwrap_or_else(|| "the target machine could not deliver the message".into()),
         )),
-        Err(CallError::Enqueue(EnqueueError::Offline(_))) => {
-            Err(refused(SendRefusal::UnknownTarget))
-        }
-        Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => Err(refused(SendRefusal::Inbound)),
-        Err(CallError::Timeout) => Err(ApiError::new(
-            StatusCode::GATEWAY_TIMEOUT,
-            "the target machine did not answer within 75 s; the message may still arrive",
-        )),
+        Err(e) => Err(call_error(e)),
     }
 }
 
@@ -371,6 +381,82 @@ mod tests {
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
         assert_eq!(retry.as_deref(), Some("1"));
         assert!(v["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_a_413_with_a_json_error() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (laptop, _) = two(&state).await;
+        let mut b = body("s-mini", "s-laptop");
+        b["line"] = Value::String("x".repeat(SEND_LIMIT + 1));
+        let (s, _, v) = post(&state, "/fleet/v1/peers/send", &laptop, b).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(v["error"].as_str().unwrap().contains("too big"), "{v}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_answer_within_75s_is_a_504() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (laptop, _) = two(&state).await;
+        let (s, _, v) = post(
+            &state,
+            "/fleet/v1/peers/send",
+            &laptop,
+            body("s-mini", "s-laptop"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+        assert!(v["error"].as_str().unwrap().contains("may still arrive"));
+        assert!(
+            state
+                .registry()
+                .take_commands("mini-1")
+                .iter()
+                .all(|q| !matches!(q.command, Command::PeerDeliver { .. })),
+            "the timed-out delivery is withdrawn"
+        );
+    }
+
+    #[test]
+    fn a_target_gone_between_check_and_queue_maps_to_its_refusal() {
+        let offline = call_error(CallError::Enqueue(EnqueueError::Offline("mini-1".into())));
+        assert_eq!(offline.0, StatusCode::NOT_FOUND);
+        assert!(!offline.1.contains("mini-1"), "no machine names");
+        let unsupported = call_error(CallError::Enqueue(EnqueueError::Unsupported(
+            "mini-1".into(),
+        )));
+        assert_eq!(unsupported.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call_error(CallError::Timeout).0,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn refusals_cost_rate_limit_tokens() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (laptop, _) = two(&state).await;
+        for _ in 0..crate::fleet::server::peers::SEND_BURST {
+            let (s, _, _) = post(
+                &state,
+                "/fleet/v1/peers/send",
+                &laptop,
+                body("s-gone", "s-laptop"),
+            )
+            .await;
+            assert_eq!(s, StatusCode::NOT_FOUND);
+        }
+        let (s, _, _) = post(
+            &state,
+            "/fleet/v1/peers/send",
+            &laptop,
+            body("s-gone", "s-laptop"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
