@@ -16,16 +16,32 @@ use std::time::SystemTime;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::record::{HeldCron, Snapshot};
 use super::{conversation, crons, git, ignored, pack, transfer, AgentMove, MoveCtx, MoveProfile};
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
+use crate::fleet::claude::lock;
 use crate::fleet::claude::rewind::{busy, checkout_top};
 use crate::fleet::proto::{ActivityKind, MoveSide, MoveStep, SessionInfo};
 
 /// What the session is told before it moves (the spec's wording).
 pub const WIND_DOWN: &str = "This session is about to move to another machine. Finish or stop \
-the current step. Stop the background shells, dev servers and subagents you started. Then reply \
-with a short handover: what was running, and what you need to start again on the new machine to \
-carry on (for example 'watch CI run 123 for PR 45', 'dev server on :3000').";
+the current step. Stop the background shells, dev servers and subagents you started. Leave your \
+schedules and loops (CronCreate, /loop) alone: they move with you. Then reply with a short \
+handover: what was running, and what you need to start again on the new machine to carry on \
+(for example 'watch CI run 123 for PR 45', 'dev server on :3000').";
+
+/// How the wind-down message starts: its user row in the transcript is found by it.
+const WIND_DOWN_START: &str = "This session is about to move to another machine.";
+
+/// The longest reason a session is given for a move called off.
+const REASON_MAX: usize = 300;
+
+/// How often the upload's progress is written into the move's detail, at most.
+pub(crate) const PROGRESS_EVERY: std::time::Duration = if cfg!(test) {
+    std::time::Duration::ZERO
+} else {
+    std::time::Duration::from_secs(3)
+};
 
 /// The longest handover carried, in characters.
 pub const HANDOVER_MAX: usize = 2000;
@@ -132,14 +148,31 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 // Before anything is said to the session or stopped: a checkout that can't
                 // move fails the move with the session untouched (packing checks again).
                 let c = cwd.clone();
-                tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
+                let top = tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
                 rec.step = MoveStep::WindingDown;
                 rec.detail = None;
+                if rec.snapshot.is_none() {
+                    // What it has going before it is told anything (or, forced, stopped).
+                    let (cfg, s, job, c) = (
+                        prof.dir.clone(),
+                        sid.clone(),
+                        rec.job_id.clone(),
+                        cwd.clone(),
+                    );
+                    rec.snapshot = Some(
+                        tokio::task::spawn_blocking(move || {
+                            snapshot(&cfg, &s, job.as_deref(), &c, &top)
+                        })
+                        .await?,
+                    );
+                }
                 ctx.save(rec)?;
-                if !rec.force && running && needs_wind_down(&row, &prof.dir, &sid, &cwd).await {
+                // Told already (the agent restarted while it wound down): only waited for.
+                let wind = rec.wind_down_sent || needs_wind_down(&row, &prof.dir, &sid, &cwd).await;
+                if !rec.force && running && wind {
                     rec.detail = Some("waiting for the session to wind down".into());
                     ctx.save(rec)?;
-                    rec.handover = wind_down(ctx, prof, &sid).await?;
+                    rec.handover = wind_down(ctx, prof, rec).await?;
                     rec.detail = None;
                 }
                 rec.step = MoveStep::Stopping;
@@ -150,12 +183,28 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     .job_id
                     .clone()
                     .context("the session's job is not known")?;
-                let running = match prof.cli.session_row(&sid).await {
-                    Ok((_, r)) => r,
-                    Err(_) => rec.was_running,
-                };
-                if running {
-                    prof.cli.stop(&job).await.context("stopping the session")?;
+                {
+                    // With the session's lock: a reply under way finishes first, and one after
+                    // sees the session stopped (it is marked so already) and is refused.
+                    let key = prof.cli.canonical_id(&sid).await;
+                    let _turn = lock::wait(&key)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("a reply to the session did not finish"))?;
+                    let running = match prof.cli.session_row(&sid).await {
+                        Ok((_, r)) => r,
+                        Err(_) => rec.was_running,
+                    };
+                    if running {
+                        if let (Some(snap), Some(j)) =
+                            (rec.snapshot.as_mut(), rec.job_id.as_deref())
+                        {
+                            snap.wakeup_pending |= wakeup_pending(&prof.dir, j);
+                        }
+                        prof.cli.stop(&job).await.context("stopping the session")?;
+                    }
+                }
+                if rec.held_crons.is_empty() {
+                    hold_main_crons(ctx, rec)?;
                 }
                 rec.step = MoveStep::Packing;
                 ctx.save(rec)?;
@@ -191,9 +240,25 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 }
                 rec.detail = Some("uploading the pack".into());
                 ctx.save(rec)?;
-                let pack = transfer::upload_pack(&ctx.link, &rec.id, &file)
+                let mid = rec.id.clone();
+                let mut last = std::time::Instant::now();
+                let mut progress = |done: u64, total: u64| {
+                    if last.elapsed() >= PROGRESS_EVERY {
+                        last = std::time::Instant::now();
+                        rec.detail = Some(format!("uploading {}", transfer::percent(done, total)));
+                        let _ = ctx.save(rec);
+                    }
+                };
+                let pack = transfer::upload_pack(&ctx.link, &mid, &file, &mut progress)
                     .await
                     .context("uploading the pack")?;
+                // A reply's restart that went on in the background (or anything else) may
+                // have started it again here: then it is not moved, and stays running.
+                match prof.cli.session_row(&sid).await {
+                    Ok((_, true)) => bail!("the session started again during the move"),
+                    Ok(_) => {}
+                    Err(e) => return Err(e.context("checking the session is still stopped")),
+                }
                 rec.pack = Some(pack);
                 rec.step = MoveStep::Uploaded;
                 rec.detail = rec.warning.clone();
@@ -230,7 +295,12 @@ async fn needs_wind_down(row: &SessionInfo, cfg: &Path, sid: &str, cwd: &Path) -
     }
     let (cfg, sid, cwd) = (cfg.to_path_buf(), sid.to_owned(), cwd.to_path_buf());
     tokio::task::spawn_blocking(move || {
-        !live_crons(&cfg, &sid).is_empty() || !crons::take_for(&cwd, &sid).is_empty()
+        let top = checkout_top(&cwd)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| cwd.clone());
+        !live_crons(&cfg, &sid).is_empty()
+            || !crons::take_from(&crons::places(&cwd, &top), &sid).is_empty()
     })
     .await
     .unwrap_or(true)
@@ -254,21 +324,34 @@ fn live_crons(cfg: &Path, sid: &str) -> Vec<LiveCron> {
     tracker.live_jobs()
 }
 
-/// Tell the session to wind down and wait (up to the limit) until it answered and is idle with
-/// nothing but wake-ups pending; its last text after the message is the handover.
-async fn wind_down(ctx: &MoveCtx, prof: &MoveProfile, sid: &str) -> Result<Option<String>> {
-    let (cfg, s) = (prof.dir.clone(), sid.to_owned());
-    let mark = tokio::task::spawn_blocking(move || {
-        conversation::find(&cfg, &s)
-            .and_then(|t| std::fs::metadata(t).ok())
-            .map_or(0, |m| m.len())
-    })
-    .await
-    .unwrap_or(0);
-    prof.cli
-        .reply_session(sid, WIND_DOWN)
+/// Tell the session to wind down (unless it was told already: an agent restarted meanwhile)
+/// and wait (up to the limit) until it answered and is idle with nothing but wake-ups pending;
+/// its last text after the message is the handover.
+async fn wind_down(
+    ctx: &MoveCtx,
+    prof: &MoveProfile,
+    rec: &mut AgentMove,
+) -> Result<Option<String>> {
+    let sid = rec.session_id.clone();
+    let sid = sid.as_str();
+    if !rec.wind_down_sent {
+        let (cfg, s) = (prof.dir.clone(), sid.to_owned());
+        let mark = tokio::task::spawn_blocking(move || {
+            conversation::find(&cfg, &s)
+                .and_then(|t| std::fs::metadata(t).ok())
+                .map_or(0, |m| m.len())
+        })
         .await
-        .context("telling the session to wind down")?;
+        .unwrap_or(0);
+        prof.cli
+            .reply_session(sid, WIND_DOWN)
+            .await
+            .context("telling the session to wind down")?;
+        rec.wind_down_sent = true;
+        rec.wind_down_mark = mark;
+        ctx.save(rec)?;
+    }
+    let mark = rec.wind_down_mark;
     let deadline = tokio::time::Instant::now() + ctx.timing.wind_down;
     loop {
         tokio::time::sleep(ctx.timing.poll).await;
@@ -295,11 +378,31 @@ async fn wind_down(ctx: &MoveCtx, prof: &MoveProfile, sid: &str) -> Result<Optio
     }
 }
 
-/// `Some` once the transcript has an answer after byte `mark`: its last text (cut to
-/// [`HANDOVER_MAX`] characters), when it has one.
+/// Whether the transcript row `v` is the user's message holding the wind-down text.
+fn is_wind_down(v: &serde_json::Value) -> bool {
+    if v.get("type").and_then(|t| t.as_str()) != Some("user") {
+        return false;
+    }
+    let content = v.get("message").and_then(|m| m.get("content"));
+    match content {
+        Some(serde_json::Value::String(t)) => t.contains(WIND_DOWN_START),
+        Some(serde_json::Value::Array(blocks)) => blocks.iter().any(|b| {
+            b.get("type").and_then(|t| t.as_str()) == Some("text")
+                && b.get("text")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| t.contains(WIND_DOWN_START))
+        }),
+        _ => false,
+    }
+}
+
+/// `Some` once the transcript has, after byte `mark`, the wind-down message as a user row and
+/// an answer after it: the answer's last text (cut to [`HANDOVER_MAX`] characters), when it has
+/// one.
 fn answer_after(transcript: &Path, mark: u64) -> Option<Option<String>> {
     let mut f = std::fs::File::open(transcript).ok()?;
     f.seek(SeekFrom::Start(mark)).ok()?;
+    let mut asked = false;
     let mut answered = false;
     let mut last = None;
     for line in std::io::BufReader::new(f)
@@ -309,9 +412,17 @@ fn answer_after(transcript: &Path, mark: u64) -> Option<Option<String>> {
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) else {
             continue;
         };
-        if v.get("type").and_then(|t| t.as_str()) != Some("assistant")
-            || v.get("isSidechain").and_then(|s| s.as_bool()) == Some(true)
-        {
+        if v.get("isSidechain").and_then(|s| s.as_bool()) == Some(true) {
+            continue;
+        }
+        if is_wind_down(&v) {
+            // Only what came after the message answers it.
+            asked = true;
+            answered = false;
+            last = None;
+            continue;
+        }
+        if !asked || v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
             continue;
         }
         answered = true;
@@ -341,6 +452,134 @@ fn answer_after(transcript: &Path, mark: u64) -> Option<Option<String>> {
             }
         })
     })
+}
+
+/// The session's live session-only crons per its transcript at `transcript`.
+fn session_crons_in(transcript: &Path) -> Vec<LiveCron> {
+    let mut t = CronTracker::default();
+    if let Ok(f) = std::fs::File::open(transcript) {
+        for line in std::io::BufReader::new(f)
+            .split(b'\n')
+            .map_while(|l| l.ok())
+        {
+            t.feed(&line);
+        }
+    }
+    t.live_jobs().into_iter().filter(|c| !c.durable).collect()
+}
+
+/// A durable cron's entry as a [`LiveCron`] (for the lists the resume note gives).
+fn as_live(t: &crons::DurableTask) -> LiveCron {
+    let field = |k: &str| {
+        t.rest
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    LiveCron {
+        id: Some(t.id.clone()),
+        cron: field("cron"),
+        prompt: field("prompt"),
+        recurring: t
+            .rest
+            .get("recurring")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        durable: true,
+    }
+}
+
+/// Whether job `job`'s `state.json` says a self-paced loop's wake-up is pending.
+fn wakeup_pending(cfg: &Path, job: &str) -> bool {
+    crate::fleet::claude::state::read(cfg, job)
+        .and_then(|s| s.in_flight)
+        .is_some_and(|f| f.kinds.iter().any(|k| k == "scheduled_wakeup"))
+}
+
+/// What the session has going now (in the checkout whose top is `top`): its running commands,
+/// its live crons (session-only and durable) and a pending loop wake-up.
+fn snapshot(cfg: &Path, sid: &str, job: Option<&str>, cwd: &Path, top: &Path) -> Snapshot {
+    let transcript = conversation::find(cfg, sid);
+    let mut crons: Vec<LiveCron> = transcript
+        .as_deref()
+        .map(session_crons_in)
+        .unwrap_or_default();
+    crons.extend(
+        crons::take_from(&crons::places(cwd, top), sid)
+            .iter()
+            .map(|(_, t)| as_live(t)),
+    );
+    Snapshot {
+        in_flight: transcript
+            .as_deref()
+            .map(conversation::in_flight)
+            .unwrap_or_default(),
+        crons,
+        wakeup_pending: job.is_some_and(|j| wakeup_pending(cfg, j)),
+    }
+}
+
+/// The crons of `before` (the snapshot's) that are gone from `now`: the session cancelled them
+/// while it wound down.
+fn cancelled(before: &[LiveCron], now: &[LiveCron]) -> Vec<LiveCron> {
+    let same = |a: &LiveCron, b: &LiveCron| match (&a.id, &b.id) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.durable == b.durable && a.cron == b.cron && a.prompt == b.prompt,
+    };
+    before
+        .iter()
+        .filter(|b| !now.iter().any(|n| same(b, n)))
+        .cloned()
+        .collect()
+}
+
+/// Whether `top` is a main checkout (not a linked worktree).
+fn main_checkout(top: &Path) -> bool {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    super::git_out(
+        top,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .is_ok_and(|c| canon(Path::new(&c)) == canon(&top.join(".git")))
+}
+
+/// For a session in a main checkout (which stays after the move, so any session started there
+/// would run them): take its durable crons out of the files now, kept in the record first, so
+/// they are put back if the move fails.
+fn hold_main_crons(ctx: &MoveCtx, rec: &mut AgentMove) -> Result<()> {
+    let Some(cwd) = rec.workdir.clone().filter(|c| c.is_dir()) else {
+        return Ok(());
+    };
+    let Ok(Some(top)) = checkout_top(&cwd) else {
+        return Ok(());
+    };
+    if !main_checkout(&top) {
+        return Ok(());
+    }
+    let held = crons::take_from(&crons::places(&cwd, &top), &rec.session_id);
+    if held.is_empty() {
+        return Ok(());
+    }
+    rec.held_crons = held
+        .into_iter()
+        .map(|(dir, task)| HeldCron { dir, task })
+        .collect();
+    ctx.save(rec)?;
+    for h in &rec.held_crons {
+        crons::remove_from(&h.dir, std::slice::from_ref(&h.task.id))
+            .context("holding the session's durable schedules")?;
+    }
+    Ok(())
+}
+
+/// Put the durable crons held at the stop back in their files (the move did not happen).
+fn restore_held_crons(rec: &mut AgentMove) {
+    for h in std::mem::take(&mut rec.held_crons) {
+        if let Err(e) = crons::restore(&h.dir, std::slice::from_ref(&h.task)) {
+            tracing::warn!(move_id = %rec.id, "putting a durable schedule back: {e:#}");
+        }
+    }
 }
 
 /// The extension of the list of ignored files a move's pack carried (`<id>.carried`).
@@ -462,25 +701,59 @@ fn make_pack(
     crate::fsutil::atomic_write(carried, &serde_json::to_vec(&list)?, 0o600)
         .context("keeping the list of carried files")?;
     let conv = conversation::files(cfg, sid);
-    let durable = crons::take_for(&cwd, sid);
-    let session_crons: Vec<LiveCron> = {
-        let mut t = CronTracker::default();
-        if let Ok(f) = std::fs::File::open(&transcript) {
-            for line in std::io::BufReader::new(f)
-                .split(b'\n')
-                .map_while(|l| l.ok())
-            {
-                t.feed(&line);
-            }
+    // The ones held out of the main checkout's files at the stop, then any others.
+    let mut durable: Vec<(PathBuf, crons::DurableTask)> = rec
+        .held_crons
+        .iter()
+        .map(|h| (h.dir.clone(), h.task.clone()))
+        .collect();
+    for (p, t) in crons::take_from(&crons::places(&cwd, &top), sid) {
+        if !durable.iter().any(|(_, d)| d.id == t.id) {
+            durable.push((p, t));
         }
-        t.live_jobs().into_iter().filter(|c| !c.durable).collect()
+    }
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let durable_top_ids: Vec<String> = if canon(&cwd) == canon(&top) {
+        Vec::new()
+    } else {
+        durable
+            .iter()
+            .filter(|(p, _)| canon(p) == canon(&top))
+            .map(|(_, t)| t.id.clone())
+            .collect()
     };
-    let name = rec
+    let session_crons = session_crons_in(&transcript);
+    let now: Vec<LiveCron> = session_crons
+        .iter()
+        .cloned()
+        .chain(durable.iter().map(|(_, t)| as_live(t)))
+        .collect();
+    let snap = rec.snapshot.clone();
+    let cancelled_crons = snap
+        .as_ref()
+        .map(|s| cancelled(&s.crons, &now))
+        .unwrap_or_default();
+    let state = rec
         .job_id
         .as_deref()
-        .and_then(|j| crate::fleet::claude::state::read(cfg, j))
+        .and_then(|j| crate::fleet::claude::state::read(cfg, j));
+    let color = state
+        .as_ref()
+        .and_then(|s| s.color.clone())
+        .filter(|c| !c.is_empty() && c != "default");
+    let name = state
         .and_then(|s| s.name)
         .unwrap_or_else(|| "moved session".into());
+    let (pinned, order) = match rec.job_id.as_deref() {
+        Some(j) => (
+            crate::fleet::claude::pins::read(cfg).iter().any(|p| p == j),
+            crate::fleet::claude::state::read_order(cfg, j),
+        ),
+        None => (false, None),
+    };
+    let stashes = super::git_out(&top, &["stash", "list"])
+        .map(|o| o.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
     let flags = rec
         .job_id
         .as_deref()
@@ -503,10 +776,23 @@ fn make_pack(
         ignored: sel.files.clone(),
         skipped: sel.skipped.clone(),
         conversation: conv.iter().map(|(_, n)| n.clone()).collect(),
-        durable_crons: durable.clone(),
+        durable_crons: durable.iter().map(|(_, t)| t.clone()).collect(),
         session_crons,
-        in_flight: conversation::in_flight(&transcript),
+        // As it was before the wind-down (what it stopped for the move).
+        in_flight: match &snap {
+            Some(s) => s.in_flight.clone(),
+            None => conversation::in_flight(&transcript),
+        },
         handover: rec.handover.clone(),
+        extra: pack::Extra {
+            cancelled_crons,
+            durable_top_ids,
+            wakeup_pending: snap.as_ref().is_some_and(|s| s.wakeup_pending),
+            stashes,
+            pinned,
+            color,
+            order,
+        },
     };
     let written = pack::write(&manifest, Some(bundle), Some(&top), &conv, out);
     let _ = std::fs::remove_file(bundle);
@@ -515,7 +801,7 @@ fn make_pack(
     skipped.truncate(SKIPPED_MAX);
     Ok(Packed {
         code,
-        cron_ids: durable.into_iter().map(|t| t.id).collect(),
+        cron_ids: durable.into_iter().map(|(_, t)| t.id).collect(),
         skipped,
     })
 }
@@ -550,14 +836,22 @@ fn drop_leftovers(ctx: &MoveCtx, rec: &AgentMove) {
     let _ = super::git_out(&top, &["update-ref", "-d", &name]);
 }
 
-/// A step failed: start the session again when the move stopped it, unmark it, say why.
+/// A step failed: start the session again when the move stopped it (unless it runs again
+/// already), put back what the move took out, unmark it, say why; and tell the session, when
+/// it was told to wind down.
 async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e: anyhow::Error) {
     let stopped = matches!(
         rec.step,
         MoveStep::Stopping | MoveStep::Packing | MoveStep::Uploading
     );
+    let running_now = match prof {
+        Some(p) if stopped => matches!(p.cli.session_row(&rec.session_id).await, Ok((_, true))),
+        _ => false,
+    };
     let mut outcome = "the session was left as it was";
-    if stopped && rec.was_running {
+    if running_now {
+        outcome = "the session runs again here";
+    } else if stopped && rec.was_running {
         outcome = "the session could not be started again here; it starts with its next reply";
         if let (Some(p), Some(job)) = (prof, rec.job_id.as_deref()) {
             if p.cli.respawn_job(job).await {
@@ -568,6 +862,7 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
     } else if stopped {
         outcome = "the session was not running, and is left stopped";
     }
+    restore_held_crons(rec);
     drop_leftovers(ctx, rec);
     let what = step_word(rec.step);
     tracing::warn!(move_id = %rec.id, step = what, error = %format!("{e:#}"), "a move failed");
@@ -576,6 +871,34 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
     rec.detail = None;
     if let Err(e) = ctx.save(rec) {
         tracing::warn!(move_id = %rec.id, "{e:#}");
+    }
+    if let Some(p) = prof {
+        tell_called_off(ctx, p, rec, &format!("{e:#}")).await;
+    }
+}
+
+/// What a session told to wind down is told when its move is called off.
+fn called_off_text(to: &str, reason: &str, machine: &str) -> String {
+    let mut reason: String = reason.trim().chars().take(REASON_MAX).collect();
+    if reason.chars().count() == REASON_MAX {
+        reason.push('…');
+    }
+    format!(
+        "[pooltime] The move to {to} was cancelled ({reason}). You are still on {machine} in \
+         the same folder. Start again what you stopped and carry on."
+    )
+}
+
+/// The move is over here without moving the session: when it was told to wind down, tell it
+/// (through the usual reply path, which takes the session's lock, and starts it if it is
+/// stopped). The record is unmarked already, so the reply goes through.
+async fn tell_called_off(ctx: &MoveCtx, prof: &MoveProfile, rec: &AgentMove, reason: &str) {
+    if !rec.wind_down_sent {
+        return;
+    }
+    let text = called_off_text(&rec.peer, reason, &ctx.machine);
+    if let Err(e) = prof.cli.reply_session(&rec.session_id, &text).await {
+        tracing::warn!(move_id = %rec.id, "telling the session its move was called off: {e:#}");
     }
 }
 
@@ -688,6 +1011,32 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         return Ok(Cleaned::CameBack);
     }
     let sid = rec.session_id.clone();
+    if let Some(job) = rec.job_id.clone() {
+        // Past the commit the session belongs to the target: running here as well it is a
+        // second copy. It is stopped, and the owner told.
+        if let Ok((_, true)) = prof.cli.session_row(&sid).await {
+            let key = prof.cli.canonical_id(&sid).await;
+            let _turn = lock::wait(&key)
+                .await
+                .map_err(|_| anyhow::anyhow!("a reply to the session did not finish"))?;
+            prof.cli
+                .stop(&job)
+                .await
+                .context("stopping the session, which started again here after the move")?;
+            let loud = format!(
+                "the session started again on {} after it moved; that copy was stopped (it runs \
+                 on {})",
+                ctx.machine, rec.peer
+            );
+            tracing::warn!(move_id = %rec.id, "a moved session ran again on its source; stopped it");
+            rec.warning = Some(match rec.warning.take() {
+                Some(w) if w.contains(&loud) => w,
+                Some(w) => format!("{loud}; {w}"),
+                None => loud,
+            });
+            ctx.save(rec)?;
+        }
+    }
     let cwd = rec.workdir.clone().filter(|c| c.is_dir());
     // A git error is not "no checkout": the cleanup is tried again.
     let top = match cwd.as_deref() {
@@ -784,7 +1133,13 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     }
     // Last: a try again after a failure above still finds the folder as packed.
     if let Some(cwd) = cwd.filter(|c| c.is_dir()) {
-        crons::remove_from(&cwd, &rec.cron_ids).context("removing the moved schedules")?;
+        let top = checkout_top(&cwd)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| cwd.clone());
+        for place in crons::places(&cwd, &top) {
+            crons::remove_from(&place, &rec.cron_ids).context("removing the moved schedules")?;
+        }
     }
     Ok(Cleaned::Done)
 }
@@ -971,6 +1326,7 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
         let _packed = ctx.packing.lock().await;
         drop_leftovers(ctx, &rec);
     }
+    restore_held_crons(&mut rec);
     if let (true, false, Some(job), Ok(p)) = (
         rec.was_running,
         rec.respawned,
@@ -993,6 +1349,9 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
     rec.step = MoveStep::Aborted;
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
+    }
+    if let Ok(p) = ctx.profile(rec.profile.as_deref()) {
+        tell_called_off(ctx, p, &rec, "it was aborted").await;
     }
 }
 
@@ -1044,6 +1403,113 @@ mod tests {
             Some("opus")
         );
         assert_eq!(launch_flags(cfg.path(), "ffff0000"), LaunchFlags::default());
+    }
+
+    #[test]
+    fn only_an_answer_after_the_wind_down_message_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("t.jsonl");
+        let row = |v: serde_json::Value| format!("{v}\n");
+        let said = |text: &str| {
+            row(
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "text", "text": text}
+                ]}}),
+            )
+        };
+        // An answer to something else, after the mark: not the handover.
+        std::fs::write(&t, said("earlier work")).unwrap();
+        let mark = std::fs::metadata(&t).unwrap().len();
+        let mut body = std::fs::read_to_string(&t).unwrap();
+        body.push_str(&said("still on the earlier step"));
+        std::fs::write(&t, &body).unwrap();
+        assert_eq!(answer_after(&t, mark), None);
+        // The message arrives (as blocks), and only what follows it answers.
+        body.push_str(&row(
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "text", "text": WIND_DOWN}
+            ]}}),
+        ));
+        std::fs::write(&t, &body).unwrap();
+        assert_eq!(answer_after(&t, mark), None, "asked, not answered yet");
+        body.push_str(&said("Handover: dev server on :3000"));
+        std::fs::write(&t, &body).unwrap();
+        assert_eq!(
+            answer_after(&t, mark),
+            Some(Some("Handover: dev server on :3000".into()))
+        );
+        // As a plain string too.
+        std::fs::write(
+            &t,
+            row(serde_json::json!({"type": "user", "message": {"content": WIND_DOWN}}))
+                + &said("done"),
+        )
+        .unwrap();
+        assert_eq!(answer_after(&t, 0), Some(Some("done".into())));
+    }
+
+    #[test]
+    fn a_pending_loop_wake_up_is_seen() {
+        let cfg = tempfile::tempdir().unwrap();
+        let job = cfg.path().join("jobs/abcd1234");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("state.json"),
+            r#"{"inFlight":{"tasks":1,"kinds":["scheduled_wakeup"]}}"#,
+        )
+        .unwrap();
+        assert!(wakeup_pending(cfg.path(), "abcd1234"));
+        std::fs::write(
+            job.join("state.json"),
+            r#"{"inFlight":{"tasks":1,"kinds":["session_cron"]}}"#,
+        )
+        .unwrap();
+        assert!(!wakeup_pending(cfg.path(), "abcd1234"));
+        assert!(!wakeup_pending(cfg.path(), "ffff0000"));
+    }
+
+    #[test]
+    fn crons_gone_since_the_snapshot_are_the_cancelled_ones() {
+        let c = |id: Option<&str>, cron: &str, durable: bool| LiveCron {
+            id: id.map(str::to_owned),
+            cron: cron.into(),
+            prompt: "p".into(),
+            recurring: true,
+            durable,
+        };
+        let before = [
+            c(Some("a1"), "* * * * *", false),
+            c(None, "0 9 * * *", false),
+            c(Some("d1"), "0 10 * * *", true),
+            c(Some("a2"), "*/5 * * * *", false),
+        ];
+        let now = [
+            c(Some("a2"), "*/5 * * * *", false),
+            c(None, "0 9 * * *", false),
+        ];
+        let gone: Vec<Option<String>> =
+            cancelled(&before, &now).into_iter().map(|c| c.id).collect();
+        assert_eq!(gone, [Some("a1".to_owned()), Some("d1".to_owned())]);
+    }
+
+    #[test]
+    fn a_called_off_move_is_explained_briefly() {
+        let t = called_off_text(
+            "mini-1",
+            "uploading failed: the server answered 409",
+            "laptop",
+        );
+        assert_eq!(
+            t,
+            "[pooltime] The move to mini-1 was cancelled (uploading failed: the server answered \
+             409). You are still on laptop in the same folder. Start again what you stopped and \
+             carry on."
+        );
+        let long = called_off_text("mini-1", &"x".repeat(500), "laptop");
+        assert!(
+            long.contains(&format!("({}…)", "x".repeat(REASON_MAX))),
+            "{long}"
+        );
     }
 
     #[test]

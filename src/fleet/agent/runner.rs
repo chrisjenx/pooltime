@@ -2334,7 +2334,8 @@ async fn fetch_upload(
         super::uploads::Incoming::begin(&folder, size, SystemTime::now())
     })
     .await??;
-    super::moves::transfer::fetch_content(link, up.id, up.size, &mut incoming).await?;
+    super::moves::transfer::fetch_content(link, up.id, up.size, &mut incoming, &mut |_, _| {})
+        .await?;
     let (name, sha) = (up.name.to_owned(), up.sha256.to_owned());
     let rel = tokio::task::spawn_blocking(move || incoming.finish(&name, &sha)).await??;
     Ok(CommandResult {

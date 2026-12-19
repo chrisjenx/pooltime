@@ -7,7 +7,10 @@ use std::time::SystemTime;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::crons::DurableTask;
 use super::git::CodeState;
+use super::pack::InFlightCmd;
+use crate::fleet::claude::activity::LiveCron;
 use crate::fleet::proto::{MoveProgress, MoveSide, MoveStep, PackRef, Skipped};
 
 /// This agent's end of one move.
@@ -86,6 +89,28 @@ pub struct AgentMove {
     /// unpushed commits), reported with the move's later steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Source: what the session had running and scheduled before it was told to wind down
+    /// (or, forced, before it was stopped); `None` until then (and in older records).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Snapshot>,
+    /// Source: the wind-down message was sent (an agent restarted after it does not send it
+    /// again, and a move given up after it tells the session).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wind_down_sent: bool,
+    /// Source: the transcript's length when the wind-down message was sent (its answer comes
+    /// after).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub wind_down_mark: u64,
+    /// Source: the session's durable crons taken out of the main checkout's files at the stop
+    /// (so no other session there runs them while it moves), put back if the move fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_crons: Vec<HeldCron>,
+    /// Target: the existing branch (`ref_name`) the move fast-forwarded, from this commit…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ff_from: Option<String>,
+    /// …to this one (an abort moves it back while it is still there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ff_to: Option<String>,
     /// When this agent first heard of the move (older records: the epoch).
     #[serde(default = "epoch")]
     pub created_at: SystemTime,
@@ -94,6 +119,31 @@ pub struct AgentMove {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// What a source's session had going before the move asked it to wind down.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Commands it had running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_flight: Vec<InFlightCmd>,
+    /// Its live crons: session-only ones per its transcript, durable ones per the files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crons: Vec<LiveCron>,
+    /// A self-paced loop's wake-up (`ScheduleWakeup`) was pending: it does not move.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wakeup_pending: bool,
+}
+
+/// A durable cron held out of the file in the project folder `dir` while its session moves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HeldCron {
+    pub dir: PathBuf,
+    pub task: DurableTask,
 }
 
 fn epoch() -> SystemTime {
@@ -131,6 +181,12 @@ impl AgentMove {
             branches_before: Vec::new(),
             left_files: 0,
             warning: None,
+            snapshot: None,
+            wind_down_sent: false,
+            wind_down_mark: 0,
+            held_crons: Vec::new(),
+            ff_from: None,
+            ff_to: None,
             created_at: SystemTime::now(),
             updated_at: SystemTime::now(),
         }

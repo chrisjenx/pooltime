@@ -72,6 +72,15 @@ struct Store {
     refuse_pack: bool,
     /// Lose the first PUT of chunk 0 (the status then says it is missing).
     lose_first: bool,
+    /// Answer this many chunk PUTs, then content GETs, with a 503 (a network outage).
+    fail_puts: u32,
+    fail_gets: u32,
+    /// Remove this file when the pack's upload starts (the fake then lists the session as
+    /// running: something started it again).
+    unstop_on_pack: Option<PathBuf>,
+    /// Called at each chunk PUT; what it says is kept in `seen`.
+    peek: Option<Box<dyn Fn() -> Option<String> + Send>>,
+    seen: Vec<String>,
 }
 
 struct Up {
@@ -131,6 +140,9 @@ async fn stub() -> (Shared, String) {
                     if s.refuse_pack {
                         return (StatusCode::CONFLICT, "no").into_response();
                     }
+                    if let Some(f) = s.unstop_on_pack.take() {
+                        let _ = std::fs::remove_file(f);
+                    }
                     let uid = format!("u{:031}", s.uploads.len() + 1);
                     let up = Up {
                         move_id: id,
@@ -151,6 +163,13 @@ async fn stub() -> (Shared, String) {
                 |State(s): State<Shared>, P((id, i)): P<(String, u32)>, body: Bytes| async move {
                     let mut s = s.lock().unwrap();
                     s.puts.push((id.clone(), i));
+                    if let Some(seen) = s.peek.as_ref().and_then(|p| p()) {
+                        s.seen.push(seen);
+                    }
+                    if s.fail_puts > 0 {
+                        s.fail_puts -= 1;
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    }
                     if s.lose_first && i == 0 {
                         s.lose_first = false;
                         return StatusCode::NO_CONTENT;
@@ -191,6 +210,10 @@ async fn stub() -> (Shared, String) {
                 |State(s): State<Shared>, P(id): P<String>, h: HeaderMap| async move {
                     let mut s = s.lock().unwrap();
                     s.gets += 1;
+                    if s.fail_gets > 0 {
+                        s.fail_gets -= 1;
+                        return (StatusCode::SERVICE_UNAVAILABLE, Vec::new()).into_response();
+                    }
                     let bytes = s.uploads[&id].bytes();
                     match h.get("range").and_then(|r| r.to_str().ok()) {
                         Some(r) => {
@@ -505,8 +528,40 @@ impl World {
 
     /// The session answers the wind-down message with a handover.
     fn will_answer(&self, text: &str) {
-        let row = json!({"type": "assistant", "uuid": "a2", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}});
-        std::fs::write(self.src.fake.join("answer"), format!("{row}\n")).unwrap();
+        self.will_answer_with(&[], text);
+    }
+
+    /// The session answers the wind-down message with `rows` (what it did), then `text`.
+    fn will_answer_with(&self, rows: &[serde_json::Value], text: &str) {
+        let asked = json!({"type": "user", "uuid": "u2", "message": {"role": "user", "content": source::WIND_DOWN}});
+        let said = json!({"type": "assistant", "uuid": "a2", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}});
+        let body: String = std::iter::once(&asked)
+            .chain(rows)
+            .chain(std::iter::once(&said))
+            .map(|r| format!("{r}\n"))
+            .collect();
+        std::fs::write(self.src.fake.join("answer"), body).unwrap();
+    }
+
+    /// The session's transcript on the source.
+    fn transcript(&self) -> PathBuf {
+        self.src
+            .cfg
+            .join("projects")
+            .join(conversation::slug(&self.folder))
+            .join(format!("{}.jsonl", self.sid))
+    }
+
+    /// Add `rows` to the session's transcript on the source.
+    fn append(&self, rows: &[serde_json::Value]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.transcript())
+            .unwrap();
+        for r in rows {
+            writeln!(f, "{r}").unwrap();
+        }
     }
 
     fn start(&self, force: bool) {
@@ -1362,5 +1417,414 @@ async fn nested_checkout_keeps_the_worktree() {
     );
     assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
     assert!(inner.join("wip.txt").is_file());
+    lock::clear_moving(&w.sid);
+}
+
+/// An assistant row calling tool `name` (use id `id`) with `input`.
+fn tool_use(name: &str, id: &str, input: serde_json::Value) -> serde_json::Value {
+    json!({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": name, "id": id, "input": input}
+    ]}})
+}
+
+/// The user row with tool use `id`'s result `text` (and `toolUseResult`).
+fn tool_result(id: &str, text: &str, result: serde_json::Value) -> serde_json::Value {
+    json!({"type": "user", "toolUseResult": result, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": id, "content": text}
+    ]}})
+}
+
+/// The manifest the target kept for move `id`.
+fn target_manifest(m: &Machine, id: &str) -> pack::Manifest {
+    serde_json::from_slice(&std::fs::read(m.ctx.file(id, "manifest.json")).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_reply_racing_the_stop_never_restarts_the_session() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let id = w.move_id();
+    let cli = w.src.ctx.profiles[0].cli.clone();
+    let key = cli.canonical_id(&w.sid).await;
+    // Something holds the session's turn (a rewind's restart, say) while a reply comes: the
+    // reply passes its first check (the session is not moving yet) and waits its turn.
+    let held = lock::take(&key).unwrap();
+    let (c, sid) = (cli.clone(), w.sid.clone());
+    let reply = tokio::spawn(async move { c.reply_session(&sid, "carry on").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!reply.is_finished());
+    // The move starts and comes to the stop, which waits its turn behind the reply.
+    w.start(true);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while w.src.rec(&id).step != MoveStep::Stopping {
+        assert!(std::time::Instant::now() < until, "never came to the stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));
+    drop(held);
+    // The reply's turn comes first: it sees the session stopped for the move, and is refused.
+    let err = reply.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("stopped while it moves to mini-1"), "{err}");
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    let calls = w.src.calls();
+    assert!(calls.iter().any(|c| c.starts_with("stop")), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("respawn")), "{calls:?}");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_session_running_again_before_upload_fails_the_move() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.store.lock().unwrap().unstop_on_pack = Some(w.src.fake.join("stopped"));
+    w.start(true);
+    let id = w.move_id();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let err = rec.error.unwrap();
+    assert!(
+        err.contains("the session started again during the move"),
+        "{err}"
+    );
+    assert!(err.contains("the session runs again here"), "{err}");
+    // Left running as it is: not started a second time.
+    let calls = w.src.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("respawn")), "{calls:?}");
+    assert!(!w.src.fake.join("stopped").exists());
+    assert!(!rec.respawned);
+    assert_eq!(lock::moving_to(&w.sid), None);
+}
+
+#[tokio::test]
+async fn cleanup_stops_a_source_copy_that_started_again() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    // Started again here after the commit (by hand, say): a second copy.
+    std::fs::remove_file(w.src.fake.join("stopped")).unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    let detail = rec.detail.clone().unwrap_or_default();
+    assert!(
+        detail
+            .contains("the session started again on laptop after it moved; that copy was stopped"),
+        "{detail}"
+    );
+    let calls = w.src.calls();
+    let stops = calls.iter().filter(|c| c.starts_with("stop")).count();
+    assert_eq!(stops, 2, "{calls:?}");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn in_flight_is_captured_before_the_wind_down() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    // A dev server runs in the background; told to wind down, the session stops it.
+    w.append(&[
+        tool_use(
+            "Bash",
+            "b1",
+            json!({"command": "npm run dev", "run_in_background": true}),
+        ),
+        tool_result(
+            "b1",
+            "Command running in background with ID: bash_1",
+            json!({"backgroundTaskId": "bash_1"}),
+        ),
+    ]);
+    w.will_answer_with(
+        &[tool_use("KillShell", "k1", json!({"shell_id": "bash_1"}))],
+        "Handover: stopped the dev server on :3000",
+    );
+    w.start(false);
+    let id = w.move_id();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    let snap = rec.snapshot.clone().unwrap();
+    assert_eq!(snap.in_flight.len(), 1);
+    assert_eq!(snap.in_flight[0].what, "npm run dev");
+    // After the wind-down nothing runs, but the pack says what did before it.
+    assert!(conversation::in_flight(&w.transcript()).is_empty());
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(rec.pack.unwrap())).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
+    let m = target_manifest(&w.tgt, &id);
+    assert_eq!(m.in_flight.len(), 1);
+    assert_eq!(m.in_flight[0].what, "npm run dev");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn crons_cancelled_during_wind_down_are_listed() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.append(&[
+        tool_use(
+            "CronCreate",
+            "cc1",
+            json!({"cron": "*/5 * * * *", "prompt": "check CI", "recurring": true}),
+        ),
+        tool_result(
+            "cc1",
+            "Scheduled recurring job 8570e969 (every 5 minutes)",
+            json!({"id": "8570e969"}),
+        ),
+        tool_use(
+            "CronCreate",
+            "cc2",
+            json!({"cron": "0 * * * *", "prompt": "tidy up", "recurring": true}),
+        ),
+        tool_result(
+            "cc2",
+            "Scheduled recurring job 6a7b8c9d (hourly)",
+            json!({"id": "6a7b8c9d"}),
+        ),
+    ]);
+    // Told to wind down, it cancels one of them anyway.
+    w.will_answer_with(
+        &[
+            tool_use("CronDelete", "cd1", json!({"id": "8570e969"})),
+            tool_result("cd1", "Cancelled job 8570e969.", json!({"id": "8570e969"})),
+        ],
+        "Handover: nothing running",
+    );
+    w.start(false);
+    let id = w.move_id();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(rec.pack.unwrap())).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
+    let m = target_manifest(&w.tgt, &id);
+    let ids = |v: &[crate::fleet::claude::activity::LiveCron]| -> Vec<String> {
+        v.iter().filter_map(|c| c.id.clone()).collect()
+    };
+    assert_eq!(ids(&m.session_crons), ["6a7b8c9d"]);
+    assert_eq!(ids(&m.extra.cancelled_crons), ["8570e969"]);
+    // The resume note asks for it back; the check counts it among the expected.
+    let ctx = with_env(&w.tgt, &[("FAKE_CRON", "1")]);
+    target::go(&ctx, &id).unwrap();
+    let done = settle_ctx(&ctx, &id).await;
+    assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+    let calls = w.tgt.calls();
+    let resume = &calls[index_of(&calls, "--bg --resume")];
+    assert!(
+        resume.contains("You cancelled these schedules while winding down; re-create them with CronCreate: `*/5 * * * *` check CI."),
+        "{resume}"
+    );
+    assert!(
+        resume.contains("Your schedules should re-arm: `0 * * * *` tidy up;"),
+        "{resume}"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_failed_move_after_wind_down_tells_the_session() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.store.lock().unwrap().refuse_pack = true;
+    w.will_answer("Handover: dev server on :3000");
+    w.start(false);
+    let id = w.move_id();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(rec.wind_down_sent);
+    // Told, through the reply path (queued, since the fake has no background service).
+    let state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    assert!(
+        state.contains("The move to mini-1 was cancelled (")
+            && state.contains("You are still on laptop in the same folder"),
+        "{state}"
+    );
+    assert_eq!(lock::moving_to(&w.sid), None);
+
+    // Forced (never told to wind down): nothing said.
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.store.lock().unwrap().refuse_pack = true;
+    w.start(true);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    assert!(!state.contains("was cancelled"), "{state}");
+}
+
+#[tokio::test]
+async fn an_aborted_move_after_wind_down_tells_the_session() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.will_answer("Handover: dev server on :3000");
+    w.start(false);
+    let id = w.move_id();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Uploaded);
+    abort(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Aborted);
+    let state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    assert!(
+        state.contains("The move to mini-1 was cancelled (it was aborted)"),
+        "{state}"
+    );
+}
+
+#[tokio::test]
+async fn restart_in_wind_down_does_not_resend_the_message() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let id = w.move_id();
+    // The agent sent the message, then restarted; the session has answered since.
+    let mark = std::fs::metadata(w.transcript()).unwrap().len();
+    let mut rec = AgentMove::new(&id, &w.sid, MoveSide::Source, "mini-1");
+    rec.profile = Some("default".into());
+    rec.step = MoveStep::WindingDown;
+    rec.wind_down_sent = true;
+    rec.wind_down_mark = mark;
+    w.src.ctx.moves.put(&rec).unwrap();
+    w.append(&[
+        json!({"type": "user", "message": {"role": "user", "content": source::WIND_DOWN}}),
+        json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Handover: all stopped"}]}}),
+    ]);
+    resume(&w.src.ctx);
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    assert_eq!(rec.handover.as_deref(), Some("Handover: all stopped"));
+    // Not told a second time: no reply (whose restart is the fake's `respawn`), no queued text.
+    let calls = w.src.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("respawn")), "{calls:?}");
+    let state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    assert!(!state.contains("about to move"), "{state}");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn transfer_retries_through_a_short_outage() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // More failures in a row than the old five tries, on the way up and down.
+    w.store.lock().unwrap().fail_puts = 7;
+    let up = w.uploaded().await;
+    {
+        let s = w.store.lock().unwrap();
+        let u = &s.uploads[&up.pack.as_ref().unwrap().upload_id];
+        assert!(u.complete);
+        assert_eq!(s.puts.len() as u32, u.count() + 7);
+    }
+    w.store.lock().unwrap().fail_gets = 7;
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.unwrap())).unwrap();
+    let rec = w.tgt.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert_eq!(w.store.lock().unwrap().gets, 8);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn upload_detail_reports_percent() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // Big enough for a few chunks.
+    std::fs::write(w.folder.join("notes/data.bin"), vec![3u8; 4000]).unwrap();
+    let (moves, id) = (w.src.ctx.moves.clone(), w.move_id());
+    w.store.lock().unwrap().peek = Some(Box::new(move || moves.get(&id).and_then(|r| r.detail)));
+    w.uploaded().await;
+    let seen = w.store.lock().unwrap().seen.clone();
+    let pct: Vec<&String> = seen
+        .iter()
+        .filter(|d| d.starts_with("uploading "))
+        .collect();
+    assert!(
+        pct.iter()
+            .any(|d| d.contains("% (") && d.ends_with(" MiB)")),
+        "{seen:?}"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_main_checkout_session_s_crons_are_held_and_put_back() {
+    let tasks =
+        |w: &World| std::fs::read_to_string(w.folder.join(".claude/scheduled_tasks.json")).unwrap();
+    // While it moves no session left in the owner's checkout runs them; the target has them.
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    let rec = w.prepared().await;
+    assert_eq!(rec.step, MoveStep::Prepared);
+    let src = w.src.rec(&w.move_id());
+    assert_eq!(src.held_crons.len(), 1);
+    let t = tasks(&w);
+    assert!(!t.contains("\"c1\"") && t.contains("\"c2\""), "{t}");
+    let wt = rec.workdir.unwrap();
+    let moved = std::fs::read_to_string(wt.join(".claude/scheduled_tasks.json")).unwrap();
+    assert!(moved.contains("\"c1\""), "{moved}");
+    // An abort puts them back.
+    abort(&w.tgt.ctx, &w.move_id()).unwrap();
+    w.tgt.settle(&w.move_id()).await;
+    abort(&w.src.ctx, &w.move_id()).unwrap();
+    assert_eq!(w.src.settle(&w.move_id()).await.step, MoveStep::Aborted);
+    let t = tasks(&w);
+    assert!(t.contains("\"c1\"") && t.contains("\"c2\""), "{t}");
+
+    // So does a failure after the stop.
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    w.store.lock().unwrap().refuse_pack = true;
+    w.start(true);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(rec.held_crons.is_empty());
+    let t = tasks(&w);
+    assert!(t.contains("\"c1\"") && t.contains("\"c2\""), "{t}");
+
+    // A session in a worktree Claude Code made: left in its file until the cleanup.
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let rec = w.uploaded().await;
+    assert!(rec.held_crons.is_empty());
+    assert!(tasks(&w).contains("\"c1\""));
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn pins_colour_and_order_follow_the_session() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let jobs = w.src.cfg.join("jobs");
+    std::fs::write(jobs.join("pins.json"), format!("[\"{}\"]", w.job)).unwrap();
+    std::fs::write(jobs.join(&w.job).join("stateOrder"), "1797000000123").unwrap();
+    let state = jobs.join(&w.job).join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    v["color"] = json!("green");
+    std::fs::write(&state, v.to_string()).unwrap();
+    w.prepared().await;
+    let id = w.move_id();
+    let m = target_manifest(&w.tgt, &id);
+    assert!(m.extra.pinned);
+    assert_eq!(m.extra.color.as_deref(), Some("green"));
+    assert_eq!(m.extra.order, Some(1797000000123));
+    target::go(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+    let cfg = &w.tgt.cfg;
+    assert!(crate::fleet::claude::pins::read(cfg).contains(&w.job));
+    assert_eq!(
+        crate::fleet::claude::state::read(cfg, &w.job)
+            .and_then(|s| s.color)
+            .as_deref(),
+        Some("green")
+    );
+    assert_eq!(
+        crate::fleet::claude::state::read_order(cfg, &w.job),
+        Some(1797000000123)
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_round_trip_keeps_the_branch_and_an_abort_moves_it_back() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // The target has the session's branch from an earlier move away from it: behind, and
+    // checked out nowhere.
+    let base = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    git(&w.tgt_repo, &["branch", "worktree-feat", &base]);
+    let rec = w.prepared().await;
+    assert_eq!(rec.ref_name.as_deref(), Some("worktree-feat"));
+    assert!(!rec.created_branch);
+    assert_eq!(rec.ff_from.as_deref(), Some(base.as_str()));
+    let head = rec.ff_to.clone().unwrap();
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "worktree-feat"]), head);
+    // Aborted before it started: the branch goes back where it was.
+    abort(&w.tgt.ctx, &w.move_id()).unwrap();
+    assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Aborted);
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "worktree-feat"]), base);
     lock::clear_moving(&w.sid);
 }

@@ -253,9 +253,12 @@ impl Rig {
         std::fs::write(lf.join("agents-idle.json"), row(true)).unwrap();
         std::fs::write(lf.join("agents-stopped.json"), row(false)).unwrap();
         std::fs::write(lf.join("agents-removed.json"), "[]").unwrap();
+        // The message as the session's next user row, then its answer.
+        let asked = json!({"type": "user", "uuid": "u2", "sessionId": sid, "message": {"role": "user",
+            "content": "This session is about to move to another machine. Finish or stop the current step."}});
         let answer = json!({"type": "assistant", "uuid": "a2", "sessionId": sid, "message": {"role": "assistant",
             "content": [{"type": "text", "text": "Handover: nothing was running"}]}});
-        std::fs::write(lf.join("answer"), format!("{answer}\n")).unwrap();
+        std::fs::write(lf.join("answer"), format!("{asked}\n{answer}\n")).unwrap();
         std::fs::write(lf.join("transcript"), transcript.to_str().unwrap()).unwrap();
         let mini_fake = fake();
         std::fs::write(mini_fake.dir.path().join("agents.json"), "[]").unwrap();

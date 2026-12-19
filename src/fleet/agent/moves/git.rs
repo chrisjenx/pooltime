@@ -439,13 +439,20 @@ fn checked_out(repo: &Path, branch: &str) -> Result<bool> {
 }
 
 /// The branch the new worktree goes on: the session's own when the target lacks it, or has it
-/// at HEAD and checked out nowhere; else the first free `<branch>-moved-<n>`. An existing branch
-/// is never moved.
-fn pick_branch(repo: &Path, b: &str, head: &str) -> Result<String> {
+/// checked out nowhere at HEAD or behind it (then fast-forwarded to HEAD, which loses nothing:
+/// a session moved there and back keeps its branch, its push and its PR); else the first free
+/// `<branch>-moved-<n>`. A branch checked out anywhere, or with commits HEAD lacks, is never
+/// moved. Also returns the tip a fast-forwarded branch had.
+fn pick_branch(repo: &Path, b: &str, head: &str) -> Result<(String, Option<String>)> {
     let full = format!("refs/heads/{b}");
     match out(repo, &["rev-parse", "--verify", "--quiet", &full]) {
-        None => return Ok(b.to_owned()),
-        Some(tip) if tip == head && !checked_out(repo, b)? => return Ok(b.to_owned()),
+        None => return Ok((b.to_owned(), None)),
+        Some(tip) if tip == head && !checked_out(repo, b)? => return Ok((b.to_owned(), None)),
+        Some(tip) if ancestor(repo, &tip, head) && !checked_out(repo, b)? => {
+            // The old value given: never moved past anything that changed it meanwhile.
+            run(repo, &["update-ref", &full, head, &tip])?;
+            return Ok((b.to_owned(), Some(tip)));
+        }
         Some(_) => {}
     }
     for n in 1..=1000 {
@@ -461,16 +468,28 @@ fn pick_branch(repo: &Path, b: &str, head: &str) -> Result<String> {
         )
         .is_none()
         {
-            return Ok(cand);
+            return Ok((cand, None));
         }
     }
     bail!("too many moved copies of the branch {b}")
 }
 
+/// Whether commit `a` is an ancestor of `b`.
+fn ancestor(repo: &Path, a: &str, b: &str) -> bool {
+    crate::fleet::git::command()
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", a, b])
+        .env("LC_ALL", "C")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 /// Put the moved code in a new worktree `<worktree_root>/<name>` of the target's `repo` (which
 /// already holds the bundle's prerequisites): verify and fetch the bundle (its refs kept under
-/// `refs/pooltime/incoming/<name>/`), add the worktree at HEAD on the session's branch (or
-/// `<branch>-moved-<n>` when that is checked out elsewhere or has other commits), and put the
+/// `refs/pooltime/incoming/<name>/`), add the worktree at HEAD on the session's branch
+/// (fast-forwarded when it is behind and checked out nowhere; `<branch>-moved-<n>` when it is
+/// checked out elsewhere or has other commits), and put the
 /// WIP tree in it as unstaged changes. Nothing else in `repo` changes; a failure after the
 /// worktree is made removes it again.
 pub fn apply(
@@ -516,9 +535,12 @@ pub fn apply(
 
     let wt_str = wt.to_str().context("a worktree path that isn't UTF-8")?;
     // Whether the worktree's branch is made here (so a failure deletes it again).
+    // A branch fast-forwarded for it goes back if what follows fails.
+    let mut moved_from: Option<String> = None;
     let (branch, created) = match &state.branch {
         Some(b) => {
-            let nb = pick_branch(repo, b, &state.head)?;
+            let (nb, from) = pick_branch(repo, b, &state.head)?;
+            moved_from = from;
             let exists = out(
                 repo,
                 &[
@@ -530,7 +552,13 @@ pub fn apply(
             )
             .is_some();
             if exists {
-                run(repo, &["worktree", "add", "-q", wt_str, &nb])?;
+                if let Err(e) = run(repo, &["worktree", "add", "-q", wt_str, &nb]) {
+                    if let Some(from) = &moved_from {
+                        let full = format!("refs/heads/{nb}");
+                        let _ = run(repo, &["update-ref", &full, from, &state.head]);
+                    }
+                    return Err(e);
+                }
             } else {
                 run(
                     repo,
@@ -570,6 +598,12 @@ pub fn apply(
         let _ = run(repo, &["worktree", "remove", "--force", wt_str]);
         if let (Some(b), true) = (&branch, created) {
             let _ = run(repo, &["update-ref", "-d", &format!("refs/heads/{b}")]);
+        }
+        if let (Some(b), Some(from)) = (&branch, &moved_from) {
+            let _ = run(
+                repo,
+                &["update-ref", &format!("refs/heads/{b}"), from, &state.head],
+            );
         }
         return Err(e);
     }
@@ -916,9 +950,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unpack_never_moves_an_existing_branch_and_keeps_a_detached_head_detached() {
-        let w = World::new();
+    /// `feat` pushed on the source, the target's own `feat` at the pushed commit, then one more
+    /// commit on the source: captured and bundled. (target, bundle, state, old tip, head)
+    fn feat_behind_on_target(w: &World) -> (PathBuf, PathBuf, CodeState, String, String) {
         git(&w.src, &["checkout", "-q", "-b", "feat"]);
         w.commit("f1.txt", "1", "pushed");
         git(&w.src, &["push", "-q", "-u", "origin", "feat"]);
@@ -929,8 +963,62 @@ mod tests {
         let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
         let out = w.root.join("pack.bundle");
         bundle(&st, &out).unwrap();
+        (target, out, st, old, head)
+    }
+
+    #[test]
+    fn round_trip_keeps_the_branch_name() {
+        let w = World::new();
+        let (target, out, st, _old, head) = feat_behind_on_target(&w);
         let root = target.join(".claude/worktrees");
-        // The target's own `feat`, behind and checked out nowhere, is left where it is.
+        // The target's own `feat` (left there by an earlier move away), behind and checked
+        // out nowhere: fast-forwarded and used, keeping its upstream.
+        let wt = apply(&target, &out, &st, &root, "one").unwrap();
+        assert_eq!(git(&wt, &["symbolic-ref", "--short", "HEAD"]), "feat");
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&target, &["rev-parse", "feat"]), head);
+        assert_eq!(
+            git(
+                &target,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    "refs/heads/feat-moved-*"
+                ]
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_diverged_branch_still_gets_a_new_name() {
+        let w = World::new();
+        let (target, out, st, old, head) = feat_behind_on_target(&w);
+        // The target's `feat` has a commit of its own: never moved.
+        git(&target, &["checkout", "-q", "feat"]);
+        write(&target, "mine.txt", "mine\n");
+        git(&target, &["add", "-A"]);
+        git(&target, &["commit", "-qm", "the target's own"]);
+        let own = git(&target, &["rev-parse", "feat"]);
+        assert_ne!(own, old);
+        git(&target, &["checkout", "-q", "main"]);
+        let root = target.join(".claude/worktrees");
+        let wt = apply(&target, &out, &st, &root, "one").unwrap();
+        assert_eq!(
+            git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+            "feat-moved-1"
+        );
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&target, &["rev-parse", "feat"]), own);
+    }
+
+    #[test]
+    fn a_checked_out_branch_is_never_moved() {
+        let w = World::new();
+        let (target, out, st, old, head) = feat_behind_on_target(&w);
+        // Behind, but checked out in a worktree of the target's: left where it is.
+        git(&target, &["worktree", "add", "-q", "../dst-feat", "feat"]);
+        let root = target.join(".claude/worktrees");
         let wt = apply(&target, &out, &st, &root, "one").unwrap();
         assert_eq!(
             git(&wt, &["symbolic-ref", "--short", "HEAD"]),
@@ -938,6 +1026,14 @@ mod tests {
         );
         assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
         assert_eq!(git(&target, &["rev-parse", "feat"]), old);
+    }
+
+    #[test]
+    fn unpack_uses_a_branch_at_head_and_keeps_a_detached_head_detached() {
+        let w = World::new();
+        let (target, out, st, _old, head) = feat_behind_on_target(&w);
+        let root = target.join(".claude/worktrees");
+        apply(&target, &out, &st, &root, "one").unwrap();
         // One already at HEAD and checked out nowhere is used as it is.
         git(&target, &["branch", "-q", "at-head", &head]);
         let mut at_head = st.clone();
