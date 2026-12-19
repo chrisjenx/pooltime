@@ -1024,7 +1024,11 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 new,
             } => {
                 app.set_status(text, error, now);
-                app.started(&client_ref, new.map(|n| *n), now);
+                if error {
+                    app.start_failed(&client_ref, now);
+                } else {
+                    app.started(&client_ref, new.map(|n| *n), now);
+                }
             }
         }
     }
