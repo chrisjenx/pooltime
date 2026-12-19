@@ -42,6 +42,23 @@ const TRUST_FILE: &str = "trust.json";
 const PRIOR: &str = "config/statusline-prior.json";
 /// The agent's default session colours by folder (`[colors]` of `agent.toml`).
 const COLORS: &str = "config/project-colors.json";
+/// Where Claude Code's mods keep their own state, in the config dir.
+const MOD_STORES: &str = "plugins/store";
+/// The store of Claude Code's built-in diff mod (`cc-plugin-diff_builtin-<hash>.json`): whether
+/// its diff panel is open. Until it says closed, the panel opens by itself once Claude edits a
+/// file in a terminal 144 columns wide or more, so a machine that never had it closed there
+/// opens it in every session shown wide enough. Other mods' stores hold the machine's own state.
+const DIFF_STORE: &str = "cc-plugin-diff_builtin-";
+
+/// Whether `rel` (relative to the config dir) is the diff mod's store ([`DIFF_STORE`]).
+fn diff_store(rel: &str) -> bool {
+    rel.strip_prefix(MOD_STORES)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|name| name.strip_prefix(DIFF_STORE))
+        .and_then(|r| r.strip_suffix(".json"))
+        .is_some_and(|hash| !hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
 /// How long a repo's identity (its origin URL) is trusted before git is asked again.
 const KEY_TTL: Duration = Duration::from_secs(600);
 /// Deletions one pass spreads without `pooltime agent share --confirm-deletes`: more than this
@@ -411,6 +428,9 @@ impl Engine {
                         return Some(Place::File(self.ctx.config_dir.join(rest)));
                     }
                 }
+                if diff_store(rest) {
+                    return Some(Place::File(self.ctx.config_dir.join(rest)));
+                }
                 // A script a status line or hook runs.
                 project::script_rel_ok(rest).then(|| Place::File(self.ctx.config_dir.join(rest)))
             }
@@ -534,6 +554,32 @@ impl Engine {
             let path = format!("config/{f}");
             let r = self.read_place(&Place::File(self.ctx.config_dir.join(f)));
             add(&mut out, &mut problems, &mut unread, path, r);
+        }
+        // Of the mods' stores only the diff mod's travels ([`DIFF_STORE`]).
+        let stores = self.ctx.config_dir.join(MOD_STORES);
+        roots.insert(
+            "config/plugins".to_owned(),
+            if stores.is_dir() {
+                Root::Ok
+            } else {
+                Root::Missing
+            },
+        );
+        if let Ok(entries) = std::fs::read_dir(&stores) {
+            for name in entries.flatten().map(|e| e.file_name()) {
+                let rel = format!("{MOD_STORES}/{}", name.to_string_lossy());
+                let file = self.ctx.config_dir.join(&rel);
+                if diff_store(&rel) && std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+                    let r = self.read_place(&Place::File(file));
+                    add(
+                        &mut out,
+                        &mut problems,
+                        &mut unread,
+                        format!("config/{rel}"),
+                        r,
+                    );
+                }
+            }
         }
         for d in &cfg.dirs {
             let (files, root) = walk_files(&self.ctx.config_dir.join(d), &within, &mut problems);
