@@ -93,24 +93,34 @@ only mean "somewhere remote", and placement should pick the mini.
 
 ### The move, step by step
 
-The server coordinates. Each step is a command to an agent, acked like today's commands, so
-the server always knows which step a move is at. Move state is persisted on the server, so a
-server restart mid-move resumes or fails cleanly, never forgets the move.
+The server coordinates. A move can take far longer than one command round trip (rewind's
+replies must fit in 8 minutes; commands are re-offered at most 5 times). So `POST …/move`
+answers `202` with a move id at once. Each command only **starts** a step. Progress and results
+come back in the agent's regular report as `{move id, step, state}`, and the server's state
+machine advances from those. Move state is persisted on the server, so a server restart
+mid-move resumes or fails cleanly, never forgets the move.
 
 1. **Request.** View or app: `POST /fleet/v1/sessions/{id}/move {"to": "<machine>|@remote|@local",
    "force": false}`. The server resolves the target. A move to the machine the session is
    already on is refused. Refused also when the target is offline or doesn't serve the session's
-   profile, or when the target or source agent lacks the new `move` capability.
-2. **Lock** (source agent). Takes the session's lock, the same one rewind uses. While held,
-   replies, stops, removals and rewinds of that session are refused with "the session is being
-   moved to mini-a". The row shows **Moving → mini-a · <step>**.
+   profile, or when the target or source agent lacks the new `move` capability. Also refused
+   when the target's Claude Code version is older than the source's or outside the tested range
+   (as rewind checks), and when the checkout is mid-rebase, mid-merge or mid-cherry-pick, has
+   submodules with local commits, or uses Git LFS for changed files. Each refusal says why.
+2. **Mark as moving** (source agent). A persisted "moving" marker on the session (in the
+   agent's move record), checked before the in-memory session lock. While it is set, stop,
+   remove and rewind are refused with "the session is being moved to mini-a". **Replies are
+   still allowed** during wind-down: pooltime's own wind-down message goes through, and so does
+   the owner's answer if the session asks a question. The real session lock is taken only from
+   step 4. The row shows **Moving → mini-a · <step>**.
 3. **Wind down and hand over** (source agent). Send the session a message: *"This session is
    about to move to another machine. Finish or stop the current step. Stop the background
    shells, dev servers and subagents you started. Then reply with a short handover: what was
    running, and what you need to start again on the new machine to carry on (for example 'watch
    CI run 123 for PR 45', 'dev server on :3000')."* Schedules and loops are **not** cancelled:
-   pooltime carries them (step 5). Wait until the session is idle with no background work (the
-   existing activity heuristic), up to a limit (default 10 minutes). The handover reply is kept
+   pooltime carries them (step 5). Wait until the session is idle with nothing in flight except
+   wake kinds (`is_wake_kind`: crons and loops waiting to fire, which would otherwise never
+   count as idle), up to a limit (default 10 minutes). The handover reply is kept
    for step 8. On timeout the move fails and the session is unlocked, untouched. `force` skips
    the wait and stops whatever is running, with no handover. An idle session with no
    background work and no schedule skips the message.
@@ -128,11 +138,17 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
        checkout's own index and files are untouched.
      - a `git bundle` of the commits the target cannot fetch: HEAD and the WIP commit, minus
        what the source sees on its remote-tracking refs. A branch already pushed makes a tiny
-       bundle.
-   - **Ongoing work:** the session's schedules and loops, with their prompts, intervals and
-     next fire times, wherever Claude Code keeps them (session-only crons, durable scheduled
-     tasks, `/loop` state; the spike finds where). Also its in-flight MCP tasks (server, task
-     id). They are re-armed on the target in step 8, not left to the model.
+       bundle. The target runs `git bundle verify` after fetching. If a prerequisite is missing
+       (a force-push or a deleted merged branch left the source's tracking refs stale), it asks
+       for a fuller bundle, cut at the merge-base with the default branch.
+     - Lost by design, and said in the resume note: the staged / unstaged split (everything
+       comes back unstaged) and stashes. Other unpushed local branches (for example stacked
+       PRs) are not carried; step 1 lists them as a warning.
+   - **Ongoing work:** the session's live schedules and loops, read with the existing
+     `CronTracker` (transcript `CronCreate` / `CronDelete` rows) plus `inFlight` `session_cron`:
+     cron expression, prompt, recurring or one-off. Also its in-flight MCP tasks (server, task
+     id). pooltime has no way to create a cron in a session from outside, so step 8 has the
+     session re-create them and pooltime **verifies** it.
    - **Local files:** git-ignored files in the checkout that are local config, not build
      output. Included: files whose name starts with `.env` or contains `.local` (`.env.local`,
      `settings.local.json`, `local.properties`, `.claude/settings.local.json`). Each must be at
@@ -144,17 +160,17 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
      folder to exist (moving non-git folders is refused with a clear message, unless the folder
      is empty of files the session touched; builder may simply refuse).
    - A pack over the cap (default 200 MiB, configurable on the server) fails the move at this
-     step. The error names the biggest parts.
-6. **Send.** Source uploads the pack to the server in resumable 4 MiB chunks, like the existing
-   upload, but into a durable machine → machine pack store (see "Unknown outcomes and
-   restarts").
+     step. The error names the biggest parts, including untracked, not-ignored build output that
+     ended up in the WIP commit (a missing `.gitignore` entry).
+6. **Send.** Source uploads the pack to the server in resumable 4 MiB chunks. **From here on the
+   source is not needed**: the laptop can sleep or close. Cleanup of the source (step 9) waits
+   until it is back.
 7. **Unpack** (target agent).
    - Repo: find it, else clone it first, the same way a new session on a machine without the
      repo does (clone-on-dispatch: GitHub, SSH then HTTPS). A brand-new machine only needs to be
      joined to the fleet. Fetch from the remote, then fetch the bundle. A repo the target can't
-     clone (no GitHub remote, or one the target can't reach) is created from a **full bundle**
-     of its history, in the agent's `clone_root`. This is the one case allowed past the pack cap,
-     up to a larger limit (default 2 GiB), and the move's progress says so.
+     clone (no GitHub remote, or one the target can't reach) is refused at step 1 in v1 (see
+     Phasing).
    - Folder: **always a new linked worktree** in the target's repo, on the session's branch, at
      the WIP state. The WIP commit's changes are put back in the work tree as uncommitted
      changes, so the session sees exactly what it left. The target's main checkout and any
@@ -167,16 +183,24 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
    - Conversation: transcript and sidecars written into the target profile's
      `projects/<folder for the new path>/`. Paths inside the history are left as they were.
    - Trust the new folder for the profile, as clone-on-dispatch does.
-8. **Resume** (target). Start the session as a background job resuming the transcript, with the
-   same name and model. Re-arm its schedules and loops, and reconnect its MCP tasks (resume
-   polling by task id where the MCP server allows it, else the handover says to restart them).
-   Then send a first message: *"[pooltime] This session moved from laptop to mini-a. Your
-   folder is now `<path>` (was `<old path>`). Branch `<b>`. Your schedules are running again:
-   <list>. Background shells and servers from before the move are not running. Your handover
-   was: <handover>. Start again what you still need, and rebuild anything that needs build
-   output."* The target confirms back to the server only after it checks the session is
-   running, the transcript is complete (same last message as the pack), and each schedule is
-   armed again. Only that confirmation finishes the move.
+8. **Resume: prepare, then commit** (target, server). Two phases, so the server's record is the
+   single point where the move happens:
+   - **Prepare** (target): resume the session as a background job onto the transcript, same
+     name and model, **idle**: no first message, no schedules, nothing it can act on. Check the
+     transcript is complete (same last message as the pack). Report **prepared**.
+   - **Commit** (server): record the move as committed, durably. Only then tell the target to
+     go on. Before commit, an abort is always safe (the target stops its idle copy and removes
+     its worktree). After commit, the source is never respawned. The commit is the only moment
+     ownership changes.
+   - **Go** (target): send the first message: *"[pooltime] This session moved from laptop to
+     mini-a. Your folder is now `<path>` (was `<old path>`). Branch `<b>`; all changes are
+     unstaged. Re-create these schedules exactly, with CronCreate: <cron, prompt, recurring>.
+     Background shells and servers from before the move are not running. Your handover was:
+     <handover>. Start again what you still need, and rebuild anything that needs build
+     output."* Then verify that each schedule is armed again (new `CronCreate` rows or
+     `session_cron` in `state.json`). Re-send the list once if one is missing. If it is still
+     missing, flag the session **"schedule not restored"** in the view and app. That is never
+     silent.
    - **Ids.** Wherever the session's id changes (session id, job id, transcript name), it is
      relinked everywhere: on the server and in every view and app (pins, colour, name,
      `client_ref`, push subscriptions, rewind points, the cross-machine peer list) and on both
@@ -188,11 +212,16 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
      one decides how the server links the rows. Rewind already proves `claude -p --resume`
      reads a transcript by id from `projects/<folder>/`. The spike also checks whether a
      schedule (`CronCreate` / `/loop`) comes back on resume.
+   - The spike also checks that resume accepts a transcript whose rows carry the old machine's
+     `cwd` under a different `projects/<folder>`; whether crons survive `claude stop` →
+     `claude respawn` on the source (the abort path relies on it); and whether a resume brings
+     crons back by itself (then step 8 must not re-create them, or they double).
    - The spike also checks that relinking (keeping the same id, or rewriting ids when Claude
      Code insists on a new one) causes no trouble in Claude Code itself, for example with
      `claude agents`, `respawn`, rewind or peer messaging. If no form of resume takes a copied
      transcript at all, the build stops and comes back to the owner.
-9. **Clean up the source** (only after the target's confirmation in step 8).
+9. **Clean up the source** (only after commit in step 8, and whenever the source is next
+   online).
    - `claude rm` the source job.
    - The WIP commit becomes a ref `refs/pooltime/moved/<session>/<UTC time>` in the source repo,
      never deleted by pooltime, like rewind refs.
@@ -215,13 +244,15 @@ server restart mid-move resumes or fails cleanly, never forgets the move.
 original. It is stopped during the move but never removed until the target has confirmed in
 step 8 that it has everything and is running. Until then, any doubt resolves to the original.
 
-- **Fencing.** The server gives each move an id and records the move's state. The target
-  checks with the server just before it starts the session, and again before it confirms. If
-  the move has been aborted by then, it stops its copy and removes its worktree. So a target
-  that was offline, or lost its ack, and comes back later never keeps a second copy running.
-- **Timeouts.** If the target does not confirm within a limit (default 15 minutes after the
-  pack is sent), the server aborts the move. The source respawns the original, and the target
-  cleans up whenever it next reports.
+- **Commit point.** Ownership moves only when the server durably records the commit (step 8),
+  and the copy can't act before that. So there is no window where both copies can do work:
+  - before commit, the original owns the session. An abort respawns it on the source, and a
+    target that comes back later finds the move aborted and removes its idle copy.
+  - after commit, the copy owns it, and the source only ever cleans up.
+- **Timeouts.** If the target hasn't reported **prepared** within a limit (default 15 minutes
+  after the pack is uploaded, longer while it is still cloning and reporting progress), the
+  server aborts the move. After commit there is no timeout back to the source. A target that
+  disappears after commit shows the session as on that machine, offline, like any other.
 - **Owner override.** A stuck move can be aborted by hand from the view, app or CLI, with the
   same effect.
 - **Durable records.** Both agents keep a move record on disk (`moves/<move id>.json` under
@@ -230,10 +261,12 @@ step 8 that it has everything and is running. Until then, any doubt resolves to 
   never left stopped and forgotten.
 - **Self-update** waits while the agent has a move in progress, with the same deferral it
   already uses for busy sessions.
-- **Packs are stored durably** on the server. They don't use the view uploads store (that one
-  is view → machine, 1 hour, in memory). Packs get their own machine → machine store on disk,
-  so a server restart resumes the transfer. A server-wide cap (default 1 GiB of packs held at
-  once) refuses new moves when full. Packs are deleted on unpack or after 24 hours.
+- **Packs reuse the existing upload store.** It already keeps files on disk (`fleet/uploads/`);
+  only its index is in memory. Persist that index, and add a machine-as-uploader path next to
+  the view one. One shared disk budget on the server (today 1 GiB total, 100 MiB a file; move
+  packs get their own per-file limit of 200 MiB inside that budget).
+- **Packs hold secrets** (`.env*` files, transcripts). They are stored 0600, never logged by
+  name or content, and deleted at commit or abort, else 2 hours after upload.
 
 ### Where it appears
 
@@ -264,11 +297,23 @@ step 8 that it has everything and is running. Until then, any doubt resolves to 
 - Claude Code's per-session state outside the transcript (todo lists, plan files under the
   profile) is carried where the spike finds it keyed by session id. Anything else starts
   fresh.
-- An MCP task whose server can't be re-polled from the target is restarted from the handover,
-  not continued.
+- MCP tasks are carried as handover only in v1: a task is bound to the old client's MCP
+  session, so the target restarts it from the handover (for CI watching, a fresh watch of the
+  same run) rather than continuing the same task.
 - MCP servers, plugins and settings come from the target's own profile (already kept in step by
   fleet config sync).
 - A session whose folder is outside any git checkout can't be moved (step 5).
+
+## Phasing
+
+1. **Spike** (go / no-go): resume of a copied transcript with old `cwd`s, id relinking, cron
+   behaviour across stop/respawn and resume. A no-go comes back to the owner.
+2. **`@remote` / `@local`**: its own PR. It doesn't depend on the move.
+3. **Move v1:** GitHub repos (cloned on the target when missing), wind-down and handover,
+   schedules re-created and verified, prepare/commit, persisted upload index.
+4. **Later, if needed:** a full-history bundle for repos the target can't clone; continuing MCP
+   tasks rather than restarting them; bulk moves; keeping the exact branch name when the target
+   has it checked out.
 
 ## Testing
 
