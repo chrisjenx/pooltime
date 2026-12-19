@@ -74,8 +74,21 @@ impl Watch {
     /// The server's state from its status.
     pub fn server(&self, st: &ServerUpdate) -> Server {
         let target = st.target.as_deref().unwrap_or("?");
+        let at = |v: &str| Version::parse(v);
+        let behind = matches!(
+            (at(&st.running), st.target.as_deref().and_then(at)),
+            (Some(r), Some(t)) if r < t
+        );
         if !self.server_moves {
-            return Server::Done(format!("server {} (not updating itself)", st.running));
+            // It can't move: machines follow its version, but the fleet isn't on the newest.
+            return if behind {
+                Server::Failed(format!(
+                    "server {}: behind {target}, and it can't update itself (see above)",
+                    st.running
+                ))
+            } else {
+                Server::Done(format!("server {} ✓", st.running))
+            };
         }
         if let Some(a) = st
             .attempt
@@ -84,7 +97,6 @@ impl Watch {
         {
             return Server::Failed(format!("server: self-update failed: {}", a.result));
         }
-        let at = |v: &str| Version::parse(v);
         match (at(&st.running), st.target.as_deref().and_then(at)) {
             (Some(r), Some(t)) if r >= t => Server::Done(format!("server {} ✓", st.running)),
             _ => Server::Waiting(format!("server {} → {target}: updating…", st.running)),
@@ -282,8 +294,11 @@ mod tests {
         st.policy = crate::fleet::proto::TargetPolicy::Latest;
         st.agents_target = None;
         assert_eq!(still.agents_target(&st), Some(v("1.25.0")));
-        // Not moving: done at once.
+        // Not moving: done at once when it is on the newest, a failure when it is behind.
         let w = Watch::new(vec![], 100, false);
+        st.running = "1.25.0".into();
         assert!(matches!(w.server(&st), Server::Done(_)));
+        st.running = "1.24.0".into();
+        assert!(matches!(w.server(&st), Server::Failed(_)));
     }
 }

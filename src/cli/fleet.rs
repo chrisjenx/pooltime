@@ -256,6 +256,14 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
     }
 }
 
+/// `text`'s sentences one per line, indented under the line that introduces them.
+fn indented(text: &str) -> String {
+    text.split(". ")
+        .map(|l| format!("  {}", l.trim().trim_end_matches('.')))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// `pooltime fleet update`.
 async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
     use super::fleet_update::{Machine, Server, Watch, GIVE_UP, POLL_EVERY, UNREACHABLE_FOR};
@@ -306,9 +314,9 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             answer.running
         ),
         _ => format!(
-            "server: {} stays ({action}): {}",
+            "server: {} stays on it ({action}):\n{}",
             answer.running,
-            answer.reason.as_deref().unwrap_or("")
+            indented(answer.reason.as_deref().unwrap_or(""))
         ),
     };
     if args.check {
@@ -381,18 +389,19 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         let server_done = !matches!(server, Server::Waiting(_));
         let all = machines.iter().all(|(_, m)| m.finished());
         if server_done && all {
-            let failed = matches!(server, Server::Failed(_))
-                || machines
-                    .iter()
-                    .any(|(_, m)| matches!(m, Machine::Failed(_)));
-            println!(
-                "{}",
-                if failed {
-                    "done, with failures above"
-                } else {
-                    "the fleet is up to date"
-                }
-            );
+            let machine_failed = machines
+                .iter()
+                .any(|(_, m)| matches!(m, Machine::Failed(_)));
+            let failed = machine_failed || matches!(server, Server::Failed(_));
+            let end = match (&server, machine_failed) {
+                (Server::Failed(_), false) if !watch.server_moves => format!(
+                    "machines are on the server's {}; the server needs the fix above to go further",
+                    st.running
+                ),
+                (_, _) if failed => "done, with failures above".to_owned(),
+                _ => "the fleet is up to date".to_owned(),
+            };
+            println!("{end}");
             return Ok(i32::from(failed));
         }
         if started.elapsed() >= GIVE_UP {
@@ -778,6 +787,14 @@ mod tests {
         assert!(definite(reqwest::StatusCode::FORBIDDEN));
         assert!(!definite(reqwest::StatusCode::TOO_MANY_REQUESTS));
         assert!(!definite(reqwest::StatusCode::BAD_GATEWAY));
+    }
+
+    #[test]
+    fn a_reason_reads_one_sentence_per_line() {
+        assert_eq!(
+            indented("needs root: x is not writable. To update it: do y."),
+            "  needs root: x is not writable\n  To update it: do y"
+        );
     }
 
     #[test]
