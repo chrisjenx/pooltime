@@ -530,8 +530,9 @@ pub enum AgentMcpCmd {
     /// servers') into the fleet server's broker, so every machine uses them with no sign-in of
     /// its own. A transfer, not a copy (refresh tokens rotate): the broker refreshes each once
     /// to prove it, then this machine drops its copy and uses the broker for that name. On a
-    /// failure nothing changes here. Adding a name the broker lacks needs
-    /// `pooltime server mcp allow-adopt MACHINE` on the fleet server first.
+    /// failure nothing changes here. Quit every Claude Code session of the profile first
+    /// (`claude daemon stop` too): it refuses while one runs. Adding a name the broker lacks
+    /// needs `pooltime server mcp allow-adopt MACHINE --profile ID` on the fleet server first.
     Adopt {
         /// The servers to move (as Claude Code names them, a plugin's by its server name);
         /// with none, --all.
@@ -890,6 +891,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 dry_run,
                 stores: crate::claude_code::mcp_oauth::stores,
                 client: None,
+                sessions: agent::adopt::claude_processes,
             })
             .await;
             let lines = agent::adopt::describe(&r);

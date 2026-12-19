@@ -86,8 +86,10 @@ impl Store for FileStore {
     }
 }
 
-/// A macOS Keychain generic password, through `/usr/bin/security` (as Claude Code reaches it).
-/// The value is written as hex on `security -i`'s stdin, never as an argument.
+/// A macOS Keychain generic password: read through `/usr/bin/security` (which Claude Code's
+/// item already trusts), written through the Security framework (`security -i` cuts input lines
+/// at about 4 KiB, and an argument would show the value to every process). The first write may
+/// make macOS ask whether pooltime may use the item.
 pub struct Keychain {
     pub service: String,
 }
@@ -155,32 +157,21 @@ impl Store for Keychain {
     }
 
     fn write(&self, body: &str) -> Result<()> {
-        use std::io::Write;
         let account = self.account()?;
-        anyhow::ensure!(
-            !account.contains(['"', '\\', '\n']) && !self.service.contains(['"', '\\', '\n']),
-            "the Keychain item's names can't be passed to security safely"
-        );
-        let mut child = std::process::Command::new(SECURITY)
-            .arg("-i")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .context("run security")?;
-        {
-            let mut stdin = child.stdin.take().context("security's stdin")?;
-            writeln!(
-                stdin,
-                "add-generic-password -U -a \"{account}\" -s \"{}\" -X {}",
-                self.service,
-                hex::encode(body.as_bytes())
-            )?;
-        }
-        let status = child.wait()?;
-        anyhow::ensure!(status.success(), "{} couldn't be written", self.describe());
-        Ok(())
+        set_keychain(&self.service, &account, body.as_bytes())
+            .with_context(|| format!("{} couldn't be written", self.describe()))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn set_keychain(service: &str, account: &str, value: &[u8]) -> Result<()> {
+    security_framework::passwords::set_generic_password(service, account, value)
+        .map_err(|e| anyhow::anyhow!("Security framework error {}", e.code()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_keychain(_service: &str, _account: &str, _value: &[u8]) -> Result<()> {
+    bail!("there is no Keychain here")
 }
 
 /// The Keychain service names Claude Code may use for the config dir `dir`: with a suffix for a
@@ -306,16 +297,81 @@ pub fn without(body: &str, keys: &[String]) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
-/// Take the sign-ins `keys` out of every store holding one, re-reading each right before. The
-/// stores written.
+/// How many times a store that changed under us is read again.
+const TRIES: usize = 3;
+
+/// Whether `body` is a JSON object holding none of the `mcpOAuth` entries `keys`.
+fn clean_of(body: &str, keys: &[String]) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
+        .is_some_and(|v| {
+            let m = v.get(KEY).and_then(Value::as_object);
+            !keys.iter().any(|k| m.is_some_and(|m| m.contains_key(k)))
+        })
+}
+
+/// Take the sign-ins `keys` out of one store. Claude Code writes the same store (rotated tokens,
+/// its own login), so: edit only those entries of the freshest read, read again just before
+/// writing and start over if anything changed, then read back. A store the write left unreadable
+/// or cut short is put back as it was (kept in memory) and the change counts as failed. Whether
+/// there was anything to take out.
+pub fn remove_from(store: &dyn Store, keys: &[String]) -> Result<bool> {
+    for _ in 0..TRIES {
+        let Some(before) = store.read()? else {
+            return Ok(false);
+        };
+        let Some(next) = without(&before, keys)? else {
+            return Ok(false);
+        };
+        if store.read()?.as_deref() != Some(before.as_str()) {
+            continue;
+        }
+        let wrote = store.write(&next);
+        let after = store.read();
+        match &after {
+            // Ours, or someone's later write that kept the entries out.
+            Ok(Some(a)) if a == &next || clean_of(a, keys) => return wrote.map(|_| true),
+            // Unchanged (the write failed cleanly), or a valid store someone else wrote meanwhile
+            // with the entries still in: never undo that one.
+            Ok(Some(a)) if a == &before => {
+                wrote?;
+                continue;
+            }
+            Ok(Some(a)) if serde_json::from_str::<Value>(a).is_ok_and(|v| v.is_object()) => {
+                continue
+            }
+            _ => {}
+        }
+        // Cut short, unreadable or gone: put it back as it was.
+        let back = store.write(&before);
+        let check = store.read().ok().flatten();
+        if back.is_err() || check.as_deref() != Some(before.as_str()) {
+            bail!(
+                "{} was left damaged by a write and couldn't be put back: sign Claude Code in again",
+                store.describe()
+            );
+        }
+        match wrote {
+            Err(e) => return Err(e.context(format!("{}: put back as it was", store.describe()))),
+            Ok(()) => bail!(
+                "{} didn't keep the change (it read back different): put back as it was",
+                store.describe()
+            ),
+        }
+    }
+    bail!(
+        "{} kept changing while it was edited: try again",
+        store.describe()
+    )
+}
+
+/// Take the sign-ins `keys` out of every store holding one ([`remove_from`]). The stores
+/// written.
 pub fn remove(stores: &[Box<dyn Store>], keys: &[String]) -> Result<Vec<String>> {
     let mut wrote = Vec::new();
     for s in stores {
-        let Some(body) = s.read()? else {
-            continue;
-        };
-        if let Some(next) = without(&body, keys)? {
-            s.write(&next)?;
+        if remove_from(s.as_ref(), keys)? {
             wrote.push(s.describe());
         }
     }
@@ -421,6 +477,120 @@ mod tests {
         let (all, errors) = read_all(&stores);
         assert_eq!(all.len(), 1);
         assert!(errors.is_empty());
+    }
+
+    /// An in-memory store that can cut writes short (as `security -i` did past ~4 KiB) or have
+    /// another writer change it between two reads.
+    struct Mem {
+        body: std::sync::Mutex<Option<String>>,
+        /// The next write is cut at this length (once).
+        cut_at: std::sync::Mutex<Option<usize>>,
+        /// Written over the store at this read (1-based), once.
+        meddle: std::sync::Mutex<Option<(usize, String)>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Mem {
+        fn new(body: &str) -> Mem {
+            Mem {
+                body: std::sync::Mutex::new(Some(body.to_owned())),
+                cut_at: Default::default(),
+                meddle: Default::default(),
+                reads: Default::default(),
+            }
+        }
+        fn get(&self) -> String {
+            self.body.lock().unwrap().clone().unwrap()
+        }
+    }
+
+    impl Store for Mem {
+        fn describe(&self) -> String {
+            "the test store".into()
+        }
+        fn read(&self) -> Result<Option<String>> {
+            let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let mut m = self.meddle.lock().unwrap();
+            if m.as_ref().is_some_and(|(at, _)| *at == n) {
+                *self.body.lock().unwrap() = m.take().map(|(_, b)| b);
+            }
+            Ok(self.body.lock().unwrap().clone())
+        }
+        fn write(&self, body: &str) -> Result<()> {
+            let b = match self.cut_at.lock().unwrap().take() {
+                Some(n) if body.len() > n => body[..n].to_owned(),
+                _ => body.to_owned(),
+            };
+            *self.body.lock().unwrap() = Some(b);
+            Ok(())
+        }
+    }
+
+    /// A store as big as a real one (Claude Code's login and a dozen sign-ins: over 4 KiB).
+    fn big() -> String {
+        let mut v: Value = serde_json::from_str(&sample()).unwrap();
+        for i in 0..20 {
+            v["mcpOAuth"][format!("server-{i}|0123456789abcdef")] = json!({
+                "serverName": format!("server-{i}"),
+                "serverUrl": "https://s.example.com/mcp",
+                "accessToken": "A".repeat(300),
+            });
+        }
+        let s = v.to_string();
+        assert!(s.len() > 4096);
+        s
+    }
+
+    #[test]
+    fn a_write_cut_short_is_put_back_and_fails() {
+        let body = big();
+        let m = Mem::new(&body);
+        *m.cut_at.lock().unwrap() = Some(4096);
+        let e = remove_from(&m, &["tracker|fedcba9876543210".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("put back"), "{e:#}");
+        assert_eq!(m.get(), body, "the store is as it was");
+        // The same body with nothing cut: taken out, the rest kept.
+        let m = Mem::new(&body);
+        assert!(remove_from(&m, &["tracker|fedcba9876543210".into()]).unwrap());
+        let v: Value = serde_json::from_str(&m.get()).unwrap();
+        assert!(v["mcpOAuth"]["tracker|fedcba9876543210"].is_null());
+        assert!(v["mcpOAuth"]["server-19|0123456789abcdef"].is_object());
+    }
+
+    #[test]
+    fn a_store_changed_meanwhile_is_read_again_and_its_change_kept() {
+        let body = big();
+        let m = Mem::new(&body);
+        // Claude Code rotates its login between our read and our check.
+        let mut changed: Value = serde_json::from_str(&body).unwrap();
+        changed["claudeAiOauth"]["accessToken"] = json!("rotated");
+        *m.meddle.lock().unwrap() = Some((2, changed.to_string()));
+        assert!(remove_from(&m, &["tracker|fedcba9876543210".into()]).unwrap());
+        let v: Value = serde_json::from_str(&m.get()).unwrap();
+        assert_eq!(
+            v["claudeAiOauth"]["accessToken"], "rotated",
+            "never rolled back"
+        );
+        assert!(v["mcpOAuth"]["tracker|fedcba9876543210"].is_null());
+    }
+
+    /// The real Keychain, on a throwaway item this test makes and deletes (never Claude Code's):
+    /// `cargo test -- --ignored keychain_takes_a_big_store`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes a throwaway item into the login Keychain"]
+    fn keychain_takes_a_big_store() {
+        use security_framework::passwords as kc;
+        let service = format!("pooltime-test-{}", std::process::id());
+        let body = big();
+        kc::set_generic_password(&service, "pooltime-test", b"{}").unwrap();
+        let k = Keychain {
+            service: service.clone(),
+        };
+        k.write(&body).unwrap();
+        let got = kc::get_generic_password(&service, "pooltime-test").unwrap();
+        kc::delete_generic_password(&service, "pooltime-test").unwrap();
+        assert_eq!(String::from_utf8(got).unwrap(), body);
     }
 
     #[test]

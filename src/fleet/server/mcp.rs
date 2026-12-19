@@ -204,8 +204,10 @@ impl McpStore {
                  PRIMARY KEY (profile, name, repo)
              );
              CREATE TABLE IF NOT EXISTS mcp_adopters (
-                 machine TEXT PRIMARY KEY,
-                 since_ms INTEGER NOT NULL
+                 machine TEXT NOT NULL,
+                 profile TEXT NOT NULL,
+                 since_ms INTEGER NOT NULL,
+                 PRIMARY KEY (machine, profile)
              );",
         )?;
         migrate(&conn)?;
@@ -445,43 +447,54 @@ impl McpStore {
         )? > 0)
     }
 
-    /// Let `machine` hand new names' sign-ins to the broker (`pooltime server mcp allow-adopt`),
-    /// or (`on` false) no longer.
-    pub fn allow_adopter(&self, machine: &str, on: bool) -> anyhow::Result<()> {
+    /// Let `machine` hand new names' sign-ins of `profile` to the broker
+    /// (`pooltime server mcp allow-adopt`), or (`on` false) no longer; `profile` `None` with `on`
+    /// false: for no profile (a revoked machine).
+    pub fn allow_adopter(
+        &self,
+        machine: &str,
+        profile: Option<&str>,
+        on: bool,
+    ) -> anyhow::Result<()> {
         let conn = self.conn();
-        if on {
-            conn.execute(
-                "INSERT OR IGNORE INTO mcp_adopters (machine, since_ms) VALUES (?1, ?2)",
-                params![machine, crate::util::now_ms() as i64],
-            )?;
-        } else {
-            conn.execute(
-                "DELETE FROM mcp_adopters WHERE machine = ?1",
-                params![machine],
-            )?;
+        match (on, profile) {
+            (true, Some(p)) => {
+                conn.execute(
+                    "INSERT OR IGNORE INTO mcp_adopters (machine, profile, since_ms) VALUES (?1, ?2, ?3)",
+                    params![machine, p, crate::util::now_ms() as i64],
+                )?;
+            }
+            (true, None) => anyhow::bail!("allowing adoption needs a profile"),
+            (false, p) => {
+                conn.execute(
+                    "DELETE FROM mcp_adopters WHERE machine = ?1 AND (?2 IS NULL OR profile = ?2)",
+                    params![machine, p],
+                )?;
+            }
         }
         Ok(())
     }
 
-    /// Whether `machine` may hand the broker a name it doesn't broker yet.
-    pub fn may_adopt(&self, machine: &str) -> anyhow::Result<bool> {
+    /// Whether `machine` may hand the broker a name of `profile` it doesn't broker yet.
+    pub fn may_adopt(&self, machine: &str, profile: &str) -> anyhow::Result<bool> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT 1 FROM mcp_adopters WHERE machine = ?1",
-                params![machine],
+                "SELECT 1 FROM mcp_adopters WHERE machine = ?1 AND profile = ?2",
+                params![machine, profile],
                 |_| Ok(()),
             )
             .optional()?
             .is_some())
     }
 
-    /// The machines that may.
-    pub fn adopters(&self) -> anyhow::Result<Vec<String>> {
+    /// The machines that may, with the profile: `(machine, profile)`.
+    pub fn adopters(&self) -> anyhow::Result<Vec<(String, String)>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT machine FROM mcp_adopters ORDER BY machine")?;
+        let mut stmt =
+            conn.prepare("SELECT machine, profile FROM mcp_adopters ORDER BY machine, profile")?;
         let rows = stmt
-            .query_map([], |r| r.get(0))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -883,6 +896,9 @@ pub struct Broker {
     public: Net,
     local: Net,
     lock_dir: PathBuf,
+    /// Tests only: machines may adopt a server on loopback (the fake upstreams are there).
+    #[cfg(test)]
+    pub(crate) loopback_for_machines: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Why no access token could be had.
@@ -922,7 +938,23 @@ impl Broker {
             public: Net::new(false)?,
             local: Net::new(true)?,
             lock_dir: fleet_dir.join(LOCKS_DIR),
+            #[cfg(test)]
+            loopback_for_machines: Arc::default(),
         })
+    }
+
+    /// Whether a machine (not an admin) may adopt a server on loopback or a private address:
+    /// never, but in tests.
+    pub fn machines_reach_private(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.loopback_for_machines
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     /// The client for everything a server at `mcp_url` needs: loopback is allowed only when the
@@ -1104,7 +1136,7 @@ impl Broker {
                 self.mark(&g, Status::NeedsLogin, &code).await;
                 Err(TokenError::NeedsLogin)
             }
-            Err(OAuthError::Other(why)) => {
+            Err(OAuthError::Other(why)) | Err(OAuthError::Unanswered(why)) => {
                 tracing::warn!(profile = %g.profile, server = %g.name, error = %why, "mcp broker: refresh failed");
                 self.set_backoff(&grant_key(&g), true);
                 self.mark(&g, Status::Error, &why).await;
@@ -1311,7 +1343,9 @@ pub async fn finish_login(
     ];
     let t = match token_request(b.net_for(&pending.url), &pending.client, form).await {
         Ok(t) => t,
-        Err(OAuthError::Refused(c)) | Err(OAuthError::Other(c)) => {
+        Err(OAuthError::Refused(c))
+        | Err(OAuthError::Other(c))
+        | Err(OAuthError::Unanswered(c)) => {
             tracing::warn!(profile = %pending.profile, server = %pending.name, error = %c, "mcp broker: code exchange failed");
             return Callback::Failed(format!("the token exchange failed ({c})"));
         }
@@ -1365,6 +1399,9 @@ pub async fn finish_login(
     }
 }
 
+/// Work on the store, run off the async runtime.
+type StoreJob = Box<dyn FnOnce(&McpStore) -> anyhow::Result<bool> + Send>;
+
 /// What an adopt did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Adopted {
@@ -1384,16 +1421,21 @@ pub enum AdoptError {
     Invalid(String),
     /// The authorization server refused the refresh token (an OAuth error code only).
     Refused(String),
-    /// Anything that may pass (the network, a 5xx, the store).
+    /// Anything that may pass (the network, a 5xx, the store); the machine's sign-in was not
+    /// used.
     Failed(String),
+    /// The refresh may have used the machine's sign-in up but the broker has no working copy
+    /// (no answer after it was sent, or the save failed): sign in again if it stops working.
+    Lost(String),
 }
 
 impl std::fmt::Display for AdoptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AdoptError::Forbidden(s) | AdoptError::Invalid(s) | AdoptError::Failed(s) => {
-                f.write_str(s)
-            }
+            AdoptError::Forbidden(s)
+            | AdoptError::Invalid(s)
+            | AdoptError::Failed(s)
+            | AdoptError::Lost(s) => f.write_str(s),
             AdoptError::Refused(code) => write!(
                 f,
                 "the authorization server refused the sign-in ({code}); it stays on the machine"
@@ -1409,6 +1451,8 @@ pub struct Adopter<'a> {
     pub name: &'a str,
     pub may_add: bool,
     pub may_repoint: bool,
+    /// May have the broker reach loopback or a private address (an admin).
+    pub may_reach_private: bool,
 }
 
 /// Take a sign-in Claude Code made on a machine (`req`) as `profile`/`name`: discover the
@@ -1444,7 +1488,21 @@ pub async fn adopt(
             "a sign-in is adopted with its client id and refresh token".into(),
         ));
     }
-    check_url(&req.url).map_err(|e| invalid(format!("{e:#}")))?;
+    let u = check_url(&req.url).map_err(|e| invalid(format!("{e:#}")))?;
+    // Only the owner may make the broker reach its own machine or a private address.
+    if !who.may_reach_private {
+        let private_ip = u
+            .host_str()
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| !allowed_ip(ip, false));
+        if is_loopback_url(&u) || private_ip {
+            return Err(AdoptError::Forbidden(format!(
+                "{name}: a server on the fleet server's own machine or a private address is added \
+                 by an admin only"
+            )));
+        }
+    }
     let k = key(profile, name, &repo);
     let failed = |e: anyhow::Error| AdoptError::Failed(format!("{e:#}"));
     let _held = b.hold_at(&k).await.map_err(failed)?;
@@ -1475,6 +1533,15 @@ pub async fn adopt(
             if adopted.as_deref() == Some(hash.as_str()) || g.status == Status::Ok {
                 return Ok(Adopted::Already);
             }
+            // One failing for a reason that may pass (not a refused sign-in) is replaced only
+            // by a machine allowed to add names.
+            if g.status != Status::NeedsLogin && !who.may_add {
+                return Err(AdoptError::Forbidden(format!(
+                    "{name}{at} is brokered and its sign-in wasn't refused (its last refresh \
+                     failed for a reason that may pass): only a machine allowed to adopt \
+                     (pooltime server mcp allow-adopt) or an admin may replace it"
+                )));
+            }
         }
         None if !who.may_add => {
             return Err(AdoptError::Forbidden(format!(
@@ -1490,13 +1557,17 @@ pub async fn adopt(
     let found = discover(net, &req.url, req.scope.clone())
         .await
         .map_err(|e| invalid(format!("{e:#}")))?;
-    if let Some(i) = req.issuer.as_deref().filter(|i| !i.is_empty()) {
-        if !same_issuer(i, &found.issuer) {
-            return Err(invalid(format!(
-                "{name}: the broker finds another authorization server than the one this sign-in \
-                 was made with; sign it in on the fleet server instead (pooltime server mcp login)"
-            )));
-        }
+    let Some(issuer) = req.issuer.as_deref().filter(|i| !i.is_empty()) else {
+        return Err(invalid(format!(
+            "{name}: the sign-in doesn't say which authorization server it was made with; sign it \
+             in on the fleet server instead (pooltime server mcp login)"
+        )));
+    };
+    if !same_issuer(issuer, &found.issuer) {
+        return Err(invalid(format!(
+            "{name}: the broker finds another authorization server than the one this sign-in was \
+             made with; sign it in on the fleet server instead (pooltime server mcp login)"
+        )));
     }
     let mut client = Client {
         client_id: req.client_id.clone(),
@@ -1520,6 +1591,44 @@ pub async fn adopt(
         }
         f
     };
+    // The sign-in goes into the store before the refresh (marked unusable until it is proved),
+    // so after the refresh only an update of this row is left to do. Nothing has been used yet
+    // if this fails.
+    let now = crate::util::now_ms();
+    let mut g = Grant {
+        profile: profile.to_owned(),
+        name: name.to_owned(),
+        repo,
+        url: req.url.clone(),
+        client: client.clone(),
+        access_token: String::new(),
+        refresh_token: Some(req.refresh_token.clone()),
+        expires_ms: 0,
+        status: Status::NeedsLogin,
+        error: Some("being adopted".into()),
+        updated_ms: now,
+    };
+    let blocking = |f: StoreJob| {
+        let s = b.store.clone();
+        async move {
+            tokio::task::spawn_blocking(move || f(&s))
+                .await
+                .map_err(|e| anyhow!("{e}"))
+                .and_then(|r| r)
+        }
+    };
+    let pre = g.clone();
+    blocking(Box::new(move |s| s.save(&pre).map(|_| true)))
+        .await
+        .map_err(failed)?;
+    // Put back what was there (a refused or unused hand-over leaves no trace).
+    let restore = || {
+        let (prev, kk) = (existing.clone(), k.clone());
+        blocking(Box::new(move |s| match prev {
+            Some(p) => s.save(&p).map(|_| true),
+            None => s.remove_at(&kk.0, &kk.1, &kk.2),
+        }))
+    };
     let mut answer = token_request(net, &client, form(&client)).await;
     // A confidential client registered for HTTP Basic: the refused attempt used no token.
     if client.client_secret.is_some()
@@ -1530,62 +1639,77 @@ pub async fn adopt(
     }
     let t = match answer {
         Ok(t) => t,
-        Err(OAuthError::Refused(code)) => {
-            tracing::warn!(profile = %profile, server = %name, error = %code, "mcp broker: an adopted sign-in was refused");
-            return Err(AdoptError::Refused(code));
-        }
-        Err(OAuthError::Other(why)) => {
-            tracing::warn!(profile = %profile, server = %name, error = %why, "mcp broker: an adopted sign-in could not be refreshed");
-            return Err(AdoptError::Failed(format!(
-                "refreshing it failed ({why}); it stays on the machine"
-            )));
+        Err(e) => {
+            if let Err(re) = restore().await {
+                tracing::error!(profile = %profile, server = %name, error = %format!("{re:#}"), "mcp broker: a failed adoption's row could not be put back");
+            }
+            return Err(match e {
+                OAuthError::Refused(code) => {
+                    tracing::warn!(profile = %profile, server = %name, error = %code, "mcp broker: an adopted sign-in was refused");
+                    AdoptError::Refused(code)
+                }
+                OAuthError::Other(why) => {
+                    tracing::warn!(profile = %profile, server = %name, error = %why, "mcp broker: an adopted sign-in could not be refreshed");
+                    AdoptError::Failed(format!(
+                        "refreshing it failed ({why}); it stays on the machine"
+                    ))
+                }
+                OAuthError::Unanswered(why) => {
+                    tracing::warn!(profile = %profile, server = %name, error = %why, "mcp broker: no answer to an adopted sign-in's refresh");
+                    AdoptError::Lost(format!(
+                        "the authorization server gave no answer to the refresh ({why}): the \
+                         sign-in may have been used up; it stays on the machine, and if it stops \
+                         working there, sign it in again"
+                    ))
+                }
+            });
         }
     };
     let now = crate::util::now_ms();
-    let g = Grant {
-        profile: profile.to_owned(),
-        name: name.to_owned(),
-        repo,
-        url: req.url.clone(),
-        client,
-        access_token: t.access_token,
-        // A server that doesn't rotate keeps the one handed over valid.
-        refresh_token: t.refresh_token.or_else(|| Some(req.refresh_token.clone())),
-        expires_ms: t.expires_in.map_or(0, |s| now + s * 1000),
-        status: Status::Ok,
-        error: None,
-        updated_ms: now,
-    };
+    g.client = client;
+    g.access_token = t.access_token;
+    // A server that doesn't rotate keeps the one handed over valid.
+    g.refresh_token = t.refresh_token.or_else(|| Some(req.refresh_token.clone()));
+    g.expires_ms = t.expires_in.map_or(0, |s| now + s * 1000);
+    g.status = Status::Ok;
+    g.error = None;
+    g.updated_ms = now;
     b.set_backoff(&k, false);
-    // The refreshed tokens are now the only valid ones: their save is retried.
-    let mut last = None;
+    // The refreshed tokens are now the only valid ones: their update is retried.
+    let mut last = String::new();
     for attempt in 1..=SAVE_TRIES {
-        let (s, g, kk, h, by) = (
-            b.store.clone(),
-            g.clone(),
-            k.clone(),
-            hash.clone(),
-            who.name.to_owned(),
-        );
-        let r = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            s.save(&g)?;
-            s.record_adopted(&kk, &h, &g.client.client_id, &by)
-        })
+        let (gg, kk, h, by) = (g.clone(), k.clone(), hash.clone(), who.name.to_owned());
+        // The row's client may have changed to Basic: write it whole (it is this adoption's
+        // row, under the lock).
+        let r = blocking(Box::new(move |s| {
+            if s.grant_at(&kk.0, &kk.1, &kk.2)?.is_none() {
+                return Ok(false);
+            }
+            s.save(&gg)?;
+            s.record_adopted(&kk, &h, &gg.client.client_id, &by)?;
+            Ok(true)
+        }))
         .await;
         match r {
-            Ok(Ok(())) => {
+            Ok(true) => {
                 tracing::info!(by = %who.name, profile = %profile, server = %name, repo = %k.2, "mcp broker: adopted a machine's sign-in");
                 return Ok(Adopted::Taken);
             }
-            Ok(Err(e)) => last = Some(format!("{e:#}")),
-            Err(e) => last = Some(e.to_string()),
+            Ok(false) => {
+                tracing::warn!(profile = %profile, server = %name, "mcp broker: signed out during an adoption; its tokens are dropped");
+                return Err(AdoptError::Lost(format!(
+                    "{name} was signed out on the fleet server during the move: the sign-in was \
+                     used up, sign it in again"
+                )));
+            }
+            Err(e) => last = format!("{e:#}"),
         }
         tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
     }
     tracing::error!(profile = %profile, server = %name, "mcp broker: an adopted sign-in was refreshed but could not be stored; sign it in again");
-    Err(AdoptError::Failed(format!(
-        "the refreshed sign-in could not be stored ({}); sign it in again",
-        last.unwrap_or_default()
+    Err(AdoptError::Lost(format!(
+        "the sign-in was refreshed but could not be stored ({last}): it was used up, sign it in \
+         again"
     )))
 }
 
@@ -1926,8 +2050,11 @@ struct TokenAnswer {
 enum OAuthError {
     /// The grant was refused (`invalid_grant` and its kin): the sign-in is gone.
     Refused(String),
-    /// Anything that may pass: the network, a 5xx, a malformed answer.
+    /// Anything that may pass: no connection, a 5xx, a malformed error answer.
     Other(String),
+    /// The request went out but no usable answer came back (a timeout, a dropped connection, a
+    /// success without a token): the grant may have been used up.
+    Unanswered(String),
 }
 
 /// One `application/x-www-form-urlencoded` value.
@@ -1987,15 +2114,18 @@ async fn token_request(
         }
         (None, _) => form.push(("client_id", client.client_id.clone())),
     }
-    let r = req
-        .body(form_encode(&form))
-        .send()
-        .await
-        .map_err(|e| OAuthError::Other(transport(&e)))?;
+    let r = req.body(form_encode(&form)).send().await.map_err(|e| {
+        // Not connected: nothing reached the server. Anything else may have.
+        if e.is_connect() {
+            OAuthError::Other(transport(&e))
+        } else {
+            OAuthError::Unanswered(transport(&e))
+        }
+    })?;
     let status = r.status();
     let body = read_capped(r)
         .await
-        .map_err(|e| OAuthError::Other(format!("{e:#}")))?;
+        .map_err(|e| OAuthError::Unanswered(format!("{e:#}")))?;
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if !status.is_success() {
         let code = short(v.get("error").and_then(Value::as_str).unwrap_or(""));
@@ -2016,7 +2146,7 @@ async fn token_request(
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| OAuthError::Other("no access_token in the answer".into()))?
+        .ok_or_else(|| OAuthError::Unanswered("no access_token in the answer".into()))?
         .to_owned();
     Ok(TokenAnswer {
         access_token,

@@ -331,6 +331,13 @@ pub fn plan(creds: &[McpCred], s: &Scan<'_>) -> (Vec<Candidate>, Vec<Note>) {
             label: label(&repo),
             why,
         };
+        if is_adopted(s.adopted, &name, repo.as_deref()) {
+            notes.push(keep(
+                "moved to the broker earlier: used here through it (a sign-in left here is not used)"
+                    .into(),
+            ));
+            continue;
+        }
         if !valid_name(&name) {
             notes.push(keep(
                 "its name can't be brokered (letters, digits, '-', '_' and '.' only): kept here"
@@ -431,6 +438,105 @@ pub struct Pass<'a> {
     pub stores: fn(&Path, &Path) -> Vec<Box<dyn mcp_oauth::Store>>,
     /// The HTTP client to the fleet server (default: the agent's own, as it trusts it).
     pub client: Option<reqwest::Client>,
+    /// The Claude Code processes using the profile ([`claude_processes`]; tests give none).
+    pub sessions: fn(&Path, &Path) -> Vec<String>,
+}
+
+/// Profiles whose sign-ins are never read or moved: a work profile's belong to another account.
+fn refused_profile(profile: &str, config_dir: &Path) -> bool {
+    profile == "claude-work"
+        || config_dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == ".claude-work")
+}
+
+/// Whether one process line (`ps` arguments, then on macOS the environment) is a Claude Code
+/// process of the profile in `dir`: its daemon or a session host under the profile's socket
+/// folder (`cc-daemon-<uid>/<hash>/`, the hash of the Keychain item's suffix), the profile's
+/// `daemon.json`, or `CLAUDE_CONFIG_DIR` naming it (none at all: `~/.claude`). A viewer
+/// (`claude attach`) holds no sign-in and doesn't count.
+pub fn process_of_profile(line: &str, dir: &Path, home: &Path) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let Some(prog) = words.first() else {
+        return false;
+    };
+    let claude = Path::new(prog).file_name().is_some_and(|n| n == "claude")
+        || prog.contains("/claude/versions/")
+        || prog.contains("ClaudeCode.app/");
+    if !claude || words.get(1) == Some(&"attach") {
+        return false;
+    }
+    let d = dir.to_string_lossy();
+    let d = d.trim_end_matches('/');
+    let hash = &crate::fleet::sync::sha256_hex(d.as_bytes())[..8];
+    if words
+        .iter()
+        .any(|w| w.contains("/cc-daemon-") && w.contains(&format!("/{hash}/")))
+    {
+        return true;
+    }
+    if words.iter().any(|w| *w == format!("{d}/daemon.json")) {
+        return true;
+    }
+    let env = words
+        .iter()
+        .find_map(|w| w.strip_prefix("CLAUDE_CONFIG_DIR="));
+    match env {
+        Some(v) => v.trim_end_matches('/') == d,
+        None => {
+            dir == home.join(".claude")
+                && !words.iter().any(|w| w.contains("/cc-daemon-"))
+                && !words.iter().any(|w| w.ends_with("/daemon.json"))
+        }
+    }
+}
+
+/// The Claude Code processes of this user using the profile in `config_dir` (`pid: program`):
+/// a running session may refresh a sign-in while it moves.
+pub fn claude_processes(config_dir: &Path, home: &Path) -> Vec<String> {
+    let me = std::process::id().to_string();
+    // macOS: `-E` adds each process's environment after its arguments.
+    let args: &[&str] = if cfg!(target_os = "macos") {
+        &["-E", "-ww", "-x", "-o", "pid=,command="]
+    } else {
+        &["-ww", "-x", "-o", "pid=,args="]
+    };
+    let Ok(out) = std::process::Command::new("ps")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for l in String::from_utf8_lossy(&out.stdout).lines() {
+        let l = l.trim_start();
+        let Some((pid, rest)) = l.split_once(' ') else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let mut line = rest.to_owned();
+        if !cfg!(target_os = "macos") {
+            if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) {
+                for v in env.split(|b| *b == 0) {
+                    line.push(' ');
+                    line.push_str(&String::from_utf8_lossy(v));
+                }
+            }
+        }
+        if process_of_profile(&line, config_dir, home) {
+            let prog = rest.split_whitespace().next().unwrap_or("");
+            let prog = Path::new(prog)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            found.push(format!("{pid} ({prog})"));
+        }
+    }
+    found
 }
 
 /// The server's `{"error": …}`, or the status.
@@ -470,6 +576,13 @@ fn req(
 /// One pass: plan, then hand each sign-in over and switch this machine to the broker for it.
 pub async fn run(p: &Pass<'_>) -> Report {
     let mut report = Report::default();
+    if refused_profile(p.profile, p.config_dir) {
+        report.blocked = Some(format!(
+            "{}: a work profile's sign-ins are never read or moved",
+            p.profile
+        ));
+        return report;
+    }
     if p.cfg.trust.is_pinned() {
         report.blocked = Some("the fleet server is pinned, not at a public https URL, so Claude Code here couldn't reach the broker: nothing moved (pooltime server join-url URL --trust system, then join again)".into());
         return report;
@@ -543,6 +656,28 @@ pub async fn run(p: &Pass<'_>) -> Report {
         .into_iter()
         .filter(|c| wanted(&c.label(), &c.name))
         .collect();
+    // A session still running may refresh a sign-in while it moves; providers that catch a
+    // reused refresh token then sign out both copies. Wait until none runs.
+    if !cands.is_empty() {
+        let running = (p.sessions)(p.config_dir, p.home);
+        if !running.is_empty() {
+            let why = format!(
+                "{} Claude Code process(es) use this profile ({}): one may refresh a sign-in while \
+                 it moves. Quit them (and `claude daemon stop`), then run this again{}",
+                running.len(),
+                running.join(", "),
+                if p.dry_run { "" } else { "; nothing moved" }
+            );
+            if !p.dry_run {
+                report.blocked = Some(why);
+                return report;
+            }
+            report.kept.push(Note {
+                label: "sessions".into(),
+                why,
+            });
+        }
+    }
     if p.dry_run || cands.is_empty() {
         report.moved = cands
             .iter()
@@ -613,7 +748,10 @@ pub async fn run(p: &Pass<'_>) -> Report {
                 }
             },
         };
-        match switch(p, &c).await {
+        // Only a sign-in the broker took from here is used up: anything else (the broker's own,
+        // another machine's) leaves this machine's sign-in where it is, unused once the broker's
+        // entry and the deny are in.
+        match switch(p, &c, outcome == "adopted").await {
             Ok(()) => report.moved.push((c.label(), outcome)),
             Err(why) => report.failed.push(Note {
                 label: c.label(),
@@ -643,12 +781,52 @@ async fn hand_over(
         crate::fleet::server::mcp::form_value(p.profile),
         crate::fleet::server::mcp::form_value(&c.name)
     );
-    let r = req(http, p.cfg, reqwest::Method::POST, &path)
+    let sent = req(http, p.cfg, reqwest::Method::POST, &path)
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&body).map_err(|e| e.to_string())?)
         .send()
-        .await
-        .map_err(|e| format!("reaching the fleet server: {e}; nothing changed here"))?;
+        .await;
+    let r = match sent {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => {
+            return Err(format!(
+                "couldn't reach the fleet server ({e}); nothing changed here"
+            ))
+        }
+        Err(e) => {
+            // Sent, but no answer (a timeout): the server may have taken it. Ask at once.
+            let now = req(
+                http,
+                p.cfg,
+                reqwest::Method::GET,
+                &format!(
+                    "/fleet/v1/mcp-broker?profile={}&repos=1",
+                    crate::fleet::server::mcp::form_value(p.profile)
+                ),
+            )
+            .send()
+            .await;
+            if let Ok(r) = now {
+                if r.status().is_success() {
+                    if let Ok(l) = json_of::<McpBrokerList>(r).await {
+                        if l.servers.iter().any(|b| {
+                            b.profile == p.profile
+                                && b.name == c.name
+                                && b.repo == c.repo
+                                && b.status == "ok"
+                                && same_url(&b.url, &c.url)
+                        }) {
+                            return Ok("already".into());
+                        }
+                    }
+                }
+            }
+            return Err(format!(
+                "no answer from the fleet server ({e}): it may have moved the sign-in; run this \
+                 again (nothing was changed here)"
+            ));
+        }
+    };
     if r.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("the fleet server can't adopt sign-ins: update pooltime on it".into());
     }
@@ -659,9 +837,10 @@ async fn hand_over(
     Ok(a.outcome)
 }
 
-/// After the server took it: record the name (so the broker's entry replaces it here at the
-/// agent's next pass), then take the sign-in out of Claude Code's store.
-async fn switch(p: &Pass<'_>, c: &Candidate) -> std::result::Result<(), String> {
+/// After the server answered: record the name (so the broker's entry replaces it here at the
+/// agent's next pass), then, for a sign-in it took from here (`used_up`), take it out of Claude
+/// Code's store.
+async fn switch(p: &Pass<'_>, c: &Candidate, used_up: bool) -> std::result::Result<(), String> {
     let (state_dir, profile, config_dir, home) = (
         p.state_dir.to_path_buf(),
         p.profile.to_owned(),
@@ -683,6 +862,9 @@ async fn switch(p: &Pass<'_>, c: &Candidate) -> std::result::Result<(), String> 
             },
         )
         .map_err(|e| format!("the broker has it, but recording that here failed ({e:#}); run this again"))?;
+        if !used_up {
+            return Ok(());
+        }
         let stores = stores_of(&config_dir, &home);
         mcp_oauth::remove(&stores, &c.keys)
             .map(|_| ())
@@ -715,7 +897,7 @@ pub fn describe(r: &Report) -> Vec<String> {
     for (label, outcome) in &r.moved {
         out.push(match outcome.as_str() {
             "adopted" => format!("{label}: moved to the broker; this machine uses it through the broker now"),
-            "already" => format!("{label}: the broker already had a working sign-in; this machine uses it now and dropped its own"),
+            "already" => format!("{label}: the broker already had a working sign-in; this machine uses it now, and its own sign-in is kept unused (pooltime agent mcp use --skip {} goes back to it)", label.split(' ').next().unwrap_or(label)),
             other => format!("{label}: {other}"),
         });
     }

@@ -48,6 +48,8 @@ struct Fake {
     issuer: Mutex<Option<String>>,
     /// The refresh answer waits this long (to drop a caller mid-refresh).
     refresh_delay: Mutex<Duration>,
+    /// Run when a refresh is granted (to break the broker's store meanwhile).
+    on_refresh: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 type F = Arc<Fake>;
@@ -135,6 +137,9 @@ async fn token(State(f): State<F>, body: Bytes) -> Response {
                     .into_response();
             }
             f.refreshes.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = f.on_refresh.lock().unwrap().as_ref() {
+                hook();
+            }
         }
         other => panic!("grant {other}"),
     }
@@ -1326,6 +1331,13 @@ impl Fx {
         for (k, v) in extra.as_object().unwrap() {
             body[k] = v.clone();
         }
+        // The fake upstream is on loopback, which only admins may name outside tests.
+        self.state
+            .mcp
+            .as_ref()
+            .unwrap()
+            .loopback_for_machines
+            .store(true, Ordering::SeqCst);
         self.call(
             "POST",
             "/fleet/v1/mcp-broker/claude-personal/linear/adopt",
@@ -1343,7 +1355,7 @@ impl Fx {
             .as_ref()
             .unwrap()
             .store
-            .allow_adopter(machine, true)
+            .allow_adopter(machine, Some("claude-personal"), true)
             .unwrap();
     }
 }
@@ -1418,7 +1430,7 @@ async fn only_an_admin_or_an_allowed_machine_adopts_a_new_name() {
         .as_ref()
         .unwrap()
         .store
-        .allow_adopter("mini-1", true)
+        .allow_adopter("mini-1", Some("claude-personal"), true)
         .unwrap();
     assert!(fx
         .state
@@ -1426,14 +1438,14 @@ async fn only_an_admin_or_an_allowed_machine_adopts_a_new_name() {
         .as_ref()
         .unwrap()
         .store
-        .may_adopt("mini-1")
+        .may_adopt("mini-1", "claude-personal")
         .unwrap());
     fx.state
         .mcp
         .as_ref()
         .unwrap()
         .store
-        .allow_adopter("mini-1", false)
+        .allow_adopter("mini-1", Some("claude-personal"), false)
         .unwrap();
     assert!(!fx
         .state
@@ -1441,7 +1453,7 @@ async fn only_an_admin_or_an_allowed_machine_adopts_a_new_name() {
         .as_ref()
         .unwrap()
         .store
-        .may_adopt("mini-1")
+        .may_adopt("mini-1", "claude-personal")
         .unwrap());
 }
 
@@ -1522,7 +1534,7 @@ async fn a_working_brokered_name_is_kept_and_another_url_is_never_taken() {
         .as_ref()
         .unwrap()
         .store
-        .allow_adopter("mini-1", false)
+        .allow_adopter("mini-1", Some("claude-personal"), false)
         .unwrap();
     let mut g = before.clone();
     g.status = Status::NeedsLogin;
@@ -1562,4 +1574,140 @@ async fn a_repo_bound_adoption_keeps_its_repo() {
             .status(),
         400
     );
+}
+
+#[tokio::test]
+async fn a_machine_never_makes_the_broker_reach_loopback_or_a_private_address() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    let b = fx.state.mcp.as_ref().unwrap();
+    for url in [
+        format!("{}/mcp", f.base.lock().unwrap()),
+        "https://10.0.0.5/mcp".to_owned(),
+        "https://[fd00::1]/mcp".to_owned(),
+    ] {
+        b.loopback_for_machines.store(false, Ordering::SeqCst);
+        let r = fx
+            .call(
+                "POST",
+                "/fleet/v1/mcp-broker/claude-personal/linear/adopt",
+                Some(&fx.machine),
+                true,
+                &[],
+                Some(
+                    json!({"url": url, "client_id": "cid-1", "refresh_token": "RT-LAPTOP",
+                            "issuer": format!("{}/as", f.base.lock().unwrap())}),
+                ),
+            )
+            .await;
+        assert_eq!(r.status(), 403, "{url}");
+        assert!(String::from_utf8_lossy(&text(r).await).contains("admin only"));
+    }
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0);
+    // An admin may (a server on the fleet server's own machine).
+    b.loopback_for_machines.store(false, Ordering::SeqCst);
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/adopt",
+            Some(&fx.admin),
+            true,
+            &[],
+            Some(json!({"url": format!("{}/mcp", f.base.lock().unwrap()), "client_id": "cid-1",
+                        "refresh_token": "RT-LAPTOP", "issuer": format!("{}/as", f.base.lock().unwrap())})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn a_sign_in_used_up_by_the_refresh_but_not_stored_is_reported_as_lost() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    // The row the broker wrote before refreshing disappears while the refresh runs.
+    let store = fx.state.mcp.as_ref().unwrap().store.clone();
+    *f.on_refresh.lock().unwrap() = Some(Box::new(move || {
+        store.remove("claude-personal", "linear").unwrap();
+    }));
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 409);
+    let msg = String::from_utf8_lossy(&text(r).await).into_owned();
+    assert!(
+        msg.contains("sign it in again") && !msg.contains("RT-"),
+        "{msg}"
+    );
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    assert!(fx
+        .state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_refused_hand_over_puts_back_the_sign_in_it_would_have_replaced() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.status = Status::NeedsLogin;
+    b.store.save(&g).unwrap();
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-STALE"}))
+        .await;
+    assert_eq!(r.status(), 422);
+    assert_eq!(
+        b.store.grant("claude-personal", "linear").unwrap().unwrap(),
+        g
+    );
+}
+
+#[tokio::test]
+async fn only_a_refused_sign_in_is_replaced_by_any_machine_and_only_with_an_issuer() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    fx.sign_in(&f).await;
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.status = Status::Error;
+    b.store.save(&g).unwrap();
+    // Failing for a reason that may pass: not a machine's to replace without the permission.
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 403);
+    // No issuer recorded with the sign-in.
+    fx.allow("mini-1");
+    assert_eq!(
+        fx.adopt(&fx.machine, &f, json!({"issuer": ""}))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 200);
+}
+
+#[tokio::test]
+async fn the_permission_to_adopt_is_per_profile() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    b.store
+        .allow_adopter("mini-1", Some("claude-other"), true)
+        .unwrap();
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 403);
+    assert_eq!(
+        b.store.adopters().unwrap(),
+        vec![("mini-1".to_owned(), "claude-other".to_owned())]
+    );
+    // Revoking the machine takes every profile's away.
+    b.store.allow_adopter("mini-1", None, false).unwrap();
+    assert!(b.store.adopters().unwrap().is_empty());
 }

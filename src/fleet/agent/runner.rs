@@ -869,6 +869,7 @@ async fn adopt_pass(cfg: &AgentConfig, place: &BrokerPlace<'_>, said: &mut Vec<S
         dry_run: false,
         stores: crate::claude_code::mcp_oauth::stores,
         client: None,
+        sessions: super::adopt::claude_processes,
     })
     .await;
     let lines = super::adopt::describe(&r);

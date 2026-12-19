@@ -279,8 +279,8 @@ async fn adopt(
     )?;
     let admin = p.role == Role::Admin;
     let may_add = admin || {
-        let (store, n) = (b.store.clone(), p.name.clone());
-        tokio::task::spawn_blocking(move || store.may_adopt(&n))
+        let (store, n, pr) = (b.store.clone(), p.name.clone(), profile.clone());
+        tokio::task::spawn_blocking(move || store.may_adopt(&n, &pr))
             .await
             .map_err(|e| internal(e.into()))?
             .map_err(internal)?
@@ -289,6 +289,7 @@ async fn adopt(
         name: &p.name,
         may_add,
         may_repoint: admin,
+        may_reach_private: admin || b.machines_reach_private(),
     };
     match mcp::adopt(b, &profile, &name, &req, &who).await {
         Ok(a) => Ok(Json(McpAdoptAnswer {
@@ -304,6 +305,7 @@ async fn adopt(
                 mcp::AdoptError::Invalid(_) => StatusCode::BAD_REQUEST,
                 mcp::AdoptError::Refused(_) => StatusCode::UNPROCESSABLE_ENTITY,
                 mcp::AdoptError::Failed(_) => StatusCode::BAD_GATEWAY,
+                mcp::AdoptError::Lost(_) => StatusCode::CONFLICT,
             };
             Err(ApiError::new(status, e.to_string()))
         }

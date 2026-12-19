@@ -67,6 +67,10 @@ pooltime-plugin-slack = { path = "crates/pooltime-plugin-slack" }
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 toml_edit = "0.25.22"
 
+# Writing Claude Code's Keychain item (`agent mcp adopt`): the Security framework, never argv.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7.0", default-features = false }
+
 [dev-dependencies]
 assert_cmd = "2"
 insta = "1"

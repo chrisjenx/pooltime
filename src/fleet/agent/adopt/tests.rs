@@ -161,7 +161,7 @@ fn each_sign_in_is_found_where_it_is_configured_or_kept_with_a_reason() {
 }
 
 #[test]
-fn a_sign_in_handed_over_before_is_found_again_after_its_config_moved_to_the_broker() {
+fn a_name_moved_before_is_not_sent_again() {
     let cj = json!({"mcpServers": {"tracker": {"type": "http", "url": "https://fleet.example.com/fleet/v1/mcp/p/tracker", "headersHelper": "x"}}});
     let prev = vec![AdoptedName {
         name: "tracker".into(),
@@ -174,8 +174,12 @@ fn a_sign_in_handed_over_before_is_found_again_after_its_config_moved_to_the_bro
         "https://tracker.example.com/mcp",
         Some("r"),
     )];
-    let (c, _) = plan(&creds, &scan(&cj, &[], &prev));
-    assert_eq!(c.len(), 1);
+    let (c, notes) = plan(&creds, &scan(&cj, &[], &prev));
+    assert!(c.is_empty());
+    assert!(
+        notes[0].why.contains("moved to the broker earlier"),
+        "{notes:?}"
+    );
     assert!(is_adopted(&prev, "tracker", None) && !is_adopted(&prev, "tracker", Some("x")));
 }
 
@@ -280,6 +284,7 @@ struct Machine {
     config: PathBuf,
     cj: PathBuf,
     home: PathBuf,
+    sessions: fn(&Path, &Path) -> Vec<String>,
 }
 
 impl Machine {
@@ -329,6 +334,7 @@ impl Machine {
             config,
             cj,
             home,
+            sessions: |_, _| Vec::new(),
         }
     }
 
@@ -344,6 +350,7 @@ impl Machine {
             dry_run,
             stores: file_store,
             client: Some(reqwest::Client::new()),
+            sessions: self.sessions,
         })
         .await
     }
@@ -418,8 +425,13 @@ async fn a_name_brokered_and_working_is_switched_to_without_sending_the_sign_in(
     let r = m.pass(false).await;
     assert_eq!(r.moved, vec![("tracker".into(), "already".into())]);
     assert!(f.adopts.lock().unwrap().is_empty(), "nothing sent");
-    assert!(!m.signed_in_here());
+    // Possibly another account's sign-in: this machine's own is kept (unused), never deleted.
+    assert!(m.signed_in_here());
     assert_eq!(adopted(&m.state, "claude-personal").len(), 1);
+    assert!(describe(&r)[0].contains("kept unused"));
+    // The next pass leaves it alone.
+    let r = m.pass(false).await;
+    assert!(r.moved.is_empty() && m.signed_in_here());
     // Brokered at another URL: kept here.
     let (f2, url2) = fake_fleet().await;
     f2.list.lock().unwrap().push(json!({
@@ -440,4 +452,73 @@ async fn a_pinned_fleet_server_moves_nothing() {
     let r = m.pass(false).await;
     assert!(r.blocked.as_deref().unwrap().contains("pinned"));
     assert!(f.adopts.lock().unwrap().is_empty() && m.signed_in_here());
+}
+
+#[tokio::test]
+async fn nothing_moves_while_a_session_of_the_profile_runs() {
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = |_, _| vec!["4242 (claude)".into()];
+    let r = m.pass(false).await;
+    let why = r.blocked.unwrap();
+    assert!(why.contains("4242") && why.contains("Quit them"), "{why}");
+    assert!(f.adopts.lock().unwrap().is_empty() && m.signed_in_here());
+    // A dry run says so, and would still list what moves.
+    let r = m.pass(true).await;
+    assert!(r.blocked.is_none() && r.kept.iter().any(|n| n.label == "sessions"));
+}
+
+#[tokio::test]
+async fn a_work_profile_is_never_read() {
+    let (f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    let work = m.home.join(".claude-work");
+    let r = run(&Pass {
+        cfg: &m.cfg,
+        state_dir: &m.state,
+        profile: "claude-work",
+        config_dir: &work,
+        claude_json: &work.join(".claude.json"),
+        home: &m.home,
+        only: &[],
+        dry_run: true,
+        stores: |_, _| panic!("never read"),
+        client: Some(reqwest::Client::new()),
+        sessions: |_, _| panic!("never looked at"),
+    })
+    .await;
+    assert!(r.blocked.unwrap().contains("never read"));
+    assert!(f.adopts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn claude_processes_are_matched_to_their_profile() {
+    let home = Path::new("/home/user");
+    let personal = home.join(".claude-personal");
+    let hash = &crate::fleet::sync::sha256_hex(b"/home/user/.claude-personal")[..8];
+    let host = format!("claude bg-pty-host --bg-pty-host /tmp/cc-daemon-501/{hash}/spare/x.sock 200 50 -- /opt/claude");
+    assert!(process_of_profile(&host, &personal, home));
+    assert!(!process_of_profile(
+        &host,
+        &home.join(".claude-other"),
+        home
+    ));
+    let daemon = "/home/user/.local/bin/claude daemon run --json-path /home/user/.claude-personal/daemon.json";
+    assert!(process_of_profile(daemon, &personal, home));
+    assert!(!process_of_profile(daemon, &home.join(".claude"), home));
+    let session = "/opt/claude/versions/2.1.0 --resume x TERM=xterm CLAUDE_CONFIG_DIR=/home/user/.claude-personal/";
+    assert!(process_of_profile(session, &personal, home));
+    let plain = "claude TERM=xterm";
+    assert!(process_of_profile(plain, &home.join(".claude"), home));
+    assert!(!process_of_profile(plain, &personal, home));
+    assert!(!process_of_profile(
+        "claude attach 6f9d CLAUDE_CONFIG_DIR=/home/user/.claude-personal",
+        &personal,
+        home
+    ));
+    assert!(!process_of_profile(
+        "vim notes CLAUDE_CONFIG_DIR=/home/user/.claude-personal",
+        &personal,
+        home
+    ));
 }
