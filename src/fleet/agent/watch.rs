@@ -54,9 +54,65 @@ fn relevant(jobs: &Path, path: &Path) -> bool {
     }
 }
 
+/// Watch a profile's `<config>/sessions` (peers on) and call `wake` when a session's
+/// `<pid>.json` changes (a rename or status change a peer report shows). `None` while the
+/// folder doesn't exist yet or can't be watched.
+pub fn start_sessions(sessions: &Path, wake: Arc<Notify>) -> Option<RecommendedWatcher> {
+    if !sessions.is_dir() {
+        return None;
+    }
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_ok_and(|e| e.paths.iter().any(|p| session_entry(p))) {
+            wake.notify_one();
+        }
+    })
+    .map_err(|e| tracing::warn!("can't watch the session entries: {e}"))
+    .ok()?;
+    watcher
+        .watch(sessions, RecursiveMode::NonRecursive)
+        .map_err(|e| tracing::warn!("can't watch {}: {e}", sessions.display()))
+        .ok()?;
+    Some(watcher)
+}
+
+/// `<pid>.json` (not its key file or a temporary file).
+fn session_entry(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".json"))
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_session_entries_count() {
+        assert!(session_entry(Path::new("/c/sessions/4242.json")));
+        for p in [
+            "/c/sessions/4242.abc.key",
+            "/c/sessions/4242.json.tmp",
+            "/c/sessions/x.json",
+            "/c/sessions/.json",
+        ] {
+            assert!(!session_entry(Path::new(p)), "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_entry_change_wakes_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let wake = Arc::new(Notify::new());
+        let _w = start_sessions(&sessions, wake.clone()).expect("watching");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::fs::write(sessions.join("4242.json"), "{}").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+            .await
+            .expect("woken by the change");
+    }
 
     #[test]
     fn only_report_changes_count() {

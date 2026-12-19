@@ -65,6 +65,24 @@ pub struct ProfileSet {
     /// Other ids of resumed sessions seen lately (id → the reported one, when), so a view that
     /// keeps naming one doesn't scan the job files every time.
     aliases: Mutex<HashMap<String, (String, Instant)>>,
+    /// Pids never listed (the peer stand-ins), see [`ProfileSet::hide_pids`].
+    hidden: HiddenPids,
+}
+
+/// Where [`ProfileSet::list`] gets the pids it leaves out.
+type PidSource = Arc<dyn Fn() -> HashSet<u32> + Send + Sync>;
+
+#[derive(Default)]
+struct HiddenPids(std::sync::OnceLock<PidSource>);
+
+impl std::fmt::Debug for HiddenPids {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "HiddenPids(set)"
+        } else {
+            "HiddenPids(none)"
+        })
+    }
 }
 
 /// The route table of one listing, kept whole: a listing that started earlier but finishes
@@ -136,7 +154,15 @@ impl ProfileSet {
             recorded: Mutex::default(),
             last_good: Mutex::default(),
             aliases: Mutex::default(),
+            hidden: HiddenPids::default(),
         })
+    }
+
+    /// Leave rows whose process is one of `source()`'s pids out of every listing from now on
+    /// (the peer stand-ins: Claude Code doesn't list them today, this keeps it so). Set once;
+    /// later calls are ignored.
+    pub fn hide_pids(&self, source: PidSource) {
+        let _ = self.hidden.0.set(source);
     }
 
     /// Every profile's sessions, each tagged with its profile (id, label and attach command).
@@ -179,6 +205,12 @@ impl ProfileSet {
                         rows.extend(last.get(&p.id).map(|(_, l)| l.clone()).unwrap_or_default());
                     }
                 }
+            }
+        }
+        if let Some(source) = self.hidden.0.get() {
+            let hidden = source();
+            if !hidden.is_empty() {
+                rows.retain(|s| !s.pid.is_some_and(|p| hidden.contains(&p)));
             }
         }
         let mut seen: HashMap<String, String> = HashMap::new();
@@ -1128,6 +1160,28 @@ mod tests {
         assert!(f.calls()[before..]
             .iter()
             .all(|c| c.dir == f.dir(0).to_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn profile_list_drops_standin_pids() {
+        let f = FakeProfiles::new(&[".claude-a"]);
+        let rows = serde_json::json!([
+            {"id": "aaaa1111", "sessionId": SA, "name": "real", "cwd": "/r", "kind": "background",
+             "state": "working", "pid": 4001},
+            {"id": "bbbb2222", "sessionId": SB, "name": "stand-in", "cwd": "/r",
+             "kind": "background", "state": "working", "pid": 4002},
+        ]);
+        std::fs::write(f.dir(0).join("agents.json"), rows.to_string()).unwrap();
+        let set = f.set();
+        assert_eq!(set.list().await.sessions.len(), 2);
+        set.hide_pids(Arc::new(|| HashSet::from([4002])));
+        let l = set.list().await;
+        let ids: Vec<&str> = l.sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, [SA]);
+        assert!(
+            set.route(SB).await.is_err(),
+            "a stand-in is never routed to"
+        );
     }
 
     #[test]

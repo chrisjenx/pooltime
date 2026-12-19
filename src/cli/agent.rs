@@ -130,12 +130,28 @@ pub enum AgentCmd {
         /// (`off`): see `pooltime agent doctor` for where it stands.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         auto_update: Option<bool>,
+        /// List the sessions on the other machines as local peers here, so `SendMessage`
+        /// reaches them (`on`, the default; macOS only), or not (`off`). See `[peers]` in
+        /// docs/fleet.md.
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        peers: Option<bool>,
     },
     /// MCP servers the fleet server signs in to once for every machine (`pooltime server mcp`):
     /// sign one in again from here, list them, or choose whether this machine uses them
     /// (by default every machine but a `light` one, the laptop that signs in itself).
     #[command(subcommand)]
     Mcp(AgentMcpCmd),
+    /// The stand-in process of one remote Claude Code session (spawned by the agent, which
+    /// speaks JSON lines to it on stdin/stdout; see `fleet::peers::standin`).
+    #[command(hide = true)]
+    Peer {
+        /// The profile's `sessions/` folder to publish the peer entry in.
+        #[arg(long)]
+        sessions_dir: PathBuf,
+        /// Where to bind the peer's socket.
+        #[arg(long)]
+        sock_dir: PathBuf,
+    },
     /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
     /// to start in a folder whose trust prompt nobody accepted.
     Trust {
@@ -654,6 +670,10 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
         agent::mcp::apply_pool(&place, None, None)?;
         had.push(crate::claude_code::mcp::MCP_SERVER_NAME.to_owned());
     }
+    if agent::mcp::load_fleet(dir, &p.id).written.is_some() {
+        agent::mcp::apply_fleet(&place, None)?;
+        had.push(agent::mcp::FLEET_MCP_NAME.to_owned());
+    }
     if !had.is_empty() {
         println!("brokered MCP servers given back: {}", had.join(", "));
     }
@@ -965,6 +985,37 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
 }
 
 pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
+    // The stand-in loads no config: it only speaks to the agent that spawned it.
+    if let AgentCmd::Peer {
+        sessions_dir,
+        sock_dir,
+    } = cmd
+    {
+        // Everything this process creates (the socket included) is private from the first
+        // instant, with no window before a chmod. Process-wide, so only here, never in `run`.
+        // SAFETY: umask only sets the file-creation mask.
+        unsafe {
+            libc::umask(0o177);
+        }
+        let code = match crate::fleet::peers::standin::run(
+            &sessions_dir,
+            &sock_dir,
+            tokio::io::BufReader::new(tokio::io::stdin()),
+            tokio::io::stdout(),
+        )
+        .await
+        {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("peer: {e:#}");
+                1
+            }
+        };
+        // `run` has already removed its files. Exit here rather than return: a stdin read still
+        // pending in a runtime thread can't be cancelled and would hang the runtime's shutdown
+        // (a SIGTERM with the agent still holding our stdin open).
+        std::process::exit(code);
+    }
     let dir = paths.fleet_dir();
     match cmd {
         AgentCmd::Join { code, code_file } => {
@@ -1160,10 +1211,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             capacity,
             trust,
             auto_update,
+            peers,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
             if let Some(on) = auto_update {
                 cfg.auto_update = on;
+            }
+            if let Some(on) = peers {
+                cfg.peers.enabled = on;
             }
             let new_repos: Vec<String> = repos.iter().map(|(n, _)| n.clone()).collect();
             let placing = role.is_some() || location.is_some() || capacity.is_some();
@@ -1248,6 +1303,16 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     }
                 );
             }
+            if let Some(on) = peers {
+                println!(
+                    "{}",
+                    if on {
+                        "peers on: other machines' sessions are listed here as peers (restart the agent to apply)"
+                    } else {
+                        "peers off: no stand-ins for other machines' sessions (restart the agent to apply)"
+                    }
+                );
+            }
             if !new_repos.is_empty() {
                 let home = crate::config::home_dir().unwrap_or_default();
                 let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
@@ -1267,6 +1332,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
+        AgentCmd::Peer { .. } => unreachable!("answered above"),
         AgentCmd::Mcp(cmd) => agent_mcp(&dir, cmd).await,
         AgentCmd::Trust { repos, all } => {
             let cfg = AgentConfig::load(&dir)?;

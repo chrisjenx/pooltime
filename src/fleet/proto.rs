@@ -55,6 +55,14 @@ pub mod capability {
     /// Clones a GitHub project it has no copy of before starting a session in it
     /// ([`super::Command::Dispatch`]'s `clone`).
     pub const CLONE: &str = "clone";
+    /// Exports its live sessions as peers ([`super::MachineReport::peers`]) and shows other
+    /// machines' as stand-ins ([`super::Command::Peers`]); also relays messages to them
+    /// ([`super::Command::PeerDeliver`]).
+    pub const PEERS: &str = "peers";
+    /// Accepts [`super::Command::PeerDeliver`] for its own sessions.
+    pub const PEERS_INBOUND: &str = "peers_inbound";
+    /// Starts sessions on request of a peer on another machine.
+    pub const PEERS_STARTS: &str = "peers_starts";
     /// Opens `claude attach` for a session in a PTY and relays it to a view through the server
     /// ([`super::Command::OpenAttach`]).
     pub const ATTACH: &str = "attach";
@@ -514,6 +522,11 @@ pub struct SessionInfo {
     /// The machine this session was moved here from, once the move finished.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<String>,
+    /// Who sent the session's newest prompt: `peer` (a message from another machine's session)
+    /// or `human`. The push watcher latches it when a turn starts, so a message landing mid-turn
+    /// does not change who started it. `None` from older agents, and when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_origin: Option<String>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -557,6 +570,7 @@ impl Default for SessionInfo {
             ports: Vec::new(),
             moving: None,
             moved_from: None,
+            turn_origin: None,
             pid: None,
             extra: serde_json::Map::new(),
         }
@@ -604,6 +618,39 @@ pub struct MachineReport {
     /// Where each move this machine takes part in has got to (agents with [`capability::MOVE`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<MoveProgress>,
+    /// Live sessions this machine exports as peers (agents with [`capability::PEERS`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerEntry>,
+    /// Revision of `peers`, so a server tells an unchanged list from a new one. `None` from
+    /// older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peers_rev: Option<String>,
+}
+
+/// One live session a machine exports as a peer (its socket path never leaves the machine).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerEntry {
+    /// The Claude Code profile the session belongs to.
+    pub profile: String,
+    pub session_id: String,
+    pub job_id: String,
+    pub name: String,
+    pub status: String,
+    pub kind: String,
+    pub cwd: String,
+    /// Unix milliseconds.
+    pub started_at: Option<u64>,
+}
+
+/// A peer on another machine, as the server sends it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemotePeer {
+    /// The machine the session runs on.
+    pub machine: String,
+    #[serde(flatten)]
+    pub entry: PeerEntry,
 }
 
 /// One Claude Code profile (settings dir) an agent serves.
@@ -957,6 +1004,10 @@ pub struct McpBrokerList {
 
 /// Where the fleet server proxies the pool's MCP for machines (machine tokens only).
 pub const POOL_MCP_PATH: &str = "/fleet/v1/pool-mcp";
+
+/// Where the fleet server's own MCP (`fleet_start`, `fleet_machines`) is, followed by the
+/// Claude Code profile id (machine tokens only).
+pub const FLEET_MCP_PREFIX: &str = "/fleet/v1/fleet-mcp/";
 
 /// `POST /fleet/v1/mcp-broker/{profile}/{name}/login`: start a sign-in. The client secret (for
 /// a server without dynamic registration) is a credential: never logged.
@@ -1640,6 +1691,24 @@ pub enum Command {
     MoveAbort {
         move_id: String,
     },
+    /// The peers on the other machines, replacing the agent's stand-ins; `rev` identifies the
+    /// list.
+    Peers {
+        rev: String,
+        peers: Vec<RemotePeer>,
+    },
+    /// A message from a session on another machine, for one of this machine's sessions:
+    /// `line` is the message as one line for its channel. `hop` counts the machines it has
+    /// crossed.
+    PeerDeliver {
+        profile: String,
+        to_session: String,
+        from_machine: String,
+        from_session: String,
+        from_name: String,
+        hop: u32,
+        line: String,
+    },
     #[serde(other)]
     Unsupported,
 }
@@ -1685,6 +1754,7 @@ impl Command {
             | Command::MoveGo { .. }
             | Command::MoveFinish { .. }
             | Command::MoveAbort { .. } => Some(capability::MOVE),
+            Command::Peers { .. } | Command::PeerDeliver { .. } => Some(capability::PEERS),
             Command::Unsupported => None,
         }
     }
@@ -2214,6 +2284,8 @@ mod tests {
         let report = MachineReport {
             update: None,
             moves: vec![],
+            peers: Vec::new(),
+            peers_rev: None,
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),
@@ -2901,5 +2973,90 @@ mod tests {
         for bad in ["", "a b", "a/b", "../x", &"a".repeat(65)] {
             assert!(!valid_client_ref(bad), "{bad:?}");
         }
+    }
+
+    fn peer_entry() -> PeerEntry {
+        PeerEntry {
+            profile: "default".into(),
+            session_id: "sess-1".into(),
+            job_id: "job-1".into(),
+            name: "api".into(),
+            status: "busy".into(),
+            kind: "interactive".into(),
+            cwd: "/Users/me/proj".into(),
+            started_at: Some(1_700_000_000_000),
+        }
+    }
+
+    #[test]
+    fn peer_commands_round_trip() {
+        let peers = Command::Peers {
+            rev: "r1".into(),
+            peers: vec![RemotePeer {
+                machine: "mini-1".into(),
+                entry: peer_entry(),
+            }],
+        };
+        let deliver = Command::PeerDeliver {
+            profile: "default".into(),
+            to_session: "sess-2".into(),
+            from_machine: "laptop".into(),
+            from_session: "sess-1".into(),
+            from_name: "api".into(),
+            hop: 1,
+            line: "{\"type\":\"user\"}".into(),
+        };
+        for cmd in [peers, deliver] {
+            let v = serde_json::to_value(&cmd).unwrap();
+            assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        }
+    }
+
+    #[test]
+    fn peer_commands_need_the_peers_capability() {
+        let peers = Command::Peers {
+            rev: String::new(),
+            peers: Vec::new(),
+        };
+        let deliver = Command::PeerDeliver {
+            profile: String::new(),
+            to_session: String::new(),
+            from_machine: String::new(),
+            from_session: String::new(),
+            from_name: String::new(),
+            hop: 0,
+            line: String::new(),
+        };
+        assert_eq!(peers.capability(), Some(capability::PEERS));
+        assert_eq!(deliver.capability(), Some(capability::PEERS));
+    }
+
+    #[test]
+    fn older_report_without_peers_parses() {
+        let r: MachineReport = serde_json::from_value(json!({"machine": "mini-1"})).unwrap();
+        assert!(r.peers.is_empty());
+        assert_eq!(r.peers_rev, None);
+        // Left out when empty, so an older server sees no new fields.
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("peers").is_none() && v.get("peers_rev").is_none());
+        let s: SessionInfo = serde_json::from_value(json!({"session_id": "s"})).unwrap();
+        assert_eq!(s.turn_origin, None);
+        assert!(serde_json::to_value(&s)
+            .unwrap()
+            .get("turn_origin")
+            .is_none());
+    }
+
+    #[test]
+    fn remote_peer_flattens_entry() {
+        let p = RemotePeer {
+            machine: "mini-1".into(),
+            entry: peer_entry(),
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["machine"], "mini-1");
+        assert_eq!(v["session_id"], "sess-1");
+        assert!(v.get("entry").is_none());
+        assert_eq!(serde_json::from_value::<RemotePeer>(v).unwrap(), p);
     }
 }

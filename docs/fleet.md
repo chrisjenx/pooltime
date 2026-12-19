@@ -2748,6 +2748,152 @@ picked at each server start, so an id from before a server restart is never reus
 agent or server leaves the new session out of a start's answer; the view then waits for the
 machine's report as before.
 
+## Sessions talking across machines
+
+A Claude Code session on one fleet machine can see the sessions on the other machines and message
+them, through Claude Code's own tools. Claude doesn't need to know the fleet exists. A session on
+`mini-a` shows up in `laptop`'s `ListAgents` and takes `SendMessage` like a local one. Sessions can
+also start new fleet sessions with the `fleet_start` tool. It is on by default and macOS only.
+
+### What appears
+
+- **Stand-ins.** For every session on another machine, the agent publishes a stand-in in the
+  profile's `sessions/` folder: a small helper process with its own peer entry and socket. Claude
+  Code lists it as a peer, with the remote session's status, and `SendMessage` and `@"Name"` reach
+  it. A stand-in follows the remote session: a rename, a status change, a restart on the other
+  side (a restarting session keeps its stand-in for 15 seconds) and its machine going offline
+  all show up. At most 64 stand-ins per profile.
+- **Names.** A stand-in is called `<name> (<machine>)`, for example `refactor helper (mini-a)`. A
+  session without a name shows the first 8 characters of its session id instead. Its
+  folder is the remote session's folder, as the remote machine reports it (it need not exist
+  here).
+- **Same profile only.** A stand-in lives only in the same Claude Code profile as the session it
+  stands for, and only on machines that serve that profile. Sessions never cross profiles
+  (personal and work stay apart).
+- **No stand-ins of stand-ins.** A machine never exports a stand-in, so sessions don't echo from
+  machine to machine. A message crosses the fleet at most once: the server hands it to the
+  target's machine, which only ever delivers it to a real local session, never on.
+- **Running sessions only.** A stopped background session is removed by Claude Code from its
+  peer list, and a message to it can't be delivered: stopped sessions can't be reached, and
+  there is no wake of a stopped session. A session that is restarting gets 20 seconds to come
+  back before the sender is told it isn't running.
+- **Not shown elsewhere.** `claude agents` doesn't list stand-ins, and neither do `pooltime
+  view`, the phone app or the assistant: they show real sessions only.
+
+### Messages
+
+A message is one line that Claude Code writes to the stand-in's socket. The agent posts it to the
+server (`POST /fleet/v1/peers/send`, machine tokens only). The server checks it and passes it to
+the agent on the target's machine, which rewrites the sender to the sender's own stand-in there
+and writes it to the real session. The session wakes as for a local message, and its reply comes
+back the same way, through the stand-in of the sender.
+
+The server refuses a message in these cases:
+
+- it is for a session on the sender's own machine;
+- one of the two machines doesn't serve the profile, or the target machine has
+  `[peers] inbound = false`;
+- the server hasn't seen the target, or the sending session, in its machine's report in the last
+  30 seconds;
+- the line is over 1 MiB (the route's body limit is 2 MiB) or isn't one JSON line with
+  `msgV: 1`.
+
+A machine may send 30 messages in a burst, then 2 a second (429 with `Retry-After`). The server
+waits up to 75 seconds for the target machine's answer; a timeout says the message may still
+arrive, so don't resend. When a message isn't delivered, the sender gets a short automatic notice
+from the stand-in, at most one per sending and target session every 5 minutes. The notice says
+not to reply, so a failure can't ping-pong.
+
+A message from another machine is not owner activity: it doesn't count towards the assistant's
+`owner_quiet`, and nothing about it reaches the assistant or the phone. The only change to
+pushes is that a turn which a peer message started doesn't push "finished", since two chatting
+sessions would buzz the phone on every exchange. "Needs input" still pushes.
+
+### Settings (`[peers]`)
+
+In `agent.toml`:
+
+```toml
+[peers]
+enabled = true            # default; macOS only
+# profiles = ["claude-personal"]   # default: every profile this machine serves
+accept_starts = true      # others may start sessions here through fleet_start
+inbound = true            # sessions on other machines may message sessions here
+```
+
+- `pooltime agent set --peers on|off` turns the whole feature on or off (`enabled`); restart the
+  agent to apply it. It is off on anything but macOS, whatever the file says.
+- A profile is peered only if its Claude Code is at least 2.1.353 and every live session in it
+  speaks peer protocol 1 with its socket under a `cc-socks` folder (a profile with no live
+  session passes). Otherwise the profile is skipped, and `pooltime agent doctor` says why. Until
+  the agent first runs this check, no profile is peered.
+- `inbound = false` stops other machines' sessions from messaging sessions here and the agent
+  takes its `crossSessionInbound` value back (below). This machine's own sessions can still
+  message out.
+- `accept_starts = false` opts the machine out of `fleet_start` (see below). It takes effect only
+  while peers are on and a profile here passes the version check above; otherwise the machine
+  takes no starts either way.
+
+### Messages across permission modes: `crossSessionInbound`
+
+Claude Code holds a cross-session message whose sender runs in a different permission mode than the
+receiver, until its owner accepts it. Sessions on the minis and the laptop often differ, so while
+peers are on and `inbound` is true, the agent writes `"crossSessionInbound": "accept"` into the
+default profile's `settings.json`, only when the key isn't there. It records that it wrote the key,
+removes it when peers are turned off, and never overwrites a value you set: a different value stays
+as it is and `agent doctor` says so. The key is this machine's own for config sync. Other profiles
+are not written: in them, messages across modes are held for review, as Claude Code does for local
+sessions. This setting means a session on any fleet machine can wake sessions here in any mode,
+including ones that run without prompts. See the trust note below.
+
+### Starting sessions: `fleet_start` and `fleet_machines`
+
+The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
+`.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
+machine token through the same `headersHelper` as the other fleet entries. It has two tools:
+
+- `fleet_machines`: the online machines that serve the profile, with role, load and whether each
+  accepts `fleet_start`.
+- `fleet_start`: starts a session. `project` and `prompt` are required; `name`, `machine` and
+  `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's `git remote`, or a
+  repo name the fleet knows. Without `machine`, the server places it as for the view's new
+  sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
+  placed the same way among the machines at that location. The session starts in the same
+  profile, shows in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that
+  asked), and pushes like any other session.
+
+The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
+for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
+yours (as for the pool's entry).
+
+### Peers: trust and limits
+
+- **A grant.** `fleet_start` is the one place where a session, not you, starts work. Any fleet
+  machine that serves a profile can start sessions in that profile on every machine that has
+  `accept_starts` on, and that is the default. The prompt becomes a real session there, under that
+  machine's own Claude Code settings. Machines you don't want to take starts set
+  `[peers] accept_starts = false` (`pooltime agent doctor` shows the state). The server also
+  refuses `fleet_start` for a profile the calling machine doesn't serve. Likewise any machine can
+  message sessions on every machine with `inbound` on, in the profiles both serve; set
+  `inbound = false` where that is not wanted.
+- **Starts are bounded**, because sessions can start sessions that start sessions: each machine may
+  start 3 sessions a minute and 20 an hour (the tool answers with a message Claude can read), and
+  at most 8 sessions started through `fleet_start` may run in the fleet at once. A start counts
+  from its request, stays counted for 2 minutes whatever its state, and then only while the session
+  is working or blocked. A session that finished its turn and is waiting no longer counts toward
+  the 8; neither does a stopped one. A start whose request got lost frees its slot after 6 minutes.
+- **Limits.** One line is at most 1 MiB; at most 16 connections to a stand-in at once; the server
+  remembers sessions it saw for 30 seconds; a message id is delivered once (the last 1024 ids in
+  10 minutes).
+- **macOS only.** Elsewhere the feature stays off.
+- **Claude Code internals.** The entries follow Claude Code 2.1.353 (see
+  [the spike notes](spikes.md#fleet-peers-claude-code-21353-2026-12-18-to-20)). An older Claude
+  Code, or a different peer protocol, turns the profile off, with the reason in `agent doctor`.
+
+`pooltime agent doctor` has a peers section: for each served profile whether it passes the
+version gate or why not, how many stand-ins run, whether messages in and starts are on, the
+state of `crossSessionInbound` and the last relay error.
+
 ## Security model
 
 - **TLS with a pinned certificate.** The server speaks only HTTPS, with a self-signed certificate.
@@ -2813,6 +2959,9 @@ machine's report as before.
   every machine, nor make the broker reach a private address; the sign-in travels once, over
   that machine's authenticated channel, and the machine stops using its copy. See
   [the MCP broker](#one-sign-in-for-every-machine-the-mcp-broker).
+- **Sessions talking across machines.** Any machine token can message sessions on other machines
+  and, with `fleet_start`, start sessions there; a machine opts out with `[peers] inbound = false`
+  and `accept_starts = false`. See [Peers: trust and limits](#peers-trust-and-limits).
 
 ### What leaves a machine
 

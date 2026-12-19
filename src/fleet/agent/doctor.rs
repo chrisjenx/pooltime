@@ -135,6 +135,35 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     if let Some(c) = check_profile(&id, fleet_profiles.as_deref().unwrap_or(&[])) {
         lines.push(c);
     }
+    let state = super::runner::state_dir(cfg);
+    let profiles: Vec<(String, PathBuf)> = dirs
+        .iter()
+        .map(|d| (Profile::from_dir(d, &home).id, d.clone()))
+        .collect();
+    let (cfg2, version) = (cfg.clone(), cc_version.clone());
+    if let Ok(peers) = tokio::task::spawn_blocking(move || {
+        let standins = super::peers::running_standins(&state.join("peers.json"));
+        check_peers(
+            &cfg2,
+            std::env::consts::OS,
+            &profiles,
+            version.as_deref(),
+            standins.len(),
+            super::runner::last_relay_error(&state.join(super::runner::RELAY_ERROR_FILE)),
+        )
+    })
+    .await
+    {
+        lines.extend(peers);
+    }
+    if super::peer_settings::wanted(&cfg.peers, &id, std::env::consts::OS) {
+        let settings = default_dir.join("settings.json");
+        if let Ok(line) =
+            tokio::task::spawn_blocking(move || super::peer_settings::describe(&settings)).await
+        {
+            lines.push(Check::ok(format!("peers: {line}")));
+        }
+    }
     Report { lines }
 }
 
@@ -470,6 +499,54 @@ pub fn check_profile(id: &str, fleet: &[String]) -> Option<Check> {
     })
 }
 
+/// The `[peers]` section: off and why, or each peered profile's version gate (`profiles`: id and
+/// settings dir; `cc_version` this machine's Claude Code), how many stand-ins run and the last
+/// relay error.
+pub fn check_peers(
+    cfg: &AgentConfig,
+    os: &str,
+    profiles: &[(String, PathBuf)],
+    cc_version: Option<&str>,
+    standins: usize,
+    last_error: Option<String>,
+) -> Vec<Check> {
+    let p = &cfg.peers;
+    if !p.enabled {
+        return vec![Check::ok("peers: off")];
+    }
+    if os != "macos" {
+        return vec![Check::ok("peers: off (macOS only)")];
+    }
+    // Stand-in entries carry the marker: the reader leaves them out.
+    let skip: std::collections::HashSet<u32> = Default::default();
+    let mut lines: Vec<Check> = profiles
+        .iter()
+        .filter(|(id, _)| p.wants_profile(id))
+        .map(|(id, dir)| {
+            let live = super::peers::gate_entries(&dir.join("sessions"), &skip);
+            match super::peers::peers_gate(cc_version, &live) {
+                Ok(()) => Check::ok(format!("peers in {id}: on")),
+                Err(why) => Check::warn(format!("peers in {id}: off: {why}")),
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return vec![Check::warn(
+            "peers: no served profile is listed in [peers] profiles",
+        )];
+    }
+    let onoff = |b: bool| if b { "on" } else { "off" };
+    lines.push(Check::ok(format!(
+        "peers: {standins} stand-ins running; messages in {}, starts {}",
+        onoff(p.inbound),
+        onoff(p.accept_starts)
+    )));
+    if let Some(e) = last_error {
+        lines.push(Check::warn(format!("peers: last relay error: {e}")));
+    }
+    lines
+}
+
 /// The agent's service (installed, running) and how many `pooltime agent run` processes there
 /// are: checks on this machine only, no network.
 pub fn local_checks(paths: &crate::config::Paths) -> Vec<Check> {
@@ -682,6 +759,88 @@ mod tests {
         let w = check_profile("claude-fleet", &fleet).unwrap();
         assert_eq!(w.mark, Mark::Warn);
         assert!(w.text.contains("claude-personal, default"), "{w}");
+    }
+
+    #[test]
+    fn doctor_shows_the_peers_gate_standins_and_last_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        let profiles = vec![
+            ("claude-a".to_string(), dir.path().join("a")),
+            ("claude-b".to_string(), dir.path().join("b")),
+        ];
+        let text = |c: &[Check]| {
+            c.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let on = check_peers(
+            &cfg,
+            "macos",
+            &profiles,
+            Some("2.1.353"),
+            2,
+            Some("timed out (5 s ago)".into()),
+        );
+        let t = text(&on);
+        assert!(t.contains("✓ peers in claude-a: on"), "{t}");
+        assert!(t.contains("✓ peers in claude-b: on"), "{t}");
+        assert!(t.contains("2 stand-ins"), "{t}");
+        assert!(
+            t.contains("! peers: last relay error: timed out (5 s ago)"),
+            "{t}"
+        );
+
+        let old = text(&check_peers(
+            &cfg,
+            "macos",
+            &profiles,
+            Some("2.1.352"),
+            0,
+            None,
+        ));
+        assert!(
+            old.contains("! peers in claude-a: off: Claude Code 2.1.352 is older than 2.1.353"),
+            "{old}"
+        );
+        assert!(!old.contains("relay error"), "{old}");
+
+        cfg.peers.profiles = vec!["claude-b".into()];
+        let one = text(&check_peers(
+            &cfg,
+            "macos",
+            &profiles,
+            Some("2.1.353"),
+            0,
+            None,
+        ));
+        assert!(
+            !one.contains("claude-a") && one.contains("claude-b: on"),
+            "{one}"
+        );
+
+        assert!(text(&check_peers(
+            &cfg,
+            "linux",
+            &profiles,
+            Some("2.1.353"),
+            0,
+            None
+        ))
+        .contains("macOS only"));
+        cfg.peers.enabled = false;
+        assert_eq!(
+            text(&check_peers(
+                &cfg,
+                "macos",
+                &profiles,
+                Some("2.1.353"),
+                0,
+                None
+            )),
+            "✓ peers: off"
+        );
     }
 
     #[test]

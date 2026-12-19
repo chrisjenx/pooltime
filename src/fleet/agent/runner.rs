@@ -204,6 +204,206 @@ impl Link {
     }
 }
 
+/// How often the peer manager re-applies its last snapshot (removal graces, respawns).
+const PEERS_TICK: Duration = Duration::from_secs(2);
+/// A relayed message's limit: the server waits up to 75 s for the target machine.
+const RELAY_TIMEOUT: Duration = Duration::from_secs(80);
+/// Inbound lines being relayed at once (each in its own task).
+static RELAYS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+/// The last relay failure, for `agent doctor`: `<fleet dir>/peers-error.json`.
+pub(crate) const RELAY_ERROR_FILE: &str = "peers-error.json";
+
+/// The peer manager, when peers are on here: `[peers] enabled`, macOS (`os`) and at least one
+/// served profile the `[peers] profiles` filter keeps. Each profile's version gate runs with
+/// every report ([`peers_part`]).
+pub(crate) fn peer_manager(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    os: &str,
+    spawner: Arc<dyn super::peers::Spawner>,
+    state_file: PathBuf,
+) -> Option<Arc<super::peers::PeerManager>> {
+    if !cfg.peers.enabled || os != "macos" {
+        return None;
+    }
+    let peered: Vec<super::peers::PeerProfile> = profiles
+        .all()
+        .iter()
+        .filter(|p| cfg.peers.wants_profile(&p.id))
+        .map(|p| super::peers::PeerProfile {
+            id: p.id.clone(),
+            sessions_dir: p.dir.join("sessions"),
+        })
+        .collect();
+    if peered.is_empty() {
+        tracing::info!("peers: no served profile is peered");
+        return None;
+    }
+    Some(Arc::new(super::peers::PeerManager::new(
+        peered, spawner, state_file,
+    )))
+}
+
+/// The report's peers part: runs the version gate for every peered profile (with its Claude
+/// Code version from `versions`), then exports the live sessions. None when no profile passes.
+/// Both run `ps`, so off the async threads.
+pub(crate) async fn peers_part(
+    m: &Arc<super::peers::PeerManager>,
+    versions: &HashMap<String, Option<String>>,
+) -> Option<report::Peers> {
+    let (m2, versions) = (m.clone(), versions.clone());
+    let exported = tokio::task::spawn_blocking(move || m2.gate_and_export(&versions))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("peers: export failed: {e}");
+            None
+        })?;
+    Some(report::Peers {
+        entries: exported,
+        rev: m.applied_rev(),
+    })
+}
+
+/// Posts the lines local sessions send to stand-ins to `/fleet/v1/peers/send`.
+pub(crate) struct HttpRelay {
+    link: Link,
+    /// [`RELAY_ERROR_FILE`].
+    error_file: PathBuf,
+}
+
+impl HttpRelay {
+    pub(crate) fn new(link: Link, error_file: PathBuf) -> HttpRelay {
+        HttpRelay { link, error_file }
+    }
+
+    async fn post(&self, req: &super::peers::SendRequest) -> Result<(), super::peers::RelayError> {
+        use super::peers::RelayError;
+        let body = serde_json::to_vec(req).map_err(|e| RelayError::Refused(e.to_string()))?;
+        let resp = self
+            .link
+            .request(reqwest::Method::POST, "/fleet/v1/peers/send")
+            .timeout(RELAY_TIMEOUT)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    RelayError::Timeout
+                } else {
+                    RelayError::Unreachable(e.without_url().to_string())
+                }
+            })?;
+        let status = resp.status().as_u16();
+        if status == 200 {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let why = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| text.trim().to_owned());
+        Err(match status {
+            409 if why.contains("unknown sender") => RelayError::UnknownSender,
+            504 => RelayError::Timeout,
+            _ if why.is_empty() => RelayError::Refused(format!("the server answered {status}")),
+            _ => RelayError::Refused(why),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl super::peers::Relay for HttpRelay {
+    async fn send(&self, req: super::peers::SendRequest) -> Result<(), super::peers::RelayError> {
+        let r = self.post(&req).await;
+        if let Err(e) = &r {
+            let record =
+                serde_json::json!({"at_ms": crate::util::now_ms(), "error": e.to_string()});
+            if let Err(e) = crate::fsutil::atomic_write_relaxed(
+                &self.error_file,
+                record.to_string().as_bytes(),
+                0o600,
+            ) {
+                tracing::debug!("peers: could not record the relay error: {e:#}");
+            }
+        }
+        r
+    }
+}
+
+/// The last relay failure recorded in `file` ([`RELAY_ERROR_FILE`]), with its age.
+pub(crate) fn last_relay_error(file: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let error = v.get("error")?.as_str()?;
+    let ago = v
+        .get("at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .map(|at| crate::util::now_ms().saturating_sub(at) / 1000);
+    Some(match ago {
+        Some(s) => format!("{error} ({s} s ago)"),
+        None => error.to_owned(),
+    })
+}
+
+/// Drives the stand-ins: re-applies the snapshot every [`PEERS_TICK`] and relays each line a
+/// stand-in takes in, each in its own task (a relay can take minutes). Never returns.
+async fn peers_loop(m: Arc<super::peers::PeerManager>, relay: Arc<HttpRelay>) {
+    let ticks = async {
+        loop {
+            tokio::time::sleep(PEERS_TICK).await;
+            m.tick(tokio::time::Instant::now()).await;
+        }
+    };
+    let events = async {
+        while let Some((key, ev)) = m.next_event().await {
+            let crate::fleet::peers::standin::FromChild::Inbound { line } = ev else {
+                continue;
+            };
+            let (m, relay) = (m.clone(), relay.clone());
+            tokio::spawn(async move {
+                let _turn = RELAYS.acquire().await;
+                let outcome = m.on_inbound(&key, &line, relay.as_ref()).await;
+                tracing::debug!(
+                    "peers: inbound line for a session on {}: {outcome:?}",
+                    key.1
+                );
+            });
+        }
+        // The manager lives as long as the agent: its event queue never closes.
+        std::future::pending::<()>().await;
+    };
+    tokio::join!(ticks, events);
+}
+
+/// A `Peers` or `PeerDeliver` command: never through the ledger, never an owner action.
+async fn peer_command(
+    cfg: &AgentConfig,
+    peers: Option<&Arc<super::peers::PeerManager>>,
+    command: &Command,
+) -> anyhow::Result<CommandResult> {
+    let Some(m) = peers else {
+        bail!("peers are off on this machine");
+    };
+    match command {
+        Command::Peers { rev, peers } => {
+            m.apply(rev, peers, tokio::time::Instant::now()).await?;
+        }
+        Command::PeerDeliver { .. } => {
+            if !cfg.peers.inbound {
+                bail!("this machine does not take messages from other machines' sessions");
+            }
+            let args = super::peers::PeerDeliverArgs::from_command(command)
+                .context("not a peer message")?;
+            m.deliver(&args).await?;
+        }
+        _ => bail!("not a peer command"),
+    }
+    Ok(CommandResult {
+        ok: true,
+        ..Default::default()
+    })
+}
+
 /// Run until `shutdown` completes.
 pub async fn run(
     cfg: AgentConfig,
@@ -232,6 +432,38 @@ pub async fn run(
         }
     }
     let updates = Arc::new(super::update::Shared::default());
+    let peers = match super::peers::ProcessSpawner::new() {
+        Ok(spawner) => peer_manager(
+            &cfg,
+            &profiles,
+            std::env::consts::OS,
+            Arc::new(spawner),
+            state_dir(&cfg).join("peers.json"),
+        ),
+        Err(e) => {
+            tracing::warn!("peers off: {e:#}");
+            None
+        }
+    };
+    if let Some(m) = &peers {
+        // Before anything spawns (and before the first report): last run's stand-ins go.
+        match m.cleanup_on_start().await {
+            Ok(n) if n > 0 => tracing::info!("peers: removed {n} stand-in entries left over"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("peers: start-up cleanup failed: {e:#}"),
+        }
+        let m2 = m.clone();
+        profiles.hide_pids(Arc::new(move || m2.standin_pids()));
+    }
+    let peers_task = async {
+        match &peers {
+            Some(m) => {
+                let relay = HttpRelay::new((*link).clone(), state_dir(&cfg).join(RELAY_ERROR_FILE));
+                peers_loop(m.clone(), Arc::new(relay)).await
+            }
+            None => std::future::pending().await,
+        }
+    };
     // Before anything runs: an unfinished move marks its session and holds updates again.
     let moves = Arc::new(super::moves::Moves::load(&state_dir(&cfg), updates.clone()));
     let move_ctx = Arc::new(move_ctx(&cfg, &profiles, &link, &moves, &resend, &home));
@@ -240,11 +472,12 @@ pub async fn run(
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves) => {}
-        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref()) => {}
+        _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
+        _ = peers_task => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
-        _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker) => {}
+        _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::update_loop(
             cfg.auto_update,
             updates.clone(),
@@ -301,6 +534,7 @@ async fn report_loop(
     ports: &PortWatch,
     updates: &super::update::Shared,
     moves: &super::moves::Moves,
+    peers: Option<&Arc<super::peers::PeerManager>>,
 ) {
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
@@ -319,9 +553,15 @@ async fn report_loop(
     let mut failing = false;
     let wake = Arc::new(Notify::new());
     let mut watches = Vec::new();
+    let mut session_watches = Vec::new();
+    // A stand-in's sender the server didn't know yet: report now.
+    let peers_want = peers.map_or_else(|| Arc::new(Notify::new()), |m| m.report_wanted());
     loop {
         let pass = Instant::now();
         start_watches(profiles, &wake, &mut watches);
+        if let Some(m) = peers {
+            start_session_watches(m, &wake, &mut session_watches);
+        }
         // Each profile's own Claude Code (never run in a profile folder that isn't there: it
         // would make one).
         for p in profiles.all() {
@@ -373,6 +613,9 @@ async fn report_loop(
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
                 report.moves = moves.progress();
+                if let Some(m) = peers {
+                    report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);
+                }
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
@@ -410,6 +653,7 @@ async fn report_loop(
         tokio::select! {
             _ = tokio::time::sleep(cfg.report_every) => {}
             _ = resend.notified() => last = None,
+            _ = peers_want.notified() => last = None,
             _ = wake.notified() => {
                 // One save is often several file events; take them as one change, and a busy
                 // session saving all the time costs at most a few listings a second.
@@ -507,6 +751,21 @@ fn start_watches(
     }
 }
 
+/// One watcher per peered profile's `sessions/` folder (a rename or status change a peer
+/// report shows), each waking `wake`; started for the folders that have none yet.
+fn start_session_watches(
+    m: &super::peers::PeerManager,
+    wake: &Arc<Notify>,
+    watches: &mut Vec<Option<notify::RecommendedWatcher>>,
+) {
+    watches.resize_with(m.profiles().len(), || None);
+    for (p, w) in m.profiles().iter().zip(watches.iter_mut()) {
+        if w.is_none() {
+            *w = super::watch::start_sessions(&p.sessions_dir, wake.clone());
+        }
+    }
+}
+
 /// Keep the shared Claude Code files linked and in step, through a mounted folder or the fleet
 /// server, and the fleet server's secrets in the settings. Never returns. Only the default
 /// profile is ever linked, synced, given secrets or plugins; the others are only read. `link`
@@ -516,6 +775,7 @@ async fn share_loop(
     default: &super::profiles::ProfileCli,
     link: Option<&Link>,
     tracker: &Mutex<Tracker>,
+    peers: Option<&Arc<super::peers::PeerManager>>,
 ) {
     let cli = &default.cli;
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
@@ -572,6 +832,11 @@ async fn share_loop(
     let mut reported: Option<(usize, usize, bool)> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
     let mut plugin_notes: std::collections::BTreeMap<String, String> = Default::default();
+    let mut next_peer_settings = Instant::now();
+    let mut peer_settings_on: Option<bool> = None;
+    let mut peer_settings_said: Option<String> = None;
+    let mut next_fleet_mcp = Instant::now();
+    let mut fleet_mcp_on: Option<bool> = None;
     let mut next_trust = Instant::now();
     let mut next_repo_lines = Instant::now();
     // The settings as last read: repos added since the agent started count at once.
@@ -726,8 +991,74 @@ async fn share_loop(
                 deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
             }
         }
+        // `crossSessionInbound` while peers are on here (`[peers] inbound`, and the profile
+        // passes the version gate): written into the default profile only, and this machine's
+        // own for config sync (until it is taken back).
+        let peers_on = super::peer_settings::wanted(&fresh.peers, &profile, std::env::consts::OS)
+            && peers.is_some_and(|m| m.gate_passed(&profile));
+        let peer_state = state_dir.join(format!("peer-settings-{profile}.json"));
+        // Until the gate has run once, what is there stays (a restart must not flap the key).
+        let gate_pending = peers.is_some_and(|m| !m.gate_ran());
+        if gate_pending {
+            next_peer_settings = Instant::now();
+        } else if peer_settings_on != Some(peers_on) {
+            peer_settings_on = Some(peers_on);
+            next_peer_settings = Instant::now();
+        }
+        if !gate_pending && Instant::now() >= next_peer_settings {
+            next_peer_settings = Instant::now() + SECRETS_EVERY;
+            let (settings, state) = (default.dir.join("settings.json"), peer_state.clone());
+            match tokio::task::spawn_blocking(move || {
+                super::peer_settings::apply(&settings, &state, peers_on)
+            })
+            .await
+            {
+                Ok(Ok(super::peer_settings::SettingsOutcome::Written)) => {
+                    tracing::info!("peers: crossSessionInbound set to accept");
+                }
+                Ok(Ok(super::peer_settings::SettingsOutcome::Restored)) => {
+                    tracing::info!("peers: crossSessionInbound put back");
+                }
+                Ok(Ok(super::peer_settings::SettingsOutcome::OwnerValueKept(v))) => {
+                    if peer_settings_said.as_deref() != Some(v.as_str()) {
+                        tracing::info!("peers: crossSessionInbound is {v} (kept as it is)");
+                        peer_settings_said = Some(v);
+                    }
+                }
+                Ok(Ok(super::peer_settings::SettingsOutcome::Unchanged)) => {}
+                Ok(Err(e)) => tracing::warn!("peers: crossSessionInbound: {e:#}"),
+                Err(_) => {}
+            }
+        }
+        // The fleet server's own MCP (`fleet_start`) while peers are on here, in the default
+        // profile only; never for a pinned server (Claude Code wants a publicly trusted URL).
+        if let (Some(link), false) = (link, gate_pending) {
+            let on = peers_on_here(&fresh.peers, &profile, std::env::consts::OS)
+                && peers.is_some_and(|m| m.gate_passed(&profile))
+                && !cfg.trust.is_pinned();
+            if fleet_mcp_on != Some(on) {
+                fleet_mcp_on = Some(on);
+                next_fleet_mcp = Instant::now();
+            }
+            if Instant::now() >= next_fleet_mcp {
+                next_fleet_mcp = Instant::now() + SECRETS_EVERY;
+                deliver_fleet_mcp(
+                    link,
+                    on,
+                    &claude_json,
+                    &default.dir,
+                    &state_dir,
+                    &profile,
+                    &home,
+                )
+                .await;
+            }
+        }
         let mut extra = super::sync::secret_keys(&secret_names);
         extra.extend(super::mcp::local_keys(&state_dir, &profile));
+        extra.extend(super::peer_settings::local_keys(
+            peers_on || super::peer_settings::wrote(&peer_state),
+        ));
         let status = if current.enabled() {
             lock_any(&sharer).set_extra_keys(extra);
             let repos: Vec<super::share::SharedRepo> = cfg
@@ -1195,6 +1526,54 @@ async fn deliver_broker(
     }
 }
 
+/// Whether peers are on here for `profile` by the settings (`[peers] enabled`, the profile
+/// among the peered ones, macOS); the runner also needs the version gate.
+fn peers_on_here(peers: &super::config::PeersConfig, profile: &str, os: &str) -> bool {
+    peers.enabled && os == "macos" && peers.wants_profile(profile)
+}
+
+/// Write the `pooltime-fleet` MCP entry (`on`) or take the agent's out again, in the default
+/// profile's user scope ([`super::mcp::apply_fleet`]).
+async fn deliver_fleet_mcp(
+    link: &Link,
+    on: bool,
+    claude_json: &Path,
+    config_dir: &Path,
+    state_dir: &Path,
+    profile: &str,
+    home: &Path,
+) {
+    let want = if on {
+        let Some(bin) = super::sync::find_pooltime(home) else {
+            tracing::warn!("fleet mcp: no pooltime binary found for Claude Code's headersHelper");
+            return;
+        };
+        let helper = super::mcp::header_command(&bin, state_dir);
+        Some(super::mcp::fleet_entry(&link.server, profile, &helper))
+    } else {
+        None
+    };
+    let (cj, st, sd, profile) = (
+        claude_json.to_path_buf(),
+        config_dir.join("settings.json"),
+        state_dir.to_path_buf(),
+        profile.to_owned(),
+    );
+    let r = tokio::task::spawn_blocking(move || {
+        let place = super::mcp::Place {
+            claude_json: &cj,
+            settings: &st,
+            state_dir: &sd,
+            profile: &profile,
+        };
+        super::mcp::apply_fleet(&place, want)
+    })
+    .await;
+    if let Ok(Err(e)) = r {
+        tracing::warn!("fleet mcp: {e:#}");
+    }
+}
+
 /// Where plugin installs look: other machines' marketplace lists, the profile's `.claude.json`
 /// and the agent's record of its own grants (which repos the owner trusted here), and the repos
 /// the owner trusted on another machine (`synced`, from the config sync).
@@ -1468,6 +1847,7 @@ async fn command_loop(
     ports: &Arc<PortWatch>,
     updates: &Arc<super::update::Shared>,
     move_ctx: &Arc<super::moves::MoveCtx>,
+    peers: Option<&Arc<super::peers::PeerManager>>,
 ) {
     let mut backoff = Backoff::new();
     let mut running = JoinSet::new();
@@ -1494,13 +1874,22 @@ async fn command_loop(
                     let link = link.clone();
                     let (resend, refs, ledger) = (resend.clone(), refs.clone(), ledger.clone());
                     let (ports, mctx) = (ports.clone(), move_ctx.clone());
+                    let peers = peers.cloned();
                     let changes = changes_sessions(&queued.command);
                     // An update waits for it (restarting would cut it off).
                     let guard = changes.then(|| updates.command());
                     running.spawn(async move {
                         let _guard = guard;
                         execute(
-                            &cfg, &profiles, &link, queued, &refs, &ledger, &ports, &mctx,
+                            &cfg,
+                            &profiles,
+                            &link,
+                            queued,
+                            &refs,
+                            &ledger,
+                            &ports,
+                            &mctx,
+                            peers.as_ref(),
                         )
                         .await;
                         // Report the change now instead of on the next tick (a new session's
@@ -1629,6 +2018,7 @@ async fn execute(
     ledger: &Ledger,
     ports: &PortWatch,
     move_ctx: &Arc<super::moves::MoveCtx>,
+    peers: Option<&Arc<super::peers::PeerManager>>,
 ) {
     // A dispatch or reply runs once even when handed out again after a restart, or to a second
     // agent process on this home; a finished one is answered again as before.
@@ -1646,7 +2036,7 @@ async fn execute(
         Claim::Run
     };
     let result = match claim {
-        Claim::Run => run_command(cfg, profiles, link, &queued, refs, ports, move_ctx).await,
+        Claim::Run => run_command(cfg, profiles, link, &queued, refs, ports, move_ctx, peers).await,
         Claim::Done(result) => {
             tracing::info!(command = %queued.id, "command already ran: sending its answer again");
             // After a restart the refs are gone: put this start's back on its session.
@@ -1722,6 +2112,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_command(
     cfg: &AgentConfig,
     profiles: &Arc<ProfileSet>,
@@ -1730,6 +2121,7 @@ async fn run_command(
     refs: &ClientRefs,
     ports: &PortWatch,
     move_ctx: &Arc<super::moves::MoveCtx>,
+    peers: Option<&Arc<super::peers::PeerManager>>,
 ) -> CommandResult {
     let started = Instant::now();
     // A view may name a resumed session by another of its ids: act on the one reported.
@@ -1738,6 +2130,9 @@ async fn run_command(
     let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
+        }
+        command @ (Command::Peers { .. } | Command::PeerDeliver { .. }) => {
+            peer_command(cfg, peers, command).await
         }
         Command::OpenAttach { id } => open_attach(cfg, link, profiles, id).await,
         Command::TranscriptWatch {
@@ -2464,6 +2859,9 @@ async fn handle(
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
+        Command::Peers { .. } | Command::PeerDeliver { .. } => {
+            bail!("peer commands are run in run_command")
+        }
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -2513,6 +2911,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
+        | Command::Peers { .. }
+        | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
         | Command::Unsupported => None,
     }
@@ -2547,6 +2947,8 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
+        | Command::Peers { .. }
+        | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
         | Command::Unsupported => None,
     }
@@ -2568,6 +2970,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::OpenTunnel { .. }
             | Command::OpenAttach { .. }
             | Command::FetchUpload { .. }
+            | Command::Peers { .. }
+            | Command::PeerDeliver { .. }
             | Command::Unsupported
     )
 }
@@ -2599,6 +3003,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::MoveGo { .. } => "move_go",
         Command::MoveFinish { .. } => "move_finish",
         Command::MoveAbort { .. } => "move_abort",
+        Command::Peers { .. } => "peers",
+        Command::PeerDeliver { .. } => "peer_deliver",
         Command::Unsupported => "unsupported",
     }
 }
@@ -2644,6 +3050,8 @@ fn target_of(command: &Command) -> &str {
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
         Command::OpenTunnel { .. } => "tunnel",
+        Command::Peers { .. } => "peers",
+        Command::PeerDeliver { to_session, .. } => to_session,
         Command::OpenAttach { .. } => "attach",
         Command::Unsupported => "",
     }
@@ -2850,6 +3258,7 @@ esac
             &ledger,
             &PortWatch::default(),
             &mctx,
+            None,
         )
         .await;
         assert_eq!(posts.load(Ordering::SeqCst), 3, "sent until taken");
@@ -3621,7 +4030,7 @@ esac
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     };
                     tokio::select! {
-                        _ = share_loop(&cfg, t.set.default(), None, &tracker) => {}
+                        _ = share_loop(&cfg, t.set.default(), None, &tracker, None) => {}
                         _ = wait => {}
                     }
                 }};
@@ -3678,6 +4087,258 @@ esac
                 "routed by the dispatch's record, no listing: {:?}",
                 t.f.calls()
             );
+        }
+    }
+
+    mod peering {
+        use super::super::*;
+        use crate::fleet::agent::peers::{ChildHandle, Relay, RelayError, SendRequest, Spawner};
+        use crate::fleet::agent::profiles::fake::FakeProfiles;
+        use crate::fleet::peers::standin::ToChild;
+        use crate::fleet::proto::{PeerEntry, RemotePeer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Counts spawns and fails them (nothing here may start a real child).
+        #[derive(Default)]
+        struct NoSpawn(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl Spawner for NoSpawn {
+            async fn spawn(&self, _: &Path, _: &Path, _: ToChild) -> anyhow::Result<ChildHandle> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                bail!("no stand-ins in this test")
+            }
+        }
+
+        fn link_to(server: String) -> Link {
+            Link {
+                http: reqwest::Client::new(),
+                server,
+                token: "t".into(),
+                dialer: None,
+                tunnels: TunnelLimit::default(),
+                attaches: TunnelLimit::new(MAX_ATTACHES),
+            }
+        }
+
+        /// A local server answering each request to `path` with the next `(status, body)`;
+        /// records the bodies.
+        async fn serve(
+            path: &'static str,
+            answers: Vec<(u16, &'static str)>,
+        ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+            use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post};
+            type St = (
+                Arc<Mutex<std::collections::VecDeque<(u16, &'static str)>>>,
+                Arc<Mutex<Vec<serde_json::Value>>>,
+            );
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let st: St = (Arc::new(Mutex::new(answers.into())), seen.clone());
+            let app = axum::Router::new()
+                .route(
+                    path,
+                    post(|State((q, seen)): State<St>, body: String| async move {
+                        if let Ok(v) = serde_json::from_str(&body) {
+                            seen.lock().unwrap().push(v);
+                        }
+                        let (code, text) = q.lock().unwrap().pop_front().unwrap_or((200, "{}"));
+                        (StatusCode::from_u16(code).unwrap(), text).into_response()
+                    }),
+                )
+                .with_state(st);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            (format!("http://127.0.0.1:{port}"), seen)
+        }
+
+        fn remote(profile: &str, sid: &str) -> RemotePeer {
+            RemotePeer {
+                machine: "mini-1".into(),
+                entry: PeerEntry {
+                    profile: profile.into(),
+                    session_id: sid.into(),
+                    name: "remote".into(),
+                    ..Default::default()
+                },
+            }
+        }
+
+        #[tokio::test]
+        async fn peers_off_spawns_nothing_and_reports_no_capability() {
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let set = f.set();
+            let state = f.root().join("fleet/peers.json");
+            let spawner = Arc::new(NoSpawn::default());
+            let make = |cfg: &AgentConfig, os: &str| {
+                peer_manager(cfg, &set, os, spawner.clone(), state.clone())
+            };
+            let mut cfg = f.cfg();
+            assert!(make(&cfg, "macos").is_some());
+            assert!(make(&cfg, "linux").is_none(), "macOS only");
+            cfg.peers.profiles = vec!["claude-other".into()];
+            assert!(make(&cfg, "macos").is_none(), "no peered profile");
+            cfg.peers.profiles = vec!["claude-a".into()];
+            assert!(make(&cfg, "macos").is_some());
+            cfg.peers.enabled = false;
+            assert!(make(&cfg, "macos").is_none());
+
+            // On, but the profile's Claude Code is too old: no capability, nothing spawned.
+            let m = make(&f.cfg(), "macos").unwrap();
+            let old = HashMap::from([("claude-a".to_string(), Some("2.1.352".to_string()))]);
+            assert!(peers_part(&m, &old).await.is_none());
+            m.apply(
+                "r1",
+                &[remote("claude-a", "s-1")],
+                tokio::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(spawner.0.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn peers_command_applies_and_next_report_carries_rev() {
+            let (server, results) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let set = Arc::new(f.set());
+            let mut cfg = f.cfg();
+            let m = peer_manager(
+                &cfg,
+                &set,
+                "macos",
+                Arc::new(NoSpawn::default()),
+                f.root().join("fleet/peers.json"),
+            )
+            .unwrap();
+            let versions = HashMap::from([("claude-a".to_string(), Some("2.1.353".to_string()))]);
+            let before = peers_part(&m, &versions).await.expect("the gate passes");
+            assert_eq!(before.rev, None, "no snapshot yet");
+
+            let ledger = Ledger::new(&f.root().join("fleet"));
+            let run = |cfg: AgentConfig, id: &str, command: Command| {
+                let (link, ledger, set, m) = (link_to(server.clone()), &ledger, &set, m.clone());
+                let id = id.to_string();
+                async move {
+                    let moves = Arc::new(crate::fleet::agent::moves::Moves::load(
+                        &state_dir(&cfg),
+                        Arc::new(crate::fleet::agent::update::Shared::default()),
+                    ));
+                    let mctx = Arc::new(move_ctx(
+                        &cfg,
+                        set,
+                        &link,
+                        &moves,
+                        &Arc::new(Notify::new()),
+                        &state_dir(&cfg),
+                    ));
+                    execute(
+                        &cfg,
+                        set,
+                        &link,
+                        QueuedCommand { id, command },
+                        &ClientRefs::default(),
+                        ledger,
+                        &PortWatch::default(),
+                        &mctx,
+                        Some(&m),
+                    )
+                    .await
+                }
+            };
+            let peers = Command::Peers {
+                rev: "r1".into(),
+                peers: vec![],
+            };
+            run(cfg.clone(), "cmd-1", peers).await;
+            let after = peers_part(&m, &versions).await.unwrap();
+            assert_eq!(after.rev.as_deref(), Some("r1"));
+            assert_eq!(results.lock().unwrap()[0]["ok"], true);
+            assert!(
+                !ledger_has(&f.root().join("fleet"), "cmd-1"),
+                "peer commands stay out of the ledger"
+            );
+
+            cfg.peers.inbound = false;
+            let deliver = Command::PeerDeliver {
+                profile: "claude-a".into(),
+                to_session: "s-1".into(),
+                from_machine: "mini-1".into(),
+                from_session: "s-2".into(),
+                from_name: "remote".into(),
+                hop: 1,
+                line: "{}".into(),
+            };
+            run(cfg, "cmd-2", deliver).await;
+            let r = results.lock().unwrap()[1].clone();
+            assert_eq!(r["ok"], false);
+            assert!(r["error"].as_str().unwrap().contains("messages"), "{r}");
+        }
+
+        fn ledger_has(dir: &Path, id: &str) -> bool {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(id)))
+        }
+
+        #[tokio::test]
+        async fn http_relay_maps_server_answers() {
+            let (server, seen) = serve(
+                "/fleet/v1/peers/send",
+                vec![
+                    (200, r#"{"ok":true}"#),
+                    (409, r#"{"error":"unknown sender"}"#),
+                    (429, r#"{"error":"too many messages"}"#),
+                    (404, r#"{"error":"no such session"}"#),
+                    (502, r#"{"error":"session is not running"}"#),
+                    (504, ""),
+                ],
+            )
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let relay = HttpRelay::new(link_to(server), dir.path().join("peers-error.json"));
+            let req = SendRequest {
+                profile: "claude-a".into(),
+                to_machine: "mini-1".into(),
+                to_session: "s-1".into(),
+                from_session: "s-2".into(),
+                line: "{}".into(),
+            };
+            assert_eq!(relay.send(req.clone()).await, Ok(()));
+            assert_eq!(seen.lock().unwrap()[0]["to_session"], "s-1");
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::UnknownSender)
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("too many messages".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("no such session".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("session is not running".into()))
+            );
+            assert_eq!(relay.send(req.clone()).await, Err(RelayError::Timeout));
+            assert!(last_relay_error(&dir.path().join("peers-error.json"))
+                .is_some_and(|e| e.contains("timed out")));
+
+            let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = closed.local_addr().unwrap().port();
+            drop(closed);
+            let gone = HttpRelay::new(
+                link_to(format!("http://127.0.0.1:{port}")),
+                dir.path().join("peers-error.json"),
+            );
+            assert!(matches!(
+                gone.send(req).await,
+                Err(RelayError::Unreachable(_))
+            ));
         }
     }
 

@@ -337,9 +337,52 @@ pub fn strip_terminal_responses(bytes: &[u8]) -> Vec<u8> {
     drop_replies(bytes, |_| true)
 }
 
+/// `bytes` without switches between the main and the alternate screen (`CSI ? 1049|1047|47 h|l`,
+/// alone or among other modes, which stay): for a session drawn on a screen it does not own.
+pub fn without_screen_switches(bytes: &[u8]) -> Vec<u8> {
+    const SWITCHES: [&[u8]; 3] = [b"1049", b"1047", b"47"];
+    let mut out = Vec::with_capacity(bytes.len());
+    for piece in pieces(bytes) {
+        let modes = csi(piece).and_then(|(params, fin)| {
+            let modes = params.strip_prefix(b"?")?;
+            matches!(fin, b'h' | b'l').then_some((modes, fin))
+        });
+        let Some((modes, fin)) = modes else {
+            out.extend_from_slice(piece);
+            continue;
+        };
+        let kept: Vec<&[u8]> = modes
+            .split(|&b| b == b';')
+            .filter(|m| !SWITCHES.contains(m))
+            .collect();
+        if kept.len() == modes.split(|&b| b == b';').count() {
+            out.extend_from_slice(piece);
+        } else if !kept.is_empty() {
+            out.extend_from_slice(b"\x1b[?");
+            out.extend_from_slice(&kept.join(&b';'));
+            out.push(fin);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_switches_are_dropped_and_other_modes_kept() {
+        let got = without_screen_switches(
+            b"a\x1b[?1049h\x1b[2Jb\x1b[?1049lc\x1b[?47h\x1b[?1047l\x1b[?25;1049;1004h\x1b[?1049;2004l\x1b[?2026h\x1b[1049h",
+        );
+        assert_eq!(
+            got,
+            b"a\x1b[2Jbc\x1b[?25;1004h\x1b[?2004l\x1b[?2026h\x1b[1049h".to_vec()
+        );
+        // Not a switch: a longer mode number, and one cut short.
+        assert_eq!(without_screen_switches(b"\x1b[?10490h"), b"\x1b[?10490h");
+        assert_eq!(without_screen_switches(b"x\x1b[?104"), b"x\x1b[?104");
+    }
 
     #[test]
     fn whole_len_stops_before_a_cut_sequence_or_character() {

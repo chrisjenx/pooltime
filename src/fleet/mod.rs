@@ -7,6 +7,7 @@ pub mod claude;
 pub mod git;
 pub mod join;
 pub mod onboard;
+pub mod peers;
 pub mod proto;
 pub mod retry;
 pub mod rewind;

@@ -13,7 +13,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::escapes::{early_query, pieces, reply_kind, whole_len, Queries, Replies};
+use super::escapes::{
+    early_query, pieces, reply_kind, whole_len, without_screen_switches, Queries, Replies,
+};
 use super::links::{tail_len, Rewrite, Target};
 use crate::fleet::attach::pty::{cloexec_pipe, open_pty, spawn_in_pty, spawn_locked};
 use crate::util::shell_quote;
@@ -777,6 +779,7 @@ pub fn run_pty(
     let run = spawn_pty(argv, cwd, io.size_from.and_then(winsize))?;
     let hold = hold.then_some(Hold {
         lead: b"",
+        on_view_screen: false,
         interstitial: None,
     });
     relay(run, io, hold, links, "")
@@ -809,6 +812,11 @@ pub type Interstitial<'a> = &'a mut dyn FnMut(&Waiting) -> io::Result<()>;
 /// opening screen, from [`INTERSTITIAL_AFTER`] on.
 pub struct Hold<'a> {
     pub lead: &'static [u8],
+    /// The terminal stays on the view's alternate screen and the session's own switches between
+    /// screens are dropped: what it writes off its screen (Claude Code's "Waking session …"
+    /// before it switches, "Session … has exited" after it leaves) never reaches the shell's
+    /// screen or scrollback.
+    pub on_view_screen: bool,
     pub interstitial: Option<Interstitial<'a>>,
 }
 
@@ -1317,9 +1325,9 @@ fn pump(
     } = io;
     let mut buf = vec![0u8; 65536];
     let started = Instant::now();
-    let (lead, mut interstitial) = match hold {
-        Some(h) => (Some(h.lead), h.interstitial),
-        None => (None, None),
+    let (lead, on_view_screen, mut interstitial) = match hold {
+        Some(h) => (Some(h.lead), h.on_view_screen, h.interstitial),
+        None => (None, false, None),
     };
     let hold_for = if interstitial.is_some() {
         HOLD_LONG
@@ -1331,6 +1339,7 @@ fn pump(
     let mut nudge = Nudge::default();
     let mut left = LeftWatch::default();
     let mut out = Shown::new(output, lead, links);
+    out.on_view_screen = on_view_screen;
     let mut queries = Queries::default();
     let mut replies = Replies::new();
     let mut gate = Gate::default();
@@ -1686,6 +1695,8 @@ struct Shown {
     word_since: Option<Instant>,
     cap: Capture,
     links: Option<Rewrite>,
+    /// See [`Hold::on_view_screen`].
+    on_view_screen: bool,
 }
 
 impl Shown {
@@ -1699,6 +1710,7 @@ impl Shown {
             word_since: None,
             cap: Capture::open(),
             links: links.cloned().map(Rewrite::new),
+            on_view_screen: false,
         }
     }
 
@@ -1777,6 +1789,11 @@ impl Shown {
         if buf.is_empty() {
             return Ok(());
         }
+        let buf = if self.on_view_screen {
+            without_screen_switches(&buf)
+        } else {
+            buf
+        };
         let shown = if self.holding {
             self.point(&strip_seqs(&buf, &[SYNC_BEGIN, SYNC_END]))
         } else {
@@ -2104,11 +2121,12 @@ pub fn attach(
     res
 }
 
-/// The first hold of an attach on the real terminal: the session shows on the main screen
-/// (leaving the view's), with the cursor it hides on its own.
+/// The first hold of an attach on the real terminal: the session shows on the view's alternate
+/// screen, never the shell's ([`Hold::on_view_screen`]), with the cursor it hides on its own.
 fn opening_hold<'a, 'b>(interstitial: &'a mut Option<Interstitial<'b>>) -> Hold<'a> {
     Hold {
-        lead: b"\x1b[?1049l\x1b[?25h",
+        lead: b"\x1b[?25h",
+        on_view_screen: true,
         interstitial: interstitial.as_mut().map(|d| &mut **d as Interstitial<'a>),
     }
 }
@@ -3386,6 +3404,7 @@ mod tests {
             let run = spawn_pty(&sh(&script), None, None).unwrap();
             let hold = Hold {
                 lead: b"<lead>",
+                on_view_screen: false,
                 interstitial: Some(&mut draw),
             };
             relay(run, plain_io(i, o), Some(hold), None, "")
@@ -3441,6 +3460,75 @@ mod tests {
         assert!(got.starts_with("\x1b[?2026h<lead>Attaching"), "{got:?}");
         let end = got.find("\x1b[?2026l").expect("shown");
         assert!(got.find('❯').unwrap() < end, "{got:?}");
+    }
+
+    /// Claude Code 2.1.353 opening a sleeping session, then the session ending: the lines it
+    /// writes before switching to the alternate screen, and after leaving it, are on the main
+    /// screen. Through the relay, none of them may reach the terminal's main screen (the shell's
+    /// screen and scrollback): only the view's alternate screen.
+    #[test]
+    fn claude_codes_lines_off_its_screen_never_reach_the_shells_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = dir.path().join("shown");
+        let script = format!(
+            "printf 'Waking session job-a\\342\\200\\246\\r\\n'; \
+             printf '\\033[?1049h\\033[2J\\033[H\\r\\n  Attaching\\342\\200\\246\\r\\n'; {}; {}; \
+             printf '\\033[?1049lSession job-a has exited, run claude attach job-a.\\r\\n'",
+            box_draw(),
+            wait_for(&shown)
+        );
+        let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
+        let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
+        let h = std::thread::spawn(move || {
+            let run = spawn_pty(&sh(&script), None, None).unwrap();
+            relay(run, plain_io(i, o), Some(opening_hold(&mut None)), None, "")
+        });
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut marked = false;
+        let give_up = Instant::now() + Duration::from_secs(30);
+        loop {
+            let done = h.is_finished();
+            let mut p = [libc::pollfd {
+                fd: out_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            wait_readable(&mut p, 50);
+            if p[0].revents == 0 {
+                // Everything the relay wrote before it ended has been read.
+                if done {
+                    break;
+                }
+                assert!(
+                    Instant::now() < give_up,
+                    "{:?}",
+                    String::from_utf8_lossy(&got)
+                );
+                continue;
+            }
+            let n = read_fd(out_r.as_raw_fd(), &mut buf).unwrap();
+            got.extend_from_slice(&buf[..n]);
+            if !marked && got.windows(SYNC_END.len()).any(|w| w == SYNC_END) {
+                marked = true;
+                std::fs::write(&shown, "").unwrap();
+            }
+        }
+        let end = joined(h).unwrap();
+        drop((in_r, in_w, out_w));
+        assert!(
+            matches!(end, End::Exited(ref t) if t.contains("has exited")),
+            "{end:?}"
+        );
+        assert!(String::from_utf8_lossy(&got).contains('❯'), "never shown");
+        // The user's terminal: the shell's screen, the view on the alternate screen, the
+        // session, then back to the shell as `attach` and the view leave.
+        let mut term = vt100::Parser::new(dim(12, 12), dim(60, 60), 0);
+        term.process(b"$ pooltime view\r\n\x1b[?1049h");
+        term.process(&got);
+        term.process(b"\x1b[?1049l");
+        assert!(!term.screen().alternate_screen());
+        assert_eq!(term.screen().contents().trim_end(), "$ pooltime view");
     }
 
     /// A session that records the first key it gets in `dir/got` (hex), drawing `draw` first

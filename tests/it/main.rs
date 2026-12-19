@@ -26,6 +26,7 @@ mod docs;
 mod fleet_agent;
 mod fleet_move;
 mod fleet_moves;
+mod fleet_peer;
 mod fleet_push;
 mod fleet_rig;
 mod fleet_server;

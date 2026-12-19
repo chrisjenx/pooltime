@@ -167,6 +167,8 @@ struct FileScan {
     crons: super::activity::CronTracker,
     /// Model API errors since the last output.
     stall: super::api_stall::ApiStall,
+    /// Who sent the newest prompt: `human` (the owner) or `peer` (another session).
+    turn_origin: Option<&'static str>,
 }
 
 impl PrScanner {
@@ -326,6 +328,7 @@ impl PrScanner {
             if let Some(since) = stalled(info, &scan.stall) {
                 info.activity = Some(scan.stall.activity(since));
             }
+            info.turn_origin = scan.turn_origin.map(str::to_owned);
             if scan.urls.is_empty() {
                 continue;
             }
@@ -520,6 +523,9 @@ impl FileScan {
                     } else {
                         self.crons.feed(&line);
                         self.stall.feed(&line, now);
+                        if let Some(origin) = prompt_origin(&line) {
+                            self.turn_origin = Some(origin);
+                        }
                     }
                 }
             }
@@ -534,6 +540,25 @@ impl FileScan {
         if self.urls.len() > MAX_REMEMBERED {
             self.urls.remove(0);
         }
+    }
+}
+
+/// `human` or `peer` when a transcript line is a main-thread prompt row from the owner or from
+/// another session; tool results and other user rows start no turn.
+fn prompt_origin(line: &[u8]) -> Option<&'static str> {
+    if !line.windows(8).any(|w| w == b"\"origin\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(line).ok()?;
+    if v.get("type")?.as_str()? != "user"
+        || v.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    match v.pointer("/origin/kind")?.as_str()? {
+        "human" => Some("human"),
+        "peer" => Some("peer"),
+        _ => None,
     }
 }
 
@@ -800,6 +825,40 @@ mod tests {
         let mut s = working(SessionStatus::Busy);
         scanner.apply(dir.path(), &mut s);
         assert_eq!(s[0].0.activity.as_ref().unwrap().kind, ActivityKind::Active);
+    }
+
+    #[test]
+    fn turn_origin_follows_the_last_prompt_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let human = r#"{"type":"user","isSidechain":false,"origin":{"kind":"human"},"message":{"role":"user","content":"go"}}"#;
+        let peer = r#"{"type":"user","isSidechain":false,"isMeta":true,"origin":{"kind":"peer","from":"uds:/tmp/cc-socks/1.sock","verifiedPeerPid":2,"msg_id":"m1","name":"remote-helper","fromMode":"prompting","body":"hi"},"message":{"role":"user","content":"hi"}}"#;
+        let tool_result = r#"{"type":"user","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#;
+        let side_peer = r#"{"type":"user","isSidechain":true,"origin":{"kind":"peer"},"message":{"role":"user","content":"x"}}"#;
+        let other = r#"{"type":"user","isSidechain":false,"origin":{"kind":"task-notification"},"message":{"role":"user","content":"x"}}"#;
+        let scanner = PrScanner::with_lookup(|_, _| None);
+        let origin = |scanner: &PrScanner| {
+            let mut s = sessions(&path);
+            scanner.apply(dir.path(), &mut s);
+            s[0].0.turn_origin.clone()
+        };
+        assert_eq!(origin(&scanner), None, "no transcript yet");
+        append(&path, &format!("{human}\n"));
+        assert_eq!(origin(&scanner).as_deref(), Some("human"));
+        append(&path, &format!("{peer}\n"));
+        assert_eq!(origin(&scanner).as_deref(), Some("peer"));
+        // Tool results, other origins and sidechain rows do not start a turn.
+        append(&path, &format!("{tool_result}\n{other}\n{side_peer}\n"));
+        assert_eq!(origin(&scanner).as_deref(), Some("peer"));
+        append(&path, &format!("{human}\n"));
+        assert_eq!(origin(&scanner).as_deref(), Some("human"));
+        append(&path, &format!("{peer}\n{tool_result}\n"));
+        assert_eq!(origin(&scanner).as_deref(), Some("peer"));
+        // A fresh scanner reading the whole file agrees.
+        assert_eq!(
+            origin(&PrScanner::with_lookup(|_, _| None)).as_deref(),
+            Some("peer")
+        );
     }
 
     #[test]
