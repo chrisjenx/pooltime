@@ -74,6 +74,20 @@ fn private_state(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Starts `bw` afresh in the state folder `dir`: empties it (keeping it, mode 0700), so the next
+/// read logs in with the login saved now, not whatever `bw` kept from an older one.
+pub fn reset_state(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        // A link is removed itself, never what it points to.
+        Ok(m) if !m.is_dir() => std::fs::remove_file(dir),
+        Ok(_) => std::fs::remove_dir_all(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+    .with_context(|| format!("clear {}", dir.display()))?;
+    private_state(dir)
+}
+
 /// The version `bw` at `bw` reports, run in the state folder `dir` like every other `bw` run.
 pub fn version(bw: &Path, dir: &Path) -> Result<String> {
     private_state(dir)?;
@@ -259,18 +273,22 @@ impl BwSource {
         if session.expose().is_empty() {
             bail!("bw unlock gave no session: {SETUP_AGAIN}");
         }
+        // Locks on every way out, a panic included; the normal path locks below and checks it.
+        let guard = Relock {
+            src: self,
+            session: Some(session),
+        };
+        let session = guard.session.as_ref().expect("set above");
         let got = (|| {
-            self.step(&["sync"], &[("BW_SESSION", &session)], "is the network up?")?;
-            f(&session)
+            self.step(&["sync"], &[("BW_SESSION", session)], "is the network up?")?;
+            f(session)
         })();
-        let locked = self.step(
-            &["lock"],
-            &[("BW_SESSION", &session)],
-            "the vault may still be unlocked",
-        );
-        let got = got?;
-        locked?;
-        Ok(got)
+        let locked = guard.lock();
+        match (got, locked) {
+            (Ok(got), Ok(())) => Ok(got),
+            (Err(e), Ok(())) | (Ok(_), Err(e)) => Err(e),
+            (Err(read), Err(lock)) => Err(anyhow!("{read:#}; then {lock:#}")),
+        }
     }
 
     fn list_collections(&self, session: &Secret) -> Result<Vec<Collection>> {
@@ -329,6 +347,34 @@ impl SecretSource for BwSource {
                 parse_json(&out).context("bw list items printed something unexpected")?;
             to_keys(items, id, collection)
         })
+    }
+}
+
+/// Runs `bw lock` for an unlocked session when dropped, best effort, unless [`Relock::lock`] ran.
+struct Relock<'a> {
+    src: &'a BwSource,
+    session: Option<Secret>,
+}
+
+impl Relock<'_> {
+    /// Locks, and says whether that worked.
+    fn lock(mut self) -> Result<()> {
+        let session = self.session.take().expect("locked once");
+        self.src
+            .step(
+                &["lock"],
+                &[("BW_SESSION", &session)],
+                "the vault may still be unlocked",
+            )
+            .map(drop)
+    }
+}
+
+impl Drop for Relock<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = self.src.run(&["lock"], &[("BW_SESSION", &session)]);
+        }
     }
 }
 
@@ -422,8 +468,9 @@ pub(crate) mod tests {
 
     /// A stub `bw` in a temp dir: it appends one line per run to `log` (its argv, then the
     /// variables pooltime may set), fails a step when `fail-<step>` exists (printing that file to
-    /// stderr), and otherwise prints canned output (`status.json`, `collections.json`,
-    /// `items.json`).
+    /// stderr), and otherwise prints canned output (`collections.json`, `items.json`). Its status
+    /// is `locked` once `login` has written `data.json` into the state folder, `unauthenticated`
+    /// before; a `status.json` overrides that.
     pub(crate) struct Stub {
         tmp: tempfile::TempDir,
     }
@@ -440,8 +487,11 @@ step="$1"
 [ "$1" = list ] && step="list-$2"
 if [ -f "$d/fail-$step" ]; then cat "$d/fail-$step" >&2; exit 1; fi
 case "$step" in
-  status) cat "$d/status.json" ;;
-  login) echo "You are logged in!"; echo '{"status":"locked"}' > "$d/status.json" ;;
+  status)
+    if [ -f "$d/status.json" ]; then cat "$d/status.json"
+    elif [ -f "$BITWARDENCLI_APPDATA_DIR/data.json" ]; then echo '{"status":"locked"}'
+    else echo '{"status":"unauthenticated"}'; fi ;;
+  login) echo "You are logged in!"; echo '{}' > "$BITWARDENCLI_APPDATA_DIR/data.json" ;;
   unlock) printf 'SESSION-FAKE' ;;
   sync) echo "Syncing complete." ;;
   list-collections) cat "$d/collections.json" ;;
@@ -459,10 +509,6 @@ esac
             std::fs::write(&bw, STUB).unwrap();
             std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).unwrap();
             let s = Stub { tmp };
-            s.put(
-                "status.json",
-                r#"{"serverUrl":null,"status":"unauthenticated"}"#,
-            );
             s.put(
                 "collections.json",
                 r#"[{"id":"c-deploy","organizationId":"o-1","name":"Deploy"},
@@ -731,6 +777,82 @@ esac
         );
         let l = s.log();
         assert!(l.last().unwrap().ends_with("session=SESSION-FAKE"));
+    }
+
+    #[test]
+    fn a_panic_while_unlocked_still_locks() {
+        let s = Stub::new();
+        let src = s.source();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            src.unlocked(|_| -> Result<()> { panic!("boom") })
+        }));
+        assert!(r.is_err());
+        assert_eq!(s.steps().last().unwrap(), "argv: lock");
+        assert!(s.log().last().unwrap().ends_with("session=SESSION-FAKE"));
+    }
+
+    #[test]
+    fn it_locks_once_on_each_path() {
+        for fail in [None, Some("fail-sync"), Some("fail-list-collections")] {
+            let s = Stub::new();
+            if let Some(f) = fail {
+                s.put(f, "nope");
+            }
+            let _ = s.source().collections();
+            let locks = s.steps().iter().filter(|l| *l == "argv: lock").count();
+            assert_eq!(locks, 1, "{fail:?}: {:?}", s.steps());
+        }
+    }
+
+    #[test]
+    fn a_failed_read_and_a_failed_lock_are_both_reported() {
+        let s = Stub::new();
+        s.put("fail-sync", "sync failed: session SESSION-FAKE expired\n");
+        s.put("fail-lock", "lock failed for SESSION-FAKE\n");
+        let e = format!("{:#}", s.source().keys("Deploy").unwrap_err());
+        assert!(e.contains("bw sync failed"), "{e}");
+        assert!(
+            e.contains("bw lock failed") && e.contains("may still be unlocked"),
+            "{e}"
+        );
+        assert!(!e.contains("FAKE"), "{e}");
+
+        // A lock that fails after a good read fails the call too.
+        let s = Stub::new();
+        s.put("fail-lock", "lock failed\n");
+        let e = format!("{:#}", s.source().collections().unwrap_err());
+        assert!(e.contains("may still be unlocked"), "{e}");
+    }
+
+    #[test]
+    fn a_reset_state_logs_in_afresh() {
+        let s = Stub::new();
+        s.source().collections().unwrap();
+        s.source().collections().unwrap();
+        let logins = |s: &Stub| {
+            s.steps()
+                .iter()
+                .filter(|l| l.starts_with("argv: login --apikey"))
+                .count()
+        };
+        assert_eq!(logins(&s), 1, "the second read reuses the login");
+        std::fs::write(s.state().join("stale"), "x").unwrap();
+        reset_state(&s.state()).unwrap();
+        assert!(crate::fsutil::is_private_dir(&s.state()));
+        assert_eq!(std::fs::read_dir(s.state()).unwrap().count(), 0);
+        s.source().collections().unwrap();
+        assert_eq!(logins(&s), 2);
+        // A missing folder is made; a link in its place is replaced, not followed.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("keep"), "x").unwrap();
+        std::fs::remove_dir_all(s.state()).unwrap();
+        reset_state(&s.state()).unwrap();
+        assert!(crate::fsutil::is_private_dir(&s.state()));
+        std::fs::remove_dir_all(s.state()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), s.state()).unwrap();
+        reset_state(&s.state()).unwrap();
+        assert!(crate::fsutil::is_private_dir(&s.state()));
+        assert!(elsewhere.path().join("keep").exists());
     }
 
     #[test]

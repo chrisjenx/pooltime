@@ -8,8 +8,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
 
 use crate::fleet::agent::doctor::{Check, Mark};
-use crate::secrets::store::{NEEDS_MACOS, SERVICE};
-use crate::secrets::{bw, BwSource, CredStore, Creds, KeychainStore, Secret, SecretSource};
+use crate::secrets::store::{creds_path, NEEDS_MACOS};
+use crate::secrets::{bw, BwSource, CredStore, Creds, FileStore, Secret, SecretSource};
+
+/// Where the login is kept, as the docs and messages name it.
+const CREDS_FILE: &str = "~/.pooltime/secrets/creds";
 
 /// What every command but `setup` says when the login isn't there.
 pub const NO_LOGIN: &str = "no Bitwarden login on this machine: run pooltime secrets setup";
@@ -23,8 +26,8 @@ const ASKED: [&str; 3] = ["client_id", "client_secret", "master password"];
 
 #[derive(Debug, Subcommand)]
 pub enum SecretsCmd {
-    /// Save the fleet account's Bitwarden login (its API key and master password) in the
-    /// Keychain, then show the collections it can read.
+    /// Save the fleet account's Bitwarden login (its API key and master password) in
+    /// ~/.pooltime/secrets/creds, then show the collections it can read.
     Setup {
         /// Read client_id, client_secret and the master password from stdin, one per line.
         #[arg(long)]
@@ -70,8 +73,9 @@ pub fn run(cmd: SecretsCmd) -> Result<i32> {
     if !cfg!(target_os = "macos") {
         bail!(NEEDS_MACOS);
     }
-    let store = KeychainStore::new();
-    let dir = state_dir()?;
+    let home = crate::config::home_dir().context("HOME is not set")?;
+    let store = FileStore::new(creds_path(&home));
+    let dir = bw::state_dir(&home);
     let make = |c: Creds| -> Result<Box<dyn SecretSource>> {
         Ok(Box::new(BwSource::new(dir.clone(), c)?))
     };
@@ -81,11 +85,11 @@ pub fn run(cmd: SecretsCmd) -> Result<i32> {
             let mut out = std::io::stdout().lock();
             if stdin {
                 let mut lines = std::io::stdin().lock();
-                setup(Input::Lines(&mut lines), &store, &make, &mut out)?;
+                setup(Input::Lines(&mut lines), &store, &make, &dir, &mut out)?;
             } else if std::io::stdin().is_terminal() {
-                setup(Input::Terminal, &store, &make, &mut out)?;
+                setup(Input::Terminal, &store, &make, &dir, &mut out)?;
             } else {
-                setup(Input::Missing, &store, &make, &mut out)?;
+                setup(Input::Missing, &store, &make, &dir, &mut out)?;
             }
             Ok(0)
         }
@@ -109,21 +113,22 @@ pub fn run(cmd: SecretsCmd) -> Result<i32> {
     }
 }
 
-/// `bw`'s private state folder: `~/.pooltime/secrets/bw`.
-fn state_dir() -> Result<PathBuf> {
-    let home = crate::config::home_dir().context("HOME is not set")?;
-    Ok(bw::state_dir(&home))
-}
-
 /// The source for the stored login.
 fn source(store: &dyn CredStore, make: MakeSource) -> Result<Box<dyn SecretSource>> {
     let creds = store.load()?.ok_or_else(|| anyhow!(NO_LOGIN))?;
     make(creds)
 }
 
-/// `setup`: reads the login, saves it, then shows what it can read. When that fails the login
-/// stays saved, and the error says so.
-fn setup(input: Input, store: &dyn CredStore, make: MakeSource, out: &mut dyn Write) -> Result<()> {
+/// `setup`: reads the login, saves it, empties `bw`'s state folder `bw_state` (so `bw` logs in
+/// afresh with it, not with what it kept of an older login), then shows what it can read. When
+/// that fails the login stays saved, and the error says so.
+fn setup(
+    input: Input,
+    store: &dyn CredStore,
+    make: MakeSource,
+    bw_state: &Path,
+    out: &mut dyn Write,
+) -> Result<()> {
     let creds = match input {
         Input::Terminal => {
             writeln!(
@@ -138,13 +143,11 @@ fn setup(input: Input, store: &dyn CredStore, make: MakeSource, out: &mut dyn Wr
         Input::Missing => bail!(NEEDS_INPUT),
     };
     store.save(&creds)?;
-    writeln!(
-        out,
-        "Saved the Bitwarden login in the Keychain (service {SERVICE})."
-    )?;
+    writeln!(out, "Saved the Bitwarden login in {CREDS_FILE}.")?;
+    bw::reset_state(bw_state)?;
     let names = make(creds).and_then(|s| s.collections()).map_err(|e| {
         anyhow!(
-            "{e:#}\nThe login stays saved in the Keychain: once Bitwarden is fixed, check with \
+            "{e:#}\nThe login stays saved in {CREDS_FILE}: once Bitwarden is fixed, check with \
              `pooltime secrets list`, or run `pooltime secrets setup` again to change it."
         )
     })?;
@@ -255,10 +258,14 @@ pub fn doctor_checks() -> Vec<Check> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    let Ok(dir) = state_dir() else {
+    let Some(home) = crate::config::home_dir() else {
         return Vec::new();
     };
-    checks(bw::find_bw(), &dir, &KeychainStore::new())
+    checks(
+        bw::find_bw(),
+        &bw::state_dir(&home),
+        &FileStore::new(creds_path(&home)),
+    )
 }
 
 /// The doctor's lines: `bw` and its version, whether the login is stored, and whether it unlocks
@@ -280,16 +287,13 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
     }];
     let creds = match creds {
         Ok(Some(c)) => {
-            out.push(line(
-                Mark::Ok,
-                "Bitwarden login in the Keychain: yes".into(),
-            ));
+            out.push(line(Mark::Ok, "Bitwarden login saved: yes".into()));
             c
         }
         Ok(None) => {
             out.push(line(
                 Mark::Info,
-                "not set up (no Bitwarden login in the Keychain): pooltime secrets setup, see \
+                "not set up (no Bitwarden login saved): pooltime secrets setup, see \
                  docs/secrets.md"
                     .into(),
             ));
@@ -298,7 +302,7 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
         Err(e) => {
             out.push(line(
                 Mark::Warn,
-                format!("couldn't read the Bitwarden login from the Keychain ({e:#})"),
+                format!("couldn't read the saved Bitwarden login ({e:#})"),
             ));
             return out;
         }
@@ -351,7 +355,7 @@ mod tests {
         let s = Stub::new();
         let store = MemStore::default();
         let mut out = Vec::new();
-        let e = setup(Input::Missing, &store, &maker(&s), &mut out).unwrap_err();
+        let e = setup(Input::Missing, &store, &maker(&s), &s.state(), &mut out).unwrap_err();
         assert!(e.to_string().contains("--stdin"), "{e}");
         assert_eq!(*store.0.borrow(), None);
         assert!(s.steps().is_empty(), "bw never ran");
@@ -363,7 +367,14 @@ mod tests {
         let store = MemStore::default();
         let mut out = Vec::new();
         let mut lines: &[u8] = b"user.ID-FAKE\nSECRET-FAKE\nPW FAKE with spaces \n";
-        setup(Input::Lines(&mut lines), &store, &maker(&s), &mut out).unwrap();
+        setup(
+            Input::Lines(&mut lines),
+            &store,
+            &maker(&s),
+            &s.state(),
+            &mut out,
+        )
+        .unwrap();
         let mut want = creds();
         want.password = Secret::new("PW FAKE with spaces ");
         assert_eq!(*store.0.borrow(), Some(want));
@@ -371,6 +382,53 @@ mod tests {
         assert!(out.contains("  Deploy\n  Other\n"), "{out}");
         assert!(!out.contains("FAKE"), "{out}");
         assert_eq!(s.steps().last().unwrap(), "argv: lock");
+    }
+
+    #[test]
+    fn setup_again_logs_bw_in_afresh() {
+        let s = Stub::new();
+        let store = MemStore::default();
+        let logins = || {
+            s.steps()
+                .iter()
+                .filter(|l| l.starts_with("argv: login --apikey"))
+                .count()
+        };
+        let mut lines: &[u8] = b"user.ID-FAKE\nSECRET-FAKE\nPW-FAKE\n";
+        setup(
+            Input::Lines(&mut lines),
+            &store,
+            &maker(&s),
+            &s.state(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(logins(), 1);
+        // Without setup, bw keeps its login: no new one.
+        source(&store, &maker(&s)).unwrap().collections().unwrap();
+        assert_eq!(logins(), 1);
+        // A changed login (a rotated key, a new password or another account) logs in again.
+        let mut lines: &[u8] = b"user.ID2-FAKE\nSECRET2-FAKE\nPW2-FAKE\n";
+        setup(
+            Input::Lines(&mut lines),
+            &store,
+            &maker(&s),
+            &s.state(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(logins(), 2);
+        let last_login = s
+            .steps()
+            .iter()
+            .rposition(|l| l.starts_with("argv: login --apikey"))
+            .unwrap();
+        assert!(
+            s.steps()[last_login - 1] == "argv: status",
+            "{:?}",
+            s.steps()
+        );
+        assert!(crate::fsutil::is_private_dir(&s.state()));
     }
 
     #[test]
@@ -386,6 +444,7 @@ mod tests {
                 Input::Lines(&mut lines),
                 &store,
                 &maker(&s),
+                &s.state(),
                 &mut Vec::new(),
             )
             .unwrap_err()
@@ -410,6 +469,7 @@ mod tests {
             Input::Lines(&mut lines),
             &store,
             &maker(&s),
+            &s.state(),
             &mut Vec::new(),
         )
         .unwrap_err();

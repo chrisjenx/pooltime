@@ -1,7 +1,7 @@
 //! `pooltime secrets`: deploy keys from a Bitwarden collection, held in memory as [`Secret`]s
 //! (see `docs/specs/2026-12-19-deploy-secrets.md`). The values come from a [`SecretSource`]
-//! (`bw` now: [`BwSource`]); the login it needs is kept by a [`CredStore`] (the Keychain:
-//! [`KeychainStore`]). [`run::run`] gives them to a command, its output passed through a
+//! (`bw` now: [`BwSource`]); the login it needs is kept by a [`CredStore`] (a private file:
+//! [`FileStore`]). [`run::run`] gives them to a command, its output passed through a
 //! [`mask::Masker`].
 
 pub mod bw;
@@ -12,7 +12,7 @@ pub mod store;
 use std::collections::BTreeMap;
 
 pub use bw::BwSource;
-pub use store::{CredStore, Creds, KeychainStore};
+pub use store::{CredStore, Creds, FileStore};
 
 /// A secret value. `Debug` and `Display` never print it.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize)]

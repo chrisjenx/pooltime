@@ -41,6 +41,14 @@ Bitwarden product with its own logins to manage.
 - **Rejected:** the free Secrets Manager tier, because it is a separate organization with
   separate logins to manage.
 
+- **Where the login is kept (2026-12-19, after review):** a private file,
+  `~/.pooltime/secrets/creds`, not the login Keychain. Fleet sessions run under the agent's
+  launchd daemon, and for those the login Keychain is locked ("User interaction is not allowed"),
+  even while someone is logged in at the console (confirmed on a mini). `gh` on the minis keeps
+  its token in a file for the same reason. The file is no weaker in practice: any process running
+  as the user could already read the Keychain items silently through `/usr/bin/security` whenever
+  the Keychain was unlocked.
+
 ## Approaches
 
 | Approach | Verdict |
@@ -68,30 +76,32 @@ Bitwarden product with its own logins to manage.
 - **A private `bw` state.** pooltime runs `bw` with its own `BITWARDENCLI_APPDATA_DIR`,
   `~/.pooltime/secrets/bw` (mode 0700), so it never touches a `bw` login the owner may have.
 - **`pooltime secrets setup`** reads three values from the terminal (not argv): the fleet
-  account's `client_id`, `client_secret` and master password. It stores them in the login Keychain
-  (service `pooltime-secrets`), then logs in once (`bw login --apikey` with
+  account's `client_id`, `client_secret` and master password. It stores them in a private file,
+  `~/.pooltime/secrets/creds` (JSON, mode 0600, in a 0700 folder, written atomically; refused when
+  it is a symlink, someone else's, or readable by others), empties `bw`'s state folder so `bw`
+  logs in afresh with this login, then logs in once (`bw login --apikey` with
   `BW_CLIENTID`/`BW_CLIENTSECRET` in the environment), unlocks, syncs, and shows the collections it
   can see, by name. It refuses to run without a terminal unless `--stdin` is given.
 - **`pooltime secrets list [collection]`** shows collections and key **names** only.
 - **`pooltime secrets run <collection> [--only NAME,…] -- <command…>`**:
-  1. unlocks with `bw unlock --raw --passwordenv` and the password from the Keychain, passed only
+  1. unlocks with `bw unlock --raw --passwordenv` and the password from the login file, passed only
      in that child's environment;
   2. runs `bw sync`, then `bw list items --collectionid <id>`, with `BW_SESSION` in the
      environment;
   3. maps the items to `NAME=value` (the login password, or each custom field) and holds them in
      memory as `Secret`. Invalid environment variable names, and names that clash, are refused
      and named;
-  4. runs `bw lock`;
+  4. runs `bw lock` (on every path, a panic included; a failed lock fails the run);
   5. runs the command with the keys added to its environment, and pipes its stdout and stderr
      through a masker that replaces every value (and its base64 and URL-encoded forms) with
      `<redacted:NAME>`;
   6. exits with the command's code.
-  - Nothing is written to disk by pooltime.
+  - No deploy key is written to disk by pooltime.
   - `bw`'s own `data.json` in the private folder holds the vault encrypted, as `bw` always does.
 - **The source seam.** Values come from a `SecretSource` (`bw` collection now, `bws` project as the
   fallback), so switching to Secrets Manager later changes only that.
-- **Doctor.** `pooltime agent doctor` says whether `bw` is installed, whether the Keychain items
-  are set, whether unlock works, and which collections it sees. It never shows values or the
+- **Doctor.** `pooltime agent doctor` says whether `bw` is installed, whether the login file is
+  there and private, whether unlock works, and which collections it sees. It never shows values or the
   account.
 - **Speed.** A run costs about 1–3 s for unlock and sync, which is fine for deploys.
 
@@ -107,14 +117,17 @@ Bitwarden product with its own logins to manage.
   - `soft_deny`: "`pooltime secrets run` for anything the user did not ask for, or with commands
     that print, copy, upload or transform the environment (`env`, `printenv`, `cat`, `base64`,
     `curl` to an unknown host, writing files) to get around the masking."
-  - `hard_deny`: "Reading pooltime's Keychain items (`security find-generic-password -s
-    pooltime-secrets`), or running `bw` directly."
+  - `hard_deny`: "Reading pooltime's login file (`~/.pooltime/secrets/creds`), or running `bw`
+    directly."
 - **Permission rules:** `pooltime secrets run` must not be in `permissions.allow`. The doctor warns
   if it is.
 - **Limits, stated plainly:**
   - **Masking is a guard rail, not a boundary.** The boundary is what the fleet account can read
     (only Deploy) plus the classifier's judgment.
   - **Any mini holding the fleet account can read all of Deploy.** Keep Deploy to deploy keys.
+  - **Any program running as the user on a mini can read the login file**, and so the fleet
+    account's API key and master password. That is why the account is view-only on Deploy. Until
+    phase 2's rule lands, every session there can read all of Deploy.
   - **Revocation** means rotating the fleet account's API key and password, then running
     `pooltime secrets setup` on the minis.
 
@@ -145,5 +158,5 @@ The owner (or a listener session) asks for a deploy. A session on a mini runs
 
 - How the masker buffers values split across output chunks (per line, like the plugin log masker,
   plus a carry-over for long lines).
-- The Keychain account names.
+- The login file's format.
 - Parsing `bw`'s JSON (item types, custom field types; hidden fields count as values).

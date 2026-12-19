@@ -9,8 +9,7 @@ command needs them.
 pooltime secrets run Deploy -- ./deploy.sh
 ```
 
-> **macOS only.** The login is kept in the Keychain. Elsewhere, `pooltime secrets` says it needs
-> macOS.
+> **macOS only.** Elsewhere, `pooltime secrets` says it needs macOS.
 
 ## Setup in Bitwarden (once)
 
@@ -34,11 +33,12 @@ pooltime secrets setup
 ```
 
 `setup` asks for the `client_id`, the `client_secret` and the fleet account's master password,
-none of them shown as you type, and never on the command line. It saves them in the login Keychain,
-then logs in, unlocks, syncs and lists the collections the account can see:
+none of them shown as you type, and never on the command line. It saves them in a private file,
+`~/.pooltime/secrets/creds`, starts `bw` afresh, then logs in, unlocks, syncs and lists the
+collections the account can see:
 
 ```text
-Saved the Bitwarden login in the Keychain (service pooltime-secrets).
+Saved the Bitwarden login in ~/.pooltime/secrets/creds.
 The fleet account sees these collections:
   Deploy
 ```
@@ -49,13 +49,20 @@ The fleet account sees these collections:
   line is refused.
 - **If Bitwarden fails** (a wrong password, no network), `setup` prints the error and exits
   non-zero, but the login stays saved. Fix the cause, then check with `pooltime secrets list`, or
-  run `pooltime secrets setup` again to change the login.
-- **Where things are.** The Keychain items have the service `pooltime-secrets` and the accounts
-  `bw-client-id`, `bw-client-secret` and `bw-password`. They are written and read through
-  `/usr/bin/security`, so a machine with nobody at it reads them without a prompt (the login
-  Keychain must be unlocked, as it is after login). pooltime runs `bw` with its own state folder,
-  `~/.pooltime/secrets/bw` (mode 0700), so it never touches a `bw` login of yours. `bw` keeps the
-  vault there encrypted, as it always does. pooltime itself writes no key to disk.
+  run `pooltime secrets setup` again to change the login. Each `setup` empties `bw`'s state
+  folder, so `bw` logs in again with the login just given (after a rotated API key, a changed
+  password or a different fleet account).
+- **Where things are.** The login is in `~/.pooltime/secrets/creds`, a JSON file (`client_id`,
+  `client_secret`, `password`) with mode 0600 in a folder with mode 0700. It is written atomically
+  (a new 0600 file, then renamed over the old one). pooltime refuses to read it when it is a
+  symlink, isn't yours, or others can read it, and says how to fix that. pooltime runs `bw` with
+  its own state folder, `~/.pooltime/secrets/bw` (mode 0700), so it never touches a `bw` login of
+  yours. `bw` keeps its login state and the vault there, the vault encrypted, as it always does.
+  pooltime writes no deploy key to disk.
+- **Why a file, not the Keychain.** Fleet sessions on a mini run under the agent's launchd daemon,
+  and there the login Keychain is locked ("User interaction is not allowed"), even while someone
+  is logged in at the console. A file works with nobody there, the same way `gh` keeps its token
+  on the minis.
 
 ## Commands
 
@@ -93,15 +100,18 @@ read access to each. Within one collection, use `--only` so a command gets just 
 ## Checking a machine
 
 `pooltime agent doctor` has a few `deploy keys:` lines: whether `bw` is installed and its version,
-whether the login is in the Keychain, whether it unlocks, and which collections it sees. It never
+whether the login is saved, whether it unlocks, and which collections it sees. It never
 shows a value or the account. A machine that was never set up shows `i deploy keys: not set up`,
 for information, not as a failure.
 
 ## What is never shown
 
-No value, `client_secret`, master password or account email goes into argv, a log, an error, the
-fleet server or a file pooltime writes. They reach `bw` only in its environment, each in the step
-that needs it; `bw`'s own error text is cleaned of them before it is shown.
+No deploy key value, `client_id`, `client_secret`, master password or account email goes into
+argv, a log, an error, or the fleet server. They reach `bw` only in its environment, each in the
+step that needs it; `bw`'s own error text is cleaned of them before it is shown. No deploy key is
+written to a file. The fleet account's login (`client_id`, `client_secret` and master password)
+is the one exception, on purpose: `setup` writes it to `~/.pooltime/secrets/creds` so unattended
+runs can unlock (see Limits).
 
 | Problem | What you see |
 |---|---|
@@ -121,6 +131,12 @@ that needs it; `bw`'s own error text is cleaned of them before it is shown.
   account, so one machine can't be revoked on its own.
 - **A failed lock stops the run.** If `bw lock` fails after the keys were read, `run` reports it
   and the command does not run.
+- **Any program running as you on the machine can read the login.** That includes every Claude
+  session there: it can read `~/.pooltime/secrets/creds`, and with it the fleet account's API key
+  and master password, and so every key in the collections that account sees. This is why the
+  fleet account has view-only access to `Deploy` and nothing else. A later phase adds an auto mode
+  rule that stops Claude sessions from reading the file. Until then, treat every session on a
+  machine with the login as able to read all of `Deploy`. To revoke, see Revoking.
 - **No rules guard its use yet.** Don't put `pooltime secrets run` in a profile's
   `permissions.allow`. Auto mode rules that allow it only for deploys you asked for come later.
 - **Speed.** Unlocking and syncing take about 1 to 3 seconds per run.
@@ -128,7 +144,8 @@ that needs it; `bw`'s own error text is cleaned of them before it is shown.
 ## Revoking
 
 Rotate the fleet account's API key and change its password in Bitwarden. Every machine then fails
-to unlock until you run `pooltime secrets setup` on it with the new login. To take one collection
+to unlock until you run `pooltime secrets setup` on it with the new login; run it on each mini
+that should keep access. A machine you don't set up again keeps a login that no longer works. To take one collection
 away, remove the fleet account's access to it.
 
 ## Fallback: Bitwarden Secrets Manager
