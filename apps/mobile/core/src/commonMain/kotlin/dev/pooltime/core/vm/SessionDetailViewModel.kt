@@ -84,6 +84,10 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import dev.pooltime.core.proto.Capability
+import dev.pooltime.core.sessions.MoveChoice
+import dev.pooltime.core.sessions.canMove
+import dev.pooltime.core.sessions.moveBlocked
+import dev.pooltime.core.sessions.moveChoices
 import dev.pooltime.core.proto.RewindMode
 import dev.pooltime.core.proto.RewindOutcome
 import dev.pooltime.core.rewind.RewindComposer
@@ -128,6 +132,12 @@ data class SessionDetailUi(
     val tunnels: Boolean = false,
     /** The machine also opens ports no session owns. */
     val anyPort: Boolean = false,
+    /** The fleet server moves sessions: "Move to…" is offered ([canMove]). */
+    val canMove: Boolean = false,
+    /** Where the session can move to. */
+    val moveChoices: List<MoveChoice> = emptyList(),
+    /** Why it can't be moved now (shown on the greyed-out action); null when it can. */
+    val moveBlocked: String? = null,
 )
 
 /** The transcript as rows, rebuilt off the main thread and conflated while batches stream in. */
@@ -415,6 +425,9 @@ class SessionDetailViewModel(
             canUpload = canUpload(machine, s.snapshot),
             tunnels = session != null && loopbackSupported && tunnelsAvailable(s.snapshot, session.machine),
             anyPort = session != null && loopbackSupported && anyPortAllowed(s.snapshot, session.machine),
+            canMove = session != null && canMove(s.snapshot),
+            moveChoices = if (session != null && s.snapshot != null) moveChoices(s.snapshot, session) else emptyList(),
+            moveBlocked = if (session != null && s.snapshot != null) moveBlocked(s.snapshot, session) else null,
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionDetailUi())
 
@@ -601,6 +614,18 @@ class SessionDetailViewModel(
     }
 
     fun rename(name: String) = act("Renamed") { repo.rename(currentId, name) }
+
+    /** Move the session to [to] (a machine, `@remote` or `@local`); its progress shows on the session. */
+    fun move(to: String) = act(null) {
+        val started = repo.move(currentId, to)
+        _messages.tryEmit("Moving to ${started.to.ifEmpty { to }}…")
+    }
+
+    /** Give up the move the session is in (it stays where it is). */
+    fun abortMove() {
+        val m = ui.value.session?.moving ?: return
+        act("Aborting the move…") { repo.abortMove(currentId, m.moveId) }
+    }
 
     // --- Rewind (as Claude Code's Esc Esc): the flow outlives this screen, see [SessionRewind].
 

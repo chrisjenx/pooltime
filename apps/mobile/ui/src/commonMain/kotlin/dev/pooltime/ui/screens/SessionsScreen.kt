@@ -71,6 +71,7 @@ import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.summary
+import dev.pooltime.core.sessions.moveNote
 import dev.pooltime.core.sessions.tilde
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.SessionsUi
@@ -472,7 +473,17 @@ private fun SessionRow(s: FleetSession, now: Long, folderMode: Boolean, selected
                 val sum = summary(s)
                 val line = if (folderMode) "${stateLabel(s)}${if (sum.isNotEmpty()) " · $sum" else ""}" else sum
                 val blocked = s.state == dev.pooltime.core.proto.SessionState.Blocked
-                if (line.isNotEmpty()) {
+                // A move (running, or lately ended) says where it is in place of the summary.
+                val move = s.moving?.let(::moveNote)
+                if (move != null) {
+                    Text(
+                        move.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = moveColor(move.tone),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (line.isNotEmpty()) {
                     // What a waiting session needs gets two lines; anything else one, so rows stay compact.
                     Text(
                         line,

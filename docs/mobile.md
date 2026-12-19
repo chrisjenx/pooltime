@@ -294,6 +294,17 @@ otherwise the menu and the long press say why. Behind a reverse proxy, the proxy
 rewind's answer comes only when it is done. How the agent does it, and its limits (files
 changed by Bash or subagents are not restored): [fleet.md](fleet.md#rewinding-a-session).
 
+## Moving a session
+
+**Move to…** in a session's menu moves it to another machine with its conversation and uncommitted
+work: `@remote` or `@local` (the server picks the machine there), or a machine by name. Only machines
+that are online and serve the session's Claude profile are listed, never its own. The session
+finishes what it is doing first. The step shows on the session's row and under its bar (`moving →
+mini-1 · packing`), with an error in red and a warning (`schedule not restored`) in amber. Until
+the move is committed, **Abort move** keeps the session where it was. A push says "Moved to
+mini-1" or "Move failed". The action is hidden when the fleet server can't move sessions. A forced
+move (stop whatever runs, or go to an older Claude Code) is only in the CLI: `pooltime fleet move`.
+
 ## Shortcuts and sharing
 
 Long press the app icon for **New session** and **New chat** (Android shortcuts, iOS quick actions);
