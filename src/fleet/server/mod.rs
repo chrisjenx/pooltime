@@ -186,9 +186,20 @@ impl SavedJoin {
 /// The machines' last known sessions under [`Settings::known_dir`].
 const KNOWN_FILE: &str = "sessions.json";
 
-/// How often the machines' last known sessions are saved (when they changed): a restart loses
-/// at most this much of what they reported.
+/// How often the machines' last known sessions are looked at, and saved when a machine's
+/// sessions, profiles or capabilities changed or it went offline or came back.
 const KNOWN_SAVE: Duration = Duration::from_secs(10);
+
+/// Saved again at least this often while anything is kept, so "offline since" after a restart
+/// is off by at most this much.
+const KNOWN_REFRESH: Duration = Duration::from_secs(10 * 60);
+
+/// What the last save of `sessions.json` held ([`registry::Registry::known_key`]) and when.
+#[derive(Debug, Default)]
+struct KnownSaved {
+    key: Option<u64>,
+    at: Option<Instant>,
+}
 
 /// `sessions.json` under `dir`; none when missing or unreadable (logged).
 fn load_known(dir: &Path) -> Option<registry::Known> {
@@ -565,28 +576,50 @@ impl FleetState {
         };
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut last: Option<Vec<u8>> = None;
+            let mut saved = KnownSaved::default();
             loop {
                 tokio::time::sleep(KNOWN_SAVE).await;
                 let Some(state) = weak.upgrade() else { return };
-                state.save_known(&dir, &mut last);
+                let now = Instant::now();
+                let Some((key, bytes)) = state.known_due(&saved, now) else {
+                    continue;
+                };
+                drop(state);
+                // The file can be made again from the next reports, so no fsync; off the
+                // runtime's threads.
+                let path = dir.join(KNOWN_FILE);
+                let wrote = crate::background::blocking(move || {
+                    crate::fsutil::atomic_write_relaxed(&path, &bytes, 0o600)
+                })
+                .await;
+                match wrote {
+                    Ok(Ok(())) => {
+                        saved = KnownSaved {
+                            key: Some(key),
+                            at: Some(now),
+                        }
+                    }
+                    Ok(Err(e)) => tracing::warn!(error = %e, "can't save the machines' sessions"),
+                    Err(e) => tracing::warn!(error = %e, "saving the machines' sessions failed"),
+                }
             }
         });
     }
 
-    /// Write `sessions.json` under `dir` unless it would hold `last` (what was written last).
-    fn save_known(&self, dir: &Path, last: &mut Option<Vec<u8>>) {
-        let known = self.registry().known(Instant::now());
-        let Ok(bytes) = serde_json::to_vec(&known) else {
-            return;
-        };
-        if last.as_ref() == Some(&bytes) {
-            return;
+    /// What to write to `sessions.json` now, with its key: `None` while nothing worth saving
+    /// changed since `saved` and it is less than [`KNOWN_REFRESH`] old.
+    fn known_due(&self, saved: &KnownSaved, now: Instant) -> Option<(u64, Vec<u8>)> {
+        let reg = self.registry();
+        let key = reg.known_key(now);
+        let fresh = saved
+            .at
+            .is_some_and(|t| now.saturating_duration_since(t) < KNOWN_REFRESH);
+        if saved.key == Some(key) && fresh {
+            return None;
         }
-        match crate::fsutil::atomic_write(&dir.join(KNOWN_FILE), &bytes, 0o600) {
-            Ok(()) => *last = Some(bytes),
-            Err(e) => tracing::warn!(error = %e, "can't save the machines' sessions"),
-        }
+        let known = reg.known(now);
+        drop(reg);
+        serde_json::to_vec(&known).ok().map(|b| (key, b))
     }
 
     /// Re-push peer snapshots when a machine goes offline (reports push them otherwise). Needs a
@@ -1119,10 +1152,22 @@ mod tests {
             name: "worker".into(),
             ..Default::default()
         });
-        first.registry().report("m1", report, Instant::now());
-        let mut last = None;
-        first.save_known(d.path(), &mut last);
-        assert!(last.is_some());
+        let t0 = Instant::now();
+        first.registry().report("m1", report.clone(), t0);
+        let (key, bytes) = first
+            .known_due(&KnownSaved::default(), t0)
+            .expect("first save");
+        crate::fsutil::atomic_write_relaxed(&d.path().join(KNOWN_FILE), &bytes, 0o600).unwrap();
+        let saved = KnownSaved {
+            key: Some(key),
+            at: Some(t0),
+        };
+        // A report that changes only the numbers: not written again until the refresh.
+        report.load.load1 = Some(3.0);
+        let t1 = t0 + Duration::from_secs(1);
+        first.registry().report("m1", report, t1);
+        assert!(first.known_due(&saved, t1).is_none());
+        assert!(first.known_due(&saved, t0 + KNOWN_REFRESH).is_some());
         drop(first);
         let second = FleetState::new(
             FleetAuth::open(&d.path().join("fleet.db")).unwrap(),
@@ -1136,10 +1181,6 @@ mod tests {
         assert_eq!(snap.offline_sessions[0].machine, "m1");
         assert_eq!(snap.offline_sessions[0].info.name, "worker");
         assert!(snap.offline_sessions[0].offline_since.is_some());
-        // Unchanged: not written again.
-        let before = last.clone();
-        second.save_known(d.path(), &mut last);
-        assert_eq!(last, before);
     }
 
     fn state_in(d: &Path) -> Arc<FleetState> {

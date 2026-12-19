@@ -569,15 +569,19 @@ lookups for 1 to 10 minutes, depending on the reason.
 When a machine goes offline (it restarts, sleeps or loses the network), its sessions stay in the
 list, under **Offline** at the bottom, as it last reported them: `mini-1 offline for 12m ·
 reconnects when it is back`. They don't count toward the header's totals. Opening one waits:
-the status line says so and the session opens by itself once its machine lists it again (`Esc`
-stops waiting). Replies, stop, remove, pin, rename and moves are refused with the machine's name
+the status line says so until the session opens by itself once its machine lists it again.
+`Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, remove, pin, rename and moves are refused with the machine's name
 rather than sent. The phone app lists them the same way and marks the session's own screen.
 
 When the machine is back, the sessions it lists again are live under their own ids. Those it
 does not list yet show `mini-1 is back: reconnecting…` for up to 2 minutes while its agent
 restores them, then go. The server keeps a machine's last known sessions for 7 days and saves
 them in `sessions.json` beside `fleet.db`, so a machine still offline after the fleet server
-restarts is listed with them too. In the snapshot they are `offline_sessions`, each with
+restarts is listed with them too. Only what those rows need is saved (sessions, profiles,
+capabilities, when it was last heard from), when a machine's sessions change or it goes offline or
+comes back, and at least every 10 minutes. After a restart such a machine stays offline, with its
+saved sessions, until its agent sends a full report (within about 10 seconds of reconnecting),
+and nothing is sent to it before then. In the snapshot they are `offline_sessions`, each with
 `offline_since` (Unix ms), apart from `sessions`, so older views and apps simply don't show them.
 
 ### Opening a session

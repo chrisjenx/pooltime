@@ -322,12 +322,10 @@ impl Registry {
         }
     }
 
-    /// How long since `machine` was last heard from; `None` when it hasn't reported since this
-    /// server started.
+    /// How long since `machine` was last heard from (counting the time before a restart for one
+    /// restored from [`Known`]); `None` when it is not known.
     pub fn unheard_for(&self, machine: &str, now: Instant) -> Option<Duration> {
-        self.machines
-            .get(machine)
-            .map(|e| now.saturating_duration_since(e.last_seen))
+        self.machines.get(machine).map(|e| e.unheard(now))
     }
 
     /// Use these project weights for placements from now on.
@@ -470,7 +468,12 @@ impl Registry {
     pub fn touch(&mut self, name: &str, now: Instant) -> Option<Arc<Notify>> {
         let stale = self.stale_after;
         let e = self.machines.get_mut(name)?;
-        if e.restored || now.saturating_duration_since(e.last_seen) >= stale {
+        if e.restored {
+            // Restored from [`Known`]: what it had then may be days old, so it stays offline
+            // (its sessions too) until its first real report.
+            return Some(e.notify.clone());
+        }
+        if now.saturating_duration_since(e.last_seen) >= stale {
             e.came_back(now);
             e.reclaim(true, now);
             e.peers_sent = None;
@@ -641,20 +644,53 @@ impl Registry {
             .iter()
             .filter(|(_, e)| self.phase(e, now) != 3)
             .map(|(name, e)| {
-                let mut report = e.report.clone();
+                // Only what an offline row needs: not the load and resources, which change on
+                // every report.
+                let mut sessions = e.report.sessions.clone();
                 for c in &e.carry {
-                    if !report.sessions.iter().any(|s| s.session_id == c.session_id) {
-                        report.sessions.push(c.clone());
+                    if !sessions.iter().any(|s| s.session_id == c.session_id) {
+                        sessions.push(c.clone());
                     }
                 }
                 KnownMachine {
                     name: name.clone(),
-                    seen_ms: e.seen_ms,
-                    report,
+                    seen_ms: e.seen_ms - e.seen_ms % 60_000,
+                    report: MachineReport {
+                        machine: name.clone(),
+                        capabilities: e.report.capabilities.clone(),
+                        sessions,
+                        profiles: e.report.profiles.clone(),
+                        role: e.report.role,
+                        location: e.report.location,
+                        ..MachineReport::default()
+                    },
                 }
             })
             .collect();
         Known { machines }
+    }
+
+    /// Changes when what [`Registry::known`] saves changes in a way worth writing at once: a
+    /// machine's sessions (by id), profiles or capabilities, or it going offline or coming back.
+    /// Cheap: nothing is cloned.
+    pub fn known_key(&self, now: Instant) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (name, e) in &self.machines {
+            let phase = self.phase(e, now);
+            if phase == 3 {
+                continue;
+            }
+            (name, phase).hash(&mut h);
+            for s in e.report.sessions.iter().chain(&e.carry) {
+                s.session_id.hash(&mut h);
+            }
+            for p in &e.report.profiles {
+                p.id.hash(&mut h);
+            }
+            e.report.capabilities.hash(&mut h);
+        }
+        h.finish()
     }
 
     /// List the machines `known` kept, offline (with their sessions) until each is heard from.
@@ -952,11 +988,16 @@ impl Registry {
         command: Command,
         now: Instant,
     ) -> Result<(String, oneshot::Receiver<CommandResult>), EnqueueError> {
-        let stale = self.stale_after;
+        if !self
+            .machines
+            .get(machine)
+            .is_some_and(|e| self.online(e, now))
+        {
+            return Err(EnqueueError::Offline(machine.to_string()));
+        }
         let e = self
             .machines
             .get_mut(machine)
-            .filter(|e| now.saturating_duration_since(e.last_seen) < stale)
             .ok_or_else(|| EnqueueError::Offline(machine.to_string()))?;
         let needed = command
             .capability()
@@ -1343,6 +1384,74 @@ mod tests {
         let snap = fresh.snapshot(t0);
         assert_eq!(rows(&snap.sessions), [("a", "s2")]);
         assert_eq!(rows(&snap.offline_sessions), [("a", "s1")]);
+    }
+
+    #[test]
+    fn known_keeps_what_an_offline_row_needs_and_its_key_ignores_load() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = report(&["s1"]);
+        rep.load.load1 = Some(1.5);
+        rep.resources.disk_free_bytes = Some(1 << 30);
+        r.report("a", rep.clone(), t0);
+        let k = r.known(t0);
+        let saved = &k.machines[0];
+        assert_eq!(saved.seen_ms % 60_000, 0, "rounded to the minute");
+        assert_eq!(saved.report.load, Default::default());
+        assert_eq!(saved.report.resources, Default::default());
+        assert!(saved.report.repos.is_empty());
+        assert_eq!(saved.report.capabilities, rep.capabilities);
+        assert_eq!(saved.report.sessions.len(), 1);
+        let key = r.known_key(t0);
+        // A heartbeat report with other numbers: nothing worth saving changed.
+        let mut busier = rep.clone();
+        busier.load.load1 = Some(7.0);
+        busier.resources.disk_free_bytes = Some(1 << 20);
+        let t1 = t0 + Duration::from_secs(1);
+        r.report("a", busier, t1);
+        assert_eq!(r.known_key(t1), key);
+        let t2 = t0 + Duration::from_secs(2);
+        r.report("a", report(&["s1", "s2"]), t2);
+        let listed = r.known_key(t2);
+        assert_ne!(listed, key, "a new session");
+        let off = t2 + Duration::from_secs(16);
+        assert_ne!(r.known_key(off), listed, "going offline");
+    }
+
+    #[test]
+    fn a_restored_machine_takes_no_commands_and_a_heartbeat_alone_does_not_make_it_live() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&["s1"]), t0);
+        let known = r.known(t0);
+        let mut fresh = Registry::new(Duration::from_secs(15));
+        fresh.restore(known, t0);
+        let stop = || Command::Stop {
+            session_id: "s1".into(),
+        };
+        assert!(matches!(
+            fresh.enqueue("a", stop(), t0),
+            Err(EnqueueError::Offline(_))
+        ));
+        assert!(fresh.touch("a", t0).is_some(), "its poll is still woken");
+        let snap = fresh.snapshot(t0);
+        assert!(snap.sessions.is_empty(), "the saved sessions are not live");
+        assert!(!snap.machines[0].online);
+        assert_eq!(rows(&snap.offline_sessions), [("a", "s1")]);
+        assert!(matches!(
+            fresh.enqueue("a", stop(), t0),
+            Err(EnqueueError::Offline(_))
+        ));
+        assert!(
+            fresh
+                .unheard_for("a", t0)
+                .is_some_and(|d| d >= r.unheard_for("a", t0).unwrap()),
+            "the time before the restart counts"
+        );
+        // Its first real report makes it live.
+        fresh.report("a", report(&["s1"]), t0);
+        assert_eq!(rows(&fresh.snapshot(t0).sessions), [("a", "s1")]);
+        assert!(fresh.enqueue("a", stop(), t0).is_ok());
     }
 
     #[test]

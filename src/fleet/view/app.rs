@@ -18,6 +18,8 @@ use crate::fleet::proto::{capability, server_capability, FleetSession, SessionIn
 use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
+/// How long a session of an offline machine is waited for before the view gives up opening it.
+pub const WAIT_OPEN_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long a first ctrl+x (or Esc on typed text) waits for the second.
 const CONFIRM_WINDOW: Duration = Duration::from_millis(1500);
 /// How long a new session to open waits to be listed when its answer did not carry its row
@@ -186,6 +188,16 @@ pub struct Status {
     pub text: String,
     pub error: bool,
     at: Instant,
+}
+
+/// [`App::wait_to_open`]'s wait.
+struct WaitOpen {
+    id: String,
+    machine: String,
+    name: String,
+    since: Instant,
+    /// What the status line shows while waiting.
+    status: Status,
 }
 
 /// A new session the fleet does not list yet.
@@ -410,8 +422,9 @@ pub struct App {
     quit_armed: Option<Instant>,
     pending_attach: Option<Awaited>,
     /// A session opened while its machine was offline: opened once a snapshot lists it live
-    /// again (Esc stops waiting).
-    waiting_open: Option<String>,
+    /// again, unless Esc, opening something else, or [`WAIT_OPEN_FOR`] stops the wait. Its
+    /// status shows meanwhile.
+    waiting_open: Option<WaitOpen>,
     /// New sessions shown (and selectable) before the fleet lists them.
     starting: Vec<Starting>,
     /// Sessions a start took by name ([`Starting::likely`]), so no later start takes them too.
@@ -876,6 +889,7 @@ impl App {
         self.status
             .as_ref()
             .filter(|s| within(Some(s.at), now, STATUS_SHOWN))
+            .or(self.waiting_open.as_ref().map(|w| &w.status))
     }
 
     /// Sessions a first ctrl+x armed for removal.
@@ -1091,19 +1105,48 @@ impl App {
     /// Open `s`, whose machine is offline, once a snapshot lists it live again (Esc stops
     /// waiting).
     pub fn wait_to_open(&mut self, s: &FleetSession, now: Instant) {
-        self.waiting_open = Some(s.info.session_id.clone());
-        self.set_status(
-            format!(
+        let status = Status {
+            text: format!(
                 "{} is offline: {} opens once it is back · esc stops waiting",
                 s.machine, s.info.name
             ),
-            false,
-            now,
-        );
+            error: false,
+            at: now,
+        };
+        self.status = Some(status.clone());
+        self.waiting_open = Some(WaitOpen {
+            id: s.info.session_id.clone(),
+            machine: s.machine.clone(),
+            name: s.info.name.clone(),
+            since: now,
+            status,
+        });
+    }
+
+    /// Stop waiting for an offline session when `action` opens something else.
+    fn opened_other(&mut self, action: &Action) {
+        let other = match action {
+            Action::Attach(s) => s.offline_since.is_none(),
+            Action::Dispatch { .. } => true,
+            _ => false,
+        };
+        if other {
+            self.waiting_open = None;
+        }
     }
 
     pub fn take_pending_attach(&mut self, now: Instant) -> Option<FleetSession> {
-        if let Some(id) = self.waiting_open.clone() {
+        if let Some(w) = self
+            .waiting_open
+            .take_if(|w| now.saturating_duration_since(w.since) >= WAIT_OPEN_FOR)
+        {
+            self.set_status(
+                format!("{} is still offline: gave up opening {}", w.machine, w.name),
+                true,
+                now,
+            );
+        }
+        if let Some(id) = self.waiting_open.as_ref().map(|w| w.id.clone()) {
             match self.snap.sessions.iter().find(|s| s.info.session_id == id) {
                 Some(s) if s.offline_since.is_none() => {
                     self.waiting_open = None;
@@ -1323,6 +1366,12 @@ impl App {
     /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        let action = self.mouse(kind, at, now);
+        self.opened_other(&action);
+        action
+    }
+
+    fn mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
         match kind {
             MouseEventKind::Moved => {
                 self.hover = match at {
@@ -1366,6 +1415,12 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let action = self.key(key, now);
+        self.opened_other(&action);
+        action
+    }
+
+    fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
         if self.swallowing(&key, now) {
             return Action::None;
         }
@@ -2903,6 +2958,54 @@ mod tests {
         snap.sessions.push(live);
         a.set_snapshot(snap);
         assert!(a.take_pending_attach(now).is_none());
+    }
+
+    /// `snap` with offline session `9` live again on machine `b`.
+    fn back_online(mut snap: Snapshot) -> Snapshot {
+        snap.machines[1].online = true;
+        let mut live = snap.offline_sessions.pop().unwrap();
+        live.offline_since = None;
+        snap.sessions.push(live);
+        snap
+    }
+
+    #[test]
+    fn opening_another_session_stops_waiting_for_an_offline_one() {
+        let (mut a, snap) = with_offline(false);
+        let now = Instant::now();
+        a.select(&RowId::session("9"));
+        a.handle_key(key(KeyCode::Enter), now);
+        a.select(&RowId::session("1"));
+        assert!(matches!(
+            a.handle_key(key(KeyCode::Enter), now),
+            Action::Attach(s) if s.info.session_id == "1"
+        ));
+        a.set_snapshot(back_online(snap));
+        assert!(
+            a.take_pending_attach(now).is_none(),
+            "not opened out of the blue later"
+        );
+    }
+
+    #[test]
+    fn waiting_for_an_offline_session_stays_shown_and_gives_up_after_a_while() {
+        let (mut a, snap) = with_offline(false);
+        let now = Instant::now();
+        a.select(&RowId::session("9"));
+        a.handle_key(key(KeyCode::Enter), now);
+        let later = now + STATUS_SHOWN * 3;
+        assert!(a.take_pending_attach(later).is_none());
+        let shown = a.status_now(later).expect("still shown").text.clone();
+        assert!(shown.contains("esc stops waiting"), "{shown}");
+        let past = now + WAIT_OPEN_FOR + Duration::from_secs(1);
+        assert!(a.take_pending_attach(past).is_none());
+        let why = a.status_now(past).expect("says so").text.clone();
+        assert!(
+            why.contains("still offline") && why.contains("gave up"),
+            "{why}"
+        );
+        a.set_snapshot(back_online(snap));
+        assert!(a.take_pending_attach(past).is_none());
     }
 
     fn type_text(a: &mut App, text: &str, now: Instant) {
