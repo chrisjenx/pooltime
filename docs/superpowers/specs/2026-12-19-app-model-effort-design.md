@@ -100,17 +100,30 @@ session's lock (`src/fleet/claude/lock.rs`, as replies and rewinds take it):
 - **Stopped** (no live worker): patch the flags. The change applies when the session next starts,
   which the next reply does (`claude respawn`, `actions.rs` `restart_to_deliver`). Answer
   `next_start`.
-- **Running, idle** (`done`, `failed`, `stopped`): `claude stop`, patch, `claude respawn`. Answer
-  `applied`.
-- **Running, mid-turn** (`working`, `blocked`): a restart would cut the turn off, so the agent
-  keeps the change as pending and applies it as above once the session's state leaves working and
-  blocked (checked on each report pass). Answer `after_turn`. A failure is kept on the pending
-  record so the app can show it.
+Whether a running session is busy comes from the agent's own activity reading
+(`src/fleet/claude/activity.rs`), not Claude Code's `working`, which it also says while the session
+only waits, and `done`, which it says while background work still runs:
+
+- **Running, nothing going on** (activity idle or stalled, or `done` with nothing in flight):
+  `claude stop`, patch, `claude respawn`. Answer `applied`. The session stays marked as
+  restarting (`lock::restarting`) until the respawn ends, also when it carries on in the
+  background, so a move's stop waits for it as it does for a reply's restart.
+- **Running, busy**: a turn runs (activity active), it waits for an answer (`blocked`), a reply
+  went in during the last 15 s or the transcript was written in the last 10 s (`claude agents`
+  lags behind the service), or subagents, background shells, MCP tasks or monitors it started
+  still run. A restart would cut that off, so the agent keeps the change pending and applies it
+  as above once none of that holds (checked on each report pass). Answer `after_turn`. A failure
+  is kept on the pending record so the app can show it; a change still waiting after a day fails
+  with `the session stayed busy for a day` instead of lapsing silently.
+- **Running, only a scheduled wake-up** (`/loop`, a session cron): refused with the reason. A
+  session-scoped cron dies with the process and a restart does not bring it back, and the session
+  is never free of it, so waiting would never end. Change it in a terminal, or stop the loop
+  first.
 
 `"default"` removes the flag (`--model` then comes from the profile's `model` setting again,
 `--effort` from its settings or the model's default). A move of a session with a pending change
-carries the session's flags as they are; the pending change stays on the old machine and lapses
-after a day.
+carries the session's flags as they are; the pending change stays on the old machine and fails
+after a day (shown for 15 minutes, then dropped).
 
 Cost: a respawn (MCP servers reconnect, monitors stop, seconds for a long session). Accepted: the
 change is explicit, and the sheet says so.

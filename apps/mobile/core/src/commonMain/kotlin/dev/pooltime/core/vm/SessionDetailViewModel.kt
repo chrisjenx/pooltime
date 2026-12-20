@@ -844,8 +844,10 @@ class SessionDetailViewModel(
      */
     fun changeModel(model: String?, effort: String?) {
         if (model == null && effort == null) return
-        val c = ui.value.model as? ModelControl.Shown ?: return
-        if (c is ModelControl.Pending && c.sending) return
+        // The op itself, not `ui` (combined from it, so a dispatch late): a second tap right after
+        // the first must see the first.
+        if (modelOp.value is ModelOp.Sending) return
+        ui.value.model as? ModelControl.Shown ?: return
         val info = ui.value.session?.modelInfo ?: return
         offlineNote()?.let {
             _messages.tryEmit(it)

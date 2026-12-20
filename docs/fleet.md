@@ -1009,9 +1009,12 @@ the `session_model` capability serve:
 - `POST /fleet/v1/sessions/{id}/model` `{"model": "sonnet", "effort": "low"}` (either may be left
   out; `"default"` goes back to the profile's): the agent sets the job's restart flags and restarts
   an idle session on them (`model_change: "applied"`), only sets them on a stopped one, which starts
-  on them with its next message (`"next_start"`), and keeps the change for a session mid-turn until
-  the turn ends (`"after_turn"`; a failure then shows in `model_info.pending.error`). It never
-  writes the profile's `settings.json`.
+  on them with its next message (`"next_start"`), and keeps the change for a busy session (a turn
+  running or just starting, or subagents, background shells or MCP tasks it started still
+  running) until that ends (`"after_turn"`; a failure, or a day of waiting, then shows in
+  `model_info.pending.error`). A session whose only pending work is a scheduled wake-up (`/loop`,
+  a session cron) is refused: a restart would lose the cron. It never writes the profile's
+  `settings.json`.
 - `effort` on `POST /fleet/v1/dispatch` (`claude --bg --effort=`), placed only on agents that list
   `session_model`.
 

@@ -417,11 +417,13 @@ impl ClaudeCli {
         match delivery {
             Delivery::Sent => {
                 timing.path = "sent";
+                super::model::note_reply(&key);
                 Ok(())
             }
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
             missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
                 timing.path = "restart";
+                super::model::note_reply(&key);
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
                 tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
                     .await??;

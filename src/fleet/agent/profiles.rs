@@ -505,9 +505,6 @@ impl ProfileSet {
     }
 }
 
-/// Whether the settings file points Claude Code at one of `endpoints` (this machine's pool,
-/// the fleet's inference gateway): `env.ANTHROPIC_BASE_URL` alone is read, and nothing of the
-/// file is ever logged.
 /// The `model` setting in a profile's `settings.json`, when it has one.
 pub fn default_model(settings_json: &Path) -> Option<String> {
     let text = std::fs::read_to_string(settings_json).ok()?;
@@ -519,6 +516,9 @@ pub fn default_model(settings_json: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether the settings file points Claude Code at one of `endpoints` (this machine's pool,
+/// the fleet's inference gateway): `env.ANTHROPIC_BASE_URL` alone is read, and nothing of the
+/// file is ever logged.
 pub fn pooled(settings_json: &Path, endpoints: &[String]) -> bool {
     let Ok(text) = std::fs::read_to_string(settings_json) else {
         return false;

@@ -33,8 +33,7 @@ const WIDE_TAIL: u64 = 2 * 1024 * 1024;
 const CACHE_MAX: usize = 512;
 /// How long a failed pending change is reported before it is dropped.
 const FAILED_KEPT: Duration = Duration::from_secs(15 * 60);
-/// How long a change may wait for its session's turn to end before it lapses (its session left
-/// this machine, say).
+/// How long a change may wait for its session's work to end before it fails.
 const PENDING_KEPT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// `flags` with every form of `flag` (`--flag v`, `--flag=v`) taken out, then `--flag value`
@@ -234,10 +233,85 @@ pub fn check(model: Option<&str>, effort: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Whether a session in `state` is mid-turn, so a restart would cut it off.
-fn mid_turn(state: SessionState) -> bool {
-    matches!(state, SessionState::Working | SessionState::Blocked)
+/// Why a restart now would cut something off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Busy {
+    /// Nothing runs: restart now.
+    No,
+    /// A turn runs, it waits for an answer, or one is about to start (a reply just went in, or
+    /// the transcript was just written): wait for it to end.
+    Turn,
+    /// Its turn ended but subagents, background shells, MCP tasks or monitors it started still
+    /// run (Claude Code says `done` meanwhile): wait for them.
+    Work,
+    /// Only a scheduled wake-up (`/loop`, a session cron) is pending. A session-scoped cron dies
+    /// with the process and a restart does not bring it back, and it never stops on its own.
+    Wake,
 }
+
+/// How long after a reply went in a session counts as starting a turn, whatever `claude agents`
+/// says yet (it lags a moment behind the service).
+const REPLY_SETTLE_MS: u64 = 15_000;
+/// A transcript written this recently means the session is still at it.
+const RECENT_WRITE_MS: u64 = 10_000;
+
+/// When a reply last went to each session (by its lock key), for [`busy`].
+static REPLIED: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+
+/// Note that a reply was just delivered to session `key` (or queued for its restart).
+pub fn note_reply(key: &str) {
+    let now = crate::util::now_ms();
+    let mut m = REPLIED.lock().unwrap_or_else(|p| p.into_inner());
+    m.retain(|_, at| now.saturating_sub(*at) < REPLY_SETTLE_MS);
+    m.insert(key.to_owned(), now);
+}
+
+fn replied_lately(keys: &[&str], now: u64) -> bool {
+    let m = REPLIED.lock().unwrap_or_else(|p| p.into_inner());
+    keys.iter().any(|k| {
+        m.get(*k)
+            .is_some_and(|at| now.saturating_sub(*at) < REPLY_SETTLE_MS)
+    })
+}
+
+/// What a restart of the session in `row` (`running`: its process is alive) would cut off, from
+/// the agent's own reading of its activity rather than Claude Code's `working`, which it also
+/// says while the session only waits.
+fn busy(config_dir: &Path, row: &SessionInfo, running: bool, keys: &[&str]) -> Busy {
+    use crate::fleet::proto::ActivityKind;
+    if !running {
+        return Busy::No;
+    }
+    if row.state == SessionState::Blocked {
+        return Busy::Turn;
+    }
+    let now = crate::util::now_ms();
+    if replied_lately(keys, now) {
+        return Busy::Turn;
+    }
+    match row.activity.as_ref() {
+        Some(a) if a.kind == ActivityKind::Active => return Busy::Turn,
+        Some(a) if a.kind == ActivityKind::Background => return Busy::Work,
+        Some(a) if a.wake_pending || a.kind == ActivityKind::Scheduled => return Busy::Wake,
+        // Idle or stalled: nothing a restart would lose.
+        Some(_) => return Busy::No,
+        // No reading beyond the state (no job file): trust it.
+        None if row.state == SessionState::Working => return Busy::Turn,
+        None => {}
+    }
+    let written = super::state::read(config_dir, &row.job_id)
+        .and_then(|j| j.transcript)
+        .and_then(|t| std::fs::metadata(t).ok()?.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    if written.is_some_and(|t| now.saturating_sub(t) < RECENT_WRITE_MS) {
+        return Busy::Turn;
+    }
+    Busy::No
+}
+
+const WAKE_REFUSAL: &str = "the session has a scheduled wake-up (/loop or a cron) that a restart \
+     would lose; stop the loop first, or change the model in a terminal";
 
 impl ClaudeCli {
     /// Change the model and/or effort session `session_id` runs on: a [`model_change`] value
@@ -252,26 +326,34 @@ impl ClaudeCli {
         let key = self.canonical_id(session_id).await;
         super::lock::refuse_if_moving(&[session_id, &key])?;
         let _turn = super::lock::wait(&key).await?;
+        // Again with the lock: a move may have started while this waited its turn.
+        super::lock::refuse_if_moving(&[session_id, &key])?;
         let (row, running) = self.session_row(session_id).await?;
-        if running && mid_turn(row.state) {
-            pending().insert(
-                row.session_id.clone(),
-                Pending {
-                    config_dir: self.resolved_config_dir(),
-                    model: model.map(str::to_owned),
-                    effort: effort.map(str::to_owned),
-                    since: crate::util::now_ms(),
-                    error: None,
-                    failed_at: None,
-                    applying: false,
-                },
-            );
-            tracing::info!(session = %row.session_id, "model change waits for the turn to end");
-            return Ok(model_change::AFTER_TURN);
+        let dir = self.resolved_config_dir();
+        match busy(&dir, &row, running, &[session_id, &key, &row.session_id]) {
+            Busy::Wake => bail!("{WAKE_REFUSAL}"),
+            Busy::Turn | Busy::Work => {
+                pending().insert(
+                    row.session_id.clone(),
+                    Pending {
+                        config_dir: dir,
+                        model: model.map(str::to_owned),
+                        effort: effort.map(str::to_owned),
+                        since: crate::util::now_ms(),
+                        error: None,
+                        failed_at: None,
+                        applying: false,
+                    },
+                );
+                tracing::info!(session = %row.session_id, "model change waits for the session's work to end");
+                return Ok(model_change::AFTER_TURN);
+            }
+            Busy::No => {}
         }
         // A new choice replaces one still waiting, or one that failed.
         pending().remove(&row.session_id);
-        self.restart_on(&row.job_id, running, model, effort).await?;
+        self.restart_on(&key, &row.job_id, running, model, effort)
+            .await?;
         tracing::info!(session = %row.session_id, restarted = running, "model change applied");
         Ok(if running {
             model_change::APPLIED
@@ -282,9 +364,11 @@ impl ClaudeCli {
 
     /// Patch job `job`'s restart flags; a running one is stopped first and restarted after
     /// (also when the patch fails, so it is not left stopped). The restart carries on in the
-    /// background after [`super::actions::RESTART_WAIT`].
+    /// background after [`super::actions::RESTART_WAIT`], with session `key` marked as
+    /// restarting ([`super::lock::restarting`]) until it ends, so a move's stop waits for it.
     async fn restart_on(
         &self,
+        key: &str,
         job: &str,
         running: bool,
         model: Option<&str>,
@@ -306,7 +390,10 @@ impl ClaudeCli {
         .and_then(|r| r);
         if running {
             let (cli, j) = (self.clone(), job.to_owned());
+            // Marked before the session's lock is let go.
+            let marked = super::lock::restarting(key);
             let restart = tokio::spawn(async move {
+                let _marked = marked;
                 cli.run_for(&["respawn", &j], None, super::actions::RESTART_TIMEOUT)
                     .await
                     .map(drop)
@@ -324,30 +411,58 @@ impl ClaudeCli {
         patched
     }
 
-    /// Apply the pending changes of this profile's sessions in `sessions` whose turn has ended
-    /// (or which stopped), each in the background. One that fails is kept with its error.
+    /// Apply the pending changes of this profile's sessions in `sessions` whose work has ended
+    /// (or which stopped), each in the background. One that fails is kept with its error; one
+    /// that waited [`PENDING_KEPT_MS`] in vain fails.
     pub fn apply_pending<'a>(&self, sessions: impl IntoIterator<Item = &'a SessionInfo>) {
         {
             let mut map = pending();
-            // Changes for sessions that left this machine (a move) or were removed lapse.
-            let cutoff = crate::util::now_ms().saturating_sub(PENDING_KEPT_MS);
-            map.retain(|_, p| p.since >= cutoff);
+            let now = crate::util::now_ms();
+            for p in map.values_mut() {
+                if p.error.is_none()
+                    && !p.applying
+                    && now.saturating_sub(p.since) >= PENDING_KEPT_MS
+                {
+                    p.error =
+                        Some("the session stayed busy for a day, so the change was dropped".into());
+                    p.failed_at = Some(SystemTime::now());
+                }
+            }
+            // Failures are shown for a while, then go (also those of sessions that left).
+            map.retain(|_, p| {
+                p.failed_at
+                    .is_none_or(|t| t.elapsed().unwrap_or_default() <= FAILED_KEPT)
+            });
             if map.is_empty() {
                 return;
             }
         }
         let dir = self.resolved_config_dir();
+        let waiting: std::collections::HashSet<String> = pending()
+            .iter()
+            .filter(|(_, p)| p.config_dir == dir && p.error.is_none() && !p.applying)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        // Read outside the lock (it reads job files): those whose work has ended. A wake-up
+        // never ends, so applying it says why it can't be done.
+        let ready: Vec<&SessionInfo> = sessions
+            .into_iter()
+            .filter(|s| waiting.contains(&s.session_id))
+            .filter(|s| {
+                matches!(
+                    busy(&dir, s, s.pid.is_some(), &[&s.session_id]),
+                    Busy::No | Busy::Wake
+                )
+            })
+            .collect();
         let due: Vec<(String, Pending)> = {
             let mut map = pending();
-            sessions
+            ready
                 .into_iter()
-                .filter(|s| !mid_turn(s.state) || s.pid.is_none())
                 .filter_map(|s| {
-                    let p = map.get_mut(&s.session_id)?;
-                    (p.config_dir == dir && p.error.is_none() && !p.applying).then(|| {
-                        p.applying = true;
-                        (s.session_id.clone(), p.clone())
-                    })
+                    let p = map.get_mut(&s.session_id).filter(|p| !p.applying)?;
+                    p.applying = true;
+                    Some((s.session_id.clone(), p.clone()))
                 })
                 .collect()
         };
@@ -363,12 +478,12 @@ impl ClaudeCli {
                 match res {
                     Ok(true) => {
                         map.remove(&sid);
-                        tracing::info!(session = %sid, "model change applied after the turn");
+                        tracing::info!(session = %sid, "model change applied after the session's work");
                     }
                     // Busy again (a reply started a new turn): a later pass.
                     Ok(false) => cur.applying = false,
                     Err(e) => {
-                        tracing::warn!(session = %sid, error = %format!("{e:#}"), "model change after the turn failed");
+                        tracing::warn!(session = %sid, error = %format!("{e:#}"), "model change after the session's work failed");
                         cur.applying = false;
                         cur.error = Some(format!("{e:#}"));
                         cur.failed_at = Some(SystemTime::now());
@@ -378,16 +493,21 @@ impl ClaudeCli {
         }
     }
 
-    /// Apply `p` to the session; `false` when it is mid-turn again (nothing done).
+    /// Apply `p` to the session; `false` when it is busy again (nothing done).
     async fn apply_one(&self, session_id: &str, p: &Pending) -> Result<bool> {
         let key = self.canonical_id(session_id).await;
         super::lock::refuse_if_moving(&[session_id, &key])?;
         let _turn = super::lock::wait(&key).await?;
+        super::lock::refuse_if_moving(&[session_id, &key])?;
         let (row, running) = self.session_row(session_id).await?;
-        if running && mid_turn(row.state) {
-            return Ok(false);
+        let dir = self.resolved_config_dir();
+        match busy(&dir, &row, running, &[session_id, &key]) {
+            Busy::Turn | Busy::Work => return Ok(false),
+            Busy::Wake => bail!("{WAKE_REFUSAL}"),
+            Busy::No => {}
         }
         self.restart_on(
+            &key,
             &row.job_id,
             running,
             p.model.as_deref(),

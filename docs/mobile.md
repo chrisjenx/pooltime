@@ -268,8 +268,9 @@ when it was set for this session). Tap it for **Model and effort**: pick an effo
 
 - An idle session is restarted on the new choice at once (`Now on Sonnet · low`); its next request
   rereads the conversation without its cache.
-- Mid-turn, the change waits for the turn to end (`Switches when this turn ends`); the button shows a
-  spinner until then.
+- Mid-turn, or while subagents or background shells it started still run, the change waits for
+  them to end (`Switches when this turn ends`); the button shows a spinner until then. A session
+  running a `/loop` or another scheduled wake-up refuses the change (a restart would lose it).
 - A stopped session starts on it with your next message.
 - A failed change puts an error icon on the button and says why once; open the sheet to see the
   agent's message and **Try again**.

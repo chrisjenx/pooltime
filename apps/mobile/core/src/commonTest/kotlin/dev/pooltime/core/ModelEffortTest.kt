@@ -365,6 +365,8 @@ class ModelEffortTest {
         assertIs<ModelControl.Idle>(vm.ui.value.model)
 
         vm.changeModel("sonnet", "low")
+        // A double tap, before `ui` has caught up with the first: still one request.
+        vm.changeModel("sonnet", "low")
         // Not advanceUntilIdle: virtual time would run the call into its timeout.
         runCurrent()
         val pending = vm.ui.value.model as ModelControl.Pending
