@@ -2,6 +2,8 @@
 //! ([`crate::fleet::server::actions`]) uploads it for the other one: the target of a fetch for
 //! the requesting machine, the requester of a show-app for its target. Chunks and status go
 //! through `/fleet/v1/uploads`, as for a move's pack.
+//!
+//! `POST /fleet/v1/approvals/{id}`: the owner approves or denies a fetch that waits for them.
 
 use std::time::Instant;
 
@@ -13,8 +15,56 @@ use bytes::Bytes;
 use super::uploads::uploads;
 use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::proto::{UploadRequest, UploadStatus};
-use crate::fleet::server::actions::{ActionKind, ActionRow, ActionState};
+use crate::fleet::server::actions::{ActionKind, ActionRow, ActionState, Undecided};
 use crate::fleet::server::auth::Role;
+
+#[derive(serde::Deserialize)]
+pub(super) struct Decision {
+    approve: bool,
+}
+
+/// `POST /fleet/v1/approvals/{id}` (a joined view or admin: never a machine, never one of the
+/// server's own tokens), `{"approve": true|false}`: answer the fetch waiting for the owner, once.
+/// Logged with who answered.
+pub(super) async fn decide(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    if p.is_internal() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only the owner's phone app or fleet view answers file requests",
+        ));
+    }
+    let d: Decision = json_body(&body, r#"{"approve": true}"#)?;
+    let row = state.actions.decide(&id, d.approve).map_err(|Undecided::NotFound| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no such file request is open (it was answered, it expired, or the fleet server restarted)",
+        )
+    })?;
+    state.publish_approvals();
+    let paths: Vec<&str> = row
+        .approval
+        .iter()
+        .flat_map(|a| a.files.iter().map(|f| f.path.as_str()))
+        .collect();
+    let decision = if d.approve { "approved" } else { "denied" };
+    tracing::info!(
+        action = %row.id,
+        from = %row.target,
+        to = %row.requester,
+        paths = %paths.join(", "),
+        by = %p.name,
+        "fleet fetch approval: {decision}"
+    );
+    Ok(Json(
+        serde_json::json!({ "id": row.id, "decision": decision }),
+    ))
+}
 
 /// The action `id` for its uploading machine's calls ([`ActionRow::uploader`]): only that
 /// machine, only while the action runs.
@@ -222,6 +272,81 @@ mod tests {
             },
         );
         assert_eq!(post(&state, &mini, &finish, "").await, StatusCode::CONFLICT);
+    }
+
+    fn view_token(state: &FleetState, role: Role, name: &str) -> String {
+        let code = state
+            .auth
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                "https://fleet.example",
+                CodeTrust::System,
+            )
+            .unwrap();
+        let code = JoinCode::decode(&code).unwrap().code;
+        state.auth.redeem(&code).unwrap().0
+    }
+
+    #[tokio::test]
+    async fn only_a_joined_view_answers_a_file_request_once() {
+        use crate::fleet::proto::{ApprovalFile, FetchApproval};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let id = state
+            .actions
+            .start(
+                "personal",
+                "laptop",
+                "mini-1",
+                "/Users/me/.claude-x/a.md",
+                "/Users/me/git/app",
+                Instant::now(),
+            )
+            .unwrap();
+        let ask = FetchApproval {
+            id: id.clone(),
+            requester: "laptop".into(),
+            target: "mini-1".into(),
+            files: vec![ApprovalFile {
+                path: "/Users/me/.claude-x/a.md".into(),
+                size: 3,
+            }],
+            ..FetchApproval::default()
+        };
+        let answer = state.actions.ask(ask, Instant::now()).unwrap();
+        state.publish_approvals();
+        assert_eq!(state.snapshot().approvals.len(), 1);
+        let uri = format!("/fleet/v1/approvals/{id}");
+        let approve = r#"{"approve": true}"#;
+        let machine = token(&state, "laptop");
+        assert_eq!(
+            post(&state, &machine, &uri, approve).await,
+            StatusCode::FORBIDDEN
+        );
+        let internal = state
+            .auth
+            .issue_internal("plugins:slack", Role::View)
+            .unwrap();
+        assert_eq!(
+            post(&state, &internal, &uri, approve).await,
+            StatusCode::FORBIDDEN
+        );
+        let phone = view_token(&state, Role::View, "phone");
+        assert_eq!(
+            post(&state, &phone, &uri, "{}").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(post(&state, &phone, &uri, approve).await, StatusCode::OK);
+        assert!(answer.await.unwrap());
+        assert!(state.snapshot().approvals.is_empty());
+        let admin = view_token(&state, Role::Admin, "laptop-view");
+        assert_eq!(
+            post(&state, &admin, &uri, r#"{"approve": false}"#).await,
+            StatusCode::NOT_FOUND,
+            "answered once"
+        );
     }
 
     #[tokio::test]

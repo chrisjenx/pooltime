@@ -949,6 +949,79 @@ pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
     );
 }
 
+/// The push for fetch approval `a` ([`approval`]): "File request", naming the session, the
+/// machines and the file's base name only with `include_names` (never a full path).
+pub fn approval_notice(a: &crate::fleet::proto::FetchApproval, include_names: bool) -> Notice {
+    let body = if include_names {
+        let who = a
+            .session_name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .map_or_else(
+                || "A session".to_owned(),
+                |n| n.chars().take(NAME_MAX).collect(),
+            );
+        let file = match a.files.as_slice() {
+            [one] => std::path::Path::new(&one.path)
+                .file_name()
+                .map(|n| {
+                    n.to_string_lossy()
+                        .chars()
+                        .take(NAME_MAX)
+                        .collect::<String>()
+                })
+                .unwrap_or_else(|| "a file".into()),
+            many => format!("{} files", many.len()),
+        };
+        format!("{who} on {} asks for {file} from {}", a.requester, a.target)
+    } else {
+        "A session asks for a file from another machine".into()
+    };
+    Notice {
+        title: "File request".into(),
+        body,
+        event: "approval".into(),
+        category: Category::NeedsInput,
+        session: None,
+    }
+}
+
+/// A fetch asks the owner's approval: one push to every device that wants "needs you" pushes,
+/// through the same sender as every push (its backoff; asks are limited per machine already).
+pub async fn approval(state: &FleetState, a: &crate::fleet::proto::FetchApproval) {
+    let Some(sender) = state.push.sender.as_ref() else {
+        return;
+    };
+    let notice = approval_notice(a, state.push.cfg.include_names);
+    let devices = match state.auth.push_tokens(None) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return;
+        }
+    };
+    let mut sender = sender.lock().await;
+    let mut tally = Tally::default();
+    for device in devices.iter().filter(|d| d.wants(notice.category)) {
+        if sender.dispatcher.backing_off() {
+            tally.skipped += 1;
+            continue;
+        }
+        let o = sender.dispatcher.send(&state.auth, &notice, device).await;
+        if o == Outcome::Unregistered {
+            sender.limiter.forget(&device.token);
+        }
+        count(&mut tally, &o);
+    }
+    tracing::info!(
+        sent = tally.sent,
+        dropped = tally.dropped,
+        failed = tally.failed,
+        skipped = tally.skipped,
+        "fleet push: file request"
+    );
+}
+
 /// Send the reminders that are due for `waits` (each with its reminder transition).
 async fn remind(
     auth: &FleetAuth,
@@ -1060,6 +1133,7 @@ mod tests {
         use crate::fleet::proto::{FleetSession, SessionInfo};
         Snapshot {
             offline_sessions: Vec::new(),
+            approvals: Vec::new(),
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,
@@ -1374,6 +1448,37 @@ mod tests {
     }
 
     #[test]
+    fn approval_notice_names_only_with_names_on_and_never_the_full_path() {
+        let a = crate::fleet::proto::FetchApproval {
+            id: "a1".into(),
+            requester: "laptop".into(),
+            target: "mini-1".into(),
+            session_name: Some("fix-login".into()),
+            files: vec![crate::fleet::proto::ApprovalFile {
+                path: "/Users/me/.claude-work/product-feedback/notes.md".into(),
+                size: 10,
+            }],
+            ..Default::default()
+        };
+        let n = approval_notice(&a, true);
+        assert_eq!(n.title, "File request");
+        assert_eq!(n.body, "fix-login on laptop asks for notes.md from mini-1");
+        assert_eq!(
+            (n.event.as_str(), n.category),
+            ("approval", Category::NeedsInput)
+        );
+        assert!(n.session.is_none());
+        let generic = approval_notice(&a, false);
+        assert_eq!(
+            generic.body,
+            "A session asks for a file from another machine"
+        );
+        let m = generic.message("t", false);
+        assert!(!m.to_string().contains("notes.md"), "{m}");
+        assert!(!m.to_string().contains("claude-work"), "{m}");
+    }
+
+    #[test]
     fn held_notice_wording() {
         let f = |names| Notice::of(&transition(PushEvent::Held, "fix-login"), names, 1);
         assert_eq!(f(false).body, "A session needs you");
@@ -1446,6 +1551,7 @@ mod tests {
         use crate::fleet::proto::FleetSession;
         Snapshot {
             offline_sessions: Vec::new(),
+            approvals: Vec::new(),
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,

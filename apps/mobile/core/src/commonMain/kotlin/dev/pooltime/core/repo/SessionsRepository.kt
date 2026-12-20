@@ -240,6 +240,19 @@ class SessionsRepository(
     suspend fun setModel(id: String, model: String?, effort: String?): CommandOutcome =
         optimistic(id, { it.withModelChange(model, effort, clock()) }) { it.setModel(id, model, effort) }
 
+    /**
+     * Approve or deny the file request [id], once; the card goes at once on success (the server's
+     * next snapshot no longer lists it either). A failure (answered elsewhere, expired) is rethrown.
+     */
+    suspend fun answerApproval(id: String, approve: Boolean) {
+        val api = connection.api() ?: throw ApiError.Unauthorized("not joined")
+        api.answerApproval(id, approve)
+        lock.withLock {
+            server = server?.let { s -> s.copy(approvals = s.approvals.filterNot { it.id == id }) }
+            _state.update { st -> st.copy(snapshot = st.snapshot?.let { s -> s.copy(approvals = s.approvals.filterNot { it.id == id }) }) }
+        }
+    }
+
     suspend fun dispatch(
         repo: String,
         name: String,

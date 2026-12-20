@@ -4,6 +4,7 @@ import dev.pooltime.core.model.modelPill
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.proto.FetchApproval
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.ProfileFilterStore
@@ -72,6 +73,8 @@ data class SessionsUi(
     val offline: Map<String, OfflineMark> = emptyMap(),
     /** Model pills of rows whose model is off their profile's default ([modelPill]), by session id. */
     val modelPills: Map<String, String> = emptyMap(),
+    /** File requests waiting for the owner, whatever the profile filter (each names its profile). */
+    val approvals: List<FetchApproval> = emptyList(),
 )
 
 private data class ListPrefs(
@@ -129,6 +132,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             tagRows = filter == ProfileFilter.All && showsSwitcher(profiles),
             offline = offlineMarks(snap),
             modelPills = snap?.let { sn -> secs.flatMap { it.sessions }.mapNotNull { s -> modelPill(s, sn)?.let { s.sessionId to it } }.toMap() }.orEmpty(),
+            approvals = all?.approvals.orEmpty(),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
 
@@ -232,6 +236,12 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
     /** The row goes at once (the repository applies it); it comes back if the server refuses. */
     fun remove(s: FleetSession) {
         if (!refused(s)) act("Removed ${s.name}") { repo.removeSession(s.sessionId) }
+    }
+
+    /** Answer file request [a]: [approve] lets that one fetch have its files, once. */
+    fun answerApproval(a: FetchApproval, approve: Boolean) {
+        val what = a.files.joinToString { it.path.substringAfterLast('/') }
+        act(if (approve) "Approved $what" else "Denied $what") { repo.answerApproval(a.id, approve) }
     }
 
     companion object {

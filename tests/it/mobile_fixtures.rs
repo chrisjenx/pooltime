@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 use pooltime::fleet::proto::{
-    capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FleetSession,
-    Load, MachineInfo, MachineRole, ModelInfo, PendingModel, Placement, PrBadge, PrInfo,
-    ProfileInfo, Repo, Resources, SessionInfo, SessionState, SessionStatus, Snapshot, WorktreeInfo,
+    capability, model_change, Activity, ActivityKind, ApprovalFile, CommandInfo, CommandResult,
+    FetchApproval, FleetSession, Load, MachineInfo, MachineRole, ModelInfo, PendingModel,
+    Placement, PrBadge, PrInfo, ProfileInfo, Repo, Resources, SessionInfo, SessionState,
+    SessionStatus, Snapshot, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -423,6 +424,22 @@ fn snapshot() -> Snapshot {
         assistant: None,
         // A session of a machine that went offline: listed, not live, until it is back.
         offline_sessions: vec![offline],
+        // A fetch waiting for the owner's approval.
+        approvals: vec![FetchApproval {
+            id: "a0123456789abcdef".into(),
+            profile: "default".into(),
+            requester: "mini-2".into(),
+            session_id: Some("a1b20028-8b4d-4c7a-9e21-5d0b7a9c3f6c".into()),
+            session_name: Some("fix login redirect".into()),
+            target: "mini-1".into(),
+            files: vec![ApprovalFile {
+                path: "/Users/me/.claude/product-feedback/notes.md".into(),
+                size: 2_345,
+            }],
+            reason: "it is in a Claude Code folder".into(),
+            created_at: T - MIN,
+            expires_at: T + 29 * MIN,
+        }],
     }
 }
 

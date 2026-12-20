@@ -607,5 +607,24 @@
       "degraded": false,
       "offline_since": 1796071976760
     }
+  ],
+  "approvals": [
+    {
+      "id": "a0123456789abcdef",
+      "profile": "default",
+      "requester": "mini-2",
+      "session_id": "a1b20028-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+      "session_name": "fix login redirect",
+      "target": "mini-1",
+      "files": [
+        {
+          "path": "/Users/me/.claude/product-feedback/notes.md",
+          "size": 2345
+        }
+      ],
+      "reason": "it is in a Claude Code folder",
+      "created_at": 1796073716760,
+      "expires_at": 1796075516760
+    }
   ]
 }

@@ -196,4 +196,15 @@ class ProtocolFixturesTest {
         assertNull(suggestionText(web))
         assertEquals("medium (2.0) · default · 0 sessions", weightLine(web))
     }
+
+    @Test
+    fun snapshotApprovals() {
+        val a = snap.approvals.single()
+        assertEquals("mini-2", a.requester)
+        assertEquals("mini-1", a.target)
+        assertEquals("fix login redirect", a.sessionName)
+        assertEquals("/Users/me/.claude/product-feedback/notes.md", a.files.single().path)
+        assertEquals(2_345L, a.files.single().size)
+        assertTrue(a.expiresAt > a.createdAt && a.reason.isNotBlank())
+    }
 }

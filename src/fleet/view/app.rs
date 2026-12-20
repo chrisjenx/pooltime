@@ -160,6 +160,22 @@ pub enum Action {
         session: FleetSession,
         move_id: String,
     },
+    /// Approve or deny the fetch waiting for the owner (ctrl+n).
+    AnswerApproval {
+        id: String,
+        approve: bool,
+        /// What it lets through or refuses, for the status line.
+        what: String,
+    },
+}
+
+/// The ctrl+n picker: approve or deny the oldest file request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalPick {
+    /// The request's (its fetch's) id.
+    pub id: String,
+    /// 0 approve, 1 deny.
+    pub index: usize,
 }
 
 /// The ctrl+g picker: where a session can move to, or the abort of its move.
@@ -380,6 +396,8 @@ pub struct App {
     pub renaming: Option<(String, Input)>,
     /// The ctrl+g picker, while open.
     pub move_pick: Option<MovePick>,
+    /// The ctrl+n picker, while open.
+    pub approval_pick: Option<ApprovalPick>,
     /// The name the rename started from: Enter on it unchanged renames nothing.
     rename_from: String,
     pub help: bool,
@@ -477,6 +495,7 @@ impl App {
             reply_images: Vec::new(),
             renaming: None,
             move_pick: None,
+            approval_pick: None,
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
@@ -742,6 +761,12 @@ impl App {
                 job_id: s.info.job_id.clone(),
             });
         self.snap = snap;
+        // A request answered elsewhere, or expired, takes its picker with it.
+        if let Some(p) = &self.approval_pick {
+            if !self.snap.approvals.iter().any(|a| a.id == p.id) {
+                self.approval_pick = None;
+            }
+        }
         // Sessions of offline machines are listed with the rest, under Offline: their rows keep
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
@@ -1594,6 +1619,13 @@ impl App {
         }
         if self.move_pick.is_some() {
             return self.move_pick_key(key, now);
+        }
+        if self.approval_pick.is_some() {
+            return self.approval_pick_key(key, now);
+        }
+        if ctrl && key.code == KeyCode::Char('n') && self.renaming.is_none() {
+            self.open_approval_pick(now);
+            return Action::None;
         }
         let peeking = self.peek;
         let action = self.key_in_view(key, now, second_esc);
@@ -2886,6 +2918,92 @@ impl App {
     }
 
     /// Keys while the ctrl+g picker is open.
+    /// The file request the ctrl+n picker is on.
+    pub fn picked_approval(&self) -> Option<&crate::fleet::proto::FetchApproval> {
+        let id = &self.approval_pick.as_ref()?.id;
+        self.snap.approvals.iter().find(|a| &a.id == id)
+    }
+
+    /// Ctrl+N: approve or deny the oldest file request, if any.
+    fn open_approval_pick(&mut self, now: Instant) {
+        match self.snap.approvals.first() {
+            Some(a) => {
+                self.approval_pick = Some(ApprovalPick {
+                    id: a.id.clone(),
+                    index: 0,
+                });
+                self.status = None;
+                self.peek = false;
+                self.help = false;
+            }
+            None => self.set_status("no file requests wait for you", false, now),
+        }
+    }
+
+    /// The ctrl+n picker's two lines: (label, what it does).
+    pub fn approval_choices(&self) -> Vec<(String, String)> {
+        let Some(a) = self.picked_approval() else {
+            return Vec::new();
+        };
+        let files: Vec<String> = a
+            .files
+            .iter()
+            .map(|f| format!("{} ({})", f.path, size_words(f.size)))
+            .collect();
+        let who = approval_who(a);
+        vec![
+            (
+                "approve".into(),
+                format!("send {} from {} to {who}, once", files.join(", "), a.target),
+            ),
+            ("deny".into(), format!("refuse it; {who} is told")),
+        ]
+    }
+
+    fn approval_pick_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let Some(pick) = self.approval_pick.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab => pick.index = 1 - pick.index.min(1),
+            KeyCode::Enter => {
+                let Some(pick) = self.approval_pick.take() else {
+                    return Action::None;
+                };
+                let found = self
+                    .snap
+                    .approvals
+                    .iter()
+                    .find(|a| a.id == pick.id)
+                    .cloned();
+                let Some(a) = found else {
+                    self.set_status("that file request is gone (answered or expired)", true, now);
+                    return Action::None;
+                };
+                let approve = pick.index == 0;
+                let what = a
+                    .files
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let verb = if approve { "approving" } else { "denying" };
+                self.set_status(format!("{verb} {what}…"), false, now);
+                return Action::AnswerApproval {
+                    id: a.id.clone(),
+                    approve,
+                    what,
+                };
+            }
+            KeyCode::Esc => self.approval_pick = None,
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.approval_pick = None
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
     fn move_pick_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         let Some(pick) = self.move_pick.as_mut() else {
             return Action::None;
@@ -2944,6 +3062,23 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+}
+
+/// Who asks for file request `a`: its session's name on its machine, or a session there.
+pub fn approval_who(a: &crate::fleet::proto::FetchApproval) -> String {
+    match a.session_name.as_deref().filter(|n| !n.trim().is_empty()) {
+        Some(n) => format!("{n} on {}", a.requester),
+        None => format!("a session on {}", a.requester),
+    }
+}
+
+/// `size` bytes in words (`812 B`, `14 KiB`, `3.2 MiB`).
+pub fn size_words(size: u64) -> String {
+    match size {
+        s if s < 1 << 10 => format!("{s} B"),
+        s if s < 1 << 20 => format!("{} KiB", s.div_ceil(1 << 10)),
+        s => format!("{:.1} MiB", s as f64 / (1u64 << 20) as f64),
     }
 }
 

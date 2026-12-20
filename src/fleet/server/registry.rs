@@ -25,8 +25,8 @@ use tokio::sync::{oneshot, Notify};
 use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
-    capability, server_capability, Command, CommandResult, FleetSession, MachineInfo,
-    MachineReport, Moving, Placement, QueuedCommand, SessionInfo, Snapshot,
+    capability, server_capability, Command, CommandResult, FetchApproval, FleetSession,
+    MachineInfo, MachineReport, Moving, Placement, QueuedCommand, SessionInfo, Snapshot,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -263,6 +263,8 @@ pub struct Registry {
     recent: Recent,
     /// The online peers-capable machines at the last peers sync, to notice one going offline.
     peers_online: Vec<String>,
+    /// Fetches waiting for the owner ([`Snapshot::approvals`]).
+    approvals: Vec<FetchApproval>,
 }
 
 /// The last snapshot as JSON, valid while `version` and each machine's [`Registry::phase`] hold.
@@ -305,6 +307,7 @@ impl Registry {
                 server_capability::ATTACH,
                 server_capability::HOME_FOLDER,
                 server_capability::SESSION_MODEL,
+                server_capability::FETCH_APPROVALS,
             ]
             .map(String::from)
             .to_vec(),
@@ -313,6 +316,20 @@ impl Registry {
             moves: HashMap::new(),
             recent: Recent::default(),
             peers_online: Vec::new(),
+            approvals: Vec::new(),
+        }
+    }
+
+    /// Bumped by every change a snapshot shows.
+    pub fn snapshot_version(&self) -> u64 {
+        self.version
+    }
+
+    /// Show these fetches waiting for the owner from now on.
+    pub fn set_approvals(&mut self, approvals: Vec<FetchApproval>) {
+        if self.approvals != approvals {
+            self.approvals = approvals;
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -537,6 +554,7 @@ impl Registry {
             server_capabilities: self.server_capabilities.clone(),
             assistant: None,
             offline_sessions: self.offline_sessions(now),
+            approvals: self.approvals.clone(),
         }
     }
 
@@ -1525,7 +1543,8 @@ mod tests {
                 "weights",
                 "attach",
                 "home_folder",
-                "session_model"
+                "session_model",
+                "fetch_approvals"
             ]
         );
         let v = serde_json::to_value(&snap).unwrap();
@@ -1537,7 +1556,8 @@ mod tests {
                 "weights",
                 "attach",
                 "home_folder",
-                "session_model"
+                "session_model",
+                "fetch_approvals"
             ])
         );
         // An older server's snapshot has none: views offer no profile choice through it.

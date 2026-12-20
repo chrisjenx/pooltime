@@ -1,17 +1,26 @@
 //! Cross-machine actions a session asks for through the fleet MCP (`fleet_fetch`,
 //! `fleet_show_app`): one row per action, kept in memory for [`KEEP`] (a server restart forgets them). Each row has a `watch`
 //! that flips once the action is over, so the tool waits on it without polling.
+//!
+//! A fetch the target refuses short of credentials asks the owner ([`Actions::ask`]): the row
+//! carries the open request ([`ActionRow::approval`], listed in snapshots) until the owner
+//! answers ([`Actions::decide`]), it expires or the action ends.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
+
+use crate::fleet::proto::FetchApproval;
 
 /// How long a row is kept after it was started.
 pub const KEEP: Duration = Duration::from_secs(3600);
 /// At most this many actions run at once for one requesting machine.
 pub const MAX_RUNNING: usize = 4;
+/// At most this many owner approvals one requesting machine may ask for per [`ASK_WINDOW`].
+pub const MAX_ASKS: usize = 6;
+pub const ASK_WINDOW: Duration = Duration::from_secs(3600);
 
 /// What an action does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +63,10 @@ pub struct ActionRow {
     pub created: Instant,
     /// The [`ActionRow::uploader`]'s upload of the file, once it started one.
     pub upload_id: Option<String>,
+    /// The asking session (its id and name), when it named itself and the requester lists it.
+    pub session: Option<(String, String)>,
+    /// The owner's approval this running fetch waits for.
+    pub approval: Option<FetchApproval>,
 }
 
 impl ActionRow {
@@ -78,11 +91,24 @@ impl ActionRow {
 struct Entry {
     row: ActionRow,
     over: watch::Sender<bool>,
+    /// Flips once the action waits for the owner (and back once it doesn't).
+    asking: watch::Sender<bool>,
+    /// Where the owner's answer goes while [`ActionRow::approval`] is open.
+    decision: Option<oneshot::Sender<bool>>,
+}
+
+/// Why [`Actions::decide`] took no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Undecided {
+    /// No open request has that id (answered, expired, or the server restarted).
+    NotFound,
 }
 
 #[derive(Default)]
 pub struct Actions {
     rows: Mutex<HashMap<String, Entry>>,
+    /// When each requesting machine last asked for approvals ([`MAX_ASKS`]).
+    asks: Mutex<HashMap<String, Vec<Instant>>>,
 }
 
 impl Actions {
@@ -150,6 +176,8 @@ impl Actions {
             state: ActionState::Running,
             created: now,
             upload_id: None,
+            session: None,
+            approval: None,
         };
         let mut rows = self.lock();
         let running = rows
@@ -172,7 +200,16 @@ impl Actions {
             ));
         }
         let over = watch::channel(false).0;
-        rows.insert(id.clone(), Entry { row, over });
+        let asking = watch::channel(false).0;
+        rows.insert(
+            id.clone(),
+            Entry {
+                row,
+                over,
+                asking,
+                decision: None,
+            },
+        );
         Ok(id)
     }
 
@@ -205,7 +242,7 @@ impl Actions {
     }
 
     /// End action `id` with `state` (a running row only), waking its waiters: the row as it
-    /// ended, or `None` when it was not running.
+    /// ended, or `None` when it was not running. An open approval goes with it.
     pub fn finish(&self, id: &str, state: ActionState) -> Option<ActionRow> {
         let mut rows = self.lock();
         let e = rows.get_mut(id)?;
@@ -213,8 +250,111 @@ impl Actions {
             return None;
         }
         e.row.state = state;
+        e.row.approval = None;
+        e.decision = None;
+        e.asking.send_replace(false);
         e.over.send_replace(true);
         Some(e.row.clone())
+    }
+
+    /// The asking session of action `id`: its id and name.
+    pub fn set_session(&self, id: &str, session_id: &str, name: &str) {
+        if let Some(e) = self.lock().get_mut(id) {
+            e.row.session = Some((session_id.to_owned(), name.to_owned()));
+        }
+    }
+
+    /// A receiver that turns `true` while action `id` waits for the owner.
+    pub fn asking(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        self.lock().get(id).map(|e| e.asking.subscribe())
+    }
+
+    /// Ask the owner about running fetch `id` (`approval.id` is `id`): the receiver of their
+    /// answer (`true` approves), or why not: the requester asked [`MAX_ASKS`] times in the last
+    /// [`ASK_WINDOW`], or it already waits for the owner about the same file.
+    pub fn ask(
+        &self,
+        approval: FetchApproval,
+        now: Instant,
+    ) -> Result<oneshot::Receiver<bool>, String> {
+        let mut rows = self.lock();
+        let Some(e) = rows.get(&approval.id) else {
+            return Err("the action was lost".into());
+        };
+        if e.row.state != ActionState::Running || e.row.approval.is_some() {
+            return Err("the action can't ask the owner now".into());
+        }
+        let same = rows.values().find(|o| {
+            o.row.approval.as_ref().is_some_and(|a| {
+                a.requester == approval.requester
+                    && a.target == approval.target
+                    && a.files == approval.files
+            })
+        });
+        if let Some(o) = same {
+            return Err(format!(
+                "the owner is already asked about this file ({}); call fleet_action_status with that id",
+                o.row.id
+            ));
+        }
+        {
+            let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
+            asks.retain(|_, at| {
+                at.retain(|t| now.saturating_duration_since(*t) < ASK_WINDOW);
+                !at.is_empty()
+            });
+            let mine = asks.entry(approval.requester.clone()).or_default();
+            if mine.len() >= MAX_ASKS {
+                return Err(format!(
+                    "this machine asked the owner about {MAX_ASKS} fetches in the last hour already; wait, or ask the user to share the folder ([actions] fetch_roots)"
+                ));
+            }
+            mine.push(now);
+        }
+        let (tx, rx) = oneshot::channel();
+        let e = rows.get_mut(&approval.id).expect("checked above");
+        e.row.approval = Some(approval);
+        e.decision = Some(tx);
+        e.asking.send_replace(true);
+        Ok(rx)
+    }
+
+    /// The owner's answer to the open approval `id`: the row as it was asked about.
+    pub fn decide(&self, id: &str, approve: bool) -> Result<ActionRow, Undecided> {
+        let mut rows = self.lock();
+        let e = rows.get_mut(id).ok_or(Undecided::NotFound)?;
+        let (Some(tx), Some(_)) = (e.decision.take(), e.row.approval.as_ref()) else {
+            return Err(Undecided::NotFound);
+        };
+        let row = e.row.clone();
+        e.row.approval = None;
+        e.asking.send_replace(false);
+        // The driver may be gone this very moment (it ended the action): nothing to tell then.
+        let _ = tx.send(approve);
+        Ok(row)
+    }
+
+    /// Close the open approval of `id` unanswered (it expired, or its driver stopped): whether
+    /// there was one.
+    pub fn withdraw(&self, id: &str) -> bool {
+        let mut rows = self.lock();
+        let Some(e) = rows.get_mut(id) else {
+            return false;
+        };
+        e.decision = None;
+        e.asking.send_replace(false);
+        e.row.approval.take().is_some()
+    }
+
+    /// The open approvals, oldest first.
+    pub fn approvals(&self) -> Vec<FetchApproval> {
+        let mut out: Vec<FetchApproval> = self
+            .lock()
+            .values()
+            .filter_map(|e| e.row.approval.clone())
+            .collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        out
     }
 
     /// Forget the rows started over [`KEEP`] ago.
@@ -303,6 +443,104 @@ mod tests {
         a.finish(&ids[0], ActionState::Done { path: "/p".into() });
         assert!(a
             .start("personal", "laptop", "mini-1", "/a", "/b", now)
+            .is_ok());
+    }
+
+    fn approval(id: &str, requester: &str, path: &str, at: u64) -> FetchApproval {
+        FetchApproval {
+            id: id.into(),
+            profile: "personal".into(),
+            requester: requester.into(),
+            target: "mini-1".into(),
+            files: vec![crate::fleet::proto::ApprovalFile {
+                path: path.into(),
+                size: 3,
+            }],
+            reason: "it is in a Claude Code folder".into(),
+            created_at: at,
+            expires_at: at + 1,
+            ..FetchApproval::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ask_is_answered_once_and_listed_until_then() {
+        let a = Actions::default();
+        let now = Instant::now();
+        let id = a
+            .start("personal", "laptop", "mini-1", "/a", "/b", now)
+            .unwrap();
+        let mut asking = a.asking(&id).unwrap();
+        let rx = a.ask(approval(&id, "laptop", "/a", 1), now).unwrap();
+        asking.wait_for(|on| *on).await.unwrap();
+        assert_eq!(a.approvals().len(), 1);
+        assert!(
+            a.ask(approval(&id, "laptop", "/a", 1), now).is_err(),
+            "one ask at a time"
+        );
+        let asked = a.decide(&id, true).unwrap();
+        assert!(asked.approval.is_some());
+        assert!(rx.await.unwrap());
+        assert!(a.approvals().is_empty());
+        assert_eq!(a.decide(&id, false).unwrap_err(), Undecided::NotFound);
+        assert_eq!(a.decide("a-none", true).unwrap_err(), Undecided::NotFound);
+        // Withdrawn (expired): the waiter learns nothing more, the list empties.
+        let id2 = a
+            .start("personal", "laptop", "mini-1", "/c", "/b", now)
+            .unwrap();
+        let rx2 = a.ask(approval(&id2, "laptop", "/c", 2), now).unwrap();
+        assert!(a.withdraw(&id2));
+        assert!(rx2.await.is_err());
+        assert!(a.approvals().is_empty());
+        assert_eq!(a.decide(&id2, true).unwrap_err(), Undecided::NotFound);
+        // Ending the action closes its ask.
+        let id3 = a
+            .start("personal", "laptop", "mini-1", "/d", "/b", now)
+            .unwrap();
+        let _rx3 = a.ask(approval(&id3, "laptop", "/d", 3), now).unwrap();
+        a.finish(&id3, ActionState::Failed { error: "x".into() });
+        assert!(a.approvals().is_empty());
+    }
+
+    #[test]
+    fn asks_are_limited_per_machine_and_never_twice_for_one_file() {
+        let a = Actions::default();
+        let now = Instant::now();
+        let id = a
+            .start("personal", "laptop", "mini-1", "/a", "/b", now)
+            .unwrap();
+        let _rx = a.ask(approval(&id, "laptop", "/a", 1), now).unwrap();
+        let twin = a
+            .start("personal", "laptop", "mini-1", "/a", "/b", now)
+            .unwrap();
+        let e = a.ask(approval(&twin, "laptop", "/a", 2), now).unwrap_err();
+        assert!(
+            e.contains(&format!("already asked about this file ({id})")),
+            "{e}"
+        );
+        a.finish(&id, ActionState::Done { path: "/p".into() });
+        a.finish(&twin, ActionState::Done { path: "/p".into() });
+        // 1 ask so far (the refused twin doesn't count); 5 more fit in the hour, then no more.
+        for i in 0..MAX_ASKS - 1 {
+            let id = a
+                .start("personal", "laptop", "mini-1", "/x", "/b", now)
+                .unwrap();
+            let path = format!("/f{i}");
+            drop(a.ask(approval(&id, "laptop", &path, 9), now).unwrap());
+            a.finish(&id, ActionState::Done { path: "/p".into() });
+        }
+        let id = a
+            .start("personal", "laptop", "mini-1", "/x", "/b", now)
+            .unwrap();
+        let e = a.ask(approval(&id, "laptop", "/late", 9), now).unwrap_err();
+        assert!(e.contains("6 fetches in the last hour"), "{e}");
+        // Another machine has its own allowance, and an hour later this one again.
+        let other = a
+            .start("personal", "mini-2", "mini-1", "/x", "/b", now)
+            .unwrap();
+        assert!(a.ask(approval(&other, "mini-2", "/late", 9), now).is_ok());
+        assert!(a
+            .ask(approval(&id, "laptop", "/late", 9), now + ASK_WINDOW)
             .is_ok());
     }
 

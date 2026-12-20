@@ -245,7 +245,7 @@ fn special(p: &Path) -> bool {
 }
 
 /// Folders whose content is never sent, wherever they are.
-const SENSITIVE_DIRS: [&str; 7] = [
+const SENSITIVE_DIRS: [&str; 9] = [
     ".ssh",
     ".gnupg",
     ".aws",
@@ -253,10 +253,12 @@ const SENSITIVE_DIRS: [&str; 7] = [
     ".kube",
     ".docker",
     "keychains",
+    "keyrings",
+    ".password-store",
 ];
 /// File names never sent (unless they end `.example`, `.sample` or `.template`): credentials,
-/// environment files and browsers' saved logins and cookies.
-const SENSITIVE_NAMES: [&str; 14] = [
+/// environment files, cloud and tool tokens, and browsers' saved logins, cookies and keys.
+const SENSITIVE_NAMES: [&str; 31] = [
     ".netrc",
     ".credentials.json",
     ".git-credentials",
@@ -266,15 +268,45 @@ const SENSITIVE_NAMES: [&str; 14] = [
     ".envrc",
     ".dev.vars",
     ".pgpass",
+    ".vault-token",
+    ".boto",
+    ".s3cfg",
+    ".dockercfg",
+    ".htpasswd",
+    "credentials",
+    "credentials.toml",
+    "credentials.db",
+    "access_tokens.db",
+    "application_default_credentials.json",
+    "secrets.json",
+    "secrets.yml",
+    "secrets.yaml",
     "logins.json",
     "key4.db",
     "login data",
+    "login data for account",
+    "web data",
+    "local state",
     "cookies",
     "cookies.sqlite",
+    "cookies.binarycookies",
 ];
-/// Extensions of keys, certificates, password vaults and VPN profiles, never sent.
-const SENSITIVE_EXT: [&str; 11] = [
-    ".pem", ".key", ".p12", ".pfx", ".p8", ".kdbx", ".1pux", ".ovpn", ".ppk", ".asc", ".gpg",
+/// Extensions of keys, certificates, keystores, password vaults and VPN profiles, never sent.
+const SENSITIVE_EXT: [&str; 14] = [
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".p8",
+    ".kdbx",
+    ".1pux",
+    ".ovpn",
+    ".ppk",
+    ".asc",
+    ".gpg",
+    ".jks",
+    ".keystore",
+    ".binarycookies",
 ];
 /// Password-manager bundles (folders), never sent from.
 const SENSITIVE_BUNDLES: [&str; 2] = [".agilekeychain", ".opvault"];
@@ -1952,7 +1984,7 @@ mod tests {
     }
 
     /// The credentials, vaults, histories and browser-profile files added for session grants.
-    const MORE_SENSITIVE: [&str; 40] = [
+    const MORE_SENSITIVE: [&str; 58] = [
         "bitwarden_export_20261213.json",
         "Bitwarden-Export.csv",
         "my_passwords.csv",
@@ -1993,6 +2025,24 @@ mod tests {
         "ok/../.envrc",
         "a/.Dev.Vars",
         "x.KDBX",
+        "app/release.jks",
+        "android/debug.keystore",
+        "Library/Cookies/Cookies.binarycookies",
+        ".cargo/credentials.toml",
+        ".gem/credentials",
+        "gcloud/credentials.db",
+        "gcloud/access_tokens.db",
+        "gcloud/application_default_credentials.json",
+        ".vault-token",
+        ".boto",
+        ".s3cfg",
+        ".dockercfg",
+        "site/.htpasswd",
+        "config/secrets.yml",
+        "Chrome/Default/Web Data",
+        "Chrome/Local State",
+        ".local/share/keyrings/login.keyring",
+        ".password-store/mail.gpg.txt",
     ];
 
     #[test]
@@ -2023,6 +2073,9 @@ mod tests {
             "1password.md",
             "keepass.md",
             "sitemap.xml",
+            "keystore.md",
+            "src/credentials.rs",
+            "secrets.md",
         ] {
             assert!(!sensitive(Path::new(f)), "{f}");
         }

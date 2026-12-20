@@ -344,6 +344,20 @@ class FleetApi(
         decode(checked(resp).bodyAsText(), MoveRecord.serializer())
     }
 
+    /**
+     * Approve ([approve]) or deny the fetch [id] waiting for the owner, once. A request answered
+     * elsewhere, expired, or forgotten by a restarted server is an [ApiError] (404).
+     */
+    suspend fun answerApproval(id: String, approve: Boolean): Unit = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/approvals/${seg(id)}")
+            timeout { requestTimeoutMillis = COMMAND_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody("""{"approve":$approve}""")
+        }
+        checked(resp)
+    }
+
     /** A command the server hands to an agent; a failed agent result becomes an [ApiError.Server]. */
     private suspend fun command(path: String, body: String?, timeoutMs: Long = COMMAND_TIMEOUT): CommandOutcome = call {
         val resp = http.request {

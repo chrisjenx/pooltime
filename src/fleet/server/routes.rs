@@ -147,6 +147,7 @@ pub fn router(state: Shared) -> Router {
             "/fleet/v1/actions/{action_id}/upload",
             post(actions::upload),
         )
+        .route("/fleet/v1/approvals/{action_id}", post(actions::decide))
         .route(
             "/fleet/v1/actions/{action_id}/upload/{upload_id}/finish",
             post(actions::upload_finish),

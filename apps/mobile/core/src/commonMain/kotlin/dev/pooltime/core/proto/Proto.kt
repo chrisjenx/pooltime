@@ -478,10 +478,44 @@ data class Snapshot(
      * moves to [sessions] once its machine lists it again. Empty from older servers.
      */
     @SerialName("offline_sessions") val offlineSessions: List<FleetSession> = emptyList(),
+    /** Fetches waiting for the owner's approval, oldest first (`proto::FetchApproval`); empty from older servers. */
+    val approvals: List<FetchApproval> = emptyList(),
+)
+
+/** One file a [FetchApproval] would let through: absolute on its machine, links resolved. */
+@Serializable
+data class ApprovalFile(
+    val path: String = "",
+    val size: Long = 0,
+)
+
+/**
+ * A session's fetch of files another machine doesn't share without asking (outside its shared
+ * folders, or in a hidden or Claude Code folder). The owner approves or denies it once
+ * (`POST /fleet/v1/approvals/{id}`) before [expiresAt]; credentials are never asked about.
+ */
+@Serializable
+data class FetchApproval(
+    val id: String = "",
+    val profile: String = "",
+    /** The machine whose session asks (and receives the files). */
+    val requester: String = "",
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("session_name") val sessionName: String? = null,
+    /** The machine that has the files. */
+    val target: String = "",
+    val files: List<ApprovalFile> = emptyList(),
+    /** Why the target doesn't share them without asking. */
+    val reason: String = "",
+    @SerialName("created_at") val createdAt: Long = 0,
+    @SerialName("expires_at") val expiresAt: Long = 0,
 )
 
 /** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */
 object ServerCapability {
+    /** Asks the owner about fetches a machine refuses short of credentials ([Snapshot.approvals]). */
+    const val FETCH_APPROVALS = "fetch_approvals"
+
     /** Pairs port tunnels (`/fleet/v1/tunnels`). */
     const val TUNNEL = "tunnel"
 

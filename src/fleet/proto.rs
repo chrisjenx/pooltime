@@ -72,6 +72,11 @@ pub mod capability {
     /// Serves a file to another machine ([`super::Command::ActionFetch`]) from its repos, repo
     /// roots and `[actions] fetch_roots`; listed unless the owner set `[actions] fetch = false`.
     pub const ACTIONS_FETCH: &str = "actions.fetch";
+    /// Answers a fetch it refuses only because the file is outside its served folders or in a
+    /// hidden or Claude Code folder with the file's facts ([`super::FetchFacts`]) when the server
+    /// asks ([`super::Command::ActionFetch`]'s `ask`), and serves it once the owner approved
+    /// (`approved`); listed unless the owner set `[actions] fetch_approvals = false`.
+    pub const ACTIONS_FETCH_APPROVAL: &str = "actions.fetch_approval";
     /// Takes a file another machine fetched for it ([`super::Command::ActionReceive`]).
     pub const ACTIONS_RECEIVE: &str = "actions.receive";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
@@ -889,6 +894,10 @@ pub struct Snapshot {
     /// older servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline_sessions: Vec<FleetSession>,
+    /// Fetches waiting for the owner's approval, oldest first. Empty (left out) from older
+    /// servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<FetchApproval>,
 }
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
@@ -921,6 +930,61 @@ pub mod server_capability {
     /// Changes a session's model and effort (`POST /fleet/v1/sessions/{id}/model`) and forwards
     /// a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
+    /// Asks the owner about fetches a machine refuses short of credentials
+    /// ([`Snapshot::approvals`], `POST /fleet/v1/approvals/{id}`).
+    pub const FETCH_APPROVALS: &str = "fetch_approvals";
+}
+
+/// A file a machine would send for a fetch once the owner approves: what it resolved and hashed
+/// when asked, checked again before it is sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FetchFacts {
+    /// The file's absolute path on its machine, links resolved.
+    pub path: String,
+    pub size: u64,
+    /// Its modification time, Unix ms.
+    pub mtime_ms: u64,
+    /// Hex SHA-256 of its content.
+    pub sha256: String,
+    /// Why it isn't shared without asking (`it is in a Claude Code folder`, …).
+    pub reason: String,
+}
+
+/// One file of a [`FetchApproval`]: what the owner is asked to let through.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalFile {
+    /// Absolute, on [`FetchApproval::target`], links resolved.
+    pub path: String,
+    pub size: u64,
+}
+
+/// A fetch waiting for the owner ([`Snapshot::approvals`]): approve or deny it with
+/// `POST /fleet/v1/approvals/{id}` (`{"approve": true}`), once, before `expires_at`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FetchApproval {
+    /// The fetch's action id.
+    pub id: String,
+    /// The Claude Code profile the asking session is in.
+    pub profile: String,
+    /// The machine whose session asks (and receives the files).
+    pub requester: String,
+    /// The asking session, when it named itself and the requester lists it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    /// The machine that has the files.
+    pub target: String,
+    pub files: Vec<ApprovalFile>,
+    /// Why the target doesn't share them without asking.
+    pub reason: String,
+    /// Unix ms.
+    pub created_at: u64,
+    /// Unix ms: unanswered by then, the fetch fails.
+    pub expires_at: u64,
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -1817,9 +1881,18 @@ pub enum Command {
     },
     /// Source of a cross-machine fetch: upload the file at `path` (it must lie in a folder the
     /// machine shares) to `/fleet/v1/actions/{action_id}/upload`; answer its `action_file`.
+    ///
+    /// With `ask` (sent only to an agent listing [`capability::ACTIONS_FETCH_APPROVAL`]), a file
+    /// refused only for where it is comes back as the result's `approval` instead of a plain
+    /// refusal. With `approved`, the owner approved that file: it is sent if it still is the same
+    /// one.
     ActionFetch {
         action_id: String,
         path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ask: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved: Option<FetchFacts>,
     },
     /// Destination of a cross-machine fetch: fetch the upload `upload_id` (checking `size` and
     /// `sha256`) into `<to>/.pooltime-fetched/`, `to` being a folder in one of the machine's
@@ -2046,6 +2119,10 @@ pub struct CommandResult {
     /// [`Command::ActionFetch`]'s answer: the file it uploaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_file: Option<ActionFile>,
+    /// [`Command::ActionFetch`] with `ask`: the file it would send once the owner approves (the
+    /// result is not `ok`; `error` says why it isn't shared).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<FetchFacts>,
     /// [`Command::ShowApp`]'s answer: what it installed and where.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_app: Option<ShowAppOutcome>,
@@ -3202,11 +3279,30 @@ mod tests {
         let fetch = Command::ActionFetch {
             action_id: "a1".into(),
             path: "/srv/shared/report.pdf".into(),
+            ask: false,
+            approved: None,
         };
         let v = serde_json::to_value(&fetch).unwrap();
         assert_eq!(v["kind"], "action_fetch");
+        // An older agent sees the command as before.
+        assert!(v.get("ask").is_none() && v.get("approved").is_none(), "{v}");
         assert_eq!(fetch.capability(), Some(capability::ACTIONS_FETCH));
         assert_eq!(serde_json::from_value::<Command>(v).unwrap(), fetch);
+        let approved = Command::ActionFetch {
+            action_id: "a1".into(),
+            path: "/srv/shared/report.pdf".into(),
+            ask: true,
+            approved: Some(FetchFacts {
+                path: "/srv/shared/report.pdf".into(),
+                size: 3,
+                mtime_ms: 1,
+                sha256: "ab".repeat(32),
+                reason: "it is outside the folders this machine shares".into(),
+            }),
+        };
+        let v = serde_json::to_value(&approved).unwrap();
+        assert_eq!(v["ask"], true);
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), approved);
         let receive = Command::ActionReceive {
             action_id: "a1".into(),
             upload_id: "u1".into(),

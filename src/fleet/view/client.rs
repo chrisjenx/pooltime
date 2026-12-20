@@ -953,6 +953,16 @@ impl Client {
         .await
     }
 
+    /// `POST /approvals/{id}`: approve or deny the fetch waiting for the owner.
+    pub async fn answer_approval(&self, id: &str, approve: bool) -> anyhow::Result<Value> {
+        self.write(
+            reqwest::Method::POST,
+            &format!("/approvals/{}", crate::cli::client::seg(id)),
+            Some(serde_json::json!({ "approve": approve })),
+        )
+        .await
+    }
+
     /// Follow `/events` forever, calling `on_event(Some(snapshot))` for each snapshot and
     /// `on_event(None)` whenever the stream is down; reconnects with backoff.
     pub async fn follow(&self, mut on_event: impl FnMut(Option<Snapshot>)) {

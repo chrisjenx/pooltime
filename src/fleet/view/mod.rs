@@ -529,6 +529,28 @@ fn ui_loop(
                     let _ = tx.send(msg);
                 });
             }
+            Action::AnswerApproval { id, approve, what } => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let msg = match c.answer_approval(&id, approve).await {
+                        Ok(_) => Msg::Done {
+                            text: if approve {
+                                format!("approved {what}")
+                            } else {
+                                format!("denied {what}")
+                            },
+                            error: false,
+                            open: None,
+                        },
+                        Err(e) => Msg::Done {
+                            text: format!("can't answer the file request: {}", refusal(&e)),
+                            error: true,
+                            open: None,
+                        },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
             // Shown at once; sent once the keys stop ([`coalesce`]).
             Action::Reorder(changes) => places.reorder(changes, now),
             Action::MovePin(s, to) => places.move_pin(s, to, now),

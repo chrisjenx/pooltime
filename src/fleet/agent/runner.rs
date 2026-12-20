@@ -2324,9 +2324,19 @@ async fn run_command(
             };
             fetch_upload(cfg, profiles, link, session_id, &up).await
         }
-        Command::ActionFetch { action_id, path } => {
+        Command::ActionFetch {
+            action_id,
+            path,
+            ask,
+            approved,
+        } => {
             let home = crate::config::home_dir();
-            action_fetch(cfg, link, action_id, path, home.as_deref()).await
+            let how = match approved {
+                Some(facts) => Serve::Approved(facts.clone()),
+                None if *ask => Serve::Ask,
+                None => Serve::Plain,
+            };
+            action_fetch(cfg, link, action_id, path, how, home.as_deref()).await
         }
         Command::ActionReceive {
             action_id: _,
@@ -2556,36 +2566,53 @@ async fn fetch_upload(
     })
 }
 
+/// How [`action_fetch`] serves a file.
+#[derive(Clone, Debug, PartialEq)]
+enum Serve {
+    /// As the policy says ([`super::actions::served_file`]).
+    Plain,
+    /// The same, but a file refused only for where it is is answered with its facts for the
+    /// owner to approve ([`super::actions::approvable_file`]).
+    Ask,
+    /// The owner approved the file these facts describe: sent if it still is that file.
+    Approved(crate::fleet::proto::FetchFacts),
+}
+
+/// What [`serve_file`] came to: the opened file and its upload name, its facts for the owner to
+/// approve, or the refusal.
+enum Served {
+    File(std::fs::File, String),
+    Ask(crate::fleet::proto::FetchFacts, String),
+}
+
 /// Serve `path` for action `action_id` (a session on another machine fetching it): check it with
-/// [`super::actions::served_file`], open what that resolved without following a link, upload it
-/// to `/fleet/v1/actions/{action_id}/upload`, and answer the upload. A refusal (`not shared:`,
-/// `too big:`, `no such file:`) is the answer's error, and nothing is uploaded.
+/// [`super::actions::served_file`] (or, as `how` says, [`super::actions::approvable_file`]), open
+/// what that resolved without following a link, upload it to
+/// `/fleet/v1/actions/{action_id}/upload`, and answer the upload. A refusal (`not shared:`,
+/// `too big:`, `no such file:`) is the answer's error, and nothing is uploaded; asked, a file the
+/// owner may approve is answered with its facts in `approval`, and nothing is uploaded either.
 async fn action_fetch(
     cfg: &AgentConfig,
     link: &Link,
     action_id: &str,
     path: &str,
+    how: Serve,
     home: Option<&Path>,
 ) -> anyhow::Result<CommandResult> {
     if !super::moves::record::valid_id(action_id) {
         bail!("not an action id");
     }
     let (cfg, path, home) = (cfg.clone(), path.to_owned(), home.map(Path::to_path_buf));
-    let served = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, String), String> {
-        let real = super::actions::served_file(&cfg, &path, home.as_deref())?;
-        let too_big = |len: u64| {
-            format!(
-                "too big: {path} is {} MiB; the limit is {} MiB",
-                len.div_ceil(1 << 20),
-                ACTION_FILE_MAX >> 20
-            )
-        };
-        let file = open_checked(&real, &path, "not shared", ACTION_FILE_MAX, too_big)?;
-        Ok((file, upload_name(&path, &real, "file")))
-    })
-    .await?;
+    let served =
+        tokio::task::spawn_blocking(move || serve_file(&cfg, &path, &how, home.as_deref())).await?;
     let (file, name) = match served {
-        Ok(v) => v,
+        Ok(Served::File(file, name)) => (file, name),
+        Ok(Served::Ask(facts, refused)) => {
+            return Ok(CommandResult {
+                approval: Some(facts),
+                ..CommandResult::err(refused)
+            })
+        }
         Err(refused) => return Ok(CommandResult::err(refused)),
     };
     let start = format!("/fleet/v1/actions/{action_id}/upload");
@@ -2610,6 +2637,92 @@ async fn action_fetch(
         }),
         ..Default::default()
     })
+}
+
+/// The file `path` for a fetch served `how`, opened ([`action_fetch`]).
+fn serve_file(
+    cfg: &AgentConfig,
+    path: &str,
+    how: &Serve,
+    home: Option<&Path>,
+) -> Result<Served, String> {
+    use crate::fleet::proto::FetchFacts;
+    let too_big = |len: u64| {
+        format!(
+            "too big: {path} is {} MiB; the limit is {} MiB",
+            len.div_ceil(1 << 20),
+            ACTION_FILE_MAX >> 20
+        )
+    };
+    let refused = match (how, super::actions::served_file(cfg, path, home)) {
+        (Serve::Approved(_), _) => None,
+        (_, Ok(real)) => {
+            let file = open_checked(&real, path, "not shared", ACTION_FILE_MAX, too_big)?;
+            return Ok(Served::File(file, upload_name(path, &real, "file")));
+        }
+        (Serve::Ask, Err(e)) if e.starts_with("not shared:") => Some(e),
+        (_, Err(e)) => return Err(e),
+    };
+    let (real, reason) = super::actions::approvable_file(cfg, path, home)?;
+    let mut file = open_checked(&real, path, "not shared", ACTION_FILE_MAX, too_big)?;
+    let facts = |file: &mut std::fs::File| -> Result<FetchFacts, String> {
+        let changed = || format!("not shared: {path} changed while it was read; try again");
+        let meta = file.metadata().map_err(|_| changed())?;
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        let (size, sha256) = hash_file(file).map_err(|_| changed())?;
+        if size != meta.len() {
+            return Err(changed());
+        }
+        Ok(FetchFacts {
+            path: real.to_string_lossy().into_owned(),
+            size,
+            mtime_ms,
+            sha256,
+            reason: reason.clone(),
+        })
+    };
+    let now = facts(&mut file)?;
+    match (how, refused) {
+        (Serve::Approved(approved), _) => {
+            let same = now.path == approved.path
+                && now.size == approved.size
+                && now.mtime_ms == approved.mtime_ms
+                && now.sha256 == approved.sha256;
+            if !same {
+                return Err(format!(
+                    "not shared: {path} is not the file the owner approved (it changed or now resolves elsewhere); fetch it again to ask again"
+                ));
+            }
+            use std::io::Seek;
+            file.rewind()
+                .map_err(|_| format!("not shared: {path} can't be read again"))?;
+            Ok(Served::File(file, upload_name(path, &real, "file")))
+        }
+        (_, Some(refused)) => Ok(Served::Ask(now, refused)),
+        (_, None) => Err(format!("not shared: {path}")),
+    }
+}
+
+/// The size and SHA-256 (lowercase hex) of what `f` reads from where it is to its end.
+fn hash_file(f: &mut std::fs::File) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        h.update(&buf[..n]);
+    }
+    Ok((size, hex::encode(h.finalize())))
 }
 
 /// The file at `real` (what the policy resolved `path` to), opened for an upload: never through
@@ -4150,7 +4263,7 @@ esac
             std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
             std::fs::write(&outside, "secret-ish").unwrap();
             let path = outside.to_string_lossy().into_owned();
-            let r = action_fetch(&h.cfg, &link, "a1", &path, Some(&h.home))
+            let r = action_fetch(&h.cfg, &link, "a1", &path, Serve::Plain, Some(&h.home))
                 .await
                 .unwrap();
             assert!(!r.ok);
@@ -4166,6 +4279,7 @@ esac
                 &link,
                 "a1",
                 &inside.to_string_lossy(),
+                Serve::Plain,
                 Some(&h.home),
             )
             .await
@@ -4183,9 +4297,16 @@ esac
             let data = b"hello fleet, ten+ bytes";
             let file = h.home.join("git/app/notes.txt");
             std::fs::write(&file, data).unwrap();
-            let r = action_fetch(&h.cfg, &link, "a1", "~/git/app/notes.txt", Some(&h.home))
-                .await
-                .unwrap();
+            let r = action_fetch(
+                &h.cfg,
+                &link,
+                "a1",
+                "~/git/app/notes.txt",
+                Serve::Plain,
+                Some(&h.home),
+            )
+            .await
+            .unwrap();
             assert!(r.ok, "{:?}", r.error);
             let got = r.action_file.unwrap();
             assert_eq!(got.upload_id, "u1");
@@ -4206,11 +4327,132 @@ esac
             let h = home();
             let big = h.home.join("git/app/big.bin");
             std::fs::write(&big, vec![0u8; (ACTION_FILE_MAX + 1) as usize]).unwrap();
-            let r = action_fetch(&h.cfg, &link, "a1", &big.to_string_lossy(), Some(&h.home))
-                .await
-                .unwrap();
+            let r = action_fetch(
+                &h.cfg,
+                &link,
+                "a1",
+                &big.to_string_lossy(),
+                Serve::Plain,
+                Some(&h.home),
+            )
+            .await
+            .unwrap();
             assert!(r.error.unwrap_or_default().starts_with("too big:"));
             assert!(fake.lock().unwrap().hits.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_asked_fetch_of_a_profile_file_answers_its_facts_and_uploads_nothing() {
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let h = home();
+            let data = b"# feedback\n";
+            let file = h.home.join(".claude-work/product-feedback/notes.md");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, data).unwrap();
+            let path = "~/.claude-work/product-feedback/notes.md";
+            // Not asked: today's refusal.
+            let r = action_fetch(&h.cfg, &link, "a1", path, Serve::Plain, Some(&h.home))
+                .await
+                .unwrap();
+            assert!(r.approval.is_none());
+            assert!(r.error.unwrap().contains("credentials or settings file"));
+            let r = action_fetch(&h.cfg, &link, "a1", path, Serve::Ask, Some(&h.home))
+                .await
+                .unwrap();
+            assert!(!r.ok && r.action_file.is_none());
+            assert!(r.error.unwrap().starts_with("not shared:"));
+            let facts = r.approval.expect("asked");
+            assert_eq!(facts.path, file.to_string_lossy());
+            assert_eq!(
+                (facts.size, facts.sha256.as_str()),
+                (data.len() as u64, sha(data).as_str())
+            );
+            assert!(facts.mtime_ms > 0);
+            assert_eq!(facts.reason, "it is in a Claude Code folder");
+            // A credentials file is refused outright, asked or not.
+            let cred = h.home.join(".claude-work/.credentials.json");
+            std::fs::write(&cred, "{}").unwrap();
+            let r = action_fetch(
+                &h.cfg,
+                &link,
+                "a1",
+                &cred.to_string_lossy(),
+                Serve::Ask,
+                Some(&h.home),
+            )
+            .await
+            .unwrap();
+            assert!(r.approval.is_none());
+            assert!(r.error.unwrap().contains("never sent"));
+            // With approvals off, nothing is asked.
+            let mut off = h.cfg.clone();
+            off.actions.fetch_approvals = false;
+            let r = action_fetch(&off, &link, "a1", path, Serve::Ask, Some(&h.home))
+                .await
+                .unwrap();
+            assert!(r.approval.is_none() && !r.ok);
+            assert!(fake.lock().unwrap().hits.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_approved_fetch_sends_the_approved_file_only() {
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let h = home();
+            let data = b"state: ok";
+            let file = h.home.join(".claude-work/product-feedback/state.json");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, data).unwrap();
+            let path = file.to_string_lossy().into_owned();
+            let asked = action_fetch(&h.cfg, &link, "a1", &path, Serve::Ask, Some(&h.home))
+                .await
+                .unwrap()
+                .approval
+                .unwrap();
+            // Changed since: refused, nothing uploaded.
+            let mut stale = asked.clone();
+            stale.sha256 = "00".repeat(32);
+            let r = action_fetch(
+                &h.cfg,
+                &link,
+                "a1",
+                &path,
+                Serve::Approved(stale),
+                Some(&h.home),
+            )
+            .await
+            .unwrap();
+            assert!(r.error.unwrap().contains("not the file the owner approved"));
+            let mut moved = asked.clone();
+            moved.path = h.home.join("other.json").to_string_lossy().into_owned();
+            let r = action_fetch(
+                &h.cfg,
+                &link,
+                "a1",
+                &path,
+                Serve::Approved(moved),
+                Some(&h.home),
+            )
+            .await
+            .unwrap();
+            assert!(!r.ok);
+            assert!(fake.lock().unwrap().hits.is_empty());
+            // The same file: uploaded whole.
+            let r = action_fetch(
+                &h.cfg,
+                &link,
+                "a1",
+                &path,
+                Serve::Approved(asked),
+                Some(&h.home),
+            )
+            .await
+            .unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            let got = r.action_file.unwrap();
+            assert_eq!((got.name.as_str(), got.sha256), ("state.json", sha(data)));
+            assert_eq!(fake.lock().unwrap().content, data);
         }
 
         #[tokio::test]

@@ -91,7 +91,7 @@ async fn handle(
                 Some("fleet_move") => fleet_move(&state, &caller, &profile, &args),
                 Some("fleet_show_app") => fleet_show_app(&state, &caller, &profile, &args).await,
                 Some("fleet_action_status") => {
-                    fleet_action_status(&state, &caller, &profile, &args)
+                    fleet_action_status(&state, &caller, &profile, &args).await
                 }
                 Some(other) => {
                     return Ok(rpc_error(
@@ -176,13 +176,14 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_fetch",
-            "description": "Copy a file from another fleet machine to this one. The file must be in a folder that machine shares (its repos, or folders its owner listed); anything else is refused, saying why. It lands in `to`/.pooltime-fetched/ (never replacing a file there) and the answer gives its path. Files up to 25 MiB. If it is not done after a while, the answer is `in progress` with an id: call fleet_action_status with it.",
+            "description": "Copy a file from another fleet machine to this one. A file in a folder that machine shares (its repos, or folders its owner listed) comes at once. A file elsewhere, or in a hidden or Claude Code folder there, may need the owner's approval: then the answer is `awaiting owner approval` with an id, and the owner approves or denies that one fetch on their phone or in the fleet view; call fleet_action_status with the id to wait for the answer. Credentials (keys, tokens, .env files, sign-in files) are always refused. It lands in `to`/.pooltime-fetched/ (never replacing a file there) and the answer gives its path. Files up to 25 MiB. If it is not done after a while, the answer is `in progress` with an id: call fleet_action_status with it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "machine": { "type": "string", "description": "The machine that has the file (see fleet_machines)" },
                     "path": { "type": "string", "description": "The file's absolute path on that machine" },
                     "to": { "type": "string", "description": "An absolute folder path on this machine to put the file in: this session's working directory, or a folder inside its repo or worktree" },
+                    "session": { "type": "string", "description": "This session's id, shown to the owner if the fetch needs their approval: $CLAUDE_CODE_SESSION_ID (run `echo $CLAUDE_CODE_SESSION_ID`)" },
                 },
                 "required": ["machine", "path", "to"],
                 "additionalProperties": false,
@@ -216,7 +217,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_action_status",
-            "description": "The state of a fleet_fetch or fleet_show_app that answered `in progress (<id>)`: done saying what it did, failed saying why, or still in progress. Actions are kept for an hour.",
+            "description": "The state of a fleet_fetch or fleet_show_app that answered `in progress (<id>)` or `awaiting owner approval (<id>)`: done saying what it did, failed saying why (the owner denied it, or didn't answer in time), or still in progress or awaiting the owner. While it awaits the owner this waits up to 45 seconds for their answer before answering. Actions are kept for an hour.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -638,6 +639,20 @@ async fn fleet_fetch(state: &Shared, caller: &str, profile: &str, args: &Value) 
         Ok(id) => id,
         Err(e) => return tool_error(e),
     };
+    if let Some(session) = arg(args, "session") {
+        // Only a session the calling machine lists is named to the owner.
+        let name = state.registry().report_of(caller).and_then(|r| {
+            r.sessions
+                .iter()
+                .find(|s| {
+                    s.session_id == session && s.profile.as_deref().unwrap_or(profile) == profile
+                })
+                .map(|s| s.name.clone())
+        });
+        if let Some(name) = name {
+            state.actions.set_session(&id, session, &name);
+        }
+    }
     tracing::info!(action = %id, from = %target, to = %caller, %path, "fleet fetch: started");
     run_and_wait(state, caller, &id).await
 }
@@ -737,11 +752,18 @@ fn action_machines(
 /// [`Settings::action_wait`]: crate::fleet::server::Settings::action_wait
 async fn run_and_wait(state: &Shared, caller: &str, id: &str) -> Value {
     let actions = &state.actions;
-    let Some(mut over) = actions.watch(id) else {
+    let (Some(mut over), Some(mut asking)) = (actions.watch(id), actions.asking(id)) else {
         return tool_error("the action was lost; try again");
     };
     tokio::spawn(drive_action(state.clone(), id.to_owned()));
-    let _ = tokio::time::timeout(state.settings.action_wait, over.wait_for(|o| *o)).await;
+    // Waiting for the owner can take long: that is answered at once, with the id to wait on.
+    let settled = async {
+        tokio::select! {
+            _ = over.wait_for(|o| *o) => {}
+            _ = asking.wait_for(|a| *a) => {}
+        }
+    };
+    let _ = tokio::time::timeout(state.settings.action_wait, settled).await;
     match actions.get(id, caller) {
         Some(row) => action_answer(&row),
         None => tool_error(format!("no action {id} (they are kept for an hour)")),
@@ -841,23 +863,66 @@ async fn run_fetch(
     let fail = |machine: &str, why: String| ActionState::Failed {
         error: format!("machine {machine}: {why}"),
     };
+    // Only an agent that knows approvals is asked for a file's facts instead of refusing it.
+    let ask = state
+        .registry()
+        .has_capability(&row.target, capability::ACTIONS_FETCH_APPROVAL);
     let fetch = Command::ActionFetch {
         action_id: row.id.clone(),
         path: row.path.clone(),
+        ask,
+        approved: None,
     };
     // Hashing and uploading up to 25 MiB takes longer than a command's usual wait.
     let fetch_wait = state.settings.action_fetch_wait;
-    let file = match state.call(&row.target, fetch, fetch_wait).await {
-        Ok(r) if r.ok => match r.action_file {
-            Some(f) => f,
-            None => return fail(&row.target, "its agent sent no file".into()),
+    let sent = |r: crate::fleet::proto::CommandResult| match r.action_file {
+        Some(f) => Ok(f),
+        None => Err(fail(&row.target, "its agent sent no file".into())),
+    };
+    let (file, approved) = match state.call(&row.target, fetch, fetch_wait).await {
+        Ok(r) if r.ok => match sent(r) {
+            Ok(f) => (f, None),
+            Err(failed) => return failed,
         },
+        Ok(r) if ask && r.approval.is_some() => {
+            let why = refusal(&r);
+            let facts = r.approval.expect("checked");
+            let facts = match ask_owner(state, row, facts, &why).await {
+                Ok(f) => f,
+                Err(ended) => return ended,
+            };
+            let again = Command::ActionFetch {
+                action_id: row.id.clone(),
+                path: row.path.clone(),
+                ask: false,
+                approved: Some(facts.clone()),
+            };
+            match state.call(&row.target, again, fetch_wait).await {
+                Ok(r) if r.ok => match sent(r) {
+                    Ok(f) => (f, Some(facts)),
+                    Err(failed) => return failed,
+                },
+                Ok(r) => return fail(&row.target, refusal(&r)),
+                Err(e) => return fail(&row.target, call_failure(&e)),
+            }
+        }
         Ok(r) => return fail(&row.target, refusal(&r)),
         Err(e) => return fail(&row.target, call_failure(&e)),
     };
     let Some(stored) = action_upload(state, row, &file.upload_id) else {
         return fail(&row.target, "its agent sent another upload".into());
     };
+    if let Some(facts) = &approved {
+        // What the server holds must be the very file the owner approved.
+        if stored.sha256 != facts.sha256 || stored.size != facts.size {
+            tracing::info!(action = %row.id, from = %row.target, path = %facts.path, "fleet fetch approval: the upload is not the approved file");
+            return fail(
+                &row.target,
+                "the file it sent is not the one the owner approved; fetch it again to ask again"
+                    .into(),
+            );
+        }
+    }
     let receive = Command::ActionReceive {
         action_id: row.id.clone(),
         upload_id: stored.upload_id.clone(),
@@ -878,6 +943,105 @@ async fn run_fetch(
         },
         Ok(r) => fail(&row.requester, refusal(&r)),
         Err(e) => fail(&row.requester, call_failure(&e)),
+    }
+}
+
+/// Text a machine sent, plain and short, before a person or a session reads it.
+fn plain_text(t: &str, max: usize) -> String {
+    t.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+/// Ask the owner to approve fetch `row` of the file `facts` describe (`why` it isn't shared):
+/// list it, push it, and wait up to [`Settings::approval_wait`] for the answer. The facts once
+/// approved, or how the action ends (denied, expired, refused). The request is closed whatever
+/// happens, the driver stopping included.
+///
+/// [`Settings::approval_wait`]: crate::fleet::server::Settings::approval_wait
+async fn ask_owner(
+    state: &Shared,
+    row: &crate::fleet::server::actions::ActionRow,
+    facts: crate::fleet::proto::FetchFacts,
+    why: &str,
+) -> Result<crate::fleet::proto::FetchFacts, crate::fleet::server::actions::ActionState> {
+    use crate::fleet::proto::{ApprovalFile, FetchApproval, ACTION_FILE_MAX};
+    use crate::fleet::server::actions::ActionState;
+    let fail = |error: String| ActionState::Failed { error };
+    let odd = facts.path.is_empty()
+        || !facts.path.starts_with('/')
+        || facts.path.chars().any(char::is_control)
+        || facts.size > ACTION_FILE_MAX
+        || facts.sha256.len() != 64
+        || !facts.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+    if odd {
+        return Err(fail(format!(
+            "machine {}: {why} (its agent sent odd facts to ask the owner with)",
+            row.target
+        )));
+    }
+    let wait = state.settings.approval_wait;
+    let now_ms = crate::util::now_ms();
+    let reason = plain_text(&facts.reason, 200);
+    let approval = FetchApproval {
+        id: row.id.clone(),
+        profile: row.profile.clone(),
+        requester: row.requester.clone(),
+        session_id: row.session.as_ref().map(|(id, _)| id.clone()),
+        session_name: row.session.as_ref().map(|(_, n)| n.clone()),
+        target: row.target.clone(),
+        files: vec![ApprovalFile {
+            path: facts.path.clone(),
+            size: facts.size,
+        }],
+        reason: if reason.is_empty() {
+            "it is not in a folder that machine shares".into()
+        } else {
+            reason
+        },
+        created_at: now_ms,
+        expires_at: now_ms + wait.as_millis() as u64,
+    };
+    let answer = match state.actions.ask(approval.clone(), Instant::now()) {
+        Ok(rx) => rx,
+        Err(e) => {
+            tracing::info!(action = %row.id, from = %row.target, to = %row.requester, path = %facts.path, error = %e, "fleet fetch approval: not asked");
+            return Err(fail(format!("machine {}: {why}; {e}", row.target)));
+        }
+    };
+    // Closes the request however this ends, and shows that to the views.
+    struct Open<'a>(&'a FleetState, &'a str);
+    impl Drop for Open<'_> {
+        fn drop(&mut self) {
+            self.0.actions.withdraw(self.1);
+            self.0.publish_approvals();
+        }
+    }
+    let _open = Open(state, &row.id);
+    state.publish_approvals();
+    tracing::info!(
+        action = %row.id,
+        from = %row.target,
+        to = %row.requester,
+        profile = %row.profile,
+        path = %facts.path,
+        size = facts.size,
+        reason = %approval.reason,
+        "fleet fetch approval: asked the owner"
+    );
+    crate::fleet::server::push::approval(state, &approval).await;
+    match tokio::time::timeout(wait, answer).await {
+        Ok(Ok(true)) => Ok(facts),
+        Ok(Ok(false)) => Err(fail(format!(
+            "the owner denied sending {} from {}",
+            facts.path, row.target
+        ))),
+        Ok(Err(_)) => Err(fail("the approval request was closed unanswered".into())),
+        Err(_) => {
+            tracing::info!(action = %row.id, from = %row.target, to = %row.requester, path = %facts.path, "fleet fetch approval: expired unanswered");
+            Err(fail(format!(
+                "the owner didn't answer within {} min; fetch it again to ask again",
+                (wait.as_millis() as u64).div_ceil(60_000)
+            )))
+        }
     }
 }
 
@@ -983,6 +1147,29 @@ fn action_answer(row: &crate::fleet::server::actions::ActionRow) -> Value {
             false,
         ),
         ActionState::Failed { error } => tool_error(error.clone()),
+        ActionState::Running if row.approval.is_some() => {
+            let a = row.approval.as_ref().expect("checked");
+            let files: Vec<String> = a
+                .files
+                .iter()
+                .map(|f| format!("{} ({})", f.path, size_words(f.size)))
+                .collect();
+            let left = a
+                .expires_at
+                .saturating_sub(crate::util::now_ms())
+                .div_ceil(60_000);
+            text(
+                format!(
+                    "awaiting owner approval ({}): {} isn't shared by {} ({}), so the owner was asked to approve sending {}. Call fleet_action_status with this id to wait for the answer; the request expires in {left} min.",
+                    row.id,
+                    row.path,
+                    row.target,
+                    a.reason,
+                    files.join(", ")
+                ),
+                false,
+            )
+        }
         ActionState::Running => text(
             format!(
                 "in progress ({}): call fleet_action_status with this id",
@@ -993,8 +1180,25 @@ fn action_answer(row: &crate::fleet::server::actions::ActionRow) -> Value {
     }
 }
 
+/// `size` bytes in words (`812 B`, `14 KiB`, `3.2 MiB`).
+fn size_words(size: u64) -> String {
+    match size {
+        s if s < 1 << 10 => format!("{s} B"),
+        s if s < 1 << 20 => format!("{} KiB", s.div_ceil(1 << 10)),
+        s => format!("{:.1} MiB", s as f64 / (1u64 << 20) as f64),
+    }
+}
+
 /// `fleet_action_status`: action `id`'s state, for the machine (and profile) that asked for it.
-fn fleet_action_status(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
+/// While it waits for the owner, waits up to [`Settings::action_wait`] for it to change.
+///
+/// [`Settings::action_wait`]: crate::fleet::server::Settings::action_wait
+async fn fleet_action_status(
+    state: &FleetState,
+    caller: &str,
+    profile: &str,
+    args: &Value,
+) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
@@ -1003,14 +1207,37 @@ fn fleet_action_status(state: &FleetState, caller: &str, profile: &str, args: &V
             "fleet_action_status needs `id`: the id fleet_fetch or fleet_show_app answered",
         );
     };
-    match state
-        .actions
-        .get(id, caller)
-        .filter(|r| r.profile == profile)
-    {
-        Some(row) => action_answer(&row),
-        None => tool_error(format!("no action {id} (they are kept for an hour)")),
+    let mine = || {
+        state
+            .actions
+            .get(id, caller)
+            .filter(|r| r.profile == profile)
+    };
+    let Some(row) = mine() else {
+        return tool_error(format!("no action {id} (they are kept for an hour)"));
+    };
+    if row.approval.is_some() {
+        if let (Some(mut over), Some(mut asking)) =
+            (state.actions.watch(id), state.actions.asking(id))
+        {
+            // One wait in all: for the answer, then (approved) for the fetch to finish.
+            let until = tokio::time::Instant::now() + state.settings.action_wait;
+            let answered = async {
+                tokio::select! {
+                    _ = over.wait_for(|o| *o) => {}
+                    _ = asking.wait_for(|a| !*a) => {}
+                }
+            };
+            if tokio::time::timeout_at(until, answered).await.is_ok() {
+                let _ = tokio::time::timeout_at(until, over.wait_for(|o| *o)).await;
+            }
+        }
+        return match mine() {
+            Some(row) => action_answer(&row),
+            None => tool_error(format!("no action {id} (they are kept for an hour)")),
+        };
     }
+    action_answer(&row)
 }
 
 /// A `fleet_start`'s running slot ([`peers::Starts::admit`]): given back when dropped, unless
@@ -1890,7 +2117,12 @@ mod tests {
             "Fetched /Users/me/git/app/out.log from mini-1 to /Users/me/git/web/.pooltime-fetched/out.log."
         );
         let seen = seen.lock().unwrap();
-        let [("mini-1", Command::ActionFetch { action_id, path }), (
+        let [(
+            "mini-1",
+            Command::ActionFetch {
+                action_id, path, ..
+            },
+        ), (
             "laptop",
             Command::ActionReceive {
                 action_id: received_for,
@@ -1920,6 +2152,280 @@ mod tests {
                 path: "/Users/me/git/web/.pooltime-fetched/out.log".into()
             }
         );
+    }
+
+    // Fetches that ask the owner.
+
+    /// What mini-1's agent knows of the asked-about file (as `upload_for` uploads it).
+    fn asked_facts() -> crate::fleet::proto::FetchFacts {
+        crate::fleet::proto::FetchFacts {
+            path: "/Users/me/.claude-work/product-feedback/notes.md".into(),
+            size: 5,
+            mtime_ms: 1,
+            sha256: "ab".repeat(32),
+            reason: "it is in a Claude Code folder".into(),
+        }
+    }
+
+    /// `fetchers` with mini-1 able to ask the owner, its session `s-1111` listed on the laptop.
+    fn askers(state: &Arc<FleetState>) -> String {
+        let laptop = fetchers(state);
+        let now = Instant::now();
+        let mut reg = state.registry();
+        let mut me = machine(&[STARTS, &[capability::ACTIONS_RECEIVE]].concat(), false);
+        me.sessions = vec![row("s-1111", "11111111", "fix login", Some("personal"))];
+        reg.report("laptop", me, now);
+        let caps = [
+            STARTS,
+            &[
+                capability::ACTIONS_FETCH,
+                capability::ACTIONS_FETCH_APPROVAL,
+            ],
+        ]
+        .concat();
+        reg.report("mini-1", machine(&caps, true), now);
+        laptop
+    }
+
+    /// mini-1 answers an asked fetch with [`asked_facts`] and an approved one with the file;
+    /// the laptop receives it.
+    fn answer_asks(state: &Arc<FleetState>) -> (tokio::task::JoinHandle<()>, Seen) {
+        answer_asks_with(state, asked_facts())
+    }
+
+    /// [`answer_asks`], mini-1 asking with `facts`.
+    fn answer_asks_with(
+        state: &Arc<FleetState>,
+        facts: crate::fleet::proto::FetchFacts,
+    ) -> (tokio::task::JoinHandle<()>, Seen) {
+        let seen: Seen = Arc::default();
+        let (state, seen2) = (state.clone(), seen.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                for m in ["mini-1", "laptop"] {
+                    let cmds = state.registry().take_commands(m);
+                    for q in cmds {
+                        seen2.lock().unwrap().push((m, q.command.clone()));
+                        let r = match &q.command {
+                            Command::ActionFetch {
+                                approved: None,
+                                ask: true,
+                                ..
+                            } => CommandResult {
+                                approval: Some(facts.clone()),
+                                ..CommandResult::err(
+                                    "not shared: ~/.claude-work/product-feedback/notes.md is a credentials or settings file",
+                                )
+                            },
+                            Command::ActionFetch {
+                                action_id,
+                                approved: Some(_),
+                                ..
+                            } => {
+                                let own = upload_for(&state, action_id);
+                                let mut r = fetched_file();
+                                let f = r.action_file.as_mut().unwrap();
+                                f.upload_id = own;
+                                r
+                            }
+                            Command::ActionReceive { to, name, .. } => CommandResult {
+                                ok: true,
+                                path: Some(format!("{to}/.pooltime-fetched/{name}")),
+                                ..CommandResult::default()
+                            },
+                            _ => CommandResult::err("not asked"),
+                        };
+                        state.registry().complete(m, &q.id, r, Instant::now());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        (task, seen)
+    }
+
+    fn asked_args() -> Value {
+        json!({"machine": "mini-1", "path": "~/.claude-work/product-feedback/notes.md",
+               "to": "/Users/me/git/web", "session": "s-1111"})
+    }
+
+    /// The action id an `awaiting owner approval (<id>)` answer names.
+    fn awaiting_id(r: &Value) -> String {
+        let t = result_text(r);
+        let rest = t
+            .strip_prefix("awaiting owner approval (")
+            .unwrap_or_else(|| panic!("{t}"));
+        rest.split(')').next().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn an_approved_fetch_asks_once_lists_the_request_and_then_fetches() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = askers(&state);
+        let (task, seen) = answer_asks(&state);
+        let r = call_tool(&state, &laptop, "fleet_fetch", asked_args()).await;
+        assert_eq!(r["isError"], false, "{r}");
+        let id = awaiting_id(&r);
+        let t = result_text(&r);
+        assert!(
+            t.contains("/Users/me/.claude-work/product-feedback/notes.md (5 B)")
+                && t.contains("it is in a Claude Code folder")
+                && t.contains("fleet_action_status"),
+            "{t}"
+        );
+        let snap = state.snapshot();
+        let [a] = snap.approvals.as_slice() else {
+            panic!("{:?}", snap.approvals);
+        };
+        assert_eq!(
+            (a.id.as_str(), a.requester.as_str(), a.target.as_str()),
+            (id.as_str(), "laptop", "mini-1")
+        );
+        assert_eq!(a.session_name.as_deref(), Some("fix login"));
+        assert_eq!(a.files[0].size, 5);
+        assert!(a.expires_at > a.created_at);
+        // A view answers; the waiting status call then reports the fetch.
+        let st = state.clone();
+        let decide = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            st.actions.decide(&awaiting_id_for(&st), true).unwrap();
+        });
+        let r = call_tool(&state, &laptop, "fleet_action_status", json!({"id": id})).await;
+        decide.await.unwrap();
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(result_text(&r).starts_with("Fetched "), "{r}");
+        assert!(state.snapshot().approvals.is_empty());
+        let seen = seen.lock().unwrap();
+        let fetches: Vec<_> = seen
+            .iter()
+            .filter_map(|(m, c)| match c {
+                Command::ActionFetch { ask, approved, .. } => Some((*m, *ask, approved.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fetches,
+            [
+                ("mini-1", true, None),
+                ("mini-1", false, Some(asked_facts()))
+            ]
+        );
+    }
+
+    /// The one open approval's id.
+    fn awaiting_id_for(state: &FleetState) -> String {
+        state.actions.approvals()[0].id.clone()
+    }
+
+    #[tokio::test]
+    async fn a_denied_or_unanswered_fetch_fails_saying_so() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = askers(&state);
+        let (task, seen) = answer_asks(&state);
+        let r = call_tool(&state, &laptop, "fleet_fetch", asked_args()).await;
+        let id = awaiting_id(&r);
+        let mut over = state.actions.watch(&id).unwrap();
+        state.actions.decide(&id, false).unwrap();
+        over.wait_for(|o| *o).await.unwrap();
+        let r = call_tool(&state, &laptop, "fleet_action_status", json!({"id": id})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(result_text(&r).starts_with("the owner denied sending /Users/me/.claude-work/product-feedback/notes.md from mini-1"), "{r}");
+        task.abort();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "denied: asked once, never sent"
+        );
+
+        // Unanswered: it expires.
+        let d = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&d.path().join("fleet.db")).unwrap();
+        let state = FleetState::new(
+            auth,
+            Settings {
+                stale_after: Duration::from_secs(3600),
+                uploads: Some(crate::fleet::server::uploads::UploadSettings::under(
+                    d.path().join("uploads"),
+                )),
+                approval_wait: Duration::from_millis(100),
+                ..Settings::default()
+            },
+        );
+        let laptop = askers(&state);
+        let (task, _) = answer_asks(&state);
+        let r = call_tool(&state, &laptop, "fleet_fetch", asked_args()).await;
+        let id = awaiting_id(&r);
+        let r = call_tool(&state, &laptop, "fleet_action_status", json!({"id": id})).await;
+        task.abort();
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            result_text(&r).contains("didn't answer within 1 min;"),
+            "{r}"
+        );
+        assert!(state.snapshot().approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_is_not_the_approved_file_is_never_handed_on() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = askers(&state);
+        let facts = crate::fleet::proto::FetchFacts {
+            sha256: "cd".repeat(32),
+            ..asked_facts()
+        };
+        let (task, seen) = answer_asks_with(&state, facts);
+        let r = call_tool(&state, &laptop, "fleet_fetch", asked_args()).await;
+        let id = awaiting_id(&r);
+        let mut over = state.actions.watch(&id).unwrap();
+        state.actions.decide(&id, true).unwrap();
+        over.wait_for(|o| *o).await.unwrap();
+        task.abort();
+        let r = call_tool(&state, &laptop, "fleet_action_status", json!({"id": id})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            result_text(&r).contains("not the one the owner approved"),
+            "{r}"
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, c)| matches!(c, Command::ActionReceive { .. })),
+            "the laptop is never told to fetch it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_approvals_is_never_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = fetchers(&state);
+        let (task, seen) = answer_fetch(
+            &state,
+            CommandResult::err("not shared: /x is not in a repo, repo root or [actions] fetch_roots folder on this machine"),
+        );
+        let r = call_tool(&state, &laptop, "fleet_fetch", fetch_args()).await;
+        task.abort();
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(result_text(&r).contains("not shared:"), "{r}");
+        let seen = seen.lock().unwrap();
+        assert!(matches!(
+            seen.as_slice(),
+            [(
+                "mini-1",
+                Command::ActionFetch {
+                    ask: false,
+                    approved: None,
+                    ..
+                }
+            )]
+        ));
+        assert!(state.snapshot().approvals.is_empty());
     }
 
     #[tokio::test]

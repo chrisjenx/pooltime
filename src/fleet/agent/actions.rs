@@ -81,6 +81,131 @@ pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result
     Ok(real)
 }
 
+/// The file at `path` that the owner may be asked to let a fetch have ([`served_file`] having
+/// refused it `not shared:`), resolved, and why it isn't shared without asking.
+///
+/// Looked at only with `[actions] fetch` and `fetch_approvals` on. The path must be absolute and
+/// resolve (links followed) to a regular file of at most [`ACTION_FILE_MAX`] bytes, and neither
+/// the path given nor the resolved one may be a credentials path ([`never_approvable`]): those are
+/// refused whatever the owner would say, before anything is looked at. A path that doesn't
+/// resolve is refused as outside the served folders, so a fetch can't tell what exists there.
+pub fn approvable_file(
+    cfg: &AgentConfig,
+    path: &str,
+    home: Option<&Path>,
+) -> Result<(PathBuf, String), String> {
+    if !cfg.actions.fetch || !cfg.actions.fetch_approvals {
+        return Err(format!(
+            "not shared: {path} is not in a folder this machine shares"
+        ));
+    }
+    let Some(home) = home else {
+        return Err("not shared: this machine's home folder is unknown".into());
+    };
+    let given = files::expand_tilde(path, Some(home));
+    if !given.is_absolute() {
+        return Err(format!("not shared: {path} is not an absolute path"));
+    }
+    let never = || {
+        format!(
+            "not shared: {path} is a credentials file or in a credentials folder; those are never sent, not even with the owner's approval"
+        )
+    };
+    if never_approvable(&given, home) {
+        return Err(never());
+    }
+    let real = given.canonicalize().map_err(|_| not_in_roots(path))?;
+    if never_approvable(&real, home) {
+        return Err(never());
+    }
+    let meta = std::fs::metadata(&real).map_err(|_| not_in_roots(path))?;
+    if !meta.is_file() {
+        return Err(format!("not shared: {path} is not a regular file"));
+    }
+    if meta.len() > ACTION_FILE_MAX {
+        return Err(format!(
+            "too big: {path} is {} MiB; the limit is {} MiB",
+            meta.len().div_ceil(1 << 20),
+            ACTION_FILE_MAX >> 20
+        ));
+    }
+    let reason = if in_claude_folder(&real, Some(home)) {
+        "it is in a Claude Code folder"
+    } else if hidden_private(&real, Some(home)) {
+        "it is in a private hidden folder of home"
+    } else {
+        "it is outside the folders this machine shares"
+    };
+    Ok((real, reason.into()))
+}
+
+/// Folders of home (relative, lowercase) whose files are credentials or tokens: never sent, not
+/// even with the owner's approval.
+const NEVER_APPROVABLE_UNDER: [&str; 22] = [
+    ".pooltime",
+    ".config/gh",
+    ".config/hub",
+    ".config/gcloud",
+    ".config/op",
+    ".config/rclone",
+    ".config/bitwarden cli",
+    ".config/github-copilot",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/bravesoftware",
+    ".config/microsoft-edge",
+    ".mozilla",
+    ".local/share/keyrings",
+    ".1password",
+    "library/keychains",
+    "library/cookies",
+    "library/application support/google/chrome",
+    "library/application support/bravesoftware",
+    "library/application support/microsoft edge",
+    "library/application support/firefox",
+    "library/application support/bitwarden",
+];
+
+/// File names (lowercase) that hold credentials in the hidden folders an approval could reach:
+/// Claude Code's account and MCP config, Codex's sign-in, gh's and Copilot's tokens.
+const NEVER_APPROVABLE_NAMES: [&str; 4] = [".claude.json", "auth.json", "hosts.yml", "hosts.json"];
+
+/// Whether `p` must never be sent, whatever the owner approves: a credentials path
+/// ([`files::sensitive`]), a kernel or device file, a folder of home that holds credentials
+/// ([`NEVER_APPROVABLE_UNDER`], all of `~/.pooltime` among them), a credentials file of a tool
+/// ([`NEVER_APPROVABLE_NAMES`]), or a Claude Code folder's `settings.json` or
+/// `settings.local.json` (their `env` and `apiKeyHelper` can hold keys). Case is ignored.
+pub fn never_approvable(p: &Path, home: &Path) -> bool {
+    if files::sensitive(p) || ["/dev", "/proc", "/sys"].iter().any(|s| p.starts_with(s)) {
+        return true;
+    }
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if NEVER_APPROVABLE_NAMES.contains(&name.as_str()) {
+        return true;
+    }
+    let settings = name == "settings.json" || name == "settings.local.json";
+    if settings && in_claude_folder(p, Some(home)) {
+        return true;
+    }
+    let lower = |p: &Path| p.to_string_lossy().to_ascii_lowercase();
+    let homes = [
+        home.to_path_buf(),
+        home.canonicalize().unwrap_or_else(|_| home.to_path_buf()),
+    ];
+    homes.iter().any(|h| {
+        let Ok(rel) = p.strip_prefix(h) else {
+            return false;
+        };
+        let rel = lower(rel);
+        NEVER_APPROVABLE_UNDER
+            .iter()
+            .any(|d| rel == *d || rel.starts_with(&format!("{d}/")))
+    })
+}
+
 fn not_in_roots(path: &str) -> String {
     format!(
         "not shared: {path} is not in a repo, repo root or [actions] fetch_roots folder on this machine"
@@ -323,6 +448,107 @@ mod tests {
 
     fn fetch(s: &Setup, path: &str) -> Result<PathBuf, String> {
         served_file(&s.cfg, path, Some(&s.home))
+    }
+
+    fn ask(s: &Setup, path: &str) -> Result<(PathBuf, String), String> {
+        approvable_file(&s.cfg, path, Some(&s.home))
+    }
+
+    #[test]
+    fn a_profile_file_or_one_outside_the_roots_may_be_asked_about() {
+        let s = setup();
+        let notes = write(&s.home.join(".claude-work/product-feedback/notes.md"), "n");
+        assert!(fetch(&s, &notes)
+            .unwrap_err()
+            .contains("credentials or settings file"));
+        let (real, why) = ask(&s, "~/.claude-work/product-feedback/notes.md").unwrap();
+        assert_eq!(real, PathBuf::from(&notes));
+        assert_eq!(why, "it is in a Claude Code folder");
+        let docs = write(&s.home.join("Documents/plan.md"), "p");
+        assert!(fetch(&s, &docs).unwrap_err().starts_with("not shared:"));
+        assert_eq!(
+            ask(&s, &docs).unwrap().1,
+            "it is outside the folders this machine shares"
+        );
+        let tool = write(&s.home.join(".config/tool/state.json"), "{}");
+        assert_eq!(
+            ask(&s, &tool).unwrap().1,
+            "it is in a private hidden folder of home"
+        );
+        // Missing: said as for any path outside the roots, nothing more.
+        let e = ask(&s, "~/Documents/none.md").unwrap_err();
+        assert!(e.contains("is not in a repo, repo root"), "{e}");
+        // Off: never asked.
+        let mut off = setup();
+        off.cfg.actions.fetch_approvals = false;
+        let notes = write(&off.home.join(".claude-x/a.md"), "n");
+        assert!(ask(&off, &notes).is_err());
+        off.cfg.actions.fetch_approvals = true;
+        off.cfg.actions.fetch = false;
+        assert!(ask(&off, &notes).is_err());
+    }
+
+    #[test]
+    fn credentials_are_never_asked_about_even_through_a_link() {
+        let s = setup();
+        for f in [
+            ".claude-work/.credentials.json",
+            ".claude.json",
+            ".claude-work/.claude.json",
+            ".claude-work/settings.json",
+            ".claude/settings.local.json",
+            ".codex/auth.json",
+            ".pooltime/fleet/agent.toml",
+            ".pooltime/accounts/a.json",
+            ".config/gh/hosts.yml",
+            ".config/gcloud/configurations/config_default",
+            ".config/op/config",
+            ".local/share/keyrings/login.keyring",
+            ".ssh/config",
+            ".aws/config",
+            ".docker/config.json",
+            "Library/Keychains/login.keychain-db",
+            "Library/Application Support/Google/Chrome/Default/Preferences",
+            "Documents/.env",
+            "Documents/release.jks",
+            "git/app/.git/config",
+        ] {
+            let p = write(&s.home.join(f), "x");
+            let e = ask(&s, &p).unwrap_err();
+            assert!(
+                e.contains("never sent, not even with the owner's approval"),
+                "{f}: {e}"
+            );
+        }
+        // A link to one, from a plain-looking name.
+        std::os::unix::fs::symlink(
+            s.home.join(".claude-work/.credentials.json"),
+            s.home.join("Documents/notes.md"),
+        )
+        .unwrap();
+        let e = ask(&s, "~/Documents/notes.md").unwrap_err();
+        assert!(e.contains("never sent"), "{e}");
+        // A profile's other files are not credentials.
+        let plain = write(&s.home.join(".claude-work/projects/x/memory.md"), "m");
+        assert!(ask(&s, &plain).is_ok());
+        assert!(fetch(&s, "/dev/null").is_err());
+        assert!(ask(&s, "/dev/null").unwrap_err().contains("never sent"));
+    }
+
+    #[test]
+    fn an_asked_file_is_a_plain_file_under_the_limit() {
+        let s = setup();
+        std::fs::create_dir_all(s.home.join(".claude-x/dir")).unwrap();
+        let e = ask(&s, "~/.claude-x/dir").unwrap_err();
+        assert!(e.contains("not a regular file"), "{e}");
+        let big = s.home.join(".claude-x/big.bin");
+        std::fs::write(&big, vec![0u8; (ACTION_FILE_MAX + 1) as usize]).unwrap();
+        assert!(ask(&s, &big.to_string_lossy())
+            .unwrap_err()
+            .starts_with("too big:"));
+        assert!(ask(&s, "relative/x")
+            .unwrap_err()
+            .contains("not an absolute path"));
     }
 
     #[test]

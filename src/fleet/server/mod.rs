@@ -55,6 +55,8 @@ pub struct Settings {
     /// How long each machine of a `fleet_show_app` has for its part: the requester to hash and
     /// upload the app, the target to fetch it, start an emulator, install and launch it.
     pub show_app_wait: Duration,
+    /// How long a fetch waits for the owner's approval before it fails.
+    pub approval_wait: Duration,
     /// The pool's inference URL as machines reach it: when set, a joining machine also gets its
     /// own proxy key (the daemon's `[fleet] inference_url`).
     pub inference_url: Option<String>,
@@ -226,6 +228,9 @@ pub const ACTION_FETCH_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Default [`Settings::show_app_wait`].
 pub const SHOW_APP_WAIT: Duration = Duration::from_secs(15 * 60);
 
+/// Default [`Settings::approval_wait`].
+pub const APPROVAL_WAIT: Duration = Duration::from_secs(30 * 60);
+
 /// Default [`Settings::sse_keepalive`].
 pub const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
@@ -237,6 +242,7 @@ impl Default for Settings {
             action_wait: ACTION_WAIT,
             action_fetch_wait: ACTION_FETCH_WAIT,
             show_app_wait: SHOW_APP_WAIT,
+            approval_wait: APPROVAL_WAIT,
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),
@@ -696,6 +702,20 @@ impl FleetState {
 
     fn bump(&self) {
         self.changed.send_modify(|v| *v += 1);
+    }
+
+    /// Show the actions' open approvals in snapshots now, waking the views when they changed.
+    pub fn publish_approvals(&self) {
+        let approvals = self.actions.approvals();
+        let changed = {
+            let mut reg = self.registry();
+            let before = reg.snapshot_version();
+            reg.set_approvals(approvals);
+            reg.snapshot_version() != before
+        };
+        if changed {
+            self.bump();
+        }
     }
 
     /// Queue `command` for `machine` and wait up to `wait` for the agent's answer. The command is

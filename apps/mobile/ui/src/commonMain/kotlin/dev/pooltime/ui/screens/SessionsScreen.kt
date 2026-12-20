@@ -236,8 +236,8 @@ fun SessionsScreen(
                             vm::reconnect,
                         )
                     !ui.loaded -> CenteredMessage("Connecting…", loading = true)
-                    ui.sections.isEmpty() && ui.query.isNotEmpty() -> CenteredMessage("No matches", "Nothing matches “${ui.query}”.")
-                    ui.sections.isEmpty() ->
+                    ui.sections.isEmpty() && ui.approvals.isEmpty() && ui.query.isNotEmpty() -> CenteredMessage("No matches", "Nothing matches “${ui.query}”.")
+                    ui.sections.isEmpty() && ui.approvals.isEmpty() ->
                         CenteredMessage(
                             "No sessions yet",
                             "${ui.machinesOnline} of ${ui.machinesTotal} machines online. Start one with New session.",
@@ -407,6 +407,10 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
         },
         contentPadding = contentPadding,
     ) {
+        // File requests wait for the owner above every session.
+        items(ui.approvals, key = { "a:${it.id}" }) { a ->
+            ApprovalCard(a, now, vm::answerApproval, Modifier.animateItem())
+        }
         for (sec in ui.sections) {
             val folded = sec.key in ui.collapsed
             item(key = "h:${sec.key}") {

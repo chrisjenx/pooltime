@@ -347,6 +347,10 @@ pub struct ActionsConfig {
     pub fetch: bool,
     /// Folders (`~` allowed) whose files are served besides the repos and repo roots.
     pub fetch_roots: Vec<String>,
+    /// Ask the owner (phone app or fleet view) about a fetch of a file outside the served folders
+    /// or in a hidden or Claude Code folder, instead of refusing it. Credentials are never asked
+    /// about: they are refused whatever the owner would say.
+    pub fetch_approvals: bool,
     /// Serve `fleet_show_app`: other machines' sessions installing and launching an Android app
     /// in this machine's emulator (default on on macOS).
     pub show_apps: bool,
@@ -359,6 +363,7 @@ impl Default for ActionsConfig {
         ActionsConfig {
             fetch: true,
             fetch_roots: Vec::new(),
+            fetch_approvals: true,
             show_apps: cfg!(target_os = "macos"),
             android_avd: String::new(),
         }

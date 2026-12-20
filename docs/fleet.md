@@ -395,6 +395,7 @@ enabled = true                    # false: not offered here; views then use ssh 
 [actions]                         # see "Fetching files from another machine" and "Showing an app"
 fetch = true                      # false: other machines' sessions can't fetch files from here
 fetch_roots = []                  # folders (~ allowed) served besides the repos and repo roots
+fetch_approvals = true            # ask the owner about other files (never credentials) instead of refusing
 show_apps = true                  # default true on macOS: install and launch apps sent here in the Android emulator
 android_avd = ""                  # the AVD to start when no emulator runs (default: the first listed)
 
@@ -3228,7 +3229,7 @@ A session can copy a file from another fleet machine into its own folder, for ex
 build artifact or a report that only exists on a mini. The `pooltime-fleet` MCP server has two
 tools for this:
 
-- `fleet_fetch { machine, path, to }`: copies the file at `path` (absolute) on `machine` into
+- `fleet_fetch { machine, path, to, session? }`: copies the file at `path` (absolute) on `machine` into
   `to`, an absolute folder path on the calling machine (see "Where files land" below). The answer is
   `Fetched <path> from <machine> to <where it landed>.` or the reason it was refused. If the
   copy is not done after 45 seconds, the answer is `in progress (<id>): call fleet_action_status
@@ -3257,8 +3258,38 @@ the file browser keeps out), the private hidden folders of home (`~/.ssh`, `~/.a
 or worktree (a worktree under `.claude/worktrees/<name>/` is a repo like any other, but its own
 `.claude/` folders, with their settings, commands and hooks, are never served). A file over
 25 MiB is refused `too big:`, and an empty file can't be fetched. Anything outside the served folders is refused with a message that
-starts `not shared:` and names the reason. There are no approvals yet: a path that is not served
-can't be fetched.
+starts `not shared:` and names the reason, unless the owner approves it (below).
+
+**Owner approvals.** A fetch refused only because of where the file is (outside the served
+folders, in a hidden folder of home, or in a `~/.claude*` profile or `.claude` folder) asks the
+owner instead, once both the machine with the file and the fleet server are new enough
+(`actions.fetch_approval`, `fetch_approvals`):
+
+- `fleet_fetch` answers at once `awaiting owner approval (<id>): …`, naming the file (its resolved
+  path and size) and why it isn't shared. Pass `session` (`$CLAUDE_CODE_SESSION_ID`) so the owner
+  sees which session asks.
+- The owner gets a "File request" push (with `include_names`, the session, the machines and the
+  file's name; never the path) and answers on the phone app's card at the top of the sessions list,
+  or in `pooltime view` with ctrl+n (the header says `N file requests need you`). Only a
+  joined view or admin token answers (`POST /fleet/v1/approvals/<id>` with `{"approve": true}`);
+  never a machine token or the server's plugins.
+- Approval is for that one fetch of that exact file, once; nothing is remembered. The machine
+  hashed the file when it asked; before sending it checks that the path still resolves to the same
+  file with the same size, modification time and SHA-256, and the server checks the upload's hash
+  again. A changed file fails `not the file the owner approved`.
+- `fleet_action_status` with the id waits up to 45 seconds for the answer, then says fetched,
+  denied (`the owner denied sending …`), expired (`the owner didn't answer within 30 min`) or still
+  awaiting. Requests expire after 30 minutes and are forgotten when the fleet server restarts.
+- Limits: an open request counts as a running fetch (4 per machine), a machine may ask at most 6
+  times an hour, and a second ask for the same file while one is open is refused, naming it.
+- **Never asked about, never sent:** credentials. Besides the list above, that is all of
+  `~/.pooltime`, `.claude.json`, a Claude Code folder's `settings.json` and `settings.local.json`,
+  `auth.json`, `hosts.yml`/`hosts.json`, `~/.config/gh`, `gcloud`, `op`, `rclone`,
+  `github-copilot`, keyrings, password stores, browsers' profile folders, keystores (`.jks`,
+  `.keystore`), cookie stores and cloud token files. These are refused with
+  `… never sent, not even with the owner's approval`, and no request is made.
+- The server logs each request, answer (and which view gave it), expiry and refusal with the paths
+  and sizes, never the content.
 
 **Where files land.** In `<to>/.pooltime-fetched/<name>`, where `<name>` is the file's base name
 with any leading dot removed. An existing file is never replaced: a second `report.pdf` becomes
@@ -3281,6 +3312,7 @@ agents to be new enough (the machine with the file lists `actions.fetch`, the as
 [actions]
 fetch = true                       # default; false: serve no fetches at all
 fetch_roots = ["~/Documents/shared"]   # served besides the repos and repo roots
+fetch_approvals = true             # default; false: refuse other files instead of asking the owner
 ```
 
 Restart the agent after changing them. A root that is not absolute (or `~/…` with no home known)

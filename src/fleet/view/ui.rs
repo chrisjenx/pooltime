@@ -132,10 +132,25 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
             }
             spans
         }),
-        Line::from(vec![
-            Span::styled(" ▝▝   ▝▝   ", logo),
-            Span::styled(counts_line(app), grey()),
-        ]),
+        Line::from({
+            let mut spans = vec![
+                Span::styled(" ▝▝   ▝▝   ", logo),
+                Span::styled(counts_line(app), grey()),
+            ];
+            let asks = app.snap.approvals.len();
+            if asks > 0 {
+                let (s, need) = if asks == 1 {
+                    ("", "needs")
+                } else {
+                    ("s", "need")
+                };
+                spans.push(Span::styled(
+                    format!(" · {asks} file request{s} {need} you (ctrl+n)"),
+                    Style::new().fg(AMBER),
+                ));
+            }
+            spans
+        }),
         Line::raw(""),
     ]
 }
@@ -532,6 +547,17 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
     if app.renaming.is_some() {
         return "enter to save · esc to cancel".into();
     }
+    if let Some(a) = app.picked_approval() {
+        let left = a
+            .expires_at
+            .saturating_sub(crate::util::now_ms())
+            .div_ceil(60_000);
+        return format!(
+            "file request from {} ({}; expires in {left} min): ↑/↓ to choose · enter · esc to decide later",
+            super::app::approval_who(a),
+            a.reason
+        );
+    }
     if let Some(pick) = &app.move_pick {
         let name = app
             .snap
@@ -638,7 +664,8 @@ fn new_session_footer(app: &App, now: Instant) -> bool {
 }
 
 /// Claude Code's shortcut table (rows of 4), our additions folded in where it has room; a fifth
-/// row for the move key when the fleet server moves sessions.
+/// row for the move key when the fleet server moves sessions, and the file-request key while
+/// one waits.
 fn help_cells(app: &App) -> Vec<&'static str> {
     if app.mode == ViewMode::Assistant {
         return super::assistant::help_cells().to_vec();
@@ -665,8 +692,11 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         "ctrl+v to paste an image",
         "p to switch profiles",
     ];
-    if app.can_move() {
-        cells.extend(["ctrl+g to move", "", "", ""]);
+    match (app.can_move(), !app.snap.approvals.is_empty()) {
+        (true, true) => cells.extend(["ctrl+g to move", "ctrl+n for file requests", "", ""]),
+        (true, false) => cells.extend(["ctrl+g to move", "", "", ""]),
+        (false, true) => cells.extend(["ctrl+n for file requests", "", "", ""]),
+        (false, false) => {}
     }
     cells
 }
@@ -1371,6 +1401,12 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 detail: c.detail.clone(),
             })
             .collect(),
+        // So does the ctrl+n picker, approve or deny.
+        None if app.approval_pick.is_some() => app
+            .approval_choices()
+            .into_iter()
+            .map(|(text, detail)| super::model::Suggestion { text, detail })
+            .collect(),
         None => app.suggestions(),
     };
     // The reply's completions go in the peek box, under the reply line.
@@ -1508,7 +1544,11 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         frame.render_widget(
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
-                app.move_pick.as_ref().map_or(app.sugg_index, |p| p.index),
+                app.move_pick
+                    .as_ref()
+                    .map(|p| p.index)
+                    .or(app.approval_pick.as_ref().map(|p| p.index))
+                    .unwrap_or(app.sugg_index),
                 SUGGESTIONS_SHOWN,
                 width,
             )),

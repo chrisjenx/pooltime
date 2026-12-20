@@ -110,6 +110,9 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     }
     if cfg.actions.fetch {
         caps.push(capability::ACTIONS_FETCH.into());
+        if cfg.actions.fetch_approvals {
+            caps.push(capability::ACTIONS_FETCH_APPROVAL.into());
+        }
     }
     caps.push(capability::ACTIONS_RECEIVE.into());
     caps.push(capability::ACTIONS_SEND.into());
@@ -406,6 +409,7 @@ mod tests {
             "uploads",
             "attach",
             "actions.fetch",
+            "actions.fetch_approval",
             "actions.receive",
             "actions.send",
         ];
@@ -435,12 +439,22 @@ mod tests {
         assert!(on.iter().any(|x| x == "actions.fetch"), "{on:?}");
         assert!(on.iter().any(|x| x == "actions.receive"), "{on:?}");
         assert!(on.iter().any(|x| x == "actions.send"), "{on:?}");
+        assert!(on.iter().any(|x| x == "actions.fetch_approval"), "{on:?}");
+        c.actions.fetch_approvals = false;
+        let no_asks = caps(&c);
+        assert!(no_asks.iter().any(|x| x == "actions.fetch"), "{no_asks:?}");
+        assert!(!no_asks.iter().any(|x| x == "actions.fetch_approval"));
+        c.actions.fetch_approvals = true;
         c.actions.show_apps = true;
         assert!(caps(&c).iter().any(|x| x == "actions.show_app"));
         c.actions.fetch = false;
         c.actions.show_apps = false;
         let off = caps(&c);
         assert!(!off.iter().any(|x| x == "actions.fetch"), "{off:?}");
+        assert!(
+            !off.iter().any(|x| x == "actions.fetch_approval"),
+            "{off:?}"
+        );
         assert!(!off.iter().any(|x| x == "actions.show_app"), "{off:?}");
         assert!(off.iter().any(|x| x == "actions.receive"), "{off:?}");
         assert!(off.iter().any(|x| x == "actions.send"), "{off:?}");

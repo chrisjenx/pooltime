@@ -796,6 +796,7 @@ fn profiled_fleet() -> Snapshot {
     ];
     Snapshot {
         offline_sessions: Vec::new(),
+        approvals: Vec::new(),
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
         assistant: None,
@@ -4232,4 +4233,71 @@ fn the_hint_line_shows_a_new_folder_before_enter() {
         hint.ends_with("on mini-1 (@mention) in a new folder (@home) · ctrl+o"),
         "{hint}"
     );
+}
+
+#[test]
+fn ctrl_n_answers_the_oldest_file_request() {
+    use crate::fleet::proto::{ApprovalFile, FetchApproval};
+    let mut a = app();
+    let now = Instant::now();
+    let ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    // None open: nothing opens, the status says so.
+    assert_eq!(a.handle_key(ctrl_n, now), super::app::Action::None);
+    assert!(a.approval_pick.is_none());
+    assert!(!screen(&a, 120, 30).contains("(ctrl+n)"));
+    let mut snap = fleet();
+    snap.approvals = vec![FetchApproval {
+        id: "a0123456789abcdef".into(),
+        profile: "default".into(),
+        requester: "laptop".into(),
+        session_name: Some("fix login".into()),
+        target: "mini-1".into(),
+        files: vec![ApprovalFile {
+            path: "/Users/me/.claude-work/product-feedback/notes.md".into(),
+            size: 2_345,
+        }],
+        reason: "it is in a Claude Code folder".into(),
+        created_at: NOW,
+        expires_at: u64::MAX,
+        ..FetchApproval::default()
+    }];
+    a.set_snapshot(snap.clone());
+    let shown = screen(&a, 140, 30);
+    assert!(
+        shown.contains("1 file request needs you (ctrl+n)"),
+        "{shown}"
+    );
+    a.handle_key(ctrl_n, now);
+    assert!(a.approval_pick.is_some());
+    let shown = screen(&a, 160, 40);
+    assert!(
+        shown.contains("approve") && shown.contains("deny"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("send /Users/me/.claude-work/product-feedback/notes.md (3 KiB) from mini-1"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("file request from fix login on laptop"),
+        "{shown}"
+    );
+    // Down to deny, Enter sends it.
+    a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), now);
+    let act = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    assert_eq!(
+        act,
+        super::app::Action::AnswerApproval {
+            id: "a0123456789abcdef".into(),
+            approve: false,
+            what: "/Users/me/.claude-work/product-feedback/notes.md".into(),
+        }
+    );
+    assert!(a.approval_pick.is_none());
+    // Answered elsewhere while the picker is open: it closes.
+    a.handle_key(ctrl_n, now);
+    assert!(a.approval_pick.is_some());
+    snap.approvals.clear();
+    a.set_snapshot(snap);
+    assert!(a.approval_pick.is_none());
 }
