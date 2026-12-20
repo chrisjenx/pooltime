@@ -520,10 +520,12 @@ mod tests {
             ORIGINAL_TIMEOUT,
         );
         let out = String::from_utf8(out).unwrap();
-        let plain = out.replace("\u{1b}[33m", "").replace("\u{1b}[0m", "");
+        let plain = out
+            .replace("\u{1b}[38;2;255;193;7m", "")
+            .replace("\u{1b}[0m", "");
         assert_eq!(
             plain,
-            "{\"session_id\":\"s1\",\"model\":\"x\"} · pool 6/8 · 7d 59% used │ ✻ 1 need you · shadow · strict"
+            "{\"session_id\":\"s1\",\"model\":\"x\"} · pool 6/8 · 7d 59% used │ ✻ 1 needs you · shadow · strict"
         );
     }
 
@@ -548,10 +550,13 @@ mod tests {
         a.needs_you.insert("claude-work".into(), 4);
         let dir = home_with(Some(&a));
         let paths = Paths::under(dir.path());
-        let strip = |s: String| s.replace("\u{1b}[33m", "").replace("\u{1b}[0m", "");
+        let strip = |s: String| {
+            s.replace("\u{1b}[38;2;255;193;7m", "")
+                .replace("\u{1b}[0m", "")
+        };
         assert_eq!(
             strip(segment_for(&paths, DEFAULT_PROFILE, None)),
-            "pool 6/8 · 7d 59% used │ ✻ 1 need you"
+            "pool 6/8 · 7d 59% used │ ✻ 1 needs you"
         );
         assert_eq!(
             strip(segment_for(&paths, "claude-work", Some("s1"))),

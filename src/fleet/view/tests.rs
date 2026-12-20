@@ -1743,6 +1743,63 @@ mod assistant {
     }
 
     #[test]
+    fn needs_you_is_amber_and_its_rows_in_the_text_colour_while_to_check_is_grey() {
+        let a = mode_app();
+        let buf = rendered(&a, 120, 30);
+        let amber = Color::Rgb(0xff, 0xc1, 0x07);
+        let grey = Color::Rgb(0x99, 0x99, 0x99);
+        assert_eq!(fg_at(&buf, "Needs you").0, amber);
+        assert_eq!(fg_at(&buf, "2 need you").0, amber);
+        assert_eq!(fg_at(&buf, "Deploy deletes").0, Color::Reset);
+        assert_eq!(fg_at(&buf, "shop-site · seo-fixes").0, grey);
+        assert_eq!(fg_at(&buf, "Fix the typos?").0, grey);
+        // Nothing needs you: the count is not amber.
+        let mut b = mode_app();
+        with_brief(&mut b, |br| br.needs_you = 0);
+        let buf = rendered(&b, 120, 30);
+        assert_ne!(fg_at(&buf, "0 need you").0, amber);
+    }
+
+    #[test]
+    fn only_a_named_risk_is_red_and_any_other_always_ask_is_neutral() {
+        let risky = |reason: &str| {
+            let mut v = item(
+                1,
+                "laptop-SSE:RVRoutes",
+                "shop-app",
+                "checkout-v2",
+                "held",
+                "Deploy deletes 1,204 old orders: OK to run?",
+            );
+            v["always_ask"] = json!(true);
+            v["reason"] = json!(reason);
+            let mut a = on_app();
+            load(&mut a, overview(vec![v], vec![], vec![]), vec![]);
+            for _ in 0..3 {
+                ctrl_s(&mut a);
+            }
+            a
+        };
+        let a = risky("hard limit: destructive: it purges orders");
+        let lines = lines_of(&a, 120, 30);
+        let row = &lines[row_with(&lines, "shop-app · checkout-v2")];
+        assert!(row.contains("OK to run?  destructive"), "{row}");
+        let buf = rendered(&a, 120, 30);
+        assert_eq!(fg_at(&buf, "destructive").0, Color::Rgb(0xe5, 0x53, 0x4b));
+        // A class that is no risk to anything, or none named: bold, not red.
+        for reason in ["hard limit: physical step: reboot", "permission prompt"] {
+            let a = risky(reason);
+            let buf = rendered(&a, 120, 30);
+            let (fg, bold) = fg_at(&buf, "always asked");
+            assert!(bold && fg != Color::Rgb(0xe5, 0x53, 0x4b), "{reason}");
+        }
+        // Not always asked: no tag.
+        let mut plain = mode_app();
+        with_brief(&mut plain, |_| {});
+        assert!(!screen(&plain, 120, 30).contains("always asked"));
+    }
+
+    #[test]
     fn projects_show_level_care_figures_and_suggestion() {
         let a = mode_app();
         let lines = lines_of(&a, 120, 30);

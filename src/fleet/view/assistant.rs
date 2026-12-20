@@ -16,7 +16,7 @@ use serde::Deserialize;
 use super::app::{Action, App};
 use super::input::Input;
 use super::model::{age, counts_for, pad, truncate, ProfileFilter, ViewMode};
-use super::ui::{AMBER, DARK_GREY, GREEN, GREY, LAVENDER};
+use super::ui::{AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
 use crate::fleet::proto::{server_capability, FleetSession, Snapshot};
 
@@ -91,6 +91,9 @@ pub struct AItem {
     /// Why it came to the owner (or was handled as it was).
     #[serde(default)]
     pub reason: String,
+    /// A decision that is always the owner's (a hard limit or a permission prompt).
+    #[serde(default)]
+    pub always_ask: bool,
 }
 
 fn yes() -> bool {
@@ -2266,7 +2269,16 @@ impl App {
             .flat_map(|ov| &ov.budgets)
             .filter(|b| self.profile.id().is_none_or(|id| id == b.profile))
             .collect();
-        let mut spans = vec![Span::styled(head.clone(), bold)];
+        // The count in amber when something needs the owner.
+        let lead = " Assistant · ";
+        let count = need_you(needs);
+        let rest = head[lead.len() + count.len()..].to_owned();
+        let count_style = if needs > 0 { bold.fg(AMBER) } else { bold };
+        let mut spans = vec![
+            Span::styled(lead, bold),
+            Span::styled(count, count_style),
+            Span::styled(rest, bold),
+        ];
         if let [one] = budgets.as_slice() {
             let text = budget_text(one);
             let room = width.saturating_sub(head.chars().count() + text.chars().count() + 1);
@@ -2310,15 +2322,17 @@ impl App {
             .max()
             .unwrap_or(0)
             .min(width / 3);
-        let item_line = |i: &AItem, selected: bool| -> Line<'static> {
+        // A row: what needs the owner in the text colour, the rest (to check, handled) grey.
+        let item_line = |i: &AItem, selected: bool, needs: bool| -> Line<'static> {
             let cursor_mark = if selected { "❯ " } else { "  " };
             let level = self.assistant_level_of(i);
             let fixed = 2 + label_w + 2 + 2 + LEVEL_WIDTH + 2 + AGE_WIDTH;
             let text_w = width.saturating_sub(fixed + 1);
+            let text_style = if needs { Style::new() } else { grey };
             let label_style = if selected {
                 Style::new().fg(LAVENDER)
             } else {
-                Style::new()
+                text_style
             };
             let mut spans = vec![
                 Span::styled(cursor_mark, Style::new().fg(LAVENDER)),
@@ -2328,7 +2342,7 @@ impl App {
                 ),
                 Span::raw("  "),
             ];
-            spans.extend(text_spans(i, text_w, grey));
+            spans.extend(text_spans(i, text_w, text_style));
             spans.extend([
                 Span::raw("  "),
                 Span::styled(pad(level.as_str(), LEVEL_WIDTH), grey),
@@ -2340,7 +2354,7 @@ impl App {
             Line::from(spans)
         };
 
-        out.push(Line::styled(" Needs you", bold));
+        out.push(Line::styled(" Needs you", bold.fg(AMBER)));
         if needs_list.is_empty() {
             out.push(Line::styled("   nothing needs you", grey));
         }
@@ -2348,7 +2362,7 @@ impl App {
             if at == cursor {
                 cursor_line = out.len();
             }
-            out.push(item_line(i, at == cursor));
+            out.push(item_line(i, at == cursor, true));
             at += 1;
         }
         if !check_list.is_empty() {
@@ -2359,7 +2373,7 @@ impl App {
             if at == cursor {
                 cursor_line = out.len();
             }
-            out.push(item_line(i, at == cursor));
+            out.push(item_line(i, at == cursor, false));
             at += 1;
         }
         out.push(Line::raw(""));
@@ -2390,7 +2404,7 @@ impl App {
             if at == cursor {
                 cursor_line = out.len();
             }
-            out.push(item_line(i, at == cursor));
+            out.push(item_line(i, at == cursor, false));
             at += 1;
         }
 
@@ -2521,6 +2535,29 @@ fn sentence(text: &str) -> String {
     }
 }
 
+/// What marks an item the owner always decides, and whether it is red: a risk the server
+/// names (the hard limit it was held for, from its reason) is red; any other always-ask item is
+/// a neutral bold "always asked" (red is kept for real risk).
+fn risk_tag(i: &AItem) -> Option<(String, bool)> {
+    if !i.always_ask || SENT_KINDS.contains(&i.kind.as_str()) {
+        return None;
+    }
+    let kind = i.reason.trim().strip_prefix("hard limit: ").unwrap_or("");
+    let named = [
+        ("destructive", "destructive"),
+        ("risky deploy", "risky deploy"),
+        ("money", "money"),
+        ("secrets", "secrets"),
+        ("going public", "goes public"),
+    ]
+    .into_iter()
+    .find(|(k, _)| kind.starts_with(k));
+    Some(match named {
+        Some((_, word)) => (word.to_owned(), true),
+        None => ("always asked".to_owned(), false),
+    })
+}
+
 /// An item's text in a row `width` wide, padded: what it asks in `style`, then what the
 /// assistant would say in grey, which is cut first when the row is narrow.
 fn text_spans(i: &AItem, width: usize, style: Style) -> Vec<Span<'static>> {
@@ -2528,6 +2565,16 @@ fn text_spans(i: &AItem, width: usize, style: Style) -> Vec<Span<'static>> {
     let main = truncate(&main, width);
     let mut used = main.chars().count();
     let mut out = vec![Span::styled(main, style)];
+    if let Some((tag, red)) = risk_tag(i).filter(|_| width.saturating_sub(used) >= 6) {
+        let tag = truncate(&format!("  {tag}"), width - used);
+        used += tag.chars().count();
+        let tag_style = if red {
+            Style::new().fg(RED)
+        } else {
+            Style::new().add_modifier(Modifier::BOLD)
+        };
+        out.push(Span::styled(tag, tag_style));
+    }
     if let Some(t) = tail.filter(|_| width.saturating_sub(used) >= 6) {
         let t = truncate(&t, width - used);
         used += t.chars().count();
@@ -2824,11 +2871,11 @@ mod tests {
     #[test]
     fn the_servers_own_shapes_decode_into_the_views() {
         // A shape drifting on the server side breaks here, not on the owner's screen.
-        let item: AItem = serde_json::from_value(
-            serde_json::to_value(server_item(ItemKind::WouldReply)).unwrap(),
-        )
-        .unwrap();
+        let mut sent = server_item(ItemKind::WouldReply);
+        sent.always_ask = true;
+        let item: AItem = serde_json::from_value(serde_json::to_value(sent).unwrap()).unwrap();
         assert_eq!(item.id, 7);
+        assert!(item.always_ask);
         assert_eq!(item.kind, "would_reply");
         assert_eq!(item.level, Level::Safe);
         assert_eq!(item.resolution.as_deref(), Some("undone"));
