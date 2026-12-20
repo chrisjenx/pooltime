@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.35.1](https://github.com/chrisjenx/pooltime/compare/v1.35.0...v1.35.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **fleet:** a move no longer times out when Claude Code calls the session blocked after its handover ([#225](https://github.com/chrisjenx/pooltime/issues/225)) ([0a86e7e](https://github.com/chrisjenx/pooltime/commit/0a86e7e6a2e0270703f586dbf542db06168ff5ac))
+* **fleet:** MCP sign-ins move to the broker while Claude Code sessions keep running ([#214](https://github.com/chrisjenx/pooltime/issues/214)) ([b475c90](https://github.com/chrisjenx/pooltime/commit/b475c90bd79fc1fb25669da26d415a7eb9beacab))
+
 ## [1.35.0](https://github.com/chrisjenx/pooltime/compare/v1.34.0...v1.35.0) (2026-12-20)
 
 
