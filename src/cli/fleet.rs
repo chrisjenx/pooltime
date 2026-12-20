@@ -393,8 +393,15 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
                 .iter()
                 .any(|(_, m)| matches!(m, Machine::Failed(_)));
             let failed = machine_failed || matches!(server, Server::Failed(_));
+            // Machines that follow the server stop at the version it still runs.
+            let held = goal.is_some()
+                && goal
+                    != st
+                        .target
+                        .as_deref()
+                        .and_then(crate::version::Version::parse);
             let end = match (&server, machine_failed) {
-                (Server::Failed(_), false) if !watch.server_moves => format!(
+                (Server::Failed(_), false) if held => format!(
                     "machines are on the server's {}; the server needs the fix above to go further",
                     st.running
                 ),
