@@ -944,9 +944,8 @@ fn known_format(h: &[u8]) -> bool {
 /// - else **data**, whatever its mode: a private ledger, cached page or script goes with the
 ///   session (its mode kept).
 ///
-/// `scan`: whether to read the whole file for credentials ([`holds_credentials`]). Off for a
-/// folder over the cap on its own, which is always left out: only its secrets matter (they still
-/// come from Deploy), and reading every byte of it would only cost time.
+/// `scan`: whether to read the whole file for credentials ([`holds_credentials`]). The folder
+/// walk asks without it first and reads through only what it would carry ([`detect_with`]).
 fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, scan: bool) -> Kind {
     if sensitive(rel) {
         return Kind::Secret;
@@ -1379,17 +1378,31 @@ pub fn detect_with(transcript: &Path, p: &Places<'_>, caps: Caps) -> Result<Foun
             path: folder.clone(),
             ..Folder::default()
         };
-        // Over the cap on its own: it is left out below whatever it holds, so its files aren't
-        // read through (a big folder would only cost time); its secrets are still found.
-        let scan = files.iter().map(|(_, m)| m.len()).sum::<u64>() <= caps.home;
+        // The cheap checks first (name, first 4 KiB). When what they would carry is over the cap
+        // on its own, the folder is left out below whatever it holds (those bytes are its
+        // `bytes`, which the cap compares), so its files aren't read through; its secrets are
+        // still found. Otherwise what they would carry is read through for credentials.
         let mut items = Vec::new();
         for (rel, m) in files {
             let hrel = folder.join(&rel);
             if env_files.contains_key(&hrel) {
                 continue;
             }
-            let k = kind(&fabs.join(&rel), &hrel, &m, scan);
+            let k = kind(&fabs.join(&rel), &hrel, &m, false);
             items.push((rel, m, k));
+        }
+        let data: u64 = items
+            .iter()
+            .filter(|(_, _, k)| *k == Kind::Data)
+            .map(|(_, m, _)| m.len())
+            .sum();
+        let scan = data <= caps.home;
+        if scan {
+            for (rel, _, k) in items.iter_mut() {
+                if *k == Kind::Data && holds_credentials(&fabs.join(&*rel)) {
+                    *k = Kind::Private;
+                }
+            }
         }
         if scan {
             stores_together(&fabs, folder, &mut items);
@@ -2267,6 +2280,61 @@ mod tests {
         ] {
             assert_eq!(folder_of(Path::new(never)), Err(None), "{never}");
         }
+    }
+
+    #[test]
+    fn a_folder_over_the_cap_only_by_what_stays_behind_is_still_scanned() {
+        // Over the cap counting a big key file that stays behind, but what would be carried fits:
+        // the folder is carried, so its files are read through and a credential stays behind.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let top = home.join("app");
+        std::fs::create_dir_all(&top).unwrap();
+        put(&home.join(".big/dump.key"), &[1u8; 6 << 10], 0o600);
+        put(&home.join(".big/filler"), &[b'a'; 5 << 10], 0o644);
+        let mut settings = vec![b' '; 5000];
+        settings.extend_from_slice(b"{\"note\":\"eyJhbGciOiJIUzI1NiJ9.e30.x\"}");
+        put(&home.join(".big/settings.json"), &settings, 0o600);
+        let t = tmp.path().join("t.jsonl");
+        std::fs::write(
+            &t,
+            row(&top, "Bash", json!({"command": "cat ~/.big/filler"})),
+        )
+        .unwrap();
+        let found = detect_with(
+            &t,
+            &Places {
+                home: &home,
+                top: &top,
+                cwd: &top,
+                cfg: &home.join(".claude"),
+                profiles: &[],
+            },
+            Caps {
+                home: 12 << 10,
+                profile: PROFILE_MAX,
+            },
+        )
+        .unwrap();
+        assert!(found
+            .deps
+            .folders
+            .iter()
+            .any(|f| f.path == Path::new(".big")));
+        assert!(found
+            .deps
+            .home_files
+            .iter()
+            .any(|h| h == Path::new(".big/filler")));
+        assert!(!found
+            .deps
+            .home_files
+            .iter()
+            .any(|h| h == Path::new(".big/settings.json")));
+        assert!(!found
+            .entries
+            .iter()
+            .any(|(_, n)| n.ends_with("settings.json")));
     }
 
     #[test]
