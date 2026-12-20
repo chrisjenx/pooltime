@@ -1567,23 +1567,23 @@ fn a_deny_stays_while_claude_code_holds_the_handed_over_copy() {
         ..Default::default()
     };
     assert_eq!(
-        still_held_copies(&[&a], &stores).len(),
+        still_held_copies(&[&a], &stores).0.len(),
         1,
         "the used-up copy"
     );
-    assert!(kept_deny_line(&a).contains("/mcp"));
+    assert!(kept_deny_line(&a).contains("forget tracker --force"));
     // Signed in again: another refresh token, the deny may go.
     std::fs::write(&f, body("RT-NEW")).unwrap();
-    assert!(still_held_copies(&[&a], &stores).is_empty());
+    assert!(still_held_copies(&[&a], &stores).0.is_empty());
     // A store that can't be read, or a hand-over not settled: kept (fail closed).
     std::fs::write(&f, "not json").unwrap();
-    assert_eq!(still_held_copies(&[&a], &stores).len(), 1);
+    assert_eq!(still_held_copies(&[&a], &stores).0.len(), 1);
     std::fs::write(&f, body("RT-NEW")).unwrap();
     let u = AdoptedName {
         unsettled: true,
         ..a.clone()
     };
-    assert_eq!(still_held_copies(&[&u], &stores).len(), 1);
+    assert_eq!(still_held_copies(&[&u], &stores).0.len(), 1);
 }
 
 #[test]
@@ -1728,7 +1728,9 @@ async fn a_keychain_hand_over_with_no_answer_is_denied_until_the_server_says() {
     // Its deny is kept whatever the broker lists (fail closed).
     let refs: Vec<&AdoptedName> = rec.iter().collect();
     assert_eq!(
-        still_held_copies(&refs, &keychain_like(&m.config, &m.home)).len(),
+        still_held_copies(&refs, &keychain_like(&m.config, &m.home))
+            .0
+            .len(),
         1
     );
     // The server says it never used it: let go.
@@ -1772,5 +1774,214 @@ async fn a_sign_in_in_the_keychain_and_the_file_leaves_only_the_keychain_copy() 
         before,
         "the Keychain's stays"
     );
+    assert!(no_keychain_writes());
+}
+
+// --- Final review: a way out for every kept deny, and no Keychain reads outside the backoff ---
+
+fn handed(name: &str) -> AdoptedName {
+    AdoptedName {
+        name: name.into(),
+        url: format!("https://{name}.example.com/mcp"),
+        handed: token_hash(Some("RT-SECRET")),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_deny_is_guarded_only_while_the_broker_still_serves_the_name() {
+    let moved = vec![handed("tracker"), handed("chat"), handed("wiki")];
+    let here = vec![("chat".to_owned(), None)];
+    // The broker serves tracker and chat; chat is brokered here, tracker was let go, wiki the
+    // broker no longer serves (no successor there: its deny goes).
+    let listed = vec![("tracker".to_owned(), None), ("chat".to_owned(), None)];
+    let g = released_to_guard(&moved, &here, Some(&listed));
+    assert_eq!(
+        g.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+        ["tracker"]
+    );
+    // The broker's list unknown (a revoked token, a pinned server): every let-go name is kept.
+    let g = released_to_guard(&moved, &here, None);
+    assert_eq!(g.len(), 2);
+    // An unsettled one stays guarded even when the broker doesn't list it.
+    let mut u = handed("wiki");
+    u.unsettled = true;
+    assert_eq!(released_to_guard(&[u], &here, Some(&listed)).len(), 1);
+}
+
+#[tokio::test]
+async fn skip_is_refused_and_forget_needs_force_for_a_name_with_a_used_up_copy() {
+    let (_f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    let r = m.pass_with(keychain_like).await;
+    assert_eq!(r.moved.len(), 1, "{r:?}");
+    let stores = keychain_like(&m.config, &m.home);
+    assert_eq!(
+        skip_blocked(&m.state, "claude-personal", &stores, &["tracker".into()]).unwrap(),
+        vec!["tracker".to_owned()]
+    );
+    assert!(
+        skip_blocked(&m.state, "claude-personal", &stores, &["other".into()])
+            .unwrap()
+            .is_empty()
+    );
+    // `forget --force`: no longer moved from here, so skipping it is allowed and the deny goes.
+    assert_eq!(
+        forget(&m.state, "claude-personal", &["tracker".into()]).unwrap(),
+        vec!["tracker".to_owned()]
+    );
+    assert!(adopted(&m.state, "claude-personal").is_empty());
+    assert!(
+        skip_blocked(&m.state, "claude-personal", &stores, &["tracker".into()])
+            .unwrap()
+            .is_empty()
+    );
+    // It takes the adopt lock.
+    let _held = lock_now(&m.state, "claude-personal").unwrap();
+    assert!(forget(&m.state, "claude-personal", &["tracker".into()]).is_err());
+    assert!(kept_deny_line(&handed("tracker")).contains("forget tracker --force"));
+    assert!(!kept_deny_line(&handed("tracker")).contains("/mcp"));
+}
+
+#[tokio::test]
+async fn drop_takes_the_adopt_lock() {
+    let (_f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    m.held_out_of_the_keychain();
+    let lock = lock_now(&m.state, "claude-personal").unwrap();
+    assert!(drop_held(&m.state, "claude-personal", &["tracker".into()]).is_err());
+    assert!(m.held());
+    drop(lock);
+    assert_eq!(
+        drop_held(&m.state, "claude-personal", &["tracker".into()]).unwrap(),
+        vec!["tracker".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn a_keychain_sign_in_near_its_expiry_waits_for_its_refresh() {
+    let (f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    let mut v = m.store();
+    v["mcpOAuth"]["tracker|0123456789abcdef"]["expiresAt"] =
+        json!(crate::util::now_ms() + 10 * 60 * 1000);
+    std::fs::write(m.store_path(), v.to_string()).unwrap();
+    let r = m.pass_with(keychain_like).await;
+    assert!(f.adopts.lock().unwrap().is_empty(), "{r:?}");
+    assert!(
+        r.kept
+            .iter()
+            .any(|n| n.why.contains("after its next refresh")),
+        "{r:?}"
+    );
+}
+
+static SESSION_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// None running at the start of the pass, one after (a session started while it moved).
+fn starts_meanwhile(_: &Path, _: &Path) -> Vec<String> {
+    if SESSION_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        Vec::new()
+    } else {
+        vec!["4242 (claude)".into()]
+    }
+}
+
+#[tokio::test]
+async fn a_session_started_during_a_keychain_move_is_told_to_restart() {
+    let (_f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = starts_meanwhile;
+    let r = m.pass_with(keychain_like).await;
+    assert_eq!(r.moved.len(), 1, "{r:?}");
+    assert!(
+        r.kept
+            .iter()
+            .any(|n| n.why.contains("restart that session")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_new_sign_in_only_in_the_file_never_supersedes_a_keychain_copy() {
+    let (_f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    let kc = m.config.join("keychain.json");
+    std::fs::copy(m.store_path(), &kc).unwrap();
+    // Held out of the Keychain item (`keychain.json` here) by an older pooltime.
+    let keys = vec!["tracker|0123456789abcdef".to_owned()];
+    let held = mcp_oauth::hold(&both(&m.config, &m.home)[..1], &keys).unwrap();
+    let rt = held[0].cred().and_then(|c| c.refresh_token);
+    put_pending(
+        &m.state,
+        "claude-personal",
+        Pending {
+            record: AdoptedName {
+                name: "tracker".into(),
+                url: "https://tracker.example.com/mcp".into(),
+                source: "user".into(),
+                ..Default::default()
+            },
+            keys: keys.clone(),
+            held,
+            sent_key: keys[0].clone(),
+            sent_hash: token_hash(rt.as_deref()),
+            at_ms: 0,
+            stuck: Some("not allowed".into()),
+        },
+    )
+    .unwrap();
+    std::fs::write(&kc, json!({"mcpOAuth": {}}).to_string()).unwrap();
+    // `.credentials.json` has another refresh token: not a sign-in in the Keychain item.
+    let mut v = m.store();
+    v["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"] = json!("RT-FILE");
+    std::fs::write(m.store_path(), v.to_string()).unwrap();
+    let stores = both(&m.config, &m.home);
+    let item = &load_pending(&m.state, "claude-personal")[0];
+    assert!(!superseded(&stores, item));
+    // In the Keychain item it does.
+    let mut k = m.store();
+    k["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"] = json!("RT-KEYCHAIN");
+    std::fs::write(&kc, k.to_string()).unwrap();
+    assert!(superseded(&stores, item));
+}
+
+#[tokio::test]
+async fn no_pass_runs_on_a_record_of_moved_names_that_cant_be_read() {
+    let (f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    crate::fsutil::create_private_dir(&m.state).unwrap();
+    std::fs::write(adopted_file(&m.state, "claude-personal"), "{ half").unwrap();
+    let r = m.pass_with(keychain_like).await;
+    assert!(r.blocked.is_some(), "{r:?}");
+    assert!(f.adopts.lock().unwrap().is_empty());
+    let r = m.keychain_restore(true, true).await;
+    assert!(r.blocked.is_some(), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_unsettled_hand_over_backs_off_on_its_own_and_settles_with_adopting_off() {
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&silent_fleet().await);
+    m.pass_with(keychain_like).await;
+    assert!(adopted(&m.state, "claude-personal")[0].unsettled);
+    // The server can't say (an older one: 404): asked again only after its own wait.
+    m.cfg.server = url;
+    *f.check.lock().unwrap() = None;
+    m.pass_with(keychain_like).await;
+    let a = &adopted(&m.state, "claude-personal")[0];
+    assert!(a.unsettled && a.checks == 1 && a.next_check_ms > crate::util::now_ms());
+    let asked = f.checks.lock().unwrap().len();
+    m.pass_with(keychain_like).await;
+    assert_eq!(f.checks.lock().unwrap().len(), asked, "not asked again yet");
+    assert!(!unsettled_due(&m.state, "claude-personal"));
+    // Due again, with adopting off (a restore pass): settled through adopt-check alone.
+    let mut a = adopted(&m.state, "claude-personal")[0].clone();
+    a.next_check_ms = 0;
+    record_name(&m.state, "claude-personal", a).unwrap();
+    assert!(unsettled_due(&m.state, "claude-personal"));
+    *f.check.lock().unwrap() = Some("adopted-before".into());
+    m.keychain_restore(false, false).await;
+    assert!(!adopted(&m.state, "claude-personal")[0].unsettled);
     assert!(no_keychain_writes());
 }

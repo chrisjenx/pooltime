@@ -114,6 +114,9 @@ pub struct Keychain {
     pub security: PathBuf,
     /// How long one `security` run may take.
     pub wait: std::time::Duration,
+    /// Whether a failed read counts in [`keychain_failures`] (the adopt pass's backoff); a
+    /// read for anything else (the deny check) keeps its own.
+    pub counts: bool,
 }
 
 const SECURITY: &str = "/usr/bin/security";
@@ -209,14 +212,17 @@ impl Keychain {
             } else {
                 SECURITY_WAIT_ATTENDED
             },
+            counts: true,
         }
     }
 
     /// A read that failed after `security` ran, counted ([`keychain_failures`]).
     fn failed(&self, why: String) -> anyhow::Error {
-        KEYCHAIN_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(test)]
-        THREAD_FAILURES.with(|c| c.set(c.get() + 1));
+        if self.counts {
+            KEYCHAIN_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            THREAD_FAILURES.with(|c| c.set(c.get() + 1));
+        }
         anyhow::anyhow!("{} couldn't be read: {why}", self.describe())
     }
 }
@@ -312,11 +318,23 @@ pub fn unattended_stores(dir: &Path, home: &Path) -> Vec<Box<dyn Store>> {
     stores_of(dir, home, true)
 }
 
+/// [`unattended_stores`] whose failed reads aren't counted in [`keychain_failures`]: for the
+/// agent's deny check, which keeps its own backoff, never the adopt pass's.
+pub fn uncounted_stores(dir: &Path, home: &Path) -> Vec<Box<dyn Store>> {
+    stores_with(dir, home, true, false)
+}
+
 fn stores_of(dir: &Path, home: &Path, unattended: bool) -> Vec<Box<dyn Store>> {
+    stores_with(dir, home, unattended, true)
+}
+
+fn stores_with(dir: &Path, home: &Path, unattended: bool, counts: bool) -> Vec<Box<dyn Store>> {
     let mut out: Vec<Box<dyn Store>> = Vec::new();
     if cfg!(target_os = "macos") {
         for service in keychain_services(dir, home) {
-            out.push(Box::new(Keychain::new(service, unattended)));
+            let mut k = Keychain::new(service, unattended);
+            k.counts = counts;
+            out.push(Box::new(k));
         }
     }
     out.push(Box::new(FileStore(dir.join(FILE))));
@@ -1184,6 +1202,7 @@ mod tests {
             service: "Claude Code-credentials-0123abcd".into(),
             security: bin,
             wait,
+            counts: true,
         }
     }
 
@@ -1250,6 +1269,16 @@ mod tests {
             fake_security(d.path(), "exit 51"),
             std::time::Duration::from_secs(20),
         );
+        assert!(k.read().is_err());
+        assert_eq!(counted(), before + 1);
+        // The deny check's reads keep their own count, never the adopt pass's.
+        let k = Keychain {
+            counts: false,
+            ..keychain_with(
+                fake_security(d.path(), "exit 51"),
+                std::time::Duration::from_secs(20),
+            )
+        };
         assert!(k.read().is_err());
         assert_eq!(counted(), before + 1);
     }

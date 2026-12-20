@@ -638,6 +638,18 @@ pub enum AgentMcpCmd {
         #[arg(long, value_name = "NAME", conflicts_with_all = ["names", "all", "dry_run", "auto", "restore"])]
         drop: Vec<String>,
     },
+    /// Stop treating NAME as moved from here, so the agent lifts its deny at its next pass.
+    /// Claude Code here then reaches the upstream again with the copy of the sign-in it kept,
+    /// which the broker already used: the provider may revoke the broker's sign-in for every
+    /// machine. Without --force, only says so.
+    Forget {
+        /// The moved servers (as `agent mcp list` names them).
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Do it.
+        #[arg(long)]
+        force: bool,
+    },
     /// Claude Code's headersHelper for brokered servers: prints this machine's fleet token as
     /// an Authorization header, only for its own fleet server's proxy URL and never to a
     /// terminal.
@@ -731,15 +743,15 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
             &handed,
             &crate::claude_code::mcp_oauth::stores(&p.dir, &home),
         )
+        .0
     };
     for a in &kept {
         println!("{}", agent::adopt::kept_deny_line(a));
     }
     if !kept.is_empty() {
         println!(
-            "with the agent gone nothing takes those deny entries out later: once signed in again, \
-             remove them from {} (or install the agent again)",
-            settings.display()
+            "those deny entries stay after the agent is gone; to lift one, run pooltime agent mcp \
+             forget NAME --force first (then uninstall again)"
         );
     }
     let keep_denied: Vec<String> = kept.iter().map(|a| a.url.clone()).collect();
@@ -1222,7 +1234,59 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 0
             })
         }
+        AgentMcpCmd::Forget { names, force } => {
+            let id = default_profile_id(&cfg)?;
+            let moved = agent::adopt::adopted_checked(dir, &id)?;
+            let known: Vec<&String> = names
+                .iter()
+                .filter(|n| moved.iter().any(|a| a.name == **n || a.label() == **n))
+                .collect();
+            for n in names.iter().filter(|n| !known.contains(n)) {
+                println!("{n}: not moved from here");
+            }
+            if known.is_empty() {
+                return Ok(1);
+            }
+            if !force {
+                for n in &known {
+                    println!(
+                        "{n}: the broker serves it with the sign-in moved from here, and Claude \
+                         Code here kept a copy the broker already used. Forgetting it lifts the \
+                         deny, so Claude Code here may refresh that copy: the provider may then \
+                         revoke the broker's sign-in for every machine. Run again with --force to \
+                         do it."
+                    );
+                }
+                return Ok(1);
+            }
+            let gone = agent::adopt::forget(dir, &id, &names)?;
+            for g in &gone {
+                println!("{g}: no longer treated as moved from here; the agent lifts its deny at its next pass");
+            }
+            Ok(0)
+        }
         AgentMcpCmd::Use { mode, skip } => {
+            // A name moved from here whose used-up copy Claude Code still holds can't be
+            // skipped: the broker serves it, and a sign-in here would reuse a refresh token
+            // the broker already used.
+            if let (Some(s), Ok(id)) = (&skip, default_profile_id(&cfg)) {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+                let stores = crate::claude_code::mcp_oauth::stores(&set.default().dir, &home);
+                let blocked = agent::adopt::skip_blocked(dir, &id, &stores, s)?;
+                if !blocked.is_empty() {
+                    for n in &blocked {
+                        eprintln!(
+                            "{n}: not skipped: the broker serves it with the sign-in moved from \
+                             here, and Claude Code here still holds a copy the broker already \
+                             used, so using it here would reuse that refresh token (the provider \
+                             may revoke the broker's sign-in for every machine). To do it anyway: \
+                             pooltime agent mcp forget {n} --force, then skip it."
+                        );
+                    }
+                    return Ok(1);
+                }
+            }
             if let Some(m) = mode {
                 cfg.mcp_broker.mode = m;
             }
