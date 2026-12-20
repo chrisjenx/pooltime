@@ -12,7 +12,7 @@ use serde_json::json;
 use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::peers::{
-    scrub, sender_name, validate_send, SendBody, SendRefusal, SEND_LIMIT, SEND_WAIT,
+    deliver_failure, route_send, scrub, sender_name, SendBody, SendRefusal, SEND_LIMIT, SEND_WAIT,
 };
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
@@ -74,10 +74,11 @@ async fn send(
         &body,
         r#"{"profile":…,"to_machine":…,"to_session":…,"from_session":…,"line":…}"#,
     )?;
-    let from_name = {
+    let (to_machine, from_name) = {
         let reg = state.registry();
-        validate_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
-        sender_name(&reg, &p.name, &req)
+        // The target's machine, or the one it moved to.
+        let to = route_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
+        (to, sender_name(&reg, &p.name, &req))
     };
     let command = crate::fleet::proto::Command::PeerDeliver {
         profile: req.profile,
@@ -88,16 +89,14 @@ async fn send(
         hop: 1,
         line: req.line,
     };
-    match state.call(&req.to_machine, command, SEND_WAIT).await {
+    match state.call(&to_machine, command, SEND_WAIT).await {
         Ok(r) if r.ok => Ok(Json(json!({ "ok": true })).into_response()),
-        Ok(r) => Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            r.error
-                .as_deref()
-                .map(scrub)
-                .filter(|e| !e.trim().is_empty())
-                .unwrap_or_else(|| "the target machine could not deliver the message".into()),
-        )),
+        Ok(r) => {
+            let (status, text) =
+                deliver_failure(&r.error.as_deref().map(scrub).unwrap_or_default());
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            Err(ApiError::new(status, text))
+        }
         Err(e) => Err(call_error(e)),
     }
 }
@@ -293,26 +292,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_delivery_is_a_502_with_the_agents_error() {
-        let d = tempfile::tempdir().unwrap();
-        let state = fleet(d.path());
-        let (laptop, _) = two(&state).await;
-        let failed = CommandResult {
-            ok: false,
-            error: Some("session is not running".into()),
-            ..CommandResult::default()
-        };
-        let (task, _) = answer_deliveries(&state, failed);
-        let (s, _, v) = post(
-            &state,
-            "/fleet/v1/peers/send",
-            &laptop,
-            body("s-mini", "s-laptop"),
-        )
-        .await;
-        task.abort();
-        assert_eq!(s, StatusCode::BAD_GATEWAY);
-        assert_eq!(v["error"], "session is not running");
+    async fn a_failed_delivery_answers_by_kind_of_failure() {
+        for (error, status, text) in [
+            (
+                "session is not running",
+                StatusCode::NOT_FOUND,
+                SendRefusal::UnknownTarget.to_string(),
+            ),
+            (
+                "delivery unconfirmed: the stand-in did not answer; it may still arrive",
+                StatusCode::GATEWAY_TIMEOUT,
+                "the target machine could not confirm the delivery; the message may still arrive"
+                    .to_string(),
+            ),
+            (
+                "refused: unknown format",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused: unknown format".to_string(),
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let (laptop, _) = two(&state).await;
+            let failed = CommandResult {
+                ok: false,
+                error: Some(error.into()),
+                ..CommandResult::default()
+            };
+            let (task, _) = answer_deliveries(&state, failed);
+            let (s, _, v) = post(
+                &state,
+                "/fleet/v1/peers/send",
+                &laptop,
+                body("s-mini", "s-laptop"),
+            )
+            .await;
+            task.abort();
+            assert_eq!(s, status, "{error}");
+            assert_eq!(v["error"], text.as_str());
+        }
     }
 
     #[tokio::test]

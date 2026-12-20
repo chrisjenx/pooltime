@@ -463,6 +463,69 @@ pub fn validate_send(
     Ok(())
 }
 
+/// Where `caller`'s `req` goes: `req.to_machine` when [`validate_send`] passes. When the
+/// only refusal is that the target isn't seen there (offline, or not listing the session
+/// lately), the session may have moved: if exactly one other online machine (not the caller's)
+/// lists it lately and would pass every check, it goes there instead. Otherwise the refusal.
+pub fn route_send(
+    reg: &Registry,
+    recent: &Recent,
+    caller: &str,
+    req: &SendBody,
+    now: Instant,
+) -> Result<String, SendRefusal> {
+    match validate_send(reg, recent, caller, req, now) {
+        Ok(()) => return Ok(req.to_machine.clone()),
+        Err(SendRefusal::UnknownTarget) => {}
+        Err(r) => return Err(r),
+    }
+    let mut moved = reg.machine_names().filter(|m| {
+        m.as_str() != caller
+            && m.as_str() != req.to_machine
+            && recent.seen(m, &req.profile, &req.to_session, now)
+            && reg.is_online(m, now)
+    });
+    let (Some(to), None) = (moved.next(), moved.next()) else {
+        return Err(SendRefusal::UnknownTarget);
+    };
+    let rerouted = SendBody {
+        to_machine: to.clone(),
+        ..req.clone()
+    };
+    validate_send(reg, recent, caller, &rerouted, now)?;
+    Ok(to.clone())
+}
+
+/// How the send route answers a target machine's delivery error (already [`scrub`]bed): the
+/// status and the text for the sending session. The agent retries only the transient answers
+/// (404 here), never a 504 (it may have been written: a retry could deliver twice) and never a
+/// refusal (422: the same message fails the same way again).
+pub fn deliver_failure(error: &str) -> (u16, String) {
+    let e = error.trim();
+    if e.contains("session is not running") {
+        return (404, SendRefusal::UnknownTarget.to_string());
+    }
+    // "delivery unconfirmed", or an older agent's "the stand-in did not answer" or "the
+    // stand-in exited" after it had the line.
+    if e.contains("delivery unconfirmed")
+        || e.contains("stand-in did not answer")
+        || e.contains("stand-in exited")
+    {
+        return (
+            504,
+            "the target machine could not confirm the delivery; the message may still arrive"
+                .into(),
+        );
+    }
+    if e.is_empty() {
+        return (
+            422,
+            "the target machine could not deliver the message".into(),
+        );
+    }
+    (422, e.to_owned())
+}
+
 /// The sending session's name as `caller` reports it, else the first 8 chars of its id.
 pub fn sender_name(reg: &Registry, caller: &str, req: &SendBody) -> String {
     reg.report_of(caller)
@@ -1015,6 +1078,127 @@ mod tests {
         assert_eq!(SendRefusal::UnknownTarget.status(), 404);
         assert_eq!(SendRefusal::TooBig.status(), 413);
         assert_eq!(SendRefusal::BadLine.status(), 400);
+    }
+
+    #[test]
+    fn a_send_follows_a_moved_session_to_its_one_new_machine() {
+        let mut reg = Registry::new(STALE);
+        let t0 = Instant::now();
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![entry("p", "s-me", "me")]),
+            t0,
+        );
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s-t", "t")]),
+            t0,
+        );
+        reg.report("mini-2", machine(BOTH, &["p"], vec![]), t0);
+        let route =
+            |reg: &Registry, b: &SendBody, now| route_send(reg, reg.recent(), "laptop", b, now);
+        let b = send_body("mini-1", "s-t", "s-me");
+        assert_eq!(route(&reg, &b, t0), Ok("mini-1".into()));
+
+        // s-t moves to mini-2; mini-1 stops listing it and the server forgets it there.
+        let t1 = t0 + RECENT_FOR + Duration::from_secs(1);
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![entry("p", "s-me", "me")]),
+            t1,
+        );
+        reg.report("mini-1", machine(BOTH, &["p"], vec![]), t1);
+        reg.report(
+            "mini-2",
+            machine(BOTH, &["p"], vec![entry("p", "s-t", "t")]),
+            t1,
+        );
+        assert_eq!(route(&reg, &b, t1), Ok("mini-2".into()), "followed");
+        // Also when the machine it was on is gone.
+        let gone = send_body("mini-9", "s-t", "s-me");
+        assert_eq!(route(&reg, &gone, t1), Ok("mini-2".into()));
+        // Other refusals stay: a send to the sender's own machine, an unknown sender.
+        assert_eq!(
+            route(&reg, &send_body("laptop", "s-t", "s-me"), t1),
+            Err(SendRefusal::SelfTarget)
+        );
+        assert_eq!(
+            route(&reg, &send_body("mini-1", "s-t", "s-new"), t1),
+            Err(SendRefusal::UnknownSender)
+        );
+
+        // Seen on two other machines: ambiguous, refused.
+        reg.report(
+            "mini-3",
+            machine(BOTH, &["p"], vec![entry("p", "s-t", "t")]),
+            t1,
+        );
+        assert_eq!(route(&reg, &b, t1), Err(SendRefusal::UnknownTarget));
+        reg.report("mini-3", machine(BOTH, &["p"], vec![]), t1);
+        let t2 = t1 + RECENT_FOR + Duration::from_secs(1);
+        for m in ["mini-1", "mini-3"] {
+            reg.report(m, machine(BOTH, &["p"], vec![]), t2);
+        }
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![entry("p", "s-me", "me")]),
+            t2,
+        );
+
+        // The new machine takes no inbound messages: refused, not delivered there.
+        reg.report(
+            "mini-2",
+            machine(&[capability::PEERS], &["p"], vec![entry("p", "s-t", "t")]),
+            t2,
+        );
+        assert_eq!(route(&reg, &b, t2), Err(SendRefusal::Inbound));
+        // Or doesn't serve the profile.
+        reg.report(
+            "mini-2",
+            machine(BOTH, &["q"], vec![entry("p", "s-t", "t")]),
+            t2,
+        );
+        assert_eq!(route(&reg, &b, t2), Err(SendRefusal::Profile));
+        // Moved to the sender's own machine: never re-routed there.
+        let t3 = t2 + RECENT_FOR + Duration::from_secs(1);
+        reg.report("mini-2", machine(BOTH, &["p"], vec![]), t3);
+        reg.report(
+            "laptop",
+            machine(
+                BOTH,
+                &["p"],
+                vec![entry("p", "s-me", "me"), entry("p", "s-t", "t")],
+            ),
+            t3,
+        );
+        assert_eq!(route(&reg, &b, t3), Err(SendRefusal::UnknownTarget));
+    }
+
+    #[test]
+    fn delivery_errors_answer_retry_only_when_transient() {
+        assert_eq!(
+            deliver_failure("session is not running"),
+            (404, SendRefusal::UnknownTarget.to_string())
+        );
+        for ambiguous in [
+            "delivery unconfirmed: the stand-in did not answer; it may still arrive",
+            "delivery failed: the stand-in did not answer",
+            "delivery failed: the stand-in exited",
+        ] {
+            assert_eq!(deliver_failure(ambiguous).0, 504, "{ambiguous}");
+        }
+        for refusal in [
+            "refused: hop 2 (only direct messages are delivered)",
+            "refused: that profile is not served with peers on here",
+            "refused: unknown format",
+            "no stand-in for the sender (too many stand-ins)",
+            "no stand-in for the sender (that session id is a local session)",
+            "delivery failed: connect <path> refused",
+            "delivery failed: the stand-in was gone",
+        ] {
+            assert_eq!(deliver_failure(refusal), (422, refusal.to_owned()));
+        }
+        assert_eq!(deliver_failure(" ").0, 422);
     }
 
     #[test]

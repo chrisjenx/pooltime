@@ -299,13 +299,25 @@ impl HttpRelay {
             return Ok(());
         }
         let text = resp.text().await.unwrap_or_default();
-        let why = serde_json::from_str::<serde_json::Value>(&text)
+        let error = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-            .unwrap_or_else(|| text.trim().to_owned());
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
+        let json_error = error.is_some();
+        let why = error.unwrap_or_else(|| text.trim().to_owned());
         Err(match status {
             409 if why.contains("unknown sender") => RelayError::UnknownSender,
+            // The server's `SendRefusal::UnknownTarget` (any other 404 is not the route).
+            404 if why.contains("target session is not running") => RelayError::UnknownTarget,
             504 => RelayError::Timeout,
+            // The server down or restarting (a proxy's 502 has no JSON error).
+            500 | 503 if why.is_empty() => {
+                RelayError::Unreachable(format!("the server answered {status}"))
+            }
+            500 | 503 => RelayError::Unreachable(why),
+            502 if !json_error => RelayError::Unreachable("the server answered 502".into()),
+            // An older server's answer for a target that didn't come back within 20 s.
+            502 if why.contains("session is not running") => RelayError::UnknownTarget,
+            // An older server's answer for any delivery error: retrying it could deliver twice.
             _ if why.is_empty() => RelayError::Refused(format!("the server answered {status}")),
             _ => RelayError::Refused(why),
         })
@@ -5434,7 +5446,16 @@ esac
                     (409, r#"{"error":"unknown sender"}"#),
                     (429, r#"{"error":"too many messages"}"#),
                     (404, r#"{"error":"no such session"}"#),
+                    (
+                        404,
+                        r#"{"error":"the target session is not running (or its machine is offline)"}"#,
+                    ),
                     (502, r#"{"error":"session is not running"}"#),
+                    (502, r#"{"error":"refused: unknown format"}"#),
+                    (502, "<html>bad gateway</html>"),
+                    (500, ""),
+                    (503, r#"{"error":"down for maintenance"}"#),
+                    (403, r#"{"error":"not allowed"}"#),
                     (504, ""),
                 ],
             )
@@ -5464,7 +5485,34 @@ esac
             );
             assert_eq!(
                 relay.send(req.clone()).await,
-                Err(RelayError::Refused("session is not running".into()))
+                Err(RelayError::UnknownTarget)
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::UnknownTarget),
+                "an older server's not-running answer is retried"
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("refused: unknown format".into())),
+                "an older server's other delivery errors are never retried"
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("the server answered 502".into())),
+                "a proxy's 502: the server is restarting"
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("the server answered 500".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("down for maintenance".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("not allowed".into()))
             );
             assert_eq!(relay.send(req.clone()).await, Err(RelayError::Timeout));
             assert!(last_relay_error(&dir.path().join("peers-error.json"))

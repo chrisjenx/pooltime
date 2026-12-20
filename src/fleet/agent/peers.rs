@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use crate::fleet::peers::entry::LiveEntry;
 use crate::fleet::peers::entry::{
-    marked_entries, proc_start, read_live, read_live_any_socket, remove_files,
+    display_name, marked_entries, proc_start, read_live, read_live_any_socket, remove_files,
     socket_under_cc_socks, template_from, EntryTemplate, MIN_CLAUDE_VERSION, PEER_PROTOCOL,
 };
 use crate::fleet::peers::line;
@@ -78,8 +78,14 @@ const EVENT_QUEUE: usize = 256;
 const RELAY_TIMEOUT: Duration = Duration::from_secs(80);
 /// After "unknown sender": ask for a report, wait this long, retry once.
 const UNKNOWN_SENDER_RETRY: Duration = Duration::from_secs(3);
-/// At most one failure notice per (sender session, stand-in) this often.
-pub const NOTICE_INTERVAL: Duration = Duration::from_secs(300);
+/// After "unknown target" or "unreachable": wait this long before each retry (the target
+/// dedupes on msg_id, so a retry never delivers twice). A timeout is never retried.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
+/// At most one failure notice per (sender session, stand-in, kind of failure) this often; the
+/// next one counts the failures in between.
+pub const NOTICE_WINDOW: Duration = Duration::from_secs(30);
+/// How long an idle notice record (and its count of unreported failures) is kept.
+const NOTICE_KEEP: Duration = Duration::from_secs(600);
 /// How long a `PeerDeliver` waits for its target to have a live entry (a restarting session).
 pub const TARGET_WAIT: Duration = Duration::from_secs(20);
 const TARGET_POLL: Duration = Duration::from_millis(500);
@@ -250,6 +256,11 @@ struct Child {
     sessions_dir: PathBuf,
     tx: mpsc::Sender<ToChild>,
     remote: RemotePeer,
+    /// Whether its shown name ends in ` (<machine>)`: its session has no name, or [`collided`].
+    suffix: bool,
+    /// Its name clashed with another session's here at some point. Stays set for the child's
+    /// life (a name that changes back and forth would confuse the sessions addressing it).
+    collided: bool,
     /// When the snapshot first lacked this session (reset when it's back).
     missing_since: Option<Instant>,
     /// When it said `ready` (real time).
@@ -272,8 +283,10 @@ type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<(), String>>>>>;
 #[derive(Clone)]
 struct ChildRef {
     socket: PathBuf,
-    /// Its display name, `"<remote name> (<machine>)"`.
+    /// Its shown name ([`display_name`]).
     name: String,
+    /// The session it stands for as notices name it: `"<remote name> on <machine>"`.
+    target: String,
     tx: mpsc::Sender<ToChild>,
     pending: Pending,
     exited: Arc<AtomicBool>,
@@ -283,7 +296,8 @@ impl Child {
     fn handle(&self) -> ChildRef {
         ChildRef {
             socket: self.socket.clone(),
-            name: display_name(&self.remote),
+            name: display_name(&self.remote.entry, &self.remote.machine, self.suffix),
+            target: target_label(&self.remote),
             tx: self.tx.clone(),
             pending: self.pending.clone(),
             exited: self.exited.clone(),
@@ -291,16 +305,33 @@ impl Child {
     }
 }
 
-/// `"<remote name> (<machine>)"`; a nameless session shows its first 8 session-id chars (as
-/// the stand-in's entry does).
-fn display_name(p: &RemotePeer) -> String {
-    let name = p.entry.name.trim();
-    let name: String = if name.is_empty() {
-        p.entry.session_id.chars().take(8).collect()
-    } else {
-        name.to_string()
-    };
-    format!("{name} ({})", p.machine)
+/// `"<remote name> on <machine>"`, how a failure notice names a target (always with its
+/// machine, whatever the stand-in's shown name).
+fn target_label(p: &RemotePeer) -> String {
+    format!(
+        "{} on {}",
+        display_name(&p.entry, &p.machine, false),
+        p.machine
+    )
+}
+
+/// A session name as names are compared (trimmed, any case); None when it has none.
+fn name_key(name: &str) -> Option<String> {
+    let n = name.trim();
+    (!n.is_empty()).then(|| n.to_lowercase())
+}
+
+/// Whether `e`'s name clashes: it is also a live local session's (`local`) or is shown by
+/// more than one stand-in in the profile (`shown` counts them, `e` included). A nameless
+/// session never clashes (it shows its machine anyway).
+fn collides(e: &PeerEntry, local: &HashSet<String>, shown: &HashMap<String, usize>) -> bool {
+    name_key(&e.name).is_some_and(|n| local.contains(&n) || shown.get(&n).copied().unwrap_or(0) > 1)
+}
+
+/// Whether a stand-in for `e` shows its machine: its session has no name, or its name clashed
+/// (now or, `collided`, earlier in the stand-in's life).
+fn shows_machine(e: &PeerEntry, collided: bool) -> bool {
+    collided || name_key(&e.name).is_none()
 }
 
 /// (profile, to_session, msg_id) of a delivered message.
@@ -433,6 +464,8 @@ struct SpawnWork {
     sock_dir: PathBuf,
     peer: RemotePeer,
     template: EntryTemplate,
+    /// Its name clashes ([`collides`]).
+    collided: bool,
 }
 
 struct Shared {
@@ -626,8 +659,11 @@ pub struct PeerManager {
     reconciling: Mutex<()>,
     next_serial: AtomicU64,
     next_deliver_id: AtomicU64,
-    /// Last failure notice per (sender session, stand-in key).
-    notices: StdMutex<HashMap<(String, StandInKey), Instant>>,
+    /// Failure notices per (sender session, stand-in key, kind of failure).
+    notices: StdMutex<HashMap<NoticeKey, NoticeState>>,
+    /// Waits before each retry of an "unknown target" or "unreachable" relay.
+    retry_delays: Vec<Duration>,
+    unknown_sender_retry: Duration,
     seen: StdMutex<Seen>,
     /// One delivery at a time per (profile, to_session), in arrival order (tokio's mutex is
     /// fair).
@@ -659,6 +695,8 @@ impl PeerManager {
             next_serial: AtomicU64::new(1),
             next_deliver_id: AtomicU64::new(1),
             notices: StdMutex::new(HashMap::new()),
+            retry_delays: RETRY_DELAYS.to_vec(),
+            unknown_sender_retry: UNKNOWN_SENDER_RETRY,
             seen: StdMutex::new(Seen::default()),
             targets: StdMutex::new(HashMap::new()),
             report_wanted: Arc::new(Notify::new()),
@@ -670,6 +708,19 @@ impl PeerManager {
     /// `/tmp/cc-socks`, as Claude Code's own).
     pub fn with_fallback_sock_dir(mut self, dir: PathBuf) -> Self {
         self.fallback_sock_dir = dir;
+        self
+    }
+
+    /// Other waits between relay retries ([`RETRY_DELAYS`] and the unknown-sender retry), for
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn with_retry_delays(
+        mut self,
+        delays: Vec<Duration>,
+        unknown_sender: Duration,
+    ) -> Self {
+        self.retry_delays = delays;
+        self.unknown_sender_retry = unknown_sender;
         self
     }
 
@@ -994,11 +1045,43 @@ impl PeerManager {
                     .then_with(|| a.entry.session_id.cmp(&b.entry.session_id))
                     .then_with(|| a.machine.cmp(&b.machine))
             });
+            // One per session: the snapshot can list a moved session on both machines until
+            // the one it left reports again. The newest start wins.
             let mut seen = HashSet::new();
-            wanted.retain(|p| seen.insert(key_of(p)));
+            wanted.retain(|p| seen.insert(p.entry.session_id.clone()));
             wanted.truncate(MAX_PER_PROFILE);
             let by_key: HashMap<StandInKey, &RemotePeer> =
                 wanted.iter().map(|p| (key_of(p), *p)).collect();
+            // A stand-in whose session is now wanted under another key (it moved machines) is the
+            // same session: it never clashes with its successor's name, and it goes at once when
+            // the other key's entry started later (one session, one entry). An older or equal
+            // one (a stale listing) waits out the removal grace as usual.
+            let by_id: HashMap<&str, &RemotePeer> = wanted
+                .iter()
+                .map(|p| (p.entry.session_id.as_str(), *p))
+                .collect();
+            let elsewhere =
+                |k: &StandInKey| !by_key.contains_key(k) && by_id.contains_key(k.2.as_str());
+            // Names this profile's sessions will see: live local sessions', and the stand-ins'
+            // (the wanted ones and any still in their removal grace).
+            let local_names: HashSet<String> =
+                live.iter().filter_map(|l| name_key(&l.name)).collect();
+            let mut shown: HashMap<String, usize> = HashMap::new();
+            let lingering = reg.children.iter().filter(|(k, _)| {
+                k.0 == profile.id
+                    && !by_key.contains_key(*k)
+                    && !elsewhere(k)
+                    && !local.contains(k.2.as_str())
+                    && !held_off.contains(&k.2)
+            });
+            let names = wanted
+                .iter()
+                .map(|p| &p.entry.name)
+                .chain(lingering.map(|(_, c)| &c.remote.entry.name));
+            for n in names.filter_map(|n| name_key(n)) {
+                *shown.entry(n).or_default() += 1;
+            }
+            let clashes = |e: &PeerEntry| collides(e, &local_names, &shown);
 
             let existing: Vec<StandInKey> = reg
                 .children
@@ -1011,18 +1094,32 @@ impl PeerManager {
                     let Some(child) = reg.children.get_mut(&key) else {
                         continue;
                     };
-                    if local.contains(key.2.as_str()) || held_off.contains(&key.2) {
+                    let moved = elsewhere(&key)
+                        && by_id
+                            .get(key.2.as_str())
+                            .is_some_and(|p| p.entry.started_at > child.remote.entry.started_at);
+                    if local.contains(key.2.as_str()) || held_off.contains(&key.2) || moved {
                         true
                     } else if let Some(p) = by_key.get(&key) {
                         child.missing_since = None;
+                        let collided = child.collided || clashes(&p.entry);
+                        let suffix = shows_machine(&p.entry, collided);
                         let (was, now) = (&child.remote.entry, &p.entry);
-                        if was.name != now.name || was.status != now.status {
+                        if was.name != now.name
+                            || was.status != now.status
+                            || suffix != child.suffix
+                        {
                             let update = ToChild::Update {
                                 name: now.name.clone(),
                                 status: now.status.clone(),
+                                suffix,
                             };
                             match child.tx.try_send(update) {
-                                Ok(()) => child.remote = (*p).clone(),
+                                Ok(()) => {
+                                    child.remote = (*p).clone();
+                                    child.suffix = suffix;
+                                    child.collided = collided;
+                                }
                                 Err(e) => tracing::warn!(
                                     "peer manager: could not update stand-in {}: {e}",
                                     child.pid
@@ -1072,6 +1169,7 @@ impl PeerManager {
                     sock_dir: dir,
                     peer: (*p).clone(),
                     template: template.clone(),
+                    collided: clashes(&p.entry),
                 });
                 count += 1;
             }
@@ -1099,6 +1197,7 @@ impl PeerManager {
             machine: p.machine.clone(),
             remote: p.entry.clone(),
             template: w.template.clone(),
+            suffix: shows_machine(&p.entry, w.collided),
         };
         let ChildHandle {
             pid,
@@ -1162,6 +1261,8 @@ impl PeerManager {
             sessions_dir: profile.sessions_dir.clone(),
             tx,
             remote: p.clone(),
+            suffix: shows_machine(&p.entry, w.collided),
+            collided: w.collided,
             missing_since: None,
             started: Instant::now(),
             exited,
@@ -1329,18 +1430,38 @@ pub struct SendRequest {
 pub enum RelayError {
     /// The server doesn't know the sending session (yet): report, then retry once.
     UnknownSender,
-    /// The server or the target machine refused or failed it; the text is for the sender.
+    /// The server hasn't seen the target session lately on any machine it could deliver to
+    /// (it may be restarting or moving): retried.
+    UnknownTarget,
+    /// The server or the target machine refused it; the text is for the sender.
     Refused(String),
-    /// No answer within 75 s; the message may still arrive.
+    /// No confirmation (the server's 504: no answer within 75 s, or the target machine's
+    /// stand-in didn't confirm); the message may still arrive. Never retried.
     Timeout,
-    /// The server could not be reached.
+    /// The server could not be reached, or answered 500 or 503, or a 502 without a JSON error
+    /// (a proxy while it restarts): retried. A 502 with an error (an older server's delivery
+    /// failure) is not this. The text says what went wrong.
     Unreachable(String),
+}
+
+impl RelayError {
+    /// Its kind, for the notice rate limit.
+    fn class(&self) -> &'static str {
+        match self {
+            RelayError::UnknownSender => "unknown sender",
+            RelayError::UnknownTarget => "unknown target",
+            RelayError::Refused(_) => "refused",
+            RelayError::Timeout => "timeout",
+            RelayError::Unreachable(_) => "unreachable",
+        }
+    }
 }
 
 impl std::fmt::Display for RelayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RelayError::UnknownSender => f.write_str("unknown sender"),
+            RelayError::UnknownTarget => f.write_str("unknown target"),
             RelayError::Refused(e) => write!(f, "refused: {e}"),
             RelayError::Timeout => f.write_str("timed out"),
             RelayError::Unreachable(e) => write!(f, "unreachable: {e}"),
@@ -1418,11 +1539,94 @@ fn failure_reason(e: &RelayError) -> String {
                 why.to_string()
             }
         }
+        RelayError::UnknownTarget => "that session is not running any more (it may have ended \
+             or moved to another machine); list agents again before resending"
+            .into(),
         RelayError::Timeout => {
-            "not confirmed within 75 s; it may still arrive, don't resend".into()
+            "its delivery was not confirmed; it may still arrive, don't resend".into()
         }
-        RelayError::Unreachable(_) => "the fleet server could not be reached".into(),
+        RelayError::Unreachable(why) => {
+            let why = why.trim().trim_end_matches('.');
+            if why.is_empty() {
+                "the fleet server could not be reached".into()
+            } else {
+                format!("the fleet server could not be reached or failed ({why})")
+            }
+        }
     }
+}
+
+/// Why a stand-in's `deliver` didn't succeed.
+#[derive(Debug)]
+enum DeliverError {
+    /// The line was not written (the stand-in said so, or never got it).
+    NotWritten(String),
+    /// The stand-in got the line but no answer came: it may have been written.
+    Unconfirmed(&'static str),
+}
+
+impl std::fmt::Display for DeliverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeliverError::NotWritten(e) => f.write_str(e),
+            DeliverError::Unconfirmed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// (sender session, stand-in key, [`RelayError::class`] or another kind of failure).
+type NoticeKey = (String, StandInKey, &'static str);
+
+/// One [`NoticeKey`]'s notices.
+struct NoticeState {
+    /// When the last notice was written (or is being written).
+    at: Option<Instant>,
+    /// Failures since then that got no notice.
+    suppressed: u32,
+    /// Last use, for forgetting it after [`NOTICE_KEEP`].
+    touched: Instant,
+}
+
+/// Why the sender gets a notice.
+struct Failure {
+    class: &'static str,
+    reason: String,
+}
+
+impl From<&RelayError> for Failure {
+    fn from(e: &RelayError) -> Failure {
+        Failure {
+            class: e.class(),
+            reason: failure_reason(e),
+        }
+    }
+}
+
+/// A notice written by another session's stand-in (the target's is gone): says so, and where
+/// a reply would go.
+fn fallback_notice_text(notice: &str, through: &str) -> String {
+    let body = notice
+        .strip_prefix("[pooltime] ")
+        .unwrap_or(notice)
+        .trim_end_matches(" This is an automatic notice, don't reply.");
+    format!(
+        "[pooltime] This automatic notice is from pooltime, not from {through}: {body} It comes \
+         through {through}'s stand-in because the target's is gone, so a reply would go to \
+         {through}; don't reply."
+    )
+}
+
+/// The failure notice's text.
+fn notice_text(target: &str, reason: &str, suppressed: u32) -> String {
+    let earlier = match suppressed {
+        0 => String::new(),
+        1 => " 1 earlier message to it failed the same way without a notice.".into(),
+        n => format!(" {n} earlier messages to it failed the same way without a notice."),
+    };
+    format!(
+        "[pooltime] message to {target} not delivered: {reason}.{earlier} This is an automatic \
+         notice, don't reply."
+    )
 }
 
 impl PeerManager {
@@ -1448,11 +1652,40 @@ impl PeerManager {
         self.report_wanted.clone()
     }
 
+    /// Any live stand-in of `profile`, one of a session on `machine` first (then the first by
+    /// key): what writes a notice for a target whose own stand-in is gone.
+    async fn any_child_ref(&self, profile: &str, machine: &str) -> Option<ChildRef> {
+        let reg = self.shared.registry.lock().await;
+        reg.children
+            .iter()
+            .filter(|(k, c)| k.0 == profile && !c.exited.load(Ordering::SeqCst))
+            .min_by_key(|(k, _)| (k.1 != machine, (*k).clone()))
+            .map(|(_, c)| c.handle())
+    }
+
+    /// How a notice names the session of `key` when it has no stand-in: its name from the
+    /// last snapshot (else its short id) and its machine.
+    async fn target_of(&self, key: &StandInKey) -> String {
+        let reg = self.shared.registry.lock().await;
+        let listed = reg
+            .last
+            .as_ref()
+            .and_then(|last| last.iter().find(|p| key_of(p) == *key));
+        match listed {
+            Some(p) => target_label(p),
+            None => format!("{} on {}", key.2.chars().take(8).collect::<String>(), key.1),
+        }
+    }
+
     /// A line a stand-in got. Sender must be a real live local session of the stand-in's
     /// profile whose socket == line.from; else drop (log). UnknownSender → asks for a report
-    /// ([`PeerManager::report_wanted`]) and retries once after 3 s. Any other failure writes a
-    /// notice back to the sender through the stand-in (at most one per (sender, stand-in) per
-    /// 5 min). Takes up to ~80 s (twice that after an unknown sender): run it in its own task.
+    /// ([`PeerManager::report_wanted`]) and retries once after 3 s; UnknownTarget and
+    /// Unreachable are retried after 5 s and again after 15 s more; a timeout is never retried.
+    /// Any failure that remains writes a notice back to the sender, through the stand-in (or,
+    /// when it is gone, another stand-in of the profile): at most one per (sender, stand-in,
+    /// kind of failure) per 30 s, the next one counting those in between. A line whose stand-in
+    /// went away before it was handled gets a notice too. Takes minutes at worst: run it in
+    /// its own task.
     pub async fn on_inbound(
         &self,
         standin_key: &(String, String, String),
@@ -1469,14 +1702,15 @@ impl PeerManager {
         let Some(profile) = self.profile(&standin_key.0) else {
             return dropped("profile not served");
         };
-        let (standin_sockets, skip) = {
+        let (standin, standin_sockets, skip) = {
             let reg = self.shared.registry.lock().await;
-            if !reg.children.contains_key(standin_key) {
-                return dropped("no stand-in for that session");
-            }
             let sockets: HashSet<PathBuf> =
                 reg.children.values().map(|c| c.socket.clone()).collect();
-            (sockets, reg.pids())
+            (
+                reg.children.get(standin_key).map(Child::handle),
+                sockets,
+                reg.pids(),
+            )
         };
         let Ok(parsed) = line::parse(line) else {
             return dropped("not a peer message line");
@@ -1492,6 +1726,25 @@ impl PeerManager {
         let Some(sender) = live.into_iter().find(|l| l.socket == from_sock) else {
             return dropped("sender is not a live local session");
         };
+        let mode = parsed.from_mode.as_deref();
+        let Some(standin) = standin else {
+            // Stopped while its line waited (its session ended or moved): say so.
+            let target = self.target_of(standin_key).await;
+            let failure = Failure {
+                class: "no stand-in",
+                reason: "that session is gone from here (it may have ended or moved to another \
+                         machine); list agents again before resending"
+                    .into(),
+            };
+            let notice_sent = self
+                .notify_sender(standin_key, &target, &sender, mode, &failure)
+                .await;
+            tracing::info!(
+                "peer manager: dropped a line for a session on {}: no stand-in for that session",
+                standin_key.1
+            );
+            return InboundOutcome::Failed { notice_sent };
+        };
         let req = SendRequest {
             profile: standin_key.0.clone(),
             to_machine: standin_key.1.clone(),
@@ -1499,12 +1752,37 @@ impl PeerManager {
             from_session: sender.session_id.clone(),
             line: line.to_string(),
         };
-        let mut result = relay_once(relay, req.clone()).await;
-        if result == Err(RelayError::UnknownSender) {
-            self.report_wanted.notify_one();
-            tokio::time::sleep(UNKNOWN_SENDER_RETRY).await;
-            result = relay_once(relay, req).await;
-        }
+        let mut retries = self.retry_delays.iter();
+        let mut asked_report = false;
+        let result = loop {
+            let result = relay_once(relay, req.clone()).await;
+            let wait = match &result {
+                Err(RelayError::UnknownSender) if !asked_report => {
+                    asked_report = true;
+                    self.report_wanted.notify_one();
+                    Some(self.unknown_sender_retry)
+                }
+                Err(RelayError::UnknownTarget | RelayError::Unreachable(_)) => {
+                    retries.next().copied()
+                }
+                _ => None,
+            };
+            match wait {
+                Some(d) => {
+                    tracing::debug!(
+                        "peer manager: a message to a session on {} failed ({}); retrying",
+                        standin_key.1,
+                        result
+                            .as_ref()
+                            .err()
+                            .map(ToString::to_string)
+                            .unwrap_or_default()
+                    );
+                    tokio::time::sleep(d).await;
+                }
+                None => break result,
+            }
+        };
         let Err(e) = result else {
             return InboundOutcome::Sent;
         };
@@ -1513,52 +1791,87 @@ impl PeerManager {
             standin_key.1
         );
         let notice_sent = self
-            .notify_sender(standin_key, &sender, parsed.from_mode.as_deref(), &e)
+            .notify_sender(standin_key, &standin.target, &sender, mode, &(&e).into())
             .await;
         InboundOutcome::Failed { notice_sent }
     }
 
-    /// Tell `sender` through the stand-in that its message failed, rate-capped. True if the
+    /// Tell `sender` that its message to `target` (the session of `key`) failed, through that
+    /// stand-in or, when it is gone, another live one of the profile. Rate-capped per (sender,
+    /// key, kind of failure); the cap's clock starts only once a notice is written. True if a
     /// stand-in wrote it.
     async fn notify_sender(
         &self,
         key: &StandInKey,
+        target: &str,
         sender: &LiveEntry,
         mode: Option<&str>,
-        e: &RelayError,
+        failure: &Failure,
     ) -> bool {
         let now = Instant::now();
-        {
+        let k: NoticeKey = (sender.session_id.clone(), key.clone(), failure.class);
+        // Held as written while the notice goes out, so a failure meanwhile counts as one more
+        // unreported; put back if it isn't written.
+        let (prev, suppressed) = {
             let mut notices = self.notices.lock().unwrap_or_else(|e| e.into_inner());
-            notices.retain(|_, at| now.saturating_duration_since(*at) < NOTICE_INTERVAL);
-            let k = (sender.session_id.clone(), key.clone());
-            if notices.contains_key(&k) {
+            notices.retain(|_, n| now.saturating_duration_since(n.touched) < NOTICE_KEEP);
+            let n = notices.entry(k.clone()).or_insert(NoticeState {
+                at: None,
+                suppressed: 0,
+                touched: now,
+            });
+            n.touched = now;
+            if n.at
+                .is_some_and(|at| now.saturating_duration_since(at) < NOTICE_WINDOW)
+            {
+                n.suppressed += 1;
                 return false;
             }
-            notices.insert(k, now);
-        }
-        // Looked up again: it may have been replaced while the relay ran.
-        let Some(standin) = self.child_ref(key).await else {
-            return false;
+            (n.at.replace(now), n.suppressed)
         };
-        let text = format!(
-            "[pooltime] message to {} not delivered: {}. This is an automatic notice, don't reply.",
-            standin.name,
-            failure_reason(e)
-        );
-        let notice = line::notice(
-            &standin.socket,
-            &standin.name,
-            mode.unwrap_or("bypass"),
-            &text,
-        );
-        match self.deliver_via(&standin, &sender.socket, notice).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("peer manager: could not write a failure notice: {e}");
+        // Looked up again: it may have been replaced or stopped while the relay ran.
+        let (standin, fallback) = match self.child_ref(key).await {
+            Some(c) => (Some(c), false),
+            None => (self.any_child_ref(&key.0, &key.1).await, true),
+        };
+        let written = match &standin {
+            None => {
+                tracing::info!(
+                    "peer manager: no stand-in left in profile {} to write a failure notice",
+                    key.0
+                );
                 false
             }
+            Some(standin) => {
+                let mut text = notice_text(target, &failure.reason, suppressed);
+                if fallback {
+                    text = fallback_notice_text(&text, &standin.name);
+                }
+                let notice = line::notice(
+                    &standin.socket,
+                    &standin.name,
+                    mode.unwrap_or("bypass"),
+                    &text,
+                );
+                match self.deliver_via(standin, &sender.socket, notice).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("peer manager: could not write a failure notice: {e}");
+                        false
+                    }
+                }
+            }
+        };
+        let mut notices = self.notices.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = notices.get_mut(&k) {
+            if written {
+                n.suppressed = n.suppressed.saturating_sub(suppressed);
+            } else {
+                n.at = prev;
+                n.suppressed += 1;
+            }
         }
+        written
     }
 
     /// Have `standin` write `line` to `socket`; its answer arrives through its forwarder.
@@ -1567,7 +1880,7 @@ impl PeerManager {
         standin: &ChildRef,
         socket: &Path,
         line: String,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeliverError> {
         let id = self.next_deliver_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         let forget = || {
@@ -1584,7 +1897,7 @@ impl PeerManager {
             .insert(id, tx);
         if standin.exited.load(Ordering::SeqCst) {
             forget();
-            return Err("the stand-in exited".into());
+            return Err(DeliverError::NotWritten("the stand-in was gone".into()));
         }
         let msg = ToChild::Deliver {
             id,
@@ -1596,8 +1909,11 @@ impl PeerManager {
                 .tx
                 .send(msg)
                 .await
-                .map_err(|_| "the stand-in exited".to_string())?;
-            rx.await.map_err(|_| "the stand-in exited".to_string())?
+                .map_err(|_| DeliverError::NotWritten("the stand-in was gone".into()))?;
+            // Past here the stand-in has the line: it may have written it.
+            rx.await
+                .map_err(|_| DeliverError::Unconfirmed("the stand-in exited"))?
+                .map_err(DeliverError::NotWritten)
         };
         match tokio::time::timeout(DELIVER_WAIT, work).await {
             Ok(r) => {
@@ -1608,7 +1924,7 @@ impl PeerManager {
             }
             Err(_) => {
                 forget();
-                Err("the stand-in did not answer".into())
+                Err(DeliverError::Unconfirmed("the stand-in did not answer"))
             }
         }
     }
@@ -1686,9 +2002,18 @@ impl PeerManager {
             tracing::warn!("peer manager: refused a peer message: unknown format: {e:#}");
             anyhow::anyhow!("refused: unknown format")
         })?;
-        self.deliver_via(&standin, &target, rewritten)
-            .await
-            .map_err(|e| anyhow::anyhow!("delivery failed: {e}"))?;
+        match self.deliver_via(&standin, &target, rewritten).await {
+            Ok(()) => {}
+            Err(DeliverError::NotWritten(e)) => bail!("delivery failed: {e}"),
+            Err(DeliverError::Unconfirmed(e)) => {
+                // It may have been written: a resend of this msg_id must not write it again.
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(seen, Instant::now());
+                bail!("delivery unconfirmed: {e}; it may still arrive");
+            }
+        }
         self.seen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1766,19 +2091,42 @@ impl PeerManager {
             }
             let sock_dir = sock_dir_or(&live, &self.fallback_sock_dir)
                 .map_err(|e| anyhow::anyhow!("{NONE}: {e:#}"))?;
+            let local_names: HashSet<String> =
+                live.iter().filter_map(|l| name_key(&l.name)).collect();
+            // The server sends a nameless session's first 8 id chars as its name: nameless here,
+            // as the snapshot will list it.
+            let short: String = cmd.from_session.chars().take(8).collect();
+            let from_name = if cmd.from_name.trim() == short {
+                String::new()
+            } else {
+                cmd.from_name.clone()
+            };
+            let mut shown: HashMap<String, usize> = HashMap::new();
+            let names = reg
+                .children
+                .iter()
+                // A child of the sender's own session (on the machine it left) is not a clash.
+                .filter(|(k, _)| k.0 == profile.id && k.2 != cmd.from_session)
+                .map(|(_, c)| c.remote.entry.name.as_str())
+                .chain([from_name.as_str()]);
+            for n in names.filter_map(name_key) {
+                *shown.entry(n).or_default() += 1;
+            }
+            let entry = PeerEntry {
+                profile: cmd.profile.clone(),
+                session_id: cmd.from_session.clone(),
+                name: from_name,
+                status: "idle".into(),
+                ..PeerEntry::default()
+            };
             SpawnWork {
                 key: key.clone(),
                 profile: profile.clone(),
                 sock_dir,
+                collided: collides(&entry, &local_names, &shown),
                 peer: RemotePeer {
                     machine: cmd.from_machine.clone(),
-                    entry: PeerEntry {
-                        profile: cmd.profile.clone(),
-                        session_id: cmd.from_session.clone(),
-                        name: cmd.from_name.clone(),
-                        status: "idle".into(),
-                        ..PeerEntry::default()
-                    },
+                    entry,
                 },
                 template: template_from(&live),
             }
@@ -1874,6 +2222,8 @@ mod tests {
         dies: Vec<String>,
         /// Session ids whose spawn takes a while.
         slow: Vec<String>,
+        /// Emulated children take `deliver`s (and record them) without answering.
+        mute: Arc<AtomicBool>,
         sock_dirs: StdMutex<Vec<PathBuf>>,
         /// What emulated children were asked to deliver: (socket, line).
         delivered: Arc<StdMutex<Vec<(PathBuf, String)>>>,
@@ -1892,6 +2242,7 @@ mod tests {
                 kills: StdMutex::new(Vec::new()),
                 dies: Vec::new(),
                 slow: Vec::new(),
+                mute: Arc::default(),
                 sock_dirs: StdMutex::new(Vec::new()),
                 delivered: Arc::new(StdMutex::new(Vec::new())),
                 evs: StdMutex::new(Vec::new()),
@@ -1940,6 +2291,7 @@ mod tests {
                         machine,
                         remote,
                         template,
+                        suffix,
                     } = init
                     else {
                         anyhow::bail!("expected init");
@@ -1952,6 +2304,7 @@ mod tests {
                         machine,
                         remote,
                         template,
+                        suffix,
                     };
                     let unmarked = self.unmarked;
                     let entry_of = move |s: &StandIn| {
@@ -1973,17 +2326,22 @@ mod tests {
                     let socket = stand.socket.clone();
                     self.evs.lock().unwrap().push((pid, ev_tx.downgrade()));
                     let delivered = self.delivered.clone();
+                    let mute = self.mute.clone();
                     tokio::spawn(async move {
                         loop {
                             tokio::select! {
                                 m = rx.recv() => match m {
-                                    Some(ToChild::Update { name, status }) => {
+                                    Some(ToChild::Update { name, status, suffix }) => {
                                         stand.remote.name = name;
+                                        stand.suffix = suffix;
                                         stand.remote.status = status;
                                         entry::write_entry(&dir, pid, &entry_of(&stand)).unwrap();
                                     }
                                     Some(ToChild::Deliver { id, socket, line }) => {
                                         delivered.lock().unwrap().push((socket, line));
+                                        if mute.load(Ordering::SeqCst) {
+                                            continue;
+                                        }
                                         let _ = ev_tx
                                             .send(FromChild::Delivered { id, ok: true, error: None })
                                             .await;
@@ -2234,7 +2592,10 @@ mod tests {
         assert_eq!(d.len(), 1, "{d:?}");
         assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(d[0]["sessionId"], "aaaa1111-0000");
-        assert_eq!(d[0]["name"], "task aaaa1111-0000 (mini-1)");
+        assert_eq!(
+            d[0]["name"], "task aaaa1111-0000",
+            "a unique name shows plain"
+        );
         assert_eq!(d[0]["pooltimePeer"]["machine"], "mini-1");
         assert_eq!(w[0]["sessionId"], "bbbb2222-0000");
         assert_eq!(w[0]["pooltimePeer"]["machine"], "mini-2");
@@ -2296,6 +2657,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standins_show_the_machine_only_when_a_name_is_shared_or_missing() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        // A live local session named "local".
+        put_real_entry(&dir, &tmp, std::process::id(), "local-1");
+        let named = |machine: &str, sid: &str, name: &str| {
+            let mut p = peer("default", machine, sid, 1);
+            p.entry.name = name.into();
+            p
+        };
+        let names = || -> HashMap<String, String> {
+            entries(&dir)
+                .into_iter()
+                .filter(|e| e["pooltimePeer"].is_object())
+                .map(|e| {
+                    let sid = e["sessionId"].as_str().unwrap().to_string();
+                    (sid, e["name"].as_str().unwrap().to_string())
+                })
+                .collect()
+        };
+        let mut peers = vec![
+            named("mini-1", "solo1111", "solo"),
+            named("mini-1", "loca1111", "Local"),
+            named("mini-1", "apia1111", "api"),
+            named("mini-2", "apib2222", "api"),
+            named("mini-2", "dddd2222-x", "  "),
+        ];
+        m.apply("r1", &peers, Instant::now()).await.unwrap();
+        let want: HashMap<String, String> = [
+            ("solo1111", "solo"),
+            ("loca1111", "Local (mini-1)"),
+            ("apia1111", "api (mini-1)"),
+            ("apib2222", "api (mini-2)"),
+            ("dddd2222-x", "dddd2222 (mini-2)"),
+        ]
+        .into_iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        assert_eq!(
+            names(),
+            want,
+            "unique plain; shared, local or missing names suffixed"
+        );
+        let pids: Vec<Value> = entries(&dir).iter().map(|e| e["pid"].clone()).collect();
+
+        // Sticky: the collision goes (one "api" renamed), the suffixes stay.
+        peers[3] = named("mini-2", "apib2222", "web");
+        // Late collision: a second "solo" turns up; the first is renamed in place.
+        peers.push(named("mini-2", "solo2222", "solo"));
+        m.apply("r2", &peers, Instant::now()).await.unwrap();
+        eventually("the renames", || {
+            let n = names();
+            n.get("apib2222").map(String::as_str) == Some("web (mini-2)")
+                && n.get("solo1111").map(String::as_str) == Some("solo (mini-1)")
+        })
+        .await;
+        let n = names();
+        assert_eq!(n["apia1111"], "api (mini-1)");
+        assert_eq!(n["solo2222"], "solo (mini-2)");
+        let now: Vec<Value> = entries(&dir)
+            .iter()
+            .filter(|e| e["sessionId"] != "solo2222")
+            .map(|e| e["pid"].clone())
+            .collect();
+        assert_eq!(now, pids, "renamed in place, not respawned");
+        assert_eq!(fake.spawned(), 6);
+
+        // What a message or notice from a plain stand-in says.
+        let c = m
+            .child_ref(&key("default", "mini-1", "apia1111"))
+            .await
+            .unwrap();
+        assert_eq!(c.target, "api on mini-1");
+
+        // Only a clash sticks: a nameless session that gets a unique name drops the machine.
+        peers[4] = named("mini-2", "dddd2222-x", "docs");
+        m.apply("r3", &peers, Instant::now()).await.unwrap();
+        eventually("the named session", || {
+            names().get("dddd2222-x").map(String::as_str) == Some("docs")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_moves_machines_keeps_its_plain_name() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        let mut p = peer("default", "mini-1", "aaaa1111", 1);
+        p.entry.name = "api".into();
+        m.apply("r1", std::slice::from_ref(&p), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(entries(&dir)[0]["name"], "api");
+        // Listed on mini-2 with the same start (not known to be newer): the old stand-in
+        // waits out the grace, but the new one doesn't clash with it.
+        let mut same = p.clone();
+        same.machine = "mini-2".into();
+        m.apply("r2", std::slice::from_ref(&same), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(m.standins().await.len(), 2);
+        let n = entries(&dir);
+        assert!(n.iter().all(|e| e["name"] == "api"), "{n:?}");
+        m.release_session("aaaa1111", Duration::ZERO, Duration::from_secs(1))
+            .await;
+        m.unhold("aaaa1111").await;
+        // It moves to mini-2 (started there later): the old stand-in goes at once (no grace),
+        // and the new one doesn't clash with it.
+        m.apply("r3", std::slice::from_ref(&p), Instant::now())
+            .await
+            .unwrap();
+        p.machine = "mini-2".into();
+        p.entry.started_at = Some(2);
+        m.apply("r4", std::slice::from_ref(&p), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            m.standins().await,
+            vec![key("default", "mini-2", "aaaa1111")]
+        );
+        eventually("one entry for the session", || entries(&dir).len() == 1).await;
+        let e = &entries(&dir)[0];
+        assert_eq!(e["name"], "api");
+        assert_eq!(e["pooltimePeer"]["machine"], "mini-2");
+    }
+
+    #[tokio::test]
+    async fn a_session_listed_on_two_machines_gets_one_plain_standin() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        let mut old = peer("default", "mini-1", "aaaa1111", 1);
+        old.entry.name = "api".into();
+        m.apply("r1", std::slice::from_ref(&old), Instant::now())
+            .await
+            .unwrap();
+        // Moved to mini-2 (started later there), still listed on mini-1 until it reports.
+        let mut new = old.clone();
+        new.machine = "mini-2".into();
+        new.entry.started_at = Some(2);
+        let both = [old.clone(), new.clone()];
+        m.apply("r2", &both, Instant::now()).await.unwrap();
+        assert_eq!(
+            m.standins().await,
+            vec![key("default", "mini-2", "aaaa1111")]
+        );
+        eventually("one entry", || entries(&dir).len() == 1).await;
+        assert_eq!(entries(&dir)[0]["name"], "api", "no clash with itself");
+        // Once mini-1 stops listing it, the name stays plain (nothing stuck).
+        m.apply("r3", std::slice::from_ref(&new), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(entries(&dir)[0]["name"], "api");
+        assert_eq!(fake.spawned(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stale_listing_elsewhere_does_not_stop_a_newer_standin_at_once() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let mut current = peer("default", "mini-2", "aaaa1111", 2);
+        current.entry.name = "api".into();
+        let t0 = Instant::now();
+        m.apply("r1", std::slice::from_ref(&current), t0)
+            .await
+            .unwrap();
+        // mini-2 blips out of the snapshot while a stale, older listing on mini-1 shows up.
+        let mut stale = current.clone();
+        stale.machine = "mini-1".into();
+        stale.entry.started_at = Some(1);
+        m.apply("r2", std::slice::from_ref(&stale), t0)
+            .await
+            .unwrap();
+        let k = key("default", "mini-2", "aaaa1111");
+        assert!(m.standins().await.contains(&k), "kept within the grace");
+        // Back before the grace runs out: the same stand-in.
+        m.apply(
+            "r3",
+            std::slice::from_ref(&current),
+            t0 + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(m.standins().await, vec![k]);
+        assert_eq!(
+            fake.spawned(),
+            2,
+            "only the stale listing's own stand-in was added"
+        );
+    }
+
+    #[tokio::test]
     async fn apply_updates_name_and_status_in_place() {
         let tmp = Tmp::new();
         let fake = Fake::new(Mode::InProcess, tmp.sub("s"));
@@ -2313,7 +2872,7 @@ mod tests {
             .unwrap();
         eventually("the update", || {
             let e = &entries(&dir)[0];
-            e["name"] == "renamed (mini-1)" && e["status"] == "busy"
+            e["name"] == "renamed" && e["status"] == "busy"
         })
         .await;
         assert_eq!(fake.spawned(), 1);
@@ -2633,6 +3192,7 @@ mod tests {
                 machine: "mini-1".into(),
                 remote: peer("default", "mini-1", &format!("s{pid}"), 1).entry,
                 template: EntryTemplate::default(),
+                suffix: true,
             };
             entry::write_files(&dir, &s, &s.entry_json(1, 1, 1)).unwrap();
         };
@@ -3043,8 +3603,6 @@ mod tests {
         for (k, line) in [
             (k.clone(), peer_line(&unknown, "m1", "hi", None)),
             (k.clone(), "not a peer line".to_string()),
-            // No stand-in for that key.
-            (key("default", "mini-9", "zzzz"), good.clone()),
             (key("other", "mini-1", "aaaa1111"), good),
         ] {
             let out = m.on_inbound(&k, &line, &relay).await;
@@ -3054,7 +3612,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn failed_relay_sends_one_notice_per_five_minutes() {
+    async fn failed_relay_notices_are_capped_per_kind_and_count_the_rest() {
         let tmp = Tmp::new();
         let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
         let m = manager(&tmp, &["default"], fake.clone());
@@ -3087,33 +3645,56 @@ mod tests {
         );
         assert_eq!(notice.from_mode.as_deref(), Some("plan"));
         let c = content_of(&got[0].1);
-        assert!(c.contains("from-name=\"task aaaa1111 (mini-1)\""), "{c}");
+        assert!(c.contains("from-name=\"task aaaa1111\""), "{c}");
         assert!(
             c.contains(
-                "[pooltime] message to task aaaa1111 (mini-1) not delivered: session is not running. \
-                 This is an automatic notice, don't reply."
+                "[pooltime] message to task aaaa1111 on mini-1 not delivered: session is not \
+                 running. This is an automatic notice, don't reply."
             ),
             "{c}"
         );
 
-        // Within 5 min: no second notice.
-        tokio::time::advance(Duration::from_secs(299)).await;
-        let out = m.on_inbound(&k, &line, &relay).await;
-        assert_eq!(out, InboundOutcome::Failed { notice_sent: false });
+        // Within 30 s: no second notice of that kind, but other kinds get theirs.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for _ in 0..2 {
+            let out = m.on_inbound(&k, &line, &relay).await;
+            assert_eq!(out, InboundOutcome::Failed { notice_sent: false });
+        }
         assert_eq!(fake.delivered.lock().unwrap().len(), 1);
-        // After it: one more.
-        tokio::time::advance(Duration::from_secs(2)).await;
-        let out = m.on_inbound(&k, &line, &relay).await;
+        let timeout = FakeRelay::failing(RelayError::Timeout);
+        let out = m.on_inbound(&k, &line, &timeout).await;
         assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
         assert_eq!(fake.delivered.lock().unwrap().len(), 2);
 
+        // After it: one more, counting the two in between.
+        tokio::time::advance(Duration::from_secs(21)).await;
+        let out = m.on_inbound(&k, &line, &relay).await;
+        assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            content_of(&last).contains(
+                "not delivered: session is not running. 2 earlier messages to it failed the \
+                 same way without a notice. This is an automatic notice, don't reply."
+            ),
+            "{}",
+            content_of(&last)
+        );
+        // The count starts again.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        m.on_inbound(&k, &line, &relay).await;
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            !content_of(&last).contains("earlier"),
+            "{}",
+            content_of(&last)
+        );
+
         // The cap is per target; a timeout says it may still arrive; mode defaults to bypass.
-        let relay = FakeRelay::failing(RelayError::Timeout);
         let out = m
             .on_inbound(
                 &key("default", "mini-2", "bbbb2222"),
                 &peer_line(&sender, "m2", "hi", None),
-                &relay,
+                &timeout,
             )
             .await;
         assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
@@ -3121,9 +3702,187 @@ mod tests {
         let notice = crate::fleet::peers::line::parse(&last).unwrap();
         assert_eq!(notice.from_mode.as_deref(), Some("bypass"));
         assert!(content_of(&last).contains(
-            "not delivered: not confirmed within 75 s; it may still arrive, don't resend. \
-             This is an automatic notice, don't reply."
+            "message to task bbbb2222 on mini-2 not delivered: its delivery was not confirmed; it \
+             may still arrive, don't resend. This is an automatic notice, don't reply."
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_that_could_not_be_written_does_not_start_the_cap() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "local-1");
+        let k = key("default", "mini-1", "aaaa1111");
+        let line = peer_line(&real_sock(&tmp, std::process::id()), "m1", "hi", None);
+        let relay = FakeRelay::failing(RelayError::Refused("nope".into()));
+        let notices = || m.notices.lock().unwrap().len();
+        m.apply(
+            "r1",
+            &[peer("default", "mini-1", "aaaa1111", 1)],
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        // Its stand-in can't write (its pipe is gone, as when it exits mid-relay).
+        let standin = m.child_ref(&k).await.unwrap();
+        standin.exited.store(true, Ordering::SeqCst);
+        let out = m.on_inbound(&k, &line, &relay).await;
+        assert_eq!(out, InboundOutcome::Failed { notice_sent: false });
+        assert_eq!(notices(), 1);
+        standin.exited.store(false, Ordering::SeqCst);
+        // So the next failure, at once, is reported, counting the one that wasn't.
+        let out = m.on_inbound(&k, &line, &relay).await;
+        assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            content_of(&last).contains("1 earlier message to it failed the same way"),
+            "{}",
+            content_of(&last)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_whose_standin_is_gone_still_gets_a_notice() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "local-1");
+        m.apply(
+            "r1",
+            &[
+                peer("default", "mini-1", "aaaa1111", 2),
+                peer("default", "mini-0", "0000aaaa", 1),
+                peer("default", "mini-1", "cccc1111", 1),
+            ],
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let sender = real_sock(&tmp, std::process::id());
+        let line = peer_line(&sender, "m1", "hi", None);
+        let relay = FakeRelay::default();
+        let gone = key("default", "mini-1", "aaaa1111");
+        // Its stand-in stops (its session moved here) before the line is handled.
+        m.release_session("aaaa1111", Duration::from_secs(60), Duration::from_secs(1))
+            .await;
+        assert!(m.child_ref(&gone).await.is_none());
+
+        let out = m.on_inbound(&gone, &line, &relay).await;
+        assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
+        assert!(relay.sent().is_empty(), "nothing relayed");
+        let got = fake.delivered.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, sender);
+        // Written by another stand-in, one of the target's machine first, saying plainly who
+        // it comes from and where a reply would go.
+        let notice = crate::fleet::peers::line::parse(&got[0].1).unwrap();
+        assert_eq!(
+            notice.from,
+            format!("uds:{}", standin_sock(&dir, "cccc1111").display())
+        );
+        let c = content_of(&got[0].1);
+        assert!(
+            c.contains(
+                "[pooltime] This automatic notice is from pooltime, not from task cccc1111: \
+                 message to task aaaa1111 on mini-1 not delivered: that session is gone from here"
+            ),
+            "{c}"
+        );
+        assert!(
+            c.contains(
+                "It comes through task cccc1111's stand-in because the target's is gone, so a \
+                 reply would go to task cccc1111; don't reply."
+            ),
+            "{c}"
+        );
+
+        // Unknown to the snapshot too: its short id and machine.
+        let out = m
+            .on_inbound(&key("default", "mini-9", "zzzz9999-1"), &line, &relay)
+            .await;
+        assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(content_of(&last).contains("message to zzzz9999 on mini-9 not delivered"));
+        // No stand-in of mini-9: the first by key.
+        let notice = crate::fleet::peers::line::parse(&last).unwrap();
+        assert_eq!(
+            notice.from,
+            format!("uds:{}", standin_sock(&dir, "0000aaaa").display())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_target_and_unreachable_are_retried_on_a_schedule() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "local-1");
+        m.apply(
+            "r1",
+            &[peer("default", "mini-1", "aaaa1111", 1)],
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let k = key("default", "mini-1", "aaaa1111");
+        let line = peer_line(&real_sock(&tmp, std::process::id()), "m1", "hi", None);
+
+        // Fails twice (the target restarting or moving), then goes through: ~5 s + 15 s.
+        let relay = FakeRelay::answering(vec![
+            Err(RelayError::UnknownTarget),
+            Err(RelayError::Unreachable("the server answered 502".into())),
+        ]);
+        let t0 = Instant::now();
+        assert_eq!(m.on_inbound(&k, &line, &relay).await, InboundOutcome::Sent);
+        assert_eq!(t0.elapsed(), RETRY_DELAYS[0] + RETRY_DELAYS[1]);
+        assert_eq!(relay.sent().len(), 3);
+        assert!(fake.delivered.lock().unwrap().is_empty(), "no notice");
+
+        // Still failing after both retries: a notice that says to list again.
+        let relay = FakeRelay::failing(RelayError::UnknownTarget);
+        let out = m.on_inbound(&k, &line, &relay).await;
+        assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
+        assert_eq!(relay.sent().len(), 3);
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            content_of(&last).contains("list agents again before resending"),
+            "{}",
+            content_of(&last)
+        );
+
+        // A timeout is never retried (the message may still arrive), nor is a refusal.
+        for e in [RelayError::Timeout, RelayError::Refused("no".into())] {
+            let relay = FakeRelay::failing(e);
+            let t0 = Instant::now();
+            m.on_inbound(&k, &line, &relay).await;
+            assert_eq!(relay.sent().len(), 1);
+            assert!(t0.elapsed() < Duration::from_secs(1));
+        }
+
+        // An unknown sender is retried once after its report, then on the schedule.
+        let m = manager(&tmp, &["default"], fake.clone())
+            .with_retry_delays(vec![Duration::from_millis(7)], Duration::from_millis(3));
+        m.apply(
+            "r1",
+            &[peer("default", "mini-1", "aaaa1111", 1)],
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let relay = FakeRelay::answering(vec![
+            Err(RelayError::UnknownSender),
+            Err(RelayError::UnknownTarget),
+            Err(RelayError::UnknownTarget),
+        ]);
+        let t0 = Instant::now();
+        let out = m.on_inbound(&k, &line, &relay).await;
+        assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
+        assert_eq!(relay.sent().len(), 3);
+        assert_eq!(t0.elapsed(), Duration::from_millis(10));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3203,7 +3962,7 @@ mod tests {
         assert_eq!(
             c,
             format!(
-                "<cross-session-message from=\"uds:{}\" hop-chain=\"abc123\" from-name=\"task sender-1 (mini-1)\" from-mode=\"plan\">\nhello there\n</cross-session-message>",
+                "<cross-session-message from=\"uds:{}\" hop-chain=\"abc123\" from-name=\"task sender-1\" from-mode=\"plan\">\nhello there\n</cross-session-message>",
                 s_prime.display()
             )
         );
@@ -3405,6 +4164,97 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_nameless_sender_standin_shows_its_machine_from_the_start() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "target-1");
+        // As the server sends a nameless sender: its first 8 id chars as its name.
+        let mut nameless = args(
+            "target-1",
+            "mini-2",
+            "fedcba9876",
+            &peer_line(Path::new(REMOTE_SOCK), "m9", "hi", None),
+        );
+        nameless.from_name = "fedcba98".into();
+        m.deliver(&nameless).await.unwrap();
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            content_of(&last).contains("from-name=\"fedcba98 (mini-2)\""),
+            "nameless from the start, not renamed later: {}",
+            content_of(&last)
+        );
+        let e = entries(&dir)
+            .into_iter()
+            .find(|e| e["sessionId"] == "fedcba9876")
+            .unwrap();
+        assert_eq!(e["name"], "fedcba98 (mini-2)");
+    }
+
+    #[tokio::test]
+    async fn a_moved_sender_does_not_clash_with_its_old_standin() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "target-1");
+        let mut old = peer("default", "mini-1", "sender-1", 1);
+        old.entry.name = "api".into();
+        m.apply("r1", std::slice::from_ref(&old), Instant::now())
+            .await
+            .unwrap();
+        // The session now on mini-2 messages before the snapshot follows it.
+        let mut a = args(
+            "target-1",
+            "mini-2",
+            "sender-1",
+            &peer_line(Path::new(REMOTE_SOCK), "m1", "hi", None),
+        );
+        a.from_name = "api".into();
+        m.deliver(&a).await.unwrap();
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            content_of(&last).contains("from-name=\"api\""),
+            "{}",
+            content_of(&last)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_delivery_is_never_written_twice() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "target-1");
+        let line = peer_line(Path::new(REMOTE_SOCK), "m1", "hi", None);
+        let a = args("target-1", "mini-1", "sender-1", &line);
+        // The stand-in takes the line but never answers: it may have written it.
+        fake.mute.store(true, Ordering::SeqCst);
+        let err = m.deliver(&a).await.unwrap_err().to_string();
+        assert!(err.starts_with("delivery unconfirmed"), "{err}");
+        assert_eq!(
+            crate::fleet::server::peers::deliver_failure(&err).0,
+            504,
+            "the server answers it as a timeout, which is never retried"
+        );
+        // A resend of that msg_id (an older agent's retry) is not written again.
+        fake.mute.store(false, Ordering::SeqCst);
+        m.deliver(&a).await.unwrap();
+        assert_eq!(fake.delivered.lock().unwrap().len(), 1);
+        // Another message goes through as usual.
+        let b = args(
+            "target-1",
+            "mini-1",
+            "sender-1",
+            &peer_line(Path::new(REMOTE_SOCK), "m2", "hi", None),
+        );
+        m.deliver(&b).await.unwrap();
+        assert_eq!(fake.delivered.lock().unwrap().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]

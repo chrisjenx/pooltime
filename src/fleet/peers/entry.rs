@@ -73,18 +73,31 @@ pub struct StandIn {
     pub machine: String,
     pub remote: PeerEntry,
     pub template: EntryTemplate,
+    /// Whether its name carries ` (<machine>)` ([`display_name`]).
+    pub suffix: bool,
+}
+
+/// The name a stand-in for `remote` (a session on `machine`) shows: the remote session's name,
+/// or its first 8 session-id chars when it has none, followed by ` (<machine>)` when `suffix`.
+/// The peer manager decides `suffix` (a name another session here also has, or no name).
+pub fn display_name(remote: &PeerEntry, machine: &str, suffix: bool) -> String {
+    let name = remote.name.trim();
+    let name: String = if name.is_empty() {
+        remote.session_id.chars().take(8).collect()
+    } else {
+        name.to_string()
+    };
+    if suffix {
+        format!("{name} ({machine})")
+    } else {
+        name
+    }
 }
 
 impl StandIn {
-    /// `"<remote name> (<machine>)"`; a nameless session shows its first 8 session-id chars.
+    /// Its shown name ([`display_name`]).
     pub fn display_name(&self) -> String {
-        let name = self.remote.name.trim();
-        let name: String = if name.is_empty() {
-            self.remote.session_id.chars().take(8).collect()
-        } else {
-            name.to_string()
-        };
-        format!("{name} ({})", self.machine)
+        display_name(&self.remote, &self.machine, self.suffix)
     }
 
     /// The `<pid>.json` contents.
@@ -394,6 +407,7 @@ mod tests {
                 started_at: Some(1_700_000_000_000),
             },
             template: EntryTemplate::default(),
+            suffix: true,
         }
     }
 
@@ -463,6 +477,18 @@ mod tests {
         let mut s = stand_in();
         s.remote.name = "  ".into();
         assert_eq!(s.display_name(), "0a1b2c3d (mini-1)");
+        s.suffix = false;
+        assert_eq!(s.display_name(), "0a1b2c3d");
+    }
+
+    #[test]
+    fn display_name_drops_the_machine_unless_asked() {
+        let mut s = stand_in();
+        s.suffix = false;
+        assert_eq!(s.display_name(), "fix ci");
+        assert_eq!(s.entry_json(1, 1, 1)["name"], "fix ci");
+        assert_eq!(s.entry_json(1, 1, 1)["pooltimePeer"]["machine"], "mini-1");
+        assert_eq!(display_name(&s.remote, "mini-1", true), "fix ci (mini-1)");
     }
 
     #[test]

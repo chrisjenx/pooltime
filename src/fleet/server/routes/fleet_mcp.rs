@@ -129,7 +129,10 @@ fn initialize(params: &Value) -> Value {
         "instructions": "The pooltime fleet: fleet_machines lists the machines serving this \
             Claude Code profile (role, load, whether they take starts); fleet_start starts a new \
             session in a project on one of them (or one the fleet server picks). A started \
-            session shows in ListAgents and takes SendMessage like any other. fleet_stop and \
+            session shows in ListAgents and takes SendMessage like any other: address a session \
+            on another machine by the exact name ListAgents prints (it adds the machine in \
+            brackets only when the name isn't unique), and after a \"not delivered\" notice list \
+            agents again before resending. fleet_stop and \
             fleet_remove end a session in this profile (one you started, or your own) once its \
             work is done. fleet_fetch copies a file from another fleet machine into a folder of \
             yours (its .pooltime-fetched/ folder); fleet_show_app installs and launches an \
@@ -144,7 +147,7 @@ fn tools() -> Value {
     json!({ "tools": [
         {
             "name": "fleet_start",
-            "description": "Start a new Claude Code session on a fleet machine (in this same profile), running `prompt` in `project`, or with `folder: true` in a new folder of its own (no project; the folder is cleaned up a while after the session finishes). Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the name it shows under in ListAgents.",
+            "description": "Start a new Claude Code session on a fleet machine (in this same profile), running `prompt` in `project`, or with `folder: true` in a new folder of its own (no project; the folder is cleaned up a while after the session finishes). Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the session's name (ListAgents adds the machine in brackets when that name isn't unique).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -445,14 +448,20 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         .map(|s| s.name.trim().to_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or(name);
+    // Whether another machine's session shows with its machine depends on the names on the
+    // caller's machine, which the server doesn't know: no promise of the exact form.
     let shown = if out.machine == caller {
-        name.clone()
+        format!("It shows in ListAgents as \"{name}\".")
     } else {
-        format!("{name} ({})", out.machine)
+        format!(
+            "It shows in ListAgents as \"{name}\", or as \"{name} ({})\" when that name isn't \
+             unique there; message it by the name ListAgents prints.",
+            out.machine
+        )
     };
     text(
         format!(
-            "Started \"{name}\" on {} (session {id}). It shows in ListAgents as \"{shown}\".",
+            "Started \"{name}\" on {} (session {id}). {shown}",
             out.machine
         ),
         false,
@@ -1487,7 +1496,7 @@ mod tests {
         assert_eq!(r["isError"], false, "{r}");
         assert_eq!(
             result_text(&r),
-            "Started \"fix the flaky test in web\" on mini-1 (session s-new). It shows in ListAgents as \"fix the flaky test in web (mini-1)\"."
+            "Started \"fix the flaky test in web\" on mini-1 (session s-new). It shows in ListAgents as \"fix the flaky test in web\", or as \"fix the flaky test in web (mini-1)\" when that name isn't unique there; message it by the name ListAgents prints."
         );
         let seen = seen.lock().unwrap();
         let [Command::Dispatch {
