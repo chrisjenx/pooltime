@@ -1825,7 +1825,7 @@ fn work_tree(top: &Path) -> Result<String> {
 
 /// `MoveAbort` on the source: drop the WIP ref, start the session again when the move stopped
 /// it, unmark it. A finished move is reported again.
-pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+pub fn abort(ctx: &Arc<MoveCtx>, id: &str, reason: Option<&str>) -> Result<()> {
     let rec = ctx.moves.get(id).context("this machine has no such move")?;
     if rec.finished() {
         ctx.report_again();
@@ -1837,11 +1837,15 @@ pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
         bail!("the move is committed; the session is cleaned up here");
     }
     let (c, i) = (ctx.clone(), id.to_owned());
-    ctx.replace(id, async move { abort_drive(&c, &i).await });
+    let reason = reason.map(str::to_owned);
+    ctx.replace(
+        id,
+        async move { abort_drive(&c, &i, reason.as_deref()).await },
+    );
     Ok(())
 }
 
-async fn abort_drive(ctx: &MoveCtx, id: &str) {
+async fn abort_drive(ctx: &MoveCtx, id: &str, reason: Option<&str>) {
     let Some(mut rec) = ctx.moves.get(id) else {
         return;
     };
@@ -1880,7 +1884,7 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
     if let Ok(p) = ctx.profile(rec.profile.as_deref()) {
-        tell_called_off(ctx, p, &rec, "it was aborted").await;
+        tell_called_off(ctx, p, &rec, reason.unwrap_or("it was aborted")).await;
     }
 }
 

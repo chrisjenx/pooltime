@@ -2896,8 +2896,8 @@ async fn run_move(
             source::finish(ctx, move_id)?;
             None
         }
-        Command::MoveAbort { move_id } => {
-            super::moves::abort(ctx, move_id)?;
+        Command::MoveAbort { move_id, reason } => {
+            super::moves::abort_because(ctx, move_id, reason.as_deref())?;
             None
         }
         _ => bail!("not a move command"),
@@ -3615,7 +3615,7 @@ fn target_of(command: &Command) -> &str {
         | Command::MoveCheck { session_id, .. } => session_id,
         Command::MoveGo { move_id }
         | Command::MoveFinish { move_id }
-        | Command::MoveAbort { move_id } => move_id,
+        | Command::MoveAbort { move_id, .. } => move_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
         | Command::Pin { session_id, .. }
@@ -4324,6 +4324,7 @@ esac
                 },
                 Command::MoveAbort {
                     move_id: id.clone(),
+                    reason: None,
                 },
             ];
             for c in &by_id {
@@ -4371,7 +4372,10 @@ esac
             };
             assert!(run_move(&t.set, &ctx, &start).await.is_err());
             // An abort is kept, so a late start is refused.
-            let abort = Command::MoveAbort { move_id: id.into() };
+            let abort = Command::MoveAbort {
+                move_id: id.into(),
+                reason: None,
+            };
             assert!(run_move(&t.set, &ctx, &abort).await.unwrap().ok);
             assert_eq!(
                 moves.get(id).map(|m| m.step),

@@ -554,6 +554,7 @@ fn send(
 fn abort_command(r: &MoveRecord) -> Command {
     Command::MoveAbort {
         move_id: r.id.clone(),
+        reason: r.error.clone(),
     }
 }
 
@@ -2168,6 +2169,14 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some("the pack is too big"));
         assert_eq!(sends(&a), vec![s("laptop", "abort"), s("mini-1", "abort")]);
         assert!(a.contains(&MoveAction::Notify));
+        // The abort says why, for the session's note.
+        assert!(a.iter().all(|x| match x {
+            MoveAction::Send {
+                command: Command::MoveAbort { reason, .. },
+                ..
+            } => reason.as_deref() == Some("the pack is too big"),
+            _ => true,
+        }));
         // The source then says it failed too: the failure was pushed once already.
         let (failed, a) = advance(&r, src(MoveStep::Failed), t0() + MIN);
         assert_eq!(failed.state, MoveStep::Failed);

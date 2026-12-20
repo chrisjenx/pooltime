@@ -1768,6 +1768,24 @@ async fn an_aborted_move_after_wind_down_tells_the_session() {
 }
 
 #[tokio::test]
+async fn a_move_the_server_gave_up_tells_the_session_why() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.will_answer("Handover: nothing running");
+    w.start(false);
+    let id = w.move_id();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Uploaded);
+    let why = "unpacking failed on mini-1: git fetch failed: couldn't find remote ref HEAD";
+    super::abort_because(&w.src.ctx, &id, Some(why)).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Aborted);
+    let state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    assert!(
+        state.contains("The move to mini-1 was cancelled (unpacking failed on mini-1"),
+        "{state}"
+    );
+}
+
+#[tokio::test]
 async fn restart_in_wind_down_does_not_resend_the_message() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     let id = w.move_id();

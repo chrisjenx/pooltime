@@ -2094,6 +2094,10 @@ pub enum Command {
     /// Either side: give the move up and undo what it did here.
     MoveAbort {
         move_id: String,
+        /// Why the server gave the move up (a side's failure), for the session's note; none
+        /// for the owner's abort. Older agents ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The peers on the other machines, replacing the agent's stand-ins; `rev` identifies the
     /// list.
@@ -2371,6 +2375,11 @@ mod tests {
             },
             Command::MoveAbort {
                 move_id: "m0123456789abcdef".into(),
+                reason: None,
+            },
+            Command::MoveAbort {
+                move_id: "m0123456789abcdef".into(),
+                reason: Some("unpacking failed on mini-1".into()),
             },
         ];
         for cmd in cmds {
@@ -2380,6 +2389,17 @@ mod tests {
             assert_eq!(cmd.capability(), Some(capability::MOVE));
         }
         assert_eq!(capability::MOVE, "move");
+        // An older server's abort has no reason.
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::json!(
+                {"kind": "move_abort", "move_id": "m0123456789abcdef"}
+            ))
+            .unwrap(),
+            Command::MoveAbort {
+                move_id: "m0123456789abcdef".into(),
+                reason: None,
+            }
+        );
         // Optional fields are left out when unset, and `force` may be missing.
         let v = serde_json::to_value(Command::MoveUnpack {
             move_id: "m0123456789abcdef".into(),
