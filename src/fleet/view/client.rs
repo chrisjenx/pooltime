@@ -767,6 +767,32 @@ impl Client {
         self.assistant_get(&with_query("/assistant", &query)).await
     }
 
+    /// The newest `limit` entries of a session's transcript (`GET /sessions/{id}/transcript_page`,
+    /// read on its machine).
+    pub async fn transcript_tail(
+        &self,
+        session_id: &str,
+        machine: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<crate::fleet::transcript::TranscriptPage> {
+        let on = machine.map_or_else(String::new, |m| {
+            format!("&machine={}", crate::cli::client::seg(m))
+        });
+        let resp = self
+            .request(
+                reqwest::Method::GET,
+                &format!(
+                    "/sessions/{}/transcript_page?limit={limit}{on}",
+                    crate::cli::client::seg(session_id)
+                ),
+            )
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
     /// `GET /assistant/items/{id}`.
     pub async fn assistant_item(&self, id: i64) -> anyhow::Result<Value> {
         self.assistant_get(&format!("/assistant/items/{id}")).await
@@ -898,6 +924,16 @@ impl Client {
             reqwest::Method::POST,
             "/assistant/projects/suggestion/dismiss",
             Some(json!({ "profile": profile, "project": project })),
+        )
+        .await
+    }
+
+    /// `POST /assistant/items/{id}/restore`: open a dismissed item again.
+    pub async fn assistant_restore(&self, id: i64) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/restore"),
+            None,
         )
         .await
     }

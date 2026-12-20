@@ -190,6 +190,16 @@ pub struct Figures {
     pub safe_always_ask: u32,
 }
 
+/// What [`AssistantStore::reopen_dismissed`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reopen {
+    Done,
+    /// Open, missing, or resolved some other way than dismissed.
+    NotDismissed,
+    /// Another stall item of its session is open, or any item is newer.
+    Replaced,
+}
+
 /// The assistant's tables in `fleet.db`, behind one connection. Cheap to clone.
 #[derive(Clone)]
 pub struct AssistantStore {
@@ -590,6 +600,48 @@ impl AssistantStore {
         self.resolve_where(&conn, id, r, at, " AND resolution IS NULL")
     }
 
+    /// Open item `id` again when the owner dismissed it, and nothing took its place: no other
+    /// stall item of its session is open (a sent reply stays unresolved for good and doesn't
+    /// count), and no item is newer (so a session never has two rows). An item resolved any
+    /// other way, or open, is left alone.
+    pub fn reopen_dismissed(&self, id: i64, at: u64) -> anyhow::Result<Reopen> {
+        let conn = self.conn();
+        let Some(item) = get_item(&conn, id)? else {
+            return Ok(Reopen::NotDismissed);
+        };
+        if item.resolution != Some(Resolution::Dismissed) {
+            return Ok(Reopen::NotDismissed);
+        }
+        let replaced: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM assistant_items \
+             WHERE session_id = ?1 AND id != ?2 AND (id > ?2 OR (resolution IS NULL \
+               AND kind IN ('held', 'would_hold', 'would_reply'))))",
+            params![item.session_id, id],
+            |r| r.get(0),
+        )?;
+        if replaced {
+            return Ok(Reopen::Replaced);
+        }
+        let changed = conn.execute(
+            "UPDATE assistant_items SET resolution = NULL, resolved_at = NULL \
+             WHERE id = ?1 AND resolution = ?2",
+            params![id, enc(&Resolution::Dismissed)?],
+        )?;
+        if changed == 0 {
+            return Ok(Reopen::NotDismissed);
+        }
+        self.append_decision(
+            at,
+            &format!(
+                "reopen {id} profile={} session={} project={}",
+                token(&item.profile),
+                token(&item.session_id),
+                token(&item.project),
+            ),
+        );
+        Ok(Reopen::Done)
+    }
+
     fn resolve_where(
         &self,
         conn: &Connection,
@@ -916,6 +968,23 @@ impl AssistantStore {
             .map(|v| v as u64))
     }
 
+    /// The replies the assistant sent session `sid` (its handled and guessed items, made just
+    /// after each send), newest first, as (when the item was made, the reply). Items whose text
+    /// is not stored have none to give.
+    pub fn sent_replies(&self, sid: &str) -> anyhow::Result<Vec<(u64, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT created_at, reply FROM assistant_items \
+             WHERE session_id = ?1 AND kind IN ('handled', 'guessed') \
+               AND text_stored = 1 AND reply IS NOT NULL \
+             ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map([sid], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn set_note(&self, key: &str, value: &str) -> anyhow::Result<()> {
         self.conn().execute(
             "INSERT OR REPLACE INTO assistant_kv (key, value) VALUES (?1, ?2)",
@@ -1179,6 +1248,32 @@ pub(crate) mod tests {
         }
         assert_eq!(s.last_sent_at("s1").unwrap(), Some(30));
         assert_eq!(s.last_sent_at("s2").unwrap(), None);
+    }
+
+    #[test]
+    fn sent_replies_are_the_handled_and_guessed_replies_kept() {
+        let (s, _d) = store();
+        for (fp, kind, at, reply, stored) in [
+            ("a", ItemKind::Handled, 10, Some("yes"), true),
+            ("b", ItemKind::Guessed, 30, Some("UTC"), true),
+            ("c", ItemKind::WouldReply, 40, Some("no"), true),
+            ("d", ItemKind::Handled, 50, Some("hidden"), false),
+            ("e", ItemKind::Handled, 60, None, true),
+        ] {
+            s.insert_item(&Item {
+                kind,
+                created_at: at,
+                reply: reply.map(String::from),
+                text_stored: stored,
+                ..held("s1", fp)
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            s.sent_replies("s1").unwrap(),
+            vec![(30, "UTC".to_owned()), (10, "yes".to_owned())]
+        );
+        assert!(s.sent_replies("s2").unwrap().is_empty());
     }
 
     #[test]

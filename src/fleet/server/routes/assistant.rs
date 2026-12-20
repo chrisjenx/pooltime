@@ -33,7 +33,8 @@ use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::run::{figures_since, own_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
-    ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Resolution, Scope, Setting,
+    ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Reopen, Resolution, Scope,
+    Setting,
 };
 use crate::fleet::server::assistant::{Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -58,6 +59,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/fleet/v1/assistant/items/{id}/wrong", post(wrong))
         .route("/fleet/v1/assistant/items/{id}/confirm", post(confirm))
         .route("/fleet/v1/assistant/items/{id}/dismiss", post(dismiss))
+        .route("/fleet/v1/assistant/items/{id}/restore", post(restore))
         .route("/fleet/v1/assistant/projects", get(projects))
         .route(
             "/fleet/v1/assistant/projects/suggestion/dismiss",
@@ -1042,6 +1044,46 @@ async fn dismiss(
     Ok(Json(load(&a, id).await?))
 }
 
+/// Open a dismissed item again (the owner's "bring it back"); `409` for an item that is open or
+/// was resolved any other way.
+async fn restore(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let item = load(&a, id).await?;
+    let now = now_ms();
+    let entry = owner_entry(&item, "restored", "You brought this back".into(), now);
+    let reopened = db(&a, move |st| {
+        let done = st.reopen_dismissed(id, now)?;
+        if done == Reopen::Done {
+            st.log(&entry)?;
+        }
+        Ok(done)
+    })
+    .await?;
+    match reopened {
+        Reopen::Done => {}
+        Reopen::NotDismissed => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "only a dismissed item can be brought back",
+            ))
+        }
+        Reopen::Replaced => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "the session has a newer item: that one stands",
+            ))
+        }
+    }
+    tracing::info!(item = id, "assistant: owner brought an item back");
+    changed(&state, &a);
+    Ok(Json(load(&a, id).await?))
+}
+
 // ---- GET /fleet/v1/assistant/projects ----
 
 #[derive(Deserialize)]
@@ -1968,7 +2010,7 @@ mod tests {
         let state = fleet(d.path(), AssistantCfg::default());
         assert!(state.assistant.is_none());
         let view = token(&state, Role::View, "phone");
-        let calls: [(&str, &str, Option<Value>); 11] = [
+        let calls: [(&str, &str, Option<Value>); 12] = [
             ("GET", "/fleet/v1/assistant", None),
             ("GET", "/fleet/v1/assistant/items/1", None),
             (
@@ -1979,6 +2021,7 @@ mod tests {
             ("POST", "/fleet/v1/assistant/items/1/undo", None),
             ("POST", "/fleet/v1/assistant/items/1/wrong", None),
             ("POST", "/fleet/v1/assistant/items/1/dismiss", None),
+            ("POST", "/fleet/v1/assistant/items/1/restore", None),
             ("GET", "/fleet/v1/assistant/projects", None),
             (
                 "PUT",
@@ -3128,6 +3171,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dismissed_item_can_be_brought_back_and_only_that() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let view = token(&state, Role::View, "phone");
+        let post = |path: String| {
+            let (state, view) = (state.clone(), view.clone());
+            async move { send(&state, "POST", &path, &view, None).await }
+        };
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{id}/dismiss")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{id}/restore")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let it = stored(&state, id);
+        assert_eq!((it.resolution, it.resolved_at), (None, None), "open again");
+        let (_, ov) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(ov["needs_you"][0]["id"], json!(id), "{ov}");
+        // Open, or resolved any other way: nothing to bring back.
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{id}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        a(&state)
+            .store()
+            .resolve(id, Resolution::Answered, now_ms())
+            .unwrap();
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{id}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
+        let (status, _) = post("/fleet/v1/assistant/items/999/restore".into()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A newer item for the session took its place: never two rows for one session.
+        let old = insert(&state, &item("default", "s2", ItemKind::Held, None, true));
+        post(format!("/fleet/v1/assistant/items/{old}/dismiss")).await;
+        let newer = insert(&state, &item("default", "s2", ItemKind::Held, None, true));
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{old}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(stored(&state, old).resolution, Some(Resolution::Dismissed));
+        // Even once the newer one is resolved.
+        a(&state)
+            .store()
+            .resolve(newer, Resolution::Answered, now_ms())
+            .unwrap();
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{old}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // An older item of the session still open: refused too.
+        let open = insert(&state, &item("default", "s3", ItemKind::Held, None, true));
+        let later = insert(&state, &item("default", "s3", ItemKind::Held, None, true));
+        post(format!("/fleet/v1/assistant/items/{later}/dismiss")).await;
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{later}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&state, open).resolution, None);
+        // A reply the assistant sent stays open (resolution unset) for good: no stall, no block.
+        let sent = insert(
+            &state,
+            &item("default", "s6", ItemKind::Handled, Some("yes"), true),
+        );
+        let held = insert(&state, &item("default", "s6", ItemKind::Held, None, true));
+        assert!(held > sent);
+        post(format!("/fleet/v1/assistant/items/{held}/dismiss")).await;
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{held}/restore")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(stored(&state, sent).resolution, None);
+        // Another session's newer items don't count.
+        let mine = insert(&state, &item("default", "s4", ItemKind::Held, None, true));
+        post(format!("/fleet/v1/assistant/items/{mine}/dismiss")).await;
+        insert(&state, &item("default", "s5", ItemKind::Held, None, true));
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{mine}/restore")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+
+    #[tokio::test]
     async fn answer_to_resolved_item_is_409() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
@@ -3748,6 +3862,7 @@ mod tests {
             ("POST", format!("{item_path}/undo"), None),
             ("POST", format!("{item_path}/wrong"), None),
             ("POST", format!("{item_path}/dismiss"), None),
+            ("POST", format!("{item_path}/restore"), None),
             ("GET", "/fleet/v1/assistant/projects".into(), None),
             (
                 "PUT",

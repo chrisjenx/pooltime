@@ -90,6 +90,11 @@ enum Msg {
     },
     /// What an open item card asked for.
     AssistantCard(assistant::CardFetched),
+    /// The tail of an open card's conversation (`None`: it couldn't be read).
+    AssistantTranscript {
+        id: i64,
+        said: Option<Vec<assistant::Said>>,
+    },
     /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
     AssistantLevelFailed(assistant::Scope),
     /// The server wants the owner's say before sending this answer anyway.
@@ -356,6 +361,9 @@ fn ui_loop(
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
     let mut places = coalesce::Coalescer::default();
+    // The dismiss in flight, finished when its sender drops: a `u` right after waits for it, so
+    // the restore never reaches the server first (and gets a 409).
+    let mut dismissing: Option<(i64, tokio::sync::oneshot::Receiver<()>)> = None;
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
@@ -433,6 +441,21 @@ fn ui_loop(
         }
 
         if let Some(req) = app.assistant_card_wanted() {
+            // The transcript comes from the session's machine, maybe slowly: on its own.
+            let (c, tx2) = (client.clone(), tx.clone());
+            let (id, session_id, machine) = (req.id, req.session_id.clone(), req.machine.clone());
+            rt.spawn(async move {
+                let said = c
+                    .transcript_tail(
+                        &session_id,
+                        machine.as_deref(),
+                        assistant::CARD_TRANSCRIPT_FETCH,
+                    )
+                    .await
+                    .ok()
+                    .map(|p| assistant::said_lines(&p));
+                let _ = tx2.send(Msg::AssistantTranscript { id, said });
+            });
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
@@ -656,9 +679,24 @@ fn ui_loop(
             }
             Action::AssistantDismiss(id) => {
                 let c = client.clone();
+                let (done, wait) = tokio::sync::oneshot::channel::<()>();
+                dismissing = Some((id, wait));
                 spawn_assistant(&rt, &tx, "dismiss", move || async move {
-                    c.assistant_dismiss(id).await?;
-                    Ok("dismissed".to_owned())
+                    let sent = c.assistant_dismiss(id).await;
+                    drop(done);
+                    sent?;
+                    Ok("dismissed · u to bring it back".to_owned())
+                });
+            }
+            Action::AssistantBringBack(id) => {
+                let c = client.clone();
+                let wait = dismissing.take().filter(|(d, _)| *d == id).map(|(_, w)| w);
+                spawn_assistant(&rt, &tx, "bring it back", move || async move {
+                    if let Some(w) = wait {
+                        let _ = w.await;
+                    }
+                    c.assistant_restore(id).await?;
+                    Ok("brought back".to_owned())
                 });
             }
             Action::AssistantConfirm(id) => {
@@ -938,7 +976,8 @@ async fn fetch_assistant(
 }
 
 /// What the item card shows beyond the lists: the item as the server has it now and its
-/// session's latest activity. Either failing leaves the card with what the lists gave it.
+/// session's latest activity (the tail of its conversation is fetched on its own). Any failing
+/// leaves the card with what the lists gave it.
 async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardFetched {
     let (item, recent) = tokio::join!(
         c.assistant_item(req.id),
@@ -1116,6 +1155,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
+            Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
             Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {

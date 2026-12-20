@@ -138,6 +138,8 @@ pub enum Action {
         on: bool,
     },
     AssistantDismiss(i64),
+    /// Open a dismissed item again (`u` right after `x`).
+    AssistantBringBack(i64),
     /// Keep a sent reply, or call a would-reply right.
     AssistantConfirm(i64),
     /// Dismiss a project's level suggestion.
@@ -1385,6 +1387,10 @@ impl App {
         let in_assistant = self.mode == ViewMode::Assistant;
         if in_assistant && !(self.assistant.replying() && self.renaming.is_none()) {
             return Action::None;
+        }
+        if in_assistant && self.assistant.card_open() {
+            // A paste on a card that is being read starts the writing.
+            self.card_start_writing();
         }
         if self.renaming.is_none() && !self.finding && !in_assistant {
             if let Some(path) = image_file(text) {
