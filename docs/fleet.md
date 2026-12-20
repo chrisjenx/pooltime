@@ -1180,7 +1180,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    the laptop can sleep. Its cleanup waits until it is back.
 5. **Unpack** (the target). It finds the repo, or clones it first as a new session on a machine
    without the repo does, and fetches the bundle. The code goes into **a new linked worktree**
-   under `<repo>/.claude/worktrees/`, on the session's branch, with the work in progress put back
+   under `<repo>/.claude/worktrees/` (with the folder name the session's worktree had on the
+   source when it came from one and the name is free there), on the session's branch, with the work in progress put back
    as uncommitted changes. If that branch exists on the target behind the session's commit and is
    checked out nowhere (a session moved there and back, say), it is fast-forwarded and used, so the
    branch keeps its name, upstream and PR; an abort moves it back. If it has commits of its own, or
@@ -1193,7 +1194,11 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    pull), and the session's branch is that one (or its `-moved-<n>` copy) at
    that commit or ahead of it. The branch is fast-forwarded and the session's work put there as
    uncommitted changes; an abort before the start puts the checkout back as it was. Anything else,
-   even one changed file, gets a new worktree as above. The transcript goes into the target
+   even one changed file, gets a new worktree as above. **Into the main checkout:** with no home
+   to go back to, a session on a branch goes into the target's main checkout the same way when
+   that is on the same branch (or one with its upstream), clean, with nothing staged or in
+   progress, and at or behind the session's commit; so a session on `main` stays on `main`
+   instead of getting `main-moved-1`. An abort before the start puts it back as it was found. The transcript goes into the target
    profile, the ignored files into the new worktree with their own modes, less group/other write
    (back home, an ignored file the session took along that nobody changed since is replaced by its
    newer copy; any other file already there stays), and the folder is trusted for the profile.
@@ -1330,8 +1335,9 @@ source is told when it returns.
   again: the target owns it from the commit, and a second copy would follow. Fix what the error
   names on the target (often its Claude Code or its profile), or start it there by hand:
   `claude --bg --resume <session id>` in the session's own folder on the target. That is the new
-  worktree (`<repo>/.claude/worktrees/moved-<job>`, or `moved-<job>-2` and so on when that name
-  was taken) plus the folder the session had inside its checkout; the resume's first message names
+  worktree (the name the session's worktree had on the source, else
+  `<repo>/.claude/worktrees/moved-<job>`, or `moved-<job>-2` and so on when that name was taken),
+  or the main checkout it went into, plus the folder the session had inside its checkout; the resume's first message names
   it. The next try sees it running and doesn't start it twice.
 
 **Limits.**

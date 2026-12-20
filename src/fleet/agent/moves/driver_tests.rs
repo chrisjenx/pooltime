@@ -744,12 +744,8 @@ async fn redelivered_unpack_does_not_redo_steps() {
     let rec = w.prepared().await;
     let id = w.move_id();
     let wt = rec.workdir.clone().unwrap();
-    assert_eq!(
-        wt,
-        w.tgt_repo
-            .join(".claude/worktrees")
-            .join(format!("moved-{}", w.job))
-    );
+    // The worktree keeps the name it had on the source.
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees").join("feat"));
     // The code, unstaged, on the session's branch; the ignored notes, not the build output.
     assert_eq!(rec.ref_name.as_deref(), Some("worktree-feat"));
     assert!(rec.created_branch);
@@ -855,7 +851,7 @@ async fn go_removes_stale_job_record_first() {
     );
     assert!(line.contains("Branch `worktree-feat`"), "{line}");
     assert!(
-        line.contains("Other local branches with unpushed commits stayed on laptop: `stacked`."),
+        line.contains("1 other local branch with unpushed commits stayed on laptop: `stacked`."),
         "{line}"
     );
     assert!(line.contains("`0 9 * * *` standup (durable)"), "{line}");
@@ -2040,6 +2036,51 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
     assert_eq!(
         git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
         ""
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_session_from_a_main_checkout_goes_into_the_targets_clean_main_checkout() {
+    // No home record: the mini's main checkout is just clean, on main, at origin/main.
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    let rec = w.prepared().await;
+    assert!(rec.adopted, "{:?}", rec.detail);
+    assert_eq!(rec.workdir.as_deref(), Some(w.tgt_repo.as_path()));
+    assert_eq!(rec.ref_name.as_deref(), Some("main"), "same branch name");
+    let read = |rel: &str| std::fs::read_to_string(w.tgt_repo.join(rel)).ok();
+    assert_eq!(read("README.md").as_deref(), Some("hello, moved\n"));
+    assert!(
+        !w.tgt_repo.join(".claude/worktrees").exists(),
+        "no new worktree"
+    );
+    // An abort before the start puts it back as it was found.
+    let id = w.move_id();
+    abort(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(read("README.md").as_deref(), Some("hello\n"));
+    assert_eq!(git(&w.tgt_repo, &["status", "--porcelain"]), "");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_dirty_main_checkout_on_the_target_is_left_alone() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    write(&w.tgt_repo.join("README.md"), "someone's edit\n");
+    let rec = w.prepared().await;
+    assert!(!rec.adopted);
+    assert!(rec.home.is_none());
+    let wt = rec.workdir.unwrap();
+    assert!(
+        wt.starts_with(w.tgt_repo.join(".claude/worktrees")),
+        "{}",
+        wt.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
+        "someone's edit\n"
     );
     lock::clear_moving(&w.sid);
 }
