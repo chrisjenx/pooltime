@@ -25,6 +25,7 @@ pub mod ship;
 pub mod source;
 pub mod target;
 pub mod transfer;
+pub mod verify;
 
 #[cfg(test)]
 mod driver_tests;
@@ -245,6 +246,11 @@ pub struct Timing {
     pub verify: Duration,
     /// How often they are looked for.
     pub verify_poll: Duration,
+    /// How many times the source's cleanup is tried before the old copy is kept for the owner
+    /// to remove by hand.
+    pub cleanup_tries: u32,
+    /// The wait before the cleanup's second try; doubled before each later one.
+    pub cleanup_backoff: Duration,
 }
 
 impl Default for Timing {
@@ -254,6 +260,9 @@ impl Default for Timing {
             poll: Duration::from_secs(5),
             verify: Duration::from_secs(90),
             verify_poll: Duration::from_secs(3),
+            // Three tries over about a minute (20 s, then 40 s).
+            cleanup_tries: 3,
+            cleanup_backoff: Duration::from_secs(20),
         }
     }
 }
@@ -529,7 +538,7 @@ pub fn abort_because(ctx: &Arc<MoveCtx>, id: &str, reason: Option<&str>) -> Resu
     }
 }
 
-/// `git -C dir args…`'s trimmed stdout, or an error with git's first line.
+/// `git -C dir args…`'s trimmed stdout, or an error with git's first meaningful line.
 pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
     let out = crate::fleet::git::command()
         .arg("-C")
@@ -539,14 +548,93 @@ pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("running git (is git installed?)")?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!(
             "git {} failed: {}",
             args.first().copied().unwrap_or(""),
-            err.lines().next().unwrap_or("").trim()
+            said(
+                &String::from_utf8_lossy(&out.stderr),
+                &String::from_utf8_lossy(&out.stdout)
+            )
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The longest line of a command's output a failure says.
+const SAID_MAX: usize = 200;
+
+/// What a failed command said, for a failure note: the first meaningful line of its `stderr`
+/// (else its `stdout`), trimmed, git's `error: ` / `fatal: ` dropped and its `hint:` lines
+/// skipped, at most [`SAID_MAX`] characters; `(no output)` when it said nothing.
+pub(crate) fn said(stderr: &str, stdout: &str) -> String {
+    let line = [stderr, stdout]
+        .into_iter()
+        .flat_map(str::lines)
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("hint:"))
+        .map(|l| {
+            l.strip_prefix("error: ")
+                .or_else(|| l.strip_prefix("fatal: "))
+                .unwrap_or(l)
+        });
+    match line {
+        Some(l) => bounded(l, SAID_MAX),
+        None => "(no output)".into(),
+    }
+}
+
+/// `s`, at most `max` characters (a cut one ends with `…`).
+fn bounded(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// The longest failure text a move's record carries to the server.
+pub const NOTE_MAX: usize = 300;
+
+/// A failure text for the move's record, which the server and the owner's views see: on one
+/// line, at most [`NOTE_MAX`] characters, naming no path (this user's home folder and every
+/// absolute path said `<path>`). The session's own note and this agent's log keep the whole
+/// text.
+pub fn server_note(text: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    server_note_in(text, home.trim_end_matches('/'))
+}
+
+fn server_note_in(text: &str, home: &str) -> String {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words: Vec<String> = one
+        .split(' ')
+        .map(|w| {
+            // A path in quotes, backticks or brackets is still a path.
+            let bare = w.trim_start_matches(['"', '\'', '`', '(', '[', '<']);
+            let home_path = home.len() > 1 && bare.starts_with(home);
+            if bare.starts_with('/') || bare.starts_with("~/") || bare == "~" || home_path {
+                let lead = &w[..w.len() - bare.len()];
+                let tail: String = bare
+                    .chars()
+                    .rev()
+                    .take_while(|c| {
+                        matches!(
+                            c,
+                            '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | ':' | '.'
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("{lead}<path>{tail}")
+            } else {
+                w.to_owned()
+            }
+        })
+        .collect();
+    bounded(&words.join(" "), NOTE_MAX)
 }
 
 /// The unfinished source move of `session_id`, while there is one (and the session did not

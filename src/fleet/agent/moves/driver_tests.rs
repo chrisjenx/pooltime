@@ -327,6 +327,8 @@ fn timing(wind_down: Duration) -> Timing {
         poll: Duration::from_millis(50),
         verify: Duration::from_millis(300),
         verify_poll: Duration::from_millis(50),
+        cleanup_tries: 3,
+        cleanup_backoff: Duration::from_millis(20),
     }
 }
 
@@ -880,6 +882,37 @@ async fn redelivered_unpack_does_not_redo_steps() {
         .join(".claude/worktrees")
         .join(format!("moved-{}-2", w.job))
         .exists());
+    lock::clear_moving(&w.sid);
+}
+
+/// A checkout that comes out different from what the source captured (here: the target's git
+/// rewrites a file as it hashes it) fails the move before the session starts, with the
+/// difference counted (no path) and nothing left on the target.
+#[tokio::test]
+async fn a_checkout_that_does_not_match_fails_before_the_switch() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    git(&w.tgt_repo, &["config", "filter.shout.clean", "tr a-z A-Z"]);
+    write(
+        &w.tgt_repo.join(".git/info/attributes"),
+        "new.txt filter=shout\n",
+    );
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.unwrap())).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let error = rec.error.unwrap();
+    assert_eq!(
+        error,
+        "unpacking failed on mini-1: the checkout here does not match the session's (1 file \
+         differs from the session's); the session stays where it was"
+    );
+    // Undone: no worktree, no branch, no conversation, nothing started.
+    assert!(!w.tgt_repo.join(".claude/worktrees/feat").exists());
+    assert_eq!(git(&w.tgt_repo, &["branch", "--list", "worktree-feat"]), "");
+    assert!(rec.installed.is_empty());
+    assert!(w.tgt.calls().is_empty(), "{:?}", w.tgt.calls());
+    assert!(!rec.started_job);
     lock::clear_moving(&w.sid);
 }
 

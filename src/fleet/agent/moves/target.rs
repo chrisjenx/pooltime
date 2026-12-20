@@ -374,7 +374,32 @@ async fn unpack_steps(
             .and_then(|h| h.picked_at.map(|at| (h.carried, at)))
     });
     let (src, to) = (dir.join("ignored"), wt.clone());
-    tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref())).await??;
+    let sent =
+        tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref())).await??;
+    // Before anything else is written there, and before the session can start here: the
+    // checkout must hold exactly what the source captured.
+    let expected = match &rec.home_applied {
+        Some(a) => a.to.clone(),
+        None => code.wip.clone().unwrap_or_else(|| code.head.clone()),
+    };
+    rec.detail = Some("checking the checkout against the session's".into());
+    ctx.save(rec)?;
+    // The schedules files the move writes below (an earlier try may have written them).
+    let own: Vec<PathBuf> = if manifest.durable_crons.is_empty() {
+        Vec::new()
+    } else {
+        let sched = Path::new(".claude").join("scheduled_tasks.json");
+        vec![code.rel_cwd.join(&sched), sched]
+    };
+    let w = wt.clone();
+    let found =
+        tokio::task::spawn_blocking(move || super::verify::check(&w, &expected, &sent, &own))
+            .await??;
+    if !found.is_empty() {
+        tracing::warn!(move_id = %id, differs = %found.detail(), "the moved checkout does not match the session's");
+        return Err(super::verify::Mismatched(found).into());
+    }
+    rec.detail = None;
     let new_cwd = folder_in(&wt, &code.rel_cwd);
     std::fs::create_dir_all(&new_cwd).context("making the session's folder")?;
     let (cfg, s, nc, d) = (prof.dir.clone(), sid.clone(), new_cwd.clone(), dir.clone());
@@ -795,12 +820,13 @@ fn branches(repo: &Path) -> BTreeSet<String> {
 
 /// Put the carried ignored files (unpacked under `src`) in the worktree `wt` at their paths
 /// with the mode they were unpacked with, leaving any file already there alone, except one of
-/// `replace`'s files (relative paths) not modified after its time.
+/// `replace`'s files (relative paths) not modified after its time. Every file sent, with its
+/// size, for the verify.
 fn copy_ignored(
     src: &Path,
     wt: &Path,
     replace: Option<&(Vec<PathBuf>, std::time::SystemTime)>,
-) -> Result<()> {
+) -> Result<Vec<super::verify::Sent>> {
     fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
             return;
@@ -817,23 +843,32 @@ fn copy_ignored(
     }
     let mut files = Vec::new();
     walk(src, Path::new(""), &mut files);
+    let mut sent = Vec::new();
     for rel in files {
         if !clean_rel(&rel) || rel.components().any(|c| c.as_os_str() == ".git") {
             bail!("an ignored file has a bad path");
         }
+        let from = src.join(&rel);
+        let size = std::fs::metadata(&from)
+            .context("reading an unpacked file")?
+            .len();
         let to = wt.join(&rel);
         if let Ok(meta) = std::fs::symlink_metadata(&to) {
             let unchanged_since_left = replace.is_some_and(|(files, at)| {
                 meta.is_file() && files.contains(&rel) && meta.modified().is_ok_and(|m| m <= *at)
             });
             if !unchanged_since_left {
+                sent.push(super::verify::Sent {
+                    rel,
+                    size,
+                    kept_theirs: true,
+                });
                 continue;
             }
         }
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).context("making an ignored file's folder")?;
         }
-        let from = src.join(&rel);
         let bytes = std::fs::read(&from).context("reading an unpacked file")?;
         let mode = {
             use std::os::unix::fs::PermissionsExt;
@@ -841,8 +876,13 @@ fn copy_ignored(
         };
         crate::fsutil::atomic_write(&to, &bytes, super::pack::carried_mode(mode))
             .context("writing an ignored file")?;
+        sent.push(super::verify::Sent {
+            rel,
+            size,
+            kept_theirs: false,
+        });
     }
-    Ok(())
+    Ok(sent)
 }
 
 /// Remove the worktree `wt` of `repo` (by git, else its folder and git's note of it).

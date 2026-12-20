@@ -93,7 +93,8 @@ impl ClaudeCli {
     ) -> Result<String> {
         let out = self.run_capture(args, cwd, timeout).await?;
         if !out.status.success() {
-            let first = out.stderr.lines().next().unwrap_or("").trim();
+            // Its complaint may be on stdout (`kept <id> — …`): the first line said, either way.
+            let first = crate::fleet::agent::moves::said(&out.stderr, &out.stdout);
             bail!(
                 "claude {} failed ({}): {first}",
                 shown_args(args),
