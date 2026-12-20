@@ -3124,9 +3124,10 @@ also start new fleet sessions with the `fleet_start` tool, and stop or remove th
   name is unique in the profile here. It is called `<name> (<machine>)`, for example
   `refactor helper (mini-a)`, when a local session or another stand-in has the same name (in any
   case). A session without a name shows the first 8 characters of its session id with the
-  machine, for example `0a1b2c3d (mini-a)`. Once a stand-in shows its machine it keeps it while
-  it runs, so a name a session uses doesn't change under it; a clash that comes later renames
-  the stand-in in place. The machine is always in the stand-in's peer entry (`pooltimePeer`) and
+  machine, for example `0a1b2c3d (mini-a)`, until it gets a name. Once a stand-in shows its
+  machine because of a clash it keeps it while it runs, so a name a session uses doesn't change
+  under it; a clash that comes later renames the stand-in in place. When a session moves to
+  another machine, its old stand-in goes at once, so the new one doesn't clash with it. The machine is always in the stand-in's peer entry (`pooltimePeer`) and
   in every failure notice. Its folder is the remote session's folder, as the remote machine
   reports it (it need not exist here).
 - **Same profile only.** A stand-in lives only in the same Claude Code profile as the session it
@@ -3169,11 +3170,15 @@ online machine does (in the last 30 seconds), serves the profile, takes inbound 
 isn't the sender's machine, the server delivers the message there instead. This covers a session
 that just moved, before the sender's stand-in follows it.
 
-**Retries.** When the server answers that it hasn't seen the target, or it can't be reached or
-fails (HTTP 500, 502 or 503), the sender's agent tries again after 5 seconds and again 15 seconds
-after that. The target's machine drops a message id it already delivered in the last 10 minutes,
-so a retry never delivers twice. A timeout is never retried. An unknown sender gets one retry,
-3 seconds after the agent sends a fresh report.
+**Retries.** Only failures that may pass are retried: the server can't be reached or answers
+500 or 503 (or a proxy's 502), or the target session isn't running (the server hasn't seen it,
+or its machine waited 20 seconds for it). The sender's agent then tries again after 5 seconds and
+again 15 seconds after that. The target's machine drops a message id it already delivered in the
+last 10 minutes. A refusal the target's machine answers (unknown format, profile not served, no
+stand-in for the sender) is answered 422 and never retried. When the target machine's stand-in
+took the line but didn't confirm it, the line may have been written: the machine remembers the
+message id as delivered, the server answers 504, and like any timeout it is never retried. An
+unknown sender gets one retry, 3 seconds after the agent sends a fresh report.
 
 A machine may send 30 messages in a burst, then 2 a second (429 with `Retry-After`). The server
 waits up to 75 seconds for the target machine's answer; a timeout says the message may still
@@ -3182,7 +3187,9 @@ arrive, so don't resend.
 **Notices.** A message that isn't delivered in the end always gets the sender a short automatic
 notice, from the stand-in it wrote to. It names the target session and its machine and says why.
 When that stand-in is gone (it stopped while the message was in flight), another stand-in in the
-profile writes the notice; a line that reaches the agent after its stand-in stopped gets one too.
+profile writes the notice, one of the target's machine if there is one; the notice then says it
+comes from pooltime and that a reply would go to that stand-in's session. A line that reaches
+the agent after its stand-in stopped gets a notice too.
 There is at most one notice per sending session, target and kind of failure every 30 seconds;
 the next one says how many failures in between went without a notice. A notice that couldn't be
 written doesn't count. A notice that the target isn't running says to list agents again before

@@ -496,6 +496,36 @@ pub fn route_send(
     Ok(to.clone())
 }
 
+/// How the send route answers a target machine's delivery error (already [`scrub`]bed): the
+/// status and the text for the sending session. The agent retries only the transient answers
+/// (404 here), never a 504 (it may have been written: a retry could deliver twice) and never a
+/// refusal (422: the same message fails the same way again).
+pub fn deliver_failure(error: &str) -> (u16, String) {
+    let e = error.trim();
+    if e.contains("session is not running") {
+        return (404, SendRefusal::UnknownTarget.to_string());
+    }
+    // "delivery unconfirmed", or an older agent's "the stand-in did not answer" or "the
+    // stand-in exited" after it had the line.
+    if e.contains("delivery unconfirmed")
+        || e.contains("stand-in did not answer")
+        || e.contains("stand-in exited")
+    {
+        return (
+            504,
+            "the target machine could not confirm the delivery; the message may still arrive"
+                .into(),
+        );
+    }
+    if e.is_empty() {
+        return (
+            422,
+            "the target machine could not deliver the message".into(),
+        );
+    }
+    (422, e.to_owned())
+}
+
 /// The sending session's name as `caller` reports it, else the first 8 chars of its id.
 pub fn sender_name(reg: &Registry, caller: &str, req: &SendBody) -> String {
     reg.report_of(caller)
@@ -1142,6 +1172,32 @@ mod tests {
             t3,
         );
         assert_eq!(route(&reg, &b, t3), Err(SendRefusal::UnknownTarget));
+    }
+
+    #[test]
+    fn delivery_errors_answer_retry_only_when_transient() {
+        assert_eq!(
+            deliver_failure("session is not running"),
+            (404, SendRefusal::UnknownTarget.to_string())
+        );
+        for ambiguous in [
+            "delivery unconfirmed: the stand-in did not answer; it may still arrive",
+            "delivery failed: the stand-in did not answer",
+            "delivery failed: the stand-in exited",
+        ] {
+            assert_eq!(deliver_failure(ambiguous).0, 504, "{ambiguous}");
+        }
+        for refusal in [
+            "refused: hop 2 (only direct messages are delivered)",
+            "refused: that profile is not served with peers on here",
+            "refused: unknown format",
+            "no stand-in for the sender (too many stand-ins)",
+            "no stand-in for the sender (that session id is a local session)",
+            "delivery failed: connect <path> refused",
+        ] {
+            assert_eq!(deliver_failure(refusal), (422, refusal.to_owned()));
+        }
+        assert_eq!(deliver_failure(" ").0, 422);
     }
 
     #[test]

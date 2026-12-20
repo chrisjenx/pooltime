@@ -16,7 +16,7 @@ use super::*;
 use crate::fleet::peers::{entry, standin};
 use crate::fleet::proto::{capability, MachineReport, ProfileInfo};
 use crate::fleet::server::peers::{
-    rev_of, route_send, scrub, sender_name, snapshot_for, SendBody, SendRefusal,
+    deliver_failure, rev_of, route_send, scrub, sender_name, snapshot_for, SendBody, SendRefusal,
 };
 use crate::fleet::server::registry::Registry as ServerRegistry;
 
@@ -233,8 +233,12 @@ impl Server {
                     .push((to_machine, req.to_session, msg_id));
                 Ok(())
             }
-            // The route answers 502, which the relay reads as unreachable.
-            Err(e) => Err(RelayError::Unreachable(scrub(&format!("{e:#}")))),
+            // Answered as the route does, read as the relay does.
+            Err(e) => Err(match deliver_failure(&scrub(&format!("{e:#}"))) {
+                (404, _) => RelayError::UnknownTarget,
+                (504, _) => RelayError::Timeout,
+                (_, why) => RelayError::Refused(why),
+            }),
         }
     }
 

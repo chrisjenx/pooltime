@@ -256,9 +256,11 @@ struct Child {
     sessions_dir: PathBuf,
     tx: mpsc::Sender<ToChild>,
     remote: RemotePeer,
-    /// Whether its shown name ends in ` (<machine>)`. Once set it stays set for the child's
-    /// life (a name that changes back and forth would confuse the sessions addressing it).
+    /// Whether its shown name ends in ` (<machine>)`: its session has no name, or [`collided`].
     suffix: bool,
+    /// Its name clashed with another session's here at some point. Stays set for the child's
+    /// life (a name that changes back and forth would confuse the sessions addressing it).
+    collided: bool,
     /// When the snapshot first lacked this session (reset when it's back).
     missing_since: Option<Instant>,
     /// When it said `ready` (real time).
@@ -319,14 +321,17 @@ fn name_key(name: &str) -> Option<String> {
     (!n.is_empty()).then(|| n.to_lowercase())
 }
 
-/// Whether a stand-in for `e` shows its machine: it has no name, or its name is also a live
-/// local session's (`local`) or is shown by more than one stand-in in the profile (`shown`
-/// counts them, `e` included).
-fn needs_suffix(e: &PeerEntry, local: &HashSet<String>, shown: &HashMap<String, usize>) -> bool {
-    match name_key(&e.name) {
-        None => true,
-        Some(n) => local.contains(&n) || shown.get(&n).copied().unwrap_or(0) > 1,
-    }
+/// Whether `e`'s name clashes: it is also a live local session's (`local`) or is shown by
+/// more than one stand-in in the profile (`shown` counts them, `e` included). A nameless
+/// session never clashes (it shows its machine anyway).
+fn collides(e: &PeerEntry, local: &HashSet<String>, shown: &HashMap<String, usize>) -> bool {
+    name_key(&e.name).is_some_and(|n| local.contains(&n) || shown.get(&n).copied().unwrap_or(0) > 1)
+}
+
+/// Whether a stand-in for `e` shows its machine: its session has no name, or its name clashed
+/// (now or, `collided`, earlier in the stand-in's life).
+fn shows_machine(e: &PeerEntry, collided: bool) -> bool {
+    collided || name_key(&e.name).is_none()
 }
 
 /// (profile, to_session, msg_id) of a delivered message.
@@ -459,7 +464,8 @@ struct SpawnWork {
     sock_dir: PathBuf,
     peer: RemotePeer,
     template: EntryTemplate,
-    suffix: bool,
+    /// Its name clashes ([`collides`]).
+    collided: bool,
 }
 
 struct Shared {
@@ -1044,6 +1050,12 @@ impl PeerManager {
             wanted.truncate(MAX_PER_PROFILE);
             let by_key: HashMap<StandInKey, &RemotePeer> =
                 wanted.iter().map(|p| (key_of(p), *p)).collect();
+            // A stand-in whose session is now wanted under another key (it moved machines) goes
+            // at once: one session, one entry, and no clash with its own successor's name.
+            let wanted_ids: HashSet<&str> =
+                wanted.iter().map(|p| p.entry.session_id.as_str()).collect();
+            let moved =
+                |k: &StandInKey| !by_key.contains_key(k) && wanted_ids.contains(k.2.as_str());
             // Names this profile's sessions will see: live local sessions', and the stand-ins'
             // (the wanted ones and any still in their removal grace).
             let local_names: HashSet<String> =
@@ -1052,6 +1064,7 @@ impl PeerManager {
             let lingering = reg.children.iter().filter(|(k, _)| {
                 k.0 == profile.id
                     && !by_key.contains_key(*k)
+                    && !moved(k)
                     && !local.contains(k.2.as_str())
                     && !held_off.contains(&k.2)
             });
@@ -1062,7 +1075,7 @@ impl PeerManager {
             for n in names.filter_map(|n| name_key(n)) {
                 *shown.entry(n).or_default() += 1;
             }
-            let suffixed = |e: &PeerEntry| needs_suffix(e, &local_names, &shown);
+            let clashes = |e: &PeerEntry| collides(e, &local_names, &shown);
 
             let existing: Vec<StandInKey> = reg
                 .children
@@ -1075,11 +1088,12 @@ impl PeerManager {
                     let Some(child) = reg.children.get_mut(&key) else {
                         continue;
                     };
-                    if local.contains(key.2.as_str()) || held_off.contains(&key.2) {
+                    if local.contains(key.2.as_str()) || held_off.contains(&key.2) || moved(&key) {
                         true
                     } else if let Some(p) = by_key.get(&key) {
                         child.missing_since = None;
-                        let suffix = child.suffix || suffixed(&p.entry);
+                        let collided = child.collided || clashes(&p.entry);
+                        let suffix = shows_machine(&p.entry, collided);
                         let (was, now) = (&child.remote.entry, &p.entry);
                         if was.name != now.name
                             || was.status != now.status
@@ -1094,6 +1108,7 @@ impl PeerManager {
                                 Ok(()) => {
                                     child.remote = (*p).clone();
                                     child.suffix = suffix;
+                                    child.collided = collided;
                                 }
                                 Err(e) => tracing::warn!(
                                     "peer manager: could not update stand-in {}: {e}",
@@ -1144,7 +1159,7 @@ impl PeerManager {
                     sock_dir: dir,
                     peer: (*p).clone(),
                     template: template.clone(),
-                    suffix: suffixed(&p.entry),
+                    collided: clashes(&p.entry),
                 });
                 count += 1;
             }
@@ -1172,7 +1187,7 @@ impl PeerManager {
             machine: p.machine.clone(),
             remote: p.entry.clone(),
             template: w.template.clone(),
-            suffix: w.suffix,
+            suffix: shows_machine(&p.entry, w.collided),
         };
         let ChildHandle {
             pid,
@@ -1236,7 +1251,8 @@ impl PeerManager {
             sessions_dir: profile.sessions_dir.clone(),
             tx,
             remote: p.clone(),
-            suffix: w.suffix,
+            suffix: shows_machine(&p.entry, w.collided),
+            collided: w.collided,
             missing_since: None,
             started: Instant::now(),
             exited,
@@ -1515,15 +1531,33 @@ fn failure_reason(e: &RelayError) -> String {
              or moved to another machine); list agents again before resending"
             .into(),
         RelayError::Timeout => {
-            "not confirmed within 75 s; it may still arrive, don't resend".into()
+            "its delivery was not confirmed; it may still arrive, don't resend".into()
         }
         RelayError::Unreachable(why) => {
             let why = why.trim().trim_end_matches('.');
             if why.is_empty() {
                 "the fleet server could not be reached".into()
             } else {
-                format!("the fleet server or the target machine failed ({why})")
+                format!("the fleet server could not be reached or failed ({why})")
             }
+        }
+    }
+}
+
+/// Why a stand-in's `deliver` didn't succeed.
+#[derive(Debug)]
+enum DeliverError {
+    /// The line was not written (the stand-in said so, or never got it).
+    NotWritten(String),
+    /// The stand-in got the line but no answer came: it may have been written.
+    Unconfirmed(&'static str),
+}
+
+impl std::fmt::Display for DeliverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeliverError::NotWritten(e) => f.write_str(e),
+            DeliverError::Unconfirmed(e) => f.write_str(e),
         }
     }
 }
@@ -1554,6 +1588,20 @@ impl From<&RelayError> for Failure {
             reason: failure_reason(e),
         }
     }
+}
+
+/// A notice written by another session's stand-in (the target's is gone): says so, and where
+/// a reply would go.
+fn fallback_notice_text(notice: &str, through: &str) -> String {
+    let body = notice
+        .strip_prefix("[pooltime] ")
+        .unwrap_or(notice)
+        .trim_end_matches(" This is an automatic notice, don't reply.");
+    format!(
+        "[pooltime] This automatic notice is from pooltime, not from {through}: {body} It comes \
+         through {through}'s stand-in because the target's is gone, so a reply would go to \
+         {through}; don't reply."
+    )
 }
 
 /// The failure notice's text.
@@ -1592,14 +1640,14 @@ impl PeerManager {
         self.report_wanted.clone()
     }
 
-    /// Any live stand-in of `profile` (the first by key): what writes a notice for a target
-    /// whose own stand-in is gone.
-    async fn any_child_ref(&self, profile: &str) -> Option<ChildRef> {
+    /// Any live stand-in of `profile`, one of a session on `machine` first (then the first by
+    /// key): what writes a notice for a target whose own stand-in is gone.
+    async fn any_child_ref(&self, profile: &str, machine: &str) -> Option<ChildRef> {
         let reg = self.shared.registry.lock().await;
         reg.children
             .iter()
             .filter(|(k, c)| k.0 == profile && !c.exited.load(Ordering::SeqCst))
-            .min_by(|a, b| a.0.cmp(b.0))
+            .min_by_key(|(k, _)| (k.1 != machine, (*k).clone()))
             .map(|(_, c)| c.handle())
     }
 
@@ -1770,9 +1818,9 @@ impl PeerManager {
             (n.at.replace(now), n.suppressed)
         };
         // Looked up again: it may have been replaced or stopped while the relay ran.
-        let standin = match self.child_ref(key).await {
-            Some(c) => Some(c),
-            None => self.any_child_ref(&key.0).await,
+        let (standin, fallback) = match self.child_ref(key).await {
+            Some(c) => (Some(c), false),
+            None => (self.any_child_ref(&key.0, &key.1).await, true),
         };
         let written = match &standin {
             None => {
@@ -1783,7 +1831,10 @@ impl PeerManager {
                 false
             }
             Some(standin) => {
-                let text = notice_text(target, &failure.reason, suppressed);
+                let mut text = notice_text(target, &failure.reason, suppressed);
+                if fallback {
+                    text = fallback_notice_text(&text, &standin.name);
+                }
                 let notice = line::notice(
                     &standin.socket,
                     &standin.name,
@@ -1817,7 +1868,7 @@ impl PeerManager {
         standin: &ChildRef,
         socket: &Path,
         line: String,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeliverError> {
         let id = self.next_deliver_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         let forget = || {
@@ -1834,7 +1885,7 @@ impl PeerManager {
             .insert(id, tx);
         if standin.exited.load(Ordering::SeqCst) {
             forget();
-            return Err("the stand-in exited".into());
+            return Err(DeliverError::NotWritten("the stand-in exited".into()));
         }
         let msg = ToChild::Deliver {
             id,
@@ -1846,8 +1897,11 @@ impl PeerManager {
                 .tx
                 .send(msg)
                 .await
-                .map_err(|_| "the stand-in exited".to_string())?;
-            rx.await.map_err(|_| "the stand-in exited".to_string())?
+                .map_err(|_| DeliverError::NotWritten("the stand-in exited".into()))?;
+            // Past here the stand-in has the line: it may have written it.
+            rx.await
+                .map_err(|_| DeliverError::Unconfirmed("the stand-in exited"))?
+                .map_err(DeliverError::NotWritten)
         };
         match tokio::time::timeout(DELIVER_WAIT, work).await {
             Ok(r) => {
@@ -1858,7 +1912,7 @@ impl PeerManager {
             }
             Err(_) => {
                 forget();
-                Err("the stand-in did not answer".into())
+                Err(DeliverError::Unconfirmed("the stand-in did not answer"))
             }
         }
     }
@@ -1936,9 +1990,18 @@ impl PeerManager {
             tracing::warn!("peer manager: refused a peer message: unknown format: {e:#}");
             anyhow::anyhow!("refused: unknown format")
         })?;
-        self.deliver_via(&standin, &target, rewritten)
-            .await
-            .map_err(|e| anyhow::anyhow!("delivery failed: {e}"))?;
+        match self.deliver_via(&standin, &target, rewritten).await {
+            Ok(()) => {}
+            Err(DeliverError::NotWritten(e)) => bail!("delivery failed: {e}"),
+            Err(DeliverError::Unconfirmed(e)) => {
+                // It may have been written: a resend of this msg_id must not write it again.
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(seen, Instant::now());
+                bail!("delivery unconfirmed: {e}; it may still arrive");
+            }
+        }
         self.seen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2018,20 +2081,28 @@ impl PeerManager {
                 .map_err(|e| anyhow::anyhow!("{NONE}: {e:#}"))?;
             let local_names: HashSet<String> =
                 live.iter().filter_map(|l| name_key(&l.name)).collect();
+            // The server sends a nameless session's first 8 id chars as its name: nameless here,
+            // as the snapshot will list it.
+            let short: String = cmd.from_session.chars().take(8).collect();
+            let from_name = if cmd.from_name.trim() == short {
+                String::new()
+            } else {
+                cmd.from_name.clone()
+            };
             let mut shown: HashMap<String, usize> = HashMap::new();
             let names = reg
                 .children
                 .iter()
                 .filter(|(k, _)| k.0 == profile.id)
                 .map(|(_, c)| c.remote.entry.name.as_str())
-                .chain([cmd.from_name.as_str()]);
+                .chain([from_name.as_str()]);
             for n in names.filter_map(name_key) {
                 *shown.entry(n).or_default() += 1;
             }
             let entry = PeerEntry {
                 profile: cmd.profile.clone(),
                 session_id: cmd.from_session.clone(),
-                name: cmd.from_name.clone(),
+                name: from_name,
                 status: "idle".into(),
                 ..PeerEntry::default()
             };
@@ -2039,7 +2110,7 @@ impl PeerManager {
                 key: key.clone(),
                 profile: profile.clone(),
                 sock_dir,
-                suffix: needs_suffix(&entry, &local_names, &shown),
+                collided: collides(&entry, &local_names, &shown),
                 peer: RemotePeer {
                     machine: cmd.from_machine.clone(),
                     entry,
@@ -2138,6 +2209,8 @@ mod tests {
         dies: Vec<String>,
         /// Session ids whose spawn takes a while.
         slow: Vec<String>,
+        /// Emulated children take `deliver`s (and record them) without answering.
+        mute: Arc<AtomicBool>,
         sock_dirs: StdMutex<Vec<PathBuf>>,
         /// What emulated children were asked to deliver: (socket, line).
         delivered: Arc<StdMutex<Vec<(PathBuf, String)>>>,
@@ -2156,6 +2229,7 @@ mod tests {
                 kills: StdMutex::new(Vec::new()),
                 dies: Vec::new(),
                 slow: Vec::new(),
+                mute: Arc::default(),
                 sock_dirs: StdMutex::new(Vec::new()),
                 delivered: Arc::new(StdMutex::new(Vec::new())),
                 evs: StdMutex::new(Vec::new()),
@@ -2239,6 +2313,7 @@ mod tests {
                     let socket = stand.socket.clone();
                     self.evs.lock().unwrap().push((pid, ev_tx.downgrade()));
                     let delivered = self.delivered.clone();
+                    let mute = self.mute.clone();
                     tokio::spawn(async move {
                         loop {
                             tokio::select! {
@@ -2251,6 +2326,9 @@ mod tests {
                                     }
                                     Some(ToChild::Deliver { id, socket, line }) => {
                                         delivered.lock().unwrap().push((socket, line));
+                                        if mute.load(Ordering::SeqCst) {
+                                            continue;
+                                        }
                                         let _ = ev_tx
                                             .send(FromChild::Delivered { id, ok: true, error: None })
                                             .await;
@@ -2641,6 +2719,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(c.target, "api on mini-1");
+
+        // Only a clash sticks: a nameless session that gets a unique name drops the machine.
+        peers[4] = named("mini-2", "dddd2222-x", "docs");
+        m.apply("r3", &peers, Instant::now()).await.unwrap();
+        eventually("the named session", || {
+            names().get("dddd2222-x").map(String::as_str) == Some("docs")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_moves_machines_keeps_its_plain_name() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        let mut p = peer("default", "mini-1", "aaaa1111", 1);
+        p.entry.name = "api".into();
+        m.apply("r1", std::slice::from_ref(&p), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(entries(&dir)[0]["name"], "api");
+        // It moves to mini-2: the old stand-in goes at once (no grace), and the new one
+        // doesn't clash with it.
+        p.machine = "mini-2".into();
+        m.apply("r2", std::slice::from_ref(&p), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            m.standins().await,
+            vec![key("default", "mini-2", "aaaa1111")]
+        );
+        eventually("one entry for the session", || entries(&dir).len() == 1).await;
+        let e = &entries(&dir)[0];
+        assert_eq!(e["name"], "api");
+        assert_eq!(e["pooltimePeer"]["machine"], "mini-2");
     }
 
     #[tokio::test]
@@ -3491,8 +3605,8 @@ mod tests {
         let notice = crate::fleet::peers::line::parse(&last).unwrap();
         assert_eq!(notice.from_mode.as_deref(), Some("bypass"));
         assert!(content_of(&last).contains(
-            "message to task bbbb2222 on mini-2 not delivered: not confirmed within 75 s; it may \
-             still arrive, don't resend. This is an automatic notice, don't reply."
+            "message to task bbbb2222 on mini-2 not delivered: its delivery was not confirmed; it \
+             may still arrive, don't resend. This is an automatic notice, don't reply."
         ));
     }
 
@@ -3543,7 +3657,8 @@ mod tests {
             "r1",
             &[
                 peer("default", "mini-1", "aaaa1111", 2),
-                peer("default", "mini-2", "bbbb2222", 1),
+                peer("default", "mini-0", "0000aaaa", 1),
+                peer("default", "mini-1", "cccc1111", 1),
             ],
             Instant::now(),
         )
@@ -3564,18 +3679,28 @@ mod tests {
         let got = fake.delivered.lock().unwrap().clone();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, sender);
-        // Written by the profile's other stand-in, naming the target and its machine.
+        // Written by another stand-in, one of the target's machine first, saying plainly who
+        // it comes from and where a reply would go.
         let notice = crate::fleet::peers::line::parse(&got[0].1).unwrap();
         assert_eq!(
             notice.from,
-            format!("uds:{}", standin_sock(&dir, "bbbb2222").display())
+            format!("uds:{}", standin_sock(&dir, "cccc1111").display())
         );
         let c = content_of(&got[0].1);
         assert!(
-            c.contains("[pooltime] message to task aaaa1111 on mini-1 not delivered: that session is gone from here"),
+            c.contains(
+                "[pooltime] This automatic notice is from pooltime, not from task cccc1111: \
+                 message to task aaaa1111 on mini-1 not delivered: that session is gone from here"
+            ),
             "{c}"
         );
-        assert!(c.contains("don't reply"), "{c}");
+        assert!(
+            c.contains(
+                "It comes through task cccc1111's stand-in because the target's is gone, so a \
+                 reply would go to task cccc1111; don't reply."
+            ),
+            "{c}"
+        );
 
         // Unknown to the snapshot too: its short id and machine.
         let out = m
@@ -3584,6 +3709,12 @@ mod tests {
         assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
         let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
         assert!(content_of(&last).contains("message to zzzz9999 on mini-9 not delivered"));
+        // No stand-in of mini-9: the first by key.
+        let notice = crate::fleet::peers::line::parse(&last).unwrap();
+        assert_eq!(
+            notice.from,
+            format!("uds:{}", standin_sock(&dir, "0000aaaa").display())
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3936,6 +4067,68 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_nameless_sender_standin_shows_its_machine_from_the_start() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "target-1");
+        // As the server sends a nameless sender: its first 8 id chars as its name.
+        let mut nameless = args(
+            "target-1",
+            "mini-2",
+            "fedcba9876",
+            &peer_line(Path::new(REMOTE_SOCK), "m9", "hi", None),
+        );
+        nameless.from_name = "fedcba98".into();
+        m.deliver(&nameless).await.unwrap();
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            content_of(&last).contains("from-name=\"fedcba98 (mini-2)\""),
+            "nameless from the start, not renamed later: {}",
+            content_of(&last)
+        );
+        let e = entries(&dir)
+            .into_iter()
+            .find(|e| e["sessionId"] == "fedcba9876")
+            .unwrap();
+        assert_eq!(e["name"], "fedcba98 (mini-2)");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_delivery_is_never_written_twice() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "target-1");
+        let line = peer_line(Path::new(REMOTE_SOCK), "m1", "hi", None);
+        let a = args("target-1", "mini-1", "sender-1", &line);
+        // The stand-in takes the line but never answers: it may have written it.
+        fake.mute.store(true, Ordering::SeqCst);
+        let err = m.deliver(&a).await.unwrap_err().to_string();
+        assert!(err.starts_with("delivery unconfirmed"), "{err}");
+        assert_eq!(
+            crate::fleet::server::peers::deliver_failure(&err).0,
+            504,
+            "the server answers it as a timeout, which is never retried"
+        );
+        // A resend of that msg_id (an older agent's retry) is not written again.
+        fake.mute.store(false, Ordering::SeqCst);
+        m.deliver(&a).await.unwrap();
+        assert_eq!(fake.delivered.lock().unwrap().len(), 1);
+        // Another message goes through as usual.
+        let b = args(
+            "target-1",
+            "mini-1",
+            "sender-1",
+            &peer_line(Path::new(REMOTE_SOCK), "m2", "hi", None),
+        );
+        m.deliver(&b).await.unwrap();
+        assert_eq!(fake.delivered.lock().unwrap().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
