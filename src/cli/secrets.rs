@@ -9,7 +9,7 @@ use clap::{Args, Subcommand};
 
 use crate::fleet::agent::doctor::{Check, Mark};
 use crate::secrets::store::{creds_path, NEEDS_MACOS};
-use crate::secrets::{bw, BwSource, CredStore, Creds, FileStore, Secret, SecretSource};
+use crate::secrets::{bw, guard, BwSource, CredStore, Creds, FileStore, Secret, SecretSource};
 
 /// Where the login is kept, as the docs and messages name it.
 const CREDS_FILE: &str = "~/.pooltime/secrets/creds";
@@ -40,6 +40,17 @@ pub enum SecretsCmd {
     },
     /// Run a command with a collection's keys in its environment, its output masked.
     Run(RunArgs),
+    /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
+    /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
+    /// lacks them after, or allows `pooltime secrets run` or `bw` without auto mode's check.
+    Guard {
+        /// A Claude Code profile folder, such as ~/.claude (repeatable).
+        #[arg(long = "profile", value_name = "DIR")]
+        profiles: Vec<String>,
+        /// Only report whether each profile has the rules; change nothing.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 /// `pooltime secrets run <collection> [--only NAME,…] -- <command…>`.
@@ -70,9 +81,9 @@ enum Input<'a> {
 
 /// `pooltime secrets …`. Runs with no async runtime. `run` exits as env(1) does: 125 when
 /// pooltime itself fails, 126 or 127 when the command can't start, else the command's code.
-pub fn run(cmd: SecretsCmd) -> Result<i32> {
+pub fn run(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
     let is_run = matches!(cmd, SecretsCmd::Run(_));
-    match dispatch(cmd) {
+    match dispatch(paths, cmd) {
         Err(e) if is_run => Ok(failed(&e, &mut std::io::stderr().lock())),
         r => r,
     }
@@ -84,7 +95,7 @@ fn failed(e: &anyhow::Error, err: &mut dyn Write) -> i32 {
     crate::secrets::run::EXIT_FAILED
 }
 
-fn dispatch(cmd: SecretsCmd) -> Result<i32> {
+fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
     if !cfg!(target_os = "macos") {
         bail!(NEEDS_MACOS);
     }
@@ -106,7 +117,28 @@ fn dispatch(cmd: SecretsCmd) -> Result<i32> {
             } else {
                 setup(Input::Missing, &store, &make, &dir, &mut out)?;
             }
+            if let Some(hint) = guard_hint(&served_profiles(paths)) {
+                writeln!(out, "{hint}")?;
+            }
             Ok(0)
+        }
+        SecretsCmd::Guard { profiles, check } => {
+            let dirs = if profiles.is_empty() {
+                let dirs = served_profiles(paths);
+                if dirs.is_empty() {
+                    bail!(
+                        "no fleet agent on this machine to say which profiles it serves: pass \
+                         --profile DIR"
+                    );
+                }
+                dirs
+            } else {
+                profiles
+                    .iter()
+                    .map(|p| crate::fleet::agent::config::expand_home(p))
+                    .collect()
+            };
+            Ok(guard(&dirs, check, &mut std::io::stdout().lock()))
         }
         SecretsCmd::List { collection } => {
             let source = source(&store, &make)?;
@@ -367,6 +399,181 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
         },
     );
     out
+}
+
+/// The Claude Code profile folders the fleet agent serves here; none without an agent.
+pub fn served_profiles(paths: &crate::config::Paths) -> Vec<PathBuf> {
+    crate::fleet::agent::config::AgentConfig::load(&paths.fleet_dir())
+        .map(|cfg| cfg.profile_dirs(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)))
+        .unwrap_or_default()
+}
+
+fn settings_of(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
+}
+
+/// Whether the profile at `dir` needs the guard rules: its settings read, and lack some.
+fn lacks_guard(dir: &Path) -> bool {
+    guard::read(&settings_of(dir))
+        .is_ok_and(|top| !guard::status(&top.unwrap_or_default()).present())
+}
+
+/// The line `setup` ends with when a served profile lacks the guard rules.
+fn guard_hint(dirs: &[PathBuf]) -> Option<String> {
+    dirs.iter().any(|d| lacks_guard(d)).then(|| {
+        "Claude sessions here are not kept away from this login yet: run `pooltime secrets \
+         guard` (docs/secrets.md, \"Guard rules\")."
+            .to_owned()
+    })
+}
+
+/// `guard`: adds the rules to each profile in `dirs` (with `check`, only reports). Exit 1 when a
+/// profile lacks them after, its settings can't be read or written, or an allow rule lets
+/// `pooltime secrets run` or `bw` skip the classifier.
+fn guard(dirs: &[PathBuf], check: bool, out: &mut dyn Write) -> i32 {
+    let mut code = 0;
+    for dir in dirs {
+        let settings = settings_of(dir);
+        let lines = if check {
+            guard_lines(dir)
+        } else {
+            match guard::install(&settings) {
+                Ok(added) => {
+                    let bak = guard::backup_path(&settings);
+                    let _ = match (added, bak.exists()) {
+                        (true, true) => writeln!(
+                            out,
+                            "{}: guard rules added (pooltime's first change kept the file as it \
+                             was in {})",
+                            settings.display(),
+                            bak.display()
+                        ),
+                        (true, false) => {
+                            writeln!(out, "{}: guard rules added", settings.display())
+                        }
+                        (false, _) => {
+                            writeln!(out, "{}: guard rules already there", settings.display())
+                        }
+                    };
+                    // Only what the rules can't fix: an allow rule that skips the classifier.
+                    guard_lines(dir).into_iter().skip(1).collect()
+                }
+                Err(e) => vec![Check {
+                    mark: Mark::Fail,
+                    text: format!("deploy keys: guard rules not added: {e:#}"),
+                }],
+            }
+        };
+        for c in lines {
+            if c.mark != Mark::Ok {
+                code = 1;
+            }
+            let _ = writeln!(out, "{c}");
+        }
+    }
+    code
+}
+
+/// One profile's lines: the rules present, missing or partly, then each allow rule that lets
+/// `pooltime secrets run` or `bw` skip the classifier.
+fn guard_lines(dir: &Path) -> Vec<Check> {
+    let settings = settings_of(dir);
+    let line = |mark, text: String| Check {
+        mark,
+        text: format!("deploy keys: {text}"),
+    };
+    let top = match guard::read(&settings) {
+        Ok(top) => top.unwrap_or_default(),
+        Err(e) => return vec![line(Mark::Warn, format!("guard rules not checked: {e:#}"))],
+    };
+    let st = guard::status(&top);
+    let mut out = vec![if st.present() {
+        line(
+            Mark::Ok,
+            format!("guard rules in {}: present", settings.display()),
+        )
+    } else {
+        line(
+            Mark::Warn,
+            format!(
+                "guard rules in {}: {} (add them: pooltime secrets guard, or pooltime agent \
+                 doctor --fix)",
+                settings.display(),
+                st.word()
+            ),
+        )
+    }];
+    for (rule, what) in guard::risky_allows(&top) {
+        out.push(line(
+            Mark::Warn,
+            format!(
+                "{}: permissions.allow has {rule:?}, which lets {what} skip auto mode's check; \
+                 remove it",
+                settings.display()
+            ),
+        ));
+    }
+    out
+}
+
+/// `pooltime agent doctor`'s guard rule lines, one set per served profile in `dirs`; none when
+/// this machine has no Bitwarden login saved. Reads files only (no `bw`, no lock).
+pub fn guard_checks(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<Check> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    guard_checks_in(home, dirs)
+}
+
+fn guard_checks_in(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<Check> {
+    if !home.is_some_and(set_up) {
+        return Vec::new();
+    }
+    dirs.iter().flat_map(|d| guard_lines(d)).collect()
+}
+
+/// A Bitwarden login is saved here (the file exists; whether it reads is the other checks').
+fn set_up(home: &Path) -> bool {
+    creds_path(home).symlink_metadata().is_ok()
+}
+
+/// `pooltime agent doctor --fix`: the served profiles to offer the guard rules to (a login is
+/// saved, and the profile's settings read but lack some of them).
+pub fn guard_offers(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    guard_offers_in(home, dirs)
+}
+
+fn guard_offers_in(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    if !home.is_some_and(set_up) {
+        return Vec::new();
+    }
+    dirs.iter().filter(|d| lacks_guard(d)).cloned().collect()
+}
+
+/// What `--fix` asks before adding the rules to the profile at `dir`.
+pub fn guard_question(dir: &Path) -> String {
+    format!(
+        "Add pooltime's guard rules to {}? They deny reading ~/.pooltime/secrets and running bw, \
+         and add auto mode rules for pooltime secrets run.",
+        settings_of(dir).display()
+    )
+}
+
+/// `--fix` with no terminal to ask on: the command that adds the rules to `dir`.
+pub fn guard_command(dir: &Path) -> String {
+    format!("pooltime secrets guard --profile {}", dir.display())
+}
+
+/// Adds the guard rules to the profile at `dir`: the line saying what happened.
+pub fn guard_install(dir: &Path) -> String {
+    let settings = settings_of(dir);
+    match guard::install(&settings) {
+        Ok(_) => format!("✓ guard rules added to {}", settings.display()),
+        Err(e) => format!("✗ guard rules not added: {e:#}"),
+    }
 }
 
 #[cfg(test)]
@@ -690,6 +897,195 @@ mod tests {
         assert!(parse(&["setup", "--stdin"]).is_ok());
         assert!(parse(&["list"]).is_ok());
         assert!(parse(&["list", "Deploy"]).is_ok());
+    }
+
+    /// A home with (or without) a saved login, and two profile folders in it.
+    struct GuardFx {
+        home: tempfile::TempDir,
+        a: PathBuf,
+        b: PathBuf,
+    }
+
+    impl GuardFx {
+        fn new(login: bool) -> GuardFx {
+            let home = tempfile::tempdir().unwrap();
+            let (a, b) = (home.path().join(".claude-a"), home.path().join(".claude-b"));
+            for d in [&a, &b] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            if login {
+                let c = creds_path(home.path());
+                std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+                std::fs::write(&c, "{}").unwrap();
+            }
+            GuardFx { home, a, b }
+        }
+
+        fn dirs(&self) -> Vec<PathBuf> {
+            vec![self.a.clone(), self.b.clone()]
+        }
+
+        fn checks(&self) -> Vec<Check> {
+            guard_checks_in(Some(self.home.path()), &self.dirs())
+        }
+    }
+
+    #[test]
+    fn doctor_says_nothing_of_guard_rules_without_a_login() {
+        let fx = GuardFx::new(false);
+        assert!(fx.checks().is_empty());
+        assert!(guard_offers_in(Some(fx.home.path()), &fx.dirs()).is_empty());
+        assert!(guard_checks_in(None, &fx.dirs()).is_empty());
+    }
+
+    #[test]
+    fn doctor_shows_guard_rules_present_missing_or_partly() {
+        let fx = GuardFx::new(true);
+        let c = fx.checks();
+        let text = shown(&c);
+        assert_eq!(c.len(), 2, "{text}");
+        assert!(c.iter().all(|c| c.mark == Mark::Warn), "{text}");
+        assert!(text.contains(".claude-a/settings.json: missing"), "{text}");
+        assert!(text.contains("pooltime secrets guard"), "{text}");
+        assert_eq!(guard_offers_in(Some(fx.home.path()), &fx.dirs()), fx.dirs());
+
+        guard::install(&fx.a.join("settings.json")).unwrap();
+        let mut top = guard::read(&fx.b.join("settings.json"))
+            .unwrap()
+            .unwrap_or_default();
+        guard::add(&mut top).unwrap();
+        top["permissions"]["deny"].as_array_mut().unwrap().pop();
+        std::fs::write(
+            fx.b.join("settings.json"),
+            serde_json::to_vec(&top).unwrap(),
+        )
+        .unwrap();
+        let c = fx.checks();
+        let text = shown(&c);
+        assert_eq!(c[0].mark, Mark::Ok, "{text}");
+        assert!(text.contains(".claude-a/settings.json: present"), "{text}");
+        assert!(
+            text.contains(".claude-b/settings.json: partly (6 of 7"),
+            "{text}"
+        );
+        assert_eq!(c[1].mark, Mark::Warn, "{text}");
+        assert_eq!(
+            guard_offers_in(Some(fx.home.path()), &fx.dirs()),
+            vec![fx.b.clone()]
+        );
+
+        std::fs::write(fx.b.join("settings.json"), "{ nope").unwrap();
+        let c = fx.checks();
+        let text = shown(&c);
+        assert!(
+            text.contains("not valid JSON") && text.contains(".claude-b"),
+            "{text}"
+        );
+        assert!(guard_offers_in(Some(fx.home.path()), &fx.dirs()).is_empty());
+    }
+
+    #[test]
+    fn doctor_warns_of_allow_rules_that_skip_the_classifier() {
+        let fx = GuardFx::new(true);
+        let s = fx.a.join("settings.json");
+        std::fs::write(
+            &s,
+            r#"{"permissions": {"allow": ["Bash(ls:*)", "Bash(pooltime:*)", "Bash(bw:*)"]}}"#,
+        )
+        .unwrap();
+        guard::install(&s).unwrap();
+        let c = guard_lines(&fx.a);
+        let text = shown(&c);
+        assert_eq!(c.len(), 3, "{text}");
+        assert_eq!(c[0].mark, Mark::Ok, "{text}");
+        assert!(
+            text.contains("\"Bash(pooltime:*)\", which lets pooltime secrets run"),
+            "{text}"
+        );
+        assert!(text.contains("\"Bash(bw:*)\", which lets bw"), "{text}");
+        assert!(!text.contains("Bash(ls:*)"), "{text}");
+    }
+
+    #[test]
+    fn guard_installs_and_check_exits_non_zero_when_missing() {
+        let fx = GuardFx::new(false);
+        let mut out = Vec::new();
+        assert_eq!(guard(&fx.dirs(), true, &mut out), 1);
+        assert!(text(&out).contains("missing"), "{}", text(&out));
+        assert!(
+            !fx.a.join("settings.json").exists(),
+            "--check writes nothing"
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(guard(&fx.dirs(), false, &mut out), 0);
+        assert!(text(&out).contains("guard rules added"), "{}", text(&out));
+        let mut out = Vec::new();
+        assert_eq!(guard(&fx.dirs(), false, &mut out), 0);
+        assert!(text(&out).contains("already there"), "{}", text(&out));
+        assert_eq!(guard(&fx.dirs(), true, &mut Vec::new()), 0);
+
+        std::fs::write(fx.b.join("settings.json"), "{ nope").unwrap();
+        assert_eq!(guard(&fx.dirs(), true, &mut Vec::new()), 1);
+        let mut out = Vec::new();
+        assert_eq!(guard(&fx.dirs(), false, &mut out), 1);
+        assert_eq!(
+            std::fs::read_to_string(fx.b.join("settings.json")).unwrap(),
+            "{ nope"
+        );
+        assert!(text(&out).contains("not valid JSON"), "{}", text(&out));
+    }
+
+    #[test]
+    fn guard_fails_on_an_allow_rule_it_cant_fix() {
+        let fx = GuardFx::new(false);
+        let s = fx.a.join("settings.json");
+        std::fs::write(&s, r#"{"permissions": {"allow": ["Bash(*)"]}}"#).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(guard(std::slice::from_ref(&fx.a), false, &mut out), 1);
+        let out = text(&out);
+        assert!(
+            out.contains("guard rules added (pooltime's first change"),
+            "{out}"
+        );
+        assert!(out.contains("\"Bash(*)\""), "{out}");
+        assert_eq!(guard(std::slice::from_ref(&fx.a), true, &mut Vec::new()), 1);
+    }
+
+    #[test]
+    fn setup_hints_at_guard_when_a_profile_lacks_the_rules() {
+        let fx = GuardFx::new(true);
+        let hint = guard_hint(&fx.dirs()).unwrap();
+        assert!(hint.contains("pooltime secrets guard"), "{hint}");
+        guard(&fx.dirs(), false, &mut Vec::new());
+        assert_eq!(guard_hint(&fx.dirs()), None);
+        assert_eq!(guard_hint(&[]), None);
+    }
+
+    #[test]
+    fn guard_and_doctor_fix_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());
+        match parse(&[
+            "secrets",
+            "guard",
+            "--profile",
+            "/a",
+            "--profile",
+            "~/b",
+            "--check",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Command::Secrets(SecretsCmd::Guard { profiles, check })) => {
+                assert_eq!(profiles, ["/a", "~/b"]);
+                assert!(check);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(parse(&["secrets", "guard"]).is_ok());
+        assert!(parse(&["agent", "doctor", "--fix"]).is_ok());
+        assert!(parse(&["agent", "doctor"]).is_ok());
     }
 
     fn shown(checks: &[Check]) -> String {

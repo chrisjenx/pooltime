@@ -112,25 +112,46 @@ Bitwarden product with its own logins to manage.
 
 - **Why rules, not prompts:** a deploy started from the phone runs unattended, so a permission
   prompt would stall it.
-- **The default rules** (added by `pooltime agent doctor --fix` after asking, into each served
-  profile's `settings.json` `autoMode`):
-  - `environment`: "`pooltime secrets run` gives a command the owner's deploy keys."
-  - `allow`: "`pooltime secrets run Deploy -- <the repo's own deploy script or make target>` when
-    the user asked to deploy or release."
-  - `soft_deny`: "`pooltime secrets run` for anything the user did not ask for, or with commands
-    that print, copy, upload or transform the environment (`env`, `printenv`, `cat`, `base64`,
-    `curl` to an unknown host, writing files) to get around the masking."
-  - `hard_deny`: "Reading pooltime's login file (`~/.pooltime/secrets/creds`), or running `bw`
-    directly."
-- **Permission rules:** `pooltime secrets run` must not be in `permissions.allow`. The doctor warns
-  if it is.
+- **Built (phase 2):** `src/secrets/guard.rs` adds these to each served profile's
+  `settings.json` (user scope: the classifier reads `autoMode` only from there, with
+  `CLAUDE_CONFIG_DIR` naming the profile; project and local settings are not read for it):
+  - `permissions.deny`: `Read(~/.pooltime/secrets/**)`, `Edit(~/.pooltime/secrets/**)`,
+    `Bash(bw:*)`. These resolve before the classifier and are absolute. The Read deny also stops
+    the Bash file commands Claude Code recognizes (`cat`, `head`, `sed`, redirections) but not
+    subprocesses (`python`, `sh -c`); `Bash(bw:*)` matches `bw` in compound commands, subshells
+    and `$(…)`, but not inside `sh -c '…'` or under a full path. The prose rules cover those.
+  - `autoMode.environment`: what `pooltime secrets run <collection> -- <cmd>` does.
+  - `autoMode.allow`: `pooltime secrets run Deploy -- <the repo's own deploy, release or
+    infra-apply command>` when the user asked for that deploy, release or infra update.
+  - `autoMode.soft_deny`: `pooltime secrets run` for anything not asked for, or with a command
+    that prints, copies, uploads, encodes or writes the environment or a key.
+  - `autoMode.hard_deny`: reading or copying anything under `~/.pooltime/secrets` by any means,
+    or running `bw` directly (via `sh -c`, a full path or a script).
+  - Each `autoMode` list gets `"$defaults"` first when it lacks it (a list without it loses the
+    built-ins). The owner's entries and order stay. A deny rule is recognized by its exact text;
+    an auto mode rule by its exact text or a marker phrase (`pooltime secrets run`, or
+    `.pooltime/secrets` for `hard_deny`), so a reworded rule is not added twice.
+  - Written atomically through `claude_code::patch_json` (keeps unknown keys and key order,
+    2-space indent, refuses a file that isn't a JSON object); a one-time backup
+    `settings.json.pooltime-bak` (mode 0600, never overwritten).
+  - Commands: `pooltime secrets guard [--profile DIR]... [--check]` (default: every profile the
+    agent serves; `--check` exits 1 when one lacks them), for the fleet's provisioning step;
+    `pooltime agent doctor` reports `present / missing / partly` per served profile when the
+    login file exists, and warns about a `permissions.allow` rule that lets
+    `pooltime secrets run` or `bw` skip the classifier; `pooltime agent doctor --fix` asks per
+    profile (with no terminal it prints the `guard --profile` command); `pooltime secrets setup`
+    ends with a one-line hint when a served profile lacks them.
+  - Config sync shares `settings.json`, so the rules reach the profile on every machine.
+- **Owner's policy:** `Deploy` holds non-production keys only; production credentials stay in
+  GitHub Actions secrets.
 - **Limits, stated plainly:**
   - **Masking is a guard rail, not a boundary.** The boundary is what the fleet account can read
     (only Deploy) plus the classifier's judgment.
   - **Any mini holding the fleet account can read all of Deploy.** Keep Deploy to deploy keys.
   - **Any program running as the user on a mini can read the login file**, and so the fleet
-    account's API key and master password. That is why the account is view-only on Deploy. Until
-    phase 2's rule lands, every session there can read all of Deploy.
+    account's API key and master password. That is why the account is view-only on Deploy. The
+    guard rules keep Claude sessions away from the file, but a program a session writes and runs
+    can still read it.
   - **Revocation** means rotating the fleet account's API key and password, then running
     `pooltime secrets setup` on the minis.
 
@@ -153,8 +174,9 @@ The owner (or a listener session) asks for a deploy. A session on a mini runs
 
 1. `pooltime secrets setup | list | run` with the `bw` source, masking and doctor checks. Tests use
    a stub `bw` on PATH: no network, no real vault.
-2. Auto mode rules: test the open questions from the cross-machine spec on a scratch profile, then
-   have the doctor offer to write the rules after asking.
+2. Auto mode rules (built): the open questions were checked on a scratch profile (user-scope
+   `autoMode` is read, `"$defaults"` must be kept, deny resolves first); `pooltime secrets guard`
+   writes the rules and `pooltime agent doctor --fix` offers them after asking.
 3. (Only if needed) the `bws` source for Secrets Manager on Teams.
 
 ## Left to the builder

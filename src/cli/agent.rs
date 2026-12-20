@@ -169,7 +169,12 @@ pub enum AgentCmd {
     },
     /// Check this machine's agent: its settings, the fleet server and its token, `claude`, each
     /// repo's trust, inference, and the profile against the fleet's. Exit 1 on any ✗.
-    Doctor,
+    Doctor {
+        /// Then offer, profile by profile, to add what is missing: the guard rules that keep
+        /// Claude sessions away from the Bitwarden login (`pooltime secrets guard`).
+        #[arg(long)]
+        fix: bool,
+    },
     /// Run the cleanup once, now: worktrees by their removal tiers (merged ones after
     /// `[cleanup] worktree_idle_hours`), build output, caches over their cap, and the folders of
     /// sessions with no project.
@@ -1493,7 +1498,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             agent::trust::claim_repos(&cfg, &dir, &named, &home, env_dir)?;
             Ok(0)
         }
-        AgentCmd::Doctor => {
+        AgentCmd::Doctor { fix } => {
             let cfg = match AgentConfig::load(&dir) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1510,8 +1515,27 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     .await
                     .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
             );
+            let home = crate::config::home_dir();
+            let served = cfg.profile_dirs(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
+            report
+                .lines
+                .extend(super::secrets::guard_checks(home.as_deref(), &served));
             for line in &report.lines {
                 println!("{line}");
+            }
+            if fix {
+                use std::io::IsTerminal;
+                let terminal = std::io::stdin().is_terminal();
+                for d in super::secrets::guard_offers(home.as_deref(), &served) {
+                    if !terminal {
+                        println!(
+                            "no terminal to ask on; to add the guard rules, run: {}",
+                            super::secrets::guard_command(&d)
+                        );
+                    } else if super::client::confirm(&super::secrets::guard_question(&d)).await? {
+                        println!("{}", super::secrets::guard_install(&d));
+                    }
+                }
             }
             Ok(if report.failed() { 1 } else { 0 })
         }

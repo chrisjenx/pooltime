@@ -5,6 +5,7 @@
 //! [`mask::Masker`].
 
 pub mod bw;
+pub mod guard;
 pub mod mask;
 pub mod run;
 pub mod store;

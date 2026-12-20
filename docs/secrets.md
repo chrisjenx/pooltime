@@ -11,6 +11,9 @@ pooltime secrets run Deploy -- ./deploy.sh
 
 > **macOS only.** Elsewhere, `pooltime secrets` says it needs macOS.
 
+> **Non-production keys only.** `Deploy` holds keys for non-production deploys. Production
+> credentials stay in GitHub Actions secrets.
+
 ## Setup in Bitwarden (once)
 
 1. In your Bitwarden organization (Families works), create a collection (Bitwarden now also calls
@@ -119,7 +122,99 @@ read access to each. Within one collection, use `--only` so a command gets just 
 `pooltime agent doctor` has a few `deploy keys:` lines: whether `bw` is installed and its version,
 whether the login is saved, whether it unlocks, and which collections it sees. It never
 shows a value or the account. A machine that was never set up shows `i deploy keys: not set up`,
-for information, not as a failure.
+for information, not as a failure. On a machine with the login saved, it also says for each
+profile the agent serves whether the [guard rules](#guard-rules) are `present`, `missing` or
+`partly` there, and warns about an allow rule that lets `pooltime secrets run` or `bw` skip auto
+mode's check. `pooltime agent doctor --fix` then offers to add the rules, asking for each profile.
+
+## Guard rules
+
+Every Claude session on a machine with the login could otherwise read
+`~/.pooltime/secrets/creds`, and with it every key the fleet account sees. The guard rules tell
+Claude Code to keep sessions away from that file and from `bw`, and to run
+`pooltime secrets run` only for a deploy you asked for. They go into each profile's
+`settings.json`, the user-scope settings: auto mode reads its rules only from there, not from a
+project's or local settings. Deploys started from the phone run unattended, so the rules decide
+instead of a permission prompt.
+
+```sh
+pooltime secrets guard                       # every profile the fleet agent serves here
+pooltime secrets guard --profile ~/.claude   # just this one (repeatable)
+pooltime secrets guard --check               # only report (exit 1: see below)
+```
+
+`guard` and `guard --check` exit 1 when a profile lacks the rules after, its `settings.json`
+can't be read or written, or it has an allow rule that skips auto mode's check (see below).
+`pooltime secrets setup` ends with a line suggesting `pooltime secrets guard` when a served
+profile lacks the rules; it doesn't add them itself. `pooltime agent doctor --fix` asks per
+profile; with no terminal to ask on, it prints the `pooltime secrets guard --profile …` command
+instead.
+
+**Deny rules** (`permissions.deny`). Claude Code applies these before anything else, and a deny
+is absolute:
+
+| Rule | What it stops |
+|---|---|
+| `Read(~/.pooltime/secrets/**)` | reading the login and `bw`'s state, with the Read tool and with the file commands Claude Code recognizes in Bash (`cat`, `head`, `tail`, `sed`, redirections) |
+| `Edit(~/.pooltime/secrets/**)` | changing anything there |
+| `Bash(bw:*)` | running `bw`, also inside a compound command, a subshell or `$(…)` |
+
+**Auto mode rules** (`autoMode`). The classifier reads these as prose and judges each command
+against them:
+
+- `environment`: what `pooltime secrets run <collection> -- <cmd>` does (the owner's deploy keys
+  in the command's environment, masked in its output).
+- `allow`: `pooltime secrets run Deploy -- <the repo's own deploy, release or infra-apply
+  command>`, when you asked for that deploy, release or infra update.
+- `soft_deny`: `pooltime secrets run` for anything you didn't ask for, or with a command that
+  prints, copies, uploads, encodes or writes the environment or a key (`env`, `printenv`, `set`,
+  `echo $VAR`, `base64`, `xxd`, `curl` or `nc` to a host the task doesn't need, writing to a
+  file) to get around the masking.
+- `hard_deny`: reading or copying the login (anything under `~/.pooltime/secrets`) by any means,
+  scripts and subshells included, or running `bw` directly (through `sh -c`, a full path or a
+  script) instead of through `pooltime secrets`.
+
+How they are added:
+
+- **Next to yours.** Your own entries, their order and every other key stay. Each `autoMode` list
+  pooltime adds to gets `"$defaults"` first if it lacks it, since a list without it loses auto
+  mode's built-in rules.
+- **Once.** A rule already there is not added again. An auto mode rule you reworded still counts
+  as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the `hard_deny`
+  one), so a re-run doesn't add a second copy.
+- **Safely.** The file is written atomically, 2-space indented as Claude Code writes it. The
+  first time pooltime changes it, the file as it was is kept as `settings.json.pooltime-bak`
+  (never overwritten later). A `settings.json` that isn't valid JSON is an error naming the file,
+  and the file is left as it is.
+- **On every machine.** Config sync shares a profile's `settings.json`, so rules added on one
+  machine reach that profile on the others, the laptop included. There, `Bash(bw:*)` also stops
+  sessions from running your own `bw`.
+
+Check what auto mode reads in a profile:
+
+```sh
+CLAUDE_CONFIG_DIR=~/.claude-personal claude auto-mode config
+```
+
+**Keep them out of `permissions.allow`.** An allow rule such as `Bash(pooltime secrets run:*)`,
+`Bash(pooltime:*)`, `Bash(bw:*)` or `Bash(*)` lets the command run without the classifier's
+check. `pooltime agent doctor` and `pooltime secrets guard` warn about one; remove it yourself.
+
+**Limits.** The rules narrow what a session does; they are not a wall:
+
+- The deny rules catch only the commands Claude Code recognizes. `python -c`, `sh -c '…'`, or
+  `bw` under a full path such as `/opt/homebrew/bin/bw` get past them.
+- The auto mode rules cover those, but they rely on the classifier's judgment.
+- A program the session writes and then runs can still read the file: it runs as you.
+- The real boundary is what the fleet account can read. It has view-only access to `Deploy`, and
+  `Deploy` holds **non-production keys only**. Production credentials stay in GitHub Actions
+  secrets, where only a reviewed workflow uses them.
+
+**Removing them.** Delete the three `permissions.deny` entries and the four `autoMode` entries
+from the profile's `settings.json` (and the `"$defaults"` entries pooltime added, if you don't
+want them), or put back `settings.json.pooltime-bak` if nothing else changed since. With config
+sync on, the removal reaches the other machines too. `pooltime agent doctor` then shows them
+`missing` on a machine with the login.
 
 ## What is never shown
 
@@ -149,14 +244,11 @@ runs can unlock (see Limits).
   account, so one machine can't be revoked on its own.
 - **A failed lock stops the run.** If `bw lock` fails after the keys were read, `run` reports it
   and the command does not run.
-- **Any program running as you on the machine can read the login.** That includes every Claude
-  session there: it can read `~/.pooltime/secrets/creds`, and with it the fleet account's API key
-  and master password, and so every key in the collections that account sees. This is why the
-  fleet account has view-only access to `Deploy` and nothing else. A later phase adds an auto mode
-  rule that stops Claude sessions from reading the file. Until then, treat every session on a
-  machine with the login as able to read all of `Deploy`. To revoke, see Revoking.
-- **No rules guard its use yet.** Don't put `pooltime secrets run` in a profile's
-  `permissions.allow`. Auto mode rules that allow it only for deploys you asked for come later.
+- **Any program running as you on the machine can read the login.** It can read
+  `~/.pooltime/secrets/creds`, and with it the fleet account's API key and master password, and so
+  every key in the collections that account sees. The [guard rules](#guard-rules) keep Claude
+  sessions away from it, within their limits. This is why the fleet account has view-only access
+  to `Deploy`, which holds non-production keys only, and nothing else. To revoke, see Revoking.
 - **A background process keeps `run` waiting.** `run` passes on the command's output until its
   stdout and stderr close. A command that leaves a background process holding them open (a
   daemon it started, `cmd &` in a script) keeps `run` waiting until that process exits too.
