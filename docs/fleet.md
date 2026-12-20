@@ -3545,8 +3545,10 @@ removing a helper once its pull request is merged.
   it is left out). It answers at once; the session winds down when its turn ends.
 - The pooltime plugin for Claude Code (in this repo, `plugins/pooltime`) adds the skill
   `/pooltime:move [machine | @remote | @local]`: the session calls `fleet_move` with its own id
-  (Claude Code fills in `${CLAUDE_SESSION_ID}`) and ends its turn; with no argument it lists the
-  machines and asks. Install it once, on any machine of the fleet (profile sync installs it on
+  (Claude Code fills in `${CLAUDE_SESSION_ID}`) and ends its turn; with no argument (or a name
+  that matches no machine) it lists the machines in a picker. `/pooltime:move-remote` and
+  `/pooltime:move-local` do the same for `@remote` and `@local`. Claude Code completes skill names
+  as you type, but not their arguments, so these two are the quickest to type. Install it once, on any machine of the fleet (profile sync installs it on
   the others):
 
   ```sh
