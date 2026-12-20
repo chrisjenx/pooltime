@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.35.0](https://github.com/chrisjenx/pooltime/compare/v1.34.0...v1.35.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** peer messages retry, always report failures and follow a moved session; stand-ins use the plain name when unique ([#222](https://github.com/chrisjenx/pooltime/issues/222)) ([f8745a7](https://github.com/chrisjenx/pooltime/commit/f8745a7ed73219f33d9a2831fb91d0f8fa0d1115))
+
+
+### Bug Fixes
+
+* **fleet:** a move's cleanup finishes and keeps messages working, and a session joins a main checkout ahead of it ([#218](https://github.com/chrisjenx/pooltime/issues/218)) ([56145fd](https://github.com/chrisjenx/pooltime/commit/56145fd239b08b7699f61b8db6d51facf0fe2d18))
+* **view:** assistant TUI fidelity pass: space-to-write card, question-first rows, level picker, risk tags ([#220](https://github.com/chrisjenx/pooltime/issues/220)) ([b9ca486](https://github.com/chrisjenx/pooltime/commit/b9ca48622fa2ee862bcefcbb08f183e381f7c9e0))
+
 ## [1.34.0](https://github.com/chrisjenx/pooltime/compare/v1.33.0...v1.34.0) (2026-12-20)
 
 
