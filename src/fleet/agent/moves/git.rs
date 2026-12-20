@@ -632,6 +632,10 @@ pub struct Home {
     /// The tree its index held as left (staged changes included); `None`: HEAD's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_tree: Option<String>,
+    /// The checkout may be ahead of the session's commit (a main checkout taken as it is, not
+    /// the session's home): its uncommitted work then goes on top, when that merges cleanly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ahead_ok: bool,
 }
 
 /// The tree of the checkout `top`'s work tree now (tracked and untracked, not-ignored files),
@@ -778,7 +782,8 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
 /// can). It can when the checkout is still a checkout of `repo` on the same HEAD and branch, its
 /// work tree (tracked and untracked, not-ignored files) is exactly what was kept when it left,
 /// nothing is in progress there, and the incoming code is on that branch (or one with its
-/// upstream, a `-moved-<n>` copy) at its HEAD or ahead of it. Nothing in the checkout changes.
+/// upstream, a `-moved-<n>` copy) at its HEAD or ahead of it (or, with [`Home::ahead_ok`],
+/// behind it). Nothing in the checkout changes.
 pub fn home_misfit(
     repo: &Path,
     home: &Home,
@@ -812,7 +817,11 @@ pub fn home_misfit(
     // Before the bundle is fetched its new commits are not here yet: [`apply_home`] checks
     // again after fetching.
     let known = out(repo, &["cat-file", "-t", &state.head]).as_deref() == Some("commit");
-    if known && state.head != home.head && !ancestor(repo, &home.head, &state.head) {
+    if known
+        && state.head != home.head
+        && !ancestor(repo, &home.head, &state.head)
+        && !(home.ahead_ok && ancestor(repo, &state.head, &home.head))
+    {
         return Ok(Some("the session's branch went another way".into()));
     }
     if tree_now(top, session_id)? != tree_of(top, &home.kept)? {
@@ -830,13 +839,8 @@ pub fn home_misfit(
     Ok(None)
 }
 
-/// Return the session to its `home` checkout (checked by [`home_misfit`]): fetch the bundle
-/// (refs under `refs/pooltime/incoming/<name>/`), take the work tree from the kept tree to the
-/// incoming one, move the branch (or detached HEAD) to the incoming HEAD, and leave every
-/// change unstaged. The work tree step refuses before writing anything when a file is in the
-/// way; any failure puts the checkout back as it was. `Ok(None)`: the incoming branch did not
-/// come from the checkout's HEAD after all, a file it adds is there already, or `go_on` (asked
-/// once no undo can run) said stop; nothing in the checkout changed.
+/// Return the session to its `home` checkout (checked by [`home_misfit`]): [`plan_home`], then
+/// [`apply_plan`]. `Ok(None)`: it can't go there after all; nothing in the checkout changed.
 pub fn apply_home(
     repo: &Path,
     bundle: &Path,
@@ -845,26 +849,103 @@ pub fn apply_home(
     name: &str,
     go_on: &dyn Fn() -> bool,
 ) -> Result<Option<HomeApplied>> {
+    let Some(plan) = plan_home(repo, bundle, state, home, name)? else {
+        return Ok(None);
+    };
+    Ok(apply_plan(home, &plan, go_on)?.then_some(plan))
+}
+
+/// Fetch the bundle (refs under `refs/pooltime/incoming/<name>/`) and work out what taking the
+/// session into `home` changes, before anything there does (kept so a cut-off apply can be
+/// undone). The incoming branch from the checkout's HEAD or ahead of it: the work tree goes to
+/// the session's and the branch forward ([`planned_home`]). With [`Home::ahead_ok`] and the
+/// checkout ahead of the session's commit: the session's uncommitted work merged onto the
+/// checkout's HEAD (a commit at `refs/pooltime/incoming/<name>/onto`), the branch staying.
+/// `Ok(None)`: the lines went apart, or that work doesn't merge cleanly there.
+pub fn plan_home(
+    repo: &Path,
+    bundle: &Path,
+    state: &CodeState,
+    home: &Home,
+    name: &str,
+) -> Result<Option<HomeApplied>> {
     if !valid_id(name) {
         bail!("not a move name");
     }
     fetch_bundle(repo, bundle, state, name)?;
-    if state.head != home.head && !ancestor(repo, &home.head, &state.head) {
+    if state.head == home.head || ancestor(repo, &home.head, &state.head) {
+        return Ok(Some(planned_home(state, home)));
+    }
+    if !(home.ahead_ok && ancestor(repo, &state.head, &home.head)) {
         return Ok(None);
     }
+    let to = match &state.wip {
+        None => home.head.clone(),
+        Some(wip) => {
+            let base = format!("--merge-base={}", state.head);
+            // Exit 1 (conflicts) or a git too old for it: no way onto this checkout.
+            let Ok(merged) = run(
+                repo,
+                &["merge-tree", "--write-tree", &base, &home.head, wip],
+            ) else {
+                return Ok(None);
+            };
+            let Some(tree) = merged.lines().next().filter(|t| !t.is_empty()) else {
+                return Ok(None);
+            };
+            let commit = run(
+                repo,
+                &[
+                    "commit-tree",
+                    tree,
+                    "-p",
+                    &home.head,
+                    "-m",
+                    "pooltime: the moved session's work on this checkout",
+                ],
+            )?;
+            run(
+                repo,
+                &[
+                    "update-ref",
+                    &format!("refs/pooltime/incoming/{name}/onto"),
+                    &commit,
+                ],
+            )?;
+            commit
+        }
+    };
+    Ok(Some(HomeApplied {
+        from: home.kept.clone(),
+        to,
+        old_head: home.head.clone(),
+        new_head: home.head.clone(),
+    }))
+}
+
+/// Take the checkout `home` from its kept tree to `plan.to`, move its branch (or detached HEAD)
+/// from `plan.old_head` to `plan.new_head`, and leave every change unstaged. The work tree step
+/// refuses before writing anything when a file is in the way; any failure puts the checkout back
+/// as it was. `Ok(false)`: a file the session adds is there already, or `go_on` (asked once no
+/// undo can run) said stop; nothing in the checkout changed.
+pub fn apply_plan(home: &Home, plan: &HomeApplied, go_on: &dyn Fn() -> bool) -> Result<bool> {
     let top = &home.top;
-    let applied = planned_home(state, home);
-    let to = applied.to.clone();
+    let to = plan.to.clone();
     let _one = home_lock();
     // An abort that came meanwhile wins: nothing here changes.
     if !go_on() {
-        return Ok(None);
+        return Ok(false);
+    }
+    // The checkout is still at the commit the plan was made on (nobody pulled meanwhile): the
+    // HEAD update below checks that too, but not when the plan keeps HEAD where it is.
+    if out(top, &["rev-parse", "--verify", "-q", "HEAD"]) != Some(plan.old_head.clone()) {
+        return Ok(false);
     }
     // A file the session adds that is there already (ignored here, say) is someone's: git's
     // two-tree read would overwrite it without asking. Then the session gets a new worktree.
     let added = added_paths(top, &home.kept, &to)?;
     if added.iter().any(|p| in_the_way(top, p)) {
-        return Ok(None);
+        return Ok(false);
     }
     // The index first holds the kept tree, which is the work tree now: the two-tree read then
     // takes the work tree to the incoming tree (deletions included).
@@ -873,23 +954,21 @@ pub fn apply_home(
     let _ = run(top, &["update-index", "-q", "--refresh"]);
     if let Err(e) = run(top, &["read-tree", "-m", "-u", &home.kept, &to]) {
         back_to_kept(top, &home.kept, &added);
-        return Err(e.context("putting the session's code back in its old checkout"));
+        return Err(e.context("putting the session's code in the checkout"));
     }
     // Still on the branch it was checked on (nobody switched it meanwhile).
     let branch = out(top, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
     let moved = if branch == home.branch {
-        move_head(top, home.branch.as_deref(), &state.head, &home.head)
+        move_head(top, home.branch.as_deref(), &plan.new_head, &plan.old_head)
     } else {
-        Err(anyhow::anyhow!(
-            "its old checkout switched branches meanwhile"
-        ))
+        Err(anyhow::anyhow!("the checkout switched branches meanwhile"))
     };
     if let Err(e) = moved {
         back_to_kept(top, &home.kept, &added);
         return Err(e);
     }
     run(top, &["reset", "-q"])?;
-    Ok(Some(applied))
+    Ok(true)
 }
 
 /// What [`apply_home`] will change, kept before it runs so a cut-off apply can be undone.
@@ -1559,6 +1638,7 @@ mod tests {
             head: st1.head.clone(),
             kept,
             index_tree: Some(index_tree),
+            ahead_ok: false,
         };
         let target = w.target("dst");
         let wt = apply(&target, &b1, &st1, &target.join(".claude/worktrees"), "m1").unwrap();

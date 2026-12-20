@@ -984,17 +984,20 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         }
         Err(e) => Err(e),
     };
+    // Its stand-in may be held off (since it moved, or for the job's removal): it runs elsewhere
+    // now, so this machine stands in for it again at once, whether or not the cleanup finished
+    // (a retry holds it off again before removing the job). Not when it came back here.
+    if !matches!(res, Ok(Cleaned::CameBack)) {
+        if let Some(peers) = &ctx.peers {
+            peers.unhold(&rec.session_id).await;
+        }
+    }
     // Only done unmarks the session: until then its stopped job is still here, and a reply
     // must not start it again. The server sends the finish again (and so does a restart).
     match res {
         Ok(Cleaned::Done) => {
             rec.step = MoveStep::Done;
             rec.detail = done_note(ctx, &rec);
-            // Moved here not long ago, its stand-in may still be held off: it runs elsewhere
-            // now, so stand in for it there at once.
-            if let Some(peers) = &ctx.peers {
-                peers.unhold(&rec.session_id).await;
-            }
         }
         Ok(Cleaned::CameBack) => {
             rec.step = MoveStep::Done;
@@ -1151,6 +1154,43 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             return Ok(Cleaned::CameBack);
         }
         if here {
+            // The session runs on the target now, and this machine stands in for it: removing
+            // its job would also end that stand-in (it claims the same ids), and a stand-in that
+            // dies young waits out a backoff, leaving the session unable to message this
+            // machine (or `claude rm` fails under it). Stopped and held off first.
+            if let Some(peers) = &ctx.peers {
+                peers
+                    .release_session(
+                        &sid,
+                        super::target::STANDIN_HOLD,
+                        super::target::STANDIN_WAIT,
+                    )
+                    .await;
+            }
+            // `claude rm` keeps a worktree with uncommitted changes (an untracked file counts),
+            // and the session's moved work is just that. The moved ref holds all of it (checked
+            // above, and again here, as time has passed): the worktree is put back to its HEAD
+            // first, its ignored files staying.
+            if let (Some(_), Some(top), Some(code)) = (&worktree, &top, &rec.code) {
+                let (t, c) = (top.clone(), code.clone());
+                let cleaned = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                    if let Removable::Changed(why) = removable_worktree(&t, &c) {
+                        return Ok(Some(why));
+                    }
+                    if c.wip.is_some() {
+                        super::git_out(&t, &["reset", "-q", "--hard", "HEAD"])?;
+                        super::git_out(&t, &["clean", "-fdq"])?;
+                    }
+                    Ok(None)
+                })
+                .await?
+                .context("putting the session's worktree back to its commit")?;
+                if let Some(why) = cleaned {
+                    return Ok(Cleaned::Kept(format!(
+                        "the session's worktree changed after the move ({why}); remove it by hand"
+                    )));
+                }
+            }
             prof.cli
                 .remove_discarding(&job)
                 .await
@@ -1192,6 +1232,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                             head: code.head.clone(),
                             kept,
                             index_tree: Some(index_tree),
+                            ahead_ok: false,
                         },
                         carried: carried.files,
                         picked_at: carried.at,
@@ -1288,7 +1329,8 @@ enum Removable {
 }
 
 /// Whether the folder `top` may go with the session's job: a worktree Claude Code made (under
-/// `<main>/.claude/worktrees/`) whose HEAD and work tree are as packed.
+/// `<main>/.claude/worktrees/`) whose HEAD and work tree are as packed (or its work tree clean,
+/// as the cleanup leaves it before `claude rm`).
 fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
     let Ok(common) = super::git_out(
         top,
@@ -1321,7 +1363,9 @@ fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
                 &format!("{}^{{tree}}", code.wip.as_deref().unwrap_or(&code.head)),
             ],
         )?;
-        if work_tree(top)? != want {
+        // As packed, or put back to its commit by an earlier try (the moved ref holds the rest).
+        let now = work_tree(top)?;
+        if now != want && now != super::git_out(top, &["rev-parse", "HEAD^{tree}"])? {
             return Ok(Err("its files changed".into()));
         }
         Ok(Ok(()))
