@@ -1992,6 +1992,15 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
         },
     )
     .unwrap();
+    // Another session running in the checkout (one that changed nothing) doesn't keep it away.
+    std::fs::write(
+        w.tgt.fake.join("agents.json"),
+        json!([{"id": "0ther000", "sessionId": "0ther000-0000-4000-8000-000000000000",
+                "name": "relay", "cwd": w.tgt_repo, "kind": "background", "state": "working",
+                "pid": 5151, "status": "busy"}])
+        .to_string(),
+    )
+    .unwrap();
     let rec = w.prepared().await;
     assert!(rec.home.is_some(), "{:?}", rec.detail);
     assert_eq!(rec.workdir.as_deref(), Some(w.tgt_repo.as_path()));

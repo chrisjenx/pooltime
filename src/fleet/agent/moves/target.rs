@@ -235,7 +235,7 @@ async fn unpack_steps(
         ctx.save(rec)?;
     }
     let home_wt = if rec.workdir.is_none() {
-        go_home(ctx, prof, rec, &repo, &dir, &code).await?
+        go_home(ctx, rec, &repo, &dir, &code).await?
     } else {
         None
     };
@@ -354,11 +354,10 @@ async fn unpack_steps(
 }
 
 /// Return the session to the checkout it left on this machine, when that is still as it was
-/// left ([`home::HomeRecord`], [`git::home_misfit`]) and no other session runs in it: the
+/// left ([`home::HomeRecord`], [`git::home_misfit`]; another session may run in it): the
 /// checkout, else `None` (the session gets a new worktree; nothing changed).
 async fn go_home(
     ctx: &MoveCtx,
-    prof: &MoveProfile,
     rec: &mut AgentMove,
     repo: &Path,
     dir: &Path,
@@ -369,21 +368,9 @@ async fn go_home(
         return Ok(None);
     };
     let top = h.home.top.clone();
-    let canon = top.canonicalize().unwrap_or_else(|_| top.clone());
-    // Not knowing counts as busy.
-    let busy_there = match prof.cli.list_without_prs().await {
-        Ok(rows) => rows
-            .iter()
-            .find(|r| {
-                r.session_id != sid && r.pid.is_some() && in_checkout(Path::new(&r.cwd), &canon)
-            })
-            .map(|r| format!("session {} runs there", r.session_id)),
-        Err(e) => Some(format!("the sessions here could not be listed ({e:#})")),
-    };
-    if let Some(why) = busy_there {
-        tracing::info!(move_id = %rec.id, "not back to its old checkout: {why}");
-        return Ok(None);
-    }
+    // Another session running in the checkout doesn't keep it away: the checkout must be exactly
+    // as the session left it (below), so that one changed nothing, and its files update under it
+    // as with a pull.
     let (r, hm, c, s) = (
         repo.to_path_buf(),
         h.home.clone(),
@@ -452,19 +439,6 @@ async fn go_home(
             Ok(None)
         }
     }
-}
-
-/// Whether the folder `cwd` is in the checkout whose (canonical) top is `top`: inside it, and not
-/// in another checkout nested there (one of its worktrees under `.claude/worktrees/`, say).
-fn in_checkout(cwd: &Path, top: &Path) -> bool {
-    let Ok(cwd) = cwd.canonicalize() else {
-        return false;
-    };
-    cwd.starts_with(top)
-        && !cwd
-            .ancestors()
-            .take_while(|a| *a != top)
-            .any(|a| std::fs::symlink_metadata(a.join(".git")).is_ok())
 }
 
 /// The session's folder in the worktree `wt` (`wt` itself, without a trailing `/`, for the top:
@@ -1188,24 +1162,6 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
 mod tests {
     use super::*;
     use crate::fleet::claude::activity::LiveCron;
-
-    #[test]
-    fn a_session_in_one_of_the_checkouts_worktrees_is_not_in_the_checkout() {
-        let t = tempfile::tempdir().unwrap();
-        let top = t.path().join("app");
-        let wt = top.join(".claude/worktrees/feat-x");
-        std::fs::create_dir_all(top.join(".git")).unwrap();
-        std::fs::create_dir_all(wt.join("src")).unwrap();
-        std::fs::write(wt.join(".git"), "gitdir: ../../../.git/worktrees/feat-x\n").unwrap();
-        std::fs::create_dir_all(top.join("docs")).unwrap();
-        let canon = top.canonicalize().unwrap();
-        assert!(in_checkout(&top, &canon));
-        assert!(in_checkout(&top.join("docs"), &canon));
-        assert!(!in_checkout(&wt, &canon));
-        assert!(!in_checkout(&wt.join("src"), &canon));
-        assert!(!in_checkout(t.path(), &canon));
-        assert!(!in_checkout(&top.join("gone"), &canon));
-    }
 
     fn manifest() -> Manifest {
         serde_json::from_value(serde_json::json!({
