@@ -181,8 +181,8 @@ impl Moves {
     }
 
     /// Forget the finished moves last changed more than `keep` before `now`.
-    /// The folders that go with them are removed once the lock is let go: off the async
-    /// runtime when called on one.
+    /// The folders that go with them are renamed out of the way under the lock
+    /// ([`inbox::tomb`]) and removed once it is let go: off the async runtime when called on one.
     pub fn prune(&self, keep: Duration, now: SystemTime) {
         let mut gone = Vec::new();
         {
@@ -197,14 +197,17 @@ impl Moves {
                 .collect();
             for id in old {
                 held.remove(&id);
-                gone.extend(record::remove(&self.dir, &id));
+                gone.extend(
+                    record::remove(&self.dir, &id)
+                        .iter()
+                        .filter_map(|p| inbox::tomb(p)),
+                );
             }
             // Files a source sent with rsync for a move this agent never heard of.
             if let Some(state) = self.dir.parent() {
                 gone.extend(inbox::orphans(state, &|id| held.contains_key(id), now));
             }
         }
-        gone.retain(|p| p.exists());
         if !gone.is_empty() {
             remove_dirs(gone);
         }

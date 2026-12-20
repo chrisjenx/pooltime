@@ -1202,8 +1202,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    (`<agent folder>/moves/<move id>.in/`, private to you, emptied of what an earlier try left),
    then rsync into it. rsync copies only the files the move gathered, listed one by one
    (`--files-from`, never recursing into a folder), following their links, with modes and times
-   kept (`--partial`, `--timeout=300`). Each is checked to be a plain file still just before; one
-   that changed into a folder or went sends the pack instead. A connection that breaks is tried
+   kept (`--partial`, `--timeout=300`). Each is checked to be a plain file still, not a link,
+   just before; one that changed into a folder or a link, or went, sends the pack instead (and
+   the pack never reads a file through a link either). A connection that breaks is tried
    again, three times in all, picking up where it stopped. Then only the manifest goes through
    the server, as a small pack. The step's detail says `copying 1234 files (2.1 GiB) to mini-1 with
    rsync over ssh` while it runs, and `files copied with rsync over ssh` after.
@@ -1394,14 +1395,26 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   named like a key (`*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and other key stores,
   `id_*`, or a word `token`, `secret`, `credential`, `password`, `passwd` or `signing` in its
   name; `hotkeys.json` or `author.txt` are not) and looking like one (bytes that are not text,
-  or one word of 16 to 1024 key characters). A file named like a key or holding key material
-  that is not one of those (readable by others, or not key-shaped) is left on the source, never
-  required, whatever else it holds. Any other private file goes with the session, still private,
-  whatever it is (a ledger, a cached page, a script, a config): a file's mode says nothing about
-  what it holds. The exception is a private file that holds a credential anywhere (any PEM block
-  `-----BEGIN`, `PRIVATE KEY`, `Bearer `, `ghp_`, `github_pat_`, `glpat-`, `xoxb-`, `xoxp-`,
-  `xoxa-`, `xapp-`, `sk_live_`, `AKIA`, an `sk-` key, a JWT, …), which is left. The note lists
-  every file left as a private file left on the source.
+  or one word of 16 to 1024 key characters). These are left on the source, never required:
+  - a file named like a key (the words above, and `creds`, `pass`, `pwd`, `auth`, `oauth`,
+    `session`, `cookie` and `jwt`) or holding key material that is not one of those (readable by
+    others, or not key-shaped), whatever else it holds;
+  - a private file that looks like a raw key, whatever its name (an image, a PDF, an SQLite
+    database or a compressed file does not);
+  - any file, whatever its mode, holding a credential anywhere in it: any PEM block
+    (`-----BEGIN`), `PRIVATE KEY`, `Bearer `, a GitHub, GitLab, Slack, npm, Hugging Face,
+    Google or AWS token or key (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`,
+    `glpat-`, `xoxb-`, `xoxp-`, `xoxa-`, `xoxe-`, `xapp-`, `npm_`, `hf_`, `ya29.`, `AIza`,
+    `AKIA`, `ASIA`), an `sk-` or `sk_live_` key, a JWT, or a JSON key `"access_token"`,
+    `"refresh_token"`, `"client_secret"`, `"id_token"`, `"password"`, `"api_key"` or
+    `"apiKey"`;
+  - a file that can't be read all through.
+
+  Every other file goes with the session, private ones still private, whatever it is (a ledger,
+  a cached page, a script, a config): a file's mode says nothing about what it holds. The search
+  has limits. It doesn't find text stored as UTF-16, text inside a compressed store (gzip,
+  LevelDB, an archive), or a credential split across an SQLite database's overflow pages. The
+  note lists every file left as a private file left on the source.
   Secrets are not packed, nor copied with rsync. Neither is an env file the session sources or reads
   (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
   `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file

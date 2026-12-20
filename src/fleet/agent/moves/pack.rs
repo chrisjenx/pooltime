@@ -178,9 +178,17 @@ fn header(len: u64, mtime: u64, mode: u32) -> tar::Header {
 /// Add the file at `from` as `name`; `Ok(None)` when it is gone. `keep_mode` carries the
 /// file's mode ([`carried_mode`]); otherwise it is packed 0600.
 fn add_file(tar: &mut Tar, from: &Path, name: &Path, keep_mode: bool) -> Result<Option<u64>> {
-    let f = match File::open(from) {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Never through a link: a file swapped for one since it was picked could point anywhere
+    // (`~/.ssh`). It is left out, as a file gone is.
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(from)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
         Err(e) => return Err(e).context("opening a file to pack"),
     };
     let meta = f.metadata().context("reading a file to pack")?;
@@ -619,6 +627,26 @@ mod tests {
         // The source's checkout folder is not in the manifest.
         let json = std::fs::read_to_string(into.join("manifest.json")).unwrap();
         assert!(!json.contains(top.to_str().unwrap()));
+    }
+
+    #[test]
+    fn a_file_swapped_for_a_link_is_never_packed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("top");
+        put(&top.join(".env"), b"KEY=placeholder\n");
+        put(&top.join("docs/plans/p.md"), b"# plan\n");
+        put(&tmp.path().join("key"), b"secret");
+        std::os::unix::fs::symlink(tmp.path().join("key"), top.join("docs/swapped.md")).unwrap();
+        let mut m = manifest();
+        m.ignored.push(PathBuf::from("docs/swapped.md"));
+        let bundle = tmp.path().join("code.bundle");
+        put(&bundle, b"b");
+        let out = tmp.path().join("pack.tar.zst");
+        write(&m, Some(&bundle), Some(&top), &[], &out).unwrap();
+        let into = tmp.path().join("unpacked");
+        read(&out, &into).unwrap();
+        assert!(into.join("ignored/docs/plans/p.md").is_file());
+        assert!(!into.join("ignored/docs/swapped.md").exists());
     }
 
     #[test]

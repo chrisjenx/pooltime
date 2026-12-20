@@ -676,9 +676,9 @@ pub(super) fn folder_of(rel: &Path) -> Result<PathBuf, Option<&'static str>> {
 
 /// Whether a file's name looks like key material, by whole word parts (split at anything but
 /// letters and digits) or extension: `*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and
-/// other key stores, `id_*`, or a part `token`, `secret`, `credential`, `password`, `passwd` or
-/// `signing` (plurals too). `hotkeys.json`, `keyboard.json`, `monkey.png` and `author.txt` are
-/// not.
+/// other key stores, `id_*`, or a part `token`, `secret`, `credential`, `creds`, `password`,
+/// `passwd`, `pass`, `pwd`, `signing`, `auth`, `oauth`, `session`, `cookie` or `jwt` (plurals
+/// too). `hotkeys.json`, `keyboard.json`, `monkey.png` and `author.txt` are not.
 pub(super) fn key_like(rel: &Path) -> bool {
     let n = rel
         .file_name()
@@ -706,10 +706,19 @@ pub(super) fn key_like(rel: &Path) -> bool {
         "secrets",
         "credential",
         "credentials",
+        "creds",
         "password",
         "passwords",
         "passwd",
+        "pass",
+        "pwd",
         "signing",
+        "auth",
+        "oauth",
+        "session",
+        "cookie",
+        "cookies",
+        "jwt",
     ];
     EXT.iter().any(|e| n.ends_with(e))
         || n.starts_with("id_")
@@ -727,8 +736,8 @@ const KEY_MATERIAL: &[&str] = &[
     "\"access_token\"",
 ];
 
-/// Text that marks a credential inside a private data file (a log, a database), looked for in
-/// all of it ([`has_credential`]).
+/// Text that marks a credential inside a file in a carried folder, looked for in all of it
+/// ([`has_credential`]).
 const CREDENTIALS: &[&[u8]] = &[
     b"-----BEGIN",
     b"PRIVATE KEY",
@@ -740,28 +749,45 @@ const CREDENTIALS: &[&[u8]] = &[
     b"xoxb-",
     b"xoxp-",
     b"xoxa-",
+    b"xoxe-",
     b"xapp-",
     b"sk_live_",
     b"AKIA",
+    // A JWT's usual headers (`{"alg"`, `{"typ"`).
+    b"eyJhbGci",
+    b"eyJ0eXAi",
+    b"\"access_token\"",
     b"\"refresh_token\"",
+    b"\"client_secret\"",
+    b"\"id_token\"",
+    b"\"password\"",
+    b"\"api_key\"",
+    b"\"apiKey\"",
 ];
 
-/// `sk-` marks an API key only at the start of a word and followed by at least this many key
-/// characters (`disk-usage` and `task-list` are not keys).
-const SK_MIN: usize = 20;
+/// Prefixes that mark a token only at the start of a word and followed by at least this many
+/// token characters (`disk-usage`, `task-list` or `shelf_` are not tokens).
+const TOKENS: &[(&[u8], usize)] = &[
+    (b"sk-", 20),
+    (b"gho_", 20),
+    (b"ghu_", 20),
+    (b"ghs_", 20),
+    (b"ghr_", 20),
+    (b"ya29.", 20),
+    (b"AIza", 30),
+    (b"npm_", 30),
+    (b"hf_", 30),
+];
 
-/// Whether `b` holds one of [`CREDENTIALS`], an `sk-` key ([`SK_MIN`]) or a JWT (`eyJ…` then
-/// base64url, a dot, base64url, a dot).
+/// Whether `b` holds one of [`CREDENTIALS`], a token ([`TOKENS`]), an AWS key id (`ASIA` and 16
+/// capitals or digits) or a JWT (`eyJ…` then base64url, a dot, base64url, a dot).
 fn has_credential(b: &[u8]) -> bool {
     let key_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
-    let run = |from: usize| b[from..].iter().take_while(|c| key_char(**c)).count();
+    let run = |from: usize| {
+        b.get(from..)
+            .map_or(0, |r| r.iter().take_while(|c| key_char(**c)).count())
+    };
     let word_start = |i: usize| i == 0 || !key_char(b[i - 1]);
-    if CREDENTIALS
-        .iter()
-        .any(|c| b.windows(c.len()).any(|w| w == *c))
-    {
-        return true;
-    }
     let jwt = |i: usize| {
         // Its header and payload: base64url, each ended by a dot.
         let first = run(i);
@@ -772,10 +798,42 @@ fn has_credential(b: &[u8]) -> bool {
         let second = run(dot1 + 1);
         second >= 10 && b.get(dot1 + 1 + second) == Some(&b'.')
     };
+    let aws = |i: usize| {
+        b[i + 4..]
+            .iter()
+            .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            .count()
+            >= 16
+    };
+    // The bytes a marker can start with: every other position is passed over at once.
+    const FIRST: [bool; 256] = {
+        let mut t = [false; 256];
+        let mut k = 0;
+        while k < CREDENTIALS.len() {
+            t[CREDENTIALS[k][0] as usize] = true;
+            k += 1;
+        }
+        let mut k = 0;
+        while k < TOKENS.len() {
+            t[TOKENS[k].0[0] as usize] = true;
+            k += 1;
+        }
+        t[b'A' as usize] = true;
+        t[b'e' as usize] = true;
+        t
+    };
     (0..b.len()).any(|i| {
-        word_start(i)
-            && ((b[i..].starts_with(b"sk-") && run(i + 3) >= SK_MIN)
-                || (b[i..].starts_with(b"eyJ") && jwt(i)))
+        if !FIRST[b[i] as usize] {
+            return false;
+        }
+        let at = &b[i..];
+        CREDENTIALS.iter().any(|c| at.starts_with(c))
+            || (word_start(i)
+                && (TOKENS
+                    .iter()
+                    .any(|(p, min)| at.starts_with(p) && run(i + p.len()) >= *min)
+                    || (at.starts_with(b"ASIA") && aws(i))
+                    || (at.starts_with(b"eyJ") && jwt(i))))
     })
 }
 
@@ -806,16 +864,21 @@ fn head(p: &Path) -> Vec<u8> {
 }
 
 /// Whether `p` holds a credential anywhere ([`has_credential`], read in pieces that overlap).
+/// A file that can't be opened or read all through counts as holding one: it is never carried
+/// unchecked. Not found: text in UTF-16, inside a compressed store (gzip, LevelDB, an archive)
+/// or split across an SQLite database's overflow pages.
 fn holds_credentials(p: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(p) else {
-        return false;
+        return true;
     };
     let keep = 512;
     let mut buf = vec![0u8; 1 << 20];
     let mut tail: Vec<u8> = Vec::new();
     loop {
         let n = match f.read(&mut buf) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
             Ok(n) => n,
         };
         tail.extend_from_slice(&buf[..n]);
@@ -830,7 +893,7 @@ fn holds_credentials(p: &Path) -> bool {
 /// Whether a file's first bytes `h` (of a file `len` long) look like a raw key: up to 64 KiB of
 /// bytes that are not text, or one word of 16 to 1024 key characters (hex, base64).
 fn raw_key(h: &[u8], len: u64) -> bool {
-    if len == 0 || len > DATA_SIZE {
+    if len == 0 || len > DATA_SIZE || known_format(h) {
         return false;
     }
     let Ok(text) = std::str::from_utf8(h) else {
@@ -845,15 +908,33 @@ fn raw_key(h: &[u8], len: u64) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
 }
 
+/// Whether `h` starts like a file format that is not a key: an SQLite database, an image, a PDF
+/// or a compressed file.
+fn known_format(h: &[u8]) -> bool {
+    const MAGIC: &[&[u8]] = &[
+        b"SQLite format 3\0",
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff",
+        b"GIF87a",
+        b"GIF89a",
+        b"%PDF-",
+        b"\x1f\x8b",
+        b"PK\x03\x04",
+        b"\x28\xb5\x2f\xfd",
+    ];
+    MAGIC.iter().any(|m| h.starts_with(m))
+}
+
 /// What the file `abs` (home-relative `rel`) is:
 /// - a **secret** when [`sensitive`] matches it, or it is private (no group or other access)
 ///   and holds key material ([`KEY_MATERIAL`]), or is named like it ([`key_like`]) and looks
 ///   like a key ([`raw_key`]);
-/// - **left** when it is named like a key or holds key material but is not one of those (readable
-///   by others, or not key-shaped), or is private and holds a credential anywhere
+/// - **left** when it is named like a key or holds key material but is not one of those
+///   (readable by others, or not key-shaped), when it is private and looks like a raw key
+///   whatever its name, or when it holds a credential anywhere, whatever its mode
 ///   ([`has_credential`]);
 /// - else **data**, whatever its mode: a private ledger, cached page or script goes with the
-///   session (its mode kept), as only its content can say it is a credential.
+///   session (its mode kept).
 fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     if sensitive(rel) {
         return Kind::Secret;
@@ -864,19 +945,14 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
         .iter()
         .any(|k| String::from_utf8_lossy(&h).contains(k));
     let named = key_like(rel);
-    if !private {
-        // Not a key file anyone keeps private: never required, never packed.
-        return if named || material {
-            Kind::Private
-        } else {
-            Kind::Data
-        };
-    }
-    if material || (named && raw_key(&h, meta.len())) {
+    let raw = raw_key(&h, meta.len());
+    if private && (material || (named && raw)) {
         return Kind::Secret;
     }
-    // Named like a key: kept back whatever it holds, as no list of markers knows every format.
-    if named || holds_credentials(abs) {
+    // Named like a key, or holding key material, but not a key file anyone keeps private: never
+    // required, never packed. Nor a private file shaped like a raw key, whatever its name, or any
+    // file holding a credential: no list of markers knows every format.
+    if named || material || (private && raw) || holds_credentials(abs) {
         Kind::Private
     } else {
         Kind::Data
@@ -1552,7 +1628,11 @@ mod tests {
         put(&st.join("signing"), &[7u8; 64], 0o600);
         // Private, but not key material: carried, its mode kept. A key too big for Bitwarden
         // is said, never carried. A private file holding a token is left.
-        put(&st.join("big-private.db"), &vec![1u8; 5000], 0o600);
+        put(
+            &st.join("big-private.db"),
+            &[&b"SQLite format 3\0"[..], &[1u8; 4984]].concat(),
+            0o600,
+        );
         put(&st.join("big.key"), &vec![1u8; 5000], 0o600);
         put(&st.join("settings.yml"), b"plain", 0o600);
         put(
@@ -1788,7 +1868,8 @@ mod tests {
             k("a/api-token.txt", b"token: see the wiki page", 0o600),
             Kind::Private
         );
-        // Not key names: `hotkeys.json` and the like are data, whatever their mode.
+        // Not key names: `hotkeys.json` and the like are data when shared, but a private one
+        // that is one bare token (or a few bytes that are not text) is left whatever its name.
         for name in [
             "a/hotkeys.json",
             "a/keyboard.json",
@@ -1796,7 +1877,31 @@ mod tests {
             "a/author.txt",
         ] {
             assert_eq!(k(name, token, 0o644), Kind::Data, "{name}");
-            assert_eq!(k(name, token, 0o600), Kind::Data, "{name}");
+            assert_eq!(k(name, token, 0o600), Kind::Private, "{name}");
+            assert_eq!(k(name, b"{\"a\": 1}", 0o600), Kind::Data, "{name}");
+        }
+        assert_eq!(k("a/blob", &[7u8; 64], 0o600), Kind::Private, "raw bytes");
+        // A private image or database is not a raw key.
+        assert_eq!(
+            k("a/p.png", b"\x89PNG\r\n\x1a\n\0\0\x01", 0o600),
+            Kind::Data
+        );
+        // New key-like words: kept back whatever they hold.
+        for name in [
+            "a/auth.json",
+            "a/creds.json",
+            "a/oauth-state.json",
+            "a/session.json",
+            "a/cookies.txt",
+            "a/jwt",
+            "a/pass.txt",
+            "a/pwd",
+        ] {
+            assert_eq!(
+                k(name, b"{\"user\": \"me\", \"pass\": \"hunter2\"}", 0o600),
+                Kind::Private,
+                "{name}"
+            );
         }
         // Readable by others and named like a key or holding one: left, never packed, never
         // required.
@@ -1832,12 +1937,7 @@ mod tests {
         );
         assert_eq!(k("a/empty.lock", b"", 0o600), Kind::Data);
         // Any other private file goes: a mode says nothing of what a file holds.
-        for name in [
-            "a/config.yml",
-            "a/config.json",
-            "a/default.toml",
-            "a/auth.json",
-        ] {
+        for name in ["a/config.yml", "a/config.json", "a/default.toml"] {
             assert_eq!(k(name, b"plain", 0o600), Kind::Data, "{name}");
         }
         // An app's state: a ledger, a cached page, a script that reads a password from the
@@ -1885,22 +1985,74 @@ mod tests {
             // Any PEM block, past the first 4 KiB looked at for key material.
             format!("{}\n-----BEGIN CERTIFICATE-----\nMIIB\n", "x".repeat(5000)),
             format!("x = eyJ{fake}.{fake}.{fake}"),
+            format!("x = gho_{fake}"),
+            format!("x = ghu_{fake}"),
+            format!("x = ghs_{fake}"),
+            format!("x = ghr_{fake}"),
+            format!("x = ya29.{fake}"),
+            format!("x = AIza{fake}{fake}"),
+            format!("x = npm_{fake}{fake}"),
+            format!("x = hf_{fake}{fake}"),
+            "x = ASIAFAKEFAKEFAKEFAKE".to_owned(),
+            format!("x = \"xoxe-{fake}\""),
+            // A JWT's usual header, cut short.
+            "x = eyJhbGci".to_owned(),
+            "x = eyJ0eXAi".to_owned(),
         ] {
             assert_eq!(
                 k("a/state.json", body.as_bytes(), 0o600),
                 Kind::Private,
                 "{body}"
             );
+            // Readable by others too.
+            assert_eq!(
+                k("a/shared.json", body.as_bytes(), 0o644),
+                Kind::Private,
+                "{body}"
+            );
+        }
+        // JSON keys that name a credential, past the first 4 KiB.
+        for key in [
+            "access_token",
+            "refresh_token",
+            "client_secret",
+            "id_token",
+            "password",
+            "api_key",
+            "apiKey",
+        ] {
+            let body = format!("{{\"pad\": \"{}\", \"{key}\": \"x\"}}", "x".repeat(5000));
+            assert_eq!(
+                k("a/state.json", body.as_bytes(), 0o600),
+                Kind::Private,
+                "{key}"
+            );
+            assert_eq!(
+                k("a/state.json", body.as_bytes(), 0o644),
+                Kind::Private,
+                "{key}"
+            );
         }
         // Words that only look like a marker's start are data.
         assert_eq!(
             k(
                 "a/state.json",
-                b"{\"disk-usage\": 3, \"task-list-for-the-week-ahead\": [], \"eyJ\": 1}",
+                b"{\"disk-usage\": 3, \"task-list-for-the-week-ahead\": [], \"eyJ\": 1, \
+                  \"shelf_of_books_on_the_wall_by_the_door\": 2, \"region\": \"EURASIA\"}",
                 0o600
             ),
             Kind::Data
         );
+        // A file that can't be read all through is never carried unchecked.
+        let unreadable = tmp.path().join("a/locked.json");
+        put(&unreadable, b"{}", 0o000);
+        if std::fs::File::open(&unreadable).is_err() {
+            let m = std::fs::metadata(&unreadable).unwrap();
+            assert_eq!(
+                kind(&unreadable, Path::new("a/locked.json"), &m),
+                Kind::Private
+            );
+        }
         // Sensitive: a secret whatever its mode.
         assert_eq!(k("a/.env", b"A=1", 0o644), Kind::Secret);
         assert_eq!(k("a/id_rsa", b"x", 0o644), Kind::Secret);

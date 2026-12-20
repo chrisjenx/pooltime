@@ -88,9 +88,31 @@ pub fn reason(e: &anyhow::Error) -> String {
 /// `s` with this user's home folder said `~`.
 fn scrub(s: &str) -> String {
     match std::env::var("HOME") {
-        Ok(h) if h.len() > 1 => s.replace(h.trim_end_matches('/'), "~"),
-        _ => s.to_owned(),
+        Ok(h) => scrub_home(s, h.trim_end_matches('/')),
+        Err(_) => s.to_owned(),
     }
+}
+
+/// `s` with `home` said `~` where it is a whole path: followed by `/` or by nothing of a name
+/// (`/home/user` is not changed in `/home/username/x`).
+fn scrub_home(s: &str, home: &str) -> String {
+    if home.len() < 2 {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find(home) {
+        let after = &rest[at + home.len()..];
+        let whole = after
+            .chars()
+            .next()
+            .is_none_or(|c| c == '/' || !(c.is_alphanumeric() || "._-+@".contains(c)));
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { "~" } else { home });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The list of the files in a [`farm`], relative to it and each ended by a NUL
@@ -138,9 +160,13 @@ pub fn farm(
         if !super::pack::allowed(name) {
             bail!("a file to send has a bad name");
         }
-        let Ok(m) = std::fs::metadata(from) else {
+        let Ok(m) = std::fs::symlink_metadata(from) else {
             return Ok(());
         };
+        if m.is_symlink() {
+            // Picked as a plain file, a link now: it could point anywhere (`~/.ssh`).
+            bail!("a file to send became a link");
+        }
         if !m.is_file() {
             return Ok(());
         }
@@ -178,19 +204,32 @@ pub fn farm(
 }
 
 /// Check, just before rsync reads them, that every file listed in `farm` is a plain file
-/// still: one that became a folder (or anything else) or went sends the pack instead, as the
-/// target would find fewer files than the manifest says.
+/// still, not a link: one that became a folder, a link (which could point anywhere, `~/.ssh`)
+/// or anything else, or went, sends the pack instead.
 pub fn recheck(farm: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let list = std::fs::read(farm.join(LIST))
         .map_err(|e| Fallback(format!("reading the list of files to send: {e}")))?;
+    let changed = || -> anyhow::Error {
+        Fallback(
+            "a file to send changed into something else (a folder or a link), or went, before \
+             it was copied"
+                .into(),
+        )
+        .into()
+    };
     for name in list.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let at = farm.join(std::ffi::OsStr::from_bytes(name));
-        if !std::fs::metadata(at).is_ok_and(|m| m.is_file()) {
-            return Err(Fallback(
-                "a file to send changed into something else, or went, before it was copied".into(),
-            )
-            .into());
+        let m = std::fs::symlink_metadata(&at).map_err(|_| changed())?;
+        // The farm's own link to the file (the bundle is a file there): the file itself must be
+        // a plain one, not a link.
+        let file = if m.is_symlink() {
+            std::fs::read_link(&at).map_err(|_| changed())?
+        } else {
+            at
+        };
+        if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+            return Err(changed());
         }
     }
     Ok(())
@@ -587,6 +626,15 @@ mod tests {
         let e = anyhow::anyhow!("No such file").context(format!("creating {home}/secret-plan"));
         let r = reason(&e);
         assert!(!r.contains("secret-plan") && !r.contains(&home), "{r}");
+        // Only a whole home folder is said `~`.
+        assert_eq!(
+            scrub_home("/home/user/x, /home/username/y, /home/user", "/home/user"),
+            "~/x, /home/username/y, ~"
+        );
+        assert_eq!(
+            scrub_home("at /home/user: gone", "/home/user"),
+            "at ~: gone"
+        );
         assert!(Copy {
             code: Some(12),
             why: String::new()
@@ -650,6 +698,31 @@ mod tests {
         let e = recheck(&farm_dir).unwrap_err();
         assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
         assert!(!reason(&e).contains("state.json"), "{}", reason(&e));
+        // A file swapped for a link (to a key, say) before rsync reads it: never sent.
+        std::fs::remove_dir_all(tmp.path().join("home/.app/state.json")).unwrap();
+        put(&tmp.path().join("key"), b"secret");
+        std::os::unix::fs::symlink(
+            tmp.path().join("key"),
+            tmp.path().join("home/.app/state.json"),
+        )
+        .unwrap();
+        let e = recheck(&farm_dir).unwrap_err();
+        assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
+        // And one that is a link when gathered: the farm refuses it.
+        let farm2 = tmp.path().join("m2.out");
+        std::fs::create_dir(&farm2).unwrap();
+        let e = farm(
+            &farm2,
+            &top,
+            &[],
+            &[],
+            &[(
+                tmp.path().join("home/.app/state.json"),
+                "home/.app/state.json".into(),
+            )],
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("became a link"), "{e:#}");
         // A name outside the pack's places is refused.
         assert!(farm(
             &farm_dir,

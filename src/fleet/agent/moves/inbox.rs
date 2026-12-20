@@ -168,9 +168,30 @@ fn take_capped(inbox: &Path, dir: &Path, sent: &Sent, max: u64) -> Result<()> {
     std::fs::rename(inbox, dir).context("taking the files sent over ssh")
 }
 
+/// What a folder to remove is renamed to first ([`tomb`]): `<name>.dead-<n>`.
+const TOMB: &str = ".dead-";
+
+/// Rename the folder `p` out of the way (`<p>.dead-<n>`) and answer its new path, to remove
+/// later (no lock held): a move that comes for the old name now gets a fresh one. `None` when it
+/// is not there.
+pub(super) fn tomb(p: &Path) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    std::fs::symlink_metadata(p).ok()?;
+    let mut name = p.file_name()?.to_os_string();
+    name.push(format!(
+        "{TOMB}{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let to = p.with_file_name(name);
+    std::fs::rename(p, &to).ok().map(|()| to)
+}
+
 /// The inboxes in the agent's folder `state_dir` that no move held here names (`held`) and
-/// that are older than [`ORPHAN_AFTER`] at `now`, for the caller to remove: a source that sent
-/// its files and then failed before the target heard of the move.
+/// that are older than [`ORPHAN_AFTER`] at `now` (a source that sent its files and then failed
+/// before the target heard of the move), each renamed out of the way ([`tomb`]) for the caller
+/// to remove once it holds no lock; and what an earlier removal left of its tombs.
 pub fn orphans(state_dir: &Path, held: &dyn Fn(&str) -> bool, now: SystemTime) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(state_dir.join(DIR)) else {
@@ -178,6 +199,10 @@ pub fn orphans(state_dir: &Path, held: &dyn Fn(&str) -> bool, now: SystemTime) -
     };
     for e in entries.flatten() {
         let p = e.path();
+        if e.file_name().to_string_lossy().contains(TOMB) {
+            out.push(p);
+            continue;
+        }
         if p.extension().is_none_or(|x| x != EXT) {
             continue;
         }
@@ -191,7 +216,7 @@ pub fn orphans(state_dir: &Path, held: &dyn Fn(&str) -> bool, now: SystemTime) -
             .and_then(|m| m.modified())
             .is_ok_and(|t| now.duration_since(t).unwrap_or_default() > ORPHAN_AFTER);
         if old {
-            out.push(p);
+            out.extend(tomb(&p));
         }
     }
     out
@@ -337,6 +362,18 @@ mod tests {
             "a fresh one stays"
         );
         let later = orphans(state, &|id| id == held, now + ORPHAN_AFTER * 2);
-        assert_eq!(later, [path(state, orphan)]);
+        // Renamed out of the way at once: a move coming for it now gets a fresh inbox.
+        assert_eq!(later.len(), 1);
+        assert!(!path(state, orphan).exists() && later[0].is_dir());
+        assert!(later[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("{orphan}.in.dead-")));
+        let fresh = open(state, orphan).unwrap();
+        assert!(fresh.is_dir() && fresh != later[0]);
+        assert!(path(state, held).is_dir());
+        // A tomb an earlier removal left (the agent stopped first) is found again.
+        assert_eq!(orphans(state, &|_| true, now), later);
     }
 }
