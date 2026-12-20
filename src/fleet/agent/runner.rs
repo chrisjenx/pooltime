@@ -315,6 +315,8 @@ impl HttpRelay {
             }
             500 | 503 => RelayError::Unreachable(why),
             502 if !json_error => RelayError::Unreachable("the server answered 502".into()),
+            // An older server's answer for a target that didn't come back within 20 s.
+            502 if why.contains("session is not running") => RelayError::UnknownTarget,
             // An older server's answer for any delivery error: retrying it could deliver twice.
             _ if why.is_empty() => RelayError::Refused(format!("the server answered {status}")),
             _ => RelayError::Refused(why),
@@ -5449,6 +5451,7 @@ esac
                         r#"{"error":"the target session is not running (or its machine is offline)"}"#,
                     ),
                     (502, r#"{"error":"session is not running"}"#),
+                    (502, r#"{"error":"refused: unknown format"}"#),
                     (502, "<html>bad gateway</html>"),
                     (500, ""),
                     (503, r#"{"error":"down for maintenance"}"#),
@@ -5486,8 +5489,13 @@ esac
             );
             assert_eq!(
                 relay.send(req.clone()).await,
-                Err(RelayError::Refused("session is not running".into())),
-                "an older server's delivery error is never retried"
+                Err(RelayError::UnknownTarget),
+                "an older server's not-running answer is retried"
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("refused: unknown format".into())),
+                "an older server's other delivery errors are never retried"
             );
             assert_eq!(
                 relay.send(req.clone()).await,

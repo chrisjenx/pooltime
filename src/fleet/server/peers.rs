@@ -1194,6 +1194,7 @@ mod tests {
             "no stand-in for the sender (too many stand-ins)",
             "no stand-in for the sender (that session id is a local session)",
             "delivery failed: connect <path> refused",
+            "delivery failed: the stand-in was gone",
         ] {
             assert_eq!(deliver_failure(refusal), (422, refusal.to_owned()));
         }

@@ -1045,17 +1045,23 @@ impl PeerManager {
                     .then_with(|| a.entry.session_id.cmp(&b.entry.session_id))
                     .then_with(|| a.machine.cmp(&b.machine))
             });
+            // One per session: the snapshot can list a moved session on both machines until
+            // the one it left reports again. The newest start wins.
             let mut seen = HashSet::new();
-            wanted.retain(|p| seen.insert(key_of(p)));
+            wanted.retain(|p| seen.insert(p.entry.session_id.clone()));
             wanted.truncate(MAX_PER_PROFILE);
             let by_key: HashMap<StandInKey, &RemotePeer> =
                 wanted.iter().map(|p| (key_of(p), *p)).collect();
-            // A stand-in whose session is now wanted under another key (it moved machines) goes
-            // at once: one session, one entry, and no clash with its own successor's name.
-            let wanted_ids: HashSet<&str> =
-                wanted.iter().map(|p| p.entry.session_id.as_str()).collect();
-            let moved =
-                |k: &StandInKey| !by_key.contains_key(k) && wanted_ids.contains(k.2.as_str());
+            // A stand-in whose session is now wanted under another key (it moved machines) is the
+            // same session: it never clashes with its successor's name, and it goes at once when
+            // the other key's entry started later (one session, one entry). An older or equal
+            // one (a stale listing) waits out the removal grace as usual.
+            let by_id: HashMap<&str, &RemotePeer> = wanted
+                .iter()
+                .map(|p| (p.entry.session_id.as_str(), *p))
+                .collect();
+            let elsewhere =
+                |k: &StandInKey| !by_key.contains_key(k) && by_id.contains_key(k.2.as_str());
             // Names this profile's sessions will see: live local sessions', and the stand-ins'
             // (the wanted ones and any still in their removal grace).
             let local_names: HashSet<String> =
@@ -1064,7 +1070,7 @@ impl PeerManager {
             let lingering = reg.children.iter().filter(|(k, _)| {
                 k.0 == profile.id
                     && !by_key.contains_key(*k)
-                    && !moved(k)
+                    && !elsewhere(k)
                     && !local.contains(k.2.as_str())
                     && !held_off.contains(&k.2)
             });
@@ -1088,7 +1094,11 @@ impl PeerManager {
                     let Some(child) = reg.children.get_mut(&key) else {
                         continue;
                     };
-                    if local.contains(key.2.as_str()) || held_off.contains(&key.2) || moved(&key) {
+                    let moved = elsewhere(&key)
+                        && by_id
+                            .get(key.2.as_str())
+                            .is_some_and(|p| p.entry.started_at > child.remote.entry.started_at);
+                    if local.contains(key.2.as_str()) || held_off.contains(&key.2) || moved {
                         true
                     } else if let Some(p) = by_key.get(&key) {
                         child.missing_since = None;
@@ -1425,10 +1435,12 @@ pub enum RelayError {
     UnknownTarget,
     /// The server or the target machine refused it; the text is for the sender.
     Refused(String),
-    /// No answer within 75 s; the message may still arrive. Never retried.
+    /// No confirmation (the server's 504: no answer within 75 s, or the target machine's
+    /// stand-in didn't confirm); the message may still arrive. Never retried.
     Timeout,
-    /// The server could not be reached, or it or the target machine failed (HTTP 500, 502,
-    /// 503): retried. The text says what went wrong.
+    /// The server could not be reached, or answered 500 or 503, or a 502 without a JSON error
+    /// (a proxy while it restarts): retried. A 502 with an error (an older server's delivery
+    /// failure) is not this. The text says what went wrong.
     Unreachable(String),
 }
 
@@ -1885,7 +1897,7 @@ impl PeerManager {
             .insert(id, tx);
         if standin.exited.load(Ordering::SeqCst) {
             forget();
-            return Err(DeliverError::NotWritten("the stand-in exited".into()));
+            return Err(DeliverError::NotWritten("the stand-in was gone".into()));
         }
         let msg = ToChild::Deliver {
             id,
@@ -1897,7 +1909,7 @@ impl PeerManager {
                 .tx
                 .send(msg)
                 .await
-                .map_err(|_| DeliverError::NotWritten("the stand-in exited".into()))?;
+                .map_err(|_| DeliverError::NotWritten("the stand-in was gone".into()))?;
             // Past here the stand-in has the line: it may have written it.
             rx.await
                 .map_err(|_| DeliverError::Unconfirmed("the stand-in exited"))?
@@ -2093,7 +2105,8 @@ impl PeerManager {
             let names = reg
                 .children
                 .iter()
-                .filter(|(k, _)| k.0 == profile.id)
+                // A child of the sender's own session (on the machine it left) is not a clash.
+                .filter(|(k, _)| k.0 == profile.id && k.2 != cmd.from_session)
                 .map(|(_, c)| c.remote.entry.name.as_str())
                 .chain([from_name.as_str()]);
             for n in names.filter_map(name_key) {
@@ -2741,10 +2754,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(entries(&dir)[0]["name"], "api");
-        // It moves to mini-2: the old stand-in goes at once (no grace), and the new one
-        // doesn't clash with it.
+        // Listed on mini-2 with the same start (not known to be newer): the old stand-in
+        // waits out the grace, but the new one doesn't clash with it.
+        let mut same = p.clone();
+        same.machine = "mini-2".into();
+        m.apply("r2", std::slice::from_ref(&same), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(m.standins().await.len(), 2);
+        let n = entries(&dir);
+        assert!(n.iter().all(|e| e["name"] == "api"), "{n:?}");
+        m.release_session("aaaa1111", Duration::ZERO, Duration::from_secs(1))
+            .await;
+        m.unhold("aaaa1111").await;
+        // It moves to mini-2 (started there later): the old stand-in goes at once (no grace),
+        // and the new one doesn't clash with it.
+        m.apply("r3", std::slice::from_ref(&p), Instant::now())
+            .await
+            .unwrap();
         p.machine = "mini-2".into();
-        m.apply("r2", std::slice::from_ref(&p), Instant::now())
+        p.entry.started_at = Some(2);
+        m.apply("r4", std::slice::from_ref(&p), Instant::now())
             .await
             .unwrap();
         assert_eq!(
@@ -2755,6 +2785,73 @@ mod tests {
         let e = &entries(&dir)[0];
         assert_eq!(e["name"], "api");
         assert_eq!(e["pooltimePeer"]["machine"], "mini-2");
+    }
+
+    #[tokio::test]
+    async fn a_session_listed_on_two_machines_gets_one_plain_standin() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        let mut old = peer("default", "mini-1", "aaaa1111", 1);
+        old.entry.name = "api".into();
+        m.apply("r1", std::slice::from_ref(&old), Instant::now())
+            .await
+            .unwrap();
+        // Moved to mini-2 (started later there), still listed on mini-1 until it reports.
+        let mut new = old.clone();
+        new.machine = "mini-2".into();
+        new.entry.started_at = Some(2);
+        let both = [old.clone(), new.clone()];
+        m.apply("r2", &both, Instant::now()).await.unwrap();
+        assert_eq!(
+            m.standins().await,
+            vec![key("default", "mini-2", "aaaa1111")]
+        );
+        eventually("one entry", || entries(&dir).len() == 1).await;
+        assert_eq!(entries(&dir)[0]["name"], "api", "no clash with itself");
+        // Once mini-1 stops listing it, the name stays plain (nothing stuck).
+        m.apply("r3", std::slice::from_ref(&new), Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(entries(&dir)[0]["name"], "api");
+        assert_eq!(fake.spawned(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stale_listing_elsewhere_does_not_stop_a_newer_standin_at_once() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let mut current = peer("default", "mini-2", "aaaa1111", 2);
+        current.entry.name = "api".into();
+        let t0 = Instant::now();
+        m.apply("r1", std::slice::from_ref(&current), t0)
+            .await
+            .unwrap();
+        // mini-2 blips out of the snapshot while a stale, older listing on mini-1 shows up.
+        let mut stale = current.clone();
+        stale.machine = "mini-1".into();
+        stale.entry.started_at = Some(1);
+        m.apply("r2", std::slice::from_ref(&stale), t0)
+            .await
+            .unwrap();
+        let k = key("default", "mini-2", "aaaa1111");
+        assert!(m.standins().await.contains(&k), "kept within the grace");
+        // Back before the grace runs out: the same stand-in.
+        m.apply(
+            "r3",
+            std::slice::from_ref(&current),
+            t0 + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(m.standins().await, vec![k]);
+        assert_eq!(
+            fake.spawned(),
+            2,
+            "only the stale listing's own stand-in was added"
+        );
     }
 
     #[tokio::test]
@@ -4096,6 +4193,35 @@ mod tests {
             .find(|e| e["sessionId"] == "fedcba9876")
             .unwrap();
         assert_eq!(e["name"], "fedcba98 (mini-2)");
+    }
+
+    #[tokio::test]
+    async fn a_moved_sender_does_not_clash_with_its_old_standin() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let dir = tmp.0.join("default/sessions");
+        put_real_entry(&dir, &tmp, std::process::id(), "target-1");
+        let mut old = peer("default", "mini-1", "sender-1", 1);
+        old.entry.name = "api".into();
+        m.apply("r1", std::slice::from_ref(&old), Instant::now())
+            .await
+            .unwrap();
+        // The session now on mini-2 messages before the snapshot follows it.
+        let mut a = args(
+            "target-1",
+            "mini-2",
+            "sender-1",
+            &peer_line(Path::new(REMOTE_SOCK), "m1", "hi", None),
+        );
+        a.from_name = "api".into();
+        m.deliver(&a).await.unwrap();
+        let last = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            content_of(&last).contains("from-name=\"api\""),
+            "{}",
+            content_of(&last)
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -3126,8 +3126,10 @@ also start new fleet sessions with the `fleet_start` tool, and stop or remove th
   case). A session without a name shows the first 8 characters of its session id with the
   machine, for example `0a1b2c3d (mini-a)`, until it gets a name. Once a stand-in shows its
   machine because of a clash it keeps it while it runs, so a name a session uses doesn't change
-  under it; a clash that comes later renames the stand-in in place. When a session moves to
-  another machine, its old stand-in goes at once, so the new one doesn't clash with it. The machine is always in the stand-in's peer entry (`pooltimePeer`) and
+  under it; a clash that comes later renames the stand-in in place. A session listed on two
+  machines (it moved, and the machine it left hasn't reported yet) gets one stand-in, for the
+  newest start, and never clashes with itself. Its old stand-in goes at once when the session
+  started later on the new machine, else after the usual 15 seconds. The machine is always in the stand-in's peer entry (`pooltimePeer`) and
   in every failure notice. Its folder is the remote session's folder, as the remote machine
   reports it (it need not exist here).
 - **Same profile only.** A stand-in lives only in the same Claude Code profile as the session it
