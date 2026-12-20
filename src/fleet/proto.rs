@@ -1950,6 +1950,10 @@ pub enum Command {
     /// Either side: give the move up and undo what it did here.
     MoveAbort {
         move_id: String,
+        /// Why the server gave the move up (a side's failure), for the session's note; none
+        /// for the owner's abort. Older agents ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The peers on the other machines, replacing the agent's stand-ins; `rev` identifies the
     /// list.
@@ -2220,6 +2224,7 @@ mod tests {
             },
             Command::MoveAbort {
                 move_id: "m0123456789abcdef".into(),
+                reason: None,
             },
         ];
         for cmd in cmds {

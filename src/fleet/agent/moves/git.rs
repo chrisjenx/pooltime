@@ -397,11 +397,14 @@ pub fn bundle(state: &CodeState, out_file: &Path) -> Result<()> {
         state.upstream.as_deref().and_then(commit_of)
     };
     let mut not: Vec<String> = cut.map(|c| format!("^{c}")).into_iter().collect();
-    let mut count_args = vec!["rev-list", "--count"];
-    count_args.extend(tips.iter().map(String::as_str));
+    // Counted for the session's own tip (its branch or HEAD), not with the WIP ref: a ref the
+    // cut holds is left out of the bundle, and a detached HEAD the target asks for by name
+    // must be in it ("couldn't find remote ref HEAD"), as must its branch.
+    let mut count_args = vec!["rev-list", "--count", tips[0].as_str()];
     count_args.extend(not.iter().map(String::as_str));
     if run(top, &count_args)? == "0" {
-        // Nothing new: git won't write an empty bundle, so carry HEAD itself.
+        // Nothing new on it: git leaves out a ref with no new commit (and won't write an
+        // empty bundle), so carry HEAD's commit itself.
         not = out(
             top,
             &[
@@ -1275,6 +1278,38 @@ mod tests {
         let wt = apply(&target, &out, &st, &target.join(".claude/worktrees"), "x").unwrap();
         assert_eq!(git(&wt, &["rev-parse", "HEAD"]), st.head);
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "wip\n");
+    }
+
+    #[test]
+    fn a_detached_head_on_the_default_branch_with_wip_carries_head() {
+        // HEAD sits on a pushed commit of the default branch, with uncommitted work: the cut
+        // holds HEAD, and git would leave it out of the bundle (the target then can't find
+        // "HEAD" in it).
+        let w = World::new();
+        git(&w.src, &["checkout", "-q", "--detach", "HEAD"]);
+        write(&w.src, "a.txt", "wip\n");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        assert!(st.branch.is_none() && st.wip.is_some());
+        let out = w.root.join("pack.bundle");
+        bundle(&st, &out).unwrap();
+        let heads = git(&w.src, &["bundle", "list-heads", out.to_str().unwrap()]);
+        assert!(heads.lines().any(|l| l.ends_with(" HEAD")), "{heads}");
+        let target = w.target("dst");
+        let wt = apply(&target, &out, &st, &target.join(".claude/worktrees"), "x").unwrap();
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), st.head);
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "wip\n");
+    }
+
+    #[test]
+    fn a_branch_at_the_default_branch_with_wip_carries_the_branch() {
+        let w = World::new();
+        git(&w.src, &["checkout", "-q", "-b", "feat"]);
+        write(&w.src, "a.txt", "wip\n");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let out = w.root.join("pack.bundle");
+        bundle(&st, &out).unwrap();
+        let heads = git(&w.src, &["bundle", "list-heads", out.to_str().unwrap()]);
+        assert!(heads.contains("refs/heads/feat"), "{heads}");
     }
 
     #[test]

@@ -323,6 +323,7 @@ async fn an_abort_before_the_commit_tells_both_sides() {
     assert_eq!(rec["state"], "aborting");
     let abort = FleetCommand::MoveAbort {
         move_id: id.clone(),
+        reason: None,
     };
     assert_eq!(commands(&f, &laptop).await, vec![abort.clone()]);
     assert_eq!(commands(&f, &mini).await, vec![abort]);

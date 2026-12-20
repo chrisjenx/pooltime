@@ -507,8 +507,13 @@ pub fn resume(ctx: &Arc<MoveCtx>) {
 /// `MoveAbort`: give the move up on whichever side this agent is. A move it never heard of is
 /// kept as aborted, so a late command for it is refused.
 pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    abort_because(ctx, id, None)
+}
+
+/// [`abort`], the server saying why (a side's failure): the session's note says so.
+pub fn abort_because(ctx: &Arc<MoveCtx>, id: &str, reason: Option<&str>) -> Result<()> {
     match ctx.moves.get(id) {
-        Some(r) if r.side == MoveSide::Source => source::abort(ctx, id),
+        Some(r) if r.side == MoveSide::Source => source::abort(ctx, id, reason),
         Some(_) => target::abort(ctx, id),
         None => {
             let mut rec = AgentMove::new(id, "", MoveSide::Unknown, "");
