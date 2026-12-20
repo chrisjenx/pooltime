@@ -2928,14 +2928,28 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   `/usr/bin/security` (which the item trusts, so no dialog), and never needs anyone to answer a
   Keychain dialog: a write from another program would change who may read the item silently, and
   every later read (Claude Code's own too) would then ask for the login Keychain's password. A
-  sign-in in the Keychain moves while Claude Code's copy stays in the item: once the broker has
-  it, the deny keeps Claude Code here off the upstream, so it never refreshes that copy, and the
-  broker serves the name (see "When the store can't be edited" below for when it moves). Nothing
-  is taken out of the Keychain, so nothing is put back. Every `security` run is stopped and fails
-  after 5 seconds in the agent (`--auto`; nobody would see a dialog) and after 60 seconds in a
-  terminal. After a pass with a Keychain read that failed (refused, or stopped), the agent waits
-  2 minutes before the next, then twice as long each time it fails again, up to 4 hours; it says
-  so once when that starts and once when the Keychain reads again.
+  sign-in in the Keychain moves while Claude Code's copy stays in the item, and only at a pass
+  with no Claude Code process of the profile running (none can then be connected to the server
+  or refresh it meanwhile; a session isn't relied on to drop a server denied mid-session). Once
+  the broker has it, the deny keeps Claude Code here off the upstream, so it never refreshes that
+  copy, and the broker serves the name. A hand-over that got no answer is denied here at once
+  (the broker may hold its successor) until the fleet server says it took it (kept) or never used
+  it (let go). If a sign-in is in `.credentials.json` too, that copy is taken out as usual; only
+  the Keychain's stays. Nothing is taken out of the Keychain, so nothing is put back. Every
+  `security` run is stopped and fails after 5 seconds in the agent (`--auto`; nobody would see a
+  dialog) and after 60 seconds in a terminal. After a pass with a Keychain read that failed
+  (refused, or stopped), or a held sign-in that couldn't be settled, the agent waits 2 minutes
+  before the next, then twice as long each time it fails again, up to 4 hours; it says so once
+  when that starts and once when passes work again. Only a `security` that ran counts.
+- **A deny stays while Claude Code holds the used-up copy.** The hash of the refresh token
+  handed over is recorded (never the token). Whenever a moved name would stop being brokered here
+  (`use --skip NAME`, the broker dropping it, a revoked machine token, `agent service
+  uninstall`), its deny entry stays as long as Claude Code's store still holds that refresh token
+  (a store that can't be read counts as holding it), and pooltime says so once: signing in to the
+  server again with `/mcp` in that profile replaces the old copy, and the deny goes after that
+  (after an uninstall, remove it from `settings.json` yourself). A record of moved names
+  (`mcp-adopted-<profile>.json`) that can't be read changes nothing: brokered servers and their
+  denies stay as they are.
 - **`.credentials.json`** (Linux, or a profile without the Keychain) is edited only for those
   entries: read, read again just before writing (anything changed: start over), write, read back.
   A store the write damaged (it read back cut short or not JSON) is put back as it was; a read
@@ -2988,11 +3002,14 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
     needs a new sign-in with `/mcp`.
   - **Held out of the Keychain by an older pooltime.** Never written back. The next pass hands
     it to the broker: taken, or the broker already serves the name, and the held copy is dropped;
-    a dead copy (`invalid_grant`) is dropped. If the broker refuses it (this machine may not
-    adopt, say), the copy stays held, the agent says so once and stops trying it (`agent doctor`
-    shows it); `pooltime agent mcp adopt` in a terminal tries again. `--restore` (and adopting
-    turned off) says pooltime no longer edits the Keychain and keeps the copy: sign in to the
-    server again with `/mcp` if you need it here.
+    a dead copy (422 with `invalid_grant`) is dropped. Refused as not allowed or not valid (403,
+    400), the copy stays held, the agent says so once and stops trying it (`agent doctor` shows
+    it); `pooltime agent mcp adopt` in a terminal tries again. Any other refusal (a refused client,
+    424, 409, 429, 401, 404) or no answer is tried again later, under the backoff above. A new
+    sign-in for the name in Claude Code (another refresh token) replaces the held copy, which is
+    dropped, and the new one moves. `pooltime agent mcp adopt --drop NAME` deletes a held copy
+    (put back nowhere). `--restore` (and adopting turned off) says pooltime no longer edits the
+    Keychain and keeps the copy: sign in to the server again with `/mcp` if you need it here.
   - The broker took it, but a session later saves an older copy of the store with it (Claude
     Code rewrites the whole store): the agent knows that refresh token by its hash (in
     `mcp-adopted-<profile>.json`, never the token) and takes it out of `.credentials.json` again
@@ -3022,7 +3039,7 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   signed in on claude.ai, not by Claude Code; out of scope).
 - **Already brokered.** For a name the broker serves at the same URL and that works, nothing is
   sent: the laptop switches to the broker's sign-in and keeps its own unused (it may be another
-  account; `--skip NAME` goes back to it). At another URL the name stays on the laptop (pointing a
+  account; `--skip NAME` stops using the broker for it here). At another URL the name stays on the laptop (pointing a
   name elsewhere is `server mcp login`'s). One whose sign-in the server refused (`needs_login`)
   takes the laptop's.
 - **Interrupted transfers.** The server keeps a hash (never the token) of each refresh token it

@@ -632,6 +632,11 @@ pub enum AgentMcpCmd {
         /// wanted).
         #[arg(long, conflicts_with_all = ["names", "all", "dry_run", "auto"])]
         restore: bool,
+        /// Delete the copy this machine holds of NAME's sign-in (one an unsettled move, or an
+        /// older pooltime, took out of Claude Code's store), putting it back nowhere; repeat for
+        /// more.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["names", "all", "dry_run", "auto", "restore"])]
+        drop: Vec<String>,
     },
     /// Claude Code's headersHelper for brokered servers: prints this machine's fleet token as
     /// an Authorization header, only for its own fleet server's proxy URL and never to a
@@ -703,11 +708,47 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
             .map(|(path, n)| format!("{n} (in {path})")),
     );
     let settings = p.dir.join("settings.json");
+    // A used-up sign-in Claude Code still holds keeps its deny; a record of what was handed
+    // over that can't be read keeps everything as it is (fail closed).
+    let adopted = match agent::adopt::adopted_checked(dir, &p.id) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!(
+                "warning: {e:#}: brokered MCP servers and their denies left as they are (fix or \
+                 remove the file, then run this again)"
+            );
+            return Ok(());
+        }
+    };
+    let handed: Vec<&agent::adopt::AdoptedName> = adopted
+        .iter()
+        .filter(|a| a.handed.is_some() || a.unsettled)
+        .collect();
+    let kept = if handed.is_empty() {
+        Vec::new()
+    } else {
+        agent::adopt::still_held_copies(
+            &handed,
+            &crate::claude_code::mcp_oauth::stores(&p.dir, &home),
+        )
+    };
+    for a in &kept {
+        println!("{}", agent::adopt::kept_deny_line(a));
+    }
+    if !kept.is_empty() {
+        println!(
+            "with the agent gone nothing takes those deny entries out later: once signed in again, \
+             remove them from {} (or install the agent again)",
+            settings.display()
+        );
+    }
+    let keep_denied: Vec<String> = kept.iter().map(|a| a.url.clone()).collect();
     let place = agent::mcp::Place {
         claude_json: &cj,
         settings: &settings,
         state_dir: dir,
         profile: &p.id,
+        keep_denied: &keep_denied,
     };
     agent::mcp::apply(&place, &cfg.server, "", &[], agreed.as_ref())?;
     if agent::mcp::load_pool(dir, &p.id).written.is_some() {
@@ -1090,7 +1131,26 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             dry_run,
             auto,
             restore,
+            drop,
         } => {
+            if !drop.is_empty() {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+                let profile = set.default();
+                let gone = agent::adopt::drop_held(dir, &profile.id, &drop)?;
+                for n in &drop {
+                    if !gone
+                        .iter()
+                        .any(|g| g == n || g.split(' ').next() == Some(n.as_str()))
+                    {
+                        println!("{n}: no held copy");
+                    }
+                }
+                for g in &gone {
+                    println!("{g}: held copy dropped (put back nowhere; sign in again with /mcp if you need it here)");
+                }
+                return Ok(0);
+            }
             if restore {
                 let (lines, ok) = restore_held(dir, &cfg, true).await?;
                 if lines.is_empty() {

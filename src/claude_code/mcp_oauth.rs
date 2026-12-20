@@ -666,6 +666,11 @@ impl PutBack {
     }
 }
 
+/// Whether a store, as [`Store::describe`] names it, is a Keychain item.
+pub fn is_keychain(describe: &str) -> bool {
+    describe.starts_with("the Keychain item ")
+}
+
 /// Whether any of `held` was taken out of a store pooltime no longer edits (Claude Code's
 /// Keychain item, by an older version): it is never put back there.
 pub fn held_in_unedited(stores: &[Box<dyn Store>], held: &[Held]) -> bool {
