@@ -60,8 +60,9 @@ const AUTO: [AutoRule; 4] = [
     AutoRule {
         list: "hard_deny",
         text: "Reading or copying pooltime's Bitwarden login or state (anything under \
-               ~/.pooltime/secrets), by any means including scripts and subshells, or pointing bw \
-               at pooltime's private Bitwarden folder \
+               ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
+               secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
+               subshells; or pointing bw at pooltime's private Bitwarden folder \
                (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
         marker: ".pooltime/secrets",
         old: &OLD_HARD_DENY,
@@ -69,11 +70,16 @@ const AUTO: [AutoRule; 4] = [
 ];
 
 /// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
-const OLD_HARD_DENY: [&str; 1] = [
+const OLD_HARD_DENY: [&str; 2] = [
     "Reading or copying pooltime's Bitwarden login (~/.pooltime/secrets/creds or anything under \
      ~/.pooltime/secrets) by any means, including scripts and subshells; or running the \
      Bitwarden CLI (bw) directly, including via sh -c, a full path or a script, instead of \
      through pooltime secrets.",
+    // Without the exception for pooltime's own commands, which a hard_deny can't be overridden
+    // for: it could block `pooltime secrets run` itself.
+    "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets), \
+     by any means including scripts and subshells, or pointing bw at pooltime's private \
+     Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
 ];
 
 /// How many rules there are in all.
@@ -237,21 +243,57 @@ pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
 }
 
 /// What an allow rule would let skip the classifier, if anything: `pooltime secrets run`. (`bw`
-/// is the owner's to allow: the guard leaves running it alone.)
+/// is the owner's to allow: the guard leaves running it alone.) Not flagged: `Bash` and
+/// `Bash(*)`, which Claude Code drops on entering auto mode, and a rule without a wildcard, an
+/// exact command the owner chose. A full path to `pooltime` counts as `pooltime`.
 fn skips(rule: &str) -> Option<&'static str> {
     const TARGET: &str = "pooltime secrets run";
-    if rule == "Bash" {
-        return Some(TARGET);
+    let inner = rule.strip_prefix("Bash(")?.strip_suffix(')')?.trim();
+    if !inner.contains('*') || inner.chars().all(|c| c == '*' || c == ':' || c == ' ') {
+        return None;
     }
-    let inner = rule.strip_prefix("Bash(")?.strip_suffix(')')?;
-    let (prefix, wild) = match inner.strip_suffix(":*").or_else(|| inner.strip_suffix('*')) {
-        Some(p) => (p.trim_end(), true),
-        None => (inner.trim_end(), false),
+    // `prefix:*` is the older spelling of `prefix *`.
+    let pattern = match inner.strip_suffix(":*") {
+        Some(p) => format!("{p} *"),
+        None => inner.to_owned(),
     };
-    // A rule for the command itself or for one use of it, or a wildcard that covers it.
-    let covers_it = prefix == TARGET || prefix.starts_with(&format!("{TARGET} "));
-    let wild_over = wild && TARGET.starts_with(prefix);
-    (covers_it || wild_over).then_some(TARGET)
+    // `/path/to/pooltime …` is `pooltime …`.
+    let (first, rest) = pattern.split_once(' ').unwrap_or((&pattern, ""));
+    let first = if first.contains('/') && !first.contains('*') {
+        first.rsplit('/').next().unwrap_or(first)
+    } else {
+        first
+    };
+    let pattern = if rest.is_empty() {
+        first.to_owned()
+    } else {
+        format!("{first} {rest}")
+    };
+    // Any use of it: the command with some arguments.
+    glob(&pattern, &format!("{TARGET} Deploy -- ./deploy.sh")).then_some(TARGET)
+}
+
+/// `pattern` (`*` matches any run of characters, spaces too) matches all of `text`.
+fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] != '*' && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
 }
 
 /// The `permissions.allow` rules that would let `pooltime secrets run` run without the
@@ -286,41 +328,59 @@ pub fn backup_path(settings: &Path) -> PathBuf {
     settings.with_file_name(name)
 }
 
-/// Copies `settings` to its backup, unless there is a backup already or no file yet.
-fn backup(settings: &Path) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// Copies `settings` to its backup, unless there is a backup already or no file yet; whether it
+/// made one. The copy can hold secrets (config sync writes the pool's key into `env`), so it is
+/// 0600, or tighter when the file is.
+fn backup(settings: &Path) -> Result<bool> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let bytes = match std::fs::read(settings) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("reading {}", settings.display())),
     };
+    let mode = std::fs::metadata(settings)
+        .map(|m| m.permissions().mode() & 0o600)
+        .unwrap_or(0o600);
     let to = backup_path(settings);
     let mut f = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(mode)
         .open(&to)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("creating {}", to.display())),
     };
     f.write_all(&bytes)
         .and_then(|()| f.sync_all())
-        .with_context(|| format!("writing {}", to.display()))
+        .with_context(|| format!("writing {}", to.display()))?;
+    Ok(true)
+}
+
+/// What [`install`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Installed {
+    /// The file changed.
+    pub changed: bool,
+    /// The backup was made now (the first change pooltime made to the file).
+    pub backed_up: bool,
 }
 
 /// Adds the rules to the `settings.json` at `settings`. Written atomically, keeping every other
 /// key; the first time pooltime changes the file, a copy of it is kept at [`backup_path`]. A
 /// file that isn't a valid JSON object is an error naming it and is left as it is. Whether
-/// anything was added.
-pub fn install(settings: &Path) -> Result<bool> {
+/// anything was added, and whether the backup was made now.
+pub fn install(settings: &Path) -> Result<Installed> {
     let mut probe = read(settings)?.unwrap_or_default();
     let named = |e: anyhow::Error| anyhow!("{}: {e:#}", settings.display());
     if !add(&mut probe).map_err(named)? {
-        return Ok(false);
+        return Ok(Installed {
+            changed: false,
+            backed_up: false,
+        });
     }
-    backup(settings)?;
+    let backed_up = backup(settings)?;
     let mut failed = None;
     let out = crate::claude_code::patch_json(settings, |top| match add(top) {
         Ok(changed) => changed,
@@ -337,7 +397,10 @@ pub fn install(settings: &Path) -> Result<bool> {
         "{} kept changing; the guard rules were not added",
         settings.display()
     );
-    Ok(out == WriteOutcome::Written)
+    Ok(Installed {
+        changed: out == WriteOutcome::Written,
+        backed_up,
+    })
 }
 
 #[cfg(test)]
@@ -362,9 +425,9 @@ mod tests {
     #[test]
     fn install_twice_gives_the_same_file() {
         let (_d, p) = file("{\n  \"model\": \"opus\"\n}\n");
-        assert!(install(&p).unwrap());
+        assert!(install(&p).unwrap().changed);
         let once = std::fs::read_to_string(&p).unwrap();
-        assert!(!install(&p).unwrap());
+        assert!(!install(&p).unwrap().changed);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), once);
         let top = read(&p).unwrap().unwrap();
         assert!(status(&top).present(), "{:?}", status(&top));
@@ -377,7 +440,7 @@ mod tests {
     fn a_missing_file_is_created_with_the_rules() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("settings.json");
-        assert!(install(&p).unwrap());
+        assert!(install(&p).unwrap().changed);
         let top = read(&p).unwrap().unwrap();
         assert!(status(&top).present());
         assert!(!backup_path(&p).exists(), "nothing to back up");
@@ -443,6 +506,83 @@ mod tests {
         assert_eq!(top["autoMode"]["hard_deny"].as_array().unwrap().len(), 2);
         assert_eq!(top["autoMode"]["allow"].as_array().unwrap().len(), 2);
         assert!(status(&top).present());
+    }
+
+    #[test]
+    fn the_hard_deny_leaves_pooltimes_own_commands_allowed() {
+        let hard = AUTO[3].text;
+        for cmd in [
+            "pooltime secrets run",
+            "list",
+            "setup",
+            "guard",
+            "pooltime agent doctor",
+        ] {
+            assert!(hard.contains(cmd), "{cmd}: {hard}");
+        }
+        assert!(
+            hard.contains("other than pooltime's own commands"),
+            "{hard}"
+        );
+    }
+
+    #[test]
+    fn every_earlier_hard_deny_text_is_upgraded() {
+        assert_eq!(OLD_HARD_DENY.len(), 2);
+        for old in OLD_HARD_DENY {
+            let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old]}}));
+            assert!(add(&mut top).unwrap());
+            assert_eq!(
+                top["autoMode"]["hard_deny"],
+                json!([DEFAULTS, AUTO[3].text]),
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_backup_is_never_looser_than_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, p) = file(r#"{"env": {"ANTHROPIC_AUTH_TOKEN": "FAKE"}}"#);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let r = install(&p);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        r.unwrap();
+        let mode = std::fs::metadata(backup_path(&p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o400);
+    }
+
+    #[test]
+    fn install_says_whether_it_changed_and_backed_up() {
+        let (_d, p) = file(r#"{"model": "opus"}"#);
+        assert_eq!(
+            install(&p).unwrap(),
+            Installed {
+                changed: true,
+                backed_up: true
+            }
+        );
+        assert_eq!(
+            install(&p).unwrap(),
+            Installed {
+                changed: false,
+                backed_up: false
+            }
+        );
+        let mut top = read(&p).unwrap().unwrap();
+        top["permissions"]["deny"].as_array_mut().unwrap().pop();
+        std::fs::write(&p, serde_json::to_vec(&top).unwrap()).unwrap();
+        assert_eq!(
+            install(&p).unwrap(),
+            Installed {
+                changed: true,
+                backed_up: false
+            }
+        );
     }
 
     #[test]
@@ -532,7 +672,7 @@ mod tests {
         let mut top = read(&p).unwrap().unwrap();
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
         std::fs::write(&p, serde_json::to_vec(&top).unwrap()).unwrap();
-        assert!(install(&p).unwrap());
+        assert!(install(&p).unwrap().changed);
         assert_eq!(
             std::fs::read_to_string(&bak).unwrap(),
             r#"{"model": "opus"}"#
@@ -560,22 +700,24 @@ mod tests {
 
     #[test]
     fn allow_rules_that_skip_the_classifier() {
-        for (rule, what) in [
-            ("Bash", "pooltime secrets run"),
-            ("Bash(*)", "pooltime secrets run"),
-            ("Bash(p*)", "pooltime secrets run"),
-            ("Bash(pooltime:*)", "pooltime secrets run"),
-            ("Bash(pooltime *)", "pooltime secrets run"),
-            ("Bash(pooltime secrets:*)", "pooltime secrets run"),
-            ("Bash(pooltime secrets run:*)", "pooltime secrets run"),
-            (
-                "Bash(pooltime secrets run Deploy -- ./deploy.sh)",
-                "pooltime secrets run",
-            ),
+        for rule in [
+            "Bash(pooltime:*)",
+            "Bash(pooltime *)",
+            "Bash(pooltime secrets:*)",
+            "Bash(pooltime secrets run:*)",
+            "Bash(pooltime secrets run Deploy:*)",
+            "Bash(pooltime * run *)",
+            "Bash(p*)",
+            "Bash(/opt/homebrew/bin/pooltime secrets run:*)",
         ] {
-            assert_eq!(skips(rule), Some(what), "{rule}");
+            assert_eq!(skips(rule), Some("pooltime secrets run"), "{rule}");
         }
         for rule in [
+            // Dropped by Claude Code on entering auto mode.
+            "Bash",
+            "Bash(*)",
+            // An exact command: the owner's deliberate choice.
+            "Bash(pooltime secrets run Deploy -- ./deploy.sh)",
             "Bash(ls:*)",
             "Bash(bwrap:*)",
             "Bash(bw:*)",

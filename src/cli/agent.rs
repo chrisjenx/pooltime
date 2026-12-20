@@ -1516,7 +1516,8 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
             );
             let home = crate::config::home_dir();
-            let served = cfg.profile_dirs(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
+            // As the service resolves them, not from this shell's CLAUDE_CONFIG_DIR.
+            let served = super::secrets::served_dirs(&cfg);
             report
                 .lines
                 .extend(super::secrets::guard_checks(home.as_deref(), &served));

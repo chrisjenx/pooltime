@@ -132,10 +132,12 @@ Bitwarden product with its own logins to manage.
     infra-apply command>` when the user asked for that deploy, release or infra update.
   - `autoMode.soft_deny`: `pooltime secrets run` for anything not asked for, or with a command
     that prints, copies, uploads, encodes or writes the environment or a key.
-  - `autoMode.hard_deny`: reading or copying anything under `~/.pooltime/secrets` by any means,
-    or pointing `bw` at pooltime's private folder
-    (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`). The earlier draft's text, which also
-    forbade running `bw`, is replaced in place.
+  - `autoMode.hard_deny`: reading or copying anything under `~/.pooltime/secrets` by any means
+    other than pooltime's own commands (`pooltime secrets run/list/setup/guard`,
+    `pooltime agent doctor`), or pointing `bw` at pooltime's private folder
+    (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`). The exception is needed because
+    nothing overrides a hard_deny, `allow` included. Earlier drafts' texts (one forbade running
+    `bw`, one had no exception) are replaced in place.
   - Each `autoMode` list gets `"$defaults"` first when it lacks it (a list without it loses the
     built-ins). The owner's entries and order stay. A deny rule is recognized by its exact text;
     an auto mode rule by its exact text or a marker phrase (`pooltime secrets run`, or
@@ -144,7 +146,8 @@ Bitwarden product with its own logins to manage.
     2-space indent, refuses a file that isn't a JSON object); a one-time backup
     `settings.json.pooltime-bak` (mode 0600, never overwritten).
   - Commands: `pooltime secrets guard [--profile DIR]... [--check]` (default: every profile the
-    agent serves; `--check` exits 1 when one lacks them), for the fleet's provisioning step;
+    agent's service serves, resolved as the service does, never from the caller's
+    `CLAUDE_CONFIG_DIR`; `--check` exits 1 when one lacks them), for the fleet's provisioning step;
     `pooltime agent doctor` reports `present / missing / partly` per served profile when the
     login file exists, and warns about a `permissions.allow` rule that lets
     `pooltime secrets run` skip the classifier; `pooltime agent doctor --fix` asks per

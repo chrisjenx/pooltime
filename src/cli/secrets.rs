@@ -411,9 +411,20 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
 
 /// The Claude Code profile folders the fleet agent serves here; none without an agent.
 pub fn served_profiles(paths: &crate::config::Paths) -> Vec<PathBuf> {
-    crate::fleet::agent::config::AgentConfig::load(&paths.fleet_dir())
-        .map(|cfg| cfg.profile_dirs(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)))
+    served_profiles_in(&paths.fleet_dir())
+}
+
+fn served_profiles_in(fleet_dir: &Path) -> Vec<PathBuf> {
+    crate::fleet::agent::config::AgentConfig::load(fleet_dir)
+        .map(|cfg| served_dirs(&cfg))
         .unwrap_or_default()
+}
+
+/// The profiles the agent's service serves, resolved as the service does: from agent.toml (its
+/// profiles, its config dir, the `claude` command's `env CLAUDE_CONFIG_DIR=` prefix), else
+/// `~/.claude`. Never from the caller's `CLAUDE_CONFIG_DIR`, which the service doesn't inherit.
+pub fn served_dirs(cfg: &crate::fleet::agent::config::AgentConfig) -> Vec<PathBuf> {
+    cfg.profile_dirs(None)
 }
 
 fn settings_of(dir: &Path) -> PathBuf {
@@ -436,50 +447,54 @@ fn guard_hint(dirs: &[PathBuf]) -> Option<String> {
 }
 
 /// `guard`: adds the rules to each profile in `dirs` (with `check`, only reports). Exit 1 when a
-/// profile lacks them after, its settings can't be read or written, or an allow rule lets
-/// `pooltime secrets run` skip the classifier.
+/// profile lacks them after, or its settings can't be read or written; with `check`, also when an
+/// allow rule lets `pooltime secrets run` skip the classifier (without, that is reported only:
+/// the rules can't fix it).
 fn guard(dirs: &[PathBuf], check: bool, out: &mut dyn Write) -> i32 {
     let mut code = 0;
     for dir in dirs {
         let settings = settings_of(dir);
-        let lines = if check {
-            guard_lines(dir)
-        } else {
+        if !check {
             match guard::install(&settings) {
-                Ok(added) => {
-                    let bak = guard::backup_path(&settings);
-                    let _ = match (added, bak.exists()) {
-                        (true, true) => writeln!(
-                            out,
-                            "{}: guard rules added (pooltime's first change kept the file as it \
-                             was in {})",
-                            settings.display(),
-                            bak.display()
-                        ),
-                        (true, false) => {
-                            writeln!(out, "{}: guard rules added", settings.display())
-                        }
-                        (false, _) => {
-                            writeln!(out, "{}: guard rules already there", settings.display())
-                        }
-                    };
-                    // Only what the rules can't fix: an allow rule that skips the classifier.
-                    guard_lines(dir).into_iter().skip(1).collect()
+                Ok(done) => {
+                    let _ = writeln!(out, "{}", installed_line(&settings, done));
                 }
-                Err(e) => vec![Check {
-                    mark: Mark::Fail,
-                    text: format!("deploy keys: guard rules not added: {e:#}"),
-                }],
+                Err(e) => {
+                    code = 1;
+                    let _ = writeln!(out, "✗ deploy keys: guard rules not added: {e:#}");
+                    continue;
+                }
             }
-        };
-        for c in lines {
-            if c.mark != Mark::Ok {
+        }
+        for (i, c) in guard_lines(dir).into_iter().enumerate() {
+            // The first line is the rules' status; the rest are allow-rule warnings.
+            if c.mark != Mark::Ok && (check || i == 0) {
                 code = 1;
             }
             let _ = writeln!(out, "{c}");
         }
     }
     code
+}
+
+/// What [`guard::install`] did to `settings`, in words.
+fn installed_line(settings: &Path, done: guard::Installed) -> String {
+    match done {
+        guard::Installed {
+            changed: true,
+            backed_up: true,
+        } => format!(
+            "{}: guard rules added (the file as it was is kept in {})",
+            settings.display(),
+            guard::backup_path(settings).display()
+        ),
+        guard::Installed { changed: true, .. } => {
+            format!("{}: guard rules added", settings.display())
+        }
+        guard::Installed { changed: false, .. } => {
+            format!("{}: guard rules already present", settings.display())
+        }
+    }
 }
 
 /// One profile's lines: the rules present, missing or partly, then each allow rule that lets
@@ -579,7 +594,7 @@ pub fn guard_command(dir: &Path) -> String {
 pub fn guard_install(dir: &Path) -> String {
     let settings = settings_of(dir);
     match guard::install(&settings) {
-        Ok(_) => format!("✓ guard rules added to {}", settings.display()),
+        Ok(done) => format!("✓ {}", installed_line(&settings, done)),
         Err(e) => format!("✗ guard rules not added: {e:#}"),
     }
 }
@@ -1031,7 +1046,8 @@ mod tests {
         assert!(text(&out).contains("guard rules added"), "{}", text(&out));
         let mut out = Vec::new();
         assert_eq!(guard(&fx.dirs(), false, &mut out), 0);
-        assert!(text(&out).contains("already there"), "{}", text(&out));
+        assert!(text(&out).contains("already present"), "{}", text(&out));
+        assert!(!text(&out).contains("added"), "{}", text(&out));
         assert_eq!(guard(&fx.dirs(), true, &mut Vec::new()), 0);
 
         std::fs::write(fx.b.join("settings.json"), "{ nope").unwrap();
@@ -1046,19 +1062,75 @@ mod tests {
     }
 
     #[test]
-    fn guard_fails_on_an_allow_rule_it_cant_fix() {
+    fn an_allow_rule_it_cant_fix_fails_only_the_check() {
         let fx = GuardFx::new(false);
         let s = fx.a.join("settings.json");
-        std::fs::write(&s, r#"{"permissions": {"allow": ["Bash(*)"]}}"#).unwrap();
+        std::fs::write(&s, r#"{"permissions": {"allow": ["Bash(pooltime:*)"]}}"#).unwrap();
         let mut out = Vec::new();
-        assert_eq!(guard(std::slice::from_ref(&fx.a), false, &mut out), 1);
+        assert_eq!(guard(std::slice::from_ref(&fx.a), false, &mut out), 0);
         let out = text(&out);
         assert!(
-            out.contains("guard rules added (pooltime's first change"),
+            out.contains("guard rules added (the file as it was is kept in"),
             "{out}"
         );
-        assert!(out.contains("\"Bash(*)\""), "{out}");
+        assert!(out.contains("\"Bash(pooltime:*)\""), "{out}");
         assert_eq!(guard(std::slice::from_ref(&fx.a), true, &mut Vec::new()), 1);
+    }
+
+    #[test]
+    fn doctor_fix_says_already_present_when_nothing_changed() {
+        let fx = GuardFx::new(true);
+        assert!(guard_install(&fx.a).contains("guard rules added"));
+        let again = guard_install(&fx.a);
+        assert!(
+            again.contains("already present") && !again.contains("added"),
+            "{again}"
+        );
+    }
+
+    /// The served profiles come from agent.toml as the service resolves them, never from the
+    /// caller's CLAUDE_CONFIG_DIR. Runs itself again with that variable set, so the test
+    /// process's own environment is never changed.
+    #[test]
+    fn served_profiles_ignore_the_callers_claude_config_dir() {
+        const CHILD: &str = "POOLTIME_TEST_SERVED_PROFILES_FLEET";
+        if let Some(fleet) = std::env::var_os(CHILD) {
+            let home = crate::config::home_dir().unwrap();
+            assert_eq!(
+                served_profiles_in(Path::new(&fleet)),
+                vec![home.join(".claude")]
+            );
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let fleet = home.path().join("fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        crate::fleet::agent::config::AgentConfig::new(
+            "s".into(),
+            "t".into(),
+            "m".into(),
+            "/c".into(),
+        )
+        .save(&fleet)
+        .unwrap();
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::secrets::tests::served_profiles_ignore_the_callers_claude_config_dir",
+                "--nocapture",
+            ])
+            .env(CHILD, &fleet)
+            .env("HOME", home.path())
+            .env("CLAUDE_CONFIG_DIR", home.path().join(".claude-work"))
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&st.stdout);
+        assert!(
+            st.status.success(),
+            "{out}{}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        assert!(out.contains("1 passed"), "{out}");
     }
 
     #[test]
