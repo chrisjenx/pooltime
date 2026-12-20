@@ -158,9 +158,9 @@ The review found gaps; these are the builder's calls, settled here.
   (`main`), branch `main-moved-<n>` (today's `pick_branch`), upstream kept.
 - **No ssh:** a `[shell] enabled = false` agent still moves. The pack carries the same whole-tree
   file list, with the same verify. The pack stays permanently; PR 4 removes only the selector.
-- **Excludes** apply only to git-ignored paths. A tracked or WIP file under `build/` is always
+- **Excludes** (build output, plus secrets per the owner rules below) apply only to git-ignored paths. A tracked or WIP file under `build/` is always
   copied. `.git` is excluded when anchored (`/.git`). A nested repo or a submodule's `.git` file
-  is refused by the check (as today: nested checkouts). Links are copied as links.
+  is refused by the check (as today: nested checkouts). Links are listed, not copied (see the owner rules below).
 - **Existing checkouts** (go home, fast-forward): git first, then the copy. No `--delete`. An
   overwritten ignored file is backed up (`--backup-dir` into the move's folder), so undo restores
   it.
@@ -186,6 +186,18 @@ The review found gaps; these are the builder's calls, settled here.
   commit's.
 - **Trust:** the agent's own ssh isn't bound by the Claude guard rules. Ids and paths are
   validated on both ends, as in PR 231.
+
+### Owner rules from the move-dependencies work (still binding)
+
+- **Secrets never travel in the transfer.** They go only through Bitwarden Deploy. The whole-tree
+  gather therefore excludes files that deps.rs classifies as secrets or credentials (`.env*`,
+  keys, credential markers). Those are listed, and are restored from Deploy as today.
+- **When in doubt, a file stays on the source and is listed** (fail closed). A symlink in the tree
+  is not copied: it is listed, because the inbox refuses links.
+- **Moves carry everything the session uses**, with no asking and no manual steps. A move never
+  depends on the source machine or the owner afterwards.
+- **deps.rs keeps classifying files outside the worktree** (home state folders).
+- **The inbox checks** (no symlinks, name rules, counts, size) apply to the whole-tree gather too.
 
 ### PRs, re-cut
 
