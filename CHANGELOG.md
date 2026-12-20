@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.36.0](https://github.com/chrisjenx/pooltime/compare/v1.35.1...v1.36.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** a moved session takes what it uses outside its checkout ([#219](https://github.com/chrisjenx/pooltime/issues/219)) ([5989106](https://github.com/chrisjenx/pooltime/commit/59891063a12864c8459d5c53d2fbabea619445c1))
+* **fleet:** ssh to any fleet machine through the fleet server ([#224](https://github.com/chrisjenx/pooltime/issues/224)) ([b911671](https://github.com/chrisjenx/pooltime/commit/b9116718541df08e60b08f8740e69c5b53176db9))
+
 ## [1.35.1](https://github.com/chrisjenx/pooltime/compare/v1.35.0...v1.35.1) (2026-12-20)
 
 
