@@ -69,6 +69,11 @@ pub mod capability {
     /// Moves a session to another machine ([`super::Command::MoveStart`] and the commands after
     /// it); only listed on a Claude Code version the move is tested with.
     pub const MOVE: &str = "move";
+    /// A moved session's dependencies outside its checkout go with it: home folders it uses,
+    /// its project memory and rules (packed), and its secrets (restored here from Bitwarden's
+    /// Deploy collection, never packed). A source is asked to carry them
+    /// ([`super::Command::MoveStart`]'s `deps`) only when both ends list it.
+    pub const MOVE_DEPS: &str = "move_deps";
     /// Serves a file to another machine ([`super::Command::ActionFetch`]) from its repos, repo
     /// roots and `[actions] fetch_roots`; listed unless the owner set `[actions] fetch = false`.
     pub const ACTIONS_FETCH: &str = "actions.fetch";
@@ -1875,6 +1880,10 @@ pub enum Command {
         to: String,
         #[serde(default)]
         force: bool,
+        /// Carry what the session depends on outside its checkout: the target lists
+        /// [`capability::MOVE_DEPS`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deps: bool,
     },
     /// Target: fetch `pack` (from machine `from`), unpack it for `session_id` and get the
     /// session ready to resume, without starting it.
@@ -2176,6 +2185,7 @@ mod tests {
                 session_id: "s1".into(),
                 to: "mini-1".into(),
                 force: true,
+                deps: true,
             },
             Command::MoveUnpack {
                 move_id: "m0123456789abcdef".into(),
@@ -2221,13 +2231,16 @@ mod tests {
         for key in ["model", "profile", "repo", "clone"] {
             assert!(v.get(key).is_none(), "{key}");
         }
-        let Command::MoveStart { force, .. } = serde_json::from_value(
+        let Command::MoveStart { force, deps, .. } = serde_json::from_value(
             json!({"kind": "move_start", "move_id": "m0123456789abcdef", "session_id": "s1", "to": "mini-1"}),
         )
         .unwrap() else {
             panic!("not a move_start");
         };
-        assert!(!force);
+        assert!(
+            !force && !deps,
+            "an older server's start carries nothing more"
+        );
     }
 
     #[test]

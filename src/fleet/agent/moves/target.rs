@@ -11,8 +11,9 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::deps::Deps;
 use super::pack::Manifest;
-use super::{clean_rel, conversation, crons, git, git_out, home, pack, transfer};
+use super::{clean_rel, conversation, crons, git, git_out, home, pack, restore, transfer};
 use super::{AgentMove, MoveCtx, MoveProfile};
 use crate::fleet::agent::{clone, trust};
 use crate::fleet::proto::{valid_github_project, MoveSide, MoveStep, PackRef};
@@ -219,6 +220,36 @@ async fn unpack_steps(
         .code
         .clone()
         .context("the pack has no git checkout")?;
+    // The session's secrets first: one missing from Deploy fails the move before anything is
+    // made here (the values stay in memory until they are written, below).
+    let deps = manifest.extra.deps.clone().unwrap_or_default();
+    // What an earlier try (cut off by an agent restart) put back is undone first, so what is
+    // here is as the move found it.
+    undo_deps(ctx, rec);
+    ctx.save(rec)?;
+    let secrets = {
+        let (d, home, from, read, profiles) = (
+            deps.clone(),
+            ctx.home.clone(),
+            cmd.from.clone(),
+            ctx.deploy.clone(),
+            ctx.profile_dirs(),
+        );
+        if !d.secret_files.is_empty() || !d.env_files.is_empty() {
+            rec.detail = Some("checking the session's secrets in Bitwarden".into());
+            ctx.save(rec)?;
+        }
+        let plan = tokio::task::spawn_blocking(move || {
+            let here = restore::Here {
+                home: &home,
+                profiles: &profiles,
+            };
+            restore::plan_secrets(&d, &here, &from, &|| read())
+        })
+        .await??;
+        rec.detail = None;
+        plan
+    };
 
     let repo = find_repo(ctx, rec, cmd, code.github.as_deref()).await?;
     let root = repo.join(".claude").join("worktrees");
@@ -348,6 +379,9 @@ async fn unpack_steps(
             }
         }
     }
+    if !deps.is_empty() {
+        restore_deps(ctx, prof, rec, &deps, &dir, &wt, &cmd.from, secrets).await?;
+    }
     let file = trust::claude_json(&prof.dir, &ctx.home);
     trust::grant(&file, &ctx.state_dir, &prof.id, std::slice::from_ref(&wt))
         .context("trusting the new folder")?;
@@ -358,6 +392,86 @@ async fn unpack_steps(
     rec.step = MoveStep::Prepared;
     rec.detail = None;
     ctx.save(rec)
+}
+
+/// Undo what putting back the session's dependencies did here ([`restore::Journal`]).
+fn undo_deps(ctx: &MoveCtx, rec: &mut AgentMove) {
+    // A replaced file that could not go back keeps its old copy (and the journal) for later.
+    if restore::undo_journal(&ctx.file(&rec.id, JOURNAL), &rec.id) {
+        let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "replaced"));
+    } else {
+        tracing::warn!(move_id = %rec.id, "a file the move replaced could not be put back; its old copy is kept");
+    }
+    rec.deps_written = None;
+}
+
+/// The journal of what putting back a session's dependencies changed, beside its record.
+const JOURNAL: &str = "deps.journal";
+
+/// Merge the session's carried home folders, project memory and rules in, and write its
+/// secrets (planned before anything was unpacked), each change journaled before it is made so
+/// an abort (which stops it between files and waits for it) or a restart undoes it.
+#[allow(clippy::too_many_arguments)]
+async fn restore_deps(
+    ctx: &MoveCtx,
+    prof: &MoveProfile,
+    rec: &mut AgentMove,
+    deps: &Deps,
+    dir: &Path,
+    wt: &Path,
+    from: &str,
+    secrets: restore::SecretPlan,
+) -> Result<()> {
+    rec.detail = Some("putting back what the session uses outside its checkout".into());
+    ctx.save(rec)?;
+    let (d, dir, home, cfg, wt, backup, tag, from, profiles, journal) = (
+        deps.clone(),
+        dir.to_path_buf(),
+        ctx.home.clone(),
+        prof.dir.clone(),
+        wt.to_path_buf(),
+        ctx.file(&rec.id, "replaced"),
+        rec.id.clone(),
+        from.to_owned(),
+        ctx.profile_dirs(),
+        ctx.file(&rec.id, JOURNAL),
+    );
+    // Taken with no wait before the blocking task starts: an abort that stops this driver
+    // finds it, tells it to stop and waits for it.
+    let (stop, held) = ctx.restore_begin(&rec.id);
+    let (w, res) = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        let mut w = restore::Written::default();
+        let res = (|| -> Result<()> {
+            let mut j = restore::Journal::open(&journal)?;
+            let main = super::deps::main_root(&wt);
+            let main = main.canonicalize().unwrap_or(main);
+            let memory = crate::fleet::agent::sync::memory_dir(&cfg, &main);
+            let to = restore::Dests {
+                here: restore::Here {
+                    home: &home,
+                    profiles: &profiles,
+                },
+                memory: &memory,
+                cfg: &cfg,
+            };
+            let mut run = restore::Run {
+                journal: &mut j,
+                cancel: &stop,
+                written: &mut w,
+                backup: &backup,
+            };
+            restore::merge_carried(&d, &dir, &to, &from, &mut run)?;
+            restore::write_secrets(secrets, &tag, &mut run)
+        })();
+        (w, res)
+    })
+    .await?;
+    ctx.restore_done(&rec.id);
+    rec.deps_written = Some(w);
+    rec.detail = None;
+    ctx.save(rec)?;
+    res.context("putting back what the session uses outside its checkout")
 }
 
 /// Return the session to the checkout it left on this machine, when that is still as it was
@@ -804,6 +918,7 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
         rec.created_branch = false;
         rec.applied = false;
     }
+    undo_deps(ctx, rec);
     if let Ok(p) = ctx.profile(rec.profile.as_deref()) {
         for f in rec.installed.drain(..) {
             if clean_rel(&f) {
@@ -934,7 +1049,16 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             // Kept before the resume: from now on its outcome is unknown until the job is read.
             rec.resume_attempted = true;
             ctx.save(rec)?;
-            let note = resume_note(&ctx.machine, &manifest, rec, &new_cwd);
+            let mut note = resume_note(&ctx.machine, &manifest, rec, &new_cwd);
+            if let Some(deps) = manifest.extra.deps.as_ref().filter(|d| !d.is_empty()) {
+                let (d, w) = (deps.clone(), wt.clone());
+                let (tools, chains) = tokio::task::spawn_blocking(move || missing_here(&d, &w))
+                    .await
+                    .unwrap_or_default();
+                let written = rec.deps_written.clone().unwrap_or_default();
+                let extra = restore::note(deps, &written, &manifest.from_machine, &tools, &chains);
+                note = with_deps_note(note, &extra);
+            }
             let resumed = prof
                 .cli
                 .resume_bg(
@@ -1267,6 +1391,33 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
     s
 }
 
+/// The build output and toolchains the session's dependencies name that are not here.
+fn missing_here(deps: &Deps, wt: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let tools = deps
+        .tools
+        .iter()
+        .filter(|t| clean_rel(t) && !wt.join(t).exists())
+        .cloned()
+        .collect();
+    let chains = deps
+        .toolchains
+        .iter()
+        .filter(|c| !restore::toolchain_here(c))
+        .cloned()
+        .collect();
+    (tools, chains)
+}
+
+/// The resume note with what it says about the session's dependencies, before its last
+/// sentence.
+fn with_deps_note(note: String, extra: &str) -> String {
+    const LAST: &str = " Start again what you still need";
+    match note.rfind(LAST) {
+        Some(i) if !extra.is_empty() => format!("{}{extra}{}", &note[..i], &note[i..]),
+        _ => format!("{note}{extra}"),
+    }
+}
+
 /// `MoveAbort` on the target: undo the unpack. Refused once the session started here (it owns
 /// the session now); the refusal is reported.
 pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
@@ -1301,6 +1452,11 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
     rec.detail = None;
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
+    }
+    {
+        // A restore of the session's dependencies still running stops before its next file;
+        // what it did is undone below.
+        ctx.stop_restore(id).await;
     }
     undo(ctx, &mut rec);
     rec.workdir = None;

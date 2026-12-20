@@ -123,6 +123,31 @@ How items become keys:
 - A name that is not a valid variable is skipped, and `list` and `run` name it on stderr.
 - A name that appears twice in the collection is an error naming it. Nothing runs.
 
+- An item named `file:~/<path>` is a file, not a key: a Secure Note whose notes are the file's
+  bytes in base64 (up to 2 KiB of file: Bitwarden caps an encrypted note at about 10,000
+  characters). `run` never gives it to a command and `list` doesn't
+  name it as a bad key. A session [moving to another machine](fleet.md#moving-a-session) gets
+  such files restored at that path, mode 0600, and the keys of the env files it uses merged into
+  its env file there.
+
+**Adding keys and files from your own machine.** A move that finds what a session needs missing
+from Deploy prints the exact command to add it, to run where the files are, with your own
+Bitwarden (not the fleet account, which can only read):
+
+```sh
+export BW_SESSION="$(bw unlock --raw)"     # your own vault, unlocked in this shell only
+pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app-state/signing.key'
+```
+
+- `add <collection> [--env FILE:NAME,…]… [--file PATH]…` reads every value first (a name the
+  env file lacks, or a file over 2 KiB, adds nothing), then makes one Login item per key (named
+  as the key, the value as its password) and one Secure Note per file (`file:~/<path>`), in the
+  collection's organization. An item already there under the same name is left as it is; when
+  its value differs from yours, that is said by name (the two are compared by hash, in memory).
+- It uses your `bw` as it is set up (your own data folder, never pooltime's private one) with
+  the `BW_SESSION` you exported; pooltime never stores it. Values reach `bw` only on its stdin,
+  never on argv, and what `bw` prints back (the new item) is never shown.
+
 **Several projects.** Give each project its own collection (`Deploy-app`, `Deploy-site`) when
 their keys share names, such as two different `PLAY_STORE_KEY`s, and grant the fleet account
 read access to each. Within one collection, use `--only` so a command gets just the keys it needs.

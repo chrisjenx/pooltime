@@ -536,7 +536,9 @@ async fn moves_a_session_between_two_agents() {
 async fn abort_before_commit_restores_source() {
     let mut rig = Rig::new(
         "c0ffee02-1111-4222-8333-444455556666",
-        Duration::from_secs(15),
+        // Long enough that the stopped mini still counts online until the abort, however long
+        // a loaded machine takes to get the source to its upload.
+        Duration::from_secs(90),
     )
     .await;
     let main_before = files(&rig.repo);

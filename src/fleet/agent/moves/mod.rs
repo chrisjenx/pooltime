@@ -12,11 +12,13 @@
 
 pub mod conversation;
 pub mod crons;
+pub mod deps;
 pub mod git;
 pub mod home;
 pub mod ignored;
 pub mod pack;
 pub mod record;
+pub mod restore;
 pub mod source;
 pub mod target;
 pub mod transfer;
@@ -229,6 +231,35 @@ impl Default for Timing {
 /// The configured repos (name to folder), read when a target needs one.
 pub type RepoList = Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
 
+/// Reads Bitwarden's Deploy collection here (a blocking call), for a moved session's secrets.
+pub type DeployRead = Arc<dyn Fn() -> Result<crate::secrets::Entries> + Send + Sync>;
+
+/// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`).
+pub fn deploy_reader(home: &Path) -> DeployRead {
+    deploy_reader_with(home, crate::secrets::bw::LOCK_WAIT)
+}
+
+/// [`deploy_reader`], waiting at most `lock_wait` for another `bw` user.
+pub fn deploy_reader_with(home: &Path, lock_wait: Duration) -> DeployRead {
+    let home = home.to_path_buf();
+    Arc::new(move || {
+        use crate::secrets::{bw, store::creds_path, BwSource, CredStore, FileStore, SecretSource};
+        let creds = FileStore::new(creds_path(&home)).load()?.with_context(|| {
+            "this machine has no Bitwarden login for the fleet: run pooltime secrets setup here"
+        })?;
+        BwSource::new(bw::state_dir(&home), creds)?
+            .with_lock_wait(lock_wait)
+            .entries(crate::secrets::DEPLOY)
+    })
+}
+
+/// A move's restore running: its stop flag, and a lock held while it runs.
+#[derive(Default)]
+struct Restoring {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
 /// What the move drivers work with.
 pub struct MoveCtx {
     pub moves: Arc<Moves>,
@@ -255,6 +286,15 @@ pub struct MoveCtx {
     /// Held while a pack is made (in a blocking task an abort can't stop): an abort cleans up
     /// after it.
     pub(crate) packing: Arc<tokio::sync::Mutex<()>>,
+    /// Each move's restore of a session's dependencies running (in a blocking task an abort
+    /// can't stop): an abort tells it to stop ([`MoveCtx::stop_restore`]), waits for it, then
+    /// undoes it.
+    restores: Mutex<HashMap<String, Restoring>>,
+    /// Where a moved session's secrets come from here.
+    pub deploy: DeployRead,
+    /// Deploy read by a source to compare the session's env keys with: never waits for another
+    /// `bw` user.
+    pub deploy_compare: DeployRead,
 }
 
 impl MoveCtx {
@@ -275,7 +315,6 @@ impl MoveCtx {
             link,
             machine,
             state_dir,
-            home,
             clone_root,
             repos,
             profiles,
@@ -284,6 +323,10 @@ impl MoveCtx {
             peers: None,
             active: Mutex::new(HashMap::new()),
             packing: Arc::default(),
+            restores: Mutex::default(),
+            deploy: deploy_reader(&home),
+            deploy_compare: deploy_reader_with(&home, Duration::ZERO),
+            home,
         }
     }
 
@@ -297,6 +340,53 @@ impl MoveCtx {
                 .with_context(|| format!("profile {id} isn't served on {}", self.machine)),
             None => self.profiles.first().context("no profile is served here"),
         }
+    }
+
+    /// Start move `id`'s restore: its stop flag, and the guard an abort waits for (held until
+    /// the restore ends). No wait: nothing can cut in before the blocking task starts.
+    pub(crate) fn restore_begin(
+        &self,
+        id: &str,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        let r = Restoring::default();
+        let guard = r.lock.clone().try_lock_owned().expect("a new lock is free");
+        let stop = r.stop.clone();
+        self.restores
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned(), r);
+        (stop, guard)
+    }
+
+    /// Tell move `id`'s restore, if one runs, to stop before its next file, and wait until it
+    /// has.
+    pub(crate) async fn stop_restore(&self, id: &str) {
+        let lock = {
+            let map = self.restores.lock().unwrap_or_else(|p| p.into_inner());
+            map.get(id).map(|r| {
+                r.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                r.lock.clone()
+            })
+        };
+        if let Some(lock) = lock {
+            let _ended = lock.lock().await;
+        }
+    }
+
+    /// Forget move `id`'s restore (it ended).
+    pub(crate) fn restore_done(&self, id: &str) {
+        self.restores
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+
+    /// The profile folders served here.
+    pub fn profile_dirs(&self) -> Vec<PathBuf> {
+        self.profiles.iter().map(|p| p.dir.clone()).collect()
     }
 
     /// Keep `rec` (stamped now) and report it at once.

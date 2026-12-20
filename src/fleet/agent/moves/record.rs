@@ -121,6 +121,26 @@ pub struct AgentMove {
     /// …to this one (an abort moves it back while it is still there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ff_to: Option<String>,
+    /// Source: carry what the session depends on outside its checkout (the target takes it:
+    /// [`crate::fleet::proto::capability::MOVE_DEPS`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carry_deps: bool,
+    /// Source: what goes with the session from outside its checkout, said with the upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps_summary: Option<String>,
+    /// Source: home folders left out before the wind-down, so the pack fits the server's limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps_left_out: Vec<PathBuf>,
+    /// Source: the env keys the session uses whose value differs in Deploy (names only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps_differs: Vec<String>,
+    /// Source: Deploy could not be compared with in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deps_not_compared: bool,
+    /// Target: what restoring the session's dependencies did here, for the resume note (an
+    /// abort undoes it from the journal beside the record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps_written: Option<super::restore::Written>,
     /// When this agent first heard of the move (older records: the epoch).
     #[serde(default = "epoch")]
     pub created_at: SystemTime,
@@ -198,6 +218,12 @@ impl AgentMove {
             wind_down_sent: false,
             wind_down_mark: 0,
             held_crons: Vec::new(),
+            carry_deps: false,
+            deps_summary: None,
+            deps_left_out: Vec::new(),
+            deps_differs: Vec::new(),
+            deps_not_compared: false,
+            deps_written: None,
             ff_from: None,
             ff_to: None,
             created_at: SystemTime::now(),
@@ -271,6 +297,9 @@ pub(super) fn save(dir: &Path, m: &AgentMove) -> Result<()> {
 pub(super) fn remove(dir: &Path, id: &str) {
     if let Ok(path) = path_of(dir, id) {
         let _ = std::fs::remove_file(path);
+        // A target's copies of the files the move replaced, kept until the record goes.
+        let _ = std::fs::remove_dir_all(dir.join(format!("{id}.replaced")));
+        let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
     }
 }
 

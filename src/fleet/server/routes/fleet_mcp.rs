@@ -193,14 +193,14 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_move",
-            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes and its schedules go with it, and it carries on there as the same session, told it moved. It starts when the current turn ends, so after calling it finish your reply briefly and stop. Answers the move's id and the machine, or why it can't move there.",
+            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes, its schedules, the folders in home it uses, its project memory and (from Bitwarden's Deploy collection) its secrets go with it, and it carries on there as the same session, told it moved. It starts when the current turn ends, so after calling it finish your reply briefly and stop. Answers the move's id and the machine, or why it can't move there.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location" },
+                    "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location. Leave it out to let the fleet pick the least loaded machine" },
                     "session": { "type": "string", "description": "The session to move: its id, job id or exact name. This session's id is in $CLAUDE_CODE_SESSION_ID (run `echo $CLAUDE_CODE_SESSION_ID`)" },
                 },
-                "required": ["to", "session"],
+                "required": ["session"],
                 "additionalProperties": false,
             },
         },
@@ -237,11 +237,8 @@ fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -> Valu
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
-    let Some(to) = arg(args, "to") else {
-        return tool_error(
-            "fleet_move needs `to`: a machine (see fleet_machines), @remote or @local",
-        );
-    };
+    // Left out: the machine the fleet picks by load.
+    let to = arg(args, "to").unwrap_or("");
     let Some(name) = arg(args, "session") else {
         return tool_error(
             "fleet_move needs `session`: this session's id is in $CLAUDE_CODE_SESSION_ID \
@@ -2516,7 +2513,7 @@ mod tests {
             .find(|t| t["name"] == "fleet_move")
             .cloned()
             .unwrap();
-        assert_eq!(mv["inputSchema"]["required"], json!(["to", "session"]));
+        assert_eq!(mv["inputSchema"]["required"], json!(["session"]));
     }
 
     #[tokio::test]

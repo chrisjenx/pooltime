@@ -306,6 +306,9 @@ impl Machine {
 
 struct World {
     _tmp: tempfile::TempDir,
+    /// The temp folder's real path.
+    root: PathBuf,
+    link: Link,
     sid: String,
     job: String,
     /// The source's main checkout.
@@ -337,6 +340,32 @@ fn machine(
     repos: BTreeMap<String, String>,
     wind_down: Duration,
 ) -> Machine {
+    machine_in(
+        root,
+        name,
+        link,
+        transcript,
+        repo,
+        repos,
+        wind_down,
+        &root.join("home"),
+        None,
+    )
+}
+
+/// [`machine`] with its own home folder, reading Deploy with `deploy` (when given).
+#[allow(clippy::too_many_arguments)]
+fn machine_in(
+    root: &Path,
+    name: &str,
+    link: &Link,
+    transcript: &Path,
+    repo: &Path,
+    repos: BTreeMap<String, String>,
+    wind_down: Duration,
+    home: &Path,
+    deploy: Option<DeployRead>,
+) -> Machine {
     let fake = root.join(format!("{name}-fake"));
     let cfg = root.join(format!("{name}-cfg"));
     let state = root.join(format!("{name}-state"));
@@ -365,7 +394,7 @@ fn machine(
         link.clone(),
         name.into(),
         state,
-        root.join("home"),
+        home.to_path_buf(),
         root.join(format!("{name}-clones")),
         Box::new(move || repos.clone()),
         vec![MoveProfile {
@@ -376,6 +405,10 @@ fn machine(
         Arc::new(Notify::new()),
     );
     ctx.timing = timing(wind_down);
+    if let Some(d) = deploy {
+        ctx.deploy_compare = d.clone();
+        ctx.deploy = d;
+    }
     Machine {
         fake,
         cfg,
@@ -520,6 +553,8 @@ impl World {
         std::fs::write(tgt.fake.join("agents.json"), "[]").unwrap();
         World {
             _tmp: tmp,
+            root: root.clone(),
+            link: link.clone(),
             sid,
             job,
             repo,
@@ -593,6 +628,7 @@ impl World {
                 session_id: self.sid.clone(),
                 to: "mini-1".into(),
                 force,
+                deps: false,
             },
         )
         .unwrap();
@@ -736,6 +772,7 @@ async fn wind_down_timeout_fails_and_unlocks() {
             session_id: w.sid.clone(),
             to: "mini-1".into(),
             force: false,
+            deps: false,
         },
     )
     .is_err());
@@ -2246,6 +2283,280 @@ async fn a_changed_home_gets_a_new_worktree() {
     assert_eq!(
         std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
         "the owner's\n"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+/// The case the owner hit: a session in a main checkout using a state folder in home (with a
+/// private key a tool reads), three keys of a shared env file, its project memory and the
+/// profile's rules. All of it goes; the key and the env keys come from Deploy, never the pack.
+#[tokio::test]
+async fn a_move_carries_what_the_session_uses_outside_its_checkout() {
+    use crate::secrets::{Entries, Keys, Secret};
+    let mut w = World::new(false, false, Duration::from_secs(20)).await;
+    let home = w.root.join("home");
+    let st = home.join(".app-state");
+    write(&st.join("results/r1.json"), "{\"ok\":true}");
+    write(&st.join("tools/run.sh"), "#!/usr/bin/env python3\n");
+    write(&st.join("signing"), "K".repeat(64).as_str());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(st.join("signing"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    write(
+        &home.join(".infra.env"),
+        "export A_TOKEN=VALUE-A-FAKE\nexport B_TOKEN=VALUE-B-FAKE\nexport C_TOKEN=VALUE-C-FAKE\nexport UNRELATED=VALUE-U-FAKE\n",
+    );
+    let main = w.repo.canonicalize().unwrap();
+    write(
+        &crate::fleet::agent::sync::memory_dir(&w.src.cfg, &main).join("MEMORY.md"),
+        "- the deploy needs the signing key\n",
+    );
+    write(&w.src.cfg.join("rules/house.md"), "a rule\n");
+    w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "source ~/.infra.env && cd ~/.app-state && ./tools/run.sh \"$A_TOKEN\" \"$B_TOKEN\" \"$C_TOKEN\""}},
+        {"type": "tool_use", "id": "t10", "name": "Read", "input": {"file_path": st.join("results/r1.json")}}
+    ]}})]);
+
+    // Two targets with their own home folders: one whose Deploy lacks a key, one with all.
+    let deploy = |with_c: bool| -> DeployRead {
+        Arc::new(move || {
+            let mut keys = BTreeMap::from([
+                ("A_TOKEN".to_owned(), Secret::new("VALUE-A-FAKE")),
+                ("B_TOKEN".to_owned(), Secret::new("VALUE-B-FAKE")),
+            ]);
+            if with_c {
+                keys.insert("C_TOKEN".to_owned(), Secret::new("VALUE-C-FAKE"));
+            }
+            use base64::Engine as _;
+            Ok(Entries {
+                keys: Keys::from(keys),
+                files: BTreeMap::from([(
+                    "file:~/.app-state/signing".to_owned(),
+                    Secret::new(base64::engine::general_purpose::STANDARD.encode("K".repeat(64))),
+                )]),
+            })
+        })
+    };
+    let home2 = w.root.join("home2");
+    let transcript = w.transcript();
+    let repos = BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]);
+    let lacking = machine_in(
+        &w.root,
+        "mini-2",
+        &w.link,
+        &transcript,
+        &w.tgt_repo,
+        repos.clone(),
+        Duration::from_secs(20),
+        &w.root.join("home3"),
+        Some(deploy(false)),
+    );
+    w.tgt = machine_in(
+        &w.root,
+        "mini-1",
+        &w.link,
+        &transcript,
+        &w.tgt_repo,
+        repos,
+        Duration::from_secs(20),
+        &home2,
+        Some(deploy(true)),
+    );
+    std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+
+    source::start(
+        &w.src.ctx,
+        "default",
+        StartCmd {
+            move_id: w.move_id(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            force: true,
+            deps: true,
+        },
+    )
+    .unwrap();
+    let id = w.move_id();
+    let up = w.src.settle(&id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("carrying ~/.app-state/")
+            && said.contains("project memory, rules, 4 secrets from Deploy"),
+        "{said}"
+    );
+    // The pack holds the folder, memory and rules, and no secret.
+    let pack = up.pack.clone().unwrap();
+    let bytes = w.store.lock().unwrap().uploads[&pack.upload_id].bytes();
+    let pf = w.root.join("pack-check.zst");
+    std::fs::write(&pf, bytes).unwrap();
+    let into = w.root.join("pack-check");
+    let m = pack::read(&pf, &into).unwrap();
+    assert!(into.join("home/.app-state/results/r1.json").is_file());
+    assert!(into.join("memory/0/MEMORY.md").is_file());
+    assert!(into.join("rules/house.md").is_file());
+    assert!(!into.join("home/.app-state/signing").exists());
+    assert!(!into.join("home/.infra.env").exists());
+    let manifest = std::fs::read_to_string(into.join("manifest.json")).unwrap();
+    assert!(!manifest.contains("VALUE-"), "no value in the manifest");
+    assert_eq!(
+        m.extra.deps.as_ref().unwrap().secret_files,
+        [PathBuf::from(".app-state/signing")]
+    );
+
+    // Deploy lacks C_TOKEN: that target stops before anything is made, naming it.
+    target::unpack(&lacking.ctx, w.unpack_cmd(pack.clone())).unwrap();
+    let failed = lacking.settle(&id).await;
+    assert_eq!(failed.step, MoveStep::Failed);
+    let err = failed.error.unwrap();
+    assert!(
+        err.contains("pooltime secrets add Deploy --env '~/.infra.env:C_TOKEN'"),
+        "{err}"
+    );
+    assert!(!err.contains("VALUE-") && !err.contains("A_TOKEN"), "{err}");
+    assert!(!w.root.join("home3/.app-state").exists());
+
+    // The other one has it all.
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert_eq!(
+        std::fs::read_to_string(home2.join(".app-state/results/r1.json")).unwrap(),
+        "{\"ok\":true}"
+    );
+    let key = home2.join(".app-state/signing");
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), "K".repeat(64));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let env = std::fs::read_to_string(home2.join(".infra.env")).unwrap();
+    for k in [
+        "A_TOKEN=VALUE-A-FAKE",
+        "B_TOKEN=VALUE-B-FAKE",
+        "C_TOKEN=VALUE-C-FAKE",
+    ] {
+        assert!(env.contains(k), "{env}");
+    }
+    assert!(!env.contains("UNRELATED"), "only the keys it uses: {env}");
+    // Memory under the target's own path for the repo.
+    let tmain = w.tgt_repo.canonicalize().unwrap();
+    let mem = crate::fleet::agent::sync::memory_dir(&w.tgt.cfg, &tmain).join("MEMORY.md");
+    assert!(mem.is_file(), "{}", mem.display());
+    assert!(w.tgt.cfg.join("rules/house.md").is_file());
+
+    // The note says what came and from where, never a value.
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let done = w.tgt.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+    let calls = w.tgt.calls();
+    let line = &calls[index_of(&calls, &format!("--bg --resume {}", w.sid))];
+    assert!(
+        line.contains("These came with you from laptop, at the same paths: `~/.app-state/`"),
+        "{line}"
+    );
+    assert!(
+        line.contains("Restored from Bitwarden's Deploy collection"),
+        "{line}"
+    );
+    assert!(
+        line.contains("A_TOKEN, B_TOKEN, C_TOKEN in `~/.infra.env`"),
+        "{line}"
+    );
+    assert!(!line.contains("VALUE-"), "{line}");
+    lock::clear_moving(&w.sid);
+}
+
+/// An abort after the target got the session ready takes its restored files back out.
+#[tokio::test]
+async fn an_abort_undoes_restored_dependencies() {
+    use crate::secrets::{Entries, Secret};
+    let mut w = World::new(false, false, Duration::from_secs(20)).await;
+    let st = w.root.join("home/.app-state");
+    write(&st.join("results/r1.json"), "{}");
+    write(&st.join("signing"), "FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(st.join("signing"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "ls ~/.app-state/results"}}
+    ]}})]);
+    let home2 = w.root.join("home2");
+    let deploy: DeployRead = Arc::new(|| {
+        use base64::Engine as _;
+        Ok(Entries {
+            keys: Default::default(),
+            files: BTreeMap::from([(
+                "file:~/.app-state/signing".to_owned(),
+                Secret::new(
+                    base64::engine::general_purpose::STANDARD
+                        .encode("FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000"),
+                ),
+            )]),
+        })
+    });
+    let transcript = w.transcript();
+    w.tgt = machine_in(
+        &w.root,
+        "mini-1",
+        &w.link,
+        &transcript,
+        &w.tgt_repo,
+        BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
+        Duration::from_secs(20),
+        &home2,
+        Some(deploy),
+    );
+    std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+    source::start(
+        &w.src.ctx,
+        "default",
+        StartCmd {
+            move_id: w.move_id(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            force: true,
+            deps: true,
+        },
+    )
+    .unwrap();
+    let id = w.move_id();
+    let up = w.src.settle(&id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    let pack = up.pack.unwrap();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack.clone())).unwrap();
+    let mut rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert!(home2.join(".app-state/signing").is_file());
+    assert!(home2.join(".app-state/results/r1.json").is_file());
+    // Cut off by a restart while it put them back (its record says nothing was written): the
+    // journal undoes the first try, and the second puts all of it back, the key too.
+    rec.step = MoveStep::Unpacking;
+    rec.deps_written = None;
+    w.tgt.ctx.save(&mut rec).unwrap();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert_eq!(
+        std::fs::read_to_string(home2.join(".app-state/signing")).unwrap(),
+        "FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000"
+    );
+    assert!(home2.join(".app-state/results/r1.json").is_file());
+    target::abort(&w.tgt.ctx, &id).unwrap();
+    let gone = w.tgt.settle(&id).await;
+    assert_eq!(gone.step, MoveStep::Aborted, "{:?}", gone.error);
+    assert!(!home2.join(".app-state/signing").exists());
+    assert!(!home2.join(".app-state/results/r1.json").exists());
+    assert!(
+        !home2.join(".app-state").exists(),
+        "the folders the move made go too"
     );
     lock::clear_moving(&w.sid);
 }
