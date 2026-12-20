@@ -23,7 +23,9 @@ use super::{
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
 use crate::fleet::claude::rewind::{busy, checkout_top};
-use crate::fleet::proto::{ActivityKind, MoveSide, MoveStep, SessionInfo};
+use crate::fleet::proto::{
+    ActivityKind, MoveSide, MoveStep, SessionInfo, SessionState, SessionStatus,
+};
 
 /// What the session is told before it moves (the spec's wording).
 pub const WIND_DOWN: &str = "This session is about to move to another machine. Finish or stop \
@@ -378,7 +380,7 @@ async fn wind_down(
         .flatten();
         if let Some(handover) = answered {
             if let Ok((row, _)) = prof.cli.session_row(sid).await {
-                if !busy(&row) {
+                if turn_over(&row) {
                     return Ok(handover);
                 }
             }
@@ -390,6 +392,14 @@ async fn wind_down(
             );
         }
     }
+}
+
+/// Whether the session's turn is over, after its handover: not busy, or `blocked` while its
+/// process sits idle, not at a prompt. Claude Code labels a session blocked when its last reply
+/// reads as waiting on the user, and a handover ("wait for instructions there") often does; a
+/// real question or permission prompt shows as waiting, and stays busy.
+fn turn_over(row: &SessionInfo) -> bool {
+    !busy(row) || (row.state == SessionState::Blocked && row.status == Some(SessionStatus::Idle))
 }
 
 /// Whether the transcript row `v` is the user's message holding the wind-down text: a user
