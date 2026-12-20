@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.33.0](https://github.com/chrisjenx/pooltime/compare/v1.32.2...v1.33.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** a moved session keeps its worktree name, and a session on main stays on main ([#211](https://github.com/chrisjenx/pooltime/issues/211)) ([b132efc](https://github.com/chrisjenx/pooltime/commit/b132efc4543b0a8a1cce28844d4f9b8d1562c55b))
+* **secrets:** guard rules for Claude sessions, plus follow-up fixes ([#212](https://github.com/chrisjenx/pooltime/issues/212)) ([57ef8c4](https://github.com/chrisjenx/pooltime/commit/57ef8c47111065a6aa69158ab6ae31e174966714))
+* **view:** show a moving session's route and wait for it instead of opening it ([#210](https://github.com/chrisjenx/pooltime/issues/210)) ([197ece8](https://github.com/chrisjenx/pooltime/commit/197ece8f8b613eb8f45aa1926c0eff1b3e5fe8d2))
+
 ## [1.32.2](https://github.com/chrisjenx/pooltime/compare/v1.32.1...v1.32.2) (2026-12-20)
 
 
