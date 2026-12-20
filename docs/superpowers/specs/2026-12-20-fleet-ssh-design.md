@@ -12,8 +12,9 @@ fleet server: no port is opened anywhere, and it works off the LAN, wherever the
 `rsync` and `ssh <machine> cmd` just work. Safety comes from Claude Code's auto mode classifier, whose rules
 pooltime writes into the profiles, not from typed tools that allow only a few things.
 
-The typed remote tools this covers (`fleet_fetch`, `fleet_show_app`) are removed in a follow-up PR. This one makes
-sure everything they did can be done over SSH and documents how.
+The typed remote tools this covers (`fleet_fetch`, `fleet_show_app`) were removed in a follow-up PR: everything they
+did is done over SSH, as docs/fleet.md ("Fetching files and showing apps over SSH") shows. An older server or
+agent that still sends their commands gets an answer saying so, and their capability names stay reserved.
 
 Out of scope, and untouched: profile sync, MCP sign-in adoption and the broker, gh/credential adoption, session
 moves, and secrets (`pooltime secrets`, the Bitwarden Deploy collection). SSH is not a way to copy keys or env files
@@ -193,12 +194,16 @@ and the view's machines screen shows them under each machine.
 
 ## Doing fetch and show-app over SSH
 
-- Fetch: `scp M:/path/report.pdf .` or `rsync -av M:/path/dir/ ./dir/`.
-- Show an Android app: `scp app.apk M:/tmp/ && ssh M 'adb install -r /tmp/app.apk && adb shell monkey -p <pkg> -c
-  android.intent.category.LAUNCHER 1'` (starting an emulator first if `adb devices` lists none).
-- Show an iOS app: copy the `.app` (`scp -r`), pick a device from `xcrun simctl list -j devices available` (an object
-  of runtime → device arrays, some empty; match on `udid`), `xcrun simctl boot <udid>` (exits 0 silently when it is
-  already booted), `open -a Simulator`, `xcrun simctl install <udid> App.app`, `xcrun simctl launch <udid> <bundle id>`.
+- Fetch: `scp M:/path/report.pdf .`, or `rsync -a --safe-links M:/path/dir/ ./dir/` for a folder (`scp -r` follows
+  links out of it).
+- Show an Android app: `scp app.apk M:/tmp/`, then `adb install -r` and `adb shell monkey -p <pkg> -c
+  android.intent.category.LAUNCHER 1` over `ssh M` (starting an emulator first, detached with its output to
+  `/dev/null`, if `adb devices` lists none).
+- Show an iOS app: copy the `.app` folder with `rsync -a --safe-links` (no zip, so nothing to unpack or check for
+  oversized or escaping entries), pick a device from `xcrun simctl list -j devices available` (a booted iPhone, else
+  the newest, by `deviceTypeIdentifier` so a renamed one counts), `xcrun simctl bootstatus <udid> -b` (boots it if
+  needed; `simctl boot` fails on a booted one), `open -a Simulator`, `xcrun simctl install <udid> App.app`, `xcrun
+  simctl launch <udid> <bundle id>`.
 
 ## Tests
 

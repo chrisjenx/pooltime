@@ -5,7 +5,7 @@
     {
       "name": "pooltime",
       "source": "./plugins/pooltime",
-      "description": "Slash commands for the pooltime fleet: /pooltime:move moves this session to another machine; /pooltime:machines, :start, :fetch and :show-app wrap the other fleet tools."
+      "description": "Slash commands for the pooltime fleet: /pooltime:move moves this session to another machine; /pooltime:machines and :start wrap the other fleet tools."
     }
   ]
 }

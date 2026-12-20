@@ -26,7 +26,6 @@ use crate::fleet::proto::{
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
-mod actions;
 mod assistant;
 mod fleet_mcp;
 mod mcp;
@@ -142,14 +141,6 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/fleet/v1/moves/{move_id}/pack/{upload_id}/finish",
             post(moves::pack_finish),
-        )
-        .route(
-            "/fleet/v1/actions/{action_id}/upload",
-            post(actions::upload),
-        )
-        .route(
-            "/fleet/v1/actions/{action_id}/upload/{upload_id}/finish",
-            post(actions::upload_finish),
         )
         .route(
             "/fleet/v1/uploads/{upload_id}",

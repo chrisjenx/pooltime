@@ -398,12 +398,6 @@ allow_from = []                   # who may open one here ("NAME", "view:NAME");
 max_sessions = 8                  # SSH connections at once
 idle_minutes = 60                 # close one with no data for this long; 0: never
 
-[actions]                         # see "Fetching files from another machine" and "Showing an app"
-fetch = true                      # false: other machines' sessions can't fetch files from here
-fetch_roots = []                  # folders (~ allowed) served besides the repos and repo roots
-show_apps = true                  # default true on macOS: install and launch apps sent here in the Android emulator
-android_avd = ""                  # the AVD to start when no emulator runs (default: the first listed)
-
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
 max_gb = 20
@@ -3408,7 +3402,10 @@ including ones that run without prompts. See the trust note below.
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, plus `fleet_fetch`, `fleet_show_app` and `fleet_action_status` (below):
+tools, and `fleet_move` (below). Files and apps go between machines over SSH
+([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
+`fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
+a call to one answers with that pointer.
 
 - `fleet_machines`: the online machines that serve the profile, with role, load and whether each
   accepts `fleet_start`.
@@ -3459,127 +3456,12 @@ removing a helper once its pull request is merged.
   |---|---|
   | `/pooltime:machines` | lists the machines (`fleet_machines`) |
   | `/pooltime:start [machine \| @remote \| @local] <task>` | starts a session in this project doing the task (`fleet_start`) |
-  | `/pooltime:fetch <machine> <path>` | copies a file from that machine into this session's folder (`fleet_fetch`) |
-  | `/pooltime:show-app [machine]` | builds this project's debug `.apk` if needed and runs it in that machine's emulator (`fleet_show_app`) |
 
   The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
 yours (as for the pool's entry).
-
-### Fetching files from another machine: `fleet_fetch`
-
-A session can copy a file from another fleet machine into its own folder, for example a log, a
-build artifact or a report that only exists on a mini. The `pooltime-fleet` MCP server has two
-tools for this:
-
-- `fleet_fetch { machine, path, to }`: copies the file at `path` (absolute) on `machine` into
-  `to`, an absolute folder path on the calling machine (see "Where files land" below). The answer is
-  `Fetched <path> from <machine> to <where it landed>.` or the reason it was refused. If the
-  copy is not done after 45 seconds, the answer is `in progress (<id>): call fleet_action_status
-  with this id`.
-- `fleet_action_status { id }`: the same answer for that id: fetched, failed with the reason, or
-  still in progress. Only the machine that asked sees its actions, and the server keeps them for an
-  hour (they are not kept across a restart of the fleet server).
-
-How it travels: the machine that has the file checks it and uploads it to the fleet server, and
-the asking machine's agent downloads it from there. The server keeps the file only until it is
-fetched; when the fetch fails, or at the latest an hour after the upload, it deletes it. These
-uploads share the server's upload space (1 GiB at once, see
-[Uploads from the phone app](#uploads-from-the-phone-app)) with the views' uploads; when it is
-full, the fetch fails saying so. The server logs the action, the machines, the path and the
-outcome, never the content.
-
-**What is served.** On the machine that has the file, only:
-
-- its repos and its `repo_roots` folders, and
-- the folders in `[actions] fetch_roots` in its `agent.toml`.
-
-**What never is**, whatever the roots say: credentials and secrets (keys, certificates, `.env`
-files, cloud credential files, shell histories, a repo's `.git/config`, and the rest of the list
-the file browser keeps out), the private hidden folders of home (`~/.ssh`, `~/.aws`, `~/.config`,
-`~/.pooltime`, `~/.codex`, …), every `~/.claude*` profile, and any `.claude` folder inside a repo
-or worktree (a worktree under `.claude/worktrees/<name>/` is a repo like any other, but its own
-`.claude/` folders, with their settings, commands and hooks, are never served). A file over
-25 MiB is refused `too big:`, and an empty file can't be fetched. Anything outside the served folders is refused with a message that
-starts `not shared:` and names the reason. There are no approvals yet: a path that is not served
-can't be fetched.
-
-**Where files land.** In `<to>/.pooltime-fetched/<name>`, where `<name>` is the file's base name
-with any leading dot removed. An existing file is never replaced: a second `report.pdf` becomes
-`report (2).pdf`. `to` must be an absolute path to a folder inside a session place on that
-machine (a repo or repo root, or the repo or worktree of a session running there), and never
-inside `.git`, a `.claude` folder (a worktree's own `.claude/` folders included) or a credentials
-folder. Fetched files are yours:
-nothing sweeps `.pooltime-fetched/`, so delete them when you are done, or add the folder to
-`.gitignore`.
-
-**Limits.** One machine may have at most 4 fetches or app installs running at once; a fifth is
-refused with
-`too many fetches or app installs running from this machine (4); wait for one to finish`. A fetch needs both
-agents to be new enough (the machine with the file lists `actions.fetch`, the asking one
-`actions.receive`); the tool says which one is not.
-
-**Settings** (`agent.toml`, on the machine that has the file):
-
-```toml
-[actions]
-fetch = true                       # default; false: serve no fetches at all
-fetch_roots = ["~/Documents/shared"]   # served besides the repos and repo roots
-```
-
-Restart the agent after changing them. A root that is not absolute (or `~/…` with no home known)
-is ignored.
-
-### Showing an app on another machine: `fleet_show_app`
-
-A session can install and launch an Android app it built in another fleet machine's Android
-emulator. For example, when you ask a session on a mini to "put the APK on the emulator on my
-laptop", the app opens on the laptop's screen.
-
-- `fleet_show_app { machine, artifact }`: `artifact` is the absolute path of an `.apk` on the
-  calling machine. The answer is `Installed <package> on <machine> in its Android emulator
-  <device> and launched it.`, adding `(it started the emulator first)` when none was running.
-  Otherwise it gives the reason it failed. As with `fleet_fetch`, an install that is not done
-  after 45 seconds answers `in progress (<id>)` for `fleet_action_status`.
-
-How it travels: the reverse of a fetch.
-1. The calling machine checks the app and uploads it to the fleet server.
-2. The target's agent downloads it and checks its sha256. It keeps it under its own name
-   (`<action id>.apk` in the agent's state folder, never the sender's name).
-3. The agent installs and launches it, then deletes the file whatever happened.
-4. The server deletes its copy once the app is installed, when the action fails, or an hour after
-   the upload at the latest.
-
-Android installs never ask for approval, because the emulator is a VM.
-
-**What can be sent.** Only an `.apk` (of at most 500 MiB) inside a session place on the calling
-machine: a repo or repo root, or the repo or worktree of a session running there. The same
-credentials and `.claude` exclusions as for a fetch apply, and links are resolved before the
-check. Anything else is refused with a message starting `not sent:`.
-
-**On the target**, the agent:
-
-1. Finds the Android SDK: `$ANDROID_HOME`, then `$ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`
-   (where Android Studio puts it). The agent's own environment counts, so on a Mac the default
-   folder is usually the one found.
-2. Reads the app's package and launcher activity with the SDK's `aapt2` (build-tools), or its
-   package with `apkanalyzer` (cmdline-tools). A package name that is not a plain Java name is
-   refused before anything is installed.
-3. Uses the first running emulator `adb devices` lists. If none runs, it starts the AVD named in
-   `[actions] android_avd`, or the first one `emulator -list-avds` lists, with its window shown.
-   It then waits up to 3 minutes for it to boot. The emulator keeps running afterwards.
-4. Runs `adb install -r`, then launches the app's launcher activity, or uses
-   `monkey -p <package> -c android.intent.category.LAUNCHER 1` when the activity isn't known.
-
-Every SDK tool runs with a plain argument list (never a shell) and a time limit. One app is
-installed at a time on each machine; a second request answers at once that the machine is busy.
-
-**Limits and versions.** The target must list `actions.show_app` (it does unless
-`[actions] show_apps = false`, and only on macOS by default), and the calling machine must list
-`actions.send`. The tool says which one is missing. An emulator window opened earlier is not
-brought to the front.
 
 ### Deploying from any machine: `pooltime secrets`
 
@@ -3838,37 +3720,64 @@ and the classifier rules treat doing so as exfiltration.
 
 ### Fetching files and showing apps over SSH
 
-Everything `fleet_fetch` and `fleet_show_app` do can be done over SSH (those tools are to be
-removed in favour of it):
+Copying files between machines and showing an app on another machine's emulator or Simulator are
+done over SSH, with the usual tools. (Earlier versions had `fleet_fetch` and `fleet_show_app` for
+this. An older server or agent that still asks for them gets an answer saying they were removed.)
+`mini-1` below is any fleet machine. Run `pooltime ssh setup` once on the machine you work from,
+so `mini-1` and `mini-1.pooltime` work as hosts.
 
-- **Fetch a file or folder:** `scp mini-1:/path/to/report.pdf .`, or
-  `rsync -av mini-1:/path/to/dir/ ./dir/`. Nothing limits which folders: the classifier rules
-  above decide, and keep secrets out.
+- **Fetch a file:** `scp mini-1:/path/to/report.pdf .`
+- **Fetch a folder:** `rsync -a --safe-links mini-1:/path/to/dir/ ./dir/`. Use `rsync` rather than
+  `scp -r`: `scp -r` follows links, so a link in the folder copies whatever it points at, outside
+  the folder included. `--safe-links` leaves out links that point outside the folder.
+- Nothing limits which folders you can copy from. The classifier rules above decide, and they
+  keep secrets out. Files land where you put them: keep them out of git (`.gitignore`) when they
+  land in a checkout.
 - **Show an Android app** on a machine with an emulator:
 
   ```sh
   scp app/build/outputs/apk/debug/app-debug.apk mini-1:/tmp/app.apk
-  ssh mini-1 'adb devices'      # none listed: start one, e.g. emulator -avd Pixel_8 >/dev/null 2>&1 &
-  ssh mini-1 'adb wait-for-device && adb install -r /tmp/app.apk && rm /tmp/app.apk'
+  ssh mini-1 'adb devices'      # an emulator listed? If not, start one (it outlives the ssh):
+  ssh mini-1 'nohup emulator -avd Pixel_8 >/dev/null 2>&1 &'
+  ssh mini-1 'adb wait-for-device shell "while [ \"\$(getprop sys.boot_completed)\" != 1 ]; do sleep 1; done"'
+  ssh mini-1 'adb install -r /tmp/app.apk && rm /tmp/app.apk'
   ssh mini-1 'adb shell monkey -p com.example.app -c android.intent.category.LAUNCHER 1'
   ```
 
-  `adb` and `emulator` are on PATH when the login shell puts them there (`$ANDROID_HOME`, by
-  default `~/Library/Android/sdk`, with its `platform-tools` and `emulator` folders).
+  - `emulator -list-avds` lists the AVDs. Before you copy the app, `aapt2 dump packagename
+    app-debug.apk` (in the SDK's build-tools) prints its package.
+  - `adb`, `emulator` and `aapt2` are on PATH when the login shell puts them there
+    (`$ANDROID_HOME`, by default `~/Library/Android/sdk`, with its `platform-tools`, `emulator`
+    and `build-tools/<version>` folders).
+  - The emulator's output goes to `/dev/null` so the command ends. When a command ends while
+    something it started still holds its output, the agent ends that too.
 - **Show an iOS app** in a Mac's Simulator:
 
   ```sh
-  scp -r build/Build/Products/Debug-iphonesimulator/App.app mini-1:/tmp/
-  ssh mini-1 'xcrun simctl list -j devices available'
-  ssh mini-1 'xcrun simctl boot <udid>; open -a Simulator'
-  ssh mini-1 'xcrun simctl install <udid> /tmp/App.app && xcrun simctl launch <udid> com.example.App'
+  # A Simulator build: xcodebuild -sdk iphonesimulator. A device build doesn't install.
+  plutil -extract DTPlatformName raw App.app/Info.plist        # iphonesimulator
+  plutil -extract CFBundleIdentifier raw App.app/Info.plist    # com.example.App
+  rsync -a --safe-links build/Build/Products/Debug-iphonesimulator/App.app mini-1:/tmp/
+  udid=$(ssh mini-1 xcrun simctl list -j devices available | jq -r '
+    [.devices | to_entries[] | select(.key | contains("SimRuntime.iOS-")) | .value[]
+     | select(.deviceTypeIdentifier | contains("SimDeviceType.iPhone"))]
+    | (map(select(.state == "Booted")) + reverse) | .[0].udid // empty')
+  ssh mini-1 "xcrun simctl bootstatus $udid -b && open -a Simulator"
+  ssh mini-1 "xcrun simctl install $udid /tmp/App.app && xcrun simctl launch $udid com.example.App"
   ```
 
-  `simctl list -j devices available` prints an object of runtime → device arrays, some of them
-  empty; pick a device and match on its `udid` (its `deviceTypeIdentifier`, such as
-  `com.apple.CoreSimulator.SimDeviceType.iPhone-16`, picks a kind of device across runtimes).
-  `simctl boot` on a device that is already booted exits 0 silently, so it is safe to run every
-  time; `open -a Simulator` shows its window.
+  - **Which simulator.** The `jq` line picks a booted iPhone, else the last iPhone listed
+    (usually the newest runtime). It matches on `deviceTypeIdentifier`, so an iPhone you renamed
+    still counts. `xcrun simctl list -j devices available` maps each runtime to its devices; some
+    runtimes have none.
+  - **Booting.** `simctl bootstatus <udid> -b` boots the simulator if it isn't running and waits
+    until it is ready. `simctl boot` instead fails on one that is already booted.
+  - **Copying the bundle.** Send it as a folder with `rsync`, not as a zip: there is no archive to
+    unpack on the other side, so nothing to check for oversized entries or entries that land
+    outside the app. `--safe-links` leaves out links that point outside the bundle.
+- **The window.** An emulator or Simulator window shows only when the agent runs in the user's
+  logged-in session (see the macOS notes above). An agent installed with `--headless` runs outside
+  that session.
 
 ## Security model
 
@@ -3974,8 +3883,7 @@ memory only while passing it on. An image pasted into a prompt or reply goes the
 the view to the session's machine with that prompt; the agent saves it in a private folder in its
 temp dir. A file uploaded from the phone app goes the same way, through the server's disk: it waits
 there (at most an hour) until the machine fetches it into the session's `.pooltime-uploads/`
-folder, then the server deletes it. A file fetched with `fleet_fetch`, or an app sent with
-`fleet_show_app`, goes the same way between two machines, at a session's request.
+folder, then the server deletes it.
 An SSH connection (`pooltime ssh`) carries whatever its commands send, both ways, through the
 server, encrypted end to end between the two machines; the server keeps none of it and logs only
 who opened it, to which machine, for how long and the byte counts. The target's agent logs each
