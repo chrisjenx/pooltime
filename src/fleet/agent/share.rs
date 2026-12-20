@@ -26,6 +26,79 @@ outside the repository. Never write an absolute path containing a home directory
 `/Users/<name>/...` or `/home/<name>/...`.
 ";
 
+/// A rule for every Claude Code session on every machine: what a fleet machine is (temporary,
+/// unattended, holding none of the user's keys) and the pooltime commands that stand in for what
+/// it lacks. Sessions outside this repo know nothing of pooltime otherwise. Kept current by
+/// [`keep_fleet_rule`].
+pub(super) const FLEET_RULE: &str = "pooltime-fleet.md";
+pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet machines
+
+This session may run on any machine of the user's pooltime fleet (their laptop or a shared
+machine such as a Mac mini), and can be moved between them. Treat every machine, and every
+checkout on it, as temporary: assume nobody is at it, and that the user can't set things up on
+it for you.
+
+**What outlives this session.** The fleet removes merged and idle worktrees, and a machine can be
+wiped or replaced. Files left only in a worktree, in `/tmp` or loose in the home folder (notes,
+downloads, scratch scripts, generated keys) may be gone next time. To keep something:
+- code and docs: commit and push them;
+- what a later session should know: project memory (it syncs to every machine);
+- keys, tokens and small secret files: the user's Bitwarden, through `pooltime secrets` (below).
+
+**Keys and secrets.** Machines hold none of the user's personal keys: no SSH keys in `~/.ssh`, no
+Keychain logins, no `.env` files from another machine. Get them from `pooltime secrets`:
+- `pooltime secrets list` names the collections; `pooltime secrets list <collection>` the keys.
+- `pooltime secrets run <collection> [--only NAME,...] -- <command>` runs the command with those
+  keys in its environment, their values masked in its output. An SSH key comes the same way: keep
+  the private key as a key in the collection and load it inside the command (a script that starts
+  its own `ssh-agent` and runs `ssh-add - <<<\"$DEPLOY_SSH_KEY\"`).
+- A key that isn't there: give the user the `pooltime secrets add <collection> ...` command to run
+  on their own machine. Don't ask them to install keys, agents or logins on this machine, and
+  never copy keys from another machine.
+
+**Sign-ins.** Tools the user signed in to on their laptop (`gh`, and others they chose) reach this
+machine through the environment; don't start a login here. Git over HTTPS works with gh's token:
+`git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch`.
+
+**Other machines.** `pooltime ssh <machine> -- <command>` runs a command on another fleet machine,
+and `scp`/`rsync` to `<machine>.pooltime` copy files, only when the user asked for that machine
+and never for secrets. To carry on elsewhere, move the session (the `pooltime:move` skill).
+
+**Before you report being blocked by this machine** (a missing key, tool or sign-in), check what
+pooltime already gives you (`pooltime secrets list`, `pooltime agent doctor`) and offer that route.
+";
+
+/// sha256 of earlier [`FLEET_RULE_TEXT`]s: a copy still holding one is pooltime's to update.
+/// Add the old text's hash here whenever the text changes.
+const FLEET_RULE_PAST: &[&str] = &[];
+
+/// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
+/// (`None`: never offered on this machine); the result is the value to keep for next time.
+/// - no file: written the first time only (a deletion afterwards is the user's choice);
+/// - a file holding this text, the text written last or an earlier version's: pooltime's, so
+///   brought up to this version's text;
+/// - any other file (edited by hand, or the user's own): left alone.
+pub(super) fn keep_fleet_rule(rules: &Path, last: Option<&str>) -> Result<Option<String>> {
+    let file = rules.join(FLEET_RULE);
+    let now = crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes());
+    let have = match std::fs::read(&file) {
+        Ok(b) => Some(crate::fleet::sync::sha256_hex(&b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+    };
+    let ours = |s: &str| s == now || last == Some(s) || FLEET_RULE_PAST.contains(&s);
+    match have {
+        None if last.is_some() => Ok(last.map(str::to_owned)),
+        // Never offered here and not ours: "" matches no hash, so it stays the user's.
+        Some(s) if !ours(&s) => Ok(Some(last.unwrap_or_default().to_owned())),
+        Some(s) if s == now => Ok(Some(now)),
+        _ => {
+            atomic_write(&file, FLEET_RULE_TEXT.as_bytes(), 0o644)?;
+            Ok(Some(now))
+        }
+    }
+}
+
 /// Stands for the home directory in shared copies, so paths fit every machine.
 pub const HOME_MARK: &str = "@@POOLTIME_HOME@@";
 
@@ -258,6 +331,9 @@ impl Sharer {
         if let Err(e) = self.add_paths_rule() {
             st.problems.push(format!("paths rule: {e:#}"));
         }
+        if let Err(e) = self.keep_fleet_rule() {
+            st.problems.push(format!("fleet rule: {e:#}"));
+        }
         for f in self.cfg.files.clone() {
             let res = self.sync_file(&self.config_dir.join(&f), &format!("config/{f}"));
             Self::count(&mut st, res, &f);
@@ -286,6 +362,20 @@ impl Sharer {
             std::fs::write(rules.join(PATHS_RULE), PATHS_RULE_TEXT)?;
         }
         self.state.insert(mark.to_owned(), String::new());
+        Ok(())
+    }
+
+    /// Keep the fleet rule current ([`keep_fleet_rule`]), once the rules folder is there.
+    fn keep_fleet_rule(&mut self) -> Result<()> {
+        let mark = "rules/pooltime-fleet";
+        let rules = self.config_dir.join("rules");
+        if !rules.is_dir() {
+            return Ok(());
+        }
+        let last = self.state.get(mark).map(String::as_str);
+        if let Some(v) = keep_fleet_rule(&rules, last)? {
+            self.state.insert(mark.to_owned(), v);
+        }
         Ok(())
     }
 
@@ -1395,6 +1485,40 @@ machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
             project_dir_name(Path::new("/Users/me/.claude-x/a.b")),
             "-Users-me--claude-x-a-b"
         );
+    }
+
+    #[test]
+    fn the_fleet_rule_is_kept_current_until_the_user_takes_it_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path();
+        let file = rules.join(FLEET_RULE);
+        let now = crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes());
+        // First time: written.
+        let last = keep_fleet_rule(rules, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), FLEET_RULE_TEXT);
+        assert_eq!(last.as_deref(), Some(now.as_str()));
+        // A copy still holding what was written last (an older version's text): updated.
+        std::fs::write(&file, "older pooltime text").unwrap();
+        let old = crate::fleet::sync::sha256_hex(b"older pooltime text");
+        let last = keep_fleet_rule(rules, Some(&old)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), FLEET_RULE_TEXT);
+        assert_eq!(last.as_deref(), Some(now.as_str()));
+        // Edited by hand: left alone, now and later.
+        std::fs::write(&file, "edited").unwrap();
+        let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
+        let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited");
+        // Deleted: never made again.
+        std::fs::remove_file(&file).unwrap();
+        let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
+        keep_fleet_rule(rules, last.as_deref()).unwrap();
+        assert!(!file.exists());
+        // The user's own file there before pooltime ever offered it: never overwritten.
+        std::fs::write(&file, "theirs").unwrap();
+        let last = keep_fleet_rule(rules, None).unwrap();
+        let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
+        keep_fleet_rule(rules, last.as_deref()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
     }
 
     #[test]

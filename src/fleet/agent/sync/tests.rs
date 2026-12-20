@@ -2120,6 +2120,37 @@ fn the_paths_rule_is_offered_once() {
 }
 
 #[test]
+fn the_fleet_rule_reaches_every_machine_and_a_deletion_holds() {
+    let f = fx();
+    let rules = f.homes[0].join(".claude-personal/rules");
+    write(&rules.join("mine.md"), "mine");
+    let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    let rule = rules.join(super::super::share::FLEET_RULE);
+    assert_eq!(read(&rule), super::super::share::FLEET_RULE_TEXT);
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    let theirs = f.homes[1]
+        .join(".claude-personal/rules")
+        .join(super::super::share::FLEET_RULE);
+    assert_eq!(read(&theirs), read(&rule));
+    // Edited on another machine: the seed keeps the edit.
+    write(&theirs, "my own words");
+    for _ in 0..2 {
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    assert_eq!(read(&rule), "my own words");
+    // Deleted: deleted everywhere, and never made again.
+    std::fs::remove_file(&rule).unwrap();
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    assert!(!rule.exists() && !theirs.exists());
+}
+
+#[test]
 fn repo_permissions_sync_when_on_without_credentials_and_mixed_machines_settle() {
     let f = fx();
     let tok = fake("ghp_");
