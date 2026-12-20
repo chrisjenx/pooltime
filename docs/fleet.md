@@ -1132,6 +1132,16 @@ push, "Moved to mini-1" or "Move failed". When the session can't start on the ta
 commit, it pushes "Move stuck" ("could not start on mini-1", with the error when pushes include
 names) at once, then again every 30 minutes while it keeps failing.
 
+In `pooltime view`, the machine column of a moving session shows both ends (`laptop → mini-1`) until
+it runs on the target. The view does not open a moving session, on any machine, the local one
+included: typing into it while it winds down, or restarting it once stopped, would split it.
+Enter on it waits instead. The status line says where the move is (`api refactor is moving to
+mini-1 · downloading · 37%: opens there once it is running · esc stops waiting`), and the session
+opens on the target once it runs there. When the move is aborted or fails, it opens where it was
+if it still runs; otherwise the status line shows the error. Esc stops waiting. A move that closes
+a session you have open puts you back on the list in the same wait, so the session reopens on the
+target by itself.
+
 **What happens.** The server coordinates; each agent step is a command that is allowed to take
 minutes, and progress comes back in the agents' reports. Move state is kept on the server and in a
 record on each agent, so a restart of either carries on or aborts cleanly.

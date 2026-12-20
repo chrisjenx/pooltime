@@ -522,23 +522,44 @@ pub fn step_words(step: MoveStep) -> String {
 /// How a session row's move note looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveTone {
-    /// Under way, nothing to say.
+    /// Under way, with or without progress (`fetching 40%`).
     Busy,
-    /// A detail: progress worth a look, or a warning (`schedule not restored`).
+    /// A detail once it is over: a warning (`schedule not restored`).
     Warning,
     Error,
     /// Over, nothing to say.
     Quiet,
 }
 
+/// The move put the session on its target (it runs there, the source may still be cleaning up).
+pub fn move_landed(step: MoveStep) -> bool {
+    matches!(
+        step,
+        MoveStep::Running | MoveStep::CleaningUp | MoveStep::Done
+    )
+}
+
+/// The move ended without moving the session.
+pub fn move_ended(step: MoveStep) -> bool {
+    matches!(step, MoveStep::Aborted | MoveStep::Failed)
+}
+
+/// The move is still under way: neither landed nor ended.
+pub fn move_under_way(m: &Moving) -> bool {
+    !move_landed(m.step) && !move_ended(m.step)
+}
+
+/// Where a session under way to another machine goes, for its machine column: `laptop → mini-1`.
+pub fn move_route(s: &FleetSession) -> Option<String> {
+    let m = s.info.moving.as_ref().filter(|m| move_under_way(m))?;
+    Some(format!("{} → {}", m.from, m.to))
+}
+
 /// What a session's row says of its move: `moving → mini-1 · packing`, `move failed: <error>`,
 /// `moved from laptop · schedule not restored`.
 pub fn move_note(m: &Moving) -> (String, MoveTone) {
-    let landed = matches!(
-        m.step,
-        MoveStep::Running | MoveStep::CleaningUp | MoveStep::Done
-    );
-    let ended = matches!(m.step, MoveStep::Aborted | MoveStep::Failed);
+    let landed = move_landed(m.step);
+    let ended = move_ended(m.step);
     let head = if landed {
         format!("moved from {}", m.from)
     } else if ended {
@@ -555,6 +576,8 @@ pub fn move_note(m: &Moving) -> (String, MoveTone) {
         return (text, MoveTone::Error);
     }
     match &m.detail {
+        // Under way, a detail is progress (`fetching 40%`); after, a warning.
+        Some(d) if !landed && !ended => (format!("{head} · {d}"), MoveTone::Busy),
         Some(d) => (format!("{head} · {d}"), MoveTone::Warning),
         None if landed || ended => (head, MoveTone::Quiet),
         None => (head, MoveTone::Busy),
