@@ -23,7 +23,9 @@ use crate::fleet::proto::{
 
 /// How long each machine has to answer its part of a move's check, from when it was first
 /// asked. One that doesn't is not checked: a real move goes on without its answer.
-pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+/// The longest anything waits for a move's check: both sides' deadlines and a few seconds.
+pub const CHECK_WAIT: Duration = Duration::from_secs(2 * CHECK_TIMEOUT.as_secs() + 5);
 /// A check's question not answered is asked again this often (within [`CHECK_TIMEOUT`]).
 pub const CHECK_RESEND: Duration = Duration::from_secs(20);
 
@@ -197,6 +199,15 @@ pub struct MoveRecord {
     pub target_seen_at: Option<SystemTime>,
 }
 
+/// Why a machine's part of a check is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckMiss {
+    /// Its agent refused the check (said why in its error, kept in the server's log): blocks.
+    Refused,
+    /// Its agent answered without a check (too old to check): not checked.
+    Unsupported,
+}
+
 /// What can happen to a move.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MoveEvent {
@@ -208,9 +219,9 @@ pub enum MoveEvent {
     AbortSourceAway,
     /// The source answered the check's [`Command::MoveSurvey`] (`Err`: it could not, saying
     /// why).
-    Surveyed(Result<MoveSurvey, String>),
+    Surveyed(Result<MoveSurvey, CheckMiss>),
     /// The target answered the check's [`Command::MoveCheck`].
-    Checked(Result<Vec<CheckFinding>, String>),
+    Checked(Result<Vec<CheckFinding>, CheckMiss>),
     Tick,
 }
 
@@ -566,7 +577,7 @@ fn begin_abort(
 /// asked. No answer (an error) leaves the source's side not checked.
 fn surveyed(
     r: &mut MoveRecord,
-    res: Result<MoveSurvey, String>,
+    res: Result<MoveSurvey, CheckMiss>,
     now: SystemTime,
     out: &mut Vec<MoveAction>,
 ) {
@@ -583,11 +594,28 @@ fn surveyed(
             }
             ask_target(r, now, out);
         }
-        Err(e) => {
-            not_checked(r, MoveSide::Source, &e);
+        Err(CheckMiss::Refused) => {
+            let f = refused(&r.from);
+            r.findings.push(f);
+            end_check(r, None, out);
+        }
+        Err(CheckMiss::Unsupported) => {
+            not_checked(r, MoveSide::Source, UNSUPPORTED);
             ask_target(r, now, out);
         }
     }
+}
+
+/// Why a side whose agent answered without a check is not checked.
+const UNSUPPORTED: &str = "its agent can't check moves: it needs a newer pooltime";
+
+/// The blocking finding of a machine that refused the check (its words are in the server's
+/// log: they may name paths).
+fn refused(machine: &str) -> CheckFinding {
+    CheckFinding::block(
+        crate::fleet::proto::CheckKind::Agent,
+        format!("{machine} refused to check the move (the fleet server's log says why)"),
+    )
 }
 
 /// Ask the target its part of the check.
@@ -618,7 +646,7 @@ fn not_checked(r: &mut MoveRecord, side: MoveSide, why: &str) {
 /// source is told to start. No answer (an error) leaves the target's side not checked.
 fn checked(
     r: &mut MoveRecord,
-    res: Result<Vec<CheckFinding>, String>,
+    res: Result<Vec<CheckFinding>, CheckMiss>,
     now: SystemTime,
     out: &mut Vec<MoveAction>,
 ) {
@@ -628,7 +656,11 @@ fn checked(
     r.checked = true;
     match res {
         Ok(found) => r.findings.extend(found),
-        Err(e) => not_checked(r, MoveSide::Target, &e),
+        Err(CheckMiss::Refused) => {
+            let f = refused(&r.to);
+            r.findings.push(f);
+        }
+        Err(CheckMiss::Unsupported) => not_checked(r, MoveSide::Target, UNSUPPORTED),
     }
     after_check(r, now, out);
 }
@@ -1158,24 +1190,41 @@ fn keep(r: &MoveRecord, now: SystemTime) -> bool {
     !r.ended() || age < KEEP_ENDED || (!r.source_done && age < KEEP_UNCONFIRMED)
 }
 
+/// Aborts its move, when it is still checking, as it is dropped.
+struct AbortWhileChecking {
+    state: Arc<FleetState>,
+    id: String,
+}
+
+impl Drop for AbortWhileChecking {
+    fn drop(&mut self) {
+        let checking = self
+            .state
+            .moves()
+            .get(&self.id)
+            .is_some_and(|r| r.state == MoveStep::Checking);
+        if checking {
+            tracing::info!(move_id = %self.id, "fleet move: its caller went away while checking; aborted");
+            self.state.move_event(&self.id, MoveEvent::AbortRequested);
+        }
+    }
+}
+
 /// The event a check's answer (`side`'s, from `machine`) makes: what it found, else why not.
 fn check_answer(side: MoveSide, machine: &str, res: CommandResult) -> MoveEvent {
-    let no_answer =
-        || format!("its agent did not answer the check (it needs a newer pooltime on {machine})");
-    let refused = res
-        .error
-        .clone()
-        .unwrap_or_else(|| format!("machine {machine} refused the check"));
+    if !res.ok {
+        tracing::info!(machine = %machine, error = %res.error.as_deref().unwrap_or(""), "fleet move: an agent refused the check");
+    }
     match side {
         MoveSide::Source => MoveEvent::Surveyed(if res.ok {
-            res.move_survey.ok_or_else(no_answer)
+            res.move_survey.ok_or(CheckMiss::Unsupported)
         } else {
-            Err(refused)
+            Err(CheckMiss::Refused)
         }),
         _ => MoveEvent::Checked(if res.ok {
-            res.move_check.ok_or_else(no_answer)
+            res.move_check.ok_or(CheckMiss::Unsupported)
         } else {
-            Err(refused)
+            Err(CheckMiss::Refused)
         }),
     }
 }
@@ -1239,13 +1288,43 @@ impl FleetState {
     }
 
     /// Wait for move `id`'s check to be over (each side answered, or its deadline passed):
-    /// ticked meanwhile, so a deadline counts to the second. `None` for an unknown move.
-    pub(super) async fn wait_check(self: &Arc<Self>, id: &str) -> Option<MoveRecord> {
+    /// ticked meanwhile, so a deadline counts to the second. An error for an unknown move, or
+    /// one still checking past both sides' deadlines (its record could not be written).
+    ///
+    /// The one waiting is the one the check answers (a session moving itself, a dry run): when
+    /// this wait is dropped (its caller went away) or gives up, a move still checking is
+    /// aborted, so it never goes on without its caller hearing of it.
+    pub(super) async fn wait_check(self: &Arc<Self>, id: &str) -> Result<MoveRecord, String> {
+        self.wait_check_within(id, CHECK_WAIT).await
+    }
+
+    /// [`Self::wait_check`], giving up after `within`.
+    pub(super) async fn wait_check_within(
+        self: &Arc<Self>,
+        id: &str,
+        within: Duration,
+    ) -> Result<MoveRecord, String> {
+        let _abort_unless_over = AbortWhileChecking {
+            state: self.clone(),
+            id: id.to_owned(),
+        };
         let mut last_tick = Instant::now();
+        let deadline = Instant::now() + within;
         loop {
-            let rec = self.moves().get(id).cloned()?;
+            let rec = self
+                .moves()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "the move is gone".to_owned())?;
             if rec.state != MoveStep::Checking {
-                return Some(rec);
+                return Ok(rec);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "the move's check did not end within {} s (the fleet server could not record \
+                     it)",
+                    within.as_secs()
+                ));
             }
             if last_tick.elapsed() >= Duration::from_secs(1) {
                 last_tick = Instant::now();
@@ -2350,7 +2429,7 @@ mod tests {
         // on, with a note; only findings block.
         let (r, a) = advance(
             &checking(false),
-            MoveEvent::Checked(Err("no such profile".into())),
+            MoveEvent::Checked(Err(CheckMiss::Unsupported)),
             t0(),
         );
         assert_eq!(r.state, MoveStep::Requested);
@@ -2358,15 +2437,41 @@ mod tests {
         assert_eq!(r.not_checked, ["mini-1"]);
         assert_eq!(
             r.findings[0].text,
-            "not checked on mini-1 (no such profile)"
+            "not checked on mini-1 (its agent can't check moves: it needs a newer pooltime)"
         );
         assert!(!r.findings[0].blocking);
+        // An explicit refusal blocks, in plain words, on either side.
+        let (r, a) = advance(
+            &checking(false),
+            MoveEvent::Checked(Err(CheckMiss::Refused)),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some(
+                "the move can't go ahead: mini-1 refused to check the move (the fleet server's \
+                 log says why)"
+            )
+        );
+        assert_eq!(a, vec![MoveAction::Notify]);
+        let (r, a) = advance(
+            &checking(true),
+            MoveEvent::Surveyed(Err(CheckMiss::Refused)),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert!(sends(&a).is_empty(), "the target is never asked: {a:?}");
     }
 
     #[test]
     fn each_side_has_its_own_deadline_and_no_answer_is_not_checked() {
         let r = checking(true);
         // Asked again while it waits (every 20 s at most), not given up before its time.
+        assert!(
+            CHECK_WAIT < Duration::from_secs(100),
+            "well under a client's timeout"
+        );
         let (r, a) = advance(&r, MoveEvent::Tick, t0() + CHECK_RESEND);
         assert_eq!(r.state, MoveStep::Checking);
         assert_eq!(sends(&a), [s("laptop", "other")]);

@@ -2586,6 +2586,7 @@ async fn run_move(
     let session = match command {
         // Checks only read: answered at once.
         Command::MoveSurvey {
+            move_id,
             session_id,
             deps,
             rsync,
@@ -2597,7 +2598,7 @@ async fn run_move(
                 deps: *deps,
                 rsync: *rsync,
             };
-            let survey = check::survey(ctx, &p.id, cmd).await;
+            let survey = check::survey_once(ctx, &p.id, move_id, cmd).await;
             return Ok(CommandResult {
                 ok: true,
                 session_id: Some(session_id.clone()),
@@ -2606,6 +2607,7 @@ async fn run_move(
             });
         }
         Command::MoveCheck {
+            move_id,
             session_id,
             from,
             profile,
@@ -2626,7 +2628,7 @@ async fn run_move(
             };
             return Ok(CommandResult {
                 ok: true,
-                move_check: Some(check::check(ctx, cmd).await),
+                move_check: Some(check::check_once(ctx, move_id, cmd).await),
                 ..Default::default()
             });
         }

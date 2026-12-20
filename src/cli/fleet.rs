@@ -582,9 +582,20 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
         }
     };
     // The check first (when the target can): the move has started only once it passed.
+    let check_until = Instant::now() + crate::fleet::server::moves::CHECK_WAIT;
     let checked = loop {
         match client.get_move(&accepted.move_id).await {
-            Ok(r) if r.state == MoveStep::Checking => {}
+            Ok(r) if r.state == MoveStep::Checking => {
+                if Instant::now() >= check_until {
+                    println!(
+                        "the move of {name} is still checking after {} s; abort it with \
+                         pooltime fleet move --abort {}",
+                        crate::fleet::server::moves::CHECK_WAIT.as_secs(),
+                        accepted.move_id
+                    );
+                    return Ok(1);
+                }
+            }
             Ok(r) => break Some(r),
             Err(e) if refused(&e).is_some_and(|r| definite(r.status)) => {
                 println!("can't follow the move of {name}: {}", refusal(&e));

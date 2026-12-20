@@ -7,9 +7,12 @@
 //! Finding texts go to the server and the owner: they name no path of the machine, and errors
 //! are said as plain reasons (their detail goes to the agent's log).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::watch;
 
 use super::{conversation, deps, git, home, ignored, pack, ship, source, target, MoveCtx};
 use crate::fleet::claude::rewind::{checkout_top, parse_version, TESTED_BELOW, TESTED_FROM};
@@ -26,9 +29,92 @@ pub const GIT_MERGE_TREE: (u32, u32, u32) = (2, 40, 0);
 pub const DISK_MARGIN: u64 = 512 << 20;
 /// How long each part of a check may take (the checkout's survey, the target's look at its
 /// repo and disk): within the server's minute for each side, with `claude` calls before it.
-pub const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long `claude --version` and `git --version` may take; killed after it.
-pub const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+pub const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the source may take to find the session's row (`claude agents`).
+pub const ROW_TIMEOUT: Duration = Duration::from_secs(15);
+
+// Each side's worst case stays under the server's deadline for it, so a slow part is said as
+// "took too long" here rather than "did not answer" there.
+const _: () = assert!(
+    ROW_TIMEOUT.as_secs() + STEP_TIMEOUT.as_secs()
+        < crate::fleet::server::moves::CHECK_TIMEOUT.as_secs()
+);
+const _: () = assert!(
+    2 * VERSION_TIMEOUT.as_secs() + STEP_TIMEOUT.as_secs()
+        < crate::fleet::server::moves::CHECK_TIMEOUT.as_secs()
+);
+
+/// A check's answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Survey(MoveSurvey),
+    Check(Vec<CheckFinding>),
+}
+
+type RunMap = Arc<Mutex<HashMap<String, watch::Receiver<Option<Answer>>>>>;
+
+/// The checks running here, by move id: the server asks again every 20 s while it waits, and a
+/// second ask while one runs (or while its blocking part, over its time, still runs) gets that
+/// one's answer instead of starting another.
+#[derive(Default)]
+pub struct Running(RunMap);
+
+/// Held while a check runs, its blocking part included: its entry goes when the last is
+/// dropped.
+pub struct Hold {
+    map: RunMap,
+    id: String,
+    tx: watch::Sender<Option<Answer>>,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let mine = self.tx.subscribe();
+        if map.get(&self.id).is_some_and(|rx| rx.same_channel(&mine)) {
+            map.remove(&self.id);
+        }
+    }
+}
+
+impl Running {
+    /// `run`'s answer for move `id`, or the answer of the one running for it already.
+    pub async fn once<F, Fut>(&self, id: &str, run: F) -> Answer
+    where
+        F: FnOnce(Arc<Hold>) -> Fut,
+        Fut: std::future::Future<Output = Answer>,
+    {
+        let (waiting, hold) = {
+            let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            match map.get(id) {
+                Some(rx) => (Some(rx.clone()), None),
+                None => {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(id.to_owned(), rx);
+                    let hold = Hold {
+                        map: self.0.clone(),
+                        id: id.to_owned(),
+                        tx,
+                    };
+                    (None, Some(Arc::new(hold)))
+                }
+            }
+        };
+        if let Some(mut rx) = waiting {
+            if let Ok(a) = rx.wait_for(Option::is_some).await {
+                return a.clone().expect("waited for an answer");
+            }
+            // The one running went away without an answer: run it here.
+            return Box::pin(self.once(id, run)).await;
+        }
+        let hold = hold.expect("made above");
+        let answer = run(hold.clone()).await;
+        hold.tx.send_replace(Some(answer.clone()));
+        answer
+    }
+}
 
 /// [`crate::fleet::proto::Command::MoveSurvey`].
 #[derive(Clone, Debug)]
@@ -71,18 +157,55 @@ fn too_long(what: &str, machine: &str) -> CheckFinding {
     )
 }
 
+/// `MoveSurvey` for move `move_id`, once at a time ([`Running`]).
+pub async fn survey_once(
+    ctx: &MoveCtx,
+    profile: &str,
+    move_id: &str,
+    cmd: SurveyCmd,
+) -> MoveSurvey {
+    let answer = ctx
+        .checks
+        .once(move_id, |hold| async move {
+            Answer::Survey(survey(ctx, profile, cmd, hold).await)
+        })
+        .await;
+    match answer {
+        Answer::Survey(s) => s,
+        Answer::Check(_) => blocked(CheckKind::Agent, "this machine is the move's target"),
+    }
+}
+
+/// `MoveCheck` for move `move_id`, once at a time ([`Running`]).
+pub async fn check_once(ctx: &MoveCtx, move_id: &str, cmd: CheckCmd) -> Vec<CheckFinding> {
+    let answer = ctx
+        .checks
+        .once(move_id, |hold| async move {
+            Answer::Check(check(ctx, cmd, hold).await)
+        })
+        .await;
+    match answer {
+        Answer::Check(f) => f,
+        Answer::Survey(_) => vec![CheckFinding::block(
+            CheckKind::Agent,
+            "this machine is the move's source",
+        )],
+    }
+}
+
 /// `MoveSurvey`: what the source finds of the session (in `profile`) before it is told
-/// anything.
-pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd) -> MoveSurvey {
+/// anything. `hold` is kept until its blocking part ends.
+pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold>) -> MoveSurvey {
     let Ok(prof) = ctx.profile(Some(profile)).cloned() else {
         return blocked(
             CheckKind::Agent,
             format!("the session's profile is not served on {}", ctx.machine),
         );
     };
-    let row = match prof.cli.session_row(&cmd.session_id).await {
-        Ok((row, _)) => row,
-        Err(e) => {
+    let row = match tokio::time::timeout(ROW_TIMEOUT, prof.cli.session_row(&cmd.session_id)).await {
+        Err(_) => return only(too_long("finding the session", &ctx.machine)),
+        Ok(Ok((row, _))) => row,
+        Ok(Err(e)) => {
             tracing::info!(error = %format!("{e:#}"), "move check: the session's row");
             return blocked(
                 CheckKind::Session,
@@ -98,6 +221,7 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd) -> MoveSurvey 
     };
     let (cfg, home, profiles) = (prof.dir.clone(), ctx.home.clone(), ctx.profile_dirs());
     let run = tokio::task::spawn_blocking(move || {
+        let _hold = hold;
         let places = SurveyPlaces {
             cfg: &cfg,
             home: &home,
@@ -270,7 +394,7 @@ pub enum Probe {
 }
 
 /// `MoveCheck`: what this machine (the target) finds of a session coming from `cmd.from`.
-pub async fn check(ctx: &MoveCtx, cmd: CheckCmd) -> Vec<CheckFinding> {
+pub async fn check(ctx: &MoveCtx, cmd: CheckCmd, hold: Arc<Hold>) -> Vec<CheckFinding> {
     let mut out = Vec::new();
     match ctx.profile(cmd.profile.as_deref()) {
         Ok(p) => {
@@ -305,6 +429,7 @@ pub async fn check(ctx: &MoveCtx, cmd: CheckCmd) -> Vec<CheckFinding> {
         ctx.home.clone(),
     );
     let run = tokio::task::spawn_blocking(move || {
+        let _hold = hold;
         let h = Here {
             machine: &machine,
             repos: &repos,
@@ -930,6 +1055,65 @@ mod tests {
         assert!(f.text.ends_with("mini-1 has 1.0.0"), "{}", f.text);
         assert!(claude_finding("mini-1", &Probe::Missing).unwrap().blocking);
         assert!(!claude_finding("mini-1", &Probe::TimedOut).unwrap().blocking);
+    }
+
+    #[tokio::test]
+    async fn a_second_ask_while_a_check_runs_gets_its_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = Arc::new(Running::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let kept: Arc<Mutex<Option<Arc<Hold>>>> = Arc::default();
+        let first = {
+            let (running, runs, kept) = (running.clone(), runs.clone(), kept.clone());
+            tokio::spawn(async move {
+                running
+                    .once("m1", |hold| async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        // Its blocking part goes on after the answer.
+                        *kept.lock().unwrap() = Some(hold);
+                        wait.await.unwrap();
+                        Answer::Check(vec![])
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = {
+            let (running, runs) = (running.clone(), runs.clone());
+            tokio::spawn(async move {
+                running
+                    .once("m1", |_| async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        Answer::Check(vec![CheckFinding::note(CheckKind::Agent, "again")])
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        go.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), Answer::Check(vec![]));
+        assert_eq!(second.await.unwrap(), Answer::Check(vec![]));
+        // Answered, its blocking part still running: a third ask gets the same answer.
+        let third = running
+            .once("m1", |_| async {
+                Answer::Check(vec![CheckFinding::note(CheckKind::Agent, "x")])
+            })
+            .await;
+        assert_eq!(third, Answer::Check(vec![]));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // Once it has ended, a new ask runs again; another move never waits.
+        kept.lock().unwrap().take();
+        let again = running
+            .once("m1", |_| async {
+                Answer::Check(vec![CheckFinding::note(CheckKind::Agent, "new")])
+            })
+            .await;
+        assert_ne!(again, Answer::Check(vec![]));
+        let other = running
+            .once("m2", |_| async { Answer::Survey(MoveSurvey::default()) })
+            .await;
+        assert_eq!(other, Answer::Survey(MoveSurvey::default()));
     }
 
     #[test]

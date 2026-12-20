@@ -13,7 +13,7 @@ This session's id is `${CLAUDE_SESSION_ID}`. Where to: `$ARGUMENTS` (empty means
    `@local`, and ask which one. Stop there until they answer.
 2. Call the pooltime-fleet tool `fleet_move` with `to` set to the destination and `session` set
    to `${CLAUDE_SESSION_ID}`.
-3. It answers once the machines have checked the move (up to two minutes). If it answers that
+3. It answers once the machines have checked the move (a minute and a half at most). If it answers that
    the move started, say in one line where you are with your work, then end your turn: the move happens when this turn ends, and you carry on on the other machine as
    the same session. If it can't move, say why in a line and don't retry.
 

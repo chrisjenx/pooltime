@@ -172,7 +172,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_move",
-            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes, its schedules, the folders in home it uses, its project memory and (from Bitwarden's Deploy collection) its secrets go with it, and it carries on there as the same session, told it moved. The machines check the move first (up to two minutes): when the check finds it can't go ahead, it answers why as an error and nothing changes. Otherwise it answers the move's id and the machine, and the move starts when the current turn ends, so finish your reply briefly and stop.",
+            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes, its schedules, the folders in home it uses, its project memory and (from Bitwarden's Deploy collection) its secrets go with it, and it carries on there as the same session, told it moved. The machines check the move first (a minute and a half at most): when the check finds it can't go ahead, it answers why as an error and nothing changes. Otherwise it answers the move's id and the machine, and the move starts when the current turn ends, so finish your reply briefly and stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -213,8 +213,8 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
     if args.get("check").and_then(Value::as_bool) == Some(true) {
         return match super::moves::start_move(state, &row.info.session_id, to, false, true) {
             Ok((id, _)) => match state.wait_check(&id).await {
-                Some(rec) => text(check_text(&shown, &rec), false),
-                None => tool_error(format!("the check of {shown}'s move is gone")),
+                Ok(rec) => text(check_text(&shown, &rec), false),
+                Err(e) => tool_error(format!("can't check moving {shown}: {e}")),
             },
             Err(e) => tool_error(format!("can't check moving {shown}: {}", e.1)),
         };
@@ -224,8 +224,10 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
         Err(e) => return tool_error(format!("can't move {shown}: {}", e.1)),
     };
     // The check first: a session moving itself must hear when it can't, before it stops.
-    let Some(rec) = state.wait_check(&id).await else {
-        return tool_error(format!("the move of {shown} is gone"));
+    let rec = match state.wait_check(&id).await {
+        Ok(rec) => rec,
+        // Given up: the wait aborted the move.
+        Err(e) => return tool_error(format!("can't move {shown}: {e}")),
     };
     if rec.ended() {
         return tool_error(format!(
@@ -1629,6 +1631,56 @@ mod tests {
             !started.load(std::sync::atomic::Ordering::SeqCst),
             "the source was never told to start"
         );
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_caller_goes_away_or_gives_up_is_aborted() {
+        use crate::fleet::proto::MoveStep;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let _laptop = with_sessions(&state);
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let version = format!("{a}.{b}.{c}");
+        let caps = [STARTS, &[capability::MOVE, capability::MOVE_CHECK]].concat();
+        let mut m1 = machine(&caps, true);
+        let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
+        s.cwd = "/Users/me/git/app".into();
+        m1.sessions = vec![s];
+        m1.cc_version = Some(version.clone());
+        let mut m2 = machine(&caps, true);
+        m2.cc_version = Some(version);
+        {
+            let mut reg = state.registry();
+            reg.report("mini-1", m1, Instant::now());
+            reg.report("mini-2", m2, Instant::now());
+        }
+        // Nobody answers: the check runs until its caller goes away.
+        let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
+            .unwrap_or_else(|e| panic!("{}", e.1));
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(200), state.wait_check(&id))
+                .await;
+        assert!(waited.is_err(), "still checking");
+        let rec = state.moves().get(&id).cloned().unwrap();
+        assert_eq!(
+            rec.state,
+            MoveStep::Aborted,
+            "dropped while checking: aborted"
+        );
+        // Its next tick sends no start.
+        state.registry().take_commands("mini-1");
+        state.move_event(&id, crate::fleet::server::moves::MoveEvent::Tick);
+        assert!(state.registry().take_commands("mini-1").is_empty());
+
+        // A wait that gives up says so, and aborts it too.
+        let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
+            .unwrap_or_else(|e| panic!("{}", e.1));
+        let e = state
+            .wait_check_within(&id, std::time::Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(e.contains("did not end within"), "{e}");
+        assert_eq!(state.moves().get(&id).unwrap().state, MoveStep::Aborted);
     }
 
     #[test]

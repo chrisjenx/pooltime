@@ -94,7 +94,7 @@ pub(super) async fn request(
         let rec = state
             .wait_check(&id)
             .await
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such move"))?;
+            .map_err(|e| ApiError::new(StatusCode::GATEWAY_TIMEOUT, e))?;
         return Ok(Json(rec).into_response());
     }
     Ok((

@@ -1185,12 +1185,16 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    and just over it is a note. Each finding is a line with a kind; a blocking one ends the move as
    **failed** with the findings as its error, the session untouched (no wind-down, no stop, no
    abort to undo), and the failure is pushed as any other. The others are kept with the move
-   (`GET /fleet/v1/moves/{id}`'s `findings`). Each machine has a minute from when it is first
-   asked (the question is asked again every 20 seconds meanwhile), and each part of an agent's
-   check is limited (30 seconds, 15 for `claude --version` and `git --version`). A machine that
-   doesn't answer, or a part that takes too long, is **not checked**: a note, never blocking,
-   and a real move goes on as it did before checks (the record's `not_checked` names the
-   machines). An older target means no check (the move starts at wind-down, as before); an
+   (`GET /fleet/v1/moves/{id}`'s `findings`). Each machine has 45 seconds from when it is
+   first asked (the question is asked again every 20 seconds meanwhile; an agent asked again
+   while its check still runs answers with that one, never starting a second), and each part of
+   an agent's check is limited (20 seconds, 15 for finding the session, 10 for `claude
+   --version` and `git --version`), so a slow part is said as such before the server's deadline.
+   A machine that doesn't answer, one too old to check, or a part that takes too long, is **not
+   checked**: a note, never blocking, and a real move goes on as it did before checks (the
+   record's `not_checked` names the machines). An agent that refuses the check (it can't find
+   the session's profile, say) blocks the move like a finding; its words go to the fleet
+   server's log, not the record. An older target means no check (the move starts at wind-down, as before); an
    older source only skips the source's part. `pooltime fleet move` prints the findings before
    it says the move started, and stops there when the check blocks it.
 
@@ -3530,8 +3534,8 @@ removing a helper once its pull request is merged.
   `pooltime fleet move` without `--force`
   ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
   moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
-  it is left out). It answers once the machines have checked the move (a minute for each at
-  most): when the check blocks it, as an error saying why, and the session never winds down;
+  it is left out). It answers once the machines have checked the move (45 seconds for each at
+  most; when the call is cancelled meanwhile, the move is aborted): when the check blocks it, as an error saying why, and the session never winds down;
   otherwise that the move started, with the check's notes, and the session winds down when its
   turn ends. With `check: true` it only checks the move (as `pooltime fleet move --check`) and
   says what was found; nothing moves.
