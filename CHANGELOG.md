@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.32.2](https://github.com/chrisjenx/pooltime/compare/v1.32.1...v1.32.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **fleet:** a session goes home even with another session running in that checkout ([#209](https://github.com/chrisjenx/pooltime/issues/209)) ([97f9b57](https://github.com/chrisjenx/pooltime/commit/97f9b570a74a6e9621a0e14ceb61c9f992e67b5c))
+
 ## [1.32.1](https://github.com/chrisjenx/pooltime/compare/v1.32.0...v1.32.1) (2026-12-20)
 
 
