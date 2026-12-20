@@ -1188,8 +1188,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    and its other worktrees are never touched, with one exception: **back home**. A session moving
    back to a machine it left from a main checkout (or a worktree Claude Code did not make) goes back
    into that checkout when it is exactly as the session left it: same commit and branch, its files
-   equal to the work kept in `refs/pooltime/moved/…` when it left, nothing in progress there and no
-   other session running in it, and the session's branch is that one (or its `-moved-<n>` copy) at
+   equal to the work kept in `refs/pooltime/moved/…` when it left, nothing in progress there (another
+   session may be running in it: having changed nothing, it sees the files update as after a
+   pull), and the session's branch is that one (or its `-moved-<n>` copy) at
    that commit or ahead of it. The branch is fast-forwarded and the session's work put there as
    uncommitted changes; an abort before the start puts the checkout back as it was. Anything else,
    even one changed file, gets a new worktree as above. The transcript goes into the target
