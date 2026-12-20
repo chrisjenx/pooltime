@@ -247,6 +247,7 @@ pub(crate) fn start_move(
         rec.rsync = rsync;
         // Checked before the session is told anything, when the target can.
         rec.check = reg.has_capability(&rec.to, capability::MOVE_CHECK);
+        rec.close_target = reg.has_capability(&rec.to, capability::MOVE_CLOSE);
         if check_only && !rec.check {
             return Err(conflict(newer_needed(&rec.to)));
         }
@@ -326,6 +327,35 @@ pub(super) async fn abort(
         return Err(conflict(why));
     }
     tracing::info!(move_id = %id, view = %p.name, "fleet move: abort asked for");
+    Ok(Json(rec))
+}
+
+/// `POST /fleet/v1/moves/{id}/cancel-check` (view): the one waiting for the move's check gave up
+/// ([`MoveEvent::CallerGone`]): a move still checking is aborted (nothing was done anywhere), any
+/// other is left as it is, decided under the store's lock so a check that ends at the same moment
+/// can't be taken for one still running. The record as it then is: `aborted` when it was still
+/// checking, else where the move is (a passed check's move goes on). An older server has no such
+/// route (`404`), so a caller never aborts a started move by mistake.
+pub(super) async fn cancel_check(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<MoveRecord>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    record(&state, &id)?;
+    let gone = || state.move_event(&id, MoveEvent::CallerGone);
+    let mut rec = gone().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such move"))?;
+    if rec.state == MoveStep::Checking {
+        // Held back (the store could not write it): once more.
+        rec = gone().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such move"))?;
+        if rec.state == MoveStep::Checking {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the fleet server could not record the abort; the move is still checking",
+            ));
+        }
+    }
+    tracing::info!(move_id = %id, view = %p.name, state = ?rec.state, "fleet move: its check's caller gave up");
     Ok(Json(rec))
 }
 

@@ -1308,7 +1308,10 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
     drop_leftovers(ctx, rec);
     let what = step_word(rec.step);
     tracing::warn!(move_id = %rec.id, step = what, error = %format!("{e:#}"), "a move failed");
-    rec.error = Some(format!("{what} failed: {e:#}; {outcome}"));
+    // The server sees this one (no paths); the session's own note below says it all.
+    rec.error = Some(super::server_note(&format!(
+        "{what} failed: {e:#}; {outcome}"
+    )));
     rec.step = MoveStep::Failed;
     rec.detail = None;
     if let Err(e) = ctx.save(rec) {
@@ -1371,12 +1374,15 @@ pub fn finish(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
 /// What the done source says: what the move left here, if anything.
 fn done_note(ctx: &MoveCtx, rec: &AgentMove) -> Option<String> {
     let left = (rec.left_files > 0).then(|| {
+        // The server sees this: the folder relative to the agent's (the log has it whole).
+        tracing::info!(move_id = %rec.id, folder = %ctx.file(&rec.id, LEFT).display(), "ignored files the move did not carry are kept");
         format!(
-            "{} ignored file{} not carried {} kept in {}",
+            "{} ignored file{} not carried {} kept in this machine's pooltime agent folder, \
+             moves/{}.{LEFT}",
             rec.left_files,
             if rec.left_files == 1 { "" } else { "s" },
             if rec.left_files == 1 { "was" } else { "were" },
-            ctx.file(&rec.id, LEFT).display()
+            rec.id
         )
     });
     let notes: Vec<String> = [left, rec.warning.clone()].into_iter().flatten().collect();
@@ -1395,12 +1401,38 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
-    let res = match ctx.profile(rec.profile.as_deref()) {
-        Ok(p) => {
-            let p = p.clone();
-            clean_up(ctx, &p, &mut rec).await
+    // A cleanup that fails (a busy background service, a locked file) or keeps something is
+    // tried again a few times, waiting longer each time; each try looks again at what it would
+    // remove. Then the old copy is kept for the owner to remove by hand.
+    let (tries, mut wait) = (ctx.timing.cleanup_tries.max(1), ctx.timing.cleanup_backoff);
+    let mut tried = 0;
+    let res = loop {
+        tried += 1;
+        let res = match ctx.profile(rec.profile.as_deref()) {
+            Ok(p) => {
+                let p = p.clone();
+                clean_up(ctx, &p, &mut rec).await
+            }
+            Err(e) => Err(e),
+        };
+        let why = match &res {
+            Ok(Cleaned::Done | Cleaned::CameBack) => break res,
+            Ok(Cleaned::Kept(why)) => why.clone(),
+            Err(e) => format!("{e:#}"),
+        };
+        if tried >= tries {
+            break res;
         }
-        Err(e) => Err(e),
+        tracing::info!(move_id = %id, try_n = tried, "a moved session's cleanup is tried again: {why}");
+        rec.detail = Some(super::server_note(&format!(
+            "cleaning up here failed (try {tried} of {tries}; trying again in {} s): {why}",
+            wait.as_secs()
+        )));
+        if let Err(e) = ctx.save(&mut rec) {
+            tracing::warn!(move_id = %id, "{e:#}");
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 2;
     };
     // Its stand-in may be held off (since it moved, or for the job's removal): it runs elsewhere
     // now, so this machine stands in for it again at once, whether or not the cleanup finished
@@ -1410,27 +1442,36 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             peers.unhold(&rec.session_id).await;
         }
     }
-    // Only done unmarks the session: until then its stopped job is still here, and a reply
-    // must not start it again. The server sends the finish again (and so does a restart).
+    // Done unmarks the session. Given up, its stopped job and folder stay here, the move's
+    // ref holding its work: the owner removes them by hand (unmarked, so they can).
     match res {
         Ok(Cleaned::Done) => {
             rec.step = MoveStep::Done;
             rec.detail = done_note(ctx, &rec);
+            rec.error = None;
         }
         Ok(Cleaned::CameBack) => {
             rec.step = MoveStep::Done;
             rec.detail = Some(CAME_BACK.into());
+            rec.error = None;
         }
         Ok(Cleaned::Kept(why)) => {
             tracing::warn!(move_id = %id, "a moved session's source is kept: {why}");
-            rec.detail = Some(why.clone());
-            rec.error = Some(why);
+            rec.step = MoveStep::Done;
+            rec.detail = Some(super::server_note(&format!(
+                "the session's old copy here is kept: {why}"
+            )));
+            rec.error = None;
         }
         Err(e) => {
-            tracing::warn!(move_id = %id, error = %format!("{e:#}"), "a moved session's cleanup failed; it is tried again");
-            let why = format!("cleaning up failed (tried again): {e:#}");
-            rec.detail = Some(why.clone());
-            rec.error = Some(why);
+            tracing::warn!(move_id = %id, error = %format!("{e:#}"), tries, "a moved session's cleanup failed; its old copy is kept");
+            rec.step = MoveStep::Done;
+            rec.detail = Some(super::server_note(&format!(
+                "the session's old copy here is kept: cleaning up failed {tries} time{} \
+                 ({e:#}); remove it by hand",
+                if tries == 1 { "" } else { "s" }
+            )));
+            rec.error = None;
         }
     }
     let _ = std::fs::remove_file(ctx.file(id, "pack"));

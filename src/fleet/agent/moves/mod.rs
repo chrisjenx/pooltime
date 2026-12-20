@@ -517,6 +517,15 @@ pub fn resume(ctx: &Arc<MoveCtx>) {
     }
 }
 
+/// `MoveFinish`: on the source, clean up after the move; on the target, close its record (the
+/// server saw the session run here).
+pub fn finish(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    match ctx.moves.get(id) {
+        Some(r) if r.side == MoveSide::Target => target::close(ctx, id),
+        _ => source::finish(ctx, id),
+    }
+}
+
 /// `MoveAbort`: give the move up on whichever side this agent is. A move it never heard of is
 /// kept as aborted, so a late command for it is refused.
 pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
@@ -593,13 +602,14 @@ fn bounded(s: &str, max: usize) -> String {
     out
 }
 
-/// The longest failure text a move's record carries to the server.
-pub const NOTE_MAX: usize = 300;
+/// The longest failure text a move's record carries to the server (room for the secrets
+/// refusal's instructions).
+pub const NOTE_MAX: usize = 600;
 
 /// A failure text for the move's record, which the server and the owner's views see: on one
-/// line, at most [`NOTE_MAX`] characters, naming no path (this user's home folder and every
-/// absolute path said `<path>`). The session's own note and this agent's log keep the whole
-/// text.
+/// line, at most [`NOTE_MAX`] characters, naming no one's folders: this user's home folder said
+/// `~` (as rsync's fallback reasons say it), every other absolute path said `<path>`. The
+/// session's own note and this agent's log keep the whole text.
 pub fn server_note(text: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     server_note_in(text, home.trim_end_matches('/'))
@@ -607,33 +617,40 @@ pub fn server_note(text: &str) -> String {
 
 fn server_note_in(text: &str, home: &str) -> String {
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let words: Vec<String> = one
-        .split(' ')
-        .map(|w| {
-            // A path in quotes, backticks or brackets is still a path.
-            let bare = w.trim_start_matches(['"', '\'', '`', '(', '[', '<']);
-            let home_path = home.len() > 1 && bare.starts_with(home);
-            if bare.starts_with('/') || bare.starts_with("~/") || bare == "~" || home_path {
+    let words: Vec<String> =
+        one.split(' ')
+            .map(|w| {
+                // A path in quotes, backticks or brackets is still a path.
+                let bare = w.trim_start_matches(['"', '\'', '`', '(', '[', '<']);
                 let lead = &w[..w.len() - bare.len()];
-                let tail: String = bare
-                    .chars()
-                    .rev()
-                    .take_while(|c| {
-                        matches!(
-                            c,
-                            '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | ':' | '.'
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                format!("{lead}<path>{tail}")
-            } else {
-                w.to_owned()
-            }
-        })
-        .collect();
+                let in_home = home.len() > 1
+                    && bare.strip_prefix(home).is_some_and(|rest| {
+                        rest.chars().next().is_none_or(|c| {
+                            c == '/' || !(c.is_alphanumeric() || "_-+@.".contains(c))
+                        }) || rest == "."
+                    });
+                if in_home {
+                    format!("{lead}~{}", &bare[home.len()..])
+                } else if bare.starts_with('/') {
+                    let tail: String = bare
+                        .chars()
+                        .rev()
+                        .take_while(|c| {
+                            matches!(
+                                c,
+                                '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | ':' | '.'
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    format!("{lead}<path>{tail}")
+                } else {
+                    w.to_owned()
+                }
+            })
+            .collect();
     bounded(&words.join(" "), NOTE_MAX)
 }
 
@@ -668,6 +685,49 @@ mod tests {
         let mut m = AgentMove::new(id, sid, MoveSide::Source, "mini-1");
         m.step = step;
         m
+    }
+
+    #[test]
+    fn a_failure_says_what_the_command_said_on_one_bounded_line() {
+        assert_eq!(
+            said("\nhint: try this\nfatal: not a git repository\n", "x"),
+            "not a git repository"
+        );
+        assert_eq!(
+            said("  \n", "kept abcd1234: it has changes\n"),
+            "kept abcd1234: it has changes"
+        );
+        assert_eq!(said("", ""), "(no output)");
+        let long = said(&"e".repeat(500), "");
+        assert_eq!(long.chars().count(), SAID_MAX + 1);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn a_note_for_the_server_names_no_ones_folders() {
+        let note = |s: &str| server_note_in(s, "/Users/me");
+        assert_eq!(
+            note(
+                "unpacking failed on mini-1: writing /Users/me/.pooltime/agent/moves/m1.json: \
+                  disk full"
+            ),
+            "unpacking failed on mini-1: writing ~/.pooltime/agent/moves/m1.json: disk full"
+        );
+        assert_eq!(
+            note("reading `/opt/data/x.bin` (in \"/tmp/a b\")\nand more"),
+            "reading `<path>` (in \"<path> b\") and more"
+        );
+        assert_eq!(
+            note("kept in ~/notes and /Users/me. Also /Users/meg/x."),
+            "kept in ~/notes and ~. Also <path>."
+        );
+        // Branch names and remotes are not paths.
+        assert_eq!(
+            note("fetching origin/main failed: owner/repo not found"),
+            "fetching origin/main failed: owner/repo not found"
+        );
+        let long = note(&"word ".repeat(200));
+        assert_eq!(long.chars().count(), NOTE_MAX + 1);
     }
 
     #[test]

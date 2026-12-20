@@ -26,7 +26,9 @@ const SCRIPT: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
 case "$1" in
   --version) echo "2.1.353 (Claude Code)" ;;
   agents) if [ -f "$FAKE_DIR/stopped" ]; then cat "$FAKE_DIR/agents-stopped.json"; else cat "$FAKE_DIR/agents.json"; fi ;;
-  stop) touch "$FAKE_DIR/stopped"; echo "stopped $2" ;;
+  stop)
+    [ -f "$FAKE_DIR/fail-stop" ] && { echo "Error: could not stop $2: socket $FAKE_DIR/sock is gone"; exit 1; }
+    touch "$FAKE_DIR/stopped"; echo "stopped $2" ;;
   respawn)
     rm -f "$FAKE_DIR/stopped"
     if [ -f "$FAKE_DIR/answer" ]; then
@@ -1023,6 +1025,44 @@ async fn go_detects_copy_started() {
     lock::clear_moving(&w.sid);
 }
 
+/// The target closes its record once the server saw the session run there (and only then).
+#[tokio::test]
+async fn the_target_closes_its_record_when_the_server_says_the_move_is_over() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let id = w.move_id();
+    // Not running yet: refused, the record as it was.
+    assert!(super::finish(&w.tgt.ctx, &id).is_err());
+    assert_eq!(w.tgt.rec(&id).step, MoveStep::Prepared);
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    super::finish(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.rec(&id);
+    assert_eq!(rec.step, MoveStep::Done);
+    assert!(rec.started_job);
+    let p = w.tgt.ctx.moves.progress();
+    assert_eq!(
+        p.iter().find(|p| p.move_id == id).unwrap().step,
+        MoveStep::Done
+    );
+    // Told again, or Go again: only reported.
+    super::finish(&w.tgt.ctx, &id).unwrap();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Done);
+    assert_eq!(
+        w.tgt
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("--bg"))
+            .count(),
+        1
+    );
+    // Still a session that came here: an older move from here never touches it.
+    assert!(rec.resumed_here());
+    lock::clear_moving(&w.sid);
+}
+
 /// A second context over the same machine (its records, server and folders).
 fn clone_ctx(c: &MoveCtx) -> MoveCtx {
     let mut n = MoveCtx::new(
@@ -1239,20 +1279,36 @@ async fn settle_ctx(ctx: &MoveCtx, id: &str) -> AgentMove {
 }
 
 #[tokio::test]
-async fn failed_cleanup_keeps_the_marker_and_finishes_when_sent_again() {
+async fn failed_cleanup_keeps_the_marker_and_finishes_when_tried_again() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     w.uploaded().await;
     let id = w.move_id();
     std::fs::write(w.src.fake.join("fail-rm"), "").unwrap();
-    source::finish(&w.src.ctx, &id).unwrap();
-    let rec = w.src.settle(&id).await;
+    // Waits long enough for the checks below to run between the tries.
+    let mut ctx = clone_ctx(&w.src.ctx);
+    ctx.timing.cleanup_backoff = Duration::from_secs(2);
+    let ctx = Arc::new(ctx);
+    source::finish(&ctx, &id).unwrap();
+    // The first try fails: tried again, the session still marked meanwhile.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let rec = loop {
+        let r = w.src.rec(&id);
+        if r.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("try 1 of 3"))
+        {
+            break r;
+        }
+        assert!(std::time::Instant::now() < until, "{:?}", r.detail);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
     assert_eq!(rec.step, MoveStep::CleaningUp);
-    assert!(rec.error.unwrap().contains("tried again"));
-    let p = w.src.ctx.moves.progress();
-    let p = p.iter().find(|p| p.move_id == id).unwrap();
-    assert_eq!(p.step, MoveStep::CleaningUp);
-    assert!(p.error.as_deref().unwrap().contains("tried again"));
-    assert!(p.detail.as_deref().unwrap().contains("tried again"));
+    let detail = rec.detail.unwrap();
+    // What failed, in the words of the command that did.
+    assert!(
+        detail.contains("the background service is busy"),
+        "{detail}"
+    );
     // Still marked: no reply, stop or removal starts the stopped job again.
     assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
     assert!(lock::refuse_reply_if_stopped(&[&w.sid]).is_err());
@@ -1263,14 +1319,58 @@ async fn failed_cleanup_keeps_the_marker_and_finishes_when_sent_again() {
         .is_err());
     // An abort can't take it back after the commit.
     assert!(abort(&w.src.ctx, &id).is_err());
-    assert!(!w.src.calls().iter().any(|c| c.starts_with("respawn")));
-    // The server sends the finish again.
+    // It clears up: a later try finishes.
     std::fs::remove_file(w.src.fake.join("fail-rm")).unwrap();
-    source::finish(&w.src.ctx, &id).unwrap();
-    let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    let rec = settle_ctx(&ctx, &id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.detail);
+    assert_eq!(rec.detail, None);
     assert!(!w.folder.exists());
     assert_eq!(lock::moving_to(&w.sid), None);
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("respawn")));
+}
+
+#[tokio::test]
+async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    std::fs::write(w.src.fake.join("fail-rm"), "").unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    // Three tries, then given up: the move is over here, the old copy kept, the note saying
+    // what failed (no path).
+    assert_eq!(rec.step, MoveStep::Done);
+    assert_eq!(
+        w.src
+            .calls()
+            .iter()
+            .filter(|c| **c == format!("rm {}", w.job))
+            .count(),
+        3
+    );
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with("the session's old copy here is kept: cleaning up failed 3 times (")
+            && detail.contains("the background service is busy")
+            && detail.ends_with("remove it by hand"),
+        "{detail}"
+    );
+    assert!(!detail.contains(&*w.root.to_string_lossy()), "{detail}");
+    assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
+    // Unmarked, so the owner can remove it; its work is kept in the moved ref.
+    assert_eq!(lock::moving_to(&w.sid), None);
+    assert!(rec.ref_name.unwrap().starts_with("refs/pooltime/moved/"));
+    // The server's finish again only reports.
+    source::finish(&w.src.ctx, &id).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Done);
+    assert_eq!(
+        w.src
+            .calls()
+            .iter()
+            .filter(|c| **c == format!("rm {}", w.job))
+            .count(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -1283,13 +1383,15 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
     git(&w.folder, &["commit", "-qm", "after the move"]);
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::CleaningUp);
+    assert_eq!(rec.step, MoveStep::Done);
     let detail = rec.detail.unwrap();
     assert!(
-        detail.contains("worktree changed after the move") && detail.contains("by hand"),
+        detail.starts_with("the session's old copy here is kept: ")
+            && detail.contains("worktree changed after the move")
+            && detail.contains("by hand"),
         "{detail}"
     );
-    // The report the server reads carries the note and the error.
+    // The report the server reads carries the note.
     let p = w
         .src
         .ctx
@@ -1298,16 +1400,13 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
         .into_iter()
         .find(|p| p.move_id == id)
         .unwrap();
-    assert_eq!(p.step, MoveStep::CleaningUp);
+    assert_eq!(p.step, MoveStep::Done);
     assert_eq!(p.detail.as_deref(), Some(detail.as_str()));
-    assert_eq!(p.error.as_deref(), Some(detail.as_str()));
     assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
     assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
     assert!(w.folder.join("later.txt").is_file());
-    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
     // The moved work is kept all the same.
     assert!(rec.ref_name.unwrap().starts_with("refs/pooltime/moved/"));
-    lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
@@ -1400,10 +1499,7 @@ async fn skipped_ignored_files_survive_source_cleanup() {
     let detail = rec.detail.unwrap();
     assert_eq!(
         detail,
-        format!(
-            "2 ignored files not carried were kept in {}",
-            left.display()
-        )
+        format!("2 ignored files not carried were kept in this machine's pooltime agent folder, moves/{id}.left")
     );
     assert!(!w.src.ctx.file(&id, "carried").exists());
 }
@@ -1545,10 +1641,13 @@ async fn nested_checkout_keeps_the_worktree() {
     let id = w.move_id();
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::CleaningUp);
+    assert_eq!(rec.step, MoveStep::Done);
     assert_eq!(
         rec.detail.as_deref(),
-        Some("the session's worktree holds another checkout (1); remove it by hand")
+        Some(
+            "the session's old copy here is kept: the session's worktree holds another \
+             checkout (1); remove it by hand"
+        )
     );
     assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
     assert!(inner.join("wip.txt").is_file());
@@ -1780,6 +1879,37 @@ async fn a_failed_move_after_wind_down_tells_the_session() {
     let state =
         std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
     assert!(!state.contains("was cancelled"), "{state}");
+}
+
+/// A failure says what failed in the words of the command that did (`claude stop` said it on
+/// stdout): the move's record, which the server sees, without the path; the session's own note
+/// with it.
+#[tokio::test]
+async fn a_failure_note_says_what_failed_and_only_the_session_sees_paths() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    std::fs::write(w.src.fake.join("fail-stop"), "").unwrap();
+    w.will_answer("Handover: nothing running");
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let error = rec.error.unwrap();
+    assert!(
+        error.starts_with("stopping failed: stopping the session: claude stop ")
+            && error.contains(&format!(
+                "Error: could not stop {}: socket <path> is gone",
+                w.job
+            )),
+        "{error}"
+    );
+    assert!(!error.contains(&*w.root.to_string_lossy()), "{error}");
+    let state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    let sock = w.src.fake.join("sock");
+    assert!(
+        state.contains("The move to mini-1 was cancelled (")
+            && state.contains(&*sock.to_string_lossy()),
+        "{state}"
+    );
 }
 
 #[tokio::test]

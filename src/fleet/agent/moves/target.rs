@@ -103,7 +103,7 @@ pub fn unpack(ctx: &Arc<MoveCtx>, cmd: UnpackCmd) -> Result<()> {
             }
             let e = job.err().or(prof.err()).expect("one failed");
             rec.step = MoveStep::Failed;
-            rec.error = Some(format!("{e:#}"));
+            rec.error = Some(super::server_note(&format!("{e:#}")));
             ctx.save(&mut rec)?;
             Err(e)
         }
@@ -136,7 +136,10 @@ async fn unpack_drive(ctx: &MoveCtx, cmd: UnpackCmd) {
         undo(ctx, &mut rec);
         rec.step = MoveStep::Failed;
         rec.detail = None;
-        rec.error = Some(format!("{what} failed on {}: {e:#}", ctx.machine));
+        rec.error = Some(super::server_note(&format!(
+            "{what} failed on {}: {e:#}",
+            ctx.machine
+        )));
         if let Err(e) = ctx.save(&mut rec) {
             tracing::warn!(move_id = %rec.id, "{e:#}");
         }
@@ -1023,7 +1026,7 @@ pub fn go(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     }
     let retry = rec.step == MoveStep::Failed && ctx.file(id, "manifest.json").is_file();
     match rec.step {
-        MoveStep::Running => {
+        MoveStep::Running | MoveStep::Done => {
             ctx.report_again();
             Ok(())
         }
@@ -1044,6 +1047,37 @@ pub fn go(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     }
 }
 
+/// `MoveFinish` on the target: the server saw the session run here, so the move is over here
+/// (`running` to `done`, its detail kept). Done already: reported again. A move whose session
+/// isn't running here yet is refused (the server tells it again).
+pub fn close(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    let mut rec = ctx.moves.get(id).context("this machine has no such move")?;
+    if rec.side != MoveSide::Target {
+        bail!("this machine is not the move's target");
+    }
+    match rec.step {
+        MoveStep::Done => {
+            ctx.report_again();
+            Ok(())
+        }
+        MoveStep::Running => {
+            rec.step = MoveStep::Done;
+            rec.error = None;
+            ctx.save(&mut rec)
+        }
+        s => {
+            ctx.report_again();
+            bail!(
+                "the session is not running here yet (the move is {})",
+                serde_json::to_value(s)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            )
+        }
+    }
+}
+
 async fn go_drive(ctx: &MoveCtx, id: &str) {
     let Some(mut rec) = ctx.moves.get(id) else {
         return;
@@ -1059,10 +1093,10 @@ async fn go_drive(ctx: &MoveCtx, id: &str) {
         tracing::warn!(move_id = %id, error = %format!("{e:#}"), "a moved session did not start");
         rec.step = MoveStep::Failed;
         rec.detail = None;
-        rec.error = Some(format!(
+        rec.error = Some(super::server_note(&format!(
             "starting the session on {} failed: {e:#}",
             ctx.machine
-        ));
+        )));
         if let Err(e) = ctx.save(&mut rec) {
             tracing::warn!(move_id = %id, "{e:#}");
         }

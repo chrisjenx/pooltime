@@ -142,6 +142,11 @@ pub struct MoveRecord {
     /// [`MoveStep::Checking`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check: bool,
+    /// The target closes its record once told the session runs there
+    /// ([`crate::fleet::proto::capability::MOVE_CLOSE`]): it is sent
+    /// [`Command::MoveFinish`] too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_target: bool,
     /// The source checks its side first (it lists `move_check` too).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub survey_source: bool,
@@ -300,6 +305,7 @@ impl MoveRecord {
             deps: false,
             rsync: false,
             check: false,
+            close_target: false,
             survey_source: false,
             check_only: false,
             survey: None,
@@ -881,8 +887,21 @@ fn from_target(
                 let cmd = Command::MoveFinish {
                     move_id: r.id.clone(),
                 };
-                send(r, MoveSide::Source, cmd, now, out);
+                send(r, MoveSide::Source, cmd.clone(), now, out);
+                if r.close_target {
+                    // Seen running: the target closes its record.
+                    send(r, MoveSide::Target, cmd, now, out);
+                }
                 out.push(MoveAction::Notify);
+            }
+            // Still running there after it was told to close: told again now and then.
+            MoveStep::Running
+                if r.target_done && r.close_target && due(r.target_sent_at, now, resend) =>
+            {
+                let cmd = Command::MoveFinish {
+                    move_id: r.id.clone(),
+                };
+                send(r, MoveSide::Target, cmd, now, out);
             }
             // The copy owns the session now: a failed start is retried there, never handed back.
             MoveStep::Failed if !r.target_done => {
@@ -1888,6 +1907,39 @@ mod tests {
         assert_eq!(r.state, MoveStep::Done);
         assert!(r.ended());
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_target_that_closes_is_told_to_once_it_runs_and_again_while_it_does_not() {
+        let mut r = committed();
+        r.close_target = true;
+        let mut running = progress(MoveSide::Target, MoveStep::Running);
+        running.started_job = true;
+        let (r, a) = advance(&r, MoveEvent::TargetReport(running.clone()), t0() + 3 * MIN);
+        assert!(r.target_done);
+        assert_eq!(
+            sends(&a),
+            vec![s("laptop", "finish"), s("mini-1", "finish")]
+        );
+        // Still reported running: told again, not more often than the resend.
+        let (r, a) = advance(&r, MoveEvent::TargetReport(running.clone()), t0() + 4 * MIN);
+        assert!(sends(&a).is_empty());
+        let (r, a) = advance(&r, MoveEvent::TargetReport(running.clone()), t0() + 6 * MIN);
+        assert_eq!(sends(&a), vec![s("mini-1", "finish")]);
+        // Closed: nothing more for it, whatever the source does.
+        let (r, a) = advance(&r, tgt(MoveStep::Done), t0() + 9 * MIN);
+        assert!(sends(&a).is_empty());
+        let (r, _) = advance(&r, src(MoveStep::Done), t0() + 10 * MIN);
+        assert_eq!(r.state, MoveStep::Done);
+        let (_, a) = advance(&r, tgt(MoveStep::Done), t0() + 20 * MIN);
+        assert!(sends(&a).is_empty());
+        // An older target (no `move_close`) is never told.
+        let (_, a) = advance(
+            &committed(),
+            MoveEvent::TargetReport(running),
+            t0() + 3 * MIN,
+        );
+        assert_eq!(sends(&a), vec![s("laptop", "finish")]);
     }
 
     /// The move with its target running the session, the source told to clean up.

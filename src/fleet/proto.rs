@@ -84,6 +84,10 @@ pub mod capability {
     /// the source, [`super::Command::MoveCheck`] on the target): the server runs the check only
     /// when the target lists it, and asks the source first only when it lists it too.
     pub const MOVE_CHECK: &str = "move_check";
+    /// Closes its record of a move it took a session in (`running` to `done`) once the server
+    /// confirms the session runs there ([`super::Command::MoveFinish`] to the target); older
+    /// agents leave it at `running`.
+    pub const MOVE_CLOSE: &str = "move_close";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -2087,7 +2091,9 @@ pub enum Command {
     MoveGo {
         move_id: String,
     },
-    /// Source: the target runs the session; remove the local copy.
+    /// Source: the target runs the session; remove the local copy. Target (only one listing
+    /// [`capability::MOVE_CLOSE`]): the server saw the session run there; close the move's
+    /// record.
     MoveFinish {
         move_id: String,
     },

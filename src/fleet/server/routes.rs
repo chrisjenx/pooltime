@@ -137,6 +137,10 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/sessions/{session_id}/move", post(moves::request))
         .route("/fleet/v1/moves/{move_id}", get(moves::get))
         .route("/fleet/v1/moves/{move_id}/abort", post(moves::abort))
+        .route(
+            "/fleet/v1/moves/{move_id}/cancel-check",
+            post(moves::cancel_check),
+        )
         .route("/fleet/v1/moves/{move_id}/pack", post(moves::pack))
         .route(
             "/fleet/v1/moves/{move_id}/pack/{upload_id}/finish",

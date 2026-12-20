@@ -758,6 +758,64 @@ async fn a_target_that_checks_is_asked_before_the_source_is_told() {
     assert_eq!(rec["findings"][0]["kind"], "destination", "{rec}");
 }
 
+/// A caller that gives up on a check aborts the move only while it is still checking: a check
+/// that passed meanwhile is a move under way, left to go on.
+#[tokio::test]
+async fn giving_up_on_a_check_aborts_only_a_move_still_checking() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &checker("laptop")).await;
+    f.report(&mini, &checker("mini-1")).await;
+    // Still checking: aborted, and nobody is told anything (nothing was done).
+    let (code, out) = ask_move(&f, &view, "mini-1").await;
+    assert_eq!(code, 202, "{out}");
+    let id = out["move_id"].as_str().unwrap().to_owned();
+    let q = next_command(&f, &laptop).await;
+    assert!(matches!(q.command, FleetCommand::MoveSurvey { .. }));
+    let path = format!("/fleet/v1/moves/{id}/cancel-check");
+    let (code, rec) = post(&f, &view, &path, None).await;
+    assert_eq!(code, 200, "{rec}");
+    assert_eq!(rec["state"], "aborted", "{rec}");
+    // The survey answered late changes nothing.
+    answer(&f, &laptop, &q.id, &surveyed(vec![])).await;
+    assert!(queued(&f, &mini).await.is_empty());
+    assert!(queued(&f, &laptop).await.is_empty());
+    let (_, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
+    assert_eq!(rec["state"], "aborted", "{rec}");
+
+    // Passed before the caller gave up: the move goes on, nothing aborted.
+    let (code, out) = ask_move(&f, &view, "mini-1").await;
+    assert_eq!(code, 202, "{out}");
+    let id = out["move_id"].as_str().unwrap().to_owned();
+    let q = next_command(&f, &laptop).await;
+    answer(&f, &laptop, &q.id, &surveyed(vec![])).await;
+    let q = next_command(&f, &mini).await;
+    answer(&f, &mini, &q.id, &checked(vec![])).await;
+    let q = next_command(&f, &laptop).await;
+    assert!(
+        matches!(q.command, FleetCommand::MoveStart { .. }),
+        "{:?}",
+        q.command
+    );
+    record_until(&f, &view, &id, |r| r["state"] == "requested").await;
+    let path = format!("/fleet/v1/moves/{id}/cancel-check");
+    let (code, rec) = post(&f, &view, &path, None).await;
+    assert_eq!(code, 200, "{rec}");
+    assert_eq!(rec["state"], "requested", "{rec}");
+    assert!(queued(&f, &laptop).await.is_empty(), "no abort");
+    assert!(queued(&f, &mini).await.is_empty(), "no abort");
+    // Unknown moves, and machines, are refused.
+    let (code, _) = post(
+        &f,
+        &view,
+        "/fleet/v1/moves/m0000000000000000/cancel-check",
+        None,
+    )
+    .await;
+    assert_eq!(code, 404);
+    let (code, _) = post(&f, &laptop, &path, None).await;
+    assert_eq!(code, 403);
+}
+
 #[tokio::test]
 async fn a_blocking_finding_ends_the_move_and_the_source_is_never_told() {
     let (f, laptop, mini, view) = fleet(true).await;

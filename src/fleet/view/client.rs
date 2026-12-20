@@ -1031,6 +1031,17 @@ impl Client {
         .await
     }
 
+    /// `POST /moves/{id}/cancel-check`: give the move up only if it is still checking (a passed
+    /// check's move goes on); the record as it then is. An older server answers `404`.
+    pub async fn cancel_check(&self, move_id: &str) -> anyhow::Result<MoveRecord> {
+        self.write(
+            reqwest::Method::POST,
+            &format!("/moves/{}/cancel-check", crate::cli::client::seg(move_id)),
+            None,
+        )
+        .await
+    }
+
     /// Follow `/events` forever, calling `on_event(Some(snapshot))` for each snapshot and
     /// `on_event(None)` whenever the stream is down; reconnects with backoff.
     pub async fn follow(&self, mut on_event: impl FnMut(Option<Snapshot>)) {
