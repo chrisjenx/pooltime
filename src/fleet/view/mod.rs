@@ -336,6 +336,16 @@ fn local_cc_version(dir: Option<&Path>) -> Option<String> {
     crate::fleet::agent::runner::parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Whether event `ev` is the owner at the keyboard (presence): keys, pastes, clicks, drags and
+/// scrolls; a pointer only passing over the window is not.
+fn is_input(ev: &Event) -> bool {
+    match ev {
+        Event::Key(_) | Event::Paste(_) => true,
+        Event::Mouse(m) => m.kind != event::MouseEventKind::Moved,
+        _ => false,
+    }
+}
+
 fn ui_loop(
     mut app: App,
     client: Client,
@@ -364,7 +374,7 @@ fn ui_loop(
             wait = Duration::ZERO;
             let now = Instant::now();
             let ev = event::read()?;
-            if matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Mouse(_)) {
+            if is_input(&ev) {
                 presence::touch();
             }
             action = match ev {

@@ -57,9 +57,10 @@ and the shade to show only what still matters.
 ### Presence (view → server)
 
 - `POST /fleet/v1/presence`, view token auth (any view, joined or not; Slack's internal view never
-  sends it). Body: `{ "focused": true|false|null, "idle_ms": <ms since last input> }`.
-  The server stores, per view token, `last_input = now - idle_ms`, `focused`, `heard = now`. In
-  memory only.
+  sends it). Body: `{ "focused": true|false|null, "idle_ms": <ms since last input>, "view":
+  "<random hex per view process>" }` (`view` optional: older views send none).
+  The server stores, per (view token, `view`), `last_input = now - idle_ms`, `focused`,
+  `heard = now`, forgetting views not heard for `idle_after` + 90 s. In memory only.
 - The view sends it every 30 s while running, and immediately on: the first input after ≥ 20 s
   without input, and every focus change. Older servers answer 404: the view stops sending
   (checked once per connection; no error shown).

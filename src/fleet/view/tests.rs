@@ -4034,3 +4034,29 @@ fn the_hint_line_shows_a_new_folder_before_enter() {
         "{hint}"
     );
 }
+
+#[test]
+fn a_passing_pointer_is_not_input() {
+    use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+    let mouse = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    assert!(!super::is_input(&mouse(MouseEventKind::Moved)));
+    assert!(super::is_input(&mouse(MouseEventKind::Down(
+        MouseButton::Left
+    ))));
+    assert!(super::is_input(&mouse(MouseEventKind::Drag(
+        MouseButton::Left
+    ))));
+    assert!(super::is_input(&mouse(MouseEventKind::ScrollDown)));
+    assert!(super::is_input(&Event::Key(KeyEvent::new(
+        KeyCode::Char('j'),
+        KeyModifiers::NONE
+    ))));
+    assert!(!super::is_input(&Event::FocusGained));
+}

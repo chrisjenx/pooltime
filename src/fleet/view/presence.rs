@@ -2,7 +2,8 @@
 //! mouse event (in its own UI or typed into an attached session) and whether its terminal has
 //! focus. The server holds phone pushes while the owner is active (`POST /fleet/v1/presence`).
 //!
-//! Only a timestamp and a focus flag leave this module: never what was typed.
+//! Only a timestamp, a focus flag and a random id of this view process (so the server tells two
+//! views on one token apart) leave this module: never what was typed.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::LazyLock;
@@ -19,13 +20,15 @@ pub const QUIET: Duration = Duration::from_secs(20);
 /// How often the heartbeat task checks whether a report is due.
 const TICK: Duration = Duration::from_secs(1);
 
-/// The body of `POST /fleet/v1/presence`: exactly these two fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// The body of `POST /fleet/v1/presence`: exactly these three fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     /// Whether the terminal has focus; `None` when unknown (no focus reports, or attached).
     pub focused: Option<bool>,
     /// Milliseconds since the last input.
     pub idle_ms: u64,
+    /// This view process: random hex chosen at its start, identifying nothing else.
+    pub view: String,
 }
 
 const FOCUS_UNKNOWN: u8 = 0;
@@ -43,6 +46,8 @@ fn focus_code(f: Option<bool>) -> u8 {
 /// The view's presence: shared by its UI loop, the relay and the heartbeat task.
 pub struct State {
     start: Instant,
+    /// This process's random instance id ([`Report::view`]).
+    id: String,
     /// The last input, in ms since `start` (starting the view counts as input).
     last_input: AtomicU64,
     focus: AtomicU8,
@@ -54,6 +59,7 @@ impl State {
     pub fn new(start: Instant) -> State {
         State {
             start,
+            id: crate::util::random_hex(8),
             last_input: AtomicU64::new(0),
             focus: AtomicU8::new(FOCUS_UNKNOWN),
             urgent: AtomicBool::new(false),
@@ -92,7 +98,11 @@ impl State {
         let idle_ms = self
             .ms(now)
             .saturating_sub(self.last_input.load(Ordering::Relaxed));
-        Report { focused, idle_ms }
+        Report {
+            focused,
+            idle_ms,
+            view: self.id.clone(),
+        }
     }
 
     /// Whether a report is due, the last having gone at `last_sent`: every [`HEARTBEAT`], and
@@ -220,23 +230,36 @@ mod tests {
     }
 
     #[test]
-    fn the_report_is_two_fields() {
+    fn the_report_is_three_fields() {
         let r = Report {
             focused: None,
             idle_ms: 7,
+            view: "ab12".into(),
         };
         assert_eq!(
             serde_json::to_value(r).unwrap(),
-            json!({"focused": null, "idle_ms": 7})
+            json!({"focused": null, "idle_ms": 7, "view": "ab12"})
         );
         let r = Report {
             focused: Some(true),
             idle_ms: 0,
+            view: "ab12".into(),
         };
         assert_eq!(
             serde_json::to_value(r).unwrap(),
-            json!({"focused": true, "idle_ms": 0})
+            json!({"focused": true, "idle_ms": 0, "view": "ab12"})
         );
+    }
+
+    #[test]
+    fn each_view_process_has_its_own_random_id() {
+        let t0 = Instant::now();
+        let (a, b) = (State::new(t0), State::new(t0));
+        let id = a.report(t0).view;
+        assert_eq!(id.len(), 16);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(a.report(t0).view, id, "the same for the life of the view");
+        assert_ne!(b.report(t0).view, id);
     }
 
     #[tokio::test]
@@ -254,7 +277,8 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&got[0].2).unwrap();
         assert_eq!(body["focused"], json!(true));
         assert!(body["idle_ms"].is_u64());
-        assert_eq!(body.as_object().unwrap().len(), 2);
+        assert!(body["view"].is_string());
+        assert_eq!(body.as_object().unwrap().len(), 3);
     }
 
     #[tokio::test]

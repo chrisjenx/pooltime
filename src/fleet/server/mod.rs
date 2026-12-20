@@ -556,9 +556,10 @@ impl FleetState {
 
     /// A view reported presence: wake the snapshot's subscribers (and the push loop) when that
     /// makes the owner active, or no longer.
-    pub fn presence_report(&self, view: &str, r: push::presence::Report) {
+    pub fn presence_report(&self, principal: &str, r: push::presence::Report) {
         let now = Instant::now();
-        self.presence.report(view, r, now);
+        self.presence
+            .report(principal, &r, now, self.settings.push.idle_after);
         self.check_presence(now);
     }
 

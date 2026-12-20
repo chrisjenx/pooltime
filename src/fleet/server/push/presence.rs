@@ -14,8 +14,13 @@ use serde::{Deserialize, Serialize};
 /// out on the same cool-off as one that stopped typing (a closed lid, a crashed view).
 pub const STALE_AFTER: Duration = Duration::from_secs(90);
 
-/// A view not heard from this long is forgotten.
-const FORGET_AFTER: Duration = Duration::from_secs(3600);
+/// A view not heard from for `idle_after` plus this long is forgotten: it can no longer make the
+/// owner active (its activity is never later than when it was last heard), and the catch-up it
+/// held back has long gone by then.
+const FORGET_SLACK: Duration = STALE_AFTER;
+
+/// The longest view instance id kept; a longer one is cut.
+pub const VIEW_ID_MAX: usize = 64;
 
 /// At most this many views are kept; the longest-silent goes first.
 const VIEWS_MAX: usize = 256;
@@ -24,13 +29,17 @@ const VIEWS_MAX: usize = 256;
 const IDLE_MAX: Duration = Duration::from_secs(86_400);
 
 /// `POST /fleet/v1/presence`'s body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// Whether the view's terminal has focus; `None`: unknown (no focus reporting, or attached).
     #[serde(default)]
     pub focused: Option<bool>,
     /// Milliseconds since the view last saw a key or mouse event.
     pub idle_ms: u64,
+    /// The reporting view process (random, chosen at its start), so two views sharing a token
+    /// are kept apart; `None` from older views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,7 +68,8 @@ impl View {
 
 #[derive(Default)]
 struct Inner {
-    views: HashMap<String, View>,
+    /// By (token principal, view instance id; empty from older views).
+    views: HashMap<(String, String), View>,
     /// The answer [`Presence::flipped`] last gave.
     was_active: bool,
 }
@@ -75,19 +85,29 @@ impl Presence {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Keep view `view`'s report `r`, received at `now`.
-    pub fn report(&self, view: &str, r: Report, now: Instant) {
+    /// Keep the report `r` of a view of token principal `principal`, received at `now`. Each view
+    /// process (`r.view`) is kept on its own; views silent for `idle_after` plus
+    /// [`STALE_AFTER`] are forgotten.
+    pub fn report(&self, principal: &str, r: &Report, now: Instant, idle_after: Duration) {
         let idle = Duration::from_millis(r.idle_ms);
         let last_input = (idle <= IDLE_MAX).then(|| now.checked_sub(idle)).flatten();
+        let instance: String = r
+            .view
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(VIEW_ID_MAX)
+            .collect();
+        let key = (principal.to_owned(), instance);
         let mut inner = self.lock();
-        let before = inner.views.get(view).copied();
+        let before = inner.views.get(&key).copied();
         let focus_lost = match (r.focused, before) {
             (Some(false), Some(b)) if b.focused == Some(false) => b.focus_lost.or(Some(now)),
             (Some(false), _) => Some(now),
             _ => None,
         };
         inner.views.insert(
-            view.to_owned(),
+            key,
             View {
                 last_input,
                 focused: r.focused,
@@ -97,7 +117,7 @@ impl Presence {
         );
         inner
             .views
-            .retain(|_, v| now.saturating_duration_since(v.heard) < FORGET_AFTER);
+            .retain(|_, v| now.saturating_duration_since(v.heard) < idle_after + FORGET_SLACK);
         while inner.views.len() > VIEWS_MAX {
             let Some(oldest) = inner
                 .views
@@ -165,6 +185,7 @@ mod tests {
         Report {
             focused,
             idle_ms: ago_ms,
+            view: None,
         }
     }
 
@@ -174,12 +195,12 @@ mod tests {
         let t0 = Instant::now();
         assert!(!p.active(t0, IDLE), "no reports: nobody is active");
         assert_eq!(p.activity_at(t0), None);
-        p.report("laptop", typed(0, Some(true)), t0);
+        p.report("laptop", &typed(0, Some(true)), t0, IDLE);
         assert!(p.active(t0, IDLE));
         assert!(p.active(t0 + secs(299), IDLE));
         assert!(!p.active(t0 + secs(300), IDLE));
         // Typing again keeps it going.
-        p.report("laptop", typed(0, Some(true)), t0 + secs(200));
+        p.report("laptop", &typed(0, Some(true)), t0 + secs(200), IDLE);
         assert!(p.active(t0 + secs(499), IDLE));
         assert!(!p.active(t0 + secs(500), IDLE));
     }
@@ -189,16 +210,16 @@ mod tests {
         let p = Presence::default();
         let t0 = Instant::now() + secs(3600);
         // Input a minute ago, then focus lost now.
-        p.report("laptop", typed(60_000, Some(false)), t0);
+        p.report("laptop", &typed(60_000, Some(false)), t0, IDLE);
         let input = t0 - secs(60);
         assert_eq!(p.activity_at(t0), Some(input));
         assert!(p.active(input + secs(299), IDLE));
         assert!(!p.active(input + secs(300), IDLE));
         // Input seen while unfocused (a scroll) is cut at when focus went.
-        p.report("laptop", typed(0, Some(false)), t0 + secs(30));
+        p.report("laptop", &typed(0, Some(false)), t0 + secs(30), IDLE);
         assert_eq!(p.activity_at(t0 + secs(30)), Some(t0));
         // Focus back and typing: active from the new input.
-        p.report("laptop", typed(0, Some(true)), t0 + secs(40));
+        p.report("laptop", &typed(0, Some(true)), t0 + secs(40), IDLE);
         assert_eq!(p.activity_at(t0 + secs(40)), Some(t0 + secs(40)));
     }
 
@@ -206,7 +227,7 @@ mod tests {
     fn a_stale_view_ages_out() {
         let p = Presence::default();
         let t0 = Instant::now();
-        p.report("laptop", typed(0, Some(true)), t0);
+        p.report("laptop", &typed(0, Some(true)), t0, IDLE);
         // No more reports (lid closed mid-typing): idle on the same cool-off, never stuck.
         assert!(p.active(t0 + STALE_AFTER + secs(1), IDLE));
         assert!(!p.active(t0 + secs(300), IDLE));
@@ -218,9 +239,9 @@ mod tests {
     fn any_view_keeps_active() {
         let p = Presence::default();
         let t0 = Instant::now() + secs(3600);
-        p.report("laptop", typed(400_000, Some(true)), t0);
+        p.report("laptop", &typed(400_000, Some(true)), t0, IDLE);
         assert!(!p.active(t0, IDLE));
-        p.report("desktop", typed(1_000, None), t0);
+        p.report("desktop", &typed(1_000, None), t0, IDLE);
         assert!(p.active(t0, IDLE));
         assert_eq!(p.activity_at(t0), Some(t0 - secs(1)));
         // Focus unknown counts as focused.
@@ -231,10 +252,10 @@ mod tests {
     fn zero_idle_after_is_never_active() {
         let p = Presence::default();
         let t0 = Instant::now();
-        p.report("laptop", typed(0, Some(true)), t0);
+        p.report("laptop", &typed(0, Some(true)), t0, IDLE);
         assert!(!p.active(t0, Duration::ZERO));
         // A huge idle time is just "idle".
-        p.report("laptop", typed(u64::MAX, Some(true)), t0);
+        p.report("laptop", &typed(u64::MAX, Some(true)), t0, IDLE);
         assert!(!p.active(t0, IDLE));
         assert_eq!(p.activity_at(t0), None);
     }
@@ -244,10 +265,10 @@ mod tests {
         let p = Presence::default();
         let t0 = Instant::now() + secs(3600);
         assert!(!p.input_after(t0 - secs(10)));
-        p.report("laptop", typed(5_000, Some(true)), t0);
+        p.report("laptop", &typed(5_000, Some(true)), t0, IDLE);
         assert!(p.input_after(t0 - secs(10)));
         assert!(!p.input_after(t0 - secs(5)));
-        p.report("desktop", typed(0, None), t0 + secs(1));
+        p.report("desktop", &typed(0, None), t0 + secs(1), IDLE);
         assert!(p.input_after(t0));
     }
 
@@ -256,7 +277,7 @@ mod tests {
         let p = Presence::default();
         let t0 = Instant::now();
         assert_eq!(p.flipped(t0, IDLE), (false, false));
-        p.report("laptop", typed(0, None), t0);
+        p.report("laptop", &typed(0, None), t0, IDLE);
         assert_eq!(p.flipped(t0, IDLE), (true, true));
         assert_eq!(p.flipped(t0 + secs(1), IDLE), (true, false));
         assert_eq!(p.flipped(t0 + secs(300), IDLE), (false, true));
@@ -270,5 +291,56 @@ mod tests {
         assert_eq!(r.focused, None);
         let r: Report = serde_json::from_str(r#"{"focused": false, "idle_ms": 0}"#).unwrap();
         assert_eq!(r.focused, Some(false));
+        let r: Report =
+            serde_json::from_str(r#"{"focused": null, "idle_ms": 0, "view": "ab12"}"#).unwrap();
+        assert_eq!(r.view.as_deref(), Some("ab12"));
+    }
+
+    fn from(view: &str, ago_ms: u64, focused: Option<bool>) -> Report {
+        Report {
+            view: Some(view.into()),
+            ..typed(ago_ms, focused)
+        }
+    }
+
+    #[test]
+    fn two_views_of_one_token_are_kept_apart() {
+        let p = Presence::default();
+        let t0 = Instant::now() + secs(3600);
+        // Typing at one view while another of the same token sits unfocused.
+        p.report("owner", &from("aa11", 0, Some(true)), t0, IDLE);
+        p.report("owner", &from("bb22", 600_000, Some(false)), t0, IDLE);
+        assert!(
+            p.active(t0, IDLE),
+            "the unfocused view does not hide the typing one"
+        );
+        assert_eq!(p.activity_at(t0), Some(t0));
+        // An older view (no id) is a view of its own too.
+        p.report("owner", &typed(0, None), t0 + secs(10), IDLE);
+        assert_eq!(p.activity_at(t0 + secs(10)), Some(t0 + secs(10)));
+        assert_eq!(p.lock().views.len(), 3);
+    }
+
+    #[test]
+    fn silent_views_are_forgotten() {
+        let p = Presence::default();
+        let t0 = Instant::now();
+        p.report("owner", &from("aa11", 0, Some(true)), t0, IDLE);
+        // A view restarted (a new id) long after: the old one is gone.
+        let later = t0 + IDLE + STALE_AFTER;
+        p.report("owner", &from("cc33", 0, Some(true)), later, IDLE);
+        let views = &p.lock().views;
+        assert_eq!(views.len(), 1);
+        assert!(views.contains_key(&("owner".into(), "cc33".into())));
+    }
+
+    #[test]
+    fn a_long_view_id_is_cut() {
+        let p = Presence::default();
+        let t0 = Instant::now();
+        let long = "a".repeat(500);
+        p.report("owner", &from(&long, 0, None), t0, IDLE);
+        let views = &p.lock().views;
+        assert!(views.keys().all(|(_, id)| id.len() == VIEW_ID_MAX));
     }
 }

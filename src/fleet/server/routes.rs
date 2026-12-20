@@ -1512,7 +1512,7 @@ async fn push_unregister(
 
 /// `POST /fleet/v1/presence`: a view says whether its terminal has focus and how long since its
 /// last input, every 30 s and on changes, so pushes wait while the owner is at it. Kept in memory
-/// by view; nothing is logged per report.
+/// by view token and view process (`view`, a random id); nothing is logged per report.
 async fn presence(
     State(state): State<Shared>,
     headers: HeaderMap,
