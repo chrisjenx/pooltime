@@ -33,6 +33,7 @@ class IosNotifier : Notifier {
                 ),
             ),
         )
+        shared = this
     }
 
     override fun waiting(alert: WaitingAlert) {
@@ -88,7 +89,20 @@ class IosNotifier : Notifier {
 
     private fun id(sessionId: String) = "session-$sessionId"
 
-    private companion object {
-        const val CATEGORY = "waiting"
+    companion object {
+        private const val CATEGORY = "waiting"
+
+        /** The app's notifier once Koin made it; a push that woke the app first gets one of its own. */
+        private var shared: IosNotifier? = null
+
+        /**
+         * A background push (`content-available`) the app delegate hands over: a `clear` removes
+         * that session's notifications, or every Finished one. True when it was one.
+         */
+        fun handleRemote(userInfo: Map<Any?, *>): Boolean {
+            val data = userInfo.entries.mapNotNull { (k, v) -> (k as? String)?.let { key -> (v as? String)?.let { key to it } } }.toMap()
+            if (data["event"] != "clear") return false
+            return applyClear(shared ?: IosNotifier(), data)
+        }
     }
 }
