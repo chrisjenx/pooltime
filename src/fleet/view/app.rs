@@ -138,6 +138,8 @@ pub enum Action {
         on: bool,
     },
     AssistantDismiss(i64),
+    /// Open a dismissed item again (`u` right after `x`).
+    AssistantBringBack(i64),
     /// Keep a sent reply, or call a would-reply right.
     AssistantConfirm(i64),
     /// Dismiss a project's level suggestion.

@@ -906,6 +906,16 @@ impl Client {
         .await
     }
 
+    /// `POST /assistant/items/{id}/restore`: open a dismissed item again.
+    pub async fn assistant_restore(&self, id: i64) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/restore"),
+            None,
+        )
+        .await
+    }
+
     pub async fn assistant_dismiss(&self, id: i64) -> anyhow::Result<Value> {
         self.assistant_write(
             reqwest::Method::POST,

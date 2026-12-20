@@ -391,6 +391,8 @@ pub struct State {
     pending: Option<(Scope, Level, u64)>,
     /// The level or care picker open in the footer.
     picker: Option<Picker>,
+    /// The item `x` just dismissed: `u` as the next key brings it back.
+    dismissed: Option<i64>,
 }
 
 /// An open item card: which item, and what its own fetch brought.
@@ -1216,21 +1218,33 @@ impl App {
     // -- the list's additions --
 
     /// The clause at the end of the list header's counts: `· 3 need you · 7 handled since
-    /// 23:40`, each part only when there is something; empty when the assistant is off.
-    pub fn assistant_clause(&self) -> String {
-        if !self.assistant_on() {
-            return String::new();
+    /// 23:40 · paused · ctrl+s`, each part only when there is something (the count and "paused"
+    /// in amber); empty when the assistant is off, and in the Assistant mode, whose own header
+    /// says it.
+    pub fn assistant_clause(&self) -> Vec<Span<'static>> {
+        if !self.assistant_on() || self.mode == ViewMode::Assistant {
+            return Vec::new();
         }
+        let grey = Style::new().fg(GREY);
+        let amber = Style::new().fg(AMBER);
         let (needs, handled) = self.assistant_counts();
-        let mut out = String::new();
+        let mut out = Vec::new();
         if needs > 0 {
-            out.push_str(&format!(" · {needs} need you"));
+            out.push(Span::styled(" · ", grey));
+            out.push(Span::styled(need_you(needs), amber));
         }
         if handled > 0 {
-            out.push_str(&format!(
-                " · {handled} handled since {}",
-                clock(self.assistant.since)
+            out.push(Span::styled(
+                format!(" · {handled} handled since {}", clock(self.assistant.since)),
+                grey,
             ));
+        }
+        if self.assistant_paused() {
+            out.push(Span::styled(" · ", grey));
+            out.push(Span::styled("paused", amber));
+        }
+        if needs > 0 {
+            out.push(Span::styled(" · ctrl+s", grey));
         }
         out
     }
@@ -1249,9 +1263,11 @@ impl App {
         (needs, handled)
     }
 
-    /// What replaces a session's detail text in the list while the assistant is on it:
-    /// "answering…" while it judges, "answered 2m ago" for ten minutes after it replied.
-    pub fn assistant_note(&self, s: &FleetSession, now_ms: u64) -> Option<String> {
+    /// What the assistant puts in a session's detail text in the list, and whether it is in
+    /// amber: "answering…" while it judges; "needs you: …" (amber) for a session with an item
+    /// waiting on the owner that the list does not show under Needs input; "answered 2m ago ·
+    /// {summary}" for ten minutes after it replied.
+    pub fn assistant_note(&self, s: &FleetSession, now_ms: u64) -> Option<(String, bool)> {
         let brief = self
             .snap
             .assistant
@@ -1259,9 +1275,14 @@ impl App {
             .filter(|_| self.assistant_on())?;
         let id = &s.info.session_id;
         if brief.judging.contains(id) {
-            return Some("answering…".into());
+            return Some(("answering…".into(), false));
         }
         let ov = self.assistant.overview.as_ref()?;
+        if super::model::group_of(&s.info) != super::model::Group::NeedsInput {
+            if let Some(i) = ov.needs_you.iter().find(|i| i.session_id == *id) {
+                return Some((format!("needs you: {}", item_parts(i).0), true));
+            }
+        }
         let window = ANSWERED_FOR.as_millis() as u64;
         ov.handled
             .iter()
@@ -1269,7 +1290,16 @@ impl App {
             .map(|i| i.created_at)
             .filter(|at| now_ms.saturating_sub(*at) < window)
             .max()
-            .map(|at| format!("answered {} ago", age(now_ms, Some(at))))
+            .map(|at| {
+                let when = format!("answered {} ago", age(now_ms, Some(at)));
+                let said = super::model::summary(s);
+                let text = if said.is_empty() {
+                    when
+                } else {
+                    format!("{when} · {said}")
+                };
+                (text, false)
+            })
     }
 
     /// The level shown at a list row's right edge: only for sessions at shadow or above.
@@ -1291,6 +1321,7 @@ impl App {
     /// prompt), and `space` starts a reply as in the session list; the input line only takes
     /// text while a card's reply or a "wrong" note is written.
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let dismissed = self.assistant.dismissed.take();
         if let Some(c) = self.assistant.confirm.clone() {
             // Only `y` sends: an Enter meant for something else never does.
             return match key.code {
@@ -1327,6 +1358,12 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        // `u` right after `x` brings the item back (whatever row is under the cursor now).
+        if let Some(id) = dismissed {
+            if key.code == KeyCode::Char('u') && !ctrl && !alt {
+                return Action::AssistantBringBack(id);
+            }
+        }
         if ctrl || alt {
             return match key.code {
                 KeyCode::Char('s') if ctrl => {
@@ -1878,7 +1915,10 @@ impl App {
         };
         let id = i.id;
         match what {
-            Resolve::Dismiss => Action::AssistantDismiss(id),
+            Resolve::Dismiss => {
+                self.assistant.dismissed = Some(id);
+                Action::AssistantDismiss(id)
+            }
             Resolve::Undo if SENT_KINDS.contains(&i.kind.as_str()) => Action::AssistantUndo(id),
             Resolve::Undo => {
                 self.set_status("nothing was sent for this item", true, now);
@@ -2209,7 +2249,7 @@ impl App {
 
         let (needs, handled) = self.assistant_counts();
         let working = counts_for(&self.snap, &self.profile).working;
-        let mut head = format!(" Assistant · {needs} need you");
+        let mut head = format!(" Assistant · {}", need_you(needs));
         if handled > 0 {
             head.push_str(&format!(
                 " · {handled} handled since {}",
@@ -2567,6 +2607,15 @@ fn answer_lines(answers: &[String], width: usize, picked: Option<usize>) -> Vec<
     }
     flush(&mut row, &mut used, &mut out);
     out
+}
+
+/// "1 needs you", "3 need you".
+pub fn need_you(n: usize) -> String {
+    if n == 1 {
+        "1 needs you".into()
+    } else {
+        format!("{n} need you")
+    }
 }
 
 fn item_label(i: &AItem) -> String {

@@ -623,7 +623,14 @@ fn ui_loop(
                 let c = client.clone();
                 spawn_assistant(&rt, &tx, "dismiss", move || async move {
                     c.assistant_dismiss(id).await?;
-                    Ok("dismissed".to_owned())
+                    Ok("dismissed · u to bring it back".to_owned())
+                });
+            }
+            Action::AssistantBringBack(id) => {
+                let c = client.clone();
+                spawn_assistant(&rt, &tx, "bring it back", move || async move {
+                    c.assistant_restore(id).await?;
+                    Ok("brought back".to_owned())
                 });
             }
             Action::AssistantConfirm(id) => {

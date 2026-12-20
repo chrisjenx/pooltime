@@ -58,6 +58,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/fleet/v1/assistant/items/{id}/wrong", post(wrong))
         .route("/fleet/v1/assistant/items/{id}/confirm", post(confirm))
         .route("/fleet/v1/assistant/items/{id}/dismiss", post(dismiss))
+        .route("/fleet/v1/assistant/items/{id}/restore", post(restore))
         .route("/fleet/v1/assistant/projects", get(projects))
         .route(
             "/fleet/v1/assistant/projects/suggestion/dismiss",
@@ -1042,6 +1043,37 @@ async fn dismiss(
     Ok(Json(load(&a, id).await?))
 }
 
+/// Open a dismissed item again (the owner's "bring it back"); `409` for an item that is open or
+/// was resolved any other way.
+async fn restore(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let item = load(&a, id).await?;
+    let now = now_ms();
+    let entry = owner_entry(&item, "restored", "You brought this back".into(), now);
+    let reopened = db(&a, move |st| {
+        let done = st.reopen_dismissed(id, now)?;
+        if done {
+            st.log(&entry)?;
+        }
+        Ok(done)
+    })
+    .await?;
+    if !reopened {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "only a dismissed item can be brought back",
+        ));
+    }
+    tracing::info!(item = id, "assistant: owner brought an item back");
+    changed(&state, &a);
+    Ok(Json(load(&a, id).await?))
+}
+
 // ---- GET /fleet/v1/assistant/projects ----
 
 #[derive(Deserialize)]
@@ -1968,7 +2000,7 @@ mod tests {
         let state = fleet(d.path(), AssistantCfg::default());
         assert!(state.assistant.is_none());
         let view = token(&state, Role::View, "phone");
-        let calls: [(&str, &str, Option<Value>); 11] = [
+        let calls: [(&str, &str, Option<Value>); 12] = [
             ("GET", "/fleet/v1/assistant", None),
             ("GET", "/fleet/v1/assistant/items/1", None),
             (
@@ -1979,6 +2011,7 @@ mod tests {
             ("POST", "/fleet/v1/assistant/items/1/undo", None),
             ("POST", "/fleet/v1/assistant/items/1/wrong", None),
             ("POST", "/fleet/v1/assistant/items/1/dismiss", None),
+            ("POST", "/fleet/v1/assistant/items/1/restore", None),
             ("GET", "/fleet/v1/assistant/projects", None),
             (
                 "PUT",
@@ -3128,6 +3161,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dismissed_item_can_be_brought_back_and_only_that() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let view = token(&state, Role::View, "phone");
+        let post = |path: String| {
+            let (state, view) = (state.clone(), view.clone());
+            async move { send(&state, "POST", &path, &view, None).await }
+        };
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{id}/dismiss")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{id}/restore")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let it = stored(&state, id);
+        assert_eq!((it.resolution, it.resolved_at), (None, None), "open again");
+        let (_, ov) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(ov["needs_you"][0]["id"], json!(id), "{ov}");
+        // Open, or resolved any other way: nothing to bring back.
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{id}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        a(&state)
+            .store()
+            .resolve(id, Resolution::Answered, now_ms())
+            .unwrap();
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{id}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
+        let (status, _) = post("/fleet/v1/assistant/items/999/restore".into()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn answer_to_resolved_item_is_409() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
@@ -3748,6 +3814,7 @@ mod tests {
             ("POST", format!("{item_path}/undo"), None),
             ("POST", format!("{item_path}/wrong"), None),
             ("POST", format!("{item_path}/dismiss"), None),
+            ("POST", format!("{item_path}/restore"), None),
             ("GET", "/fleet/v1/assistant/projects".into(), None),
             (
                 "PUT",

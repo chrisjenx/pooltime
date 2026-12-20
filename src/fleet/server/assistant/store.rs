@@ -590,6 +590,33 @@ impl AssistantStore {
         self.resolve_where(&conn, id, r, at, " AND resolution IS NULL")
     }
 
+    /// Open item `id` again when the owner dismissed it; returns whether it changed (an item
+    /// resolved any other way, or open, is left alone).
+    pub fn reopen_dismissed(&self, id: i64, at: u64) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let Some(item) = get_item(&conn, id)? else {
+            return Ok(false);
+        };
+        let changed = conn.execute(
+            "UPDATE assistant_items SET resolution = NULL, resolved_at = NULL \
+             WHERE id = ?1 AND resolution = ?2",
+            params![id, enc(&Resolution::Dismissed)?],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.append_decision(
+            at,
+            &format!(
+                "reopen {id} profile={} session={} project={}",
+                token(&item.profile),
+                token(&item.session_id),
+                token(&item.project),
+            ),
+        );
+        Ok(true)
+    }
+
     fn resolve_where(
         &self,
         conn: &Connection,

@@ -1480,9 +1480,15 @@ mod assistant {
         let mut a = on_app();
         with_brief(&mut a, |b| b.needs_you = 0);
         assert_eq!(third_line(&a), off);
-        // Needs-you alone.
+        // Needs-you alone, with the key that goes there.
         with_brief(&mut a, |b| b.needs_you = 3);
-        assert_eq!(third_line(&a), format!("{off} · 3 need you"));
+        assert_eq!(third_line(&a), format!("{off} · 3 need you · ctrl+s"));
+        let buf = rendered(&a, 140, 12);
+        let (x, y) = find(&buf, "3 need you");
+        assert_eq!(buf[(x, y)].fg, Color::Rgb(0xff, 0xc1, 0x07), "amber");
+        with_brief(&mut a, |b| b.needs_you = 1);
+        assert_eq!(third_line(&a), format!("{off} · 1 needs you · ctrl+s"));
+        with_brief(&mut a, |b| b.needs_you = 3);
         // With handled items: both parts, with the clock time of `since`.
         a.assistant.since = NOW - 3600 * 1000;
         let handled: Vec<Value> = (10..17)
@@ -1498,11 +1504,20 @@ mod assistant {
         let clock = format!("{:02}:{:02}", t.hour(), t.minute());
         assert_eq!(
             third_line(&a),
-            format!("{off} · 3 need you · 7 handled since {clock}")
+            format!("{off} · 3 need you · 7 handled since {clock} · ctrl+s")
         );
         // Handled alone.
         with_brief(&mut a, |b| b.needs_you = 0);
         assert_eq!(third_line(&a), format!("{off} · 7 handled since {clock}"));
+        // Paused says so, in amber.
+        with_brief(&mut a, |b| b.paused = true);
+        assert_eq!(
+            third_line(&a),
+            format!("{off} · 7 handled since {clock} · paused")
+        );
+        let buf = rendered(&a, 140, 12);
+        let (x, y) = find(&buf, "paused");
+        assert_eq!(buf[(x, y)].fg, Color::Rgb(0xff, 0xc1, 0x07));
     }
 
     #[test]
@@ -1542,9 +1557,81 @@ mod assistant {
         load(&mut a, overview(vec![], vec![], vec![recent, old]), vec![]);
         let lines = lines_of(&a, 120, 30);
         let done = &lines[row_with(&lines, "Docs: tidy README")];
-        assert!(done.contains("answered 2m ago"), "{done}");
+        assert!(
+            done.contains("answered 2m ago · Tightened every compare-chart cell"),
+            "the summary stays after it: {done}"
+        );
         let flaky = &lines[row_with(&lines, "flaky test hunt")];
         assert!(flaky.contains("Gave up after 3 reruns"), "{flaky}");
+    }
+
+    #[test]
+    fn the_assistant_mode_does_not_repeat_the_headers_clause() {
+        let a = mode_app();
+        let line = third_line(&a);
+        assert!(!line.contains("need you"), "{line}");
+        assert!(screen(&a, 140, 30).contains("Assistant · 2 need you"));
+    }
+
+    #[test]
+    fn a_session_that_needs_you_outside_needs_input_says_so_in_amber() {
+        let mut a = on_app();
+        let mut q = item(
+            1,
+            "laptop-api refactor",
+            "shop-app",
+            "api refactor",
+            "held",
+            "Drop the legacy endpoint too?",
+        );
+        q["kind"] = json!("held");
+        load(&mut a, overview(vec![q], vec![], vec![]), vec![]);
+        let lines = lines_of(&a, 120, 30);
+        let row = &lines[row_with(&lines, "api refactor")];
+        assert!(
+            row.contains("needs you: Drop the legacy endpoint too?"),
+            "{row}"
+        );
+        let buf = rendered(&a, 120, 30);
+        let (x, y) = find(&buf, "needs you: Drop");
+        assert_eq!(buf[(x, y)].fg, Color::Rgb(0xff, 0xc1, 0x07));
+        // A session already under Needs input keeps its own words.
+        let mut b = on_app();
+        let q = item(
+            1,
+            "laptop-SSE:RVRoutes",
+            "shop-app",
+            "x",
+            "held",
+            "Other words?",
+        );
+        load(&mut b, overview(vec![q], vec![], vec![]), vec![]);
+        let text = screen(&b, 120, 30);
+        assert!(!text.contains("needs you: Other words?"), "{text}");
+    }
+
+    #[test]
+    fn the_level_column_gives_way_to_a_needs_input_summary_that_would_fit() {
+        // 73 characters: whole without the level column, cut with it.
+        let ask = "Approve the retention migration? It deletes 1,204 orders older than 2 yrs";
+        assert_eq!(ask.chars().count(), 73);
+        let mut a = on_app();
+        let mut snap = a.snap.clone();
+        snap.sessions[0].info.needs = Some(ask.into());
+        a.set_snapshot(snap);
+        with_brief(&mut a, |b| {
+            b.levels = BTreeMap::from([("mini-1-mac studio speedup".to_owned(), Level::Safe)]);
+        });
+        let lines = lines_of(&a, 120, 30);
+        assert!(
+            lines[row_with(&lines, "SSE:RVRoutes")].contains(ask),
+            "{lines:#?}"
+        );
+        assert!(!lines[row_with(&lines, "mac studio speedup")].ends_with("safe"));
+        // Wide enough for both: the level shows.
+        let lines = lines_of(&a, 140, 30);
+        assert!(lines[row_with(&lines, "SSE:RVRoutes")].contains(ask));
+        assert!(lines[row_with(&lines, "mac studio speedup")].ends_with("safe"));
     }
 
     #[test]
@@ -2125,7 +2212,7 @@ mod assistant {
             "{personal_only}"
         );
         assert!(!personal_only.contains("work-app"), "{personal_only}");
-        assert!(personal_only.contains("1 need you"), "{personal_only}");
+        assert!(personal_only.contains("1 needs you"), "{personal_only}");
         // The next fetch asks the server for that profile only.
         let req = a.assistant_wanted(Instant::now()).expect("a refetch");
         assert_eq!(req.profile.as_deref(), Some("claude-personal"));
@@ -2695,6 +2782,33 @@ mod assistant {
             press(&mut a, KeyCode::Enter),
             Action::AssistantWrong { id: 9, text: None }
         );
+    }
+
+    #[test]
+    fn u_right_after_x_brings_the_dismissed_item_back() {
+        let mut a = mode_app();
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
+        // The item is gone on the next fetch and the cursor lands on the next one: `u` still
+        // means "bring it back", not an undo of the row now under the cursor.
+        let ov = overview(
+            vec![],
+            vec![item(
+                2,
+                "laptop-api refactor",
+                "shop-site",
+                "seo-fixes",
+                "would_reply",
+                "C?",
+            )],
+            vec![],
+        );
+        load(&mut a, ov, vec![]);
+        assert_eq!(ch(&mut a, 'u'), Action::AssistantBringBack(1));
+        // Only right after: another key in between and `u` is itself again.
+        let mut a = mode_app();
+        ch(&mut a, 'x');
+        press(&mut a, KeyCode::Down);
+        assert_eq!(ch(&mut a, 'u'), Action::None);
     }
 
     #[test]

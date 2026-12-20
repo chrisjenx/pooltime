@@ -80,8 +80,7 @@ fn counts_line(app: &App) -> String {
     if c.scheduled > 0 {
         parts.push(format!("{} scheduled", c.scheduled));
     }
-    // With the assistant on, a quiet clause: how many need the owner, how many it handled.
-    format!("{}{}", parts.join(" · "), app.assistant_clause())
+    parts.join(" · ")
 }
 
 /// The logo's width, before each header line's text.
@@ -132,10 +131,16 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
             }
             spans
         }),
-        Line::from(vec![
-            Span::styled(" ▝▝   ▝▝   ", logo),
-            Span::styled(counts_line(app), grey()),
-        ]),
+        Line::from({
+            let mut spans = vec![
+                Span::styled(" ▝▝   ▝▝   ", logo),
+                Span::styled(counts_line(app), grey()),
+            ];
+            // With the assistant on, a quiet clause: how many need the owner, how many it
+            // handled.
+            spans.extend(app.assistant_clause());
+            spans
+        }),
         Line::raw(""),
     ]
 }
@@ -202,8 +207,15 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
             MoveTone::Quiet => grey(),
         };
         (text, style)
-    } else if let Some(note) = app.assistant_note(s, now_ms) {
-        (note, grey())
+    } else if let Some((note, amber)) = app.assistant_note(s, now_ms) {
+        (
+            note,
+            if amber {
+                Style::new().fg(AMBER)
+            } else {
+                grey()
+            },
+        )
     } else if app.mode == ViewMode::Folder {
         (format!("{} · {}", state_label(&s.info), summary(s)), grey())
     } else {
@@ -282,7 +294,7 @@ struct Cols {
     level: usize,
 }
 
-fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
+fn columns(app: &App, entries: &[Entry], width: usize, now_ms: u64) -> Cols {
     let sessions: Vec<&FleetSession> = entries
         .iter()
         .filter_map(|e| match e {
@@ -297,7 +309,7 @@ fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
         .min(width / 2);
     let machine = widest(&|s| machine_cell(app, s).chars().count()).unwrap_or(0);
     let pr = widest(&|s| pr_cell(&s.info.prs).chars().count()).unwrap_or(0);
-    let level = widest(&|s| {
+    let mut level = widest(&|s| {
         app.assistant_row_level(s)
             .map_or(0, |l| l.as_str().chars().count())
     })
@@ -308,11 +320,29 @@ fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
         + if machine > 0 { machine + 2 } else { 0 }
         + if pr > 0 { pr + 2 } else { 0 }
         + 2
-        + AGE_WIDTH
-        + if level > 0 { level + 2 } else { 0 };
+        + AGE_WIDTH;
+    if level > 0 {
+        // The level gives way, for this frame, to what a session needing input asks when that
+        // would fit without it.
+        let with = width.saturating_sub(fixed + level + 2);
+        let without = width.saturating_sub(fixed);
+        let cut = sessions
+            .iter()
+            .filter(|s| super::model::group_of(&s.info) == Group::NeedsInput)
+            .map(|s| {
+                app.assistant_note(s, now_ms)
+                    .map_or_else(|| summary(s), |(t, _)| t)
+                    .chars()
+                    .count()
+            })
+            .any(|n| n > with && n <= without);
+        if cut {
+            level = 0;
+        }
+    }
     Cols {
         name,
-        summary: width.saturating_sub(fixed),
+        summary: width.saturating_sub(fixed + if level > 0 { level + 2 } else { 0 }),
         machine,
         pr,
         level,
@@ -430,7 +460,7 @@ impl ListView {
 
 fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
     let entries = app.entries();
-    let cols = columns(app, &entries, width);
+    let cols = columns(app, &entries, width, now_ms);
     let mut view = ListView::default();
     let armed = app.armed(now);
     let focus = list_has_focus(app);
