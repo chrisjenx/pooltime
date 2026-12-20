@@ -2226,6 +2226,10 @@ mod tests {
                 move_id: "m0123456789abcdef".into(),
                 reason: None,
             },
+            Command::MoveAbort {
+                move_id: "m0123456789abcdef".into(),
+                reason: Some("unpacking failed on mini-1".into()),
+            },
         ];
         for cmd in cmds {
             let v = serde_json::to_value(&cmd).unwrap();
@@ -2234,6 +2238,17 @@ mod tests {
             assert_eq!(cmd.capability(), Some(capability::MOVE));
         }
         assert_eq!(capability::MOVE, "move");
+        // An older server's abort has no reason.
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::json!(
+                {"kind": "move_abort", "move_id": "m0123456789abcdef"}
+            ))
+            .unwrap(),
+            Command::MoveAbort {
+                move_id: "m0123456789abcdef".into(),
+                reason: None,
+            }
+        );
         // Optional fields are left out when unset, and `force` may be missing.
         let v = serde_json::to_value(Command::MoveUnpack {
             move_id: "m0123456789abcdef".into(),

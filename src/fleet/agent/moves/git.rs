@@ -404,18 +404,11 @@ pub fn bundle(state: &CodeState, out_file: &Path) -> Result<()> {
     count_args.extend(not.iter().map(String::as_str));
     if run(top, &count_args)? == "0" {
         // Nothing new on it: git leaves out a ref with no new commit (and won't write an
-        // empty bundle), so carry HEAD's commit itself.
-        not = out(
-            top,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{}^", state.head),
-            ],
-        )
-        .map(|p| vec![format!("^{p}")])
-        .unwrap_or_default();
+        // empty bundle), so carry HEAD's commit itself: all its parents are cut (a merge's
+        // second parent too, which the target has), none for a root commit.
+        not = out(top, &["rev-parse", &format!("{}^@", state.head)])
+            .map(|ps| ps.lines().map(|p| format!("^{}", p.trim())).collect())
+            .unwrap_or_default();
     }
     let out_file = std::path::absolute(out_file).context("the bundle's path")?;
     let out_str = out_file
