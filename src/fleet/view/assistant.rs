@@ -312,6 +312,9 @@ enum Sel {
 struct Compose {
     id: i64,
     label: String,
+    /// The card's reply line as it was when the note started: back on the line when the note
+    /// ends, sent or not.
+    kept: String,
 }
 
 /// The footer's picker for a level or a care: nothing is sent until `enter`.
@@ -547,6 +550,9 @@ impl State {
                 }
             }
             None => {}
+        }
+        if !self.draft.is_empty() {
+            keys.insert(0, "enter to keep writing".into());
         }
         keys.push("esc back".into());
         Some(keys.join(" · "))
@@ -1342,8 +1348,10 @@ impl App {
                     Action::None
                 }
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                    // Not sent: the reply is back on its card's line.
                     self.assistant.confirm = None;
                     self.set_status("not sent", false, now);
+                    self.assistant_restore(c.id, c.text);
                     Action::None
                 }
                 _ => Action::None,
@@ -1491,8 +1499,8 @@ impl App {
             KeyCode::PageDown => self.card_scroll(self.page as isize),
             KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
             KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
-            // What was written and left with esc is still on the line: enter sends it.
-            KeyCode::Enter => return self.card_send(now),
+            // Back to writing, with what was left on the line; the next enter sends it.
+            KeyCode::Enter => self.card_typing(true),
             KeyCode::Char(' ') if !ctrl && !alt => self.card_typing(true),
             KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
             KeyCode::Char(c) if !ctrl && !alt => {
@@ -1556,6 +1564,13 @@ impl App {
             if d as usize > pick_count(&i) {
                 return None;
             }
+            // A reply of the owner's own is never swapped for an answer; one picked and left
+            // as it was is.
+            let draft = &self.assistant.draft.text;
+            if !draft.is_empty() && !i.suggested_answers.contains(draft) {
+                self.set_status("esc again to clear first", false, now);
+                return Some(Action::None);
+            }
             let answer = i.suggested_answers.get(d as usize - 1)?.clone();
             self.assistant.draft.set(&answer);
             self.card_typing(true);
@@ -1571,9 +1586,12 @@ impl App {
             'u' if sent_and_open(&i) => Some(Action::AssistantUndo(i.id)),
             'k' if reviewable(&i) => Some(Action::AssistantConfirm(i.id)),
             'w' if reviewable(&i) => {
+                let kept = std::mem::take(&mut self.assistant.draft.text);
+                self.assistant.draft.clear();
                 self.assistant.compose = Some(Compose {
                     id: i.id,
                     label: item_label(&i),
+                    kept,
                 });
                 Some(Action::None)
             }
@@ -1600,16 +1618,17 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => {
-                self.assistant.compose = None;
-                self.assistant.draft.clear();
+                if let Some(c) = self.assistant.compose.take() {
+                    self.assistant.draft.set(&c.kept);
+                }
                 Action::None
             }
             KeyCode::Enter => {
                 let text = self.assistant.draft.text.trim().to_owned();
-                let Some(Compose { id, .. }) = self.assistant.compose.take() else {
+                let Some(Compose { id, kept, .. }) = self.assistant.compose.take() else {
                     return Action::None;
                 };
-                self.assistant.draft.clear();
+                self.assistant.draft.set(&kept);
                 Action::AssistantWrong {
                     id,
                     text: Some(text).filter(|t| !t.is_empty()),
@@ -1642,7 +1661,11 @@ impl App {
             return;
         }
         self.assistant.draft.clear();
-        self.assistant.compose = Some(Compose { id, label });
+        self.assistant.compose = Some(Compose {
+            id,
+            label,
+            kept: String::new(),
+        });
     }
 
     fn assistant_open(&mut self, now: Instant) -> Action {

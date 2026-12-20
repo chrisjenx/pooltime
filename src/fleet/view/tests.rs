@@ -2453,6 +2453,9 @@ mod assistant {
             assert_eq!(press(&mut a, decline), Action::None);
             assert!(!a.assistant.confirming());
             assert_eq!(a.mode, ViewMode::Assistant);
+            // The reply is back on its card's line.
+            assert_eq!(a.assistant.draft.text, "go ahead");
+            a.assistant_interrupt(now);
         }
         // A 409 that is not about the check (already resolved) can't be forced.
         assert_eq!(
@@ -3260,16 +3263,17 @@ mod assistant {
         assert!(a.assistant.writing());
         ch(&mut a, '!');
         assert_eq!(a.assistant.draft.text, "Hold until Monday!");
-        // Back to reading, another number swaps the line for its answer.
+        // Back to reading, a number doesn't swap what was edited.
         press(&mut a, KeyCode::Esc);
         assert_eq!(ch(&mut a, '3'), Action::None);
-        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
-        // Only enter sends.
+        assert_eq!(a.assistant.draft.text, "Hold until Monday!");
+        // Only enter sends (the first goes back to writing).
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(
             press(&mut a, KeyCode::Enter),
             Action::AssistantAnswer {
                 id: 1,
-                text: "Deploy without the purge".into(),
+                text: "Hold until Monday!".into(),
                 force: false
             }
         );
@@ -3319,6 +3323,8 @@ mod assistant {
             }
         );
         // An empty line sends nothing and says so.
+        let mut a = card_app();
+        ch(&mut a, ' ');
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
         assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
     }
@@ -3826,9 +3832,12 @@ mod assistant {
             assert_eq!(press(&mut a, key), Action::None);
             assert!(!a.assistant.confirming());
             assert!(screen(&a, 140, 34).contains("OK to run it?"), "{key:?}");
+            assert_eq!(a.assistant.draft.text, "Run it now");
+            a.assistant_interrupt(now);
         }
-        // A reply being typed on the card is never taken over by a late question.
-        ch(&mut a, ' ');
+        // A reply being typed on the card is never taken over by a late question (the card is
+        // still writing, from the reply given back).
+        assert!(a.assistant.writing());
         type_text(&mut a, "something else");
         a.assistant_conflict(
             1,
@@ -4116,6 +4125,7 @@ mod assistant {
         assert!(lines[row_with(&lines, "❯")].contains("❯ Run it now"));
         // A long answer is cut to fit the input line, the question still readable.
         ch(&mut a, 'n');
+        a.assistant_interrupt(now);
         let long = "x".repeat(300);
         a.assistant_conflict(1, long, "the session has moved on".into(), now);
         let lines = lines_of(&a, 160, 34);
@@ -4364,6 +4374,101 @@ mod assistant {
         );
         let lines = lines_of(&a, 120, 30);
         assert!(lines[row_with(&lines, "shop-site · seo-fixes")].starts_with("❯ "));
+    }
+
+    #[test]
+    fn a_wrong_note_on_the_card_leaves_the_kept_reply_alone() {
+        let mut a = sent_card("handled", "safe");
+        ch(&mut a, ' ');
+        type_text(&mut a, "also prune the logs");
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.assistant.draft.text, "also prune the logs");
+        // `w` starts the note on an empty line; esc puts the reply back.
+        ch(&mut a, 'w');
+        assert!(a.assistant.draft.is_empty(), "the note starts empty");
+        type_text(&mut a, "never prune");
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.assistant.draft.text, "also prune the logs");
+        // Enter files only the note, and the reply is back after it.
+        ch(&mut a, 'w');
+        type_text(&mut a, "never prune");
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantWrong {
+                id: 5,
+                text: Some("never prune".into())
+            }
+        );
+        assert_eq!(a.assistant.draft.text, "also prune the logs");
+    }
+
+    #[test]
+    fn a_number_never_replaces_a_reply_of_your_own() {
+        let mut a = card_app();
+        ch(&mut a, ' ');
+        type_text(&mut a, "my own words");
+        press(&mut a, KeyCode::Esc);
+        ch(&mut a, '2');
+        assert_eq!(a.assistant.draft.text, "my own words");
+        assert!(!a.assistant.writing());
+        let st = a.status_now(Instant::now()).expect("a hint");
+        assert_eq!(st.text, "esc again to clear first");
+        // A picked answer left as it was is swapped by another number.
+        let mut a = card_app();
+        ch(&mut a, '1');
+        press(&mut a, KeyCode::Esc);
+        ch(&mut a, '2');
+        assert_eq!(a.assistant.draft.text, "Hold until Monday");
+        // Once edited, it is the owner's own.
+        let mut a = card_app();
+        ch(&mut a, '1');
+        type_text(&mut a, " today");
+        press(&mut a, KeyCode::Esc);
+        ch(&mut a, '2');
+        assert_eq!(a.assistant.draft.text, "Run it now today");
+    }
+
+    #[test]
+    fn enter_while_reading_goes_back_to_writing_and_the_next_enter_sends() {
+        let mut a = card_app();
+        ch(&mut a, ' ');
+        type_text(&mut a, "hold it");
+        press(&mut a, KeyCode::Esc);
+        let lines = lines_of(&a, 140, 34);
+        assert!(
+            lines.last().unwrap().contains("enter to keep writing"),
+            "{}",
+            lines.last().unwrap()
+        );
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert!(a.assistant.writing());
+        assert_eq!(a.assistant.draft.text, "hold it");
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "hold it".into(),
+                force: false
+            }
+        );
+        // With nothing kept, the footer doesn't offer it.
+        let a = card_app();
+        let lines = lines_of(&a, 140, 34);
+        assert!(!lines.last().unwrap().contains("enter to keep writing"));
+    }
+
+    #[test]
+    fn declining_send_anyway_gives_the_reply_back() {
+        let mut a = mode_app();
+        a.assistant_conflict(
+            2,
+            "fix it".into(),
+            "the session has moved on".into(),
+            Instant::now(),
+        );
+        assert_eq!(ch(&mut a, 'n'), Action::None);
+        assert!(a.assistant.writing(), "the card is open, writing");
+        assert_eq!(a.assistant.draft.text, "fix it");
     }
 
     #[test]
