@@ -5,8 +5,10 @@
 //! it was and the target takes the files from its inbox ([`super::inbox`]) instead of the pack.
 //!
 //! - The files are gathered in a folder of links (`<agent folder>/moves/<id>.out/`, the pack's
-//!   layout: [`farm`]), which rsync copies following the links (`-L`), with their modes and
-//!   times.
+//!   layout: [`farm`]) with the list of them ([`LIST`]). rsync copies only the files listed
+//!   (`--files-from`, never recursing), following the links (`-L`), with their modes and times;
+//!   each is checked to be a plain file still just before ([`recheck`]), so a link whose file
+//!   became a folder sends nothing of that folder.
 //! - SSH goes through the fleet server's relay as `pooltime ssh` does: a config written for
 //!   the move (`<id>.ssh/`) with the target's host key pinned from the server and
 //!   `pooltime ssh --proxy` as its `ProxyCommand`. Never a direct connection.
@@ -14,7 +16,8 @@
 //!   ([`super::inbox::open`]); rsync then copies into it.
 //! - Anything that goes wrong (the target takes no shells from here, rsync or ssh missing,
 //!   rsync failing after its tries, the files over [`RSYNC_MAX`]) is a reason for the whole
-//!   pack instead, which the source makes and uploads as before ([`Fallback`]).
+//!   pack instead, which the source makes and uploads as before ([`Fallback`]). What the
+//!   owner sees of it says no paths or file names ([`reason`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -53,7 +56,8 @@ pub fn size_word(bytes: u64) -> String {
     }
 }
 
-/// Why a move's files go as the pack instead of with rsync: said to the owner with the upload.
+/// Why a move's files go as the pack instead of with rsync: said to the owner with the upload,
+/// so it names no path or file (see [`reason`]).
 #[derive(Debug)]
 pub struct Fallback(pub String);
 
@@ -64,6 +68,34 @@ impl std::fmt::Display for Fallback {
 }
 
 impl std::error::Error for Fallback {}
+
+/// What the owner is told of `e` when the files go as the pack: a [`Fallback`]'s or a failed
+/// rsync's own words (no paths, no file names; a home folder said `~`), else a plain reason, the
+/// whole error going to this agent's log only.
+pub fn reason(e: &anyhow::Error) -> String {
+    for c in e.chain() {
+        if let Some(f) = c.downcast_ref::<Fallback>() {
+            return scrub(&f.0);
+        }
+        if let Some(c) = c.downcast_ref::<Copy>() {
+            return scrub(&c.why);
+        }
+    }
+    tracing::warn!(error = %format!("{e:#}"), "rsync over ssh could not be set up");
+    "rsync over ssh could not be set up here (this machine's agent log says why)".into()
+}
+
+/// `s` with this user's home folder said `~`.
+fn scrub(s: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(h) if h.len() > 1 => s.replace(h.trim_end_matches('/'), "~"),
+        _ => s.to_owned(),
+    }
+}
+
+/// The list of the files in a [`farm`], relative to it and each ended by a NUL
+/// (`--files-from`, `--from0`).
+pub const LIST: &str = ".files";
 
 /// Whether `name` is an executable file in a folder of `PATH`.
 fn on_path(name: &str) -> bool {
@@ -94,10 +126,13 @@ pub fn farm(
     deps: &[(PathBuf, PathBuf)],
 ) -> Result<Sent> {
     use super::clean_rel;
+    use std::os::unix::ffi::OsStrExt;
     let mut sent = Sent::default();
+    let mut list: Vec<u8> = Vec::new();
     if let Ok(m) = std::fs::metadata(farm.join("code.bundle")) {
         sent.files += 1;
         sent.bytes += m.len();
+        list.extend_from_slice(b"code.bundle\0");
     }
     let mut link = |from: &Path, name: &Path| -> Result<()> {
         if !super::pack::allowed(name) {
@@ -111,11 +146,15 @@ pub fn farm(
         }
         let to = farm.join(name);
         if let Some(parent) = to.parent() {
-            super::create_dirs(parent)?;
+            super::create_dirs(parent)
+                .map_err(|e| anyhow::anyhow!("making a folder: {}", e.root_cause()))?;
         }
-        std::os::unix::fs::symlink(from, &to).context("gathering the files to send")?;
+        std::os::unix::fs::symlink(from, &to)
+            .map_err(|e| anyhow::anyhow!("linking a file: {e}"))?;
         sent.files += 1;
         sent.bytes += m.len();
+        list.extend_from_slice(name.as_os_str().as_bytes());
+        list.push(0);
         Ok(())
     };
     for rel in ignored {
@@ -133,7 +172,28 @@ pub fn farm(
     for (from, name) in deps {
         link(from, name)?;
     }
+    crate::fsutil::atomic_write(&farm.join(LIST), &list, 0o600)
+        .map_err(|e| anyhow::anyhow!("listing the files: {e}"))?;
     Ok(sent)
+}
+
+/// Check, just before rsync reads them, that every file listed in `farm` is a plain file
+/// still: one that became a folder (or anything else) or went sends the pack instead, as the
+/// target would find fewer files than the manifest says.
+pub fn recheck(farm: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let list = std::fs::read(farm.join(LIST))
+        .map_err(|e| Fallback(format!("reading the list of files to send: {e}")))?;
+    for name in list.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let at = farm.join(std::ffi::OsStr::from_bytes(name));
+        if !std::fs::metadata(at).is_ok_and(|m| m.is_file()) {
+            return Err(Fallback(
+                "a file to send changed into something else, or went, before it was copied".into(),
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Where the machines' host keys come from.
@@ -215,7 +275,10 @@ impl Ship {
             },
         );
         if !rendered.machines.iter().any(|(m, _)| m == machine) {
-            bail!("{machine} takes no shells through the fleet server");
+            return Err(Fallback(format!(
+                "{machine} takes no shells through the fleet server"
+            ))
+            .into());
         }
         config::write(&files, &rendered)?;
         Ok(files.config)
@@ -245,15 +308,13 @@ impl Ship {
             .kill_on_drop(true);
         let out = tokio::time::timeout(INBOX_TIMEOUT, cmd.output())
             .await
-            .map_err(|_| anyhow::anyhow!("ssh to {machine} did not answer in time"))?
-            .context("running ssh")?;
+            .map_err(|_| Fallback(format!("ssh to {machine} did not answer in time")))?
+            .map_err(|e| Fallback(format!("running ssh: {e}")))?;
         if !out.status.success() {
-            bail!(
-                "{}",
-                failure("ssh", out.status.code(), &out.stderr, machine)
-            );
+            return Err(Fallback(failure("ssh", out.status.code(), &out.stderr, machine)).into());
         }
         inbox_path(&String::from_utf8_lossy(&out.stdout), id)
+            .map_err(|e| Fallback(format!("{e}")).into())
     }
 
     /// rsync the folder `from` (links followed) into `to` on `machine`.
@@ -267,7 +328,7 @@ impl Ship {
             .kill_on_drop(true)
             .output()
             .await
-            .context("running rsync")?;
+            .map_err(|e| Fallback(format!("running rsync: {e}")))?;
         if !out.status.success() {
             return Err(Copy {
                 code: out.status.code(),
@@ -288,7 +349,7 @@ impl Ship {
             .iter()
             .any(|w| w.contains(|c: char| c.is_whitespace() || c == '\'' || c == '"'))
         {
-            bail!("the agent's folder has a space or a quote in its path, which rsync can't pass to ssh");
+            return Err(Fallback("the agent's folder has a space or a quote in its path, which rsync can't pass to ssh".into()).into());
         }
         let mut pause = self.pause;
         let mut tries = 0;
@@ -297,7 +358,11 @@ impl Ship {
             match self.inbox(&config, machine, id).await {
                 Ok(to) => break to,
                 Err(e) if tries >= INBOX_TRIES => {
-                    return Err(e.context(format!("asking {machine} for the move's inbox")))
+                    return Err(Fallback(format!(
+                        "asking {machine} for the move's inbox: {}",
+                        reason(&e)
+                    ))
+                    .into())
                 }
                 Err(e) => {
                     tracing::info!(move_id = %id, "asking for the move's inbox: {e:#}; trying again");
@@ -310,6 +375,7 @@ impl Ship {
         let mut tries = 0;
         loop {
             tries += 1;
+            recheck(from)?;
             match self.copy(&config, machine, from, &to).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -348,18 +414,20 @@ impl Copy {
     }
 }
 
-/// rsync's arguments: recursive, links followed, times and modes kept, a cut file kept to pick
-/// up from, nothing else in the inbox, over `ssh` (its words).
+/// rsync's arguments: only the files [`LIST`]ed (never recursing into a folder), links
+/// followed, times and modes kept, a cut file kept to pick up from, over `ssh` (its words).
 fn rsync_args(ssh: &[String], from: &Path, machine: &str, to: &str) -> Vec<std::ffi::OsString> {
     let mut src = from.as_os_str().to_owned();
     src.push("/");
+    let mut list = std::ffi::OsString::from("--files-from=");
+    list.push(from.join(LIST));
     vec![
-        "-r".into(),
+        "--from0".into(),
+        list,
         "-L".into(),
         "-t".into(),
         "-p".into(),
         "--partial".into(),
-        "--delete".into(),
         format!("--timeout={}", IO_TIMEOUT.as_secs()).into(),
         "-e".into(),
         ssh.join(" ").into(),
@@ -458,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn rsync_follows_links_keeps_times_and_modes_and_goes_through_the_config() {
+    fn rsync_sends_only_the_listed_files_following_links_through_the_config() {
         let ssh = vec![
             "ssh".to_owned(),
             "-F".into(),
@@ -473,12 +541,12 @@ mod tests {
         assert_eq!(
             args,
             [
-                "-r",
+                "--from0",
+                "--files-from=/s/m.out/.files",
                 "-L",
                 "-t",
                 "-p",
                 "--partial",
-                "--delete",
                 "--timeout=300",
                 "-e",
                 "ssh -F /s/m.ssh/config -o BatchMode=yes",
@@ -512,6 +580,13 @@ mod tests {
             "mini-1",
         );
         assert!(f.contains("rsync is missing on mini-1"), "{f}");
+        // What the owner sees: a reason without paths; a home folder said `~`.
+        let home = std::env::var("HOME").unwrap();
+        let e = anyhow::Error::new(Fallback(format!("pooltime ssh: reading {home}/.x failed")));
+        assert_eq!(reason(&e), "pooltime ssh: reading ~/.x failed");
+        let e = anyhow::anyhow!("No such file").context(format!("creating {home}/secret-plan"));
+        let r = reason(&e);
+        assert!(!r.contains("secret-plan") && !r.contains(&home), "{r}");
         assert!(Copy {
             code: Some(12),
             why: String::new()
@@ -561,6 +636,20 @@ mod tests {
         assert!(farm_dir.join("conversation/projects/s.jsonl").exists());
         assert!(farm_dir.join("home/.app/state.json").exists());
         assert!(!farm_dir.join("ignored/gone.txt").exists());
+        // The list: every file gathered, nothing else.
+        let list = std::fs::read(farm_dir.join(LIST)).unwrap();
+        assert_eq!(
+            list,
+            b"code.bundle\0ignored/notes/plan.md\0conversation/projects/s.jsonl\0home/.app/state.json\0"
+        );
+        recheck(&farm_dir).unwrap();
+        // A file that became a folder before rsync reads it: the pack goes instead, and
+        // nothing of that folder.
+        std::fs::remove_file(tmp.path().join("home/.app/state.json")).unwrap();
+        put(&tmp.path().join("home/.app/state.json/inner"), b"x");
+        let e = recheck(&farm_dir).unwrap_err();
+        assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
+        assert!(!reason(&e).contains("state.json"), "{}", reason(&e));
         // A name outside the pack's places is refused.
         assert!(farm(
             &farm_dir,

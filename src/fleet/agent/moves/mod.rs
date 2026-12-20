@@ -181,23 +181,43 @@ impl Moves {
     }
 
     /// Forget the finished moves last changed more than `keep` before `now`.
+    /// The folders that go with them are removed once the lock is let go: off the async
+    /// runtime when called on one.
     pub fn prune(&self, keep: Duration, now: SystemTime) {
-        let mut held = self.lock();
-        let old: Vec<String> = held
-            .values()
-            .filter(|h| {
-                h.rec.finished() && now.duration_since(h.rec.updated_at).unwrap_or_default() > keep
-            })
-            .map(|h| h.rec.id.clone())
-            .collect();
-        for id in old {
-            held.remove(&id);
-            record::remove(&self.dir, &id);
+        let mut gone = Vec::new();
+        {
+            let mut held = self.lock();
+            let old: Vec<String> = held
+                .values()
+                .filter(|h| {
+                    h.rec.finished()
+                        && now.duration_since(h.rec.updated_at).unwrap_or_default() > keep
+                })
+                .map(|h| h.rec.id.clone())
+                .collect();
+            for id in old {
+                held.remove(&id);
+                gone.extend(record::remove(&self.dir, &id));
+            }
+            // Files a source sent with rsync for a move this agent never heard of.
+            if let Some(state) = self.dir.parent() {
+                gone.extend(inbox::orphans(state, &|id| held.contains_key(id), now));
+            }
         }
-        // Files a source sent with rsync for a move this agent never heard of.
-        if let Some(state) = self.dir.parent() {
-            inbox::prune(state, &|id| held.contains_key(id), now);
+        gone.retain(|p| p.exists());
+        if !gone.is_empty() {
+            remove_dirs(gone);
         }
+    }
+}
+
+/// Remove the folders `dirs`: on a blocking thread when called on the async runtime (they
+/// may be big), else here.
+fn remove_dirs(dirs: Vec<PathBuf>) {
+    let rm = move || dirs.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => drop(rt.spawn_blocking(rm)),
+        Err(_) => rm(),
     }
 }
 
@@ -646,13 +666,19 @@ mod tests {
         // Unfinished: kept however old (its driver carries it on or fails it).
         let mut stuck = source("m-stuck", "moves-test-prune-3", MoveStep::Packing);
         stuck.updated_at = old;
+        // Files sent with rsync that the old move never took, and its replaced files.
+        for d in ["m-done-old.in/home", "m-done-old.replaced"] {
+            std::fs::create_dir_all(dir.path().join("moves").join(d)).unwrap();
+        }
         for m in [&done, &fresh, &stuck] {
             moves.put(m).unwrap();
         }
         moves.prune(KEEP_FINISHED, now);
         let ids: Vec<String> = moves.progress().into_iter().map(|p| p.move_id).collect();
         assert_eq!(ids, ["m-done-new", "m-stuck"]);
-        assert!(!dir.path().join("moves/m-done-old.json").exists());
+        for f in ["m-done-old.json", "m-done-old.in", "m-done-old.replaced"] {
+            assert!(!dir.path().join("moves").join(f).exists(), "{f}");
+        }
 
         // Loading prunes too (a record left by an agent stopped for a week).
         let mut older = source("m-done-older", "moves-test-prune-4", MoveStep::Aborted);

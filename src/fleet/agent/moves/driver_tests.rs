@@ -2745,10 +2745,14 @@ async fn a_failed_rsync_sends_the_whole_pack_instead() {
     assert!(m.extra.sent.is_none());
     assert!(into.join("ignored/notes/plan.md").is_file());
     assert!(!src.file(&id, "out").exists());
+    // What a cut rsync left in the target's inbox goes once the pack is in place.
+    let inbox = w.tgt.ctx.file(&id, "in");
+    write(&inbox.join("home/.app-state/partial.json"), "{");
     target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
     let rec = w.tgt.settle(&id).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
     assert!(rec.workdir.unwrap().join("notes/plan.md").is_file());
+    assert!(!inbox.exists(), "a partial inbox is not kept");
     lock::clear_moving(&w.sid);
 }
 
@@ -2784,10 +2788,24 @@ async fn rsync_carries_home_folders_but_never_a_secret() {
     let st = home.join(".app-state");
     write(&st.join("results/r1.json"), "{\"ok\":true}");
     write(&st.join("signing"), "K".repeat(64).as_str());
+    // The app's own state, private by its mode only: a ledger, a cached page, a script that
+    // reads its password from the environment. All of it goes, still private.
+    let state = [
+        ("ledger/2026-11.json", "{\"entries\":[{\"id\":1}]}"),
+        ("cache/pages/p1.json", "{\"html\":\"<p>hi</p>\"}"),
+        (
+            "bin/sync.sh",
+            "#!/bin/sh\ncurl -u \"me:$APP_PASSWORD\" https://example.com/\n",
+        ),
+    ];
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(st.join("signing"), std::fs::Permissions::from_mode(0o600))
-            .unwrap();
+        for (rel, body) in std::iter::once(("signing", "")).chain(state) {
+            if !body.is_empty() {
+                write(&st.join(rel), body);
+            }
+            std::fs::set_permissions(st.join(rel), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
     let main = w.repo.canonicalize().unwrap();
     write(
@@ -2841,6 +2859,13 @@ async fn rsync_carries_home_folders_but_never_a_secret() {
     let rec = w.tgt.settle(&id).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
     assert!(home2.join(".app-state/results/r1.json").is_file());
+    for (rel, body) in state {
+        use std::os::unix::fs::PermissionsExt;
+        let at = home2.join(".app-state").join(rel);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), body, "{rel}");
+        assert_eq!(mode(&at), 0o600, "{rel}");
+    }
     assert!(home2.join(".app-state/signing").is_file(), "from Deploy");
     // An abort undoes it all, as with a pack.
     target::abort(&w.tgt.ctx, &id).unwrap();

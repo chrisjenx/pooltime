@@ -311,7 +311,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                         // The files can't go with rsync: packed whole instead.
                         tracing::info!(move_id = %rec.id, "sending the pack instead of rsync: {e:#}");
                         let _ = std::fs::remove_dir_all(ctx.file(&rec.id, FARM));
-                        rec.rsync_skipped = Some(format!("{e:#}"));
+                        rec.rsync_skipped = Some(ship::reason(&e));
                         ctx.save(rec)?;
                         continue;
                     }
@@ -342,7 +342,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                         tracing::warn!(move_id = %rec.id, error = %format!("{e:#}"), "rsync over ssh failed; sending the pack");
                         let _ = std::fs::remove_dir_all(&farm);
                         let _ = std::fs::remove_file(&file);
-                        rec.rsync_skipped = Some(format!("{e:#}"));
+                        rec.rsync_skipped = Some(ship::reason(&e));
                         rec.step = MoveStep::Packing;
                         rec.detail = None;
                         ctx.save(rec)?;
@@ -424,7 +424,10 @@ fn how_sent(rec: &AgentMove) -> Option<String> {
 /// Copy the gathered files (`farm`) into the target's inbox with rsync over fleet SSH, the
 /// move's detail saying how long it has taken so far.
 async fn send_files(ctx: &MoveCtx, rec: &mut AgentMove, farm: &Path) -> Result<()> {
-    let ship = ctx.ship.clone().context("rsync is not set up here")?;
+    let ship = ctx
+        .ship
+        .clone()
+        .ok_or_else(|| ship::Fallback("rsync is not set up here".into()))?;
     let sent = rec.sent.clone().unwrap_or_default();
     let what = format!(
         "copying {} file{} ({}) to {} with rsync over ssh",
@@ -1099,7 +1102,12 @@ fn make_pack(
     };
     if let Some(farm) = farm {
         let _ = std::fs::remove_dir_all(farm);
-        super::create_dirs(farm).map_err(|e| ship::Fallback(format!("{e:#}")))?;
+        super::create_dirs(farm).map_err(|e| {
+            ship::Fallback(format!(
+                "making the folder of files to send: {}",
+                e.root_cause()
+            ))
+        })?;
     }
     let bundle_at = farm.map_or_else(|| bundle.to_path_buf(), |f| f.join("code.bundle"));
     git::bundle(&code, &bundle_at)?;
@@ -1233,8 +1241,9 @@ fn gather(
         }
     }
     let entries = found.as_deref().map_or(&[][..], |f| f.entries.as_slice());
-    ship::farm(farm, top, ignored, conv, entries)
-        .map_err(|e| ship::Fallback(format!("gathering the files to send: {e:#}")).into())
+    ship::farm(farm, top, ignored, conv, entries).map_err(|e| {
+        ship::Fallback(format!("gathering the files to send: {}", e.root_cause())).into()
+    })
 }
 
 fn step_word(s: MoveStep) -> &'static str {

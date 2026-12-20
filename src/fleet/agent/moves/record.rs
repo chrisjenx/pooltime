@@ -312,15 +312,20 @@ pub(super) fn save(dir: &Path, m: &AgentMove) -> Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
-pub(super) fn remove(dir: &Path, id: &str) {
-    if let Ok(path) = path_of(dir, id) {
-        let _ = std::fs::remove_file(path);
+/// Remove the record of move `id` from `dir`, and answer the folders that go with it, for the
+/// caller to remove once it holds no lock (they may be big).
+pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
+    let Ok(path) = path_of(dir, id) else {
+        return Vec::new();
+    };
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
+    vec![
         // A target's copies of the files the move replaced, kept until the record goes.
-        let _ = std::fs::remove_dir_all(dir.join(format!("{id}.replaced")));
-        let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
+        dir.join(format!("{id}.replaced")),
         // Files a source sent with rsync that the move never took.
-        let _ = std::fs::remove_dir_all(dir.join(format!("{id}.{}", super::inbox::EXT)));
-    }
+        dir.join(format!("{id}.{}", super::inbox::EXT)),
+    ]
 }
 
 /// Every record in `dir`; one that can't be read is skipped (and said once in the log).

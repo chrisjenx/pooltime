@@ -815,11 +815,11 @@ fn raw_key(h: &[u8], len: u64) -> bool {
 /// - a **secret** when [`sensitive`] matches it, or it is private (no group or other access)
 ///   and holds key material ([`KEY_MATERIAL`]), or is named like it ([`key_like`]) and looks
 ///   like a key ([`raw_key`]);
-/// - **left** (named or holding key material but not a private key file, a private file that
-///   is not data, or private data holding a credential, [`CREDENTIALS`]);
-/// - else **data**: readable by others, or private and looking like data (an SQLite database,
-///   a `.db`, `.sqlite`, `.log`, `.jsonl`, `.ndjson`, `.csv` or `.parquet`, empty, or over 64
-///   KiB).
+/// - **left** when it is readable by others and named like a key or holding key material (not
+///   a key file anyone keeps private), or private and holding a credential anywhere
+///   ([`CREDENTIALS`]);
+/// - else **data**, whatever its mode: a private ledger, cached page or script goes with the
+///   session (its mode kept), as only its content can say it is a credential.
 fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     if sensitive(rel) {
         return Kind::Secret;
@@ -841,24 +841,10 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     if material || (named && raw_key(&h, meta.len())) {
         return Kind::Secret;
     }
-    if named {
-        return Kind::Private;
-    }
-    let n = rel
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    const DATA_EXT: &[&str] = &[
-        ".db", ".sqlite", ".sqlite3", ".log", ".jsonl", ".ndjson", ".csv", ".parquet",
-    ];
-    let data = h.starts_with(b"SQLite format 3\0")
-        || DATA_EXT.iter().any(|e| n.ends_with(e))
-        || meta.len() > DATA_SIZE
-        || meta.len() == 0;
-    if data && !holds_credentials(abs) {
-        Kind::Data
-    } else {
+    if holds_credentials(abs) {
         Kind::Private
+    } else {
+        Kind::Data
     }
 }
 
@@ -1530,10 +1516,15 @@ mod tests {
         );
         put(&st.join("signing"), &[7u8; 64], 0o600);
         // Private, but not key material: carried, its mode kept. A key too big for Bitwarden
-        // is said, never carried.
+        // is said, never carried. A private file holding a token is left.
         put(&st.join("big-private.db"), &vec![1u8; 5000], 0o600);
         put(&st.join("big.key"), &vec![1u8; 5000], 0o600);
         put(&st.join("settings.yml"), b"plain", 0o600);
+        put(
+            &st.join("req-cache.json"),
+            b"{\"auth\": \"Bearer ghp_x\"}",
+            0o600,
+        );
         // A script it sources, named like a secret but readable by others: left on the source,
         // and the keys it names still count.
         put(
@@ -1624,6 +1615,7 @@ mod tests {
                 PathBuf::from(".app-state/big-private.db"),
                 PathBuf::from(".app-state/empty.lock"),
                 PathBuf::from(".app-state/results/r1.json"),
+                PathBuf::from(".app-state/settings.yml"),
                 PathBuf::from(".app-state/tools/sync.py"),
             ]
         );
@@ -1641,7 +1633,7 @@ mod tests {
         assert!(
             d.not_carried
                 .iter()
-                .any(|s| s.path == "~/.app-state/settings.yml" && s.why == PRIVATE_LEFT),
+                .any(|s| s.path == "~/.app-state/req-cache.json" && s.why == PRIVATE_LEFT),
             "{:?}",
             d.not_carried
         );
@@ -1701,7 +1693,7 @@ mod tests {
         assert!(!names.iter().any(|n| n.contains("signing")
             || n.contains("infra")
             || n.contains("big.key")
-            || n.contains("settings.yml")
+            || n.contains("req-cache")
             || n.contains(".env")
             || n.contains("claude-alt")
             || n.contains("nvim")
@@ -1752,13 +1744,12 @@ mod tests {
             assert_eq!(k(name, token, 0o600), Kind::Secret, "{name}");
         }
         assert_eq!(k("a/signing", &[7u8; 64], 0o600), Kind::Secret, "raw bytes");
-        // Named like a key without looking like one: left, never required.
+        // Named like a key without looking like one: data, still private.
         assert_eq!(
             k("a/token-notes.md", b"how the token is made", 0o600),
-            Kind::Private
+            Kind::Data
         );
-        // Not key names: `hotkeys.json` and the like are data, or left when private; never
-        // required.
+        // Not key names: `hotkeys.json` and the like are data, whatever their mode.
         for name in [
             "a/hotkeys.json",
             "a/keyboard.json",
@@ -1766,7 +1757,7 @@ mod tests {
             "a/author.txt",
         ] {
             assert_eq!(k(name, token, 0o644), Kind::Data, "{name}");
-            assert_eq!(k(name, token, 0o600), Kind::Private, "{name}");
+            assert_eq!(k(name, token, 0o600), Kind::Data, "{name}");
         }
         // Readable by others and named like a key or holding one: left, never packed, never
         // required.
@@ -1801,15 +1792,47 @@ mod tests {
             Kind::Private
         );
         assert_eq!(k("a/empty.lock", b"", 0o600), Kind::Data);
-        // Any other private file is left.
+        // Any other private file goes: a mode says nothing of what a file holds.
         for name in [
             "a/config.yml",
             "a/config.json",
             "a/default.toml",
             "a/auth.json",
         ] {
-            assert_eq!(k(name, b"plain", 0o600), Kind::Private, "{name}");
+            assert_eq!(k(name, b"plain", 0o600), Kind::Data, "{name}");
         }
+        // An app's state: a ledger, a cached page, a script that reads a password from the
+        // environment. All private, all carried.
+        assert_eq!(
+            k(
+                "a/ledger/2026-11.json",
+                b"{\"entries\": [{\"id\": 1, \"amount\": 12.5}]}",
+                0o600
+            ),
+            Kind::Data
+        );
+        assert_eq!(
+            k(
+                "a/cache/pages/abc123.json",
+                b"{\"url\": \"https://example.com/\", \"html\": \"<html><body>hi</body></html>\"}",
+                0o600
+            ),
+            Kind::Data
+        );
+        assert_eq!(
+            k(
+                "a/bin/sync.sh",
+                b"#!/bin/sh\nset -eu\ncurl -u \"user:$APP_PASSWORD\" https://example.com/sync\n",
+                0o600
+            ),
+            Kind::Data
+        );
+        // A private key in a private file is still a secret; a token in a private one is left.
+        assert_eq!(k("a/ledger/x.json", OPENSSH, 0o600), Kind::Secret);
+        assert_eq!(
+            k("a/cache/req.json", b"{\"h\": \"Bearer ghp_abc\"}", 0o600),
+            Kind::Private
+        );
         // Sensitive: a secret whatever its mode.
         assert_eq!(k("a/.env", b"A=1", 0o644), Kind::Secret);
         assert_eq!(k("a/id_rsa", b"x", 0o644), Kind::Secret);

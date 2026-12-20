@@ -30,9 +30,10 @@ pub fn path(state_dir: &Path, id: &str) -> PathBuf {
     state_dir.join(DIR).join(format!("{id}.{EXT}"))
 }
 
-/// Make move `id`'s inbox in the agent's folder `state_dir` (0700; one there already is kept,
-/// so a cut rsync picks up where it was) and return its path. Refused for a move this agent has
-/// a record of: it unpacks (or gave up) already, so files sent now would go nowhere.
+/// Make move `id`'s inbox in the agent's folder `state_dir` (0700, empty: what an earlier send
+/// left goes, as the files to send may have changed since; rsync tried again within one send
+/// picks up where it was) and return its path. Refused for a move this agent has a record of:
+/// it unpacks (or gave up) already, so files sent now would go nowhere.
 pub fn open(state_dir: &Path, id: &str) -> Result<PathBuf> {
     if !crate::fleet::proto::valid_move_id(id) {
         bail!("not a move id");
@@ -44,16 +45,17 @@ pub fn open(state_dir: &Path, id: &str) -> Result<PathBuf> {
     crate::fleet::tls::create_private_dir(&dir)?;
     let inbox = path(state_dir, id);
     match std::fs::symlink_metadata(&inbox) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => bail!("the move's inbox is not a folder"),
-        Err(_) => {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&inbox)
-                .context("making the move's inbox")?;
+        Ok(m) if m.is_dir() => {
+            std::fs::remove_dir_all(&inbox).context("emptying the move's inbox")?
         }
+        Ok(_) => bail!("the move's inbox is not a folder"),
+        Err(_) => {}
     }
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&inbox)
+        .context("making the move's inbox")?;
     crate::fsutil::ensure_mode(&inbox, 0o700).context("making the move's inbox")?;
     Ok(inbox)
 }
@@ -166,12 +168,13 @@ fn take_capped(inbox: &Path, dir: &Path, sent: &Sent, max: u64) -> Result<()> {
     std::fs::rename(inbox, dir).context("taking the files sent over ssh")
 }
 
-/// Remove the inboxes in the agent's folder `state_dir` that no move held here names
-/// (`held`) and that are older than [`ORPHAN_AFTER`] at `now`: a source that sent its files
-/// and then failed before the target heard of the move.
-pub fn prune(state_dir: &Path, held: &dyn Fn(&str) -> bool, now: SystemTime) {
+/// The inboxes in the agent's folder `state_dir` that no move held here names (`held`) and
+/// that are older than [`ORPHAN_AFTER`] at `now`, for the caller to remove: a source that sent
+/// its files and then failed before the target heard of the move.
+pub fn orphans(state_dir: &Path, held: &dyn Fn(&str) -> bool, now: SystemTime) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(state_dir.join(DIR)) else {
-        return;
+        return out;
     };
     for e in entries.flatten() {
         let p = e.path();
@@ -188,9 +191,10 @@ pub fn prune(state_dir: &Path, held: &dyn Fn(&str) -> bool, now: SystemTime) {
             .and_then(|m| m.modified())
             .is_ok_and(|t| now.duration_since(t).unwrap_or_default() > ORPHAN_AFTER);
         if old {
-            let _ = std::fs::remove_dir_all(&p);
+            out.push(p);
         }
     }
+    out
 }
 
 #[cfg(test)]
@@ -230,10 +234,11 @@ mod tests {
         assert_eq!(inbox, state.join("moves").join(format!("{ID}.in")));
         assert_eq!(mode(&inbox), 0o700);
         assert_eq!(mode(&state.join("moves")), 0o700);
-        // Again (an rsync tried again): the same folder, what it holds kept.
-        put(&inbox.join("code.bundle"), b"x", 0o600);
+        // Again (a send after an agent restart): the same folder, emptied.
+        put(&inbox.join("home/.app/x"), b"x", 0o600);
         assert_eq!(open(state, ID).unwrap(), inbox);
-        assert!(inbox.join("code.bundle").is_file());
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        assert_eq!(mode(&inbox), 0o700);
         for bad in ["", "../m0123456789abcdef", "m0123", "mABCDEF0123456789"] {
             assert!(open(state, bad).is_err(), "{bad:?}");
         }
@@ -327,10 +332,11 @@ mod tests {
             open(state, id).unwrap();
         }
         let now = SystemTime::now();
-        prune(state, &|id| id == held, now);
-        assert!(path(state, orphan).is_dir(), "a fresh one stays");
-        prune(state, &|id| id == held, now + ORPHAN_AFTER * 2);
-        assert!(!path(state, orphan).exists());
-        assert!(path(state, held).is_dir());
+        assert!(
+            orphans(state, &|id| id == held, now).is_empty(),
+            "a fresh one stays"
+        );
+        let later = orphans(state, &|id| id == held, now + ORPHAN_AFTER * 2);
+        assert_eq!(later, [path(state, orphan)]);
     }
 }

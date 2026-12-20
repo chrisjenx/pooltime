@@ -1199,17 +1199,21 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    the fleet server's relay as `pooltime ssh` goes (never a direct connection on the LAN), with
    the target's host key pinned from the server. The source runs
    `ssh <target> "$POOLTIME_BIN" agent move-inbox <move id>` to make the target's inbox
-   (`<agent folder>/moves/<move id>.in/`, private to you), then rsync into it (links followed,
-   modes and times kept; `--partial`, `--timeout=300`). A connection that breaks is tried again,
-   three times in all, picking up where it stopped. Then only the manifest goes through the
-   server, as a small pack. The step's detail says `copying 1234 files (2.1 GiB) to mini-1 with
+   (`<agent folder>/moves/<move id>.in/`, private to you, emptied of what an earlier try left),
+   then rsync into it. rsync copies only the files the move gathered, listed one by one
+   (`--files-from`, never recursing into a folder), following their links, with modes and times
+   kept (`--partial`, `--timeout=300`). Each is checked to be a plain file still just before; one
+   that changed into a folder or went sends the pack instead. A connection that breaks is tried
+   again, three times in all, picking up where it stopped. Then only the manifest goes through
+   the server, as a small pack. The step's detail says `copying 1234 files (2.1 GiB) to mini-1 with
    rsync over ssh` while it runs, and `files copied with rsync over ssh` after.
 
    Otherwise, and **whenever rsync can't be used** (the target takes no shells from the source,
    an older agent on either end, rsync or ssh missing, the files over rsync's limit below, or
    rsync still failing after its tries), the source makes the whole pack instead and uploads it
    to the fleet server in resumable chunks, with nothing for anyone to do; the detail says
-   `sent as a pack: <why>`. A dropped connection (a VPN reconnecting, a change of network) is
+   `sent as a pack: <why>`, with no paths or file names in the why (the agent's log has the
+   rest). A dropped connection (a VPN reconnecting, a change of network) is
    tried again, with pauses growing to 30 seconds; the upload, and the target's download, give
    up only after 10 minutes in which nothing got through, or at once when the server refuses for
    good. After this the source isn't needed: the laptop can sleep. Its cleanup waits until it is
@@ -1390,13 +1394,12 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   named like a key (`*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and other key stores,
   `id_*`, or a word `token`, `secret`, `credential`, `password`, `passwd` or `signing` in its
   name; `hotkeys.json` or `author.txt` are not) and looking like one (bytes that are not text,
-  or one word of 16 to 1024 key characters). A file named or holding a key that is not one of
-  those (readable by others, or not key-shaped) is left on the source, never required. A
-  private file that looks like data (an SQLite database, `*.db`, `*.sqlite`, `*.log`, `*.jsonl`,
-  `*.ndjson`, `*.csv`, `*.parquet`, or over 64 KiB) goes, still private, unless it holds a
+  or one word of 16 to 1024 key characters). A file readable by others that is named like a key
+  or holds key material is left on the source, never required. Any other private file goes with
+  the session, still private, whatever it is (a ledger, a cached page, a script, a config): a
+  file's mode says nothing about what it holds. The exception is a private file that holds a
   credential anywhere (`PRIVATE KEY`, `Bearer `, `ghp_`, `github_pat_`, `xoxb-`, `xoxp-`, `AKIA`,
-  …), when it is left. Any other private file is left too. The note lists every file left as a
-  private file left on the source.
+  …), which is left. The note lists every file left as a private file left on the source.
   Secrets are not packed, nor copied with rsync. Neither is an env file the session sources or reads
   (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
   `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file
@@ -1442,7 +1445,9 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
 **Abort.** `pooltime fleet move --abort SESSION`, `Ctrl+G` in the view, or **Abort move** in the
 app, until the move is committed. The target stops and deletes what it made (files sent with
 rsync too, even before it heard of the move), the source respawns the session, and the pack is
-deleted. An inbox no move claims (its source failed after sending) goes after a day. A move older than 15 minutes since its upload without the
+deleted. An inbox no move claims (its source failed after sending) goes after a day, and the
+files sent to a move that then went as a pack go once the target is prepared. A move older than
+15 minutes since its upload without the
 target reporting `prepared` aborts by itself, unless the target is still downloading, cloning or
 unpacking and has reported in the last 5 minutes. Even then, an unpack whose step hasn't changed
 for 15 minutes counts as hung, and no move waits more than 2 hours after its upload. Aborting while the source has been offline for

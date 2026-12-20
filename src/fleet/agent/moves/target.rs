@@ -404,7 +404,11 @@ async fn unpack_steps(
     trust::grant(&file, &ctx.state_dir, &prof.id, std::slice::from_ref(&wt))
         .context("trusting the new folder")?;
 
-    let _ = std::fs::remove_dir_all(&dir);
+    // Files sent over rsync for a move that then fell back to the pack were never taken:
+    // they go too.
+    let gone = [dir.clone(), ctx.file(&id, super::inbox::EXT)];
+    tokio::task::spawn_blocking(move || gone.iter().for_each(|d| _ = std::fs::remove_dir_all(d)))
+        .await?;
     let _ = std::fs::remove_file(&pack_file);
     let _ = std::fs::remove_file(ctx.file(&id, "unpack.json"));
     rec.step = MoveStep::Prepared;
