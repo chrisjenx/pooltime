@@ -1,0 +1,7 @@
+{
+  "name": "pooltime",
+  "description": "Slash commands for the pooltime fleet: /pooltime:move moves this session to another machine.",
+  "homepage": "https://github.com/chrisjenx/pooltime",
+  "repository": "https://github.com/chrisjenx/pooltime",
+  "license": "MIT"
+}

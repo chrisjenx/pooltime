@@ -371,17 +371,17 @@ async fn go_home(
     let top = h.home.top.clone();
     let canon = top.canonicalize().unwrap_or_else(|_| top.clone());
     // Not knowing counts as busy.
-    let busy_there = prof.cli.list_without_prs().await.map_or(true, |rows| {
-        rows.iter().any(|r| {
-            r.session_id != sid
-                && r.pid.is_some()
-                && Path::new(&r.cwd)
-                    .canonicalize()
-                    .is_ok_and(|c| c.starts_with(&canon))
-        })
-    });
-    if busy_there {
-        tracing::info!(move_id = %rec.id, "not back to its old checkout: another session runs there");
+    let busy_there = match prof.cli.list_without_prs().await {
+        Ok(rows) => rows
+            .iter()
+            .find(|r| {
+                r.session_id != sid && r.pid.is_some() && in_checkout(Path::new(&r.cwd), &canon)
+            })
+            .map(|r| format!("session {} runs there", r.session_id)),
+        Err(e) => Some(format!("the sessions here could not be listed ({e:#})")),
+    };
+    if let Some(why) = busy_there {
+        tracing::info!(move_id = %rec.id, "not back to its old checkout: {why}");
         return Ok(None);
     }
     let (r, hm, c, s) = (
@@ -452,6 +452,19 @@ async fn go_home(
             Ok(None)
         }
     }
+}
+
+/// Whether the folder `cwd` is in the checkout whose (canonical) top is `top`: inside it, and not
+/// in another checkout nested there (one of its worktrees under `.claude/worktrees/`, say).
+fn in_checkout(cwd: &Path, top: &Path) -> bool {
+    let Ok(cwd) = cwd.canonicalize() else {
+        return false;
+    };
+    cwd.starts_with(top)
+        && !cwd
+            .ancestors()
+            .take_while(|a| *a != top)
+            .any(|a| std::fs::symlink_metadata(a.join(".git")).is_ok())
 }
 
 /// The session's folder in the worktree `wt` (`wt` itself, without a trailing `/`, for the top:
@@ -849,6 +862,10 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         if rec.home.is_some() {
             // Back home: the record of how it left is used up.
             home::forget(&ctx.state_dir, &rec.session_id);
+            drop_incoming(&wt, &rec.id);
+        } else if let (Some(repo), Some(name)) = (wt.ancestors().nth(3), wt.file_name()) {
+            // `<repo>/.claude/worktrees/<name>`: its bundle's refs are no longer needed.
+            drop_incoming(repo, &name.to_string_lossy());
         }
     }
     rec.detail = verify_schedules(ctx, prof, &manifest, &job).await;
@@ -980,13 +997,23 @@ fn size(bytes: u64) -> String {
 
 /// The first message of the moved session, now on `machine`.
 fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> String {
-    let mut s = format!(
-        "[pooltime] This session moved from {} to {}. Your folder is now `{}` (was `{}`).",
-        m.from_machine,
-        machine,
-        new_cwd.display(),
-        m.old_cwd.display()
-    );
+    let mut s = if new_cwd == m.old_cwd {
+        format!(
+            "[pooltime] This session moved from {} to {}. Your folder is `{}`, the same path as on {}.",
+            m.from_machine,
+            machine,
+            new_cwd.display(),
+            m.from_machine
+        )
+    } else {
+        format!(
+            "[pooltime] This session moved from {} to {}. Your folder is now `{}` (was `{}`).",
+            m.from_machine,
+            machine,
+            new_cwd.display(),
+            m.old_cwd.display()
+        )
+    };
     let was = m.code.as_ref().and_then(|c| c.branch.as_deref());
     match rec.ref_name.as_deref() {
         Some(b) if rec.home.is_some() => {
@@ -1162,6 +1189,24 @@ mod tests {
     use super::*;
     use crate::fleet::claude::activity::LiveCron;
 
+    #[test]
+    fn a_session_in_one_of_the_checkouts_worktrees_is_not_in_the_checkout() {
+        let t = tempfile::tempdir().unwrap();
+        let top = t.path().join("app");
+        let wt = top.join(".claude/worktrees/feat-x");
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../../../.git/worktrees/feat-x\n").unwrap();
+        std::fs::create_dir_all(top.join("docs")).unwrap();
+        let canon = top.canonicalize().unwrap();
+        assert!(in_checkout(&top, &canon));
+        assert!(in_checkout(&top.join("docs"), &canon));
+        assert!(!in_checkout(&wt, &canon));
+        assert!(!in_checkout(&wt.join("src"), &canon));
+        assert!(!in_checkout(t.path(), &canon));
+        assert!(!in_checkout(&top.join("gone"), &canon));
+    }
+
     fn manifest() -> Manifest {
         serde_json::from_value(serde_json::json!({
             "version": 1,
@@ -1175,6 +1220,18 @@ mod tests {
                                "createdBySessionId": "8e1b4946-9a00-4707-9744-fc42659b67c7"}],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_note_does_not_name_an_unchanged_path_twice() {
+        let m = manifest();
+        let rec = AgentMove::new("m1", &m.session_id, MoveSide::Target, "laptop");
+        let note = resume_note("mini-1", &m, &rec, Path::new("/Users/me/git/demo"));
+        assert!(
+            note.starts_with("[pooltime] This session moved from laptop to mini-1. Your folder is `/Users/me/git/demo`, the same path as on laptop."),
+            "{note}"
+        );
+        assert!(!note.contains("(was"), "{note}");
     }
 
     #[test]
