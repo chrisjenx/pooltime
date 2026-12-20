@@ -102,6 +102,8 @@ struct Entry {
 pub enum Undecided {
     /// No open request has that id (answered, expired, or the server restarted).
     NotFound,
+    /// Its time ran out (its driver closes it in a moment).
+    Expired,
 }
 
 #[derive(Default)]
@@ -319,11 +321,17 @@ impl Actions {
         Ok(rx)
     }
 
-    /// The owner's answer to the open approval `id`: the row as it was asked about.
-    pub fn decide(&self, id: &str, approve: bool) -> Result<ActionRow, Undecided> {
+    /// The owner's answer to the open approval `id`, at `now_ms` (Unix ms): the row as it was
+    /// asked about. An answer at or after its `expires_at` is refused.
+    pub fn decide(&self, id: &str, approve: bool, now_ms: u64) -> Result<ActionRow, Undecided> {
         let mut rows = self.lock();
         let e = rows.get_mut(id).ok_or(Undecided::NotFound)?;
-        let (Some(tx), Some(_)) = (e.decision.take(), e.row.approval.as_ref()) else {
+        match (&e.decision, &e.row.approval) {
+            (Some(_), Some(a)) if now_ms >= a.expires_at => return Err(Undecided::Expired),
+            (Some(_), Some(_)) => {}
+            _ => return Err(Undecided::NotFound),
+        }
+        let Some(tx) = e.decision.take() else {
             return Err(Undecided::NotFound);
         };
         let row = e.row.clone();
@@ -478,12 +486,15 @@ mod tests {
             a.ask(approval(&id, "laptop", "/a", 1), now).is_err(),
             "one ask at a time"
         );
-        let asked = a.decide(&id, true).unwrap();
+        let asked = a.decide(&id, true, 0).unwrap();
         assert!(asked.approval.is_some());
         assert!(rx.await.unwrap());
         assert!(a.approvals().is_empty());
-        assert_eq!(a.decide(&id, false).unwrap_err(), Undecided::NotFound);
-        assert_eq!(a.decide("a-none", true).unwrap_err(), Undecided::NotFound);
+        assert_eq!(a.decide(&id, false, 0).unwrap_err(), Undecided::NotFound);
+        assert_eq!(
+            a.decide("a-none", true, 0).unwrap_err(),
+            Undecided::NotFound
+        );
         // Withdrawn (expired): the waiter learns nothing more, the list empties.
         let id2 = a
             .start("personal", "laptop", "mini-1", "/c", "/b", now)
@@ -492,7 +503,15 @@ mod tests {
         assert!(a.withdraw(&id2));
         assert!(rx2.await.is_err());
         assert!(a.approvals().is_empty());
-        assert_eq!(a.decide(&id2, true).unwrap_err(), Undecided::NotFound);
+        assert_eq!(a.decide(&id2, true, 0).unwrap_err(), Undecided::NotFound);
+        // Past its expiry: refused, still open until its driver closes it.
+        let late = a
+            .start("personal", "laptop", "mini-1", "/e", "/b", now)
+            .unwrap();
+        let _rx4 = a.ask(approval(&late, "laptop", "/e", 4), now).unwrap();
+        assert_eq!(a.decide(&late, true, 5).unwrap_err(), Undecided::Expired);
+        assert_eq!(a.decide(&late, true, 9).unwrap_err(), Undecided::Expired);
+        assert!(a.decide(&late, true, 4).is_ok(), "before expires_at");
         // Ending the action closes its ask.
         let id3 = a
             .start("personal", "laptop", "mini-1", "/d", "/b", now)

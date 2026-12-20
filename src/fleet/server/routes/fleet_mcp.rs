@@ -914,7 +914,8 @@ async fn run_fetch(
     };
     if let Some(facts) = &approved {
         // What the server holds must be the very file the owner approved.
-        if stored.sha256 != facts.sha256 || stored.size != facts.size {
+        let hash_differs = !facts.sha256.is_empty() && stored.sha256 != facts.sha256;
+        if hash_differs || stored.size != facts.size || file.sha256 != stored.sha256 {
             tracing::info!(action = %row.id, from = %row.target, path = %facts.path, "fleet fetch approval: the upload is not the approved file");
             return fail(
                 &row.target,
@@ -922,6 +923,7 @@ async fn run_fetch(
                     .into(),
             );
         }
+        tracing::info!(action = %row.id, from = %row.target, path = %facts.path, size = stored.size, sha256 = %stored.sha256, "fleet fetch approval: received the approved file");
     }
     let receive = Command::ActionReceive {
         action_id: row.id.clone(),
@@ -970,8 +972,8 @@ async fn ask_owner(
         || !facts.path.starts_with('/')
         || facts.path.chars().any(char::is_control)
         || facts.size > ACTION_FILE_MAX
-        || facts.sha256.len() != 64
-        || !facts.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        || !(facts.sha256.is_empty()
+            || (facts.sha256.len() == 64 && facts.sha256.bytes().all(|b| b.is_ascii_hexdigit())));
     if odd {
         return Err(fail(format!(
             "machine {}: {why} (its agent sent odd facts to ask the owner with)",
@@ -979,6 +981,8 @@ async fn ask_owner(
         )));
     }
     let wait = state.settings.approval_wait;
+    // The request's time runs from now, its creation, whatever the push takes.
+    let until = tokio::time::Instant::now() + wait;
     let now_ms = crate::util::now_ms();
     let reason = plain_text(&facts.reason, 200);
     let approval = FetchApproval {
@@ -986,7 +990,7 @@ async fn ask_owner(
         profile: row.profile.clone(),
         requester: row.requester.clone(),
         session_id: row.session.as_ref().map(|(id, _)| id.clone()),
-        session_name: row.session.as_ref().map(|(_, n)| n.clone()),
+        session_name: row.session.as_ref().map(|(_, n)| plain_text(n, 120)),
         target: row.target.clone(),
         files: vec![ApprovalFile {
             path: facts.path.clone(),
@@ -1028,7 +1032,7 @@ async fn ask_owner(
         "fleet fetch approval: asked the owner"
     );
     crate::fleet::server::push::approval(state, &approval).await;
-    match tokio::time::timeout(wait, answer).await {
+    match tokio::time::timeout_at(until, answer).await {
         Ok(Ok(true)) => Ok(facts),
         Ok(Ok(false)) => Err(fail(format!(
             "the owner denied sending {} from {}",
@@ -2289,7 +2293,7 @@ mod tests {
         let st = state.clone();
         let decide = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            st.actions.decide(&awaiting_id_for(&st), true).unwrap();
+            st.actions.decide(&awaiting_id_for(&st), true, 0).unwrap();
         });
         let r = call_tool(&state, &laptop, "fleet_action_status", json!({"id": id})).await;
         decide.await.unwrap();
@@ -2328,7 +2332,7 @@ mod tests {
         let r = call_tool(&state, &laptop, "fleet_fetch", asked_args()).await;
         let id = awaiting_id(&r);
         let mut over = state.actions.watch(&id).unwrap();
-        state.actions.decide(&id, false).unwrap();
+        state.actions.decide(&id, false, 0).unwrap();
         over.wait_for(|o| *o).await.unwrap();
         let r = call_tool(&state, &laptop, "fleet_action_status", json!({"id": id})).await;
         assert_eq!(r["isError"], true, "{r}");
@@ -2381,7 +2385,7 @@ mod tests {
         let r = call_tool(&state, &laptop, "fleet_fetch", asked_args()).await;
         let id = awaiting_id(&r);
         let mut over = state.actions.watch(&id).unwrap();
-        state.actions.decide(&id, true).unwrap();
+        state.actions.decide(&id, true, 0).unwrap();
         over.wait_for(|o| *o).await.unwrap();
         task.abort();
         let r = call_tool(&state, &laptop, "fleet_action_status", json!({"id": id})).await;

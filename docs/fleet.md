@@ -3270,23 +3270,53 @@ owner instead, once both the machine with the file and the fleet server are new 
   sees which session asks.
 - The owner gets a "File request" push (with `include_names`, the session, the machines and the
   file's name; never the path) and answers on the phone app's card at the top of the sessions list,
-  or in `pooltime view` with ctrl+n (the header says `N file requests need you`). Only a
-  joined view or admin token answers (`POST /fleet/v1/approvals/<id>` with `{"approve": true}`);
-  never a machine token or the server's plugins.
-- Approval is for that one fetch of that exact file, once; nothing is remembered. The machine
-  hashed the file when it asked; before sending it checks that the path still resolves to the same
-  file with the same size, modification time and SHA-256, and the server checks the upload's hash
-  again. A changed file fails `not the file the owner approved`.
+  or in `pooltime view` with ctrl+n (the header says `N file requests need you`; the picker starts
+  on deny). Only a joined view or admin token answers (`POST /fleet/v1/approvals/<id>` with
+  `{"approve": true}`); never a machine token or the server's plugins.
+- **Not from the asking machine.** A session can read files on its own machine, so a view joined
+  on the machine that asks can't answer that machine's requests (403); answer on the phone or on
+  another machine's view. Agents report the names in their machine's `~/.pooltime/fleet/view.toml`
+  for this; an older agent doesn't, so only a view named as the asking machine is refused for it.
+  The [guard rules](secrets.md#guard-rules) also keep Claude sessions from reading `view.toml` and
+  `agent.toml`.
+- Approval is for that one fetch of that exact file, once; nothing is remembered. When it asks, the
+  machine only looks the file up (its resolved path, size and modification time; it doesn't open
+  or hash it, so asking can't block on a slow disk or a macOS privacy prompt, and a look that
+  takes over 20 seconds is refused). Once approved, it opens the same path (no symlinks), checks
+  that size and time are unchanged, and sends it; the server checks the upload's size and
+  SHA-256. A changed file fails `not the file the owner approved` or `changed while it was sent`.
+  What isn't a plain file, or is over 25 MiB, is refused with the usual `not shared:` message and
+  never asked about, so a request reveals nothing about files the owner hasn't seen.
 - `fleet_action_status` with the id waits up to 45 seconds for the answer, then says fetched,
   denied (`the owner denied sending …`), expired (`the owner didn't answer within 30 min`) or still
-  awaiting. Requests expire after 30 minutes and are forgotten when the fleet server restarts.
+  awaiting. A request expires 30 minutes after it was made (an answer after that is refused) and
+  is forgotten when the fleet server restarts.
 - Limits: an open request counts as a running fetch (4 per machine), a machine may ask at most 6
   times an hour, and a second ask for the same file while one is open is refused, naming it.
+- **In a hidden folder of home** (`~/.config`, `~/.local`, `~/.cache`, any `~/.<name>` that isn't
+  a `~/.claude*` profile), only inert files are ever asked about: `.md`, `.markdown`, `.txt`,
+  `.json`, `.jsonl`, `.ndjson`, `.csv` and `.log`. Anything else there (scripts, `.yml`, `.toml`,
+  files without an extension) is refused with `… only those are ever asked about there`. In a
+  `~/.claude*` profile, `.yml`, `.yaml` and `.toml` may be asked about too.
 - **Never asked about, never sent:** credentials. Besides the list above, that is all of
-  `~/.pooltime`, `.claude.json`, a Claude Code folder's `settings.json` and `settings.local.json`,
-  `auth.json`, `hosts.yml`/`hosts.json`, `~/.config/gh`, `gcloud`, `op`, `rclone`,
-  `github-copilot`, keyrings, password stores, browsers' profile folders, keystores (`.jks`,
-  `.keystore`), cookie stores and cloud token files. These are refused with
+  `~/.pooltime` (and wherever `POOLTIME_HOME` points); `.claude.json` and every name starting with
+  it (`.claude.json.backup`, …); a Claude Code folder's `settings.json` and `settings.local.json`;
+  `auth.json`, `hosts.yml`/`hosts.json`, `adbkey`, `firebase-tools.json`,
+  `claude_desktop_config.json`, `oauth_creds.json`, `access-token`, `.yarnrc`/`.yarnrc.yml`,
+  Maven's `settings.xml` and `settings-security.xml`, Gradle's `gradle.properties`, sops' and
+  age's `keys.txt`, `.envrc` and every `*.env`; shell startup files (`.zshrc`, `.bashrc`,
+  `.profile`, `config.fish`, …); anything whose name starts with `bitwarden`, `1password` or
+  `keepassxc`; browsers' and Electron apps' `Local Storage`, `Session Storage`, `IndexedDB` and
+  `Cookies` folders; and these folders of home: `~/.config/gh`, `hub`, `gcloud`, `op`, `rclone`,
+  `github-copilot`, `configstore`, `sops`, `.wrangler`, `netlify`, the browsers', Discord's and
+  Slack's, `~/.android`, `~/.cloudflared`, `~/.gemini`, `~/.supabase`, `~/.wrangler`, `~/.fly`,
+  `~/.netlify`, `~/.vercel`, `~/.terraform.d`, `~/.mozilla`, keyrings, `~/Library/Keychains`,
+  `~/Library/Cookies`, Safari's container and the Application Support folders of the browsers,
+  Claude, Discord and Slack. Backup names count as the original: a trailing `.bak`, `.old`,
+  `.orig`, `.save`, `.prev`, `.swp`, `.tmp`, `~`, `.backup…`, or a `.<digits>`/`-<digits>` timestamp is stripped
+  first, so `.netrc.bak`, `.npmrc.old` and `~/.kube.bak/config` are refused like `.netrc`,
+  `.npmrc` and `~/.kube/config`. Keystores (`.jks`, `.keystore`), cookie stores, password stores
+  and cloud token files are on the list above already. These are refused with
   `… never sent, not even with the owner's approval`, and no request is made.
 - The server logs each request, answer (and which view gave it), expiry and refusal with the paths
   and sizes, never the content.

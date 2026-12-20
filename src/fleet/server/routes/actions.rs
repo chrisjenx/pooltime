@@ -40,12 +40,33 @@ pub(super) async fn decide(
         ));
     }
     let d: Decision = json_body(&body, r#"{"approve": true}"#)?;
-    let row = state.actions.decide(&id, d.approve).map_err(|Undecided::NotFound| {
+    let gone = || {
         ApiError::new(
             StatusCode::NOT_FOUND,
             "no such file request is open (it was answered, it expired, or the fleet server restarted)",
         )
-    })?;
+    };
+    let asked = state.actions.row(&id).ok_or_else(gone)?;
+    // A session can read its own machine's view.toml: a view joined on the asking machine (or
+    // named as it) never answers that machine's requests. The phone always can.
+    let local = state
+        .registry()
+        .report_of(&asked.requester)
+        .is_some_and(|r| r.local_views.contains(&p.name));
+    if local || p.name == asked.requester {
+        tracing::info!(action = %asked.id, to = %asked.requester, by = %p.name, "fleet fetch approval: refused an answer from the asking machine's own view");
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "a view on the machine that asks can't answer its file requests; answer on your phone or another machine's view",
+        ));
+    }
+    let row = state
+        .actions
+        .decide(&id, d.approve, crate::util::now_ms())
+        .map_err(|e| match e {
+            Undecided::NotFound => gone(),
+            Undecided::Expired => ApiError::new(StatusCode::NOT_FOUND, "that file request expired"),
+        })?;
     state.publish_approvals();
     let paths: Vec<&str> = row
         .approval
@@ -313,6 +334,7 @@ mod tests {
                 path: "/Users/me/.claude-x/a.md".into(),
                 size: 3,
             }],
+            expires_at: u64::MAX,
             ..FetchApproval::default()
         };
         let answer = state.actions.ask(ask, Instant::now()).unwrap();
@@ -341,12 +363,73 @@ mod tests {
         assert_eq!(post(&state, &phone, &uri, approve).await, StatusCode::OK);
         assert!(answer.await.unwrap());
         assert!(state.snapshot().approvals.is_empty());
-        let admin = view_token(&state, Role::Admin, "laptop-view");
+        let admin = view_token(&state, Role::Admin, "studio-view");
         assert_eq!(
             post(&state, &admin, &uri, r#"{"approve": false}"#).await,
             StatusCode::NOT_FOUND,
             "answered once"
         );
+    }
+
+    #[tokio::test]
+    async fn the_asking_machines_own_view_cant_answer_and_late_answers_are_refused() {
+        use crate::fleet::proto::{ApprovalFile, FetchApproval, MachineReport};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        state.registry().report(
+            "laptop",
+            MachineReport {
+                local_views: vec!["laptop-view".into()],
+                ..MachineReport::default()
+            },
+            Instant::now(),
+        );
+        let ask = |id: &str, expires_at: u64| FetchApproval {
+            id: id.into(),
+            requester: "laptop".into(),
+            target: "mini-1".into(),
+            files: vec![ApprovalFile {
+                path: "/Users/me/.claude-x/a.md".into(),
+                size: 3,
+            }],
+            expires_at,
+            ..FetchApproval::default()
+        };
+        let id = state
+            .actions
+            .start("personal", "laptop", "mini-1", "/a", "/b", Instant::now())
+            .unwrap();
+        let _rx = state
+            .actions
+            .ask(ask(&id, u64::MAX), Instant::now())
+            .unwrap();
+        let uri = format!("/fleet/v1/approvals/{id}");
+        let approve = r#"{"approve": true}"#;
+        let own = view_token(&state, Role::Admin, "laptop-view");
+        assert_eq!(
+            post(&state, &own, &uri, approve).await,
+            StatusCode::FORBIDDEN
+        );
+        let same_name = view_token(&state, Role::View, "laptop");
+        assert_eq!(
+            post(&state, &same_name, &uri, approve).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(state.actions.approvals().len(), 1, "still open");
+        let phone = view_token(&state, Role::View, "phone");
+        let late = state
+            .actions
+            .start("personal", "laptop", "mini-1", "/c", "/b", Instant::now())
+            .unwrap();
+        let mut other = ask(&late, 1);
+        other.files[0].path = "/Users/me/.claude-x/b.md".into();
+        let _rx2 = state.actions.ask(other, Instant::now()).unwrap();
+        let late_uri = format!("/fleet/v1/approvals/{late}");
+        assert_eq!(
+            post(&state, &phone, &late_uri, approve).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(post(&state, &phone, &uri, approve).await, StatusCode::OK);
     }
 
     #[tokio::test]

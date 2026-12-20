@@ -174,7 +174,7 @@ pub enum Action {
 pub struct ApprovalPick {
     /// The request's (its fetch's) id.
     pub id: String,
-    /// 0 approve, 1 deny.
+    /// 0 approve, 1 deny (the default).
     pub index: usize,
 }
 
@@ -2928,9 +2928,10 @@ impl App {
     fn open_approval_pick(&mut self, now: Instant) {
         match self.snap.approvals.first() {
             Some(a) => {
+                // Deny is the default: a stray Enter never sends a file.
                 self.approval_pick = Some(ApprovalPick {
                     id: a.id.clone(),
-                    index: 0,
+                    index: 1,
                 });
                 self.status = None;
                 self.peek = false;

@@ -4282,17 +4282,19 @@ fn ctrl_n_answers_the_oldest_file_request() {
         shown.contains("file request from fix login on laptop"),
         "{shown}"
     );
-    // Down to deny, Enter sends it.
-    a.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), now);
-    let act = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
-    assert_eq!(
-        act,
-        super::app::Action::AnswerApproval {
-            id: "a0123456789abcdef".into(),
-            approve: false,
-            what: "/Users/me/.claude-work/product-feedback/notes.md".into(),
-        }
-    );
+    // Deny is the default: Enter straight away denies.
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let answer = |approve| super::app::Action::AnswerApproval {
+        id: "a0123456789abcdef".into(),
+        approve,
+        what: "/Users/me/.claude-work/product-feedback/notes.md".into(),
+    };
+    assert_eq!(a.handle_key(enter, now), answer(false));
+    assert!(a.approval_pick.is_none());
+    // Up to approve, Enter sends it.
+    a.handle_key(ctrl_n, now);
+    a.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), now);
+    assert_eq!(a.handle_key(enter, now), answer(true));
     assert!(a.approval_pick.is_none());
     // Answered elsewhere while the picker is open: it closes.
     a.handle_key(ctrl_n, now);

@@ -725,6 +725,11 @@ pub struct MachineReport {
     /// older agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peers_rev: Option<String>,
+    /// The names of the views joined on this machine (its `view.toml`): the server takes no
+    /// answer to this machine's own file requests from them, since its sessions can read that
+    /// file. Empty from older agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_views: Vec<String>,
 }
 
 /// One live session a machine exports as a peer (its socket path never leaves the machine).
@@ -945,7 +950,8 @@ pub struct FetchFacts {
     pub size: u64,
     /// Its modification time, Unix ms.
     pub mtime_ms: u64,
-    /// Hex SHA-256 of its content.
+    /// Hex SHA-256 of its content; empty: a machine doesn't read a file's content before the
+    /// owner approves it (it is checked by its path, size and mtime, and the upload by its hash).
     pub sha256: String,
     /// Why it isn't shared without asking (`it is in a Claude Code folder`, …).
     pub reason: String,
@@ -2628,6 +2634,7 @@ mod tests {
                 custom: Some(3.0),
                 mem_pressure: Some(false),
             },
+            local_views: vec!["mini-1-view".into()],
             sessions: vec![sample_session()],
             resources: Resources {
                 disk_free_bytes: Some(50 << 30),

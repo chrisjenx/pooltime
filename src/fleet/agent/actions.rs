@@ -86,13 +86,26 @@ pub fn served_file(cfg: &AgentConfig, path: &str, home: Option<&Path>) -> Result
 ///
 /// Looked at only with `[actions] fetch` and `fetch_approvals` on. The path must be absolute and
 /// resolve (links followed) to a regular file of at most [`ACTION_FILE_MAX`] bytes, and neither
-/// the path given nor the resolved one may be a credentials path ([`never_approvable`]): those are
-/// refused whatever the owner would say, before anything is looked at. A path that doesn't
-/// resolve is refused as outside the served folders, so a fetch can't tell what exists there.
+/// the path given nor the resolved one may be refused outright ([`never_approvable`], with
+/// pooltime's own data folder): those are never sent whatever the owner would say, and are
+/// refused before anything is looked at. A path that doesn't resolve, isn't a regular file or is
+/// too big gets the same refusal as any path outside the served folders, so asking can't tell what
+/// exists there, nor how big it is. Only the file's metadata is read here, never its content.
 pub fn approvable_file(
     cfg: &AgentConfig,
     path: &str,
     home: Option<&Path>,
+) -> Result<(PathBuf, String), String> {
+    let pooltime_home = crate::config::Paths::resolve().home;
+    approvable_file_in(cfg, path, home, &pooltime_home)
+}
+
+/// [`approvable_file`] with pooltime's data folder (`POOLTIME_HOME`) given.
+pub(crate) fn approvable_file_in(
+    cfg: &AgentConfig,
+    path: &str,
+    home: Option<&Path>,
+    pooltime_home: &Path,
 ) -> Result<(PathBuf, String), String> {
     if !cfg.actions.fetch || !cfg.actions.fetch_approvals {
         return Err(format!(
@@ -111,23 +124,26 @@ pub fn approvable_file(
             "not shared: {path} is a credentials file or in a credentials folder; those are never sent, not even with the owner's approval"
         )
     };
-    if never_approvable(&given, home) {
-        return Err(never());
-    }
+    let not_inert = || {
+        format!(
+            "not shared: {path} is in a hidden folder of home and is not a plain text, Markdown, JSON, CSV or log file; only those are ever asked about there"
+        )
+    };
+    let check = |p: &Path| {
+        if never_approvable(p, home, pooltime_home) {
+            Err(never())
+        } else if !inert_where_hidden(p, home) {
+            Err(not_inert())
+        } else {
+            Ok(())
+        }
+    };
+    check(&given)?;
     let real = given.canonicalize().map_err(|_| not_in_roots(path))?;
-    if never_approvable(&real, home) {
-        return Err(never());
-    }
+    check(&real)?;
     let meta = std::fs::metadata(&real).map_err(|_| not_in_roots(path))?;
-    if !meta.is_file() {
-        return Err(format!("not shared: {path} is not a regular file"));
-    }
-    if meta.len() > ACTION_FILE_MAX {
-        return Err(format!(
-            "too big: {path} is {} MiB; the limit is {} MiB",
-            meta.len().div_ceil(1 << 20),
-            ACTION_FILE_MAX >> 20
-        ));
+    if !meta.is_file() || meta.len() > ACTION_FILE_MAX {
+        return Err(not_in_roots(path));
     }
     let reason = if in_claude_folder(&real, Some(home)) {
         "it is in a Claude Code folder"
@@ -141,56 +157,195 @@ pub fn approvable_file(
 
 /// Folders of home (relative, lowercase) whose files are credentials or tokens: never sent, not
 /// even with the owner's approval.
-const NEVER_APPROVABLE_UNDER: [&str; 22] = [
+const NEVER_APPROVABLE_UNDER: [&str; 39] = [
     ".pooltime",
     ".config/gh",
     ".config/hub",
     ".config/gcloud",
     ".config/op",
     ".config/rclone",
-    ".config/bitwarden cli",
     ".config/github-copilot",
+    ".config/configstore",
+    ".config/sops",
+    ".config/.wrangler",
+    ".config/netlify",
     ".config/google-chrome",
     ".config/chromium",
     ".config/bravesoftware",
     ".config/microsoft-edge",
+    ".config/discord",
+    ".config/slack",
     ".mozilla",
     ".local/share/keyrings",
-    ".1password",
+    ".android",
+    ".cloudflared",
+    ".gemini",
+    ".supabase",
+    ".wrangler",
+    ".fly",
+    ".netlify",
+    ".vercel",
+    ".terraform.d",
     "library/keychains",
     "library/cookies",
     "library/application support/google/chrome",
     "library/application support/bravesoftware",
     "library/application support/microsoft edge",
     "library/application support/firefox",
-    "library/application support/bitwarden",
+    "library/application support/arc",
+    "library/application support/claude",
+    "library/application support/discord",
+    "library/application support/slack",
+    "library/containers/com.apple.safari",
 ];
 
-/// File names (lowercase) that hold credentials in the hidden folders an approval could reach:
-/// Claude Code's account and MCP config, Codex's sign-in, gh's and Copilot's tokens.
-const NEVER_APPROVABLE_NAMES: [&str; 4] = [".claude.json", "auth.json", "hosts.yml", "hosts.json"];
+/// Folder names (lowercase) never sent from, wherever they are: browser and Electron app storage
+/// (session tokens live there).
+const NEVER_APPROVABLE_DIRS: [&str; 4] =
+    ["local storage", "session storage", "indexeddb", "cookies"];
 
-/// Whether `p` must never be sent, whatever the owner approves: a credentials path
-/// ([`files::sensitive`]), a kernel or device file, a folder of home that holds credentials
-/// ([`NEVER_APPROVABLE_UNDER`], all of `~/.pooltime` among them), a credentials file of a tool
-/// ([`NEVER_APPROVABLE_NAMES`]), or a Claude Code folder's `settings.json` or
-/// `settings.local.json` (their `env` and `apiKeyHelper` can hold keys). Case is ignored.
-pub fn never_approvable(p: &Path, home: &Path) -> bool {
-    if files::sensitive(p) || ["/dev", "/proc", "/sys"].iter().any(|s| p.starts_with(s)) {
+/// Starts of folder or file names (lowercase) never sent from: password managers.
+const NEVER_APPROVABLE_PREFIXES: [&str; 4] = ["bitwarden", "1password", ".1password", "keepassxc"];
+
+/// File names (lowercase, backup suffixes taken off: [`without_backup`]) that hold credentials,
+/// or run code at every shell start, wherever they are.
+const NEVER_APPROVABLE_NAMES: [&str; 28] = [
+    ".claude.json",
+    "auth.json",
+    "hosts.yml",
+    "hosts.json",
+    "adbkey",
+    "firebase-tools.json",
+    "claude_desktop_config.json",
+    "oauth_creds.json",
+    "access-token",
+    ".yarnrc",
+    ".yarnrc.yml",
+    "settings-security.xml",
+    ".envrc",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".kshrc",
+    ".cshrc",
+    ".tcshrc",
+    "config.fish",
+    ".inputrc",
+];
+
+/// File names (lowercase, backup suffixes off) that hold credentials in a folder of a given
+/// name: (folder, file).
+const NEVER_APPROVABLE_IN: [(&str, &str); 3] = [
+    (".gradle", "gradle.properties"),
+    (".m2", "settings.xml"),
+    ("sops", "keys.txt"),
+];
+
+/// Backup endings taken off a name before it is checked ([`without_backup`]).
+const BACKUP_SUFFIXES: [&str; 7] = [".bak", ".old", ".orig", ".save", ".prev", ".swp", ".tmp"];
+
+/// `name` (lowercase) without the endings backups and editors add: `~`, `.bak`, `.old`, `.orig`,
+/// `.save`, `.prev`, `.swp`, `.tmp`, everything from `.backup` on, and a trailing `.<digits>` or
+/// `-<digits>` (a timestamp), as often as they repeat (`.netrc.bak.1` is `.netrc`).
+pub(crate) fn without_backup(name: &str) -> String {
+    let mut n = name.to_ascii_lowercase();
+    loop {
+        let before = n.clone();
+        if let Some(i) = n.find(".backup").filter(|i| *i > 0) {
+            n.truncate(i);
+        }
+        while n.len() > 1 && n.ends_with('~') {
+            n.pop();
+        }
+        for s in BACKUP_SUFFIXES {
+            if let Some(x) = n.strip_suffix(s).filter(|x| !x.is_empty()) {
+                n = x.to_owned();
+            }
+        }
+        if let Some(i) = n.rfind(['.', '-']).filter(|i| *i > 0) {
+            let tail = &n[i + 1..];
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                n.truncate(i);
+            }
+        }
+        if n == before {
+            return n;
+        }
+    }
+}
+
+/// Whether `p` must never be sent, whatever the owner approves. Every name in `p` is checked as
+/// it is and with its backup endings off ([`without_backup`]: `.netrc.bak`, `.kube.bak/config`,
+/// `.claude.json.backup.<ts>`). Refused: a credentials path ([`files::sensitive`]); a kernel or
+/// device file; pooltime's data folder (`pooltime_home`, `POOLTIME_HOME`); a folder of home that
+/// holds credentials or tokens ([`NEVER_APPROVABLE_UNDER`], all of `~/.pooltime` among them);
+/// browser and app storage ([`NEVER_APPROVABLE_DIRS`]); a password manager's folder or file
+/// ([`NEVER_APPROVABLE_PREFIXES`]); a tool's credentials file or a shell start-up file
+/// ([`NEVER_APPROVABLE_NAMES`], [`NEVER_APPROVABLE_IN`]); and a Claude Code folder's
+/// `settings.json` or `settings.local.json` (their `env` and `apiKeyHelper` can hold keys). Case
+/// is ignored.
+pub fn never_approvable(p: &Path, home: &Path, pooltime_home: &Path) -> bool {
+    let names: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let plain: Vec<String> = names.iter().map(|n| without_backup(n)).collect();
+    let rebuilt = |names: &[String]| {
+        let mut b = PathBuf::from("/");
+        b.extend(names);
+        b
+    };
+    let normalized = rebuilt(&plain);
+    if files::sensitive(p)
+        || files::sensitive(&normalized)
+        || ["/dev", "/proc", "/sys"].iter().any(|s| p.starts_with(s))
+    {
         return true;
     }
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if NEVER_APPROVABLE_NAMES.contains(&name.as_str()) {
+    let pooltime = [
+        pooltime_home.to_path_buf(),
+        pooltime_home
+            .canonicalize()
+            .unwrap_or_else(|_| pooltime_home.to_path_buf()),
+    ];
+    if pooltime.iter().any(|h| p.starts_with(h)) {
+        return true;
+    }
+    let dirs = &plain[..plain.len().saturating_sub(1)];
+    if names.iter().chain(plain.iter()).any(|n| {
+        NEVER_APPROVABLE_PREFIXES
+            .iter()
+            .any(|pre| n.starts_with(pre))
+    }) || dirs
+        .iter()
+        .any(|d| NEVER_APPROVABLE_DIRS.contains(&d.as_str()))
+    {
+        return true;
+    }
+    let Some(name) = plain.last() else {
+        return false;
+    };
+    if NEVER_APPROVABLE_NAMES.contains(&name.as_str())
+        || NEVER_APPROVABLE_IN
+            .iter()
+            .any(|(dir, file)| name == file && dirs.iter().any(|d| d == dir))
+    {
         return true;
     }
     let settings = name == "settings.json" || name == "settings.local.json";
     if settings && in_claude_folder(p, Some(home)) {
         return true;
     }
-    let lower = |p: &Path| p.to_string_lossy().to_ascii_lowercase();
     let homes = [
         home.to_path_buf(),
         home.canonicalize().unwrap_or_else(|_| home.to_path_buf()),
@@ -199,11 +354,51 @@ pub fn never_approvable(p: &Path, home: &Path) -> bool {
         let Ok(rel) = p.strip_prefix(h) else {
             return false;
         };
-        let rel = lower(rel);
-        NEVER_APPROVABLE_UNDER
-            .iter()
-            .any(|d| rel == *d || rel.starts_with(&format!("{d}/")))
+        // The part in home, its names with backup endings off too (`.gemini.bak/…`).
+        let plain_rel: Vec<String> = rel
+            .components()
+            .map(|c| without_backup(&c.as_os_str().to_string_lossy()))
+            .collect();
+        under_listed(&rel.to_string_lossy()) || under_listed(&plain_rel.join("/"))
     })
+}
+
+/// Whether `rel` (relative to home) is in one of [`NEVER_APPROVABLE_UNDER`].
+fn under_listed(rel: &str) -> bool {
+    let rel = rel.to_ascii_lowercase();
+    NEVER_APPROVABLE_UNDER
+        .iter()
+        .any(|d| rel == *d || rel.starts_with(&format!("{d}/")))
+}
+
+/// Extensions of files a hidden folder of home may be asked about: plain text, Markdown, JSON,
+/// CSV and logs.
+const INERT: [&str; 8] = [
+    "md", "markdown", "txt", "json", "jsonl", "ndjson", "csv", "log",
+];
+
+/// Whether `p` may be asked about for where it is: anywhere outside the hidden folders of home
+/// (and `~/Library`), any file; inside one, only a file whose extension is in [`INERT`], or `.yml`,
+/// `.yaml` or `.toml` inside a `~/.claude*` profile (elsewhere those are tools' config, which
+/// holds tokens). The rest of a hidden folder (keys without an extension, databases, scripts,
+/// config) is never asked about.
+fn inert_where_hidden(p: &Path, home: &Path) -> bool {
+    let Some(top) = files::private_top(p, Some(home)) else {
+        return true;
+    };
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if INERT.contains(&ext.as_str()) {
+        return true;
+    }
+    let profile = top.file_name().is_some_and(|n| {
+        n.to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(".claude")
+    });
+    profile && ["yml", "yaml", "toml"].contains(&ext.as_str())
 }
 
 fn not_in_roots(path: &str) -> String {
@@ -536,19 +731,166 @@ mod tests {
     }
 
     #[test]
-    fn an_asked_file_is_a_plain_file_under_the_limit() {
+    fn an_asked_file_is_a_plain_file_under_the_limit_and_asking_tells_nothing_else() {
         let s = setup();
-        std::fs::create_dir_all(s.home.join(".claude-x/dir")).unwrap();
-        let e = ask(&s, "~/.claude-x/dir").unwrap_err();
-        assert!(e.contains("not a regular file"), "{e}");
-        let big = s.home.join(".claude-x/big.bin");
+        std::fs::create_dir_all(s.home.join(".claude-x/dir.md")).unwrap();
+        let big = s.home.join(".claude-x/big.md");
         std::fs::write(&big, vec![0u8; (ACTION_FILE_MAX + 1) as usize]).unwrap();
-        assert!(ask(&s, &big.to_string_lossy())
-            .unwrap_err()
-            .starts_with("too big:"));
+        // A folder, a file over the limit and a missing file all get one refusal, so asking
+        // can't tell what exists or how big it is.
+        for (f, shown) in [
+            (s.home.join(".claude-x/dir.md"), "~/.claude-x/dir.md"),
+            (big.clone(), "~/.claude-x/big.md"),
+            (s.home.join(".claude-x/none.md"), "~/.claude-x/none.md"),
+        ] {
+            assert!(!f.is_file() || f == big);
+            assert_eq!(ask(&s, shown).unwrap_err(), not_in_roots(shown), "{shown}");
+        }
         assert!(ask(&s, "relative/x")
             .unwrap_err()
             .contains("not an absolute path"));
+    }
+
+    #[test]
+    fn credentials_backups_tokens_and_shell_files_are_never_asked_about() {
+        let s = setup();
+        for f in [
+            "Library/Application Support/Bitwarden CLI/data.json",
+            "Library/Application Support/Bitwarden/data.json",
+            ".config/Bitwarden CLI/data.json",
+            "Documents/bitwarden_export.json",
+            ".claude.json.backup",
+            ".claude.json.bak",
+            ".claude-work/backups/.claude.json.backup.1700000000000",
+            ".claude-work/.claude.json.backup.1700000000000",
+            ".claude-work/settings.json.bak",
+            "git/app/.claude/settings.local.json.old",
+            ".claude/settings.json~",
+            ".android/adbkey",
+            ".android/adbkey.pub",
+            ".gradle/gradle.properties",
+            ".m2/settings.xml",
+            ".m2/settings-security.xml",
+            ".config/configstore/firebase-tools.json",
+            "Library/Application Support/Claude/claude_desktop_config.json",
+            "Library/Application Support/Claude/notes.md",
+            ".config/sops/age/keys.txt",
+            "Library/Application Support/sops/age/keys.txt",
+            ".cloudflared/0123-tunnel.json",
+            ".cloudflared/cert.pem",
+            ".gemini/oauth_creds.json",
+            ".gemini/settings.json",
+            ".supabase/access-token",
+            ".wrangler/config/default.toml",
+            ".config/.wrangler/config/default.toml",
+            ".fly/config.yml",
+            ".yarnrc.yml",
+            "git/app/.yarnrc.yml",
+            "Library/Application Support/discord/Local Storage/leveldb/000003.log",
+            "Library/Application Support/Slack/Local Storage/leveldb/000003.log",
+            "Library/Application Support/Some App/Local Storage/leveldb/000003.log",
+            "Library/Application Support/Some App/IndexedDB/x/data.json",
+            ".config/Some App/Session Storage/000003.log",
+            ".netrc.bak",
+            ".netrc.bak.1",
+            ".npmrc.old",
+            ".git-credentials.bak",
+            ".kube.bak/config",
+            ".aws.old/credentials",
+            ".ssh/id_ed25519.orig",
+            ".zshrc",
+            ".zshrc.bak",
+            ".zshrc~",
+            ".zshenv",
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+            ".config/fish/config.fish",
+            "Documents/prod.env",
+            "Documents/prod.env.bak",
+            "git/app/.env.local",
+            "git/app/.envrc",
+            ".pooltime/view.md",
+        ] {
+            let p = write(&s.home.join(f), "x");
+            let e = ask(&s, &p).unwrap_err();
+            assert!(
+                e.contains("never sent, not even with the owner's approval"),
+                "{f}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_endings_come_off_before_names_are_checked() {
+        for (name, plain) in [
+            (".netrc.bak", ".netrc"),
+            (".netrc.bak.1", ".netrc"),
+            (".npmrc.old", ".npmrc"),
+            (".claude.json.backup", ".claude.json"),
+            (".claude.json.backup.1700000000000", ".claude.json"),
+            ("settings.json~", "settings.json"),
+            ("config.ORIG", "config"),
+            ("id_rsa-20240101", "id_rsa"),
+            (".kube.bak", ".kube"),
+            ("notes.md", "notes.md"),
+            ("report-v2.pdf", "report-v2.pdf"),
+            (".bak", ".bak"),
+            ("~", "~"),
+        ] {
+            assert_eq!(without_backup(name), plain, "{name}");
+        }
+    }
+
+    #[test]
+    fn pooltimes_own_folder_is_never_asked_about_wherever_it_is() {
+        let s = setup();
+        let data = s.home.join("Documents/pooltime-data");
+        let p = write(&data.join("fleet/view.md"), "x");
+        assert!(ask(&s, &p).is_ok(), "only as POOLTIME_HOME");
+        let e = approvable_file_in(&s.cfg, &p, Some(&s.home), &data).unwrap_err();
+        assert!(e.contains("never sent"), "{e}");
+        // Through a link to it, too.
+        std::os::unix::fs::symlink(data.join("fleet/view.md"), s.home.join("Documents/v.md"))
+            .unwrap();
+        let link = s.home.join("Documents/v.md").to_string_lossy().into_owned();
+        let e = approvable_file_in(&s.cfg, &link, Some(&s.home), &data).unwrap_err();
+        assert!(e.contains("never sent"), "{e}");
+    }
+
+    #[test]
+    fn a_hidden_folder_of_home_is_asked_about_only_for_inert_files() {
+        let s = setup();
+        for f in [
+            ".config/tool/state.json",
+            ".config/tool/notes.md",
+            ".local/state/tool/run.log",
+            ".cache/tool/list.csv",
+            ".claude-work/agents/reviewer.md",
+            ".claude-work/hooks.yml",
+            ".claude-work/plugins/x/plugin.toml",
+            "Documents/config.yml",
+            "Documents/tool",
+        ] {
+            let p = write(&s.home.join(f), "x");
+            assert!(ask(&s, &p).is_ok(), "{f}: {:?}", ask(&s, &p));
+        }
+        for f in [
+            ".config/tool/config.yml",
+            ".config/tool/config.yaml",
+            ".config/tool/config.toml",
+            ".config/tool/token",
+            ".config/tool/run.sh",
+            ".local/share/tool/data.db",
+            ".tool/key",
+        ] {
+            let p = write(&s.home.join(f), "x");
+            let e = ask(&s, &p).unwrap_err();
+            assert!(
+                e.contains("only those are ever asked about there"),
+                "{f}: {e}"
+            );
+        }
     }
 
     #[test]

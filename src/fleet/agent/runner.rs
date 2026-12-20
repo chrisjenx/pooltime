@@ -628,6 +628,8 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                report.local_views =
+                    report::local_views(&crate::config::Paths::resolve().fleet_dir());
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {
                     report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);
@@ -2585,12 +2587,19 @@ enum Served {
     Ask(crate::fleet::proto::FetchFacts, String),
 }
 
+/// How long an asked fetch may take to look at the file (its metadata only) before it is refused:
+/// a macOS privacy prompt or a stuck network volume never holds the answer up.
+const ASK_LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Serve `path` for action `action_id` (a session on another machine fetching it): check it with
 /// [`super::actions::served_file`] (or, as `how` says, [`super::actions::approvable_file`]), open
 /// what that resolved without following a link, upload it to
 /// `/fleet/v1/actions/{action_id}/upload`, and answer the upload. A refusal (`not shared:`,
-/// `too big:`, `no such file:`) is the answer's error, and nothing is uploaded; asked, a file the
-/// owner may approve is answered with its facts in `approval`, and nothing is uploaded either.
+/// `too big:`, `no such file:`) is the answer's error, and nothing is uploaded. Asked, a file the
+/// owner may approve is answered with its facts in `approval` (resolved path, size and mtime: its
+/// content isn't read before the owner approves), and nothing is uploaded either. Approved, the
+/// file is sent only while it is still the one approved, checked on the open file before and after
+/// it is sent; the server checks what arrived against the hash the upload declared.
 async fn action_fetch(
     cfg: &AgentConfig,
     link: &Link,
@@ -2602,9 +2611,28 @@ async fn action_fetch(
     if !super::moves::record::valid_id(action_id) {
         bail!("not an action id");
     }
-    let (cfg, path, home) = (cfg.clone(), path.to_owned(), home.map(Path::to_path_buf));
-    let served =
-        tokio::task::spawn_blocking(move || serve_file(&cfg, &path, &how, home.as_deref())).await?;
+    let approved = match &how {
+        Serve::Approved(f) => Some(f.clone()),
+        _ => None,
+    };
+    let asking = how == Serve::Ask;
+    let (cfg, owned, home) = (cfg.clone(), path.to_owned(), home.map(Path::to_path_buf));
+    let folder = home.as_deref().and_then(|h| {
+        super::files::privacy_folder(&super::files::expand_tilde(path, Some(h)), Some(h))
+    });
+    let look = tokio::task::spawn_blocking(move || serve_file(&cfg, &owned, &how, home.as_deref()));
+    let served = if asking {
+        match tokio::time::timeout(ASK_LOOK_WAIT, look).await {
+            Ok(r) => r?,
+            Err(_) => {
+                let why =
+                    super::files::slow_read_error(path, "this machine", folder, ASK_LOOK_WAIT);
+                return Ok(CommandResult::err(format!("not shared: {why}")));
+            }
+        }
+    } else {
+        look.await?
+    };
     let (file, name) = match served {
         Ok(Served::File(file, name)) => (file, name),
         Ok(Served::Ask(facts, refused)) => {
@@ -2614,6 +2642,11 @@ async fn action_fetch(
             })
         }
         Err(refused) => return Ok(CommandResult::err(refused)),
+    };
+    // A second handle on the open file, to check it once it is sent.
+    let after = match &approved {
+        Some(_) => Some(file.try_clone().context("the approved file")?),
+        None => None,
     };
     let start = format!("/fleet/v1/actions/{action_id}/upload");
     let finish = |id: &str| format!("/fleet/v1/actions/{action_id}/upload/{id}/finish");
@@ -2627,6 +2660,16 @@ async fn action_fetch(
         &mut |_, _| {},
     )
     .await?;
+    if let (Some(facts), Some(f)) = (&approved, after) {
+        let still = f
+            .metadata()
+            .is_ok_and(|m| m.len() == facts.size && mtime_ms(&m) == facts.mtime_ms);
+        if !still || up.size != facts.size {
+            return Ok(CommandResult::err(format!(
+                "not shared: {path} changed while it was sent, so it is not the file the owner approved; fetch it again to ask again"
+            )));
+        }
+    }
     Ok(CommandResult {
         ok: true,
         action_file: Some(crate::fleet::proto::ActionFile {
@@ -2639,7 +2682,16 @@ async fn action_fetch(
     })
 }
 
-/// The file `path` for a fetch served `how`, opened ([`action_fetch`]).
+/// A file's modification time, Unix ms (0 when unknown).
+fn mtime_ms(m: &std::fs::Metadata) -> u64 {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The file `path` for a fetch served `how` ([`action_fetch`]): opened, or (asked) its facts.
+/// Asking reads the file's metadata only, never its content.
 fn serve_file(
     cfg: &AgentConfig,
     path: &str,
@@ -2664,65 +2716,39 @@ fn serve_file(
         (_, Err(e)) => return Err(e),
     };
     let (real, reason) = super::actions::approvable_file(cfg, path, home)?;
-    let mut file = open_checked(&real, path, "not shared", ACTION_FILE_MAX, too_big)?;
-    let facts = |file: &mut std::fs::File| -> Result<FetchFacts, String> {
-        let changed = || format!("not shared: {path} changed while it was read; try again");
-        let meta = file.metadata().map_err(|_| changed())?;
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis() as u64);
-        let (size, sha256) = hash_file(file).map_err(|_| changed())?;
-        if size != meta.len() {
-            return Err(changed());
-        }
-        Ok(FetchFacts {
-            path: real.to_string_lossy().into_owned(),
-            size,
-            mtime_ms,
-            sha256,
-            reason: reason.clone(),
-        })
-    };
-    let now = facts(&mut file)?;
     match (how, refused) {
         (Serve::Approved(approved), _) => {
-            let same = now.path == approved.path
-                && now.size == approved.size
-                && now.mtime_ms == approved.mtime_ms
-                && now.sha256 == approved.sha256;
-            if !same {
-                return Err(format!(
+            let not_it = || {
+                format!(
                     "not shared: {path} is not the file the owner approved (it changed or now resolves elsewhere); fetch it again to ask again"
-                ));
+                )
+            };
+            if real.to_string_lossy() != approved.path {
+                return Err(not_it());
             }
-            use std::io::Seek;
-            file.rewind()
-                .map_err(|_| format!("not shared: {path} can't be read again"))?;
+            let file = open_checked(&real, path, "not shared", ACTION_FILE_MAX, too_big)?;
+            let meta = file.metadata().map_err(|_| not_it())?;
+            if meta.len() != approved.size || mtime_ms(&meta) != approved.mtime_ms {
+                return Err(not_it());
+            }
             Ok(Served::File(file, upload_name(path, &real, "file")))
         }
-        (_, Some(refused)) => Ok(Served::Ask(now, refused)),
+        (_, Some(refused)) => {
+            // Metadata only (no open, no read): what a privacy prompt guards is the content.
+            let meta = std::fs::metadata(&real).map_err(|_| refused.clone())?;
+            Ok(Served::Ask(
+                FetchFacts {
+                    path: real.to_string_lossy().into_owned(),
+                    size: meta.len(),
+                    mtime_ms: mtime_ms(&meta),
+                    sha256: String::new(),
+                    reason,
+                },
+                refused,
+            ))
+        }
         (_, None) => Err(format!("not shared: {path}")),
     }
-}
-
-/// The size and SHA-256 (lowercase hex) of what `f` reads from where it is to its end.
-fn hash_file(f: &mut std::fs::File) -> std::io::Result<(u64, String)> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut size = 0u64;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        size += n as u64;
-        h.update(&buf[..n]);
-    }
-    Ok((size, hex::encode(h.finalize())))
 }
 
 /// The file at `real` (what the policy resolved `path` to), opened for an upload: never through
@@ -4364,10 +4390,8 @@ esac
             assert!(r.error.unwrap().starts_with("not shared:"));
             let facts = r.approval.expect("asked");
             assert_eq!(facts.path, file.to_string_lossy());
-            assert_eq!(
-                (facts.size, facts.sha256.as_str()),
-                (data.len() as u64, sha(data).as_str())
-            );
+            // Only looked up when asked: never opened nor hashed before the owner approves.
+            assert_eq!((facts.size, facts.sha256.as_str()), (data.len() as u64, ""));
             assert!(facts.mtime_ms > 0);
             assert_eq!(facts.reason, "it is in a Claude Code folder");
             // A credentials file is refused outright, asked or not.
@@ -4410,20 +4434,24 @@ esac
                 .unwrap()
                 .approval
                 .unwrap();
-            // Changed since: refused, nothing uploaded.
-            let mut stale = asked.clone();
-            stale.sha256 = "00".repeat(32);
-            let r = action_fetch(
-                &h.cfg,
-                &link,
-                "a1",
-                &path,
-                Serve::Approved(stale),
-                Some(&h.home),
-            )
-            .await
-            .unwrap();
-            assert!(r.error.unwrap().contains("not the file the owner approved"));
+            // Changed since (its size or its time): refused, nothing uploaded.
+            let mut bigger = asked.clone();
+            bigger.size += 1;
+            let mut older = asked.clone();
+            older.mtime_ms -= 5_000;
+            for stale in [bigger, older] {
+                let r = action_fetch(
+                    &h.cfg,
+                    &link,
+                    "a1",
+                    &path,
+                    Serve::Approved(stale),
+                    Some(&h.home),
+                )
+                .await
+                .unwrap();
+                assert!(r.error.unwrap().contains("not the file the owner approved"));
+            }
             let mut moved = asked.clone();
             moved.path = h.home.join("other.json").to_string_lossy().into_owned();
             let r = action_fetch(

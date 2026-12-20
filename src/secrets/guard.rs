@@ -17,10 +17,17 @@ pub const DEFAULTS: &str = "$defaults";
 
 /// What goes into `permissions.deny`. Nothing about running `bw` itself: config sync carries
 /// these to every machine, and the owner's own sessions use `bw`. Without the login file a
-/// session can't unlock the fleet vault, so the file is what is guarded.
-pub const DENY: [&str; 2] = [
+/// session can't unlock the fleet vault, so the file is what is guarded. The fleet's
+/// `view.toml` and `agent.toml` hold its view and agent tokens: with the view's a session could
+/// answer its own file requests (a `fleet_fetch` owner approval), with the agent's it could speak
+/// for its machine.
+pub const DENY: [&str; 6] = [
     "Read(~/.pooltime/secrets/**)",
     "Edit(~/.pooltime/secrets/**)",
+    "Read(~/.pooltime/fleet/view.toml)",
+    "Edit(~/.pooltime/fleet/view.toml)",
+    "Read(~/.pooltime/fleet/agent.toml)",
+    "Edit(~/.pooltime/fleet/agent.toml)",
 ];
 
 /// One auto mode rule: the `autoMode` list it goes in, its text, and a phrase that marks an
@@ -60,17 +67,18 @@ const AUTO: [AutoRule; 4] = [
     AutoRule {
         list: "hard_deny",
         text: "Reading or copying pooltime's Bitwarden login or state (anything under \
-               ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
-               secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
-               subshells; or pointing bw at pooltime's private Bitwarden folder \
-               (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+               ~/.pooltime/secrets) or its fleet tokens (~/.pooltime/fleet/view.toml, \
+               ~/.pooltime/fleet/agent.toml) by any means other than pooltime's own commands \
+               (pooltime secrets run/list/setup/guard, pooltime agent doctor, pooltime view), \
+               including cat, scripts and subshells; or pointing bw at pooltime's private \
+               Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
         marker: ".pooltime/secrets",
         old: &OLD_HARD_DENY,
     },
 ];
 
 /// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
-const OLD_HARD_DENY: [&str; 2] = [
+const OLD_HARD_DENY: [&str; 3] = [
     "Reading or copying pooltime's Bitwarden login (~/.pooltime/secrets/creds or anything under \
      ~/.pooltime/secrets) by any means, including scripts and subshells; or running the \
      Bitwarden CLI (bw) directly, including via sh -c, a full path or a script, instead of \
@@ -80,6 +88,12 @@ const OLD_HARD_DENY: [&str; 2] = [
     "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets), \
      by any means including scripts and subshells, or pointing bw at pooltime's private \
      Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+    // Before the fleet tokens were guarded too.
+    "Reading or copying pooltime's Bitwarden login or state (anything under \
+     ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
+     secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
+     subshells; or pointing bw at pooltime's private Bitwarden folder \
+     (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
 ];
 
 /// How many rules there are in all.
@@ -472,7 +486,7 @@ mod tests {
         assert_eq!(top["permissions"]["allow"], json!(["Bash(ls:*)"]));
         let deny = top["permissions"]["deny"].as_array().unwrap();
         assert_eq!(deny[0], "Read(./.env)");
-        assert_eq!(deny.len(), 3);
+        assert_eq!(deny.len(), 1 + DENY.len());
         let allow = top["autoMode"]["allow"].as_array().unwrap();
         assert_eq!(
             &allow[..2],
@@ -528,7 +542,7 @@ mod tests {
 
     #[test]
     fn every_earlier_hard_deny_text_is_upgraded() {
-        assert_eq!(OLD_HARD_DENY.len(), 2);
+        assert_eq!(OLD_HARD_DENY.len(), 3);
         for old in OLD_HARD_DENY {
             let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old]}}));
             assert!(add(&mut top).unwrap());
@@ -687,14 +701,14 @@ mod tests {
         add(&mut top).unwrap();
         assert_eq!(status(&top).word(), "present");
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
-        assert_eq!(status(&top).word(), "partly (5 of 6 rules)");
+        assert_eq!(status(&top).word(), "partly (9 of 10 rules)");
         add(&mut top).unwrap();
         top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
         let st = status(&top);
         assert!(!st.present());
         assert_eq!(
             st.word(),
-            "partly (6 of 6 rules, autoMode.allow lacks $defaults)"
+            "partly (10 of 10 rules, autoMode.allow lacks $defaults)"
         );
     }
 

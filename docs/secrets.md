@@ -179,6 +179,8 @@ is absolute:
 |---|---|
 | `Read(~/.pooltime/secrets/**)` | reading the login and `bw`'s state, with the Read tool and with the file commands Claude Code recognizes in Bash (`cat`, `head`, `tail`, `sed`, redirections) |
 | `Edit(~/.pooltime/secrets/**)` | changing anything there |
+| `Read(~/.pooltime/fleet/view.toml)`, `Edit(…)` | reading or changing the fleet view's token. With it a session could answer its own `fleet_fetch` file requests ("Owner approvals" in [fleet_fetch](fleet.md#fetching-files-from-another-machine-fleet_fetch)) |
+| `Read(~/.pooltime/fleet/agent.toml)`, `Edit(…)` | reading or changing the fleet agent's token, which speaks for the whole machine |
 
 **Auto mode rules** (`autoMode`). The classifier reads these as prose and judges each command
 against them:
@@ -192,8 +194,9 @@ against them:
   `echo $VAR`, `base64`, `xxd`, `curl` or `nc` to a host the task doesn't need, writing to a
   file) to get around the masking.
 - `hard_deny`: reading or copying the login or `bw`'s state (anything under
-  `~/.pooltime/secrets`) by any means other than pooltime's own commands (`pooltime secrets
-  run`, `list`, `setup` and `guard`, and `pooltime agent doctor`), `cat`, scripts and subshells
+  `~/.pooltime/secrets`) or the fleet tokens (`~/.pooltime/fleet/view.toml` and `agent.toml`)
+  by any means other than pooltime's own commands (`pooltime secrets run`, `list`, `setup` and
+  `guard`, `pooltime agent doctor` and `pooltime view`), `cat`, scripts and subshells
   included, or pointing `bw` at pooltime's private Bitwarden folder
   (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`). The exception matters: nothing, not the
   `allow` rule or what you say, overrides a `hard_deny`, so without it the classifier could

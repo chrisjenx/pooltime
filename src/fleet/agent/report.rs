@@ -57,6 +57,7 @@ pub fn build(
         moves: Vec::new(),
         peers: Vec::new(),
         peers_rev: None,
+        local_views: Vec::new(),
     }
 }
 
@@ -187,6 +188,22 @@ pub fn add_peers(
     report.peers_rev = p.rev;
 }
 
+/// The names of the views joined in `fleet_dir` (its `view.toml`, when there is one), for
+/// [`MachineReport::local_views`]. Only the name is read; nothing is logged.
+pub fn local_views(fleet_dir: &std::path::Path) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        name: String,
+    }
+    std::fs::read_to_string(fleet_dir.join("view.toml"))
+        .ok()
+        .and_then(|t| toml::from_str::<Named>(&t).ok())
+        .map(|n| n.name)
+        .filter(|n| !n.trim().is_empty())
+        .into_iter()
+        .collect()
+}
+
 /// Whether `a` and `b` differ only in the parts of a report that do not on their own make it
 /// due: the load, and resources except the cleanup log and which worktrees exist.
 fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
@@ -214,6 +231,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         moves,
         peers,
         peers_rev,
+        local_views,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -235,6 +253,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *moves == b.moves
         && *peers == b.peers
         && *peers_rev == b.peers_rev
+        && *local_views == b.local_views
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 
@@ -419,6 +438,18 @@ mod tests {
         }
         assert_eq!(r.capabilities, want);
         assert_eq!(r.protocol, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn local_views_are_the_view_toml_name_only() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(local_views(d.path()).is_empty());
+        std::fs::write(
+            d.path().join("view.toml"),
+            "server = \"https://fleet.example\"\ntoken = \"t\"\nname = \"laptop-view\"\ncert = \"c\"\n",
+        )
+        .unwrap();
+        assert_eq!(local_views(d.path()), ["laptop-view"]);
     }
 
     #[test]
