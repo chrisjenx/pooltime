@@ -803,11 +803,22 @@ impl Engine {
     /// Keep `rules/pooltime-fleet.md` current on the seed, when `rules` syncs and the folder is
     /// there ([`super::share::keep_fleet_rule`]); the others get it through sync.
     fn keep_fleet_rule(&mut self, problems: &mut Vec<String>) {
-        if !self.ctx.cfg.seed || !self.ctx.cfg.dirs.iter().any(|d| d == "rules") {
+        // Only after a pass reached the server, so the agreed files show whether the rule was
+        // deleted before: a rebuilt or new seed doesn't bring back a rule the user removed.
+        if !self.ctx.cfg.seed
+            || !self.state.seeded
+            || !self.ctx.cfg.dirs.iter().any(|d| d == "rules")
+        {
             return;
         }
         let rules = self.ctx.config_dir.join("rules");
         if !rules.is_dir() {
+            return;
+        }
+        let key = format!("config/rules/{}", super::share::FLEET_RULE);
+        if self.state.fleet_rule.is_none() && self.state.files.get(&key).is_some_and(|a| a.deleted)
+        {
+            self.state.fleet_rule = Some(String::new());
             return;
         }
         match super::share::keep_fleet_rule(&rules, self.state.fleet_rule.as_deref()) {

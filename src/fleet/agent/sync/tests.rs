@@ -999,6 +999,8 @@ fn a_missing_or_unreadable_folder_never_reads_as_deleted() {
         key: "git__h__acme__app".into(),
     }]);
     pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
+    pass(&f, &mut a);
     let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
     // The memory folder moved away, the rules folder unreadable: nothing is deleted.
     std::fs::rename(&mem, lap.join("moved")).unwrap();
@@ -1068,6 +1070,8 @@ fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     write(&c0.join("rules/b.md"), "b");
     write(&c0.join("rules/c.md"), "c");
     let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
     pass(&f, &mut a);
     let live = |f: &Fx| {
         f.store
@@ -1472,6 +1476,8 @@ fn a_wiped_and_recreated_config_dir_gets_its_files_back() {
     write(&c0.join("rules/b.md"), "b");
     write(&settings(&f, 0), r#"{"theme":"dark"}"#);
     let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
     pass(&f, &mut a);
     let live = |f: &Fx| {
         f.store
@@ -2125,8 +2131,11 @@ fn the_fleet_rule_reaches_every_machine_and_a_deletion_holds() {
     let rules = f.homes[0].join(".claude-personal/rules");
     write(&rules.join("mine.md"), "mine");
     let mut a = engine(&f, 0, true);
+    // Written once a pass has reached the server (it then knows whether it was deleted before).
     pass(&f, &mut a);
     let rule = rules.join(super::super::share::FLEET_RULE);
+    assert!(!rule.exists());
+    pass(&f, &mut a);
     assert_eq!(read(&rule), super::super::share::FLEET_RULE_TEXT);
     let mut b = engine(&f, 1, false);
     pass(&f, &mut b);
@@ -2148,6 +2157,26 @@ fn the_fleet_rule_reaches_every_machine_and_a_deletion_holds() {
         pass(&f, &mut b);
     }
     assert!(!rule.exists() && !theirs.exists());
+    // A new seed with no state of its own (the old one rebuilt, or the role moved) still
+    // doesn't bring it back.
+    let state = f.homes[1].join(".pooltime/fleet/sync-state-claude-personal.json");
+    let _ = std::fs::remove_file(&state);
+    let mut c = engine(&f, 1, true);
+    for _ in 0..2 {
+        pass(&f, &mut c);
+    }
+    assert!(!theirs.exists());
+}
+
+#[test]
+fn a_non_seed_never_writes_the_fleet_rule() {
+    let f = fx();
+    let rules = f.homes[1].join(".claude-personal/rules");
+    write(&rules.join("mine.md"), "mine");
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    pass(&f, &mut b);
+    assert!(!rules.join(super::super::share::FLEET_RULE).exists());
 }
 
 #[test]

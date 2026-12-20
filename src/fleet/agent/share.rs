@@ -33,31 +33,33 @@ outside the repository. Never write an absolute path containing a home directory
 pub(super) const FLEET_RULE: &str = "pooltime-fleet.md";
 pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet machines
 
-This session may run on any machine of the user's pooltime fleet (their laptop or a shared
-machine such as a Mac mini), and can be moved between them. Treat every machine, and every
-checkout on it, as temporary: assume nobody is at it, and that the user can't set things up on
-it for you.
+This session may run on any machine of the user's pooltime fleet (their own laptop, or a shared
+machine such as a Mac mini), and can be moved between them. Unless you know this is the user's own
+machine, treat it, and every checkout on it, as temporary: assume nobody is at it, and that the
+user can't set things up on it for you.
 
-**What outlives this session.** The fleet removes merged and idle worktrees, and a machine can be
-wiped or replaced. Files left only in a worktree, in `/tmp` or loose in the home folder (notes,
-downloads, scratch scripts, generated keys) may be gone next time. To keep something:
+**What outlives this session.** The fleet removes merged and idle worktrees, and a shared machine
+can be wiped or replaced. Files left only in a worktree, in `/tmp` or loose in the home folder
+(notes, downloads, scratch scripts, generated keys) may be gone next time. To keep something:
 - code and docs: commit and push them;
-- what a later session should know: project memory (it syncs to every machine);
+- what a later session should know: project memory (config sync carries it to the other machines);
 - keys, tokens and small secret files: the user's Bitwarden, through `pooltime secrets` (below).
 
-**Keys and secrets.** Machines hold none of the user's personal keys: no SSH keys in `~/.ssh`, no
-Keychain logins, no `.env` files from another machine. Get them from `pooltime secrets`:
+**Keys and secrets.** Don't expect the user's personal keys on a shared machine (SSH keys,
+Keychain logins, `.env` files), and never copy them over from another machine. Get them from
+`pooltime secrets`:
 - `pooltime secrets list` names the collections; `pooltime secrets list <collection>` the keys.
 - `pooltime secrets run <collection> [--only NAME,...] -- <command>` runs the command with those
-  keys in its environment, their values masked in its output. An SSH key comes the same way: keep
-  the private key as a key in the collection and load it inside the command (a script that starts
-  its own `ssh-agent` and runs `ssh-add - <<<\"$DEPLOY_SSH_KEY\"`).
-- A key that isn't there: give the user the `pooltime secrets add <collection> ...` command to run
-  on their own machine. Don't ask them to install keys, agents or logins on this machine, and
-  never copy keys from another machine.
+  keys in its environment, their values masked in its output. An SSH key held there is used the
+  same way, inside the command, with an agent that ends with it:
+  `ssh-agent bash -c 'ssh-add - <<<\"$DEPLOY_SSH_KEY\" && ./deploy.sh'`.
+- A key that isn't there: ask the user to add it to that collection from their own machine
+  (`pooltime secrets add`, or Bitwarden itself). Don't ask them to install keys, agents or logins
+  on a shared machine.
 
-**Sign-ins.** Tools the user signed in to on their laptop (`gh`, and others they chose) reach this
-machine through the environment; don't start a login here. Git over HTTPS works with gh's token:
+**Sign-ins.** Tools the user signed in to on their laptop (`gh`, and others they chose) can reach
+the other machines through the environment; don't start a login on a shared machine. Git over HTTPS
+works with gh's token:
 `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch`.
 
 **Other machines.** `pooltime ssh <machine> -- <command>` runs a command on another fleet machine,
@@ -67,6 +69,9 @@ and never for secrets. To carry on elsewhere, move the session (the `pooltime:mo
 **Before you report being blocked by this machine** (a missing key, tool or sign-in), check what
 pooltime already gives you (`pooltime secrets list`, `pooltime agent doctor`) and offer that route.
 ";
+
+/// In a shared folder: the sha256 of the fleet rule as last written (`""`: the user's own).
+const FLEET_RULE_MARKER: &str = ".pooltime-fleet-rule";
 
 /// sha256 of earlier [`FLEET_RULE_TEXT`]s: a copy still holding one is pooltime's to update.
 /// Add the old text's hash here whenever the text changes.
@@ -365,16 +370,25 @@ impl Sharer {
         Ok(())
     }
 
-    /// Keep the fleet rule current ([`keep_fleet_rule`]), once the rules folder is there.
+    /// Keep the fleet rule current ([`keep_fleet_rule`]), once the rules folder is there. What
+    /// was written last is kept in the share, not per machine: the rules folder is shared, so a
+    /// machine that joins (or is rebuilt) after the rule was deleted doesn't bring it back.
     fn keep_fleet_rule(&mut self) -> Result<()> {
-        let mark = "rules/pooltime-fleet";
         let rules = self.config_dir.join("rules");
         if !rules.is_dir() {
             return Ok(());
         }
-        let last = self.state.get(mark).map(String::as_str);
-        if let Some(v) = keep_fleet_rule(&rules, last)? {
-            self.state.insert(mark.to_owned(), v);
+        let marker = self.cfg.dir.join(FLEET_RULE_MARKER);
+        let last = match std::fs::read_to_string(&marker) {
+            Ok(s) => Some(s.trim().to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", marker.display())),
+        };
+        let next = keep_fleet_rule(&rules, last.as_deref())?;
+        if next != last {
+            if let Some(v) = next {
+                atomic_write(&marker, v.as_bytes(), 0o644)?;
+            }
         }
         Ok(())
     }
@@ -1519,6 +1533,30 @@ machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
         let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
         keep_fleet_rule(rules, last.as_deref()).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn in_a_shared_folder_a_deleted_fleet_rule_stays_deleted_for_new_machines() {
+        let f = fx();
+        for h in &f.homes {
+            write(&h.join(".claude/rules/mine.md"), "mine");
+        }
+        let mut a = sharer(&f, 0, true);
+        a.tick(&[]);
+        let rule = f.share.join("config/rules").join(FLEET_RULE);
+        assert_eq!(std::fs::read_to_string(&rule).unwrap(), FLEET_RULE_TEXT);
+        let mut b = sharer(&f, 1, false);
+        b.tick(&[]);
+        assert!(f.homes[1].join(".claude/rules").join(FLEET_RULE).exists());
+        std::fs::remove_file(&rule).unwrap();
+        a.tick(&[]);
+        b.tick(&[]);
+        // A machine with no state of its own (rebuilt) joins: still gone.
+        let _ = std::fs::remove_dir_all(f.homes[1].join(".pooltime"));
+        let mut c = sharer(&f, 1, false);
+        c.tick(&[]);
+        a.tick(&[]);
+        assert!(!rule.exists());
     }
 
     #[test]
