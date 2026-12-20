@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.32.1](https://github.com/chrisjenx/pooltime/compare/v1.32.0...v1.32.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **fleet:** fleet update stops waiting when the server's self-update failed ([#207](https://github.com/chrisjenx/pooltime/issues/207)) ([938e4e4](https://github.com/chrisjenx/pooltime/commit/938e4e48cce052476e1557fee6eda242f1418f04))
+
 ## [1.32.0](https://github.com/chrisjenx/pooltime/compare/v1.31.0...v1.32.0) (2026-12-20)
 
 
