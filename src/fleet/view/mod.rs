@@ -338,6 +338,9 @@ fn ui_loop(
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
     let mut places = coalesce::Coalescer::default();
+    // The dismiss in flight, finished when its sender drops: a `u` right after waits for it, so
+    // the restore never reaches the server first (and gets a 409).
+    let mut dismissing: Option<(i64, tokio::sync::oneshot::Receiver<()>)> = None;
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
@@ -641,14 +644,22 @@ fn ui_loop(
             }
             Action::AssistantDismiss(id) => {
                 let c = client.clone();
+                let (done, wait) = tokio::sync::oneshot::channel::<()>();
+                dismissing = Some((id, wait));
                 spawn_assistant(&rt, &tx, "dismiss", move || async move {
-                    c.assistant_dismiss(id).await?;
+                    let sent = c.assistant_dismiss(id).await;
+                    drop(done);
+                    sent?;
                     Ok("dismissed · u to bring it back".to_owned())
                 });
             }
             Action::AssistantBringBack(id) => {
                 let c = client.clone();
+                let wait = dismissing.take().filter(|(d, _)| *d == id).map(|(_, w)| w);
                 spawn_assistant(&rt, &tx, "bring it back", move || async move {
+                    if let Some(w) = wait {
+                        let _ = w.await;
+                    }
                     c.assistant_restore(id).await?;
                     Ok("brought back".to_owned())
                 });

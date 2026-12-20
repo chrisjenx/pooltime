@@ -190,6 +190,16 @@ pub struct Figures {
     pub safe_always_ask: u32,
 }
 
+/// What [`AssistantStore::reopen_dismissed`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reopen {
+    Done,
+    /// Open, missing, or resolved some other way than dismissed.
+    NotDismissed,
+    /// Another item of its session is open, or newer.
+    Replaced,
+}
+
 /// The assistant's tables in `fleet.db`, behind one connection. Cheap to clone.
 #[derive(Clone)]
 pub struct AssistantStore {
@@ -590,20 +600,33 @@ impl AssistantStore {
         self.resolve_where(&conn, id, r, at, " AND resolution IS NULL")
     }
 
-    /// Open item `id` again when the owner dismissed it; returns whether it changed (an item
-    /// resolved any other way, or open, is left alone).
-    pub fn reopen_dismissed(&self, id: i64, at: u64) -> anyhow::Result<bool> {
+    /// Open item `id` again when the owner dismissed it, and nothing took its place: no other
+    /// item of its session is open, and none is newer (so a session never has two rows). An
+    /// item resolved any other way, or open, is left alone.
+    pub fn reopen_dismissed(&self, id: i64, at: u64) -> anyhow::Result<Reopen> {
         let conn = self.conn();
         let Some(item) = get_item(&conn, id)? else {
-            return Ok(false);
+            return Ok(Reopen::NotDismissed);
         };
+        if item.resolution != Some(Resolution::Dismissed) {
+            return Ok(Reopen::NotDismissed);
+        }
+        let replaced: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM assistant_items \
+             WHERE session_id = ?1 AND id != ?2 AND (id > ?2 OR resolution IS NULL))",
+            params![item.session_id, id],
+            |r| r.get(0),
+        )?;
+        if replaced {
+            return Ok(Reopen::Replaced);
+        }
         let changed = conn.execute(
             "UPDATE assistant_items SET resolution = NULL, resolved_at = NULL \
              WHERE id = ?1 AND resolution = ?2",
             params![id, enc(&Resolution::Dismissed)?],
         )?;
         if changed == 0 {
-            return Ok(false);
+            return Ok(Reopen::NotDismissed);
         }
         self.append_decision(
             at,
@@ -614,7 +637,7 @@ impl AssistantStore {
                 token(&item.project),
             ),
         );
-        Ok(true)
+        Ok(Reopen::Done)
     }
 
     fn resolve_where(

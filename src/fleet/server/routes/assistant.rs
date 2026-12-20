@@ -33,7 +33,8 @@ use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::run::{figures_since, own_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
-    ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Resolution, Scope, Setting,
+    ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Reopen, Resolution, Scope,
+    Setting,
 };
 use crate::fleet::server::assistant::{Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -1057,17 +1058,26 @@ async fn restore(
     let entry = owner_entry(&item, "restored", "You brought this back".into(), now);
     let reopened = db(&a, move |st| {
         let done = st.reopen_dismissed(id, now)?;
-        if done {
+        if done == Reopen::Done {
             st.log(&entry)?;
         }
         Ok(done)
     })
     .await?;
-    if !reopened {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "only a dismissed item can be brought back",
-        ));
+    match reopened {
+        Reopen::Done => {}
+        Reopen::NotDismissed => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "only a dismissed item can be brought back",
+            ))
+        }
+        Reopen::Replaced => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "the session has a newer item: that one stands",
+            ))
+        }
     }
     tracing::info!(item = id, "assistant: owner brought an item back");
     changed(&state, &a);
@@ -3191,6 +3201,33 @@ mod tests {
         assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
         let (status, _) = post("/fleet/v1/assistant/items/999/restore".into()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        // A newer item for the session took its place: never two rows for one session.
+        let old = insert(&state, &item("default", "s2", ItemKind::Held, None, true));
+        post(format!("/fleet/v1/assistant/items/{old}/dismiss")).await;
+        let newer = insert(&state, &item("default", "s2", ItemKind::Held, None, true));
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{old}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(stored(&state, old).resolution, Some(Resolution::Dismissed));
+        // Even once the newer one is resolved.
+        a(&state)
+            .store()
+            .resolve(newer, Resolution::Answered, now_ms())
+            .unwrap();
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{old}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // An older item of the session still open: refused too.
+        let open = insert(&state, &item("default", "s3", ItemKind::Held, None, true));
+        let later = insert(&state, &item("default", "s3", ItemKind::Held, None, true));
+        post(format!("/fleet/v1/assistant/items/{later}/dismiss")).await;
+        let (status, _) = post(format!("/fleet/v1/assistant/items/{later}/restore")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&state, open).resolution, None);
+        // Another session's newer items don't count.
+        let mine = insert(&state, &item("default", "s4", ItemKind::Held, None, true));
+        post(format!("/fleet/v1/assistant/items/{mine}/dismiss")).await;
+        insert(&state, &item("default", "s5", ItemKind::Held, None, true));
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{mine}/restore")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
     }
 
     #[tokio::test]
