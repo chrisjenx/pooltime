@@ -4,6 +4,7 @@
 //! only: never device tokens, access tokens or the service account.
 
 pub mod fcm;
+pub mod gate;
 pub mod presence;
 pub mod remind;
 pub mod watch;
@@ -11,7 +12,7 @@ pub mod watch;
 #[cfg(test)]
 pub(crate) mod fake;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use self::fcm::{Fcm, Outcome};
+use self::gate::Held;
 use self::remind::{Reminders, Wait};
 use self::watch::{Detector, Limiter, Transition};
 use super::assistant::claims::Fate;
@@ -57,10 +59,12 @@ pub struct Push {
     sender: Option<tokio::sync::Mutex<Sender>>,
 }
 
-/// The rate limiter and dispatcher all pushes go through.
+/// The rate limiter and dispatcher all pushes go through, and the pushes held while the owner
+/// is at a view.
 struct Sender {
     limiter: Limiter,
     dispatcher: Dispatcher,
+    held: Held,
 }
 
 impl Push {
@@ -74,6 +78,7 @@ impl Push {
                     Some(tokio::sync::Mutex::new(Sender {
                         limiter: Limiter::new(cfg.min_interval),
                         dispatcher: Dispatcher::new(Arc::new(f)),
+                        held: Held::default(),
                     }))
                 }
                 Err(e) => {
@@ -256,6 +261,8 @@ pub struct Notice {
     pub event: String,
     pub category: Category,
     pub session: Option<String>,
+    /// No sound: a later push of one catch-up batch (only the first of it sounds).
+    pub silent: bool,
 }
 
 /// How many distinct Claude Code profiles the snapshot's sessions span (sessions from old agents,
@@ -303,6 +310,7 @@ impl Notice {
             event: t.event.as_str().into(),
             category: Category::of(t.event),
             session: Some(t.session_id.clone()),
+            silent: false,
         }
     }
 
@@ -313,6 +321,7 @@ impl Notice {
             event: "test".into(),
             category: Category::System,
             session: None,
+            silent: false,
         }
     }
 
@@ -330,13 +339,18 @@ impl Notice {
         let mut android =
             json!({ "priority": priority, "notification": { "channel_id": channel } });
         let mut aps = json!({});
-        if legacy || c.sound() {
+        if (legacy || c.sound()) && !self.silent {
             aps["sound"] = json!("default");
         }
         if !legacy {
             data["group"] = json!(c.key());
             aps["thread-id"] = json!(c.key());
-            aps["interruption-level"] = json!(c.apns_level());
+            let level = if self.silent {
+                "passive"
+            } else {
+                c.apns_level()
+            };
+            aps["interruption-level"] = json!(level);
         }
         let mut apns = json!({ "payload": { "aps": aps } });
         if let Some(id) = &self.session {
@@ -733,36 +747,98 @@ pub fn spawn(state: &Arc<FleetState>) {
                     }
                     None => stash.clear(),
                 }
-                if !transitions.is_empty() {
+                // The presence gate: while the owner is at a view nothing goes, and what still
+                // matters goes once they have been away `idle_after`.
+                let active = state.presence.active(now, cfg.idle_after);
+                {
                     let mut sender = sender.lock().await;
                     let Sender {
                         limiter,
                         dispatcher,
+                        held,
                     } = &mut *sender;
-                    let tally = deliver(
-                        &state.auth,
-                        &cfg,
-                        &transitions,
-                        profile_count(&snap),
-                        limiter,
-                        dispatcher,
-                    )
-                    .await;
-                    tracing::info!(
-                        transitions = transitions.len(),
-                        sent = tally.sent,
-                        dropped = tally.dropped,
-                        failed = tally.failed,
-                        skipped = tally.skipped,
-                        "fleet push"
-                    );
+                    if active {
+                        transitions.retain(|t| {
+                            held.hold(t.clone(), now).is_some() // full: it goes now
+                        });
+                    }
+                    if !transitions.is_empty() {
+                        let tally = deliver(
+                            &state.auth,
+                            &cfg,
+                            &transitions,
+                            profile_count(&snap),
+                            limiter,
+                            dispatcher,
+                        )
+                        .await;
+                        tracing::info!(
+                            transitions = transitions.len(),
+                            sent = tally.sent,
+                            dropped = tally.dropped,
+                            failed = tally.failed,
+                            skipped = tally.skipped,
+                            "fleet push"
+                        );
+                    }
+                    if !active && !held.is_empty() {
+                        let waiting: HashSet<&str> = detector
+                            .waits()
+                            .iter()
+                            .map(|(w, _)| w.session_id.as_str())
+                            .collect();
+                        let seen = |at| state.presence.input_after(at);
+                        let due = held.release(
+                            |id| waiting.contains(id),
+                            |id| finished_now(&snap, id),
+                            seen,
+                        );
+                        let moves = held.release_moves(seen);
+                        let mut tally = catch_up(
+                            &state.auth,
+                            &cfg,
+                            &due,
+                            CatchUp {
+                                held,
+                                reminders: &mut reminders,
+                                limiter,
+                                dispatcher,
+                            },
+                            profile_count(&snap),
+                            now,
+                        )
+                        .await;
+                        for n in &moves {
+                            let t = send_move(&state.auth, n, limiter, dispatcher).await;
+                            tally.sent += t.sent;
+                            tally.dropped += t.dropped;
+                            tally.failed += t.failed;
+                            tally.skipped += t.skipped;
+                        }
+                        if !due.is_empty() || !moves.is_empty() {
+                            tracing::info!(
+                                held = due.len() + moves.len(),
+                                sent = tally.sent,
+                                dropped = tally.dropped,
+                                failed = tally.failed,
+                                skipped = tally.skipped,
+                                "fleet push: caught up after the owner left"
+                            );
+                        }
+                    }
                 }
                 // Reminders follow `needs_input`: without it there is nothing to remind of.
-                // None for a session the assistant is handling (its owner was not told yet).
-                let waits = unclaimed_waits(
-                    detector.waits(),
-                    |id| claims(&state, id, None) || stash.contains_key(id),
-                    &mut claimed_until,
+                // None for a session the assistant is handling (its owner was not told yet),
+                // nor while the owner is at a view.
+                let waits = quiet_reminders(
+                    active,
+                    unclaimed_waits(
+                        detector.waits(),
+                        |id| claims(&state, id, None) || stash.contains_key(id),
+                        &mut claimed_until,
+                        now,
+                    ),
+                    &mut reminders,
                     now,
                 );
                 if cfg.events.contains(&PushEvent::NeedsInput) && !waits.is_empty() {
@@ -770,6 +846,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                     let Sender {
                         limiter,
                         dispatcher,
+                        ..
                     } = &mut *sender;
                     let tally = remind(
                         &state.auth,
@@ -835,7 +912,15 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
     let Sender {
         limiter,
         dispatcher,
+        held,
     } = &mut *sender;
+    // The owner is at a view: it goes once they have left, if the session still waits.
+    let Some(transition) = (match state.owner_active() {
+        true => held.hold(transition, Instant::now()),
+        false => Some(transition),
+    }) else {
+        return;
+    };
     let tally = deliver(
         &state.auth,
         cfg,
@@ -881,6 +966,7 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
             event: "moved".into(),
             category: Category::Finished,
             session: Some(rec.session_id.clone()),
+            silent: false,
         };
     }
     if let (true, false, Some(e)) = (rec.committed(), rec.target_done, rec.error.as_deref()) {
@@ -901,6 +987,7 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
             event: "move_stuck".into(),
             category: Category::System,
             session: Some(rec.session_id.clone()),
+            silent: false,
         };
     }
     Notice {
@@ -909,6 +996,7 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
         event: "move_failed".into(),
         category: Category::System,
         session: Some(rec.session_id.clone()),
+        silent: false,
     }
 }
 
@@ -921,26 +1009,20 @@ pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
         return;
     };
     let notice = move_notice(rec, state.push.cfg.include_names);
-    let devices = match state.auth.push_tokens(None) {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(error = %e, "cannot read push tokens");
-            return;
-        }
-    };
     let mut sender = sender.lock().await;
-    let mut tally = Tally::default();
-    for device in devices.iter().filter(|d| d.wants(notice.category)) {
-        if sender.dispatcher.backing_off() {
-            tally.skipped += 1;
-            continue;
-        }
-        let o = sender.dispatcher.send(&state.auth, &notice, device).await;
-        if o == Outcome::Unregistered {
-            sender.limiter.forget(&device.token);
-        }
-        count(&mut tally, &o);
-    }
+    let Sender {
+        limiter,
+        dispatcher,
+        held,
+    } = &mut *sender;
+    // The owner is at a view: it goes once they have left ("Moved to" only if not seen there).
+    let Some(notice) = (match state.owner_active() {
+        true => held.hold_move(notice, Instant::now()),
+        false => Some(notice),
+    }) else {
+        return;
+    };
+    let tally = send_move(&state.auth, &notice, limiter, dispatcher).await;
     tracing::info!(
         sent = tally.sent,
         dropped = tally.dropped,
@@ -948,6 +1030,135 @@ pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
         skipped = tally.skipped,
         "fleet push: move"
     );
+}
+
+/// A move push to every device that wants it: through the sender's backoff, not its limits.
+async fn send_move(
+    auth: &FleetAuth,
+    notice: &Notice,
+    limiter: &mut Limiter,
+    dispatcher: &mut Dispatcher,
+) -> Tally {
+    let mut tally = Tally::default();
+    let devices = match auth.push_tokens(None) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return tally;
+        }
+    };
+    for device in devices.iter().filter(|d| d.wants(notice.category)) {
+        if dispatcher.backing_off() {
+            tally.skipped += 1;
+            continue;
+        }
+        let o = dispatcher.send(auth, notice, device).await;
+        if o == Outcome::Unregistered {
+            limiter.forget(&device.token);
+        }
+        count(&mut tally, &o);
+    }
+    tally
+}
+
+/// Whether session `id` is finished now (done or failed, nothing it started still running):
+/// a held "finished" of a session that started a new turn is old news.
+fn finished_now(snap: &Snapshot, id: &str) -> bool {
+    use crate::fleet::proto::SessionState;
+    snap.sessions
+        .iter()
+        .find(|s| s.info.session_id == id)
+        .is_some_and(|s| {
+            matches!(s.info.state, SessionState::Done | SessionState::Failed) && !watch::busy(s)
+        })
+}
+
+/// While the owner is at a view: no reminders, and each wait's reminder clock starts over, so
+/// the next one is an interval after they left.
+fn quiet_reminders(
+    active: bool,
+    waits: Vec<(Wait, Transition)>,
+    reminders: &mut Reminders,
+    now: Instant,
+) -> Vec<(Wait, Transition)> {
+    if !active {
+        return waits;
+    }
+    for (w, _) in &waits {
+        reminders.restart(&w.session_id, now);
+    }
+    Vec::new()
+}
+
+/// What a catch-up works with.
+struct CatchUp<'a> {
+    held: &'a mut Held,
+    reminders: &'a mut Reminders,
+    limiter: &'a mut Limiter,
+    dispatcher: &'a mut Dispatcher,
+}
+
+/// Send the held pushes `due` now that the owner left: one per session and device, past the
+/// per-session interval but within each device's cap. One the cap (or a backoff) holds back
+/// for a device stays held and is retried on the next tick; the rest is done with, and the
+/// reminders of its wait count from now. Only the first push to a device in one batch sounds.
+async fn catch_up(
+    auth: &FleetAuth,
+    cfg: &PushCfg,
+    due: &[Transition],
+    c: CatchUp<'_>,
+    profiles: usize,
+    now: Instant,
+) -> Tally {
+    let CatchUp {
+        held,
+        reminders,
+        limiter,
+        dispatcher,
+    } = c;
+    let mut tally = Tally::default();
+    if due.is_empty() {
+        return tally;
+    }
+    let devices = match auth.push_tokens(None) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return tally;
+        }
+    };
+    let mut sounded: HashSet<String> = HashSet::new();
+    for t in due {
+        let notice = Notice::of(t, cfg.include_names, profiles);
+        let mut short = false;
+        for device in devices.iter().filter(|d| d.wants(notice.category)) {
+            if held.reached(&t.session_id, &device.token) {
+                continue;
+            }
+            if dispatcher.backing_off() || !limiter.allow_catch_up(&device.token, now) {
+                tally.skipped += 1;
+                short = true;
+                continue;
+            }
+            let silent = notice.category.sound() && !sounded.insert(device.token.clone());
+            let n = Notice {
+                silent,
+                ..notice.clone()
+            };
+            let o = dispatcher.send(auth, &n, device).await;
+            match o {
+                Outcome::RetryLater(_) => short = true,
+                Outcome::Unregistered => limiter.forget(&device.token),
+                _ => held.mark_reached(&t.session_id, &device.token),
+            }
+            count(&mut tally, &o);
+        }
+        if !short {
+            held.sent(&t.session_id, t.event);
+            reminders.restart(&t.session_id, now);
+        }
+    }
+    tally
 }
 
 /// Send the reminders that are due for `waits` (each with its reminder transition).
@@ -1939,6 +2150,7 @@ mod tests {
             let Sender {
                 limiter,
                 dispatcher,
+                ..
             } = &mut *sender;
             deliver(&state.auth, &state.push.cfg, &due, 1, limiter, dispatcher).await;
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2040,5 +2252,228 @@ mod tests {
             [12],
             "none while claimed; the first 5 minutes after it ended"
         );
+    }
+
+    /// A view reports input just now.
+    fn typing(state: &FleetState) {
+        state.presence_report(
+            "laptop",
+            presence::Report {
+                focused: Some(true),
+                idle_ms: 0,
+            },
+        );
+    }
+
+    fn needs(id: &str) -> Transition {
+        Transition {
+            session_id: id.into(),
+            ..transition(PushEvent::NeedsInput, "fix-login")
+        }
+    }
+
+    /// A fleet with pushes and a 2 s cool-off; one Android phone (current app, prefs `prefs`).
+    fn quiet_fleet(dir: &std::path::Path, fake: &fake::FakeFcm) -> Arc<FleetState> {
+        fleet_with(dir, fake, false, Some(PushPrefs::default()), |p| {
+            p.idle_after = Duration::from_secs(2)
+        })
+    }
+
+    #[tokio::test]
+    async fn held_while_active_goes_after_the_cool_off() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        let w = |id: &str| info(id, SessionState::Working, "claude-work", "Work");
+        let b = |id: &str| info(id, SessionState::Blocked, "claude-work", "Work");
+        report(&state, vec![w("waits"), w("answered")]);
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await; // the baseline
+        typing(&state);
+        report(&state, vec![b("waits"), b("answered")]);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        typing(&state);
+        // Answered at the view while active: nothing is sent for it, ever.
+        report(&state, vec![b("waits"), w("answered")]);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(fake.messages().is_empty(), "held: {:?}", fake.events());
+        fake.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            fake.events(),
+            [("needs_input".to_string(), "waits".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_presence_pushes_as_before() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        // A view that has been idle for long is no reason to wait.
+        state.presence_report(
+            "laptop",
+            presence::Report {
+                focused: Some(true),
+                idle_ms: 600_000,
+            },
+        );
+        let w = info("s0", SessionState::Working, "claude-work", "Work");
+        report(&state, vec![w]);
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let started = Instant::now();
+        report(
+            &state,
+            vec![info("s0", SessionState::Blocked, "claude-work", "Work")],
+        );
+        fake.wait_for(1).await;
+        assert!(started.elapsed() < Duration::from_secs(2), "not held");
+        assert_eq!(fake.messages()[0]["data"]["event"], "needs_input");
+    }
+
+    #[tokio::test]
+    async fn held_and_moved_wait_while_active() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        report(
+            &state,
+            vec![info("s1", SessionState::Blocked, "claude-work", "Work")],
+        );
+        typing(&state);
+        held(&state, "s1", "fix-login").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(fake.messages().is_empty());
+        let sender = state.push.sender.as_ref().unwrap().lock().await;
+        assert_eq!(sender.held.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_push_is_never_held() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        typing(&state);
+        assert!(state.owner_active());
+        let tally = send_test(&state.push.cfg, &state.auth, "phone")
+            .await
+            .unwrap();
+        assert_eq!(tally.sent, 1);
+        assert_eq!(fake.messages()[0]["data"]["event"], "test");
+    }
+
+    /// The sender of `state`, with `held` holding the needs-input pushes of `ids`.
+    async fn catch_up_of(state: &FleetState, ids: &[&str], now: Instant) -> Tally {
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        let Sender {
+            limiter,
+            dispatcher,
+            held,
+        } = &mut *sender;
+        for id in ids {
+            assert!(held.hold(needs(id), now).is_none());
+        }
+        let due = held.release(|_| true, |_| false, |_| false);
+        let mut reminders = Reminders::default();
+        catch_up(
+            &state.auth,
+            &state.push.cfg,
+            &due,
+            CatchUp {
+                held,
+                reminders: &mut reminders,
+                limiter,
+                dispatcher,
+            },
+            1,
+            now,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn catch_up_over_the_cap_retries() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        let t0 = Instant::now();
+        {
+            let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+            for _ in 0..watch::GLOBAL_CAP - 1 {
+                assert!(sender.limiter.allow_catch_up("live-token", t0));
+            }
+        }
+        let tally = catch_up_of(&state, &["s1", "s2", "s3"], t0).await;
+        assert_eq!((tally.sent, tally.skipped), (1, 2));
+        fake.wait_for(1).await;
+        {
+            let sender = state.push.sender.as_ref().unwrap().lock().await;
+            assert_eq!(sender.held.len(), 2, "the two the cap refused stay held");
+        }
+        // Next ticks, once the window moved on: they go, the first one not again.
+        let later = t0 + watch::GLOBAL_WINDOW;
+        let tally = catch_up_of(&state, &[], later).await;
+        assert_eq!(tally.sent, 2);
+        fake.wait_for(3).await;
+        let mut sent: Vec<String> = fake.events().into_iter().map(|(_, s)| s).collect();
+        sent.sort();
+        assert_eq!(sent, ["s1", "s2", "s3"]);
+        let sender = state.push.sender.as_ref().unwrap().lock().await;
+        assert!(sender.held.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_first_catch_up_sounds() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        let tally = catch_up_of(&state, &["s1", "s2", "s3"], Instant::now()).await;
+        assert_eq!(tally.sent, 3);
+        let m = fake.messages();
+        let aps = |i: usize| m[i]["apns"]["payload"]["aps"].clone();
+        assert_eq!(aps(0)["sound"], "default");
+        assert_eq!(aps(0)["interruption-level"], "active");
+        for i in 1..3 {
+            assert!(aps(i).get("sound").is_none(), "{}", aps(i));
+            assert_eq!(aps(i)["interruption-level"], "passive");
+        }
+    }
+
+    #[test]
+    fn no_reminders_while_active() {
+        use super::remind::Reminders;
+        let t0 = Instant::now();
+        let min = Duration::from_secs(60);
+        let device = PushToken {
+            token: "phone".into(),
+            name: "phone".into(),
+            platform: super::super::auth::Platform::Android,
+            prefs: Some(PushPrefs {
+                reminder_minutes: 5,
+                ..PushPrefs::default()
+            }),
+        };
+        let wait = (
+            Wait {
+                session_id: "s1".into(),
+                since: t0,
+                baseline: false,
+            },
+            transition(PushEvent::Reminder, "fix-login"),
+        );
+        let mut reminders = Reminders::default();
+        let mut fired = Vec::new();
+        // At a view for the first 12 minutes, then away.
+        for m in 0..=20u32 {
+            let now = t0 + min * m;
+            let waits = quiet_reminders(m <= 12, vec![wait.clone()], &mut reminders, now);
+            let only: Vec<Wait> = waits.into_iter().map(|(w, _)| w).collect();
+            for due in reminders.due(now, &only, std::slice::from_ref(&device)) {
+                reminders.sent(&due);
+                fired.push(m);
+            }
+        }
+        assert_eq!(fired, [17], "none while active; the first 5 minutes after");
     }
 }
