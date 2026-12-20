@@ -13,6 +13,8 @@
 //!    always-carried ones count towards it); the others are listed as skipped.
 //!
 //! The always-carried ones stop at the pack's cap ([`PACK_MAX`]). No file name is ever logged.
+//! A move whose files go with rsync over fleet SSH has no 5 MiB, 50 MiB or pack cap: every one
+//! of them goes, smallest first, up to its overall limit ([`Limits::RSYNC`]).
 //!
 //! `.pooltime/move` uses a subset of gitignore's pattern syntax, one pattern per line after its
 //! `+` or `-`: blank lines and `#` comments are ignored, and so are lines with neither prefix.
@@ -64,6 +66,40 @@ pub const FILE_MAX: u64 = 5 << 20;
 pub const TOTAL_MAX: u64 = 50 << 20;
 /// At most this many skipped files are listed (the biggest).
 const SKIPPED_MAX: usize = 50;
+
+/// How much of the checkout's ignored files a move carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The always-carried files, in all.
+    pub always: u64,
+    /// Each of the others.
+    pub file: u64,
+    /// All of them.
+    pub total: u64,
+}
+
+impl Limits {
+    /// In a pack through the server.
+    pub const PACK: Limits = Limits {
+        always: PACK_MAX,
+        file: FILE_MAX,
+        total: TOTAL_MAX,
+    };
+    /// With rsync over fleet SSH: everything up to the move's overall limit.
+    pub const RSYNC: Limits = Limits {
+        always: super::ship::RSYNC_MAX,
+        file: super::ship::RSYNC_MAX,
+        total: super::ship::RSYNC_MAX,
+    };
+}
+
+fn mib_word(bytes: u64) -> String {
+    if bytes >= 1 << 30 && bytes.is_multiple_of(1 << 30) {
+        format!("{} GiB", bytes >> 30)
+    } else {
+        format!("{} MiB", bytes >> 20)
+    }
+}
 
 /// The ignored files to carry, relative to the checkout, and those left out.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -348,6 +384,11 @@ pub fn nested_checkouts(top: &Path) -> usize {
 /// Which ignored files of the checkout `top` to carry; `written` are the files the session
 /// wrote, relative to `top` (see [`super::conversation::written_paths`]).
 pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
+    select_with(top, written, Limits::PACK)
+}
+
+/// [`select`] within `limits`.
+pub fn select_with(top: &Path, written: &[PathBuf], limits: Limits) -> Selection {
     let rules = Rules::load(top);
     let written: BTreeSet<&Path> = written.iter().map(PathBuf::as_path).collect();
     let mut always = Vec::new();
@@ -403,9 +444,16 @@ pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
     }
     let mut total = 0u64;
     always.sort_by_key(|(_, b)| *b);
+    let over_always = if limits.always == PACK_MAX {
+        format!("over the {} pack limit", mib_word(PACK_MAX))
+    } else {
+        format!("over the {} a move carries", mib_word(limits.always))
+    };
+    let over_file = format!("over {}", mib_word(limits.file));
+    let over_total = format!("over {} total", mib_word(limits.total));
     for (rel, bytes) in always {
-        if total + bytes > PACK_MAX {
-            skip(&mut sel, &rel, bytes, "over the 200 MiB pack limit");
+        if total + bytes > limits.always {
+            skip(&mut sel, &rel, bytes, &over_always);
         } else {
             total += bytes;
             sel.files.push(rel);
@@ -413,10 +461,10 @@ pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
     }
     rest.sort_by_key(|(_, b)| *b);
     for (rel, bytes) in rest {
-        if bytes > FILE_MAX {
-            skip(&mut sel, &rel, bytes, "over 5 MiB");
-        } else if total + bytes > TOTAL_MAX {
-            skip(&mut sel, &rel, bytes, "over 50 MiB total");
+        if bytes > limits.file {
+            skip(&mut sel, &rel, bytes, &over_file);
+        } else if total + bytes > limits.total {
+            skip(&mut sel, &rel, bytes, &over_total);
         } else {
             total += bytes;
             sel.files.push(rel);
@@ -489,6 +537,29 @@ mod tests {
                 why: "over 5 MiB".into()
             }
         );
+    }
+
+    #[test]
+    fn with_rsync_every_ignored_file_goes_up_to_the_overall_limit() {
+        let (_t, top) = repo("weird-out/\n*.bin\nfill/\nnode_modules/\n");
+        put(&top, "weird-out/big.bin", 6 << 20);
+        for i in 0..12 {
+            put(&top, &format!("fill/{i:02}.dat"), (4 << 20) + i);
+        }
+        put(&top, "node_modules/x.js", 10);
+        let sel = select_with(&top, &[], Limits::RSYNC);
+        assert_eq!(sel.files.len(), 13, "{:?}", sel.skipped);
+        assert!(sel.skipped.is_empty());
+        // Build output still stays; and past a limit the reason names it.
+        assert!(!files(&sel).iter().any(|f| f.starts_with("node_modules")));
+        let small = Limits {
+            always: 1 << 20,
+            file: 5 << 20,
+            total: 20 << 20,
+        };
+        let sel = select_with(&top, &[], small);
+        assert!(sel.skipped.iter().any(|s| s.why == "over 20 MiB total"));
+        assert!(sel.skipped.iter().any(|s| s.why == "over 5 MiB"));
     }
 
     #[test]

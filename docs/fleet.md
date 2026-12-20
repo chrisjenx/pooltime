@@ -1128,7 +1128,9 @@ server is too old to move sessions.
 **What the owner sees.** The session's row says `moving → mini-1 · packing`, and the step changes as
 it goes: winding down, stopping, packing, uploading, downloading, cloning (when the target lacks the
 repo), unpacking, prepared, resuming, running, cleaning up, done. Uploads and downloads show how far
-they are (`uploading 37% (74/200 MiB)`, `downloading 37% (…)`, every few seconds), and a clone how
+they are (`uploading 37% (74/200 MiB)`, `downloading 37% (…)`, every few seconds), a copy with
+rsync how long it has run (`copying 1234 files (2.1 GiB) to mini-1 with rsync over ssh (3 min so
+far)`, during the uploading step), and a clone how
 long it has run (`cloning owner/repo (2m)`, every 30 seconds). `pooltime fleet move` prints each
 step and follows it. It exits 0 once the target has run the session for 30 seconds, even when the
 source's cleanup is still pending (the laptop may be asleep); it then prints the cleanup's state.
@@ -1191,12 +1193,37 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    A move that fails or is aborted after the session was told to wind down tells it: "The move to
    mini-1 was cancelled (<why>). You are still on laptop in the same folder. Start again what you
    stopped and carry on."
-4. **Send.** The source uploads the pack to the fleet server in resumable chunks. A dropped
-   connection (a VPN reconnecting, a change of network) is tried again, with pauses growing to 30
-   seconds; the upload, and the target's download, give up only after 10 minutes in which nothing
-   got through, or at once when the server refuses for good. After this the source isn't needed:
-   the laptop can sleep. Its cleanup waits until it is back.
-5. **Unpack** (the target). It finds the repo, or clones it first as a new session on a machine
+4. **Send.** When both machines can (the `move_rsync` capability: `[shell]` on, `rsync` and `ssh`
+   installed) and the target takes shells from the source (its `[shell] allow_from`), the files
+   go **straight to the target with rsync over [fleet SSH](#ssh-to-any-fleet-machine)**, through
+   the fleet server's relay as `pooltime ssh` goes (never a direct connection on the LAN), with
+   the target's host key pinned from the server. The source runs
+   `ssh <target> "$POOLTIME_BIN" agent move-inbox <move id>` to make the target's inbox
+   (`<agent folder>/moves/<move id>.in/`, private to you, emptied of what an earlier try left),
+   then rsync into it. rsync copies only the files the move gathered, listed one by one
+   (`--files-from`, never recursing into a folder), following their links, with modes and times
+   kept (`--partial`, `--timeout=300`). Each is checked to be a plain file still, not a link,
+   just before; one that changed into a folder or a link, or went, sends the pack instead (and
+   the pack never reads a file through a link either). A connection that breaks is tried
+   again, three times in all, picking up where it stopped. Then only the manifest goes through
+   the server, as a small pack. The step's detail says `copying 1234 files (2.1 GiB) to mini-1 with
+   rsync over ssh` while it runs, and `files copied with rsync over ssh` after.
+
+   Otherwise, and **whenever rsync can't be used** (the target takes no shells from the source,
+   an older agent on either end, rsync or ssh missing, the files over rsync's limit below, or
+   rsync still failing after its tries), the source makes the whole pack instead and uploads it
+   to the fleet server in resumable chunks, with nothing for anyone to do; the detail says
+   `sent as a pack: <why>`, with no paths or file names in the why (the agent's log has the
+   rest). A dropped connection (a VPN reconnecting, a change of network) is
+   tried again, with pauses growing to 30 seconds; the upload, and the target's download, give
+   up only after 10 minutes in which nothing got through, or at once when the server refuses for
+   good. After this the source isn't needed: the laptop can sleep. Its cleanup waits until it is
+   back.
+5. **Unpack** (the target). Files that came with rsync are checked first against the manifest
+   (the number of files, every one a plain file at one of the pack's places, never a link or a
+   path outside them, at most 20 GiB), given the modes a pack gives them, and taken whole as the
+   unpack folder; an agent restart in the middle puts them back and takes them again. Then, as
+   with a pack: it finds the repo, or clones it first as a new session on a machine
    without the repo does, and fetches the bundle. The code goes into **a new linked worktree**
    under `<repo>/.claude/worktrees/` (with the folder name the session's worktree had on the
    source when it came from one and the name is free there), on the session's branch, with the work in progress put back
@@ -1263,6 +1290,12 @@ the remote. A branch that is already pushed makes a tiny bundle. Nothing goes to
 limited to 200 MiB on the server; a pack over it fails the move at the packing step, and the error
 names its biggest parts (often untracked build output missing from `.gitignore`).
 
+**With rsync, the limit is 10 GiB in all** (the code bundle, the conversation, the ignored files,
+the home folders, memory and rules, before compression), and none of the pack's smaller caps
+apply: no 5 MiB or 50 MiB for ignored files, no 1 GiB for home folders, no 20 MiB for memory or
+rules, and no home folder left out to fit 200 MiB. Past 10 GiB the biggest home folders are left
+out (and said) until the rest fits; still over, the move sends the pack instead.
+
 **What is refused.** Before the session is told to wind down, and again when it packs, the source
 checks its checkout and refuses when the folder is in no git checkout, when the checkout is in the
 middle of a rebase, merge, cherry-pick or revert (finish or abort it first), when a submodule has
@@ -1279,7 +1312,8 @@ ignored file in the checkout is carried unless it is build output. In this order
    cleanup treats as build output), `.DS_Store` and `*.log`. The target rebuilds them.
 3. Always carried, whatever their size: files the session wrote or edited (from its transcript),
    and `.env*` and `*.local*` files.
-4. Everything else, each file up to 5 MiB, smallest first until 50 MiB in all.
+4. Everything else, each file up to 5 MiB, smallest first until 50 MiB in all. With rsync there
+   is no such limit: everything else goes too, smallest first, within the move's 10 GiB.
 
 Files over a limit are skipped, and so are ignored symlinks. The move lists what it skipped and why,
 biggest first (50 at most), so a missing file shows up; the source keeps them when it cleans up
@@ -1335,10 +1369,11 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   (`gh`, `gcloud`, `sops` and `age`, `glab-cli`, `doctl`, `railway`, `wrangler`, `fly`,
   `netlify`, `heroku`, `stripe`, `kaggle`, `turborepo`, …, under `~/.config` or in their own
   `~/.<tool>`). Inside a carried folder, `node_modules`, `.venv`, `__pycache__` and nested
-  checkouts stay. The files keep their modes (less group/other write). At most 1 GiB in all, and
-  the pack must fit the server's 200 MiB limit once compressed: before the session is told
-  anything, the biggest folders are left out until the rest fits, and said; the move goes on (the
-  secrets in a folder left out are still restored: they cost the pack nothing).
+  checkouts stay. The files keep their modes (less group/other write). In a pack, at most 1 GiB
+  in all, and the pack must fit the server's 200 MiB limit once compressed: before the session is
+  told anything, the biggest folders are left out until the rest fits, and said; the move goes on
+  (the secrets in a folder left out are still restored: they cost the pack nothing). With rsync,
+  every folder goes, within the move's 10 GiB (above).
   On the target they are merged in at the same paths, only inside the folders the move carries: a
   file missing there is written, one older there replaced (the old copy, its mode and time too,
   is kept in `<agent folder>/moves/<move id>.replaced/` until the record goes, a week), one newer
@@ -1360,14 +1395,32 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   named like a key (`*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and other key stores,
   `id_*`, or a word `token`, `secret`, `credential`, `password`, `passwd` or `signing` in its
   name; `hotkeys.json` or `author.txt` are not) and looking like one (bytes that are not text,
-  or one word of 16 to 1024 key characters). A file named or holding a key that is not one of
-  those (readable by others, or not key-shaped) is left on the source, never required. A
-  private file that looks like data (an SQLite database, `*.db`, `*.sqlite`, `*.log`, `*.jsonl`,
-  `*.ndjson`, `*.csv`, `*.parquet`, or over 64 KiB) goes, still private, unless it holds a
-  credential anywhere (`PRIVATE KEY`, `Bearer `, `ghp_`, `github_pat_`, `xoxb-`, `xoxp-`, `AKIA`,
-  …), when it is left. Any other private file is left too. The note lists every file left as a
-  private file left on the source.
-  Secrets are not packed. Neither is an env file the session sources or reads
+  or one word of 16 to 1024 key characters). These are left on the source, never required:
+  - a file named like a key (the words above, and `creds`, `pass`, `pwd`, `auth`, `oauth`,
+    `session`, `cookie` and `jwt`) or holding key material that is not one of those (readable by
+    others, or not key-shaped), whatever else it holds;
+  - a private file that looks like a raw key, whatever its name (an image, a PDF, an SQLite
+    database or its log, or a compressed file does not);
+  - any file, whatever its mode, holding a credential anywhere in it: any PEM block
+    (`-----BEGIN`), `PRIVATE KEY`, `Bearer `, a GitHub, GitLab, Slack, npm, Hugging Face,
+    Google or AWS token or key (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`,
+    `glpat-`, `xoxb-`, `xoxp-`, `xoxa-`, `xoxe-`, `xapp-`, `npm_`, `hf_`, `ya29.`, `AIza`,
+    `AKIA`, `ASIA`), an `sk-` or `sk_live_` key, a JWT, or a JSON key `"access_token"`,
+    `"refresh_token"`, `"client_secret"`, `"id_token"`, `"password"`, `"api_key"`, `"apiKey"`,
+    `"accessToken"`, `"refreshToken"`, `"clientSecret"` or `"idToken"`;
+  - a file that can't be read all through.
+
+  A store that only works whole goes whole or stays whole, never half of it: an SQLite database
+  with its `-wal`, `-shm` and `-journal` files, or a LevelDB folder (`CURRENT` and a
+  `MANIFEST-*`). Its files are judged by the credentials they hold, not by how they look, and
+  when any of them is left, all of them are.
+
+  Every other file goes with the session, private ones still private, whatever it is (a ledger,
+  a cached page, a script, a config): a file's mode says nothing about what it holds. The search
+  has limits. It doesn't find text stored as UTF-16, text inside a compressed store (gzip,
+  LevelDB, an archive), or a credential split across an SQLite database's overflow pages. The
+  note lists every file left as a private file left on the source.
+  Secrets are not packed, nor copied with rsync. Neither is an env file the session sources or reads
   (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
   `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file
   at the same path, mode 0600, from the item `file:~/<path>`; an env file at the same path with
@@ -1397,7 +1450,8 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   checkout the session ran (`build/install/app/bin/app`) that is not on the target, to rebuild,
   and the toolchains its commands need (JDK, python3, rsync, node) that the target lacks.
 - **What it says.** The source's upload step says what goes (`carrying ~/.app-state/ (41.0 MiB),
-  project memory, rules, 4 secrets from Deploy`). The resume note tells the session what came
+  project memory, rules, 4 secrets from Deploy`) and how (`files copied with rsync over ssh`, or
+  `sent as a pack: <why>`). The resume note tells the session what came
   with it, what was restored from Deploy (names only), what stayed on the source (a non-hidden
   folder, a key over 2 KiB, folders over the caps, links: all of them) and what is missing on the
   new machine.
@@ -1409,8 +1463,11 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   agent restart in the middle undoes the first try the same way before it tries again.
 
 **Abort.** `pooltime fleet move --abort SESSION`, `Ctrl+G` in the view, or **Abort move** in the
-app, until the move is committed. The target stops and deletes what it made, the source respawns
-the session, and the pack is deleted. A move older than 15 minutes since its upload without the
+app, until the move is committed. The target stops and deletes what it made (files sent with
+rsync too, even before it heard of the move), the source respawns the session, and the pack is
+deleted. An inbox no move claims (its source failed after sending) goes after a day, and the
+files sent to a move that then went as a pack go once the target is prepared. A move older than
+15 minutes since its upload without the
 target reporting `prepared` aborts by itself, unless the target is still downloading, cloning or
 unpacking and has reported in the last 5 minutes. Even then, an unpack whose step hasn't changed
 for 15 minutes counts as hung, and no move waits more than 2 hours after its upload. Aborting while the source has been offline for
@@ -3551,8 +3608,10 @@ not a terminal.
 Everything runs in the home folder, with `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`,
 `SSH_CONNECTION`, `SSH_CLIENT` (placeholders: the connection comes through the server, so there is
 no client address), `SSH_TTY` (on a PTY) and `POOLTIME_SSH_FROM` (who asked: `machine <name>` or
-`view <name>`) set. Only `LANG`, `LC_*`, `TERM` and `COLORTERM` are taken from your side. Port
-forwarding, agent forwarding and X11 are refused.
+`view <name>`) set, and `POOLTIME_BIN` (the agent's own `pooltime` binary, which a moving
+session's source calls to make its inbox: [Moving a session](#moving-a-session)). Only `LANG`,
+`LC_*`, `TERM` and `COLORTERM` are taken from your side. Port forwarding, agent forwarding and X11
+are refused.
 
 **On a Mac, what a shell can reach.** Commands run in the agent's own context, not a terminal's:
 
@@ -3912,7 +3971,9 @@ A **move's pack** is the exception to "never sent on its own": it holds the sess
 its git work in progress, and the ignored files it carries, which include `.env*` files. It goes from
 the source agent through the fleet server's disk to the target agent. The server stores it 0600 and
 never logs its name or content, and deletes it when the move commits or aborts, else 2 hours after the
-upload completes. Anyone with the server's disk has it until then.
+upload completes. Anyone with the server's disk has it until then. When the files go with rsync over
+fleet SSH instead, they cross the server only inside the SSH connection's encryption, and its disk
+holds just the manifest (file names and paths, schedules and the handover; no file content).
 
 Inference is separate: each machine's Claude Code talks to the pool that `agent join` (with
 `inference_url`) or `agent setup` pointed it at. Prompts and replies go straight to that pool, never
@@ -4011,7 +4072,8 @@ come back when it restarts).
   machine yet; open Claude Code there once and accept.
 - **Moving a session** doesn't carry running processes, MCP tasks, stashes, other local branches or build
   output, and a code rewind to before the move is gone (see [Moving a session](#moving-a-session)).
-  The server's disk holds a pack, up to 200 MiB, while a move runs. Bulk moves ("everything on the
+  The server's disk holds a pack, up to 200 MiB, while a move runs (only the manifest when the
+  files go with rsync over fleet SSH, up to 10 GiB in all). Bulk moves ("everything on the
   laptop") aren't built: move sessions one at a time.
 - **Opening a session on a machine on an older pooltime needs SSH** from the view's machine to the
   agent's `--ssh` target. A current agent needs none.

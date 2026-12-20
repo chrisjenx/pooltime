@@ -192,6 +192,7 @@ async fn move_returns_202_with_id() {
             to: "mini-1".into(),
             force: false,
             deps: false,
+            rsync: false,
         }]
     );
     let (code, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
@@ -245,6 +246,7 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
             to: "mini-1".into(),
             force: false,
             deps: true,
+            rsync: false,
         }]
     );
     // No `to` at all works the same.
@@ -257,6 +259,55 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
         )
         .await;
     assert_eq!(r.status().as_u16(), 409, "a move is under way already");
+}
+
+/// `machine` able to copy a move's files with rsync over fleet SSH (taking shells from
+/// `allow_from`, everyone when empty).
+fn rsync_mover(name: &str, allow_from: &[&str]) -> MachineReport {
+    let mut r = mover(name, true);
+    r.capabilities
+        .extend(["move_deps", "ssh", "move_rsync"].map(String::from));
+    r.ssh_host_key = Some(pooltime::fleet::ssh::hostkey::public_from_bytes([3; 32]));
+    r.ssh_allow_from = allow_from.iter().map(|a| a.to_string()).collect();
+    r
+}
+
+async fn start_of(f: &Fleet, laptop: &str, view: &str) -> FleetCommand {
+    let (code, out) = ask_move(f, view, "mini-1").await;
+    assert_eq!(code, 202, "{out}");
+    let mut cmds = commands(f, laptop).await;
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    cmds.remove(0)
+}
+
+#[tokio::test]
+async fn files_go_with_rsync_only_when_both_ends_can_and_the_target_takes_shells_from_the_source() {
+    // Both can, and the target takes shells from everyone: asked for.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &rsync_mover("laptop", &[])).await;
+    f.report(&mini, &rsync_mover("mini-1", &[])).await;
+    let FleetCommand::MoveStart { rsync, deps, .. } = start_of(&f, &laptop, &view).await else {
+        panic!("not a start");
+    };
+    assert!(rsync && deps);
+
+    // The target takes shells only from another machine: the pack.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &rsync_mover("laptop", &[])).await;
+    f.report(&mini, &rsync_mover("mini-1", &["mini-2"])).await;
+    let FleetCommand::MoveStart { rsync, .. } = start_of(&f, &laptop, &view).await else {
+        panic!("not a start");
+    };
+    assert!(!rsync);
+
+    // An older target (no move_rsync): the pack, and the field is left out for older agents.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &rsync_mover("laptop", &[])).await;
+    let mut old = rsync_mover("mini-1", &[]);
+    old.capabilities.retain(|c| c != "move_rsync");
+    f.report(&mini, &old).await;
+    let start = start_of(&f, &laptop, &view).await;
+    assert!(serde_json::to_value(&start).unwrap().get("rsync").is_none());
 }
 
 #[tokio::test]

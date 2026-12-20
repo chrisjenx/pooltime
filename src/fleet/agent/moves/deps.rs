@@ -36,6 +36,28 @@ use crate::secrets::envfile;
 pub const HOME_MAX: u64 = 1 << 30;
 /// The most a move carries of project memory and rules, each.
 const PROFILE_MAX: u64 = 20 << 20;
+
+/// How much of the session's home folders, project memory and rules a move carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// Home folders, in all.
+    pub home: u64,
+    /// Project memory, and rules, each.
+    pub profile: u64,
+}
+
+impl Caps {
+    /// In a pack through the server ([`HOME_MAX`]; the pack's own limit applies besides).
+    pub const PACK: Caps = Caps {
+        home: HOME_MAX,
+        profile: PROFILE_MAX,
+    };
+    /// With rsync over fleet SSH: only the move's overall limit.
+    pub const RSYNC: Caps = Caps {
+        home: super::ship::RSYNC_MAX,
+        profile: super::ship::RSYNC_MAX,
+    };
+}
 /// Files read for the names of env keys: each at most this big…
 const SCAN_FILE_MAX: u64 = 256 << 10;
 /// …and this much in all.
@@ -654,9 +676,9 @@ pub(super) fn folder_of(rel: &Path) -> Result<PathBuf, Option<&'static str>> {
 
 /// Whether a file's name looks like key material, by whole word parts (split at anything but
 /// letters and digits) or extension: `*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and
-/// other key stores, `id_*`, or a part `token`, `secret`, `credential`, `password`, `passwd` or
-/// `signing` (plurals too). `hotkeys.json`, `keyboard.json`, `monkey.png` and `author.txt` are
-/// not.
+/// other key stores, `id_*`, or a part `token`, `secret`, `credential`, `creds`, `password`,
+/// `passwd`, `pass`, `pwd`, `signing`, `auth`, `oauth`, `session`, `cookie` or `jwt` (plurals
+/// too). `hotkeys.json`, `keyboard.json`, `monkey.png` and `author.txt` are not.
 pub(super) fn key_like(rel: &Path) -> bool {
     let n = rel
         .file_name()
@@ -684,10 +706,19 @@ pub(super) fn key_like(rel: &Path) -> bool {
         "secrets",
         "credential",
         "credentials",
+        "creds",
         "password",
         "passwords",
         "passwd",
+        "pass",
+        "pwd",
         "signing",
+        "auth",
+        "oauth",
+        "session",
+        "cookie",
+        "cookies",
+        "jwt",
     ];
     EXT.iter().any(|e| n.ends_with(e))
         || n.starts_with("id_")
@@ -705,24 +736,114 @@ const KEY_MATERIAL: &[&str] = &[
     "\"access_token\"",
 ];
 
-/// Text that marks a credential inside a private data file (a log, a database), looked for in
-/// all of it.
+/// Text that marks a credential inside a file in a carried folder, looked for in all of it
+/// ([`has_credential`]).
 const CREDENTIALS: &[&[u8]] = &[
-    b"-----BEGIN ",
+    b"-----BEGIN",
     b"PRIVATE KEY",
     b"AGE-SECRET-KEY-",
     b"Bearer ",
     b"ghp_",
     b"github_pat_",
+    b"glpat-",
     b"xoxb-",
     b"xoxp-",
+    b"xoxa-",
+    b"xoxe-",
+    b"xapp-",
+    b"sk_live_",
     b"AKIA",
+    // A JWT's usual headers (`{"alg"`, `{"typ"`).
+    b"eyJhbGci",
+    b"eyJ0eXAi",
+    b"\"access_token\"",
     b"\"refresh_token\"",
+    b"\"client_secret\"",
+    b"\"id_token\"",
+    b"\"password\"",
+    b"\"api_key\"",
+    b"\"apiKey\"",
+    b"\"accessToken\"",
+    b"\"refreshToken\"",
+    b"\"clientSecret\"",
+    b"\"idToken\"",
 ];
+
+/// Prefixes that mark a token only at the start of a word and followed by at least this many
+/// token characters (`disk-usage`, `task-list` or `shelf_` are not tokens).
+const TOKENS: &[(&[u8], usize)] = &[
+    (b"sk-", 20),
+    (b"gho_", 20),
+    (b"ghu_", 20),
+    (b"ghs_", 20),
+    (b"ghr_", 20),
+    (b"ya29.", 20),
+    (b"AIza", 30),
+    (b"npm_", 30),
+    (b"hf_", 30),
+];
+
+/// Whether `b` holds one of [`CREDENTIALS`], a token ([`TOKENS`]), an AWS key id (`ASIA` and 16
+/// capitals or digits) or a JWT (`eyJ…` then base64url, a dot, base64url, a dot).
+fn has_credential(b: &[u8]) -> bool {
+    let key_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let run = |from: usize| {
+        b.get(from..)
+            .map_or(0, |r| r.iter().take_while(|c| key_char(**c)).count())
+    };
+    let word_start = |i: usize| i == 0 || !key_char(b[i - 1]);
+    let jwt = |i: usize| {
+        // Its header and payload: base64url, each ended by a dot.
+        let first = run(i);
+        let dot1 = i + first;
+        if first < 10 || b.get(dot1) != Some(&b'.') {
+            return false;
+        }
+        let second = run(dot1 + 1);
+        second >= 10 && b.get(dot1 + 1 + second) == Some(&b'.')
+    };
+    let aws = |i: usize| {
+        b[i + 4..]
+            .iter()
+            .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            .count()
+            >= 16
+    };
+    // The bytes a marker can start with: every other position is passed over at once.
+    const FIRST: [bool; 256] = {
+        let mut t = [false; 256];
+        let mut k = 0;
+        while k < CREDENTIALS.len() {
+            t[CREDENTIALS[k][0] as usize] = true;
+            k += 1;
+        }
+        let mut k = 0;
+        while k < TOKENS.len() {
+            t[TOKENS[k].0[0] as usize] = true;
+            k += 1;
+        }
+        t[b'A' as usize] = true;
+        t[b'e' as usize] = true;
+        t
+    };
+    (0..b.len()).any(|i| {
+        if !FIRST[b[i] as usize] {
+            return false;
+        }
+        let at = &b[i..];
+        CREDENTIALS.iter().any(|c| at.starts_with(c))
+            || (word_start(i)
+                && (TOKENS
+                    .iter()
+                    .any(|(p, min)| at.starts_with(p) && run(i + p.len()) >= *min)
+                    || (at.starts_with(b"ASIA") && aws(i))
+                    || (at.starts_with(b"eyJ") && jwt(i))))
+    })
+}
 
 /// How many of a file's first bytes are looked at.
 const HEAD: usize = 4096;
-/// A private file bigger than this is data.
+/// A raw key is at most this big ([`raw_key`]).
 const DATA_SIZE: u64 = 64 << 10;
 
 /// What a file in a carried folder is.
@@ -746,24 +867,26 @@ fn head(p: &Path) -> Vec<u8> {
     b
 }
 
-/// Whether `p` holds one of [`CREDENTIALS`] anywhere (read in pieces that overlap).
+/// Whether `p` holds a credential anywhere ([`has_credential`], read in pieces that overlap).
+/// A file that can't be opened or read all through counts as holding one: it is never carried
+/// unchecked. Not found: text in UTF-16, inside a compressed store (gzip, LevelDB, an archive)
+/// or split across an SQLite database's overflow pages.
 fn holds_credentials(p: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(p) else {
-        return false;
+        return true;
     };
-    let keep = CREDENTIALS.iter().map(|c| c.len()).max().unwrap_or(0);
+    let keep = 512;
     let mut buf = vec![0u8; 1 << 20];
     let mut tail: Vec<u8> = Vec::new();
     loop {
         let n = match f.read(&mut buf) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
             Ok(n) => n,
         };
         tail.extend_from_slice(&buf[..n]);
-        if CREDENTIALS
-            .iter()
-            .any(|c| tail.windows(c.len()).any(|w| w == *c))
-        {
+        if has_credential(&tail) {
             return true;
         }
         let cut = tail.len().saturating_sub(keep);
@@ -774,7 +897,7 @@ fn holds_credentials(p: &Path) -> bool {
 /// Whether a file's first bytes `h` (of a file `len` long) look like a raw key: up to 64 KiB of
 /// bytes that are not text, or one word of 16 to 1024 key characters (hex, base64).
 fn raw_key(h: &[u8], len: u64) -> bool {
-    if len == 0 || len > DATA_SIZE {
+    if len == 0 || len > DATA_SIZE || known_format(h) {
         return false;
     }
     let Ok(text) = std::str::from_utf8(h) else {
@@ -789,15 +912,37 @@ fn raw_key(h: &[u8], len: u64) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
 }
 
+/// Whether `h` starts like a file format that is not a key: an SQLite database, an image, a PDF
+/// or a compressed file.
+fn known_format(h: &[u8]) -> bool {
+    const MAGIC: &[&[u8]] = &[
+        b"SQLite format 3\0",
+        // An SQLite write-ahead log, and a rollback journal.
+        b"\x37\x7f\x06\x82",
+        b"\x37\x7f\x06\x83",
+        b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7",
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff",
+        b"GIF87a",
+        b"GIF89a",
+        b"%PDF-",
+        b"\x1f\x8b",
+        b"PK\x03\x04",
+        b"\x28\xb5\x2f\xfd",
+    ];
+    MAGIC.iter().any(|m| h.starts_with(m))
+}
+
 /// What the file `abs` (home-relative `rel`) is:
 /// - a **secret** when [`sensitive`] matches it, or it is private (no group or other access)
 ///   and holds key material ([`KEY_MATERIAL`]), or is named like it ([`key_like`]) and looks
 ///   like a key ([`raw_key`]);
-/// - **left** (named or holding key material but not a private key file, a private file that
-///   is not data, or private data holding a credential, [`CREDENTIALS`]);
-/// - else **data**: readable by others, or private and looking like data (an SQLite database,
-///   a `.db`, `.sqlite`, `.log`, `.jsonl`, `.ndjson`, `.csv` or `.parquet`, empty, or over 64
-///   KiB).
+/// - **left** when it is named like a key or holds key material but is not one of those
+///   (readable by others, or not key-shaped), when it is private and looks like a raw key
+///   whatever its name, or when it holds a credential anywhere, whatever its mode
+///   ([`has_credential`]);
+/// - else **data**, whatever its mode: a private ledger, cached page or script goes with the
+///   session (its mode kept).
 fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     if sensitive(rel) {
         return Kind::Secret;
@@ -808,35 +953,107 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
         .iter()
         .any(|k| String::from_utf8_lossy(&h).contains(k));
     let named = key_like(rel);
-    if !private {
-        // Not a key file anyone keeps private: never required, never packed.
-        return if named || material {
-            Kind::Private
-        } else {
-            Kind::Data
-        };
-    }
-    if material || (named && raw_key(&h, meta.len())) {
+    let raw = raw_key(&h, meta.len());
+    if private && (material || (named && raw)) {
         return Kind::Secret;
     }
-    if named {
-        return Kind::Private;
-    }
-    let n = rel
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    const DATA_EXT: &[&str] = &[
-        ".db", ".sqlite", ".sqlite3", ".log", ".jsonl", ".ndjson", ".csv", ".parquet",
-    ];
-    let data = h.starts_with(b"SQLite format 3\0")
-        || DATA_EXT.iter().any(|e| n.ends_with(e))
-        || meta.len() > DATA_SIZE
-        || meta.len() == 0;
-    if data && !holds_credentials(abs) {
-        Kind::Data
-    } else {
+    // Named like a key, or holding key material, but not a key file anyone keeps private: never
+    // required, never packed. Nor a private file shaped like a raw key, whatever its name, or any
+    // file holding a credential: no list of markers knows every format.
+    if named || material || (private && raw) || holds_credentials(abs) {
         Kind::Private
+    } else {
+        Kind::Data
+    }
+}
+
+/// The files of a store that only works whole, in a carried folder `fabs` (home-relative
+/// `folder`) whose files are `items` (relative to it, with what [`kind`] made of each): an SQLite
+/// database and its `-wal`, `-shm` and `-journal` files, or a LevelDB folder (`CURRENT` and a
+/// `MANIFEST-*`). Its files other than the database go by what they hold ([`member_kind`]: a
+/// credential, or a sensitive name), not their shape; then the store goes whole, or is left
+/// whole (its secrets still secrets) when any of it is not data. Never half of it.
+fn stores_together(fabs: &Path, folder: &Path, items: &mut [(PathBuf, std::fs::Metadata, Kind)]) {
+    const SIBLINGS: &[&str] = &["-wal", "-shm", "-journal"];
+    let index: BTreeMap<PathBuf, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (rel, _, _))| (rel.clone(), i))
+        .collect();
+    // Each store's files, and whether its first is a database (kept as [`kind`] made it).
+    let mut groups: Vec<(Vec<usize>, bool)> = Vec::new();
+    let mut in_group = BTreeSet::new();
+    // LevelDB folders.
+    let stores: BTreeSet<PathBuf> = items
+        .iter()
+        .filter_map(|(rel, _, _)| {
+            let dir = rel.parent()?;
+            let manifest = rel.file_name()?.to_str()?.starts_with("MANIFEST-");
+            (manifest && index.contains_key(&dir.join("CURRENT"))).then(|| dir.to_path_buf())
+        })
+        .collect();
+    for dir in &stores {
+        let g: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(i, (rel, _, _))| rel.starts_with(dir) && !in_group.contains(i))
+            .map(|(i, _)| i)
+            .collect();
+        in_group.extend(g.iter().copied());
+        groups.push((g, false));
+    }
+    // Databases and their siblings (the database first).
+    for (i, (rel, _, _)) in items.iter().enumerate() {
+        if in_group.contains(&i) {
+            continue;
+        }
+        let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if SIBLINGS.iter().any(|x| name.ends_with(x)) {
+            continue;
+        }
+        let sibs: Vec<usize> = SIBLINGS
+            .iter()
+            .filter_map(|x| {
+                index
+                    .get(&rel.with_file_name(format!("{name}{x}")))
+                    .copied()
+            })
+            .filter(|j| !in_group.contains(j))
+            .collect();
+        if !sibs.is_empty() {
+            let mut g = vec![i];
+            g.extend(sibs);
+            groups.push((g, true));
+        }
+    }
+    for (g, db) in groups {
+        for (n, &i) in g.iter().enumerate() {
+            if !(db && n == 0) {
+                let rel = items[i].0.clone();
+                items[i].2 = member_kind(&fabs.join(&rel), &folder.join(&rel));
+            }
+        }
+        if g.iter().any(|&i| items[i].2 != Kind::Data) {
+            for &i in &g {
+                if items[i].2 == Kind::Data {
+                    items[i].2 = Kind::Private;
+                }
+            }
+        }
+    }
+}
+
+/// What a file of a store ([`stores_together`]) is by what it holds: a secret when its name is
+/// sensitive, left when it holds a credential, else data.
+fn member_kind(abs: &Path, rel: &Path) -> Kind {
+    if sensitive(rel) {
+        Kind::Secret
+    } else if holds_credentials(abs) {
+        Kind::Private
+    } else {
+        Kind::Data
     }
 }
 
@@ -1030,6 +1247,11 @@ fn shown(rel: &Path) -> String {
 /// checkout. Home folders over [`HOME_MAX`] in all are left out, the biggest first, and said in
 /// `not_carried` (as is everything else not carried).
 pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
+    detect_with(transcript, p, Caps::PACK)
+}
+
+/// [`detect`] within `caps`.
+pub fn detect_with(transcript: &Path, p: &Places<'_>, caps: Caps) -> Result<Found> {
     let homes = with_canon(p.home);
     let tops = with_canon(p.top);
     let uses = uses_in(transcript, p.home, p.cwd);
@@ -1153,17 +1375,23 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
             path: folder.clone(),
             ..Folder::default()
         };
+        let mut items = Vec::new();
         for (rel, m) in files {
             let hrel = folder.join(&rel);
             if env_files.contains_key(&hrel) {
                 continue;
             }
+            let k = kind(&fabs.join(&rel), &hrel, &m);
+            items.push((rel, m, k));
+        }
+        stores_together(&fabs, folder, &mut items);
+        for (rel, m, k) in items {
+            let hrel = folder.join(&rel);
             // A script it sources (not only `NAME=` lines): the keys it names count.
             let sourced = homes.iter().any(|h| uses.sourced.contains(&h.join(&hrel)));
             if sourced {
                 scanned.push(fabs.join(&rel));
             }
-            let k = kind(&fabs.join(&rel), &hrel, &m);
             if k == Kind::Private {
                 note(shown(&hrel), PRIVATE_LEFT, m.len());
                 continue;
@@ -1235,7 +1463,7 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
 
     // Project memory and rules.
     let mem = memory_files(p, &mut not_carried);
-    let mem = capped(mem, PROFILE_MAX, "project memory", &mut not_carried);
+    let mem = capped(mem, caps.profile, "project memory", &mut not_carried);
     for (abs, rel) in mem {
         entries.push((abs, Path::new("memory").join(&rel)));
         deps.memory.push(rel);
@@ -1247,7 +1475,7 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
         .filter(|(rel, _)| !sensitive(rel))
         .map(|(rel, _)| (rules_dir.join(&rel), rel))
         .collect();
-    for (abs, rel) in capped(rules, PROFILE_MAX, "rules", &mut not_carried) {
+    for (abs, rel) in capped(rules, caps.profile, "rules", &mut not_carried) {
         entries.push((abs, Path::new("rules").join(&rel)));
         deps.rules.push(rel);
     }
@@ -1255,11 +1483,11 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
     deps.not_carried = not_carried;
     let mut found = Found { deps, entries };
     // The biggest folders go first until the rest is within the cap.
-    while total > HOME_MAX {
+    while total > caps.home {
         let Some(big) = found.biggest_folder(|f| f.bytes) else {
             break;
         };
-        let why = format!("over the {} a move carries of home folders", mib(HOME_MAX));
+        let why = format!("over the {} a move carries of home folders", mib(caps.home));
         total -= found.drop_folder(&big, &why);
     }
     Ok(found)
@@ -1367,14 +1595,20 @@ impl Found {
     /// Leave out the carried folder biggest before compression (the pack came out over its
     /// limit); `false` when none is left.
     pub fn drop_biggest(&mut self) -> bool {
-        let Some(big) = self.biggest_folder(|f| f.bytes) else {
-            return false;
-        };
         let why = format!(
             "it would make the move's pack over its {} limit",
             mib(super::pack::PACK_MAX)
         );
-        self.drop_folder(&big, &why);
+        self.drop_biggest_for(&why)
+    }
+
+    /// Leave out the carried folder biggest before compression, saying `why`; `false` when
+    /// none is left.
+    pub fn drop_biggest_for(&mut self, why: &str) -> bool {
+        let Some(big) = self.biggest_folder(|f| f.bytes) else {
+            return false;
+        };
+        self.drop_folder(&big, why);
         true
     }
 }
@@ -1497,10 +1731,19 @@ mod tests {
         );
         put(&st.join("signing"), &[7u8; 64], 0o600);
         // Private, but not key material: carried, its mode kept. A key too big for Bitwarden
-        // is said, never carried.
-        put(&st.join("big-private.db"), &vec![1u8; 5000], 0o600);
+        // is said, never carried. A private file holding a token is left.
+        put(
+            &st.join("big-private.db"),
+            &[&b"SQLite format 3\0"[..], &[1u8; 4984]].concat(),
+            0o600,
+        );
         put(&st.join("big.key"), &vec![1u8; 5000], 0o600);
         put(&st.join("settings.yml"), b"plain", 0o600);
+        put(
+            &st.join("req-cache.json"),
+            b"{\"auth\": \"Bearer ghp_x\"}",
+            0o600,
+        );
         // A script it sources, named like a secret but readable by others: left on the source,
         // and the keys it names still count.
         put(
@@ -1591,6 +1834,7 @@ mod tests {
                 PathBuf::from(".app-state/big-private.db"),
                 PathBuf::from(".app-state/empty.lock"),
                 PathBuf::from(".app-state/results/r1.json"),
+                PathBuf::from(".app-state/settings.yml"),
                 PathBuf::from(".app-state/tools/sync.py"),
             ]
         );
@@ -1608,7 +1852,7 @@ mod tests {
         assert!(
             d.not_carried
                 .iter()
-                .any(|s| s.path == "~/.app-state/settings.yml" && s.why == PRIVATE_LEFT),
+                .any(|s| s.path == "~/.app-state/req-cache.json" && s.why == PRIVATE_LEFT),
             "{:?}",
             d.not_carried
         );
@@ -1668,7 +1912,7 @@ mod tests {
         assert!(!names.iter().any(|n| n.contains("signing")
             || n.contains("infra")
             || n.contains("big.key")
-            || n.contains("settings.yml")
+            || n.contains("req-cache")
             || n.contains(".env")
             || n.contains("claude-alt")
             || n.contains("nvim")
@@ -1724,8 +1968,12 @@ mod tests {
             k("a/token-notes.md", b"how the token is made", 0o600),
             Kind::Private
         );
-        // Not key names: `hotkeys.json` and the like are data, or left when private; never
-        // required.
+        assert_eq!(
+            k("a/api-token.txt", b"token: see the wiki page", 0o600),
+            Kind::Private
+        );
+        // Not key names: `hotkeys.json` and the like are data when shared, but a private one
+        // that is one bare token (or a few bytes that are not text) is left whatever its name.
         for name in [
             "a/hotkeys.json",
             "a/keyboard.json",
@@ -1734,6 +1982,34 @@ mod tests {
         ] {
             assert_eq!(k(name, token, 0o644), Kind::Data, "{name}");
             assert_eq!(k(name, token, 0o600), Kind::Private, "{name}");
+            assert_eq!(k(name, b"{\"a\": 1}", 0o600), Kind::Data, "{name}");
+        }
+        assert_eq!(k("a/blob", &[7u8; 64], 0o600), Kind::Private, "raw bytes");
+        // A private image, database or database log is not a raw key.
+        assert_eq!(
+            k("a/x.db-wal", b"\x37\x7f\x06\x82\0\0\x01", 0o600),
+            Kind::Data
+        );
+        assert_eq!(
+            k("a/p.png", b"\x89PNG\r\n\x1a\n\0\0\x01", 0o600),
+            Kind::Data
+        );
+        // New key-like words: kept back whatever they hold.
+        for name in [
+            "a/auth.json",
+            "a/creds.json",
+            "a/oauth-state.json",
+            "a/session.json",
+            "a/cookies.txt",
+            "a/jwt",
+            "a/pass.txt",
+            "a/pwd",
+        ] {
+            assert_eq!(
+                k(name, b"{\"user\": \"me\", \"pass\": \"hunter2\"}", 0o600),
+                Kind::Private,
+                "{name}"
+            );
         }
         // Readable by others and named like a key or holding one: left, never packed, never
         // required.
@@ -1768,18 +2044,194 @@ mod tests {
             Kind::Private
         );
         assert_eq!(k("a/empty.lock", b"", 0o600), Kind::Data);
-        // Any other private file is left.
-        for name in [
-            "a/config.yml",
-            "a/config.json",
-            "a/default.toml",
-            "a/auth.json",
+        // Any other private file goes: a mode says nothing of what a file holds.
+        for name in ["a/config.yml", "a/config.json", "a/default.toml"] {
+            assert_eq!(k(name, b"plain", 0o600), Kind::Data, "{name}");
+        }
+        // An app's state: a ledger, a cached page, a script that reads a password from the
+        // environment. All private, all carried.
+        assert_eq!(
+            k(
+                "a/ledger/2026-11.json",
+                b"{\"entries\": [{\"id\": 1, \"amount\": 12.5}]}",
+                0o600
+            ),
+            Kind::Data
+        );
+        assert_eq!(
+            k(
+                "a/cache/pages/abc123.json",
+                b"{\"url\": \"https://example.com/\", \"html\": \"<html><body>hi</body></html>\"}",
+                0o600
+            ),
+            Kind::Data
+        );
+        assert_eq!(
+            k(
+                "a/bin/sync.sh",
+                b"#!/bin/sh\nset -eu\ncurl -u \"user:$APP_PASSWORD\" https://example.com/sync\n",
+                0o600
+            ),
+            Kind::Data
+        );
+        // A private key in a private file is still a secret; a token in a private one is left.
+        assert_eq!(k("a/ledger/x.json", OPENSSH, 0o600), Kind::Secret);
+        assert_eq!(
+            k("a/cache/req.json", b"{\"h\": \"Bearer ghp_abc\"}", 0o600),
+            Kind::Private
+        );
+        let fake = "FAKEFAKEFAKEFAKEFAKEFAKE";
+        for body in [
+            format!("x = \"xoxb-{fake}\""),
+            format!("x = \"xoxp-{fake}\""),
+            format!("x = \"xoxa-{fake}\""),
+            format!("x = \"xapp-{fake}\""),
+            format!("x = \"sk-{fake}\""),
+            format!("x = \"sk_live_{fake}\""),
+            format!("x = \"github_pat_{fake}\""),
+            format!("x = \"glpat-{fake}\""),
+            // Any PEM block, past the first 4 KiB looked at for key material.
+            format!("{}\n-----BEGIN CERTIFICATE-----\nMIIB\n", "x".repeat(5000)),
+            format!("x = eyJ{fake}.{fake}.{fake}"),
+            format!("x = gho_{fake}"),
+            format!("x = ghu_{fake}"),
+            format!("x = ghs_{fake}"),
+            format!("x = ghr_{fake}"),
+            format!("x = ya29.{fake}"),
+            format!("x = AIza{fake}{fake}"),
+            format!("x = npm_{fake}{fake}"),
+            format!("x = hf_{fake}{fake}"),
+            "x = ASIAFAKEFAKEFAKEFAKE".to_owned(),
+            format!("x = \"xoxe-{fake}\""),
+            // A JWT's usual header, cut short.
+            "x = eyJhbGci".to_owned(),
+            "x = eyJ0eXAi".to_owned(),
         ] {
-            assert_eq!(k(name, b"plain", 0o600), Kind::Private, "{name}");
+            assert_eq!(
+                k("a/state.json", body.as_bytes(), 0o600),
+                Kind::Private,
+                "{body}"
+            );
+            // Readable by others too.
+            assert_eq!(
+                k("a/shared.json", body.as_bytes(), 0o644),
+                Kind::Private,
+                "{body}"
+            );
+        }
+        // JSON keys that name a credential, past the first 4 KiB.
+        for key in [
+            "access_token",
+            "refresh_token",
+            "client_secret",
+            "id_token",
+            "password",
+            "api_key",
+            "apiKey",
+            "accessToken",
+            "refreshToken",
+            "clientSecret",
+            "idToken",
+        ] {
+            let body = format!("{{\"pad\": \"{}\", \"{key}\": \"x\"}}", "x".repeat(5000));
+            assert_eq!(
+                k("a/state.json", body.as_bytes(), 0o600),
+                Kind::Private,
+                "{key}"
+            );
+            assert_eq!(
+                k("a/state.json", body.as_bytes(), 0o644),
+                Kind::Private,
+                "{key}"
+            );
+        }
+        // Words that only look like a marker's start are data.
+        assert_eq!(
+            k(
+                "a/state.json",
+                b"{\"disk-usage\": 3, \"task-list-for-the-week-ahead\": [], \"eyJ\": 1, \
+                  \"shelf_of_books_on_the_wall_by_the_door\": 2, \"region\": \"EURASIA\"}",
+                0o600
+            ),
+            Kind::Data
+        );
+        // A file that can't be read all through is never carried unchecked.
+        let unreadable = tmp.path().join("a/locked.json");
+        put(&unreadable, b"{}", 0o000);
+        if std::fs::File::open(&unreadable).is_err() {
+            let m = std::fs::metadata(&unreadable).unwrap();
+            assert_eq!(
+                kind(&unreadable, Path::new("a/locked.json"), &m),
+                Kind::Private
+            );
         }
         // Sensitive: a secret whatever its mode.
         assert_eq!(k("a/.env", b"A=1", 0o644), Kind::Secret);
         assert_eq!(k("a/id_rsa", b"x", 0o644), Kind::Secret);
+    }
+
+    #[test]
+    fn a_store_goes_whole_or_stays_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fabs = tmp.path().join(".app");
+        let files: &[(&str, &[u8])] = &[
+            // A database with its write-ahead log and shared memory: data, all three.
+            ("data.db", b"SQLite format 3\0rows"),
+            ("data.db-wal", b"\x37\x7f\x06\x82\0\0\x01\x02"),
+            ("data.db-shm", &[3u8; 64]),
+            // A database named like a key: left, and its journal with it.
+            ("tokens.db", b"SQLite format 3\0rows"),
+            ("tokens.db-journal", &[9u8; 64]),
+            // A database carried alone, but its log holds a token: both left.
+            ("cache.db", b"SQLite format 3\0rows"),
+            ("cache.db-wal", b"\x37\x7f\x06\x83 Bearer ghp_x"),
+            // A LevelDB folder: data, all of it.
+            ("ldb/CURRENT", b"MANIFEST-000001\n"),
+            ("ldb/MANIFEST-000001", &[5u8; 64]),
+            ("ldb/000003.log", &[6u8; 64]),
+            ("ldb/LOCK", b""),
+            // One holding a token somewhere: left, all of it.
+            ("ldb2/CURRENT", b"MANIFEST-000002\n"),
+            ("ldb2/MANIFEST-000002", &[5u8; 64]),
+            ("ldb2/000005.ldb", b"\x01\x02 \"refreshToken\" \x03"),
+            ("ldb2/LOCK", b""),
+            // Bytes in no store: left, as before.
+            ("blob", &[7u8; 64]),
+        ];
+        let mut items = Vec::new();
+        for (rel, body) in files {
+            let abs = fabs.join(rel);
+            put(&abs, body, 0o600);
+            let m = std::fs::metadata(&abs).unwrap();
+            let hrel = Path::new(".app").join(rel);
+            let k = kind(&abs, &hrel, &m);
+            items.push((PathBuf::from(rel), m, k));
+        }
+        stores_together(&fabs, Path::new(".app"), &mut items);
+        let got: BTreeMap<String, Kind> = items
+            .into_iter()
+            .map(|(rel, _, k)| (rel.display().to_string(), k))
+            .collect();
+        for (rel, want) in [
+            ("data.db", Kind::Data),
+            ("data.db-wal", Kind::Data),
+            ("data.db-shm", Kind::Data),
+            ("tokens.db", Kind::Private),
+            ("tokens.db-journal", Kind::Private),
+            ("cache.db", Kind::Private),
+            ("cache.db-wal", Kind::Private),
+            ("ldb/CURRENT", Kind::Data),
+            ("ldb/MANIFEST-000001", Kind::Data),
+            ("ldb/000003.log", Kind::Data),
+            ("ldb/LOCK", Kind::Data),
+            ("ldb2/CURRENT", Kind::Private),
+            ("ldb2/MANIFEST-000002", Kind::Private),
+            ("ldb2/000005.ldb", Kind::Private),
+            ("ldb2/LOCK", Kind::Private),
+            ("blob", Kind::Private),
+        ] {
+            assert_eq!(got[rel], want, "{rel}");
+        }
     }
 
     #[test]

@@ -157,6 +157,14 @@ pub enum AgentCmd {
         #[arg(long)]
         sock_dir: PathBuf,
     },
+    /// Make the inbox a moving session's files are copied into with rsync over fleet SSH
+    /// (`<agent folder>/moves/<MOVE_ID>.in`) and print its path. Run by the source's agent
+    /// through `pooltime ssh`.
+    #[command(hide = true)]
+    MoveInbox {
+        #[arg(value_name = "MOVE_ID")]
+        move_id: String,
+    },
     /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
     /// to start in a folder whose trust prompt nobody accepted.
     Trust {
@@ -1542,6 +1550,13 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         AgentCmd::Peer { .. } => unreachable!("answered above"),
+        AgentCmd::MoveInbox { move_id } => {
+            let cfg = AgentConfig::load(&dir)?;
+            let state = crate::fleet::agent::runner::state_dir(&cfg);
+            let inbox = crate::fleet::agent::moves::inbox::open(&state, &move_id)?;
+            println!("{}", inbox.display());
+            Ok(0)
+        }
         AgentCmd::Mcp(cmd) => agent_mcp(&dir, cmd).await,
         AgentCmd::Credentials(cmd) => agent_credentials(&dir, cmd).await,
         AgentCmd::Trust { repos, all } => {

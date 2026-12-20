@@ -4,6 +4,10 @@
 //! `conversation/<name>` (see [`super::conversation::files`]) and, for a target that takes them,
 //! `home/<path in the home folder>`, `memory/<file>` and `rules/<file>` (see [`super::deps`];
 //! never a secret). The pack is 0600.
+//!
+//! When the files went to the target with rsync over fleet SSH ([`super::ship`]), the pack holds
+//! only the manifest, whose [`Extra::sent`] says so; the files wait in the target's inbox
+//! ([`super::inbox`]) in the same layout.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -98,6 +102,21 @@ pub struct Extra {
     /// [`super::deps`]); its files are under `home/`, `memory/` and `rules/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps: Option<super::deps::Deps>,
+    /// The files went to the target's inbox with rsync over fleet SSH (only for a target that
+    /// takes it: [`crate::fleet::proto::capability::MOVE_RSYNC`]); the pack holds only the
+    /// manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Sent>,
+}
+
+/// What a source copied into the target's inbox with rsync, checked there before it is used.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    /// The files, the code bundle included.
+    pub files: u64,
+    /// Their size when they were picked (for people: a file may change size since).
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -159,9 +178,17 @@ fn header(len: u64, mtime: u64, mode: u32) -> tar::Header {
 /// Add the file at `from` as `name`; `Ok(None)` when it is gone. `keep_mode` carries the
 /// file's mode ([`carried_mode`]); otherwise it is packed 0600.
 fn add_file(tar: &mut Tar, from: &Path, name: &Path, keep_mode: bool) -> Result<Option<u64>> {
-    let f = match File::open(from) {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Never through a link: a file swapped for one since it was picked could point anywhere
+    // (`~/.ssh`). It is left out, as a file gone is.
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(from)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
         Err(e) => return Err(e).context("opening a file to pack"),
     };
     let meta = f.metadata().context("reading a file to pack")?;
@@ -333,6 +360,39 @@ fn write_capped(
     res
 }
 
+/// Write a pack holding only `manifest` to `out` (0600, replacing it): the files it names went
+/// another way ([`Extra::sent`]). Its size is returned.
+pub fn write_manifest(manifest: &Manifest, out: &Path) -> Result<u64> {
+    let res = (|| -> Result<u64> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(out)
+            .context("creating the pack")?;
+        crate::fsutil::ensure_mode(out, 0o600).context("creating the pack")?;
+        let enc = zstd::Encoder::new(file, ZSTD_LEVEL).context("starting zstd")?;
+        let mut tar = tar::Builder::new(enc);
+        let json = serde_json::to_vec_pretty(manifest)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut h = header(json.len() as u64, now, 0o600);
+        tar.append_data(&mut h, "manifest.json", json.as_slice())
+            .context("packing the manifest")?;
+        let enc = tar.into_inner().context("finishing the pack")?;
+        let mut file = enc.finish().context("finishing the pack")?;
+        file.flush()?;
+        file.sync_all().context("finishing the pack")?;
+        Ok(file.metadata()?.len())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    res
+}
+
 /// A pack over its limit (the move may leave home folders out and make it again).
 #[derive(Debug)]
 pub struct OverCap(String);
@@ -357,7 +417,7 @@ fn dep_part(name: &Path) -> Option<&'static str> {
 /// An entry's place: `manifest.json`, `code.bundle`, or under `ignored/` / `conversation/` /
 /// `home/` / `memory/` / `rules/`. Nothing [`crate::fleet::agent::files::sensitive`] is ever
 /// under `home/`, `memory/` or `rules/` (secrets come from Bitwarden, never in a pack).
-fn allowed(p: &Path) -> bool {
+pub(super) fn allowed(p: &Path) -> bool {
     if !clean_rel(p) {
         return false;
     }
@@ -567,6 +627,26 @@ mod tests {
         // The source's checkout folder is not in the manifest.
         let json = std::fs::read_to_string(into.join("manifest.json")).unwrap();
         assert!(!json.contains(top.to_str().unwrap()));
+    }
+
+    #[test]
+    fn a_file_swapped_for_a_link_is_never_packed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("top");
+        put(&top.join(".env"), b"KEY=placeholder\n");
+        put(&top.join("docs/plans/p.md"), b"# plan\n");
+        put(&tmp.path().join("key"), b"secret");
+        std::os::unix::fs::symlink(tmp.path().join("key"), top.join("docs/swapped.md")).unwrap();
+        let mut m = manifest();
+        m.ignored.push(PathBuf::from("docs/swapped.md"));
+        let bundle = tmp.path().join("code.bundle");
+        put(&bundle, b"b");
+        let out = tmp.path().join("pack.tar.zst");
+        write(&m, Some(&bundle), Some(&top), &[], &out).unwrap();
+        let into = tmp.path().join("unpacked");
+        read(&out, &into).unwrap();
+        assert!(into.join("ignored/docs/plans/p.md").is_file());
+        assert!(!into.join("ignored/docs/swapped.md").exists());
     }
 
     #[test]

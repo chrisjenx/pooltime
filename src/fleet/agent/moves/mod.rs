@@ -16,9 +16,11 @@ pub mod deps;
 pub mod git;
 pub mod home;
 pub mod ignored;
+pub mod inbox;
 pub mod pack;
 pub mod record;
 pub mod restore;
+pub mod ship;
 pub mod source;
 pub mod target;
 pub mod transfer;
@@ -179,19 +181,46 @@ impl Moves {
     }
 
     /// Forget the finished moves last changed more than `keep` before `now`.
+    /// The folders that go with them are renamed out of the way under the lock
+    /// ([`inbox::tomb`]) and removed once it is let go: off the async runtime when called on one.
     pub fn prune(&self, keep: Duration, now: SystemTime) {
-        let mut held = self.lock();
-        let old: Vec<String> = held
-            .values()
-            .filter(|h| {
-                h.rec.finished() && now.duration_since(h.rec.updated_at).unwrap_or_default() > keep
-            })
-            .map(|h| h.rec.id.clone())
-            .collect();
-        for id in old {
-            held.remove(&id);
-            record::remove(&self.dir, &id);
+        let mut gone = Vec::new();
+        {
+            let mut held = self.lock();
+            let old: Vec<String> = held
+                .values()
+                .filter(|h| {
+                    h.rec.finished()
+                        && now.duration_since(h.rec.updated_at).unwrap_or_default() > keep
+                })
+                .map(|h| h.rec.id.clone())
+                .collect();
+            for id in old {
+                held.remove(&id);
+                gone.extend(
+                    record::remove(&self.dir, &id)
+                        .iter()
+                        .filter_map(|p| inbox::tomb(p)),
+                );
+            }
+            // Files a source sent with rsync for a move this agent never heard of.
+            if let Some(state) = self.dir.parent() {
+                gone.extend(inbox::orphans(state, &|id| held.contains_key(id), now));
+            }
         }
+        if !gone.is_empty() {
+            remove_dirs(gone);
+        }
+    }
+}
+
+/// Remove the folders `dirs`: on a blocking thread when called on the async runtime (they
+/// may be big), else here.
+fn remove_dirs(dirs: Vec<PathBuf>) {
+    let rm = move || dirs.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => drop(rt.spawn_blocking(rm)),
+        Err(_) => rm(),
     }
 }
 
@@ -295,6 +324,9 @@ pub struct MoveCtx {
     /// Deploy read by a source to compare the session's env keys with: never waits for another
     /// `bw` user.
     pub deploy_compare: DeployRead,
+    /// How a source sends a move's files with rsync over fleet SSH; `None` (no shells here,
+    /// rsync or ssh missing): always the pack.
+    pub ship: Option<Arc<ship::Ship>>,
 }
 
 impl MoveCtx {
@@ -326,6 +358,7 @@ impl MoveCtx {
             restores: Mutex::default(),
             deploy: deploy_reader(&home),
             deploy_compare: deploy_reader_with(&home, Duration::ZERO),
+            ship: None,
             home,
         }
     }
@@ -480,6 +513,8 @@ pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
         None => {
             let mut rec = AgentMove::new(id, "", MoveSide::Unknown, "");
             rec.step = MoveStep::Aborted;
+            // Files a source sent with rsync before the move was given up.
+            let _ = std::fs::remove_dir_all(ctx.file(id, inbox::EXT));
             ctx.save(&mut rec)
         }
     }
@@ -634,13 +669,19 @@ mod tests {
         // Unfinished: kept however old (its driver carries it on or fails it).
         let mut stuck = source("m-stuck", "moves-test-prune-3", MoveStep::Packing);
         stuck.updated_at = old;
+        // Files sent with rsync that the old move never took, and its replaced files.
+        for d in ["m-done-old.in/home", "m-done-old.replaced"] {
+            std::fs::create_dir_all(dir.path().join("moves").join(d)).unwrap();
+        }
         for m in [&done, &fresh, &stuck] {
             moves.put(m).unwrap();
         }
         moves.prune(KEEP_FINISHED, now);
         let ids: Vec<String> = moves.progress().into_iter().map(|p| p.move_id).collect();
         assert_eq!(ids, ["m-done-new", "m-stuck"]);
-        assert!(!dir.path().join("moves/m-done-old.json").exists());
+        for f in ["m-done-old.json", "m-done-old.in", "m-done-old.replaced"] {
+            assert!(!dir.path().join("moves").join(f).exists(), "{f}");
+        }
 
         // Loading prunes too (a record left by an agent stopped for a week).
         let mut older = source("m-done-older", "moves-test-prune-4", MoveStep::Aborted);

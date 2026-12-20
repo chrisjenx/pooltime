@@ -488,6 +488,8 @@ pub async fn run(
     let moves = Arc::new(super::moves::Moves::load(&state_dir(&cfg), updates.clone()));
     let mut move_ctx = move_ctx(&cfg, &profiles, &link, &moves, &resend, &home);
     move_ctx.peers = peers.clone();
+    // A move's files go with rsync over fleet SSH when the server asks and this machine can.
+    move_ctx.ship = super::moves::ship::Ship::for_agent(&cfg, &pooltime_home).map(Arc::new);
     let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
@@ -2586,6 +2588,7 @@ async fn run_move(
             to,
             force,
             deps,
+            rsync,
         } => {
             let p = profiles.route(session_id).await?;
             let cmd = source::StartCmd {
@@ -2594,6 +2597,7 @@ async fn run_move(
                 to: to.clone(),
                 force: *force,
                 deps: *deps,
+                rsync: *rsync,
             };
             source::start(ctx, &p.id, cmd)?;
             Some(session_id.clone())
@@ -3967,6 +3971,7 @@ esac
                 to: "mini-1".into(),
                 force: false,
                 deps: false,
+                rsync: false,
             };
             assert_eq!(session_of(&start), Some("s1"));
             assert_eq!((kind_of(&start), target_of(&start)), ("move_start", "s1"));
@@ -4036,6 +4041,7 @@ esac
                 to: "mini-1".into(),
                 force: false,
                 deps: false,
+                rsync: false,
             };
             assert!(run_move(&t.set, &ctx, &start).await.is_err());
             // An abort is kept, so a late start is refused.

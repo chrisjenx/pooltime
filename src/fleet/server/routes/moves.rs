@@ -199,6 +199,19 @@ pub(crate) fn start_move(
         let deps = [&from, &to]
             .iter()
             .all(|m| reg.has_capability(m, capability::MOVE_DEPS));
+        // The files go over SSH when both ends can and the target takes shells from the
+        // source; otherwise (and whenever that fails) as the whole pack.
+        let rsync = [&from, &to]
+            .iter()
+            .all(|m| reg.has_capability(m, capability::MOVE_RSYNC))
+            && reg
+                .ssh_allowed(
+                    &to,
+                    Some(&from),
+                    &crate::fleet::ssh::machine_label(&from),
+                    now,
+                )
+                .is_ok();
         let mut rec = MoveRecord::new(
             new_move_id(),
             session_id.clone(),
@@ -212,6 +225,7 @@ pub(crate) fn start_move(
             SystemTime::now(),
         );
         rec.deps = deps;
+        rec.rsync = rsync;
         rec
     };
     let (id, to) = (rec.id.clone(), rec.to.clone());
