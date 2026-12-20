@@ -1703,7 +1703,8 @@ the fleet server (`pooltime server run`, its service, or `pooltime serve` when t
 config is read at start. Nothing changes for your sessions yet: every project and session of the
 pooled profile starts at `watch`, which lists stalls with the session's own question and runs no
 model (other profiles stay `off`; see [Automating a work profile](#automating-a-work-profile)). Then,
-one project at a time:
+one project at a time (a project is a GitHub repo, `owner/repo`: its worktrees, branches and folders
+share its level, care, figures and suggestions; a folder outside GitHub is its own project):
 
 1. Raise a project to `shadow` to gather figures: the assistant judges each stall and shows what it
    would have said beside the item, and sends nothing.
