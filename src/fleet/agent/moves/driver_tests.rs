@@ -1981,6 +1981,7 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
                 head: head.clone(),
                 kept: head.clone(),
                 index_tree: None,
+                ahead_ok: false,
             },
             carried: vec!["notes/plan.md".into(), "notes/written.md".into()],
             picked_at: Some(picked),
@@ -2066,6 +2067,78 @@ async fn a_session_from_a_main_checkout_goes_into_the_targets_clean_main_checkou
 }
 
 #[tokio::test]
+async fn a_main_checkout_ahead_of_the_session_takes_its_work_on_top() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    // The mini has the session's commit, then one more of its own.
+    let theirs = git(&w.folder, &["rev-parse", "HEAD"]);
+    git(
+        &w.tgt_repo,
+        &["fetch", "-q", &w.folder.display().to_string(), &theirs],
+    );
+    git(&w.tgt_repo, &["merge", "-q", "--ff-only", &theirs]);
+    // The mini's main moved on since (a file the session never touched).
+    write(&w.tgt_repo.join("later.txt"), "newer\n");
+    git(&w.tgt_repo, &["add", "later.txt"]);
+    git(&w.tgt_repo, &["commit", "-qm", "newer on the mini"]);
+    let ahead = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    let rec = w.prepared().await;
+    assert!(rec.adopted, "{:?}", rec.detail);
+    assert_eq!(rec.workdir.as_deref(), Some(w.tgt_repo.as_path()));
+    assert_eq!(
+        git(&w.tgt_repo, &["rev-parse", "HEAD"]),
+        ahead,
+        "the branch stays"
+    );
+    let read = |rel: &str| std::fs::read_to_string(w.tgt_repo.join(rel)).ok();
+    assert_eq!(read("README.md").as_deref(), Some("hello, moved\n"));
+    assert_eq!(read("later.txt").as_deref(), Some("newer\n"));
+    assert!(!w.tgt_repo.join(".claude/worktrees").exists());
+    // An abort puts it back as it was found.
+    let id = w.move_id();
+    abort(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
+    assert_eq!(read("README.md").as_deref(), Some("hello\n"));
+    assert_eq!(git(&w.tgt_repo, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_main_checkout_ahead_whose_change_conflicts_gets_a_worktree() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    // The mini has the session's commit, then one more of its own.
+    let theirs = git(&w.folder, &["rev-parse", "HEAD"]);
+    git(
+        &w.tgt_repo,
+        &["fetch", "-q", &w.folder.display().to_string(), &theirs],
+    );
+    git(&w.tgt_repo, &["merge", "-q", "--ff-only", &theirs]);
+    // The mini changed the very line the session changed.
+    write(&w.tgt_repo.join("README.md"), "hello from the mini\n");
+    git(&w.tgt_repo, &["commit", "-qam", "the mini's own readme"]);
+    let ahead = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    let rec = w.prepared().await;
+    assert!(!rec.adopted);
+    assert!(rec.home.is_none());
+    let wt = rec.workdir.unwrap();
+    assert!(
+        wt.starts_with(w.tgt_repo.join(".claude/worktrees")),
+        "{}",
+        wt.display()
+    );
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
+    assert_eq!(
+        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
+        "hello from the mini\n"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
 async fn a_dirty_main_checkout_on_the_target_is_left_alone() {
     let w = World::new(false, false, Duration::from_secs(20)).await;
     write(&w.tgt_repo.join("README.md"), "someone's edit\n");
@@ -2101,6 +2174,7 @@ async fn a_changed_home_gets_a_new_worktree() {
                 head: head.clone(),
                 kept: head,
                 index_tree: None,
+                ahead_ok: false,
             },
             carried: vec![],
             picked_at: None,

@@ -18,9 +18,9 @@ use crate::fleet::agent::{clone, trust};
 use crate::fleet::proto::{valid_github_project, MoveSide, MoveStep, PackRef};
 
 /// How long no peers stand-in is made for a session resumed here (it is local by then).
-const STANDIN_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
+pub(super) const STANDIN_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long the resume waits for a stopped stand-in of the session to go.
-const STANDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+pub(super) const STANDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// What the note says when a session's schedules did not come back.
 pub const NOT_RESTORED: &str = "schedule not restored";
@@ -378,8 +378,10 @@ async fn go_home(
 
 /// Put the session in the repo's main checkout `repo` when that is on the session's branch (or
 /// one with its upstream), clean, with nothing staged or in progress, and at or behind the
-/// session's commit: the branch is fast-forwarded and the session's work put there unstaged,
-/// as when it goes home. Else `None` (it gets a worktree; nothing changed).
+/// session's commit (the branch is fast-forwarded and the session's work put there unstaged,
+/// as when it goes home) or ahead of it (it stays at its commit and the session's uncommitted
+/// changes go on top, when they merge cleanly). Else `None` (it gets a worktree; nothing
+/// changed).
 async fn adopt_main(
     ctx: &MoveCtx,
     rec: &mut AgentMove,
@@ -412,6 +414,7 @@ async fn adopt_main(
         kept: head.clone(),
         head,
         index_tree: None,
+        ahead_ok: true,
     };
     enter_checkout(ctx, rec, repo, dir, code, as_is, true).await
 }
@@ -463,12 +466,7 @@ async fn enter_checkout(
         }
         .into(),
     );
-    // Kept before anything there changes: an abort or a restart meanwhile undoes it.
-    rec.home = Some(to.clone());
-    rec.home_applied = Some(git::planned_home(code, &to));
-    rec.applied = false;
-    rec.adopted = false;
-    ctx.save(rec)?;
+    // The bundle fetched and what changes worked out, before anything in the checkout does.
     let (r, b, c, hm, name) = (
         repo.to_path_buf(),
         dir.join("code.bundle"),
@@ -476,15 +474,38 @@ async fn enter_checkout(
         to.clone(),
         rec.id.clone(),
     );
+    let planned =
+        tokio::task::spawn_blocking(move || git::plan_home(&r, &b, &c, &hm, &name)).await?;
+    let plan = match planned {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            drop_incoming(repo, &rec.id);
+            tracing::info!(move_id = %rec.id, "{what}: its branch went another way, or its changes don't merge there");
+            return Ok(None);
+        }
+        Err(e) => {
+            drop_incoming(repo, &rec.id);
+            tracing::info!(move_id = %rec.id, "{what}: {e:#}");
+            return Ok(None);
+        }
+    };
+    // Kept before anything there changes: an abort or a restart meanwhile undoes it.
+    rec.home = Some(to.clone());
+    rec.home_applied = Some(plan.clone());
+    rec.applied = false;
+    rec.adopted = false;
+    ctx.save(rec)?;
+    let (hm, p) = (to.clone(), plan.clone());
     let (moves, mid) = (ctx.moves.clone(), rec.id.clone());
     let go_on = move || {
         moves
             .get(&mid)
             .is_some_and(|r| !matches!(r.step, MoveStep::Aborting | MoveStep::Aborted))
     };
-    let applied =
-        tokio::task::spawn_blocking(move || git::apply_home(&r, &b, &c, &hm, &name, &go_on))
-            .await?;
+    let applied = tokio::task::spawn_blocking(move || {
+        git::apply_plan(&hm, &p, &go_on).map(|done| done.then_some(p))
+    })
+    .await?;
     match applied {
         Ok(Some(a)) => {
             rec.ref_name = to.branch.clone();
@@ -752,6 +773,9 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
         let repo = wt.ancestors().nth(3).map(Path::to_path_buf);
         let name = wt.file_name().map(|n| n.to_string_lossy().into_owned());
         if let (Some(repo), Some(name)) = (repo, name) {
+            // A home or main checkout it tried first fetched under the move's id: a cut-off
+            // there (before the record said so) leaves those refs.
+            drop_incoming(&repo, &rec.id);
             if !rec.applied {
                 // Cut off while it was made: its branch, if it made one, is not known yet.
                 let before = std::mem::take(&mut rec.branches_before);
@@ -1090,10 +1114,29 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
     let was = m.code.as_ref().and_then(|c| c.branch.as_deref());
     match rec.ref_name.as_deref() {
         Some(b) if rec.home.is_some() && rec.adopted => {
-            s.push_str(&format!(
-                " That is this machine's main checkout of the repo: branch `{b}`, moved up to \
-                 your latest commit; all changes are unstaged."
-            ));
+            let onto = rec
+                .home_applied
+                .as_ref()
+                .zip(m.code.as_ref())
+                .and_then(|(a, c)| {
+                    (a.new_head != c.head).then(|| a.new_head.chars().take(9).collect::<String>())
+                });
+            let wip = m.code.as_ref().is_some_and(|c| c.wip.is_some());
+            match onto {
+                Some(at) if wip => s.push_str(&format!(
+                    " That is this machine's main checkout of the repo: branch `{b}`, at its \
+                     newer commit `{at}` (yours was behind it); your uncommitted changes are on \
+                     top, unstaged."
+                )),
+                Some(at) => s.push_str(&format!(
+                    " That is this machine's main checkout of the repo: branch `{b}`, at its \
+                     newer commit `{at}` (yours was behind it)."
+                )),
+                None => s.push_str(&format!(
+                    " That is this machine's main checkout of the repo: branch `{b}`, moved up \
+                     to your latest commit; all changes are unstaged."
+                )),
+            }
         }
         Some(b) if rec.home.is_some() => {
             s.push_str(&format!(

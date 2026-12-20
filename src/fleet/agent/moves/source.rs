@@ -984,17 +984,20 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         }
         Err(e) => Err(e),
     };
+    // Its stand-in may be held off (since it moved, or for the job's removal): it runs elsewhere
+    // now, so this machine stands in for it again at once, whether or not the cleanup finished
+    // (a retry holds it off again before removing the job). Not when it came back here.
+    if !matches!(res, Ok(Cleaned::CameBack)) {
+        if let Some(peers) = &ctx.peers {
+            peers.unhold(&rec.session_id).await;
+        }
+    }
     // Only done unmarks the session: until then its stopped job is still here, and a reply
     // must not start it again. The server sends the finish again (and so does a restart).
     match res {
         Ok(Cleaned::Done) => {
             rec.step = MoveStep::Done;
             rec.detail = done_note(ctx, &rec);
-            // Moved here not long ago, its stand-in may still be held off: it runs elsewhere
-            // now, so stand in for it there at once.
-            if let Some(peers) = &ctx.peers {
-                peers.unhold(&rec.session_id).await;
-            }
         }
         Ok(Cleaned::CameBack) => {
             rec.step = MoveStep::Done;
@@ -1151,6 +1154,19 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             return Ok(Cleaned::CameBack);
         }
         if here {
+            // The session runs on the target now, and this machine stands in for it: removing
+            // its job would also end that stand-in (it claims the same ids), and a stand-in that
+            // dies young waits out a backoff, leaving the session unable to message this
+            // machine (or `claude rm` fails under it). Stopped and held off first.
+            if let Some(peers) = &ctx.peers {
+                peers
+                    .release_session(
+                        &sid,
+                        super::target::STANDIN_HOLD,
+                        super::target::STANDIN_WAIT,
+                    )
+                    .await;
+            }
             prof.cli
                 .remove_discarding(&job)
                 .await
@@ -1192,6 +1208,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                             head: code.head.clone(),
                             kept,
                             index_tree: Some(index_tree),
+                            ahead_ok: false,
                         },
                         carried: carried.files,
                         picked_at: carried.at,

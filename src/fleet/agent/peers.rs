@@ -1236,12 +1236,10 @@ impl PeerManager {
     /// End a [`PeerManager::release_session`] hold early: the session moved away from here, so
     /// a stand-in for it on its new machine is wanted at once.
     pub async fn unhold(&self, session_id: &str) {
-        self.shared
-            .registry
-            .lock()
-            .await
-            .held_off
-            .remove(session_id);
+        let mut reg = self.shared.registry.lock().await;
+        reg.held_off.remove(session_id);
+        // A stand-in that died meanwhile (its job removed under it, say) waits no backoff.
+        reg.failures.retain(|k, _| k.2 != session_id);
     }
 
     /// Pids of the running stand-ins.
@@ -1751,6 +1749,11 @@ impl PeerManager {
                 return Ok(c.handle());
             }
             let now = Instant::now();
+            // Held off while its session moves (its job is about to go, or not yet running):
+            // a stand-in started now would die young.
+            if reg.held_off.get(&key.2).is_some_and(|until| now < *until) {
+                bail!("{NONE} (that session is moving; try again shortly)");
+            }
             if reg.backing_off(&key, now) {
                 bail!("{NONE} (its last start failed)");
             }
@@ -2416,6 +2419,18 @@ mod tests {
         m.release_session("aaaa1111", Duration::from_secs(600), Duration::from_secs(5))
             .await;
         assert_eq!(m.standins().await.len(), 0);
+        // Its stand-in died young meanwhile (the move's cleanup removed its job under it): no
+        // backoff once the hold ends.
+        {
+            let mut reg = m.shared.registry.lock().await;
+            let key = (
+                "default".to_owned(),
+                "laptop".to_owned(),
+                "aaaa1111".to_owned(),
+            );
+            reg.failed(&key, t0);
+            reg.failed(&key, t0);
+        }
         m.unhold("aaaa1111").await;
         m.apply("r2", &snapshot, t0 + Duration::from_secs(1))
             .await

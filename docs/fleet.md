@@ -1208,7 +1208,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    to go back to, a session on a branch goes into the target's main checkout the same way when
    that is on the same branch (or one with its upstream), clean, with nothing staged or in
    progress, and at or behind the session's commit; so a session on `main` stays on `main`
-   instead of getting `main-moved-1`. An abort before the start puts it back as it was found. The transcript goes into the target
+   instead of getting `main-moved-1`. When the checkout is ahead of the session's commit (it
+   pulled since), it stays at its newer commit and the session's uncommitted changes are merged
+   onto it, unstaged; if they don't merge cleanly the session gets a worktree instead. An abort
+   before the start puts it back as it was found. The transcript goes into the target
    profile, the ignored files into the new worktree with their own modes, less group/other write
    (back home, an ignored file the session took along that nobody changed since is replaced by its
    newer copy; any other file already there stays), and the folder is trusted for the profile.
@@ -3090,6 +3093,10 @@ also start new fleet sessions with the `fleet_start` tool, and stop or remove th
   peer list, and a message to it can't be delivered: stopped sessions can't be reached, and
   there is no wake of a stopped session. A session that is restarting gets 20 seconds to come
   back before the sender is told it isn't running.
+- **Moves.** While a session moves, its stand-ins are held off. The machine it left stops the
+  stand-in it starts there for the session before removing the session's old job (the stand-in
+  would hold that job), and the stand-in comes back at once when the move ends, without the
+  backoff a stand-in that keeps failing gets.
 - **Not shown elsewhere.** `claude agents` doesn't list stand-ins, and neither do `pooltime
   view`, the phone app or the assistant: they show real sessions only.
 
