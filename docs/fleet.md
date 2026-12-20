@@ -3692,8 +3692,10 @@ fleet machine (for the classifier rules). `pooltime ssh setup` adds one
 `Include ~/.pooltime/ssh/config` line at the top of `~/.ssh/config`, once, and changes nothing
 else. Before it changes the file it keeps a copy as it was (`~/.ssh/config.pooltime-bak`,
 refreshed each time it adds the line); if the file changes while it writes, it reads it again.
-No other pooltime command touches `~/.ssh/config`. A machine name can't end in `.pooltime`
-(joining refuses it), so an alias never means another machine.
+No other pooltime command touches `~/.ssh/config`; it keeps the file's bytes as they are, UTF-8
+or not. A machine name can't end in `.pooltime` (joining refuses it), so an alias never means
+another machine. On a machine that also has a joined view (your laptop) and takes shells from
+every fleet machine, setup ends with a reminder that `[shell] allow_from` can narrow that.
 
 **Your own Host entries win.** If your `~/.ssh/config` (or a file it includes) already has a
 `Host` for a fleet machine's name, by name or by address, that entry is left alone, and pooltime's
@@ -3749,8 +3751,10 @@ hung up.
 **Large copies.** SSH's own flow control, the agent's pipe (which waits for a slow reader instead
 of dropping it) and the server's splice (one frame of at most 1 MiB held each way) keep memory
 bounded, so an `rsync` of a gigabyte streams at the link's speed. A command that stops reading its
-input holds the connection's input back, but never keeps it open: when the connection goes, the
-command is hung up.
+input pauses its whole connection (every channel on it, output included) until it reads again or
+ends; the generated config shares no connections (`ControlMaster no`), so each `ssh` command has
+its own. It never keeps the connection open: when the connection goes, or is idle for
+`idle_minutes`, the command is hung up.
 
 ### Trust model: who can get a shell
 
@@ -3822,7 +3826,8 @@ every profile it serves) and `pooltime secrets guard` add these `autoMode` rules
   machine, so this rule is what stops it.
 
 When a machine joins or leaves, `pooltime ssh setup` brings the environment rule's machine list
-up to date in place. `pooltime agent doctor` and `pooltime secrets guard --check` count these with
+up to date in place, if the entry is still the text pooltime wrote; one you reworded is left as it
+is (and not added a second time). `pooltime agent doctor` and `pooltime secrets guard --check` count these with
 the other guard rules.
 
 **Secrets don't travel over SSH.** Deploy keys and other secrets still come from
