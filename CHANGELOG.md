@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.38.0](https://github.com/chrisjenx/pooltime/compare/v1.37.1...v1.38.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** a shared rule tells every session how fleet machines work ([#235](https://github.com/chrisjenx/pooltime/issues/235)) ([59e1884](https://github.com/chrisjenx/pooltime/commit/59e1884cbd8559956bccb1149b11a9d13cd75c87))
+
+
+### Bug Fixes
+
+* **fleet:** a move doesn't read through a home folder it leaves out for size ([#237](https://github.com/chrisjenx/pooltime/issues/237)) ([ccdffb1](https://github.com/chrisjenx/pooltime/commit/ccdffb171c626a531b0d2c53d8ccc1b5e5a12e54))
+
 ## [1.37.1](https://github.com/chrisjenx/pooltime/compare/v1.37.0...v1.37.1) (2026-12-20)
 
 
