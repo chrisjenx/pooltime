@@ -76,22 +76,29 @@ The case that must work: a session in a repo's main checkout depends on
    profile folder there).
 4. **Secrets never travel as files.** Re-review (12-20): a "private + key-like name" rule alone
    packed tools' logins with plain names (`~/.config/sops/age/keys.txt`, `doctl/config.yaml`,
-   `~/.fly/config.yml`, an `auth.json`, a `cookies.txt`). A file in a carried folder is:
+   `~/.fly/config.yml`, an `auth.json`, a `cookies.txt`); a third review (12-20) found bare
+   name substrings too wide (`hotkeys.json`, `author.txt` became required secrets) and readable
+   files skipping the checks. A file in a carried folder is:
    - a **secret** (restored from Deploy, required) when `files::sensitive` matches it, or it is
-     private (no group or other read) and named like key material (`*.key`, `*.pem`, `*.p12`,
-     `*.pfx`, `*.seal`, `*.jks`, `*.keystore`, `*.gpg`, `*.asc`, `*.age`, `*.kdbx`, `id_*`, or a
-     name containing `auth`, `key`, `apikey`, `api_key`, `cookie`, `session`, `oauth`, `bearer`,
-     `token`, `secret`, `credential`, `password`, `passwd` or `signing`) or its first 4 KiB hold
-     key material (`-----BEGIN `, `AGE-SECRET-KEY-`, `PuTTY-User-Key-File`, `"private_key"`,
-     `"refresh_token"`, `"access_token"`);
-   - **data**, carried with its mode, when it is readable by others, or private and looks like
+     private (no group or other access, `mode & 0o077 == 0`) and either its first 4 KiB hold key
+     material (`-----BEGIN `, `AGE-SECRET-KEY-`, `PuTTY-User-Key-File`, `"private_key"`,
+     `"refresh_token"`, `"access_token"`) or its name is a key's by whole word parts or
+     extension (`*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem`, `*.p12`, `*.pfx`,
+     `*.seal`, `*.jks`, `*.keystore`, `*.gpg`, `*.asc`, `*.age`, `*.kdbx`, `id_*`, or a part
+     `token`, `secret`, `credential`, `password`, `passwd`, `signing`, plurals too) **and** it
+     looks like a key: bytes that are not text, or one word of 16 to 1024 key characters, at
+     most 64 KiB (this keeps a raw signing key with no PEM armour a secret);
+   - **left** (neither packed nor required, listed in the note as a private file left on the
+     source) when the name or content check hits but it is not that: readable by others, or
+     named like a key without looking like one; when it is private and not data; or when it is
+     private data holding a credential anywhere in it (`-----BEGIN `, `PRIVATE KEY`,
+     `AGE-SECRET-KEY-`, `Bearer `, `ghp_`, `github_pat_`, `xoxb-`, `xoxp-`, `AKIA`,
+     `"refresh_token"`);
+   - **data**, carried with its mode, otherwise: readable by others, or private and looking like
      data (SQLite's header, `.db`, `.sqlite`, `.log`, `.jsonl`, `.ndjson`, `.csv`, `.parquet`,
-     empty, or over 64 KiB);
-   - else **left**: neither packed nor required, and listed in the note as a private file left
-     on the source, so nothing is packed silently and the move isn't blocked.
+     empty, or over 64 KiB).
 
-   A script the session sources that is named like a secret is one whatever its mode. The
-   folders of tools' logins are never carried: `sops`, `age`, `glab-cli`, `doctl`, `railway`,
+   The folders of tools' logins are never carried: `sops`, `age`, `glab-cli`, `doctl`, `railway`,
    `wrangler`, `fly`, `netlify`, `heroku`, `stripe`, `kaggle`, `turborepo` (under `~/.config` and
    as `~/.<tool>`). Env files the session sources or reads (by name `.env`, `*.env`, `.envrc`,
    `.env.*`, or a sourced file in a carried folder whose every line is `[export ]NAME=…`) are secrets too, wherever
@@ -118,8 +125,9 @@ The case that must work: a session in a repo's main checkout depends on
      it compares the values of the keys the session uses with Deploy's, by SHA-256 of the trimmed
      value in memory (as `secrets add` does), and puts only the names that differ in the
      manifest; the target's note names those it restored. This runs before the wind-down, never
-     waits for another `bw` user, and gives up after 20 seconds (the note says it was not
-     compared), so a stopped session never waits on Bitwarden.
+     waits for another `bw` user, and gives up after 20 seconds, so a stopped session never waits
+     on Bitwarden. Not read (no login, busy, an error) or too slow: the note says the keys were
+     not compared.
      `pooltime secrets add` does the same for a name already in the collection and says so by
      name.
    - A target that already has the file, or the keys, keeps its own and reads nothing.

@@ -652,9 +652,11 @@ pub(super) fn folder_of(rel: &Path) -> Result<PathBuf, Option<&'static str>> {
     Ok(parts[..depth].iter().collect())
 }
 
-/// Whether a file's name looks like key material: `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.seal`
-/// and other key stores, `id_*`, or a name with a word such as `key`, `token`, `secret`,
-/// `auth`, `session`, `cookie` or `password` in it.
+/// Whether a file's name looks like key material, by whole word parts (split at anything but
+/// letters and digits) or extension: `*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and
+/// other key stores, `id_*`, or a part `token`, `secret`, `credential`, `password`, `passwd` or
+/// `signing` (plurals too). `hotkeys.json`, `keyboard.json`, `monkey.png` and `author.txt` are
+/// not.
 pub(super) fn key_like(rel: &Path) -> bool {
     let n = rel
         .file_name()
@@ -673,28 +675,27 @@ pub(super) fn key_like(rel: &Path) -> bool {
         ".age",
         ".kdbx",
     ];
-    const WORDS: &[&str] = &[
-        "auth",
+    const PARTS: &[&str] = &[
         "key",
         "apikey",
-        "api_key",
-        "cookie",
-        "session",
-        "oauth",
-        "bearer",
         "token",
+        "tokens",
         "secret",
+        "secrets",
         "credential",
+        "credentials",
         "password",
+        "passwords",
         "passwd",
         "signing",
     ];
     EXT.iter().any(|e| n.ends_with(e))
         || n.starts_with("id_")
-        || WORDS.iter().any(|w| n.contains(w))
+        || n.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|p| PARTS.contains(&p))
 }
 
-/// Text that marks key material, looked for in a private file's first bytes.
+/// Text that marks key material, looked for in every file's first bytes.
 const KEY_MATERIAL: &[&str] = &[
     "-----BEGIN ",
     "AGE-SECRET-KEY-",
@@ -704,7 +705,22 @@ const KEY_MATERIAL: &[&str] = &[
     "\"access_token\"",
 ];
 
-/// How many of a private file's first bytes are looked at.
+/// Text that marks a credential inside a private data file (a log, a database), looked for in
+/// all of it.
+const CREDENTIALS: &[&[u8]] = &[
+    b"-----BEGIN ",
+    b"PRIVATE KEY",
+    b"AGE-SECRET-KEY-",
+    b"Bearer ",
+    b"ghp_",
+    b"github_pat_",
+    b"xoxb-",
+    b"xoxp-",
+    b"AKIA",
+    b"\"refresh_token\"",
+];
+
+/// How many of a file's first bytes are looked at.
 const HEAD: usize = 4096;
 /// A private file bigger than this is data.
 const DATA_SIZE: u64 = 64 << 10;
@@ -714,9 +730,9 @@ const DATA_SIZE: u64 = 64 << 10;
 enum Kind {
     /// Packed and carried, its mode kept.
     Data,
-    /// Restored from Deploy, never packed.
+    /// Restored from Deploy, never packed: the move needs it.
     Secret,
-    /// Private, and neither: left on the source, and said.
+    /// Maybe a secret: left on the source (never packed, never required), and said.
     Private,
 }
 
@@ -730,31 +746,81 @@ fn head(p: &Path) -> Vec<u8> {
     b
 }
 
-/// What the file `abs` (home-relative `rel`) is. [`sensitive`] is a secret whatever its mode.
-/// A private one (no group or other read) is a secret when named like key material
-/// ([`key_like`]) or holding some ([`KEY_MATERIAL`]); data when it looks like data (an SQLite
-/// database, a `.db`, `.sqlite`, `.log`, `.jsonl`, `.ndjson`, `.csv` or `.parquet`, or over 64
-/// KiB); else left. Another (readable by others) is data, unless it is a script the session
-/// `sourced` named like key material.
-fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, sourced: bool) -> Kind {
+/// Whether `p` holds one of [`CREDENTIALS`] anywhere (read in pieces that overlap).
+fn holds_credentials(p: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(p) else {
+        return false;
+    };
+    let keep = CREDENTIALS.iter().map(|c| c.len()).max().unwrap_or(0);
+    let mut buf = vec![0u8; 1 << 20];
+    let mut tail: Vec<u8> = Vec::new();
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => n,
+        };
+        tail.extend_from_slice(&buf[..n]);
+        if CREDENTIALS
+            .iter()
+            .any(|c| tail.windows(c.len()).any(|w| w == *c))
+        {
+            return true;
+        }
+        let cut = tail.len().saturating_sub(keep);
+        tail.drain(..cut);
+    }
+}
+
+/// Whether a file's first bytes `h` (of a file `len` long) look like a raw key: up to 64 KiB of
+/// bytes that are not text, or one word of 16 to 1024 key characters (hex, base64).
+fn raw_key(h: &[u8], len: u64) -> bool {
+    if len == 0 || len > DATA_SIZE {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(h) else {
+        return true;
+    };
+    if text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return true;
+    }
+    let t = text.trim();
+    (16..=1024).contains(&t.len())
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
+}
+
+/// What the file `abs` (home-relative `rel`) is:
+/// - a **secret** when [`sensitive`] matches it, or it is private (no group or other access)
+///   and holds key material ([`KEY_MATERIAL`]), or is named like it ([`key_like`]) and looks
+///   like a key ([`raw_key`]);
+/// - **left** (named or holding key material but not a private key file, a private file that
+///   is not data, or private data holding a credential, [`CREDENTIALS`]);
+/// - else **data**: readable by others, or private and looking like data (an SQLite database,
+///   a `.db`, `.sqlite`, `.log`, `.jsonl`, `.ndjson`, `.csv` or `.parquet`, empty, or over 64
+///   KiB).
+fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     if sensitive(rel) {
         return Kind::Secret;
     }
-    let private = meta.permissions().mode() & 0o044 == 0;
+    let private = meta.permissions().mode() & 0o077 == 0;
+    let h = head(abs);
+    let material = KEY_MATERIAL
+        .iter()
+        .any(|k| String::from_utf8_lossy(&h).contains(k));
+    let named = key_like(rel);
     if !private {
-        return if sourced && key_like(rel) {
-            Kind::Secret
+        // Not a key file anyone keeps private: never required, never packed.
+        return if named || material {
+            Kind::Private
         } else {
             Kind::Data
         };
     }
-    if key_like(rel) {
+    if material || (named && raw_key(&h, meta.len())) {
         return Kind::Secret;
     }
-    let h = head(abs);
-    let text = String::from_utf8_lossy(&h);
-    if KEY_MATERIAL.iter().any(|k| text.contains(k)) {
-        return Kind::Secret;
+    if named {
+        return Kind::Private;
     }
     let n = rel
         .file_name()
@@ -767,7 +833,7 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, sourced: bool) -> Kind
         || DATA_EXT.iter().any(|e| n.ends_with(e))
         || meta.len() > DATA_SIZE
         || meta.len() == 0;
-    if data {
+    if data && !holds_credentials(abs) {
         Kind::Data
     } else {
         Kind::Private
@@ -1092,13 +1158,12 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
             if env_files.contains_key(&hrel) {
                 continue;
             }
-            // A script it sources (not only `NAME=` lines): the keys it names count, and one
-            // named like a secret is one, whatever its mode.
+            // A script it sources (not only `NAME=` lines): the keys it names count.
             let sourced = homes.iter().any(|h| uses.sourced.contains(&h.join(&hrel)));
             if sourced {
                 scanned.push(fabs.join(&rel));
             }
-            let k = kind(&fabs.join(&rel), &hrel, &m, sourced);
+            let k = kind(&fabs.join(&rel), &hrel, &m);
             if k == Kind::Private {
                 note(shown(&hrel), PRIVATE_LEFT, m.len());
                 continue;
@@ -1436,8 +1501,8 @@ mod tests {
         put(&st.join("big-private.db"), &vec![1u8; 5000], 0o600);
         put(&st.join("big.key"), &vec![1u8; 5000], 0o600);
         put(&st.join("settings.yml"), b"plain", 0o600);
-        // A script it sources, named like a secret: restored from Deploy whatever its mode, and
-        // the keys it names count.
+        // A script it sources, named like a secret but readable by others: left on the source,
+        // and the keys it names still count.
         put(
             &st.join("api-token.sh"),
             b"login() { curl -H \"$D_KEY\" x; }\n",
@@ -1529,13 +1594,11 @@ mod tests {
                 PathBuf::from(".app-state/tools/sync.py"),
             ]
         );
-        assert_eq!(
-            d.secret_files,
-            [
-                PathBuf::from(".app-state/api-token.sh"),
-                PathBuf::from(".app-state/signing")
-            ]
-        );
+        assert_eq!(d.secret_files, [PathBuf::from(".app-state/signing")]);
+        assert!(d
+            .not_carried
+            .iter()
+            .any(|s| s.path == "~/.app-state/api-token.sh" && s.why == PRIVATE_LEFT));
         let big = d
             .not_carried
             .iter()
@@ -1613,52 +1676,74 @@ mod tests {
         assert!(d.needs_secrets());
         assert_eq!(
             d.summary().unwrap(),
-            "carrying ~/.app-state/ (0.0 MiB), project memory, rules, 6 secrets from Deploy"
+            "carrying ~/.app-state/ (0.0 MiB), project memory, rules, 5 secrets from Deploy"
         );
     }
 
     #[test]
     fn what_a_file_in_a_carried_folder_is() {
         let tmp = tempfile::tempdir().unwrap();
-        let k = |rel: &str, body: &[u8], mode: u32, sourced: bool| {
+        let k = |rel: &str, body: &[u8], mode: u32| {
             let abs = tmp.path().join(rel);
             put(&abs, body, mode);
             let m = std::fs::metadata(&abs).unwrap();
-            kind(&abs, Path::new(rel), &m, sourced)
+            kind(&abs, Path::new(rel), &m)
         };
-        // Private and named like key material, or holding some: secrets.
-        for name in [
-            "a/x.key",
-            "a/x.pem",
-            "a/x.p12",
-            "a/x.pfx",
-            "a/id_deploy",
-            "a/api-token",
-            "a/client_secret.txt",
-            "a/credentials",
-            "a/password.txt",
-            "a/vault.seal",
-            "a/auth.json",
-            "a/session",
-            "a/cookies.txt",
-            "a/keys.txt",
-            "a/oauth.yml",
-        ] {
-            assert_eq!(k(name, b"x", 0o600, false), Kind::Secret, "{name}");
-        }
+        const OPENSSH: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n";
+        // Private and holding key material, or named like a key and looking like one: secrets.
         for body in [
-            &b"-----BEGIN OPENSSH PRIVATE KEY-----\n"[..],
+            OPENSSH,
             b"# created\nAGE-SECRET-KEY-1QQQ\n",
             b"PuTTY-User-Key-File-3: ssh-ed25519\n",
             b"{\"private_key\": \"x\"}",
             b"{\"refresh_token\": \"x\"}",
             b"{\"access_token\": \"x\"}",
         ] {
-            assert_eq!(k("a/config.yml", body, 0o600, false), Kind::Secret);
+            assert_eq!(k("a/config.yml", body, 0o600), Kind::Secret);
         }
-        // Private data: carried, still private.
+        let token = b"FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000";
+        for name in [
+            "a/x.key",
+            "a/deploy_key",
+            "a/deploy-key",
+            "a/api_key",
+            "a/apikey",
+            "a/x.pem",
+            "a/id_deploy",
+            "a/api-token",
+            "a/client_secret.txt",
+            "a/credentials",
+            "a/password.txt",
+            "a/signing",
+        ] {
+            assert_eq!(k(name, token, 0o600), Kind::Secret, "{name}");
+        }
+        assert_eq!(k("a/signing", &[7u8; 64], 0o600), Kind::Secret, "raw bytes");
+        // Named like a key without looking like one: left, never required.
         assert_eq!(
-            k("a/state.bin", b"SQLite format 3\0rest", 0o600, false),
+            k("a/token-notes.md", b"how the token is made", 0o600),
+            Kind::Private
+        );
+        // Not key names: `hotkeys.json` and the like are data, or left when private; never
+        // required.
+        for name in [
+            "a/hotkeys.json",
+            "a/keyboard.json",
+            "a/monkey.png",
+            "a/author.txt",
+        ] {
+            assert_eq!(k(name, token, 0o644), Kind::Data, "{name}");
+            assert_eq!(k(name, token, 0o600), Kind::Private, "{name}");
+        }
+        // Readable by others and named like a key or holding one: left, never packed, never
+        // required.
+        assert_eq!(k("a/deploy_key", OPENSSH, 0o644), Kind::Private);
+        assert_eq!(k("a/notes.txt", OPENSSH, 0o640), Kind::Private);
+        assert_eq!(k("a/api-token", token, 0o644), Kind::Private);
+        assert_eq!(k("a/readme.md", b"hello", 0o644), Kind::Data);
+        // Private data: carried, still private, unless it holds a credential.
+        assert_eq!(
+            k("a/state.bin", b"SQLite format 3\0rest", 0o600),
             Kind::Data
         );
         for name in [
@@ -1670,28 +1755,31 @@ mod tests {
             "a/t.csv",
             "a/t.parquet",
         ] {
-            assert_eq!(k(name, b"x", 0o600, false), Kind::Data, "{name}");
+            assert_eq!(k(name, b"x", 0o600), Kind::Data, "{name}");
         }
+        let mut big = vec![b'x'; 2 << 20];
+        assert_eq!(k("a/big.yml", &big, 0o600), Kind::Data);
+        // A credential deep in a big log (past the first read) is found.
+        let at = (1 << 20) - 3;
+        big[at..at + 12].copy_from_slice(b"Bearer ghp_x");
+        assert_eq!(k("a/big.log", &big, 0o600), Kind::Private);
         assert_eq!(
-            k("a/big.yml", &vec![b'x'; 65 << 10], 0o600, false),
-            Kind::Data
+            k("a/run.log", b"GET / Authorization: Bearer ghp_abc\n", 0o600),
+            Kind::Private
         );
-        assert_eq!(k("a/empty.lock", b"", 0o600, false), Kind::Data);
-        // Any other private file is left, never packed, never required.
+        assert_eq!(k("a/empty.lock", b"", 0o600), Kind::Data);
+        // Any other private file is left.
         for name in [
             "a/config.yml",
             "a/config.json",
             "a/default.toml",
-            "a/notes.md",
+            "a/auth.json",
         ] {
-            assert_eq!(k(name, b"plain", 0o600, false), Kind::Private, "{name}");
+            assert_eq!(k(name, b"plain", 0o600), Kind::Private, "{name}");
         }
-        assert_eq!(k("a/no-read.yml", b"plain", 0o620, false), Kind::Private);
-        // Readable by others: data, unless sensitive or a sourced key-named script.
-        assert_eq!(k("a/api-token", b"x", 0o644, false), Kind::Data);
-        assert_eq!(k("a/api-token.sh", b"x", 0o644, true), Kind::Secret);
-        assert_eq!(k("a/.env", b"A=1", 0o644, false), Kind::Secret);
-        assert_eq!(k("a/id_rsa", b"x", 0o644, false), Kind::Secret);
+        // Sensitive: a secret whatever its mode.
+        assert_eq!(k("a/.env", b"A=1", 0o644), Kind::Secret);
+        assert_eq!(k("a/id_rsa", b"x", 0o644), Kind::Secret);
     }
 
     #[test]
@@ -1738,7 +1826,11 @@ mod tests {
             })
             .collect();
         put(&home.join(".noisy/data.bin"), &noise, 0o644);
-        put(&home.join(".noisy/api.key"), b"k", 0o600);
+        put(
+            &home.join(".noisy/api.key"),
+            b"FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000",
+            0o600,
+        );
         put(&home.join(".small/a.txt"), b"small", 0o644);
         let t = tmp.path().join("t.jsonl");
         std::fs::write(

@@ -2479,7 +2479,7 @@ async fn an_abort_undoes_restored_dependencies() {
     let mut w = World::new(false, false, Duration::from_secs(20)).await;
     let st = w.root.join("home/.app-state");
     write(&st.join("results/r1.json"), "{}");
-    write(&st.join("signing"), "KEY");
+    write(&st.join("signing"), "FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000");
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(st.join("signing"), std::fs::Permissions::from_mode(0o600))
@@ -2495,7 +2495,10 @@ async fn an_abort_undoes_restored_dependencies() {
             keys: Default::default(),
             files: BTreeMap::from([(
                 "file:~/.app-state/signing".to_owned(),
-                Secret::new(base64::engine::general_purpose::STANDARD.encode("KEY")),
+                Secret::new(
+                    base64::engine::general_purpose::STANDARD
+                        .encode("FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000"),
+                ),
             )]),
         })
     });
@@ -2543,7 +2546,7 @@ async fn an_abort_undoes_restored_dependencies() {
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
     assert_eq!(
         std::fs::read_to_string(home2.join(".app-state/signing")).unwrap(),
-        "KEY"
+        "FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000"
     );
     assert!(home2.join(".app-state/results/r1.json").is_file());
     target::abort(&w.tgt.ctx, &id).unwrap();

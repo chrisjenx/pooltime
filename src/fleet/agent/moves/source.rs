@@ -780,8 +780,8 @@ const COMPARE_WITHIN: Duration = Duration::from_secs(20);
 
 /// The env keys the session uses whose value in Deploy (read with `read`) differs from the one
 /// in its env file here: names only, the values compared by hash in memory and never kept.
-/// Deploy unreadable here (no login for the fleet, `bw` busy): none. `None` when reading it took
-/// longer than `within` (the read is left to finish on its own).
+/// `None` (not compared) when Deploy can't be read here (no login for the fleet, `bw` busy, an
+/// error) or reading it takes longer than `within` (the read is left to finish on its own).
 fn deploy_differs(
     d: &deps::Deps,
     home: &Path,
@@ -801,10 +801,9 @@ fn deploy_differs(
     std::thread::spawn(move || {
         let _ = tx.send(read());
     });
-    let entries = match rx.recv_timeout(within) {
-        Ok(Ok(e)) => e,
-        Ok(Err(_)) => return Some(Vec::new()),
-        Err(_) => return None,
+    // Not read (no login here, `bw` busy, an error) or not in time: not compared, and said.
+    let Ok(Ok(entries)) = rx.recv_timeout(within) else {
+        return None;
     };
     let digest = crate::secrets::add::digest;
     let mut out = Vec::new();
@@ -1644,6 +1643,48 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deploy_that_cant_be_read_is_not_compared() {
+        use crate::secrets::{Entries, Keys, Secret};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(".infra.env"),
+            "export A=here\nexport B=same\n",
+        )
+        .unwrap();
+        let d = deps::Deps {
+            env_files: vec![deps::EnvNeed {
+                path: ".infra.env".into(),
+                keys: vec!["A".into(), "B".into()],
+            }],
+            ..deps::Deps::default()
+        };
+        let busy: super::super::DeployRead =
+            Arc::new(|| Err(crate::secrets::bw::Busy(Duration::ZERO).into()));
+        assert_eq!(deploy_differs(&d, tmp.path(), busy, COMPARE_WITHIN), None);
+        let slow: super::super::DeployRead = Arc::new(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(Entries::default())
+        });
+        assert_eq!(
+            deploy_differs(&d, tmp.path(), slow, Duration::from_millis(50)),
+            None
+        );
+        let read: super::super::DeployRead = Arc::new(|| {
+            Ok(Entries {
+                keys: Keys::from(std::collections::BTreeMap::from([
+                    ("A".to_owned(), Secret::new("there")),
+                    ("B".to_owned(), Secret::new(" same ")),
+                ])),
+                files: Default::default(),
+            })
+        });
+        assert_eq!(
+            deploy_differs(&d, tmp.path(), read, COMPARE_WITHIN),
+            Some(vec!["A".to_owned()])
+        );
+    }
 
     #[test]
     fn launch_flags_are_read_from_respawn_flags() {

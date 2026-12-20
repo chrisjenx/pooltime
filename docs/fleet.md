@@ -1354,14 +1354,19 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   profile folder, outside `rules/`, so only the target's own rules apply; the note says where. Config sync carries rules, and memory of the repos it knows, only when
   `[share]` is on; carrying them here as well changes nothing when they are already equal.
 - **Secrets never travel over the fleet.** A file in a carried folder that pooltime treats as
-  sensitive (a key, `.env`, credentials, …) is a secret. So is a private one (no group or other
-  read) named like key material (`*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.seal`, `id_*`, or a name
-  with `key`, `token`, `secret`, `auth`, `session`, `cookie`, `oauth`, `bearer`, `credential`,
-  `password`, `passwd` or `signing` in it) or holding some in its first 4 KiB (`-----BEGIN `,
-  `AGE-SECRET-KEY-`, a PuTTY key, `"private_key"`, `"refresh_token"`, `"access_token"`). A
+  sensitive (a key, `.env`, credentials, …) is a secret, whatever its mode. So is a private one
+  (no group or other access) holding key material in its first 4 KiB (`-----BEGIN `,
+  `AGE-SECRET-KEY-`, a PuTTY key, `"private_key"`, `"refresh_token"`, `"access_token"`), or
+  named like a key (`*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and other key stores,
+  `id_*`, or a word `token`, `secret`, `credential`, `password`, `passwd` or `signing` in its
+  name; `hotkeys.json` or `author.txt` are not) and looking like one (bytes that are not text,
+  or one word of 16 to 1024 key characters). A file named or holding a key that is not one of
+  those (readable by others, or not key-shaped) is left on the source, never required. A
   private file that looks like data (an SQLite database, `*.db`, `*.sqlite`, `*.log`, `*.jsonl`,
-  `*.ndjson`, `*.csv`, `*.parquet`, or over 64 KiB) goes, still private. Any other private file
-  is neither packed nor required: the note lists it as a private file left on the source.
+  `*.ndjson`, `*.csv`, `*.parquet`, or over 64 KiB) goes, still private, unless it holds a
+  credential anywhere (`PRIVATE KEY`, `Bearer `, `ghp_`, `github_pat_`, `xoxb-`, `xoxp-`, `AKIA`,
+  …), when it is left. Any other private file is left too. The note lists every file left as a
+  private file left on the source.
   Secrets are not packed. Neither is an env file the session sources or reads
   (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
   `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file
@@ -1374,8 +1379,8 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   or the keys, keeps its own. Values never enter a transcript, a log, argv or the pack. When the
   source can read Deploy too, it compares the keys the session uses with Deploy's, by hash in
   memory, before the session is told anything (never waiting for another `bw` user, and for 20
-  seconds at most; past that it skips the comparison and the note says so), and the note names
-  those whose value differs.
+  seconds at most), and the note names those whose value differs. When it can't (no login there,
+  `bw` busy, an error, too slow), the note says the keys were not compared.
 - **Missing from Deploy.** Before it unpacks anything, the target checks Deploy. When something
   is missing, the move fails before its commit (the session carries on at the source) and says
   what by name, never by value, with the one command that adds exactly those from the files on

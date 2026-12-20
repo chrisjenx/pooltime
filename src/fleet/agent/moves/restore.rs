@@ -427,6 +427,9 @@ fn env_dest(here: &Here<'_>, e: &EnvNeed, deps: &Deps) -> Result<PathBuf, String
         safe_dest(here.home, parent).map_err(|e| format!("{e:#}"))?;
     }
     let at = here.home.join(rel);
+    if in_profile(&at, here.profiles) {
+        return Err("in a Claude Code profile here".into());
+    }
     let Ok(m) = std::fs::symlink_metadata(&at) else {
         return Ok(at);
     };
@@ -1276,6 +1279,12 @@ mod tests {
             n.contains("B in Deploy differ from the ones on laptop"),
             "{n}"
         );
+        d.deploy_not_compared = true;
+        let n = note(&d, &w, "laptop", &[], &[]);
+        assert!(
+            n.contains("laptop could not compare its env keys with Deploy's in time"),
+            "{n}"
+        );
         assert!(!n.contains("VALUE"));
         // The journal alone (the record lost, as after a crash) takes it all back out.
         drop(fx);
@@ -1607,6 +1616,15 @@ mod tests {
             profiles: &profiles,
         };
         assert!(home_dest(&h, Path::new(".st/a"), &d, false).is_err());
+        assert!(env_dest(
+            &h,
+            &EnvNeed {
+                path: ".st/vars".into(),
+                keys: vec!["A".into()],
+            },
+            &d
+        )
+        .is_err());
         // An env file must be listed in a place a move writes, with variable names.
         let env = |p: &str, k: &str| EnvNeed {
             path: p.into(),
