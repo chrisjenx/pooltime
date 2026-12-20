@@ -50,6 +50,11 @@ pub struct MoveArgs {
     /// Give up the session's move instead (until it is committed); it stays where it was.
     #[arg(long)]
     pub abort: bool,
+    /// Only check whether the move can go ahead (the checkout here; the repo, where the session
+    /// would go, free disk, git and Claude Code there) and print what was found. Nothing is
+    /// moved; exits non-zero when the move couldn't go ahead.
+    #[arg(long, conflicts_with = "abort")]
+    pub check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -545,6 +550,30 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
         });
     }
     let to = args.to.unwrap_or_default();
+    if args.check {
+        if !snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::MOVE_CHECK)
+        {
+            println!(
+                "can't check moving {name}: checking a move needs a newer pooltime on the fleet \
+                 server"
+            );
+            return Ok(1);
+        }
+        return Ok(match client.check_move(&sid, &to, args.force).await {
+            Ok(rec) => {
+                let (text, code) = check_report(&name, &rec);
+                println!("{text}");
+                code
+            }
+            Err(e) => {
+                println!("can't check moving {name}: {}", refusal(&e));
+                1
+            }
+        });
+    }
     let accepted = match client.move_session(&sid, &to, args.force).await {
         Ok(a) => a,
         Err(e) => {
@@ -598,6 +627,32 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
             return Ok(code);
         }
     }
+}
+
+/// What `pooltime fleet move --check` prints of a check's record `rec`, and its exit code: 0 when
+/// the move could go ahead.
+fn check_report(name: &str, rec: &MoveRecord) -> (String, i32) {
+    use crate::fleet::proto::MoveStep;
+    let ok = rec.state == MoveStep::Done;
+    let mut lines = vec![format!(
+        "checked moving {name} from {} to {}:",
+        rec.from, rec.to
+    )];
+    for f in &rec.findings {
+        let mark = if f.blocking { "blocks" } else { "ok    " };
+        lines.push(format!("  {mark}  {}", f.text));
+    }
+    // An error the findings don't say (a machine that didn't answer).
+    if !ok && rec.findings.iter().all(|f| !f.blocking) {
+        let why = rec.error.as_deref().unwrap_or("the check did not finish");
+        lines.push(format!("  blocks  {why}"));
+    }
+    lines.push(if ok {
+        format!("{name} can move to {}; nothing was moved", rec.to)
+    } else {
+        format!("{name} can't move to {} now; nothing was moved", rec.to)
+    });
+    (lines.join("\n"), if ok { 0 } else { 1 })
 }
 
 /// How long `pooltime fleet move` waits for the source's cleanup once the target runs the
@@ -748,6 +803,54 @@ mod tests {
         rec.detail = None;
         rec.error = Some("the pack is too big".into());
         assert_eq!(move_line(&rec), "aborted · the pack is too big");
+    }
+
+    #[test]
+    fn a_check_prints_its_findings_and_exits_non_zero_when_blocked() {
+        use crate::fleet::proto::{CheckFinding, CheckKind, MoveStep};
+        let mut rec = MoveRecord::new(
+            "m0123456789abcdef".into(),
+            "s1".into(),
+            "laptop".into(),
+            "mini-1".into(),
+            false,
+            "fix".into(),
+            None,
+            None,
+            None,
+            std::time::SystemTime::now(),
+        );
+        rec.state = MoveStep::Done;
+        rec.findings = vec![CheckFinding::note(
+            CheckKind::Destination,
+            "a new worktree .claude/worktrees/fix",
+        )];
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 0);
+        assert_eq!(
+            text,
+            "checked moving fix from laptop to mini-1:\n  ok      a new worktree \
+             .claude/worktrees/fix\nfix can move to mini-1; nothing was moved"
+        );
+        rec.state = MoveStep::Failed;
+        rec.findings
+            .push(CheckFinding::block(CheckKind::Git, "mini-1 has git 2.25.1"));
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("\n  blocks  mini-1 has git 2.25.1\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("fix can't move to mini-1 now; nothing was moved"));
+        // Failed without a blocking finding (a machine that didn't answer): the error.
+        rec.findings.clear();
+        rec.error = Some("machine mini-1 did not answer the move's check within 60 s".into());
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("  blocks  machine mini-1 did not answer"),
+            "{text}"
+        );
     }
 
     #[test]

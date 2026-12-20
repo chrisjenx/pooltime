@@ -10,6 +10,7 @@
 //! The drivers ([`source`], [`target`]) run each move's steps in the background, started by the
 //! server's commands ([`MoveCtx`]); progress goes out in the agent's report.
 
+pub mod check;
 pub mod conversation;
 pub mod crons;
 pub mod deps;

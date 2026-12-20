@@ -16,3 +16,7 @@ This session's id is `${CLAUDE_SESSION_ID}`. Where to: `$ARGUMENTS` (empty means
 3. If it answers that the move started, say in one line where you are with your work, then end
    your turn: the move happens when this turn ends, and you carry on on the other machine as
    the same session. If it can't move, say why in a line and don't retry.
+
+If the user only asks whether this session could move (not to move it), call `fleet_move` with
+`check: true` as well: it only checks, moves nothing, and answers what the machines found. Pass
+that on and carry on with your turn.

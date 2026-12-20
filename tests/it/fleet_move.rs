@@ -350,6 +350,29 @@ impl Rig {
         out["move_id"].as_str().unwrap().to_owned()
     }
 
+    /// Ask for the move with `body`, then stop the mini once its check has passed (it still
+    /// counts online for a while): the move goes on without it until the unpack.
+    async fn ask_move_then_stop_mini(&mut self, body: Value) -> String {
+        let id = self.ask_move(body).await;
+        self.wait_for("the check passed", &id, |r| r["state"] != "checking")
+            .await;
+        self.mini.stop().await;
+        id
+    }
+
+    /// `POST /fleet/v1/sessions/<sid>/move` with `"check": true`: the check's status code and
+    /// record.
+    async fn check_move(&self) -> (u16, Value) {
+        let r = self
+            .view
+            .req("POST", &format!("/fleet/v1/sessions/{}/move", self.sid))
+            .json(&json!({"to": "mini-1", "check": true}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap())
+    }
+
     async fn record(&self, id: &str) -> Option<Value> {
         let r = self
             .view
@@ -493,8 +516,21 @@ async fn moves_a_session_between_two_agents() {
     .await;
     let main_before = files(&rig.repo);
     let id = rig.ask_move(json!({"to": "@remote"})).await;
-    rig.wait_state(&id, "done").await;
+    let rec = rig.wait_state(&id, "done").await;
     rig.assert_moved(&main_before);
+    // Both machines checked it first, and said where it would go.
+    assert_eq!(rec["check"], true, "{rec}");
+    assert_eq!(rec["survey"]["worktree"], "feat", "{rec}");
+    let texts: Vec<&str> = rec["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["text"].as_str())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.ends_with(".claude/worktrees/feat")),
+        "{rec}"
+    );
     // It was told to wind down first, and its handover reached the moved session.
     let args = rig.laptop.args();
     assert!(
@@ -542,10 +578,11 @@ async fn abort_before_commit_restores_source() {
     )
     .await;
     let main_before = files(&rig.repo);
-    // The mini is gone before it hears of the move (still counted online for a while), so the
-    // move waits for it after the upload.
-    rig.mini.stop().await;
-    let id = rig.ask_move(json!({"to": "mini-1", "force": true})).await;
+    // The mini is gone once it passed the check, before it hears of the unpack (still counted
+    // online for a while), so the move waits for it after the upload.
+    let id = rig
+        .ask_move_then_stop_mini(json!({"to": "mini-1", "force": true}))
+        .await;
     rig.wait_uploaded(&id).await;
     let r = rig
         .view
@@ -653,8 +690,9 @@ async fn server_restart_mid_move_resumes() {
     let main_before = files(&rig.repo);
     // The mini doesn't take the unpack before the restart (it is still counted online): the
     // restarted server, reading the move back, has to send it again.
-    rig.mini.stop().await;
-    let id = rig.ask_move(json!({"to": "@remote", "force": true})).await;
+    let id = rig
+        .ask_move_then_stop_mini(json!({"to": "@remote", "force": true}))
+        .await;
     rig.wait_uploaded(&id).await;
     let server = rig.server.take().unwrap().restart();
     rig.server = Some(server);
@@ -663,6 +701,61 @@ async fn server_restart_mid_move_resumes() {
     rig.mini.start();
     rig.wait_state(&id, "done").await;
     rig.assert_moved(&main_before);
+    rig.laptop.stop().await;
+    rig.mini.stop().await;
+}
+
+#[tokio::test]
+async fn a_check_that_fails_leaves_the_session_untouched_and_a_dry_run_moves_nothing() {
+    let mut rig = Rig::new(
+        "c0ffee05-1111-4222-8333-444455556666",
+        Duration::from_secs(15),
+    )
+    .await;
+    let main_before = files(&rig.repo);
+    // A dry run: both machines answer, nothing is moved or said to the session.
+    let (code, rec) = rig.check_move().await;
+    assert_eq!(code, 200, "{rec}");
+    assert_eq!(rec["state"], "done", "{rec}");
+    assert_eq!(rec["check_only"], true, "{rec}");
+    assert!(
+        rec["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["blocking"] != true),
+        "{rec}"
+    );
+    assert!(rig.mini.record(rec["id"].as_str().unwrap()).is_none());
+    assert!(rig.laptop.record(rec["id"].as_str().unwrap()).is_none());
+
+    // The checkout mid rebase: the move fails at its check, before the session is told.
+    let gitdir = git(
+        &rig.folder,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    );
+    std::fs::create_dir_all(Path::new(&gitdir).join("rebase-merge")).unwrap();
+    let id = rig.ask_move(json!({"to": "mini-1"})).await;
+    let rec = rig.wait_state(&id, "failed").await;
+    assert_eq!(rec["state"], "failed", "{rec}");
+    let error = rec["error"].as_str().unwrap();
+    assert!(error.contains("middle of a rebase"), "{error}");
+    // The dry run says the same, and the session was never wound down, stopped or packed.
+    let (_, dry) = rig.check_move().await;
+    assert_eq!(dry["state"], "failed", "{dry}");
+    let args = rig.laptop.args();
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.starts_with("respawn") || a.starts_with("stop") || a.starts_with("rm")),
+        "{args:?}"
+    );
+    assert!(
+        rig.laptop.record(&id).is_none(),
+        "the source never started it"
+    );
+    assert_eq!(files(&rig.repo), main_before);
+    std::fs::remove_dir_all(Path::new(&gitdir).join("rebase-merge")).unwrap();
     rig.laptop.stop().await;
     rig.mini.stop().await;
 }

@@ -17,8 +17,12 @@ use serde::{Deserialize, Serialize};
 use super::registry::MoveOverlay;
 use super::FleetState;
 use crate::fleet::proto::{
-    Command, CommandResult, MoveProgress, MoveSide, MoveStep, Moving, PackRef, Skipped, UploadState,
+    CheckFinding, Command, CommandResult, MoveProgress, MoveSide, MoveStep, MoveSurvey, Moving,
+    PackRef, Skipped, UploadState,
 };
+
+/// How long the machines have to answer a move's check, from when the move was asked for.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long the target has to report `prepared` after the pack is uploaded.
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -122,6 +126,27 @@ pub struct MoveRecord {
     /// asked to (it falls back to the whole pack by itself).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rsync: bool,
+    /// The target checks the move before the session is told anything
+    /// ([`crate::fleet::proto::capability::MOVE_CHECK`]): the move starts at
+    /// [`MoveStep::Checking`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check: bool,
+    /// The source checks its side first (it lists `move_check` too).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub survey_source: bool,
+    /// Only the check runs (`pooltime fleet move --check`): nothing is moved, and the session's
+    /// row never shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_only: bool,
+    /// The source's answer to the check, once in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survey: Option<MoveSurvey>,
+    /// The target answered the check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
+    /// What the check found, the source's first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<CheckFinding>,
     /// The session's name, passed on resume.
     #[serde(default)]
     pub name: String,
@@ -167,6 +192,11 @@ pub enum MoveEvent {
     /// The owner aborts while the source has been away over [`SOURCE_AWAY`]: the move ends at
     /// once, and the source is told when it next reports.
     AbortSourceAway,
+    /// The source answered the check's [`Command::MoveSurvey`] (`Err`: it could not, saying
+    /// why).
+    Surveyed(Result<MoveSurvey, String>),
+    /// The target answered the check's [`Command::MoveCheck`].
+    Checked(Result<Vec<CheckFinding>, String>),
     Tick,
 }
 
@@ -188,6 +218,15 @@ pub enum MoveAction {
     },
     /// Push "Moved to <machine>" or "Move failed", as the record's state says.
     Notify,
+}
+
+/// The finding texts of a check, the blocking ones (or the others) only.
+pub fn finding_texts(findings: &[CheckFinding], blocking: bool) -> Vec<&str> {
+    findings
+        .iter()
+        .filter(|f| f.blocking == blocking)
+        .map(|f| f.text.as_str())
+        .collect()
 }
 
 impl MoveRecord {
@@ -225,6 +264,12 @@ impl MoveRecord {
             force,
             deps: false,
             rsync: false,
+            check: false,
+            survey_source: false,
+            check_only: false,
+            survey: None,
+            checked: false,
+            findings: Vec::new(),
             name,
             model: None,
             repo,
@@ -272,6 +317,46 @@ impl MoveRecord {
             to: self.to.clone(),
             force: self.force,
             deps: self.deps,
+            rsync: self.rsync,
+        }
+    }
+
+    /// The command the move starts with, and the side it goes to: the check's first question
+    /// while it checks, else the start on the source.
+    pub fn first_command(&self) -> (MoveSide, Command) {
+        if self.state != MoveStep::Checking {
+            (MoveSide::Source, self.start_command())
+        } else if self.awaits_survey() {
+            (MoveSide::Source, self.survey_command())
+        } else {
+            (MoveSide::Target, self.check_command())
+        }
+    }
+
+    /// Checking, and the source's answer is still to come.
+    fn awaits_survey(&self) -> bool {
+        self.state == MoveStep::Checking && self.survey_source && self.survey.is_none()
+    }
+
+    fn survey_command(&self) -> Command {
+        Command::MoveSurvey {
+            move_id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            to: self.to.clone(),
+            deps: self.deps,
+            rsync: self.rsync,
+        }
+    }
+
+    fn check_command(&self) -> Command {
+        Command::MoveCheck {
+            move_id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            from: self.from.clone(),
+            profile: self.profile.clone(),
+            repo: self.repo.clone(),
+            clone: self.clone.clone(),
+            survey: self.survey.clone(),
             rsync: self.rsync,
         }
     }
@@ -372,6 +457,14 @@ pub fn advance_every(
     match ev {
         MoveEvent::SourceReport(p) => from_source(&mut r, p, (now, resend), &mut out),
         MoveEvent::TargetReport(p) => from_target(&mut r, p, (now, resend), &mut out),
+        // Only checked so far: nothing to undo anywhere.
+        MoveEvent::AbortRequested | MoveEvent::AbortSourceAway if r.state == MoveStep::Checking => {
+            r.state = MoveStep::Aborted;
+            r.detail = None;
+            (r.source_done, r.target_done) = (true, true);
+        }
+        MoveEvent::Surveyed(res) => surveyed(&mut r, res, now, &mut out),
+        MoveEvent::Checked(res) => checked(&mut r, res, now, &mut out),
         MoveEvent::AbortRequested => {
             if abort_refusal(&r).is_none() && r.state != MoveStep::Aborting {
                 begin_abort(&mut r, None, (true, true), now, &mut out);
@@ -447,6 +540,92 @@ fn begin_abort(
     }
     if failed {
         out.push(MoveAction::Notify);
+    }
+}
+
+/// The source's answer to the check: a blocking finding (or no answer) ends the move, else the
+/// target is asked.
+fn surveyed(
+    r: &mut MoveRecord,
+    res: Result<MoveSurvey, String>,
+    now: SystemTime,
+    out: &mut Vec<MoveAction>,
+) {
+    if !r.awaits_survey() {
+        return;
+    }
+    match res {
+        Ok(s) => {
+            r.findings.extend(s.findings.iter().cloned());
+            r.survey = Some(s);
+            if r.findings.iter().any(|f| f.blocking) {
+                end_check(r, None, out);
+                return;
+            }
+            r.detail = Some(format!("checking on {}", r.to));
+            let cmd = r.check_command();
+            send(r, MoveSide::Target, cmd, now, out);
+        }
+        Err(e) => {
+            let error = format!("machine {} could not check the move: {e}", r.from);
+            end_check(r, Some(error), out);
+        }
+    }
+}
+
+/// The target's answer to the check: a blocking finding (or no answer) ends the move, a dry
+/// run ends passed, else the source is told to start.
+fn checked(
+    r: &mut MoveRecord,
+    res: Result<Vec<CheckFinding>, String>,
+    now: SystemTime,
+    out: &mut Vec<MoveAction>,
+) {
+    if r.state != MoveStep::Checking || r.checked || r.awaits_survey() {
+        return;
+    }
+    r.checked = true;
+    match res {
+        Ok(found) => {
+            r.findings.extend(found);
+            if r.check_only || r.findings.iter().any(|f| f.blocking) {
+                end_check(r, None, out);
+                return;
+            }
+            r.state = MoveStep::Requested;
+            r.detail = None;
+            let cmd = r.start_command();
+            send(r, MoveSide::Source, cmd, now, out);
+        }
+        Err(e) => {
+            let error = format!("machine {} could not check the move: {e}", r.to);
+            end_check(r, Some(error), out);
+        }
+    }
+}
+
+/// End a move at its check, nothing having been said to the session or done anywhere: failed
+/// with `error` or the blocking findings, else (a dry run) done. A real move's failure is
+/// pushed.
+fn end_check(r: &mut MoveRecord, error: Option<String>, out: &mut Vec<MoveAction>) {
+    (r.source_done, r.target_done) = (true, true);
+    r.detail = None;
+    let blocking = finding_texts(&r.findings, true);
+    let error = error.or_else(|| {
+        (!blocking.is_empty()).then(|| format!("the move can't go ahead: {}", blocking.join("; ")))
+    });
+    match error {
+        Some(e) => {
+            r.state = MoveStep::Failed;
+            r.error = Some(e);
+            if !r.check_only {
+                out.push(MoveAction::Notify);
+            }
+        }
+        None => {
+            r.state = MoveStep::Done;
+            r.detail = Some("the check passed".into());
+        }
     }
 }
 
@@ -686,6 +865,23 @@ fn tick(r: &mut MoveRecord, (now, resend): (SystemTime, Duration), out: &mut Vec
         }
         return;
     }
+    if r.state == MoveStep::Checking {
+        let (side, sent) = match r.first_command().0 {
+            MoveSide::Source => (r.from.clone(), r.source_sent_at),
+            _ => (r.to.clone(), r.target_sent_at),
+        };
+        if since(r.created_at, now) > CHECK_TIMEOUT {
+            let error = format!(
+                "machine {side} did not answer the move's check within {} s",
+                CHECK_TIMEOUT.as_secs()
+            );
+            end_check(r, Some(error), out);
+        } else if due(sent, now, resend) {
+            let (to, cmd) = r.first_command();
+            send(r, to, cmd, now, out);
+        }
+        return;
+    }
     if r.committed() {
         // No deadline back to the source after the commit.
         if !r.target_done {
@@ -800,7 +996,11 @@ impl MoveStore {
     /// under way, or `to` is the source of a committed move of it that has not cleaned up yet
     /// (its stopped job is still there: the session would be stopped or removed again).
     pub fn refuse_new(&self, session_id: &str, to: &str) -> Option<String> {
-        let moves = self.by_session(session_id);
+        let moves: Vec<&MoveRecord> = self
+            .by_session(session_id)
+            .into_iter()
+            .filter(|r| !r.check_only)
+            .collect();
         if let Some(busy) = moves.iter().find(|r| r.in_progress()) {
             return Some(format!("the session is already being moved to {}", busy.to));
         }
@@ -851,7 +1051,8 @@ impl MoveStore {
     /// warning.
     pub fn overlay(&self, now: SystemTime) -> HashMap<String, MoveOverlay> {
         let mut out: HashMap<String, MoveOverlay> = HashMap::new();
-        let mut recs: Vec<&MoveRecord> = self.moves.values().collect();
+        // A dry run's check is never a session's move.
+        let mut recs: Vec<&MoveRecord> = self.moves.values().filter(|r| !r.check_only).collect();
         recs.sort_by_key(|r| (r.committed_at, r.created_at));
         for r in recs.iter().filter(|r| r.committed()) {
             let o = out.entry(r.session_id.clone()).or_default();
@@ -887,6 +1088,28 @@ fn keep(r: &MoveRecord, now: SystemTime) -> bool {
     !r.ended() || age < KEEP_ENDED || (!r.source_done && age < KEEP_UNCONFIRMED)
 }
 
+/// The event a check's answer (`side`'s, from `machine`) makes: what it found, else why not.
+fn check_answer(side: MoveSide, machine: &str, res: CommandResult) -> MoveEvent {
+    let no_answer =
+        || format!("its agent did not answer the check (it needs a newer pooltime on {machine})");
+    let refused = res
+        .error
+        .clone()
+        .unwrap_or_else(|| format!("machine {machine} refused the check"));
+    match side {
+        MoveSide::Source => MoveEvent::Surveyed(if res.ok {
+            res.move_survey.ok_or_else(no_answer)
+        } else {
+            Err(refused)
+        }),
+        _ => MoveEvent::Checked(if res.ok {
+            res.move_check.ok_or_else(no_answer)
+        } else {
+            Err(refused)
+        }),
+    }
+}
+
 /// A new move id: `m` and sixteen lowercase hex digits.
 pub fn new_move_id() -> String {
     format!("m{}", crate::util::random_hex(8))
@@ -908,7 +1131,10 @@ impl FleetState {
                 return Err(why);
             }
             let mut rec = rec;
-            rec.source_sent_at = Some(rec.created_at);
+            match rec.first_command().0 {
+                MoveSide::Source => rec.source_sent_at = Some(rec.created_at),
+                _ => rec.target_sent_at = Some(rec.created_at),
+            }
             store
                 .put(rec.clone())
                 .map_err(|e| format!("could not record the move: {e:#}"))?;
@@ -916,8 +1142,14 @@ impl FleetState {
             rec
         };
         self.bump();
+        let (side, first) = rec.first_command();
+        let machine = if side == MoveSide::Source {
+            &rec.from
+        } else {
+            &rec.to
+        };
         let sent = self
-            .send_move_command(&rec.id, &rec.from, rec.start_command())
+            .send_move_command(&rec.id, machine, first)
             .map_err(|e| e.to_string());
         if let Err(e) = sent {
             let mut failed = rec;
@@ -932,8 +1164,24 @@ impl FleetState {
             self.bump();
             return Err(e);
         }
-        tracing::info!(move_id = %rec.id, from = %rec.from, to = %rec.to, "fleet move: started");
+        tracing::info!(move_id = %rec.id, from = %rec.from, to = %rec.to, check = rec.check, "fleet move: started");
         Ok(())
+    }
+
+    /// Wait for move `id` (a dry run's check) to end, at most until its check's deadline, when
+    /// it is ended as timed out. `None` for an unknown move.
+    pub(super) async fn wait_check(self: &Arc<Self>, id: &str) -> Option<MoveRecord> {
+        let deadline = Instant::now() + CHECK_TIMEOUT + Duration::from_secs(1);
+        loop {
+            let rec = self.moves().get(id).cloned()?;
+            if rec.ended() {
+                return Some(rec);
+            }
+            if Instant::now() >= deadline {
+                return self.move_event(id, MoveEvent::Tick);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Advance move `id` by `ev`: the record is persisted (and session rows updated) before any
@@ -1009,6 +1257,11 @@ impl FleetState {
             Command::MoveUnpack { .. } | Command::MoveGo { .. } => Some(MoveSide::Target),
             _ => None,
         };
+        let check = match command {
+            Command::MoveSurvey { .. } => Some(MoveSide::Source),
+            Command::MoveCheck { .. } => Some(MoveSide::Target),
+            _ => None,
+        };
         let (cid, rx) = self.registry().enqueue(machine, command, Instant::now())?;
         let weak: Weak<FleetState> = Arc::downgrade(self);
         let move_id = move_id.to_owned();
@@ -1016,6 +1269,10 @@ impl FleetState {
         tokio::spawn(async move {
             let answer = tokio::time::timeout(ANSWER_WAIT, rx).await;
             let Some(state) = weak.upgrade() else { return };
+            if let (Some(side), Ok(Ok(res))) = (check, &answer) {
+                state.move_event(&move_id, check_answer(side, &machine, res.clone()));
+                return;
+            }
             match answer {
                 Ok(Ok(CommandResult {
                     ok: false, error, ..
@@ -1904,5 +2161,237 @@ mod tests {
         let id = new_move_id();
         assert!(crate::fleet::proto::valid_move_id(&id), "{id}");
         assert_ne!(id, new_move_id());
+    }
+
+    // The check before the session is told anything.
+
+    fn checking(survey_source: bool) -> MoveRecord {
+        let mut r = rec();
+        r.check = true;
+        r.survey_source = survey_source;
+        r.state = MoveStep::Checking;
+        r
+    }
+
+    fn survey(findings: Vec<CheckFinding>) -> MoveSurvey {
+        MoveSurvey {
+            findings,
+            branch: Some("feat".into()),
+            ..MoveSurvey::default()
+        }
+    }
+
+    fn block(text: &str) -> CheckFinding {
+        CheckFinding::block(crate::fleet::proto::CheckKind::Disk, text)
+    }
+
+    fn note(text: &str) -> CheckFinding {
+        CheckFinding::note(crate::fleet::proto::CheckKind::Destination, text)
+    }
+
+    #[test]
+    fn a_move_without_a_check_starts_on_the_source() {
+        let r = rec();
+        let (side, cmd) = r.first_command();
+        assert_eq!(side, MoveSide::Source);
+        assert!(matches!(cmd, Command::MoveStart { .. }), "{cmd:?}");
+    }
+
+    #[test]
+    fn a_passed_check_starts_the_wind_down() {
+        let r = checking(true);
+        let (side, cmd) = r.first_command();
+        assert_eq!(side, MoveSide::Source);
+        assert!(matches!(cmd, Command::MoveSurvey { .. }), "{cmd:?}");
+        // The source's answer goes to the target with the check.
+        let (r, a) = advance(&r, MoveEvent::Surveyed(Ok(survey(vec![]))), t0());
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("mini-1", "other")]);
+        let MoveAction::Send {
+            command: Command::MoveCheck { survey: sent, .. },
+            ..
+        } = &a[0]
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!(
+            sent.as_ref().and_then(|s| s.branch.as_deref()),
+            Some("feat")
+        );
+        // A second answer changes nothing.
+        let (same, a) = advance(&r, MoveEvent::Surveyed(Ok(survey(vec![]))), t0());
+        assert_eq!(same, r);
+        assert!(a.is_empty());
+        // The target finds nothing blocking: the source is told to start (wind down).
+        let (r, a) = advance(
+            &r,
+            MoveEvent::Checked(Ok(vec![note("a new worktree")])),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Requested);
+        assert_eq!(sends(&a), [s("laptop", "start")]);
+        assert_eq!(r.findings, [note("a new worktree")]);
+        // And the move goes on as before.
+        let (r, _) = advance(&r, src(MoveStep::WindingDown), t0() + MIN);
+        assert_eq!(r.state, MoveStep::WindingDown);
+    }
+
+    #[test]
+    fn a_blocking_finding_fails_the_move_before_the_source_is_told() {
+        // The source's own refusal: the target is never asked.
+        let (r, a) = advance(
+            &checking(true),
+            MoveEvent::Surveyed(Ok(survey(vec![block("mid rebase")]))),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("the move can't go ahead: mid rebase")
+        );
+        assert!(sends(&a).is_empty(), "{a:?}");
+        assert!(a.contains(&MoveAction::Notify));
+        assert!(r.ended() && r.source_done && r.target_done);
+
+        // The target's: no start, no abort to anyone.
+        let (r, _) = advance(
+            &checking(true),
+            MoveEvent::Surveyed(Ok(survey(vec![]))),
+            t0(),
+        );
+        let (r, a) = advance(
+            &r,
+            MoveEvent::Checked(Ok(vec![note("a new worktree"), block("1 GiB free")])),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("the move can't go ahead: 1 GiB free")
+        );
+        assert_eq!(a, vec![MoveAction::Notify]);
+        // A late report or tick does nothing more.
+        let (same, a) = advance(&r, MoveEvent::Tick, t0() + 10 * MIN);
+        assert_eq!(same.state, MoveStep::Failed);
+        assert!(a.is_empty());
+
+        // A machine that can't answer the check fails it too, saying why.
+        let (r, a) = advance(
+            &checking(false),
+            MoveEvent::Checked(Err("no such profile".into())),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("machine mini-1 could not check the move: no such profile")
+        );
+        assert!(sends(&a).is_empty());
+    }
+
+    #[test]
+    fn a_check_unanswered_in_time_fails() {
+        let r = checking(true);
+        // Sent again while it waits (every `resend`), not failed before its time.
+        let (r, a) = advance_every(&r, MoveEvent::Tick, t0() + MIN / 2, MIN / 4);
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("laptop", "other")]);
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + CHECK_TIMEOUT + MIN / 6);
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("machine laptop did not answer the move's check within 60 s")
+        );
+        assert!(sends(&a).is_empty());
+        // The target's part unanswered names the target.
+        let (r, _) = advance(
+            &checking(true),
+            MoveEvent::Surveyed(Ok(survey(vec![]))),
+            t0(),
+        );
+        let (r, _) = advance(&r, MoveEvent::Tick, t0() + 2 * MIN);
+        assert!(r
+            .error
+            .unwrap()
+            .starts_with("machine mini-1 did not answer"));
+    }
+
+    #[test]
+    fn a_target_only_check_skips_the_survey_and_a_dry_run_ends_done() {
+        let mut r = checking(false);
+        r.check_only = true;
+        let (side, cmd) = r.first_command();
+        assert_eq!(side, MoveSide::Target);
+        let Command::MoveCheck { survey, .. } = cmd else {
+            panic!("{cmd:?}")
+        };
+        assert_eq!(survey, None);
+        // A survey answer it never asked for is ignored.
+        let (same, _) = advance(&r, MoveEvent::Surveyed(Ok(survey_none())), t0());
+        assert_eq!(same, r);
+        let (r, a) = advance(&r, MoveEvent::Checked(Ok(vec![note("fine")])), t0());
+        assert_eq!(r.state, MoveStep::Done);
+        assert_eq!(r.detail.as_deref(), Some("the check passed"));
+        assert!(
+            a.is_empty(),
+            "a dry run starts nothing and pushes nothing: {a:?}"
+        );
+        // A failed dry run pushes nothing either.
+        let mut r = checking(false);
+        r.check_only = true;
+        let (r, a) = advance(&r, MoveEvent::Checked(Ok(vec![block("no disk")])), t0());
+        assert_eq!(r.state, MoveStep::Failed);
+        assert!(a.is_empty());
+    }
+
+    fn survey_none() -> MoveSurvey {
+        MoveSurvey::default()
+    }
+
+    #[test]
+    fn an_abort_while_checking_ends_it_at_once() {
+        let (r, a) = advance(&checking(true), MoveEvent::AbortRequested, t0());
+        assert_eq!(r.state, MoveStep::Aborted);
+        assert!(a.is_empty(), "nothing to undo anywhere: {a:?}");
+        assert!(r.source_done && r.target_done);
+    }
+
+    #[test]
+    fn dry_runs_never_show_on_rows_or_block_a_move() {
+        let mut store = MoveStore::open(None);
+        let mut r = checking(true);
+        r.check_only = true;
+        store.put(r).unwrap();
+        assert_eq!(store.refuse_new("s1", "mini-1"), None);
+        assert!(store.overlay(t0()).is_empty());
+        // A real move while checking is under way, and shows.
+        let mut real = checking(true);
+        real.id = "m1111111111111111".into();
+        store.put(real).unwrap();
+        assert!(store.refuse_new("s1", "mini-1").is_some());
+        let o = store.overlay(SystemTime::now());
+        assert_eq!(
+            o["s1"].moving.as_ref().map(|m| m.step),
+            Some(MoveStep::Checking)
+        );
+    }
+
+    #[test]
+    fn a_record_from_an_older_server_reads_without_a_check() {
+        let mut v = serde_json::to_value(rec()).unwrap();
+        for k in [
+            "check",
+            "survey_source",
+            "check_only",
+            "survey",
+            "checked",
+            "findings",
+        ] {
+            assert!(v.get(k).is_none(), "{k} left out when unset");
+        }
+        v["state"] = serde_json::json!("requested");
+        let r: MoveRecord = serde_json::from_value(v).unwrap();
+        assert!(!r.check && r.findings.is_empty());
+        assert_eq!(r.first_command().0, MoveSide::Source);
     }
 }

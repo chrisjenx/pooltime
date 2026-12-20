@@ -745,7 +745,7 @@ fn elapsed(d: std::time::Duration) -> String {
 }
 
 /// The new worktree's name: `moved-<first 8 of the session id>`, then `-2`, `-3`… while taken.
-fn pick_name(root: &Path, session_id: &str, keep: Option<&str>) -> Result<String> {
+pub(super) fn pick_name(root: &Path, session_id: &str, keep: Option<&str>) -> Result<String> {
     if let Some(k) = keep.filter(|k| std::fs::symlink_metadata(root.join(k)).is_err()) {
         return Ok(k.to_owned());
     }

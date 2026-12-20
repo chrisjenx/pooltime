@@ -141,7 +141,7 @@ async fn drive(ctx: &Arc<MoveCtx>, id: &str) {
 }
 
 /// The session's folder per its row.
-fn folder_of(row: &SessionInfo) -> Option<PathBuf> {
+pub(super) fn folder_of(row: &SessionInfo) -> Option<PathBuf> {
     let f = if row.cwd.is_empty() {
         &row.project_dir
     } else {
@@ -469,7 +469,7 @@ fn fit_pack(found: &mut deps::Found, cfg: &Path, sid: &str) {
 
 /// Refuse a session folder whose checkout can't move: not in one, or in the middle of a
 /// rebase, merge and the like ([`git::refuse_reason`]).
-fn checkout_refusal(cwd: &Path) -> Result<PathBuf> {
+pub(super) fn checkout_refusal(cwd: &Path) -> Result<PathBuf> {
     let top = checkout_top(cwd)?.context(
         "the session's folder is not in a git checkout; moving such a session is not supported",
     )?;
@@ -891,7 +891,7 @@ struct Packed {
 const PACK_MARGIN: u64 = 16 << 20;
 
 /// What the session (in the profile at `cfg`) depends on outside its checkout `top`.
-fn deps_of(
+pub(super) fn deps_of(
     cfg: &Path,
     sid: &str,
     home: &Path,

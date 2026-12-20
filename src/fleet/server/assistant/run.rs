@@ -3980,7 +3980,8 @@ mod tests {
                 "home_folder",
                 "session_model",
                 "ssh",
-                "move"
+                "move",
+                "move_check"
             ]
         );
         let json: serde_json::Value = serde_json::from_str(&state.snapshot_json()).unwrap();

@@ -85,7 +85,7 @@ async fn handle(
                 Some("fleet_remove") => {
                     fleet_end(&state, &caller, &profile, &args, End::Remove).await
                 }
-                Some("fleet_move") => fleet_move(&state, &caller, &profile, &args),
+                Some("fleet_move") => fleet_move(&state, &caller, &profile, &args).await,
                 Some(name @ ("fleet_fetch" | "fleet_show_app" | "fleet_action_status")) => {
                     tool_error(removed_tool(name))
                 }
@@ -178,6 +178,7 @@ fn tools() -> Value {
                 "properties": {
                     "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location. Leave it out to let the fleet pick the least loaded machine" },
                     "session": { "type": "string", "description": "The session to move: its id, job id or exact name. This session's id is in $CLAUDE_CODE_SESSION_ID (run `echo $CLAUDE_CODE_SESSION_ID`)" },
+                    "check": { "type": "boolean", "description": "Only check whether the move can go ahead (the repo, free disk, git and Claude Code on the target, the checkout here) and say what was found; nothing is moved and the turn goes on" },
                 },
                 "required": ["session"],
                 "additionalProperties": false,
@@ -186,8 +187,9 @@ fn tools() -> Value {
     ]})
 }
 
-/// `fleet_move`: move `session` to `to`, as `pooltime fleet move` does (never forced).
-fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
+/// `fleet_move`: move `session` to `to`, as `pooltime fleet move` does (never forced); with
+/// `check`, only check it.
+async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
@@ -208,7 +210,16 @@ fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -> Valu
     } else {
         format!("\"{}\"", row.info.name)
     };
-    match super::moves::start_move(state, &row.info.session_id, to, false) {
+    if args.get("check").and_then(Value::as_bool) == Some(true) {
+        return match super::moves::start_move(state, &row.info.session_id, to, false, true) {
+            Ok((id, _)) => match state.wait_check(&id).await {
+                Some(rec) => text(check_text(&shown, &rec), false),
+                None => tool_error(format!("the check of {shown}'s move is gone")),
+            },
+            Err(e) => tool_error(format!("can't check moving {shown}: {}", e.1)),
+        };
+    }
+    match super::moves::start_move(state, &row.info.session_id, to, false, false) {
         Ok((id, to)) => text(
             format!(
                 "Moving {shown} from {} to {to} (move {id}). It winds down when this turn ends: \
@@ -221,6 +232,31 @@ fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -> Valu
         ),
         Err(e) => tool_error(format!("can't move {shown}: {}", e.1)),
     }
+}
+
+/// What a dry run's check of moving `shown` found, as `fleet_move` says it.
+fn check_text(shown: &str, rec: &crate::fleet::server::moves::MoveRecord) -> String {
+    let mut t = if rec.state == crate::fleet::proto::MoveStep::Done {
+        format!("{shown} can move from {} to {}.", rec.from, rec.to)
+    } else {
+        format!("{shown} can't move from {} to {} now.", rec.from, rec.to)
+    };
+    for f in &rec.findings {
+        t.push_str(if f.blocking {
+            "\n- blocks: "
+        } else {
+            "\n- note: "
+        });
+        t.push_str(&f.text);
+    }
+    if rec.findings.iter().all(|f| !f.blocking) {
+        if let Some(e) = &rec.error {
+            t.push_str("\n- blocks: ");
+            t.push_str(e);
+        }
+    }
+    t.push_str("\nNothing was moved.");
+    t
 }
 
 fn session_schema() -> Value {
@@ -1454,5 +1490,60 @@ mod tests {
         )
         .await;
         assert_eq!(r["isError"], true, "{r}");
+        // Only checking, against a machine that can't check: said, never passed.
+        let r = move_call(
+            &state,
+            &laptop,
+            json!({"to": "mini-2", "session": "s-1111", "check": true}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            result_text(&r).contains("checking a move needs a newer pooltime on mini-2"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_says_what_it_found_and_that_nothing_moved() {
+        use crate::fleet::proto::{CheckFinding, CheckKind, MoveStep};
+        let mut rec = crate::fleet::server::moves::MoveRecord::new(
+            "m0123456789abcdef".into(),
+            "s1".into(),
+            "laptop".into(),
+            "mini-1".into(),
+            false,
+            "fix".into(),
+            None,
+            None,
+            None,
+            std::time::SystemTime::now(),
+        );
+        rec.state = MoveStep::Done;
+        rec.findings = vec![CheckFinding::note(
+            CheckKind::Destination,
+            "a new worktree .claude/worktrees/fix",
+        )];
+        assert_eq!(
+            check_text("\"fix\"", &rec),
+            "\"fix\" can move from laptop to mini-1.\n- note: a new worktree \
+             .claude/worktrees/fix\nNothing was moved."
+        );
+        rec.state = MoveStep::Failed;
+        rec.findings.push(CheckFinding::block(
+            CheckKind::Disk,
+            "mini-1 has 1.0 GiB free",
+        ));
+        let t = check_text("\"fix\"", &rec);
+        assert!(
+            t.starts_with("\"fix\" can't move from laptop to mini-1 now."),
+            "{t}"
+        );
+        assert!(t.contains("\n- blocks: mini-1 has 1.0 GiB free"), "{t}");
+        // A machine that never answered: its error is the reason.
+        rec.findings.clear();
+        rec.error = Some("machine mini-1 did not answer the move's check within 60 s".into());
+        let t = check_text("\"fix\"", &rec);
+        assert!(t.contains("- blocks: machine mini-1 did not answer"), "{t}");
     }
 }

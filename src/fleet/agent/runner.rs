@@ -2360,7 +2360,9 @@ async fn run_command(
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
-        | Command::MoveAbort { .. }) => run_move(profiles, move_ctx, command).await,
+        | Command::MoveAbort { .. }
+        | Command::MoveSurvey { .. }
+        | Command::MoveCheck { .. }) => run_move(profiles, move_ctx, command).await,
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask, and none keeps its place for long: one that
         // hangs must not hold up every transcript on this machine.
@@ -2580,8 +2582,54 @@ async fn run_move(
     ctx: &Arc<super::moves::MoveCtx>,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
-    use super::moves::{source, target};
+    use super::moves::{check, source, target};
     let session = match command {
+        // Checks only read: answered at once.
+        Command::MoveSurvey {
+            session_id,
+            deps,
+            rsync,
+            ..
+        } => {
+            let p = profiles.route(session_id).await?;
+            let cmd = check::SurveyCmd {
+                session_id: session_id.clone(),
+                deps: *deps,
+                rsync: *rsync,
+            };
+            let survey = check::survey(ctx, &p.id, cmd).await;
+            return Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                move_survey: Some(survey),
+                ..Default::default()
+            });
+        }
+        Command::MoveCheck {
+            session_id,
+            from,
+            profile,
+            repo,
+            clone,
+            survey,
+            rsync,
+            ..
+        } => {
+            let cmd = check::CheckCmd {
+                session_id: session_id.clone(),
+                from: from.clone(),
+                profile: profile.clone(),
+                repo: repo.clone(),
+                clone: clone.clone(),
+                survey: survey.clone(),
+                rsync: *rsync,
+            };
+            return Ok(CommandResult {
+                ok: true,
+                move_check: Some(check::check(ctx, cmd).await),
+                ..Default::default()
+            });
+        }
         Command::MoveStart {
             move_id,
             session_id,
@@ -3150,7 +3198,9 @@ async fn handle(
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
-        | Command::MoveAbort { .. } => bail!("moves are run in run_command"),
+        | Command::MoveAbort { .. }
+        | Command::MoveSurvey { .. }
+        | Command::MoveCheck { .. } => bail!("moves are run in run_command"),
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
@@ -3199,11 +3249,13 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::MoveStart { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_mut().filter(|s| !s.is_empty()),
         // A move's target has no such session yet, so an unpack must not be routed to one;
         // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
+        | Command::MoveCheck { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
@@ -3238,11 +3290,13 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::MoveStart { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
         // A move's target has no such session yet, so an unpack must not be routed to one;
         // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
+        | Command::MoveCheck { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
@@ -3275,6 +3329,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::OpenAttach { .. }
             | Command::OpenShell { .. }
             | Command::FetchUpload { .. }
+            | Command::MoveSurvey { .. }
+            | Command::MoveCheck { .. }
             | Command::Retired
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
@@ -3312,6 +3368,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::MoveGo { .. } => "move_go",
         Command::MoveFinish { .. } => "move_finish",
         Command::MoveAbort { .. } => "move_abort",
+        Command::MoveSurvey { .. } => "move_survey",
+        Command::MoveCheck { .. } => "move_check",
         Command::Peers { .. } => "peers",
         Command::PeerDeliver { .. } => "peer_deliver",
         Command::Unsupported => "unsupported",
@@ -3338,9 +3396,10 @@ fn target_of(command: &Command) -> &str {
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::FetchUpload { upload_id, .. } => upload_id,
-        Command::MoveStart { session_id, .. } | Command::MoveUnpack { session_id, .. } => {
-            session_id
-        }
+        Command::MoveStart { session_id, .. }
+        | Command::MoveUnpack { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
+        | Command::MoveCheck { session_id, .. } => session_id,
         Command::MoveGo { move_id }
         | Command::MoveFinish { move_id }
         | Command::MoveAbort { move_id } => move_id,

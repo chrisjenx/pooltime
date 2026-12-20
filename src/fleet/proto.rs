@@ -80,6 +80,10 @@ pub mod capability {
     /// `ssh` are installed. A source is asked to ([`super::Command::MoveStart`]'s `rsync`) only
     /// when both ends list it and the target takes shells from the source.
     pub const MOVE_RSYNC: &str = "move_rsync";
+    /// Checks a move before the session is told anything ([`super::Command::MoveSurvey`] on
+    /// the source, [`super::Command::MoveCheck`] on the target): the server runs the check only
+    /// when the target lists it, and asks the source first only when it lists it too.
+    pub const MOVE_CHECK: &str = "move_check";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -945,6 +949,9 @@ pub mod server_capability {
     pub const SESSION_MODEL: &str = "session_model";
     /// Relays SSH connections to machines (`/fleet/v1/ssh`, `pooltime ssh`).
     pub const SSH: &str = "ssh";
+    /// Checks a move before its session is told anything (the `checking` step), and runs only
+    /// that check for a move asked for with `"check": true` (an older server would move it).
+    pub const MOVE_CHECK: &str = "move_check";
 }
 
 /// `POST /fleet/v1/ssh`: a machine or the admin view asks for one SSH connection to `machine`.
@@ -1601,6 +1608,9 @@ fn github_projects_are_owner_slash_repo_and_safe() {
 #[serde(rename_all = "snake_case")]
 pub enum MoveStep {
     Requested,
+    /// The machines check the move before the session is told anything
+    /// ([`capability::MOVE_CHECK`]).
+    Checking,
     WindingDown,
     Stopping,
     Packing,
@@ -1650,6 +1660,105 @@ pub struct Skipped {
     pub path: String,
     pub bytes: u64,
     pub why: String,
+}
+
+/// What one check of a move is about ([`CheckFinding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    /// The source's checkout (a rebase in progress and the like).
+    Checkout,
+    /// The session's repo on the target: there, or to be cloned.
+    Repo,
+    /// Where the session would go on the target.
+    Destination,
+    /// Free disk on the target.
+    Disk,
+    /// git on the target.
+    Git,
+    /// Claude Code on the target.
+    Claude,
+    /// The session's profile on the target.
+    Profile,
+    /// The move's size against the pack's and rsync's limits.
+    Size,
+    /// The session itself (its row, folder or transcript) on the source.
+    Session,
+    /// A machine could not run the check.
+    Agent,
+    /// A kind a newer agent has that this build doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One thing a move's check found: a `blocking` one ends the move before the session is told
+/// anything; the others are said with it. `text` is for people and names no absolute path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFinding {
+    pub kind: CheckKind,
+    pub text: String,
+    #[serde(default)]
+    pub blocking: bool,
+}
+
+impl CheckFinding {
+    /// A finding that ends the move.
+    pub fn block(kind: CheckKind, text: impl Into<String>) -> CheckFinding {
+        CheckFinding {
+            kind,
+            text: text.into(),
+            blocking: true,
+        }
+    }
+
+    /// A finding said with the move.
+    pub fn note(kind: CheckKind, text: impl Into<String>) -> CheckFinding {
+        CheckFinding {
+            kind,
+            text: text.into(),
+            blocking: false,
+        }
+    }
+}
+
+/// How much a move would write, as the source estimates it before the session is told
+/// anything.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MoveEstimate {
+    /// The files written on the target, before compression: the conversation, the ignored
+    /// files carried and the work tree's changes.
+    pub files_bytes: u64,
+    /// About how big the pack would be (the conversation compressed).
+    pub pack_bytes: u64,
+    /// The home folders the session uses, carried when both ends carry dependencies (they are
+    /// left out, the biggest first, when they don't fit).
+    pub deps_bytes: u64,
+    /// The repo's git objects: what a clone on the target would take, about.
+    pub repo_bytes: u64,
+}
+
+/// The source's answer to [`Command::MoveSurvey`]: what it found, and what the target needs to
+/// judge the move.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MoveSurvey {
+    pub findings: Vec<CheckFinding>,
+    /// The URL of the checkout's remote, without credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    /// `owner/repo` when the remote is on GitHub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+    /// The checked-out branch; `None` when HEAD is detached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The name of the Claude Code worktree (`.claude/worktrees/<name>`) the session is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Unset when the source could not tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<MoveEstimate>,
 }
 
 /// One agent's report of its side of one move, in [`MachineReport::moves`].
@@ -1920,6 +2029,42 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rsync: bool,
     },
+    /// Source: check, changing nothing, whether the session can move to `to`, and estimate
+    /// its size; answered in the result's `move_survey`. Only sent to agents listing
+    /// [`capability::MOVE_CHECK`].
+    MoveSurvey {
+        move_id: String,
+        session_id: String,
+        to: String,
+        /// The home folders it uses would go too ([`capability::MOVE_DEPS`] on both ends).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deps: bool,
+        /// The files would go with rsync ([`capability::MOVE_RSYNC`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rsync: bool,
+    },
+    /// Target: check, changing nothing, whether the session of machine `from` can come here;
+    /// answered in the result's `move_check`. Only sent to agents listing
+    /// [`capability::MOVE_CHECK`].
+    MoveCheck {
+        move_id: String,
+        session_id: String,
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// The repo (a name from the target's config) the session's project is checked out as.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        /// A GitHub project (`owner/repo`) to clone first when the target has no `repo`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clone: Option<String>,
+        /// What the source found of its checkout; `None` from a source that can't check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        survey: Option<MoveSurvey>,
+        /// The files would go with rsync, the pack the fallback.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rsync: bool,
+    },
     /// Target: fetch `pack` (from machine `from`), unpack it for `session_id` and get the
     /// session ready to resume, without starting it.
     MoveUnpack {
@@ -2033,6 +2178,7 @@ impl Command {
             | Command::MoveGo { .. }
             | Command::MoveFinish { .. }
             | Command::MoveAbort { .. } => Some(capability::MOVE),
+            Command::MoveSurvey { .. } | Command::MoveCheck { .. } => Some(capability::MOVE_CHECK),
             Command::Peers { .. } | Command::PeerDeliver { .. } => Some(capability::PEERS),
             Command::Retired | Command::Unsupported => None,
         }
@@ -2117,6 +2263,12 @@ pub struct CommandResult {
     /// [`Command::SetModel`]'s answer: a [`model_change`] value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_change: Option<String>,
+    /// [`Command::MoveSurvey`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_survey: Option<MoveSurvey>,
+    /// [`Command::MoveCheck`]'s answer: what the target found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_check: Option<Vec<CheckFinding>>,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
@@ -2327,6 +2479,39 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(step).unwrap(), json!(wire));
         }
+    }
+
+    #[test]
+    fn move_checks_tolerate_newer_and_older_peers() {
+        // A finding kind from a newer agent, and fields left out by an older one.
+        let f: CheckFinding =
+            serde_json::from_value(json!({"kind": "rsync_back", "text": "x"})).unwrap();
+        assert_eq!((f.kind, f.blocking), (CheckKind::Unknown, false));
+        let s: MoveSurvey = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(s, MoveSurvey::default());
+        let c: Command = serde_json::from_value(
+            json!({"kind": "move_check", "move_id": "m0123456789abcdef", "session_id": "s1",
+                   "from": "laptop"}),
+        )
+        .unwrap();
+        let Command::MoveCheck { survey, rsync, .. } = &c else {
+            panic!("{c:?}")
+        };
+        assert_eq!((survey, *rsync), (&None, false));
+        assert_eq!(c.capability(), Some(capability::MOVE_CHECK));
+        // An agent that never heard of them answers that it can't (a server never sends one to
+        // an agent not listing `move_check`).
+        let old: Command =
+            serde_json::from_value(json!({"kind": "move_from_the_future", "move_id": "m1"}))
+                .unwrap();
+        assert_eq!(old, Command::Unsupported);
+        // An older server's result has no answer: none, not an error.
+        let r: CommandResult = serde_json::from_value(json!({"ok": true})).unwrap();
+        assert_eq!((r.move_survey, r.move_check), (None, None));
+        assert_eq!(
+            serde_json::to_value(MoveStep::Checking).unwrap(),
+            json!("checking")
+        );
     }
 
     #[test]

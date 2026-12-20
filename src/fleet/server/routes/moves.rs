@@ -15,7 +15,9 @@ use serde_json::json;
 use super::uploads::uploads;
 use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::claude::rewind::{parse_version, TESTED_BELOW, TESTED_FROM};
-use crate::fleet::proto::{capability, valid_move_id, UploadRequest, UploadStatus};
+use crate::fleet::proto::{
+    capability, valid_move_id, CheckFinding, CheckKind, MoveStep, UploadRequest, UploadStatus,
+};
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::moves::{abort_refusal, new_move_id, MoveEvent, MoveRecord, SOURCE_AWAY};
 use crate::fleet::server::placement::{self, Target};
@@ -27,6 +29,9 @@ struct MoveRequest {
     to: String,
     #[serde(default)]
     force: bool,
+    /// Only check the move: nothing is moved ([`crate::fleet::proto::server_capability::MOVE_CHECK`]).
+    #[serde(default)]
+    check: bool,
 }
 
 fn conflict(m: impl Into<String>) -> ApiError {
@@ -72,7 +77,10 @@ fn check_versions(
 /// `POST /fleet/v1/sessions/{id}/move {"to": "<machine>|@remote|@local", "force": false}`
 /// (`to` empty or left out: the machine placement picks by load)
 /// (view): `202 {"move_id", "to"}` once the move is recorded and its source told; `409` saying
-/// why when it can't be moved there.
+/// why when it can't be moved there. With `"check": true` only the check runs: `200` and the
+/// move's record once it has ended (`done` when the move could go ahead, else `failed`, its
+/// `findings` saying why); `409` when the target can't check
+/// ([`crate::fleet::proto::server_capability::MOVE_CHECK`]).
 pub(super) async fn request(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -81,7 +89,14 @@ pub(super) async fn request(
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
     let req: MoveRequest = json_body(&body, r#"{"to": "mini-1" | "@remote" | "@local" | ""}"#)?;
-    let (id, to) = start_move(&state, &session_id, &req.to, req.force)?;
+    let (id, to) = start_move(&state, &session_id, &req.to, req.force, req.check)?;
+    if req.check {
+        let rec = state
+            .wait_check(&id)
+            .await
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such move"))?;
+        return Ok(Json(rec).into_response());
+    }
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "move_id": id, "to": to })),
@@ -89,18 +104,21 @@ pub(super) async fn request(
         .into_response())
 }
 
-/// Record a move of `session_id` to `to` (a machine, `@remote` or `@local`) and tell its source:
-/// the move's id and the machine it goes to, else why it can't move there. For the view's route
-/// and the fleet MCP's `fleet_move`.
+/// Record a move of `session_id` to `to` (a machine, `@remote` or `@local`) and send its first
+/// command (the check, when the target can check, else the start on the source): the move's id
+/// and the machine it goes to, else why it can't move there. `check_only` runs only the check
+/// (refused when the target can't). For the view's route and the fleet MCP's `fleet_move`.
 pub(crate) fn start_move(
     state: &Shared,
     session_id: &str,
     to: &str,
     force: bool,
+    check_only: bool,
 ) -> Result<(String, String), ApiError> {
     let req = MoveRequest {
         to: to.to_owned(),
         force,
+        check: check_only,
     };
     let session_id = session_id.to_owned();
     let rec = {
@@ -226,11 +244,36 @@ pub(crate) fn start_move(
         );
         rec.deps = deps;
         rec.rsync = rsync;
+        // Checked before the session is told anything, when the target can.
+        rec.check = reg.has_capability(&rec.to, capability::MOVE_CHECK);
+        if check_only && !rec.check {
+            return Err(conflict(newer_needed(&rec.to)));
+        }
+        if rec.check {
+            rec.state = MoveStep::Checking;
+            rec.check_only = check_only;
+            rec.survey_source = reg.has_capability(&rec.from, capability::MOVE_CHECK);
+            if !rec.survey_source {
+                rec.findings.push(CheckFinding::note(
+                    CheckKind::Agent,
+                    format!(
+                        "{}'s side is not checked ({}); it is when the move starts",
+                        rec.from,
+                        newer_needed(&rec.from)
+                    ),
+                ));
+            }
+        }
         rec
     };
     let (id, to) = (rec.id.clone(), rec.to.clone());
     state.begin_move(rec).map_err(conflict)?;
     Ok((id, to))
+}
+
+/// What a check says of a machine whose agent can't check.
+fn newer_needed(machine: &str) -> String {
+    format!("checking a move needs a newer pooltime on {machine}")
 }
 
 fn record(state: &Shared, id: &str) -> Result<MoveRecord, ApiError> {

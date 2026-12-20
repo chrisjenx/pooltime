@@ -1096,7 +1096,8 @@ A session can move to another machine with its conversation, its code and its sc
 on there as the same session: same id, name, pin, colour and place in its group. The common case is a long job that
 should outlive the laptop (it sleeps, goes offline, travels) and moves to a mini; the other way
 works too, and so does mini to mini. Design:
-`docs/superpowers/specs/2026-12-19-session-move-design.md`.
+`docs/superpowers/specs/2026-12-19-session-move-design.md`, and its check before the session is
+told anything in `docs/superpowers/specs/2026-12-20-session-move-v2-design.md`.
 
 ```sh
 pooltime fleet move fix-login             # the machine the fleet picks by load
@@ -1104,6 +1105,7 @@ pooltime fleet move fix-login mini-1      # a machine by name
 pooltime fleet move fix-login @remote     # the server picks among the machines tagged remote
 pooltime fleet move fix-login @local      # ... or tagged local
 pooltime fleet move fix-login mini-1 --force
+pooltime fleet move fix-login mini-1 --check   # only check it can go ahead; nothing moves
 pooltime fleet move --abort fix-login     # give the move up, until it is committed
 pooltime fleet move --abort m0123456789abcdef   # ... by the move's id (its source is offline)
 ```
@@ -1126,7 +1128,7 @@ move; it uses the `fleet_move` tool ([below](#moving-a-session-from-inside-it-fl
 server is too old to move sessions.
 
 **What the owner sees.** The session's row says `moving → mini-1 · packing`, and the step changes as
-it goes: winding down, stopping, packing, uploading, downloading, cloning (when the target lacks the
+it goes: checking, winding down, stopping, packing, uploading, downloading, cloning (when the target lacks the
 repo), unpacking, prepared, resuming, running, cleaning up, done. Uploads and downloads show how far
 they are (`uploading 37% (74/200 MiB)`, `downloading 37% (…)`, every few seconds), a copy with
 rsync how long it has run (`copying 1234 files (2.1 GiB) to mini-1 with rsync over ssh (3 min so
@@ -1163,8 +1165,36 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    to a machine the session left is refused until that machine has cleaned up after the last move
    (its stopped job is still there; it may be asleep). A Claude Code update on either machine
    while a move runs doesn't stop that move: an agent keeps taking its commands until it ends.
-2. **Wind down.** The source first checks the checkout (see **What is refused** below): one that
-   can't move fails the move at once, before the session is told anything. Then
+2. **Check.** When the target's agent can check (the `move_check` capability), the move starts
+   at **checking**, and nothing is said to the session or stopped yet. The source checks its side
+   first (when its agent can too): the checkout's refusals (see **What is refused** below), the
+   session's folder and transcript, where the repo comes from, and an estimate of what the move
+   writes (the conversation, the ignored files carried, the work tree's changes, the home folders
+   it uses, and the repo's size for a clone). Then the target checks, changing nothing: that the
+   repo is there or can be cloned (and the folder a clone goes in can be written); where the
+   session would go (back to its old checkout, the main checkout, or a new worktree
+   `.claude/worktrees/<name>`, the name it had on the source unless that is taken here) and that
+   `.claude/worktrees` can be written; that the repo's volume has the estimate free plus a margin
+   (twice the estimate, and at least 1 GiB more); git 2.31 or newer (older than 2.40 is said, not
+   refused: a main checkout ahead of the session's commit can't take its uncommitted changes);
+   `claude --version` in the range moving is tested on; that the session's profile is served
+   there; and the move's size against the pack's 200 MiB limit (when its files can't go with
+   rsync) or rsync's 10 GiB. Each finding is a line with a kind; a blocking one ends the move as
+   **failed** with the findings as its error, the session untouched (no wind-down, no stop, no
+   abort to undo), and the failure is pushed as any other. The others are kept with the move
+   (`GET /fleet/v1/moves/{id}`'s `findings`). A machine that doesn't answer within 60 seconds
+   fails the check the same way. An older target means no check (the move starts at wind-down,
+   as before); an older source only skips the source's part.
+
+   `pooltime fleet move <session> <to> --check` (or `fleet_move` with `check: true`) runs only
+   this step and prints the findings, one per line (`ok` or `blocks`), then whether the move
+   could go ahead; it exits 1 when it couldn't. Nothing is moved, the session's row never shows
+   it, and no push is sent. Against a fleet server or target too old to check, it says the
+   check "needs a newer pooltime on <machine>" and exits 1; it never passes without checking.
+   Over HTTP it is `POST /fleet/v1/sessions/{id}/move` with `"check": true`, answered `200` with
+   the record once the check has ended (`state` `done` or `failed`).
+3. **Wind down.** The source checks the checkout again (the check may be a while ago, or not have
+   run): one that can't move fails the move at once, before the session is told anything. Then
    it marks the session as moving: stop, remove and rewind of it are refused ("the session is
    being moved to mini-1"), and so is opening it (attach) from a view or the app ("the session is
    moving"); a view or app that has it open already is closed with "the session is moving to
@@ -1180,7 +1210,7 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
-3. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
+4. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
    Claude Code keeps under the session's id in the profile), the code, the schedules, the ignored
    files, and the session's pin, colour and place in its group. From here a failure restarts the
    session on the source. From the stop until the session runs on the target, replies to it are
@@ -1193,7 +1223,7 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    A move that fails or is aborted after the session was told to wind down tells it: "The move to
    mini-1 was cancelled (<why>). You are still on laptop in the same folder. Start again what you
    stopped and carry on."
-4. **Send.** When both machines can (the `move_rsync` capability: `[shell]` on, `rsync` and `ssh`
+5. **Send.** When both machines can (the `move_rsync` capability: `[shell]` on, `rsync` and `ssh`
    installed) and the target takes shells from the source (its `[shell] allow_from`), the files
    go **straight to the target with rsync over [fleet SSH](#ssh-to-any-fleet-machine)**, through
    the fleet server's relay as `pooltime ssh` goes (never a direct connection on the LAN), with
@@ -1219,7 +1249,7 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    up only after 10 minutes in which nothing got through, or at once when the server refuses for
    good. After this the source isn't needed: the laptop can sleep. Its cleanup waits until it is
    back.
-5. **Unpack** (the target). Files that came with rsync are checked first against the manifest
+6. **Unpack** (the target). Files that came with rsync are checked first against the manifest
    (the number of files, every one a plain file at one of the pack's places, never a link or a
    path outside them, at most 20 GiB), given the modes a pack gives them, and taken whole as the
    unpack folder; an agent restart in the middle puts them back and takes them again. Then, as
@@ -1250,7 +1280,7 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    profile, the ignored files into the new worktree with their own modes, less group/other write
    (back home, an ignored file the session took along that nobody changed since is replaced by its
    newer copy; any other file already there stays), and the folder is trusted for the profile.
-6. **Prepare, commit, go.** The target reports `prepared`. Nothing runs there yet. The server then
+7. **Prepare, commit, go.** The target reports `prepared`. Nothing runs there yet. The server then
    records the move as committed: **that is the only moment ownership changes**, so there is never a
    second copy running. Before it, an abort is always safe and the session carries on at the source.
    After it, the source only cleans up. The target then resumes the session
@@ -1263,10 +1293,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    left on the source, and its handover. Its pin, colour and place in its group are set again.
    The server's row follows the session to the target. A failed start is tried again (every 2
    minutes) on the target, never on the source.
-7. **Check the schedules.** After the resume the agent checks that Claude Code armed them again.
+8. **Check the schedules.** After the resume the agent checks that Claude Code armed them again.
    When it can't tell that they are, it asks the session once to check `CronList` and create only
    the missing ones; still missing, the row warns `schedule not restored`. It is never silent.
-8. **Clean up the source.** Whenever the source is next online: `claude rm` of its job, and the
+9. **Clean up the source.** Whenever the source is next online: `claude rm` of its job, and the
    moved work is kept in a ref `refs/pooltime/moved/<session>/<UTC time>` in the source repo, which
    pooltime never deletes (`git for-each-ref refs/pooltime/moved` lists them). A worktree that
    Claude Code made for the session is removed only while everything in it is in that ref. If the
@@ -3491,7 +3521,9 @@ removing a helper once its pull request is merged.
   `pooltime fleet move` without `--force`
   ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
   moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
-  it is left out). It answers at once; the session winds down when its turn ends.
+  it is left out). It answers at once; the session winds down when its turn ends. With
+  `check: true` it only checks the move (as `pooltime fleet move --check`), waits for the
+  machines' answers (a minute at most) and says what they found; nothing moves.
 - The pooltime plugin for Claude Code (in this repo, `plugins/pooltime`) adds the skill
   `/pooltime:move [machine | @remote | @local]`: the session calls `fleet_move` with its own id
   (Claude Code fills in `${CLAUDE_SESSION_ID}`) and ends its turn; with no argument it lists the
