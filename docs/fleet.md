@@ -1394,12 +1394,14 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   named like a key (`*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and other key stores,
   `id_*`, or a word `token`, `secret`, `credential`, `password`, `passwd` or `signing` in its
   name; `hotkeys.json` or `author.txt` are not) and looking like one (bytes that are not text,
-  or one word of 16 to 1024 key characters). A file readable by others that is named like a key
-  or holds key material is left on the source, never required. Any other private file goes with
-  the session, still private, whatever it is (a ledger, a cached page, a script, a config): a
-  file's mode says nothing about what it holds. The exception is a private file that holds a
-  credential anywhere (`PRIVATE KEY`, `Bearer `, `ghp_`, `github_pat_`, `xoxb-`, `xoxp-`, `AKIA`,
-  …), which is left. The note lists every file left as a private file left on the source.
+  or one word of 16 to 1024 key characters). A file named like a key or holding key material
+  that is not one of those (readable by others, or not key-shaped) is left on the source, never
+  required, whatever else it holds. Any other private file goes with the session, still private,
+  whatever it is (a ledger, a cached page, a script, a config): a file's mode says nothing about
+  what it holds. The exception is a private file that holds a credential anywhere (any PEM block
+  `-----BEGIN`, `PRIVATE KEY`, `Bearer `, `ghp_`, `github_pat_`, `glpat-`, `xoxb-`, `xoxp-`,
+  `xoxa-`, `xapp-`, `sk_live_`, `AKIA`, an `sk-` key, a JWT, …), which is left. The note lists
+  every file left as a private file left on the source.
   Secrets are not packed, nor copied with rsync. Neither is an env file the session sources or reads
   (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
   `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file

@@ -728,23 +728,60 @@ const KEY_MATERIAL: &[&str] = &[
 ];
 
 /// Text that marks a credential inside a private data file (a log, a database), looked for in
-/// all of it.
+/// all of it ([`has_credential`]).
 const CREDENTIALS: &[&[u8]] = &[
-    b"-----BEGIN ",
+    b"-----BEGIN",
     b"PRIVATE KEY",
     b"AGE-SECRET-KEY-",
     b"Bearer ",
     b"ghp_",
     b"github_pat_",
+    b"glpat-",
     b"xoxb-",
     b"xoxp-",
+    b"xoxa-",
+    b"xapp-",
+    b"sk_live_",
     b"AKIA",
     b"\"refresh_token\"",
 ];
 
+/// `sk-` marks an API key only at the start of a word and followed by at least this many key
+/// characters (`disk-usage` and `task-list` are not keys).
+const SK_MIN: usize = 20;
+
+/// Whether `b` holds one of [`CREDENTIALS`], an `sk-` key ([`SK_MIN`]) or a JWT (`eyJ…` then
+/// base64url, a dot, base64url, a dot).
+fn has_credential(b: &[u8]) -> bool {
+    let key_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let run = |from: usize| b[from..].iter().take_while(|c| key_char(**c)).count();
+    let word_start = |i: usize| i == 0 || !key_char(b[i - 1]);
+    if CREDENTIALS
+        .iter()
+        .any(|c| b.windows(c.len()).any(|w| w == *c))
+    {
+        return true;
+    }
+    let jwt = |i: usize| {
+        // Its header and payload: base64url, each ended by a dot.
+        let first = run(i);
+        let dot1 = i + first;
+        if first < 10 || b.get(dot1) != Some(&b'.') {
+            return false;
+        }
+        let second = run(dot1 + 1);
+        second >= 10 && b.get(dot1 + 1 + second) == Some(&b'.')
+    };
+    (0..b.len()).any(|i| {
+        word_start(i)
+            && ((b[i..].starts_with(b"sk-") && run(i + 3) >= SK_MIN)
+                || (b[i..].starts_with(b"eyJ") && jwt(i)))
+    })
+}
+
 /// How many of a file's first bytes are looked at.
 const HEAD: usize = 4096;
-/// A private file bigger than this is data.
+/// A raw key is at most this big ([`raw_key`]).
 const DATA_SIZE: u64 = 64 << 10;
 
 /// What a file in a carried folder is.
@@ -768,12 +805,12 @@ fn head(p: &Path) -> Vec<u8> {
     b
 }
 
-/// Whether `p` holds one of [`CREDENTIALS`] anywhere (read in pieces that overlap).
+/// Whether `p` holds a credential anywhere ([`has_credential`], read in pieces that overlap).
 fn holds_credentials(p: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(p) else {
         return false;
     };
-    let keep = CREDENTIALS.iter().map(|c| c.len()).max().unwrap_or(0);
+    let keep = 512;
     let mut buf = vec![0u8; 1 << 20];
     let mut tail: Vec<u8> = Vec::new();
     loop {
@@ -782,10 +819,7 @@ fn holds_credentials(p: &Path) -> bool {
             Ok(n) => n,
         };
         tail.extend_from_slice(&buf[..n]);
-        if CREDENTIALS
-            .iter()
-            .any(|c| tail.windows(c.len()).any(|w| w == *c))
-        {
+        if has_credential(&tail) {
             return true;
         }
         let cut = tail.len().saturating_sub(keep);
@@ -815,9 +849,9 @@ fn raw_key(h: &[u8], len: u64) -> bool {
 /// - a **secret** when [`sensitive`] matches it, or it is private (no group or other access)
 ///   and holds key material ([`KEY_MATERIAL`]), or is named like it ([`key_like`]) and looks
 ///   like a key ([`raw_key`]);
-/// - **left** when it is readable by others and named like a key or holding key material (not
-///   a key file anyone keeps private), or private and holding a credential anywhere
-///   ([`CREDENTIALS`]);
+/// - **left** when it is named like a key or holds key material but is not one of those (readable
+///   by others, or not key-shaped), or is private and holds a credential anywhere
+///   ([`has_credential`]);
 /// - else **data**, whatever its mode: a private ledger, cached page or script goes with the
 ///   session (its mode kept), as only its content can say it is a credential.
 fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
@@ -841,7 +875,8 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     if material || (named && raw_key(&h, meta.len())) {
         return Kind::Secret;
     }
-    if holds_credentials(abs) {
+    // Named like a key: kept back whatever it holds, as no list of markers knows every format.
+    if named || holds_credentials(abs) {
         Kind::Private
     } else {
         Kind::Data
@@ -1744,10 +1779,14 @@ mod tests {
             assert_eq!(k(name, token, 0o600), Kind::Secret, "{name}");
         }
         assert_eq!(k("a/signing", &[7u8; 64], 0o600), Kind::Secret, "raw bytes");
-        // Named like a key without looking like one: data, still private.
+        // Named like a key without looking like one: left, never required.
         assert_eq!(
             k("a/token-notes.md", b"how the token is made", 0o600),
-            Kind::Data
+            Kind::Private
+        );
+        assert_eq!(
+            k("a/api-token.txt", b"token: see the wiki page", 0o600),
+            Kind::Private
         );
         // Not key names: `hotkeys.json` and the like are data, whatever their mode.
         for name in [
@@ -1832,6 +1871,35 @@ mod tests {
         assert_eq!(
             k("a/cache/req.json", b"{\"h\": \"Bearer ghp_abc\"}", 0o600),
             Kind::Private
+        );
+        let fake = "FAKEFAKEFAKEFAKEFAKEFAKE";
+        for body in [
+            format!("x = \"xoxb-{fake}\""),
+            format!("x = \"xoxp-{fake}\""),
+            format!("x = \"xoxa-{fake}\""),
+            format!("x = \"xapp-{fake}\""),
+            format!("x = \"sk-{fake}\""),
+            format!("x = \"sk_live_{fake}\""),
+            format!("x = \"github_pat_{fake}\""),
+            format!("x = \"glpat-{fake}\""),
+            // Any PEM block, past the first 4 KiB looked at for key material.
+            format!("{}\n-----BEGIN CERTIFICATE-----\nMIIB\n", "x".repeat(5000)),
+            format!("x = eyJ{fake}.{fake}.{fake}"),
+        ] {
+            assert_eq!(
+                k("a/state.json", body.as_bytes(), 0o600),
+                Kind::Private,
+                "{body}"
+            );
+        }
+        // Words that only look like a marker's start are data.
+        assert_eq!(
+            k(
+                "a/state.json",
+                b"{\"disk-usage\": 3, \"task-list-for-the-week-ahead\": [], \"eyJ\": 1}",
+                0o600
+            ),
+            Kind::Data
         );
         // Sensitive: a secret whatever its mode.
         assert_eq!(k("a/.env", b"A=1", 0o644), Kind::Secret);
