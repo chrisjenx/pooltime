@@ -25,8 +25,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use super::clean_rel;
-use super::deps::{folder_of, Deps, EnvNeed};
+use super::deps::{folder_of, Deps, EnvNeed, PRIVATE_LEFT};
 use crate::fleet::agent::files::sensitive;
+use crate::fleet::proto::Skipped;
 use crate::secrets::{envfile, file_item_name, valid_name, Entries, Secret, DEPLOY};
 
 /// What restoring did, for the resume note (what it changed is in the [`Journal`]).
@@ -38,8 +39,8 @@ pub struct Written {
     /// Files replaced by the session's newer copy (each kept for an abort).
     #[serde(default)]
     pub replaced: usize,
-    /// Memory and rules files that differ here: the session's copy is beside them, by these
-    /// names (`memory/…`, `rules/…`).
+    /// Memory and rules files that differ here: the session's copies, by these names
+    /// (`memory/<name>.from-<machine>.md`, `rules.from-<machine>/…` in the profile folder).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<PathBuf>,
     /// Secret files restored, keys restored (by file), for the note.
@@ -65,8 +66,46 @@ pub enum Step {
     /// An env file about to get keys merged in (a block marked with the move's id); its mode
     /// before.
     EnvMerged { path: PathBuf, mode: u32 },
-    /// A file about to get lines appended; its length before.
-    Appended { path: PathBuf, len: u64 },
+    /// A file about to get `text` appended (memory index lines, never a secret); its length
+    /// before.
+    Appended {
+        path: PathBuf,
+        len: u64,
+        text: String,
+    },
+}
+
+/// The temporary file a write to `to` goes through (fixed, so an undo or the next try removes
+/// one a crash left).
+fn temp_of(to: &Path) -> PathBuf {
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    to.with_file_name(format!(".{name}.pooltime-move"))
+}
+
+/// Write `bytes` to `to` (mode `mode`) through [`temp_of`], synced before the rename.
+fn write_file(to: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = temp_of(to);
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, to)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.with_context(|| format!("writing {}", to.display()))
 }
 
 /// The changes a restore made, one JSON line each, each written (and synced) before its change.
@@ -98,15 +137,17 @@ impl Journal {
 }
 
 /// Undo what the journal at `path` says was done (`tag`: the move's id), last change first,
-/// then delete it. Nothing there: nothing to do.
-pub fn undo_journal(path: &Path, tag: &str) {
+/// then delete it. Nothing there: nothing to do, `true`. When a replaced file could not be put
+/// back the journal is kept (and `false` said), so its old copy is not lost.
+pub fn undo_journal(path: &Path, tag: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return;
+        return true;
     };
     let steps: Vec<Step> = text
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
+    let mut ok = true;
     for step in steps.iter().rev() {
         match step {
             Step::Dir { path } => {
@@ -114,22 +155,28 @@ pub fn undo_journal(path: &Path, tag: &str) {
                 let _ = std::fs::remove_dir(path);
             }
             Step::Created { path } => {
+                let _ = std::fs::remove_file(temp_of(path));
                 if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
                     let _ = std::fs::remove_file(path);
                 }
             }
             Step::Replaced { path, keep } => {
-                if keep.is_file() {
-                    let _ = std::fs::rename(keep, path);
+                let _ = std::fs::remove_file(temp_of(path));
+                let _ = std::fs::remove_file(temp_of(keep));
+                if keep.is_file() && std::fs::rename(keep, path).is_err() {
+                    ok = false;
                 }
             }
             Step::EnvMerged { path, mode } => {
+                let _ = std::fs::remove_file(temp_of(path));
                 match std::fs::read_to_string(path)
                     .ok()
                     .and_then(|t| envfile::unmerge(&t, tag))
                 {
                     Some(text) => {
-                        let _ = crate::fsutil::atomic_write(path, text.as_bytes(), *mode);
+                        if write_file(path, text.as_bytes(), *mode).is_err() {
+                            ok = false;
+                        }
                     }
                     None => {
                         let _ =
@@ -137,16 +184,32 @@ pub fn undo_journal(path: &Path, tag: &str) {
                     }
                 }
             }
-            Step::Appended { path, len } => {
-                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
-                    if f.metadata().is_ok_and(|m| m.len() >= *len) {
-                        let _ = f.set_len(*len);
+            Step::Appended { path, len, text } => {
+                // Only its own lines come out: whatever was added after them stays.
+                if let Ok(now) = std::fs::read_to_string(path) {
+                    let at = usize::try_from(*len).unwrap_or(usize::MAX);
+                    let cut = if now.get(at..).is_some_and(|t| t.starts_with(text.as_str())) {
+                        Some(at)
+                    } else {
+                        now.rfind(text.as_str())
+                    };
+                    if let Some(at) = cut {
+                        let mode = std::fs::metadata(path)
+                            .map(|m| m.permissions().mode() & 0o7777)
+                            .unwrap_or(0o644);
+                        let rest = format!("{}{}", &now[..at], &now[at + text.len()..]);
+                        if write_file(path, rest.as_bytes(), mode).is_err() {
+                            ok = false;
+                        }
                     }
                 }
             }
         }
     }
-    let _ = std::fs::remove_file(path);
+    if ok {
+        let _ = std::fs::remove_file(path);
+    }
+    ok
 }
 
 /// What a restore works with.
@@ -198,6 +261,21 @@ impl Run<'_> {
         copy_file(from, to, mode).context("writing a carried file")
     }
 
+    /// Replace the file `to` (its metadata `tm`) with a copy of `from` (mode `mode`), its old
+    /// copy kept with its own mode and time.
+    fn replace(&mut self, from: &Path, to: &Path, tm: &std::fs::Metadata, mode: u32) -> Result<()> {
+        crate::fsutil::create_private_dir(self.backup).context("keeping a replaced file")?;
+        let keep = self.backup.join(self.written.replaced.to_string());
+        self.written.replaced += 1;
+        self.journal.log(&Step::Replaced {
+            path: to.to_path_buf(),
+            keep: keep.clone(),
+        })?;
+        copy_file(to, &keep, tm.permissions().mode() & 0o7777)
+            .context("keeping a replaced file")?;
+        copy_file(from, to, mode).context("writing a carried file")
+    }
+
     /// Make the file `to` (none is there) with `bytes`, mode `mode`.
     fn create_with(&mut self, to: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         if let Some(parent) = to.parent() {
@@ -206,8 +284,7 @@ impl Run<'_> {
         self.journal.log(&Step::Created {
             path: to.to_path_buf(),
         })?;
-        crate::fsutil::atomic_write(to, bytes, mode)
-            .with_context(|| format!("writing {}", to.display()))
+        write_file(to, bytes, mode)
     }
 
     /// Append the lines of `lines` that `to` lacks (made when it is not there).
@@ -247,6 +324,7 @@ impl Run<'_> {
                 self.journal.log(&Step::Appended {
                     path: to.to_path_buf(),
                     len: t.len() as u64,
+                    text: text.clone(),
                 })?;
                 let mut f = std::fs::OpenOptions::new()
                     .append(true)
@@ -286,9 +364,14 @@ pub struct Here<'a> {
     pub profiles: &'a [PathBuf],
 }
 
-/// Whether the home-relative `rel` is a file in one of the folders `deps` carries.
-fn in_carried_folder(rel: &Path, deps: &Deps) -> bool {
-    folder_of(rel).is_ok_and(|f| f != rel && deps.folders.iter().any(|d| d.path == f))
+/// Whether the home-relative `rel` is a file in one of the folders `deps` carries (or, for a
+/// `secret`, one whose secrets are restored though its files were left out).
+fn in_carried_folder(rel: &Path, deps: &Deps, secret: bool) -> bool {
+    folder_of(rel).is_ok_and(|f| {
+        f != rel
+            && (deps.folders.iter().any(|d| d.path == f)
+                || (secret && deps.secret_folders.contains(&f)))
+    })
 }
 
 /// Whether the folder `a` is, holds or is in one of `profiles`.
@@ -304,7 +387,7 @@ fn in_profile(a: &Path, profiles: &[PathBuf]) -> bool {
 /// A home-relative path a move may write: a file in one of the folders the manifest carries
 /// (never in a profile folder here), not [`sensitive`] unless `secret`.
 fn home_dest(here: &Here<'_>, rel: &Path, deps: &Deps, secret: bool) -> Result<PathBuf> {
-    if !clean_rel(rel) || !in_carried_folder(rel, deps) {
+    if !clean_rel(rel) || !in_carried_folder(rel, deps, secret) {
         bail!("~/{} is not a place a move writes", rel.display());
     }
     if !secret && sensitive(rel) {
@@ -332,7 +415,8 @@ fn env_dest(here: &Here<'_>, e: &EnvNeed, deps: &Deps) -> Result<PathBuf, String
         .unwrap_or_default();
     let single = rel.components().count() == 1;
     let placed = clean_rel(rel)
-        && ((single && envfile::env_name(&name)) || (!single && in_carried_folder(rel, deps)));
+        && ((single && envfile::env_name(&name))
+            || (!single && in_carried_folder(rel, deps, true)));
     if !placed {
         return Err("not a place a move writes".into());
     }
@@ -379,18 +463,16 @@ fn env_dest(here: &Here<'_>, e: &EnvNeed, deps: &Deps) -> Result<PathBuf, String
 /// Copy `from` to `to` (mode `mode`, its modification time kept) through a temporary file
 /// beside it.
 fn copy_file(from: &Path, to: &Path, mode: u32) -> Result<()> {
-    let name = to.file_name().context("a file without a name")?;
-    let tmp = to.with_file_name(format!(".{}.pooltime-move", name.to_string_lossy()));
+    let tmp = temp_of(to);
     let _ = std::fs::remove_file(&tmp);
     let res = (|| -> Result<()> {
         std::fs::copy(from, &tmp)?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        let f = std::fs::File::options().write(true).open(&tmp)?;
         if let Ok(t) = std::fs::metadata(from).and_then(|m| m.modified()) {
-            std::fs::File::options()
-                .write(true)
-                .open(&tmp)?
-                .set_modified(t)?;
+            f.set_modified(t)?;
         }
+        f.sync_all()?;
         std::fs::rename(&tmp, to)?;
         Ok(())
     })();
@@ -434,16 +516,7 @@ fn merge_home(
                     run.written.kept_newer += 1;
                     continue;
                 }
-                crate::fsutil::create_private_dir(run.backup).context("keeping a replaced file")?;
-                let keep = run.backup.join(run.written.replaced.to_string());
-                run.written.replaced += 1;
-                run.journal.log(&Step::Replaced {
-                    path: to.clone(),
-                    keep: keep.clone(),
-                })?;
-                copy_file(&to, &keep, tm.permissions().mode() & 0o7777)
-                    .context("keeping a replaced file")?;
-                copy_file(&from, &to, mode).context("writing a carried file")?;
+                run.replace(&from, &to, &tm, mode)?;
             }
             Ok(_) => bail!("{} is not a file here; not replaced", to.display()),
             Err(_) => run.create_copy(&from, &to, mode)?,
@@ -471,8 +544,9 @@ fn name_part(machine: &str) -> String {
     }
 }
 
-/// The name of the `n`th copy of `rel` from `machine`: `notes.md` → `notes.from-laptop.md`
-/// (then `notes.from-laptop-2.md`).
+/// The name of the session's `n`th different copy (from 0) of the memory file `rel` from
+/// `machine`: `notes.md` → `notes.from-laptop.md` (then `notes.from-laptop-2.md`). One per
+/// machine and copy, updated by a later move.
 fn copy_name(rel: &Path, machine: &str, n: usize) -> PathBuf {
     let name = rel
         .file_name()
@@ -483,10 +557,10 @@ fn copy_name(rel: &Path, machine: &str, n: usize) -> PathBuf {
         _ => (name.clone(), None),
     };
     let m = name_part(machine);
-    let mut new = if n <= 1 {
+    let mut new = if n == 0 {
         format!("{stem}.from-{m}")
     } else {
-        format!("{stem}.from-{m}-{n}")
+        format!("{stem}.from-{m}-{}", n + 1)
     };
     if let Some(e) = ext {
         new.push('.');
@@ -495,17 +569,24 @@ fn copy_name(rel: &Path, machine: &str, n: usize) -> PathBuf {
     rel.with_file_name(new)
 }
 
+/// The folder in the profile `cfg` where the rules from `machine` that differ from this
+/// machine's are kept: beside `rules/`, not in it, so Claude Code loads only this machine's.
+pub fn rules_copies(cfg: &Path, machine: &str) -> PathBuf {
+    cfg.join(format!("rules.from-{}", name_part(machine)))
+}
+
 const INDEX: &str = "MEMORY.md";
 
 /// Merge carried memory or rules files (`rels` from `src` into `dest`; for memory each is
 /// `<n>/<file>`) without losing an entry of either side: a missing one is written, the same one
-/// left, and one that differs here is kept, the session's copy written beside it
-/// ([`copy_name`]). For memory the index (`MEMORY.md`) gets the session's lines it lacks, and a
-/// line for each copy.
+/// left, and one that differs here is kept, the session's copy written (or updated) in `copies`:
+/// for memory beside it ([`copy_name`]) with a line in the index (`MEMORY.md`, which itself
+/// gets the session's lines it lacks), for rules at the same path under [`rules_copies`].
 fn merge_profile(
     src: &Path,
     rels: &[PathBuf],
     dest: &Path,
+    copies: &Path,
     memory: bool,
     from: &str,
     run: &mut Run<'_>,
@@ -514,10 +595,15 @@ fn merge_profile(
     let mut index: Vec<String> = Vec::new();
     for packed in rels {
         run.go_on()?;
-        let rel: PathBuf = if memory {
-            packed.components().skip(1).collect()
+        let (n, rel): (usize, PathBuf) = if memory {
+            let mut c = packed.components();
+            let n = c
+                .next()
+                .and_then(|c| c.as_os_str().to_str()?.parse().ok())
+                .unwrap_or(0);
+            (n, c.collect())
         } else {
-            packed.clone()
+            (0, packed.clone())
         };
         if !clean_rel(&rel) {
             bail!("a carried {kind} file has a bad path");
@@ -538,23 +624,39 @@ fn merge_profile(
                 run.append_missing(&to, &lines)?;
             }
             Ok(_) => {
-                for n in 1.. {
-                    let name = copy_name(&rel, from, n);
-                    let at = safe_dest(dest, &name)?;
-                    if std::fs::symlink_metadata(&at).is_err() {
-                        run.create_copy(&from_file, &at, mode)?;
-                        run.written.copies.push(Path::new(kind).join(&name));
-                        index.push(format!(
-                            "- [{} from {from}]({}): {from}'s copy, which differs from this \
-                             machine's",
-                            rel.display(),
-                            name.display()
-                        ));
-                        break;
-                    }
-                    if same_bytes(&at, &from_file) {
-                        break;
-                    }
+                let name = if memory {
+                    copy_name(&rel, from, n)
+                } else {
+                    rel.clone()
+                };
+                let at = safe_dest(copies, &name)?;
+                match std::fs::symlink_metadata(&at) {
+                    Err(_) => run.create_copy(&from_file, &at, mode)?,
+                    Ok(m) if !m.is_file() => bail!("{} is not a file here", at.display()),
+                    Ok(_) if same_bytes(&at, &from_file) => {}
+                    Ok(m) => run.replace(&from_file, &at, &m, mode)?,
+                }
+                let shown = if memory {
+                    Path::new("memory").join(&name)
+                } else {
+                    PathBuf::from(
+                        copies
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )
+                    .join(&name)
+                };
+                if !run.written.copies.contains(&shown) {
+                    run.written.copies.push(shown);
+                }
+                if memory {
+                    index.push(format!(
+                        "- [{} from {from}]({}): {from}'s copy, which differs from this \
+                         machine's",
+                        rel.display(),
+                        name.display()
+                    ));
                 }
             }
         }
@@ -594,12 +696,22 @@ pub fn merge_carried(
         &dir.join("memory"),
         &deps.memory,
         to.memory,
+        to.memory,
         true,
         from,
         run,
     )?;
     let rules = to.cfg.join("rules");
-    merge_profile(&dir.join("rules"), &deps.rules, &rules, false, from, run)
+    let copies = rules_copies(to.cfg, from);
+    merge_profile(
+        &dir.join("rules"),
+        &deps.rules,
+        &rules,
+        &copies,
+        false,
+        from,
+        run,
+    )
 }
 
 /// The secrets to write here, read from Deploy (held in memory only).
@@ -762,7 +874,7 @@ pub fn write_secrets(plan: SecretPlan, tag: &str, run: &mut Run<'_>) -> Result<(
                     path: to.clone(),
                     mode,
                 })?;
-                crate::fsutil::atomic_write(&to, text.as_bytes(), 0o600)
+                write_file(&to, text.as_bytes(), 0o600)
                     .with_context(|| format!("restoring keys into ~/{}", rel.display()))?;
             }
             None => run
@@ -873,8 +985,9 @@ pub fn note(
                 .map(|c| format!("`{}`", c.display()))
                 .collect();
             s.push_str(&format!(
-                " Memory and rules files that differ here were kept, with your copy from {from} \
-                 beside them: {}.",
+                " Memory and rules files that differ here were kept; your copies from {from} are \
+                 at {} (in the profile folder; rules copies are outside `rules/`, so only this \
+                 machine's rules apply).",
                 list.join(", ")
             ));
         }
@@ -925,15 +1038,29 @@ pub fn note(
             list.join(", ")
         ));
     }
-    if !deps.not_carried.is_empty() {
-        let list: Vec<String> = deps
-            .not_carried
+    let (private, other): (Vec<&Skipped>, Vec<&Skipped>) =
+        deps.not_carried.iter().partition(|k| k.why == PRIVATE_LEFT);
+    if !private.is_empty() {
+        let list: Vec<String> = private.iter().map(|k| format!("`{}`", k.path)).collect();
+        s.push_str(&format!(
+            " Private files left on {from} (not carried, and not needed by the move): {}.",
+            list.join(", ")
+        ));
+    }
+    if !other.is_empty() {
+        let list: Vec<String> = other
             .iter()
             .map(|k| format!("`{}` ({})", k.path, k.why))
             .collect();
         s.push_str(&format!(
             " Not carried, still on {from}: {}.",
             list.join(", ")
+        ));
+    }
+    if deps.deploy_not_compared {
+        s.push_str(&format!(
+            " {from} could not compare its env keys with {DEPLOY}'s in time; the ones restored \
+             here are {DEPLOY}'s."
         ));
     }
     if !missing_tools.is_empty() {
@@ -1337,10 +1464,12 @@ mod tests {
         );
         assert_eq!(read(&mem.join("b.md")), "b");
         assert_eq!(read(&cfg.join("rules/r.md")), "rule here");
+        // A rules copy is outside `rules/`: Claude Code applies only this machine's.
         assert_eq!(
-            read(&cfg.join("rules/r.from-lap-top.md")),
+            read(&cfg.join("rules.from-lap-top/r.md")),
             "rule from the laptop"
         );
+        assert_eq!(std::fs::read_dir(cfg.join("rules")).unwrap().count(), 1);
         let index = read(&mem.join("MEMORY.md"));
         assert!(
             index.starts_with("- [a](a.md)\n- [here](here.md)\n- [b](b.md)\n"),
@@ -1360,20 +1489,78 @@ mod tests {
             &[],
         );
         assert!(n.contains("`memory/a.from-lap-top.md`"), "{n}");
-        // Once more (the same copies): nothing new.
+        assert!(n.contains("`rules.from-lap-top/r.md`"), "{n}");
+        assert!(n.contains("only this machine's rules apply"), "{n}");
+        // A later move from the same machine with a changed copy updates its one copy (no
+        // `-3`), and the index is not touched again.
         let before = read(&mem.join("MEMORY.md"));
+        put(&dir.join("memory/0/a.md"), b"a from the laptop, later");
         std::fs::create_dir_all(tmp.path().join("again")).unwrap();
         let mut again = Fixture::new(&tmp.path().join("again"));
         merge_carried(&d, &dir, &to, "lap top", &mut again.run()).unwrap();
         assert_eq!(read(&mem.join("MEMORY.md")), before);
-        assert!(again.written.copies.is_empty());
+        assert_eq!(
+            read(&mem.join("a.from-lap-top.md")),
+            "a from the laptop, later"
+        );
+        assert!(!mem.join("a.from-lap-top-3.md").exists());
+        drop(again);
+        assert!(undo_journal(&tmp.path().join("again/j"), "m2"));
+        assert_eq!(read(&mem.join("a.from-lap-top.md")), "a from the laptop");
         // Undone: as it was.
         drop(fx);
-        undo_journal(&tmp.path().join("j"), "m1");
+        assert!(undo_journal(&tmp.path().join("j"), "m1"));
         assert_eq!(read(&mem.join("MEMORY.md")), index_here);
         assert!(!mem.join("a.from-lap-top.md").exists());
         assert!(!mem.join("b.md").exists());
-        assert!(!cfg.join("rules/r.from-lap-top.md").exists());
+        assert!(!cfg.join("rules.from-lap-top").exists());
+    }
+
+    #[test]
+    fn an_undo_cleans_what_a_crash_left_and_keeps_what_it_cannot_put_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        // A crash mid-write: the journal says the file was to be made, and its temporary file
+        // (with the secret's bytes) is there.
+        let to = t.join(".st/signing");
+        put(&temp_of(&to), b"SECRET-BYTES-FAKE");
+        let j = t.join("j");
+        let mut journal = Journal::open(&j).unwrap();
+        journal.log(&Step::Created { path: to.clone() }).unwrap();
+        assert!(undo_journal(&j, "m1"));
+        assert!(!temp_of(&to).exists());
+        // Appended lines come out, and only them: a line added after them stays.
+        let index = t.join("MEMORY.md");
+        put(&index, b"- mine\n");
+        let mut fx = Fixture::new(t);
+        fx.run()
+            .append_missing(&index, &["- carried".to_owned()])
+            .unwrap();
+        drop(fx);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&index)
+            .unwrap()
+            .write_all(b"- added later\n")
+            .unwrap();
+        assert!(undo_journal(&j, "m1"));
+        assert_eq!(
+            std::fs::read_to_string(&index).unwrap(),
+            "- mine\n- added later\n"
+        );
+        // A replaced file that can't go back (its folder is gone): the journal and the old copy
+        // stay.
+        let keep = t.join("replaced/0");
+        put(&keep, b"old");
+        let mut journal = Journal::open(&j).unwrap();
+        journal
+            .log(&Step::Replaced {
+                path: t.join("gone/x"),
+                keep: keep.clone(),
+            })
+            .unwrap();
+        assert!(!undo_journal(&j, "m1"));
+        assert!(j.exists() && keep.exists());
     }
 
     #[test]
@@ -1401,6 +1588,13 @@ mod tests {
             );
         }
         assert!(home_dest(&here(home), Path::new(".config/app/c.toml"), &d, false).is_ok());
+        // A folder left out of the pack still gets its secrets, and only them.
+        let left = Deps {
+            secret_folders: vec![".big".into()],
+            ..Deps::default()
+        };
+        assert!(home_dest(&here(home), Path::new(".big/api.key"), &left, true).is_ok());
+        assert!(home_dest(&here(home), Path::new(".big/data.bin"), &left, false).is_err());
         assert!(
             home_dest(&here(home), Path::new(".st/id_rsa"), &d, false).is_err(),
             "sensitive, not as a file"

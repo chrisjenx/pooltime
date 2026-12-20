@@ -1331,11 +1331,14 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   `~/.gradle`, `~/.npm`, `~/.m2`, `~/.conda`, `~/.ollama`, `~/.local/share/uv`, …), virtual
   machines (`~/.minikube`, `~/.vagrant.d`, `~/.wine`), shell, editor and browser settings
   (`~/.zsh`, `~/.config/fish`, `~/.config/nvim`, `~/.vscode`, `~/.mozilla`, …), what starts at
-  login (`~/.config/autostart`, `~/.config/systemd`), nor logins under `~/.config` (`gh`,
-  `gcloud`, …). Inside a carried folder, `node_modules`, `.venv`, `__pycache__` and nested
+  login (`~/.config/autostart`, `~/.config/systemd`), nor the logins of command line tools
+  (`gh`, `gcloud`, `sops` and `age`, `glab-cli`, `doctl`, `railway`, `wrangler`, `fly`,
+  `netlify`, `heroku`, `stripe`, `kaggle`, `turborepo`, …, under `~/.config` or in their own
+  `~/.<tool>`). Inside a carried folder, `node_modules`, `.venv`, `__pycache__` and nested
   checkouts stay. The files keep their modes (less group/other write). At most 1 GiB in all, and
   the pack must fit the server's 200 MiB limit once compressed: before the session is told
-  anything, the biggest folders are left out until the rest fits, and said; the move goes on.
+  anything, the biggest folders are left out until the rest fits, and said; the move goes on (the
+  secrets in a folder left out are still restored: they cost the pack nothing).
   On the target they are merged in at the same paths, only inside the folders the move carries: a
   file missing there is written, one older there replaced (the old copy, its mode and time too,
   is kept in `<agent folder>/moves/<move id>.replaced/` until the record goes, a week), one newer
@@ -1344,15 +1347,22 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   under the slugs of the repo's main checkout, its checkout and its folder) and the profile's
   `rules/` go too, the memory into the folder Claude Code uses for the repo's path on the target.
   Neither side loses an entry: a file missing there is written, the same one left, and one that
-  differs is kept, the session's copy written beside it as `<name>.from-<machine>.md` with a line
-  pointing at it added to the target's `MEMORY.md`. `MEMORY.md` itself gets the session's lines
-  it lacks, never replaced. Config sync carries rules, and memory of the repos it knows, only when
+  differs is kept. The session's copy of a memory file is written beside it as
+  `<name>.from-<machine>.md` (one per source machine, updated by a later move) with a line
+  pointing at it added to the target's `MEMORY.md`; `MEMORY.md` itself gets the session's lines
+  it lacks, never replaced. The session's copy of a rule goes to `rules.from-<machine>/` in the
+  profile folder, outside `rules/`, so only the target's own rules apply; the note says where. Config sync carries rules, and memory of the repos it knows, only when
   `[share]` is on; carrying them here as well changes nothing when they are already equal.
 - **Secrets never travel over the fleet.** A file in a carried folder that pooltime treats as
-  sensitive (a key, `.env`, credentials, …), or that is private (no group or other access) and
-  named like key material (`*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.seal`, `id_*`, a name with
-  `token`, `secret`, `credential`, `password` or `signing` in it), is not packed. Any other private
-  file is ordinary data and goes, still private. Neither is an env file the session sources or reads
+  sensitive (a key, `.env`, credentials, …) is a secret. So is a private one (no group or other
+  read) named like key material (`*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.seal`, `id_*`, or a name
+  with `key`, `token`, `secret`, `auth`, `session`, `cookie`, `oauth`, `bearer`, `credential`,
+  `password`, `passwd` or `signing` in it) or holding some in its first 4 KiB (`-----BEGIN `,
+  `AGE-SECRET-KEY-`, a PuTTY key, `"private_key"`, `"refresh_token"`, `"access_token"`). A
+  private file that looks like data (an SQLite database, `*.db`, `*.sqlite`, `*.log`, `*.jsonl`,
+  `*.ndjson`, `*.csv`, `*.parquet`, or over 64 KiB) goes, still private. Any other private file
+  is neither packed nor required: the note lists it as a private file left on the source.
+  Secrets are not packed. Neither is an env file the session sources or reads
   (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
   `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file
   at the same path, mode 0600, from the item `file:~/<path>`; an env file at the same path with
@@ -1362,8 +1372,10 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   real file when that is in the home folder, in no place a move never writes; otherwise its keys
   are not restored, and the note says so (the move goes on). A target that already has the file,
   or the keys, keeps its own. Values never enter a transcript, a log, argv or the pack. When the
-  source can read Deploy too, it compares the keys the session uses with Deploy's, in memory, and
-  the note names those whose value differs.
+  source can read Deploy too, it compares the keys the session uses with Deploy's, by hash in
+  memory, before the session is told anything (never waiting for another `bw` user, and for 20
+  seconds at most; past that it skips the comparison and the note says so), and the note names
+  those whose value differs.
 - **Missing from Deploy.** Before it unpacks anything, the target checks Deploy. When something
   is missing, the move fails before its commit (the session carries on at the source) and says
   what by name, never by value, with the one command that adds exactly those from the files on

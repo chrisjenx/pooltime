@@ -120,6 +120,16 @@ const NEVER: &[&str] = &[
     ".julia",
     ".wine",
     ".var",
+    ".sops",
+    ".age",
+    ".railway",
+    ".wrangler",
+    ".fly",
+    ".netlify",
+    ".heroku",
+    ".stripe",
+    ".kaggle",
+    ".turbo",
     ".git",
     ".github",
 ];
@@ -159,6 +169,19 @@ const NEVER_IN_CONTAINERS: &[&str] = &[
     "uv",
     "pnpm",
     "mise",
+    "sops",
+    "age",
+    "glab-cli",
+    "doctl",
+    "railway",
+    "wrangler",
+    ".wrangler",
+    "fly",
+    "netlify",
+    "heroku",
+    "stripe",
+    "kaggle",
+    "turborepo",
 ];
 
 /// Folders in a carried folder that are never carried: dependencies and other checkouts.
@@ -198,6 +221,9 @@ pub struct Deps {
     /// Files in them restored from Deploy instead, home-relative.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_files: Vec<PathBuf>,
+    /// Folders left out of the pack (over a cap) whose secrets and env files are still restored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_folders: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_files: Vec<EnvNeed>,
     /// Project memory files (under `memory/`), `<n>/<file>`: the `n`th different copy of the
@@ -220,6 +246,9 @@ pub struct Deps {
     /// compared them in memory).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deploy_differs: Vec<String>,
+    /// The source could not compare them in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deploy_not_compared: bool,
 }
 
 impl Deps {
@@ -624,8 +653,8 @@ pub(super) fn folder_of(rel: &Path) -> Result<PathBuf, Option<&'static str>> {
 }
 
 /// Whether a file's name looks like key material: `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.seal`
-/// and other key stores, `id_*`, or a name with `token`, `secret`, `credential`, `password` or
-/// `signing` in it.
+/// and other key stores, `id_*`, or a name with a word such as `key`, `token`, `secret`,
+/// `auth`, `session`, `cookie` or `password` in it.
 pub(super) fn key_like(rel: &Path) -> bool {
     let n = rel
         .file_name()
@@ -644,18 +673,109 @@ pub(super) fn key_like(rel: &Path) -> bool {
         ".age",
         ".kdbx",
     ];
-    const WORDS: &[&str] = &["token", "secret", "credential", "password", "signing"];
+    const WORDS: &[&str] = &[
+        "auth",
+        "key",
+        "apikey",
+        "api_key",
+        "cookie",
+        "session",
+        "oauth",
+        "bearer",
+        "token",
+        "secret",
+        "credential",
+        "password",
+        "passwd",
+        "signing",
+    ];
     EXT.iter().any(|e| n.ends_with(e))
         || n.starts_with("id_")
         || WORDS.iter().any(|w| n.contains(w))
 }
 
-/// Whether a file in a carried folder is a secret (restored from Deploy, never packed): one
-/// [`sensitive`] matches, or a private one (no group or other access) named like key material
-/// ([`key_like`]). Any other private file is ordinary data, carried with its mode.
-fn is_secret(rel: &Path, meta: &std::fs::Metadata) -> bool {
-    sensitive(rel) || (meta.permissions().mode() & 0o077 == 0 && key_like(rel))
+/// Text that marks key material, looked for in a private file's first bytes.
+const KEY_MATERIAL: &[&str] = &[
+    "-----BEGIN ",
+    "AGE-SECRET-KEY-",
+    "PuTTY-User-Key-File",
+    "\"private_key\"",
+    "\"refresh_token\"",
+    "\"access_token\"",
+];
+
+/// How many of a private file's first bytes are looked at.
+const HEAD: usize = 4096;
+/// A private file bigger than this is data.
+const DATA_SIZE: u64 = 64 << 10;
+
+/// What a file in a carried folder is.
+#[derive(Debug, PartialEq, Eq)]
+enum Kind {
+    /// Packed and carried, its mode kept.
+    Data,
+    /// Restored from Deploy, never packed.
+    Secret,
+    /// Private, and neither: left on the source, and said.
+    Private,
 }
+
+/// The first [`HEAD`] bytes of `p`.
+fn head(p: &Path) -> Vec<u8> {
+    let mut b = vec![0u8; HEAD];
+    let n = std::fs::File::open(p)
+        .and_then(|mut f| f.read(&mut b))
+        .unwrap_or(0);
+    b.truncate(n);
+    b
+}
+
+/// What the file `abs` (home-relative `rel`) is. [`sensitive`] is a secret whatever its mode.
+/// A private one (no group or other read) is a secret when named like key material
+/// ([`key_like`]) or holding some ([`KEY_MATERIAL`]); data when it looks like data (an SQLite
+/// database, a `.db`, `.sqlite`, `.log`, `.jsonl`, `.ndjson`, `.csv` or `.parquet`, or over 64
+/// KiB); else left. Another (readable by others) is data, unless it is a script the session
+/// `sourced` named like key material.
+fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, sourced: bool) -> Kind {
+    if sensitive(rel) {
+        return Kind::Secret;
+    }
+    let private = meta.permissions().mode() & 0o044 == 0;
+    if !private {
+        return if sourced && key_like(rel) {
+            Kind::Secret
+        } else {
+            Kind::Data
+        };
+    }
+    if key_like(rel) {
+        return Kind::Secret;
+    }
+    let h = head(abs);
+    let text = String::from_utf8_lossy(&h);
+    if KEY_MATERIAL.iter().any(|k| text.contains(k)) {
+        return Kind::Secret;
+    }
+    let n = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    const DATA_EXT: &[&str] = &[
+        ".db", ".sqlite", ".sqlite3", ".log", ".jsonl", ".ndjson", ".csv", ".parquet",
+    ];
+    let data = h.starts_with(b"SQLite format 3\0")
+        || DATA_EXT.iter().any(|e| n.ends_with(e))
+        || meta.len() > DATA_SIZE
+        || meta.len() == 0;
+    if data {
+        Kind::Data
+    } else {
+        Kind::Private
+    }
+}
+
+/// Why a private file is left on the source (the note lists these on their own).
+pub const PRIVATE_LEFT: &str = "a private file, left there";
 
 /// Whether the folder `a` is, holds or is in one of `profiles`.
 fn overlaps(a: &Path, profiles: &[PathBuf]) -> bool {
@@ -978,7 +1098,12 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
             if sourced {
                 scanned.push(fabs.join(&rel));
             }
-            if is_secret(&hrel, &m) || (sourced && key_like(&hrel)) {
+            let k = kind(&fabs.join(&rel), &hrel, &m, sourced);
+            if k == Kind::Private {
+                note(shown(&hrel), PRIVATE_LEFT, m.len());
+                continue;
+            }
+            if k == Kind::Secret {
                 if m.len() > crate::secrets::FILE_ITEM_MAX {
                     note(
                         shown(&hrel),
@@ -1124,8 +1249,9 @@ impl Found {
             .collect()
     }
 
-    /// Leave the carried folder `folder` out (its files, secrets and env files too), saying
-    /// `why` in `not_carried`; its size before compression.
+    /// Leave the carried folder `folder`'s files out (its secrets and env files are still
+    /// restored, [`Deps::secret_folders`]), saying `why` in `not_carried`; its size before
+    /// compression.
     pub fn drop_folder(&mut self, folder: &Path, why: &str) -> u64 {
         let d = &mut self.deps;
         let Some(i) = d.folders.iter().position(|f| f.path == folder) else {
@@ -1135,8 +1261,12 @@ impl Found {
         let name = Path::new("home").join(folder);
         self.entries.retain(|(_, n)| !n.starts_with(&name));
         d.home_files.retain(|h| !h.starts_with(folder));
-        d.secret_files.retain(|h| !h.starts_with(folder));
-        d.env_files.retain(|e| !e.path.starts_with(folder));
+        // Its secrets and env files still come from Deploy: they cost the pack nothing.
+        let restored = d.secret_files.iter().any(|h| h.starts_with(folder))
+            || d.env_files.iter().any(|e| e.path.starts_with(folder));
+        if restored && !d.secret_folders.iter().any(|f| f == folder) {
+            d.secret_folders.push(folder.to_path_buf());
+        }
         d.not_carried.push(Skipped {
             path: format!("{}/", shown(folder)),
             bytes: f.bytes,
@@ -1305,6 +1435,7 @@ mod tests {
         // is said, never carried.
         put(&st.join("big-private.db"), &vec![1u8; 5000], 0o600);
         put(&st.join("big.key"), &vec![1u8; 5000], 0o600);
+        put(&st.join("settings.yml"), b"plain", 0o600);
         // A script it sources, named like a secret: restored from Deploy whatever its mode, and
         // the keys it names count.
         put(
@@ -1411,6 +1542,13 @@ mod tests {
             .find(|s| s.path.contains("big.key"))
             .unwrap();
         assert_eq!(big.bytes, 5000);
+        assert!(
+            d.not_carried
+                .iter()
+                .any(|s| s.path == "~/.app-state/settings.yml" && s.why == PRIVATE_LEFT),
+            "{:?}",
+            d.not_carried
+        );
         assert!(big.why.starts_with("too big for a secret"), "{}", big.why);
         assert!(
             d.not_carried
@@ -1467,6 +1605,7 @@ mod tests {
         assert!(!names.iter().any(|n| n.contains("signing")
             || n.contains("infra")
             || n.contains("big.key")
+            || n.contains("settings.yml")
             || n.contains(".env")
             || n.contains("claude-alt")
             || n.contains("nvim")
@@ -1479,14 +1618,16 @@ mod tests {
     }
 
     #[test]
-    fn the_secret_rule() {
+    fn what_a_file_in_a_carried_folder_is() {
         let tmp = tempfile::tempdir().unwrap();
-        let f = tmp.path().join("f");
-        put(&f, b"x", 0o600);
-        let private = std::fs::metadata(&f).unwrap();
-        put(&f, b"x", 0o644);
-        let shared = std::fs::metadata(&f).unwrap();
-        for key in [
+        let k = |rel: &str, body: &[u8], mode: u32, sourced: bool| {
+            let abs = tmp.path().join(rel);
+            put(&abs, body, mode);
+            let m = std::fs::metadata(&abs).unwrap();
+            kind(&abs, Path::new(rel), &m, sourced)
+        };
+        // Private and named like key material, or holding some: secrets.
+        for name in [
             "a/x.key",
             "a/x.pem",
             "a/x.p12",
@@ -1497,21 +1638,86 @@ mod tests {
             "a/credentials",
             "a/password.txt",
             "a/vault.seal",
+            "a/auth.json",
+            "a/session",
+            "a/cookies.txt",
+            "a/keys.txt",
+            "a/oauth.yml",
         ] {
-            assert!(is_secret(Path::new(key), &private), "{key}");
+            assert_eq!(k(name, b"x", 0o600, false), Kind::Secret, "{name}");
         }
-        for data in ["a/cache.db", "a/state.json", "a/notes.md", "a/empty.lock"] {
-            assert!(!is_secret(Path::new(data), &private), "{data}");
+        for body in [
+            &b"-----BEGIN OPENSSH PRIVATE KEY-----\n"[..],
+            b"# created\nAGE-SECRET-KEY-1QQQ\n",
+            b"PuTTY-User-Key-File-3: ssh-ed25519\n",
+            b"{\"private_key\": \"x\"}",
+            b"{\"refresh_token\": \"x\"}",
+            b"{\"access_token\": \"x\"}",
+        ] {
+            assert_eq!(k("a/config.yml", body, 0o600, false), Kind::Secret);
         }
-        assert!(
-            !is_secret(Path::new("a/api-token"), &shared),
-            "a shared key-named file"
+        // Private data: carried, still private.
+        assert_eq!(
+            k("a/state.bin", b"SQLite format 3\0rest", 0o600, false),
+            Kind::Data
         );
-        assert!(
-            is_secret(Path::new("a/.env"), &shared),
-            "sensitive whatever its mode"
+        for name in [
+            "a/cache.db",
+            "a/x.sqlite",
+            "a/run.log",
+            "a/r.jsonl",
+            "a/r.ndjson",
+            "a/t.csv",
+            "a/t.parquet",
+        ] {
+            assert_eq!(k(name, b"x", 0o600, false), Kind::Data, "{name}");
+        }
+        assert_eq!(
+            k("a/big.yml", &vec![b'x'; 65 << 10], 0o600, false),
+            Kind::Data
         );
-        assert!(is_secret(Path::new("a/id_rsa"), &shared));
+        assert_eq!(k("a/empty.lock", b"", 0o600, false), Kind::Data);
+        // Any other private file is left, never packed, never required.
+        for name in [
+            "a/config.yml",
+            "a/config.json",
+            "a/default.toml",
+            "a/notes.md",
+        ] {
+            assert_eq!(k(name, b"plain", 0o600, false), Kind::Private, "{name}");
+        }
+        assert_eq!(k("a/no-read.yml", b"plain", 0o620, false), Kind::Private);
+        // Readable by others: data, unless sensitive or a sourced key-named script.
+        assert_eq!(k("a/api-token", b"x", 0o644, false), Kind::Data);
+        assert_eq!(k("a/api-token.sh", b"x", 0o644, true), Kind::Secret);
+        assert_eq!(k("a/.env", b"A=1", 0o644, false), Kind::Secret);
+        assert_eq!(k("a/id_rsa", b"x", 0o644, false), Kind::Secret);
+    }
+
+    #[test]
+    fn credential_tools_folders_are_never_carried() {
+        for never in [
+            ".config/sops/age/keys.txt",
+            ".config/age/keys.txt",
+            ".sops/x",
+            ".config/glab-cli/config.yml",
+            ".config/doctl/config.yaml",
+            ".railway/config.json",
+            ".config/railway/config.json",
+            ".wrangler/config/default.toml",
+            ".config/.wrangler/config/default.toml",
+            ".fly/config.yml",
+            ".netlify/config.json",
+            ".config/netlify/config.json",
+            ".config/heroku/config.json",
+            ".heroku/x",
+            ".config/stripe/config.toml",
+            ".kaggle/kaggle.json",
+            ".config/kaggle/kaggle.json",
+            ".config/turborepo/config.json",
+        ] {
+            assert_eq!(folder_of(Path::new(never)), Err(None), "{never}");
+        }
     }
 
     #[test]
@@ -1532,6 +1738,7 @@ mod tests {
             })
             .collect();
         put(&home.join(".noisy/data.bin"), &noise, 0o644);
+        put(&home.join(".noisy/api.key"), b"k", 0o600);
         put(&home.join(".small/a.txt"), b"small", 0o644);
         let t = tmp.path().join("t.jsonl");
         std::fs::write(

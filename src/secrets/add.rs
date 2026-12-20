@@ -101,7 +101,8 @@ struct LoginValue {
     password: Option<Secret>,
 }
 
-fn digest(s: &str) -> Vec<u8> {
+/// A value's hash as values are compared (trimmed), in memory only.
+pub(crate) fn digest(s: &str) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     Sha256::digest(s.trim().as_bytes()).to_vec()
 }

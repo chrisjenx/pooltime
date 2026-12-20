@@ -406,6 +406,7 @@ fn machine_in(
     );
     ctx.timing = timing(wind_down);
     if let Some(d) = deploy {
+        ctx.deploy_compare = d.clone();
         ctx.deploy = d;
     }
     Machine {

@@ -11,7 +11,7 @@ use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -166,30 +166,35 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 let top = tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
                 if rec.carry_deps && rec.step == MoveStep::Requested {
                     // Before the session is told: the home folders that would make the pack
-                    // too big for the server are left out (the biggest first).
-                    let (cfg, s, home, t, c, profiles) = (
+                    // too big for the server are left out (the biggest first), and the env
+                    // keys it uses are compared with Deploy's (if that is quick).
+                    let (cfg, s, home, t, c, profiles, read) = (
                         prof.dir.clone(),
                         sid.clone(),
                         ctx.home.clone(),
                         top.clone(),
                         cwd.clone(),
                         ctx.profile_dirs(),
+                        ctx.deploy_compare.clone(),
                     );
-                    rec.deps_left_out = tokio::task::spawn_blocking(move || {
+                    let (left_out, differs) = tokio::task::spawn_blocking(move || {
                         let mut found = deps_of(&cfg, &s, &home, &t, &c, &profiles)?;
                         let before: Vec<PathBuf> =
                             found.deps.folders.iter().map(|f| f.path.clone()).collect();
                         let conv = conversation::files(&cfg, &s);
                         let rest = deps::compressed_size(conv.iter().map(|(p, _)| p.as_path()));
                         found.fit(pack::PACK_MAX.saturating_sub(rest + PACK_MARGIN));
-                        anyhow::Ok(
-                            before
-                                .into_iter()
-                                .filter(|b| !found.deps.folders.iter().any(|f| f.path == *b))
-                                .collect::<Vec<_>>(),
-                        )
+                        let left_out: Vec<PathBuf> = before
+                            .into_iter()
+                            .filter(|b| !found.deps.folders.iter().any(|f| f.path == *b))
+                            .collect();
+                        let differs = deploy_differs(&found.deps, &home, read, COMPARE_WITHIN);
+                        anyhow::Ok((left_out, differs))
                     })
                     .await??;
+                    rec.deps_left_out = left_out;
+                    rec.deps_not_compared = differs.is_none();
+                    rec.deps_differs = differs.unwrap_or_default();
                 }
                 rec.step = MoveStep::WindingDown;
                 rec.detail = None;
@@ -255,7 +260,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
             }
             MoveStep::Packing => {
                 let (cfg, r, home) = (prof.dir.clone(), rec.clone(), ctx.home.clone());
-                let (profiles, deploy) = (ctx.profile_dirs(), ctx.deploy.clone());
+                let profiles = ctx.profile_dirs();
                 let (machine, out, bundle, carried) = (
                     ctx.machine.clone(),
                     ctx.file(&rec.id, "pack"),
@@ -269,7 +274,6 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                         cfg: &cfg,
                         home: &home,
                         profiles: &profiles,
-                        deploy: &deploy,
                     };
                     make_pack(&places, &r, &machine, &out, &bundle, &carried)
                 })
@@ -770,33 +774,54 @@ fn deps_of(
     )
 }
 
+/// The longest a source waits to compare a session's env keys with Deploy's (before the
+/// session is told anything).
+const COMPARE_WITHIN: Duration = Duration::from_secs(20);
+
 /// The env keys the session uses whose value in Deploy (read with `read`) differs from the one
-/// in its env file here: names only, the values compared in memory and never kept. Deploy
-/// unreadable here (no login for the fleet): none.
-fn deploy_differs(d: &deps::Deps, home: &Path, read: &super::DeployRead) -> Vec<String> {
-    use sha2::{Digest, Sha256};
-    if !d.env_files.iter().any(|e| !e.keys.is_empty()) {
-        return Vec::new();
+/// in its env file here: names only, the values compared by hash in memory and never kept.
+/// Deploy unreadable here (no login for the fleet, `bw` busy): none. `None` when reading it took
+/// longer than `within` (the read is left to finish on its own).
+fn deploy_differs(
+    d: &deps::Deps,
+    home: &Path,
+    read: super::DeployRead,
+    within: Duration,
+) -> Option<Vec<String>> {
+    let wanted: Vec<(PathBuf, Vec<String>)> = d
+        .env_files
+        .iter()
+        .filter(|e| !e.keys.is_empty())
+        .map(|e| (e.path.clone(), e.keys.clone()))
+        .collect();
+    if wanted.is_empty() {
+        return Some(Vec::new());
     }
-    let Ok(entries) = read() else {
-        return Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    let entries = match rx.recv_timeout(within) {
+        Ok(Ok(e)) => e,
+        Ok(Err(_)) => return Some(Vec::new()),
+        Err(_) => return None,
     };
-    let hash = |s: &crate::secrets::Secret| Sha256::digest(s.expose().as_bytes());
+    let digest = crate::secrets::add::digest;
     let mut out = Vec::new();
-    for e in &d.env_files {
-        let Ok(text) = std::fs::read_to_string(home.join(&e.path)) else {
+    for (path, keys) in wanted {
+        let Ok(text) = std::fs::read_to_string(home.join(&path)) else {
             continue;
         };
         let values = crate::secrets::envfile::values(&text);
-        for k in &e.keys {
+        for k in &keys {
             if let (Some(here), Some(there)) = (values.get(k), entries.keys.get(k)) {
-                if hash(here) != hash(there) && !out.contains(k) {
+                if digest(here.expose()) != digest(there.expose()) && !out.contains(k) {
                     out.push(k.clone());
                 }
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Where [`make_pack`] looks.
@@ -805,8 +830,6 @@ struct PackPlaces<'a> {
     home: &'a Path,
     /// The profile folders here (never carried as home folders).
     profiles: &'a [PathBuf],
-    /// Deploy, to compare the session's env keys with.
-    deploy: &'a super::DeployRead,
 }
 
 /// Pack the stopped session: refuse a checkout that can't move, keep its work tree in the WIP
@@ -912,7 +935,8 @@ fn make_pack(
         for left in &rec.deps_left_out {
             f.drop_folder(left, &why);
         }
-        f.deps.deploy_differs = deploy_differs(&f.deps, home, places.deploy);
+        f.deps.deploy_differs = rec.deps_differs.clone();
+        f.deps.deploy_not_compared = rec.deps_not_compared;
         Some(f)
     } else {
         None

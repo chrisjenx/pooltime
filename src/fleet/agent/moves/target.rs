@@ -396,8 +396,12 @@ async fn unpack_steps(
 
 /// Undo what putting back the session's dependencies did here ([`restore::Journal`]).
 fn undo_deps(ctx: &MoveCtx, rec: &mut AgentMove) {
-    restore::undo_journal(&ctx.file(&rec.id, JOURNAL), &rec.id);
-    let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "replaced"));
+    // A replaced file that could not go back keeps its old copy (and the journal) for later.
+    if restore::undo_journal(&ctx.file(&rec.id, JOURNAL), &rec.id) {
+        let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "replaced"));
+    } else {
+        tracing::warn!(move_id = %rec.id, "a file the move replaced could not be put back; its old copy is kept");
+    }
     rec.deps_written = None;
 }
 
@@ -432,10 +436,9 @@ async fn restore_deps(
         ctx.profile_dirs(),
         ctx.file(&rec.id, JOURNAL),
     );
-    let held = ctx.restoring.clone().lock_owned().await;
-    // Made with no wait before the blocking task starts: an abort that stops this driver
-    // finds it.
-    let stop = ctx.restore_flag(&rec.id);
+    // Taken with no wait before the blocking task starts: an abort that stops this driver
+    // finds it, tells it to stop and waits for it.
+    let (stop, held) = ctx.restore_begin(&rec.id);
     let (w, res) = tokio::task::spawn_blocking(move || {
         let _held = held;
         let mut w = restore::Written::default();
@@ -1453,8 +1456,7 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
     {
         // A restore of the session's dependencies still running stops before its next file;
         // what it did is undone below.
-        ctx.stop_restore(id);
-        let _restored = ctx.restoring.lock().await;
+        ctx.stop_restore(id).await;
     }
     undo(ctx, &mut rec);
     rec.workdir = None;

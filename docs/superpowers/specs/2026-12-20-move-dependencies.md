@@ -33,8 +33,12 @@ The case that must work: a session in a repo's main checkout depends on
    the memory of the repos it knows, but only when `[share]` is on, which is off by default. So
    the move always carries both, merged so that **neither side loses an entry** (review, 12-20):
    a file missing on the target is written, an equal one left, and one that differs is never
-   replaced: the incoming copy is written beside it as `<name>.from-<source machine>.md` (then
-   `-2`, …), and for memory a line pointing at it is appended to the target's `MEMORY.md`.
+   replaced. A memory file's incoming copy is written beside it as
+   `<name>.from-<source machine>.md` (`-2`, … only for the session's other different copies of
+   it, from other slugs), one per machine and copy, updated by a later move; a line pointing at
+   it is appended to the target's `MEMORY.md`. A rule's incoming copy goes to
+   `rules.from-<source machine>/` in the profile folder, outside `rules/`, which Claude Code loads
+   recursively, so only the target's rules apply (re-review, 12-20); the note says where.
    `MEMORY.md` itself only gets the source's lines it lacks appended. With sync on and the files
    in step this changes nothing. Memory is looked for under the slugs of the repo's main checkout,
    the checkout and the session's folder; every different copy of a file goes (packed as
@@ -64,17 +68,32 @@ The case that must work: a session in a repo's main checkout depends on
    1 GiB, then their compressed size is measured (zstd at the pack's level) against what is left
    of 200 MiB after the conversation and a 16 MiB margin, and the biggest compressed ones dropped
    until they fit; the list is kept on the move record. If the pack still comes out over the
-   limit, the biggest remaining folder is dropped and it is made again. The source's folders are
+   limit, the biggest remaining folder is dropped and it is made again. A folder left out keeps
+   its secrets and env files (restored from Deploy, they cost the pack nothing): the manifest
+   lists it in `secret_folders`, where the target writes only secrets. The source's folders are
    left exactly as they are, so the source keeps its copy, as `.left` does for ignored files.
    On the target, a home file is written only inside a folder the manifest lists (and in no
    profile folder there).
-4. **Secrets never travel as files.** A file in a carried folder is a secret when
-   `files::sensitive` matches it, or it is private (no group/other bits) **and** named like key
-   material: `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.seal` (and `*.jks`, `*.keystore`, `*.gpg`,
-   `*.asc`, `*.age`, `*.kdbx`), `id_*`, or a name containing `token`, `secret`, `credential`,
-   `password` or `signing` (review decision, 12-20; the last word and the extra key stores were
-   added so a private signing key is never carried as data). Every other private file is ordinary
-   data, carried with its mode. Env files the session sources or reads (by name `.env`, `*.env`, `.envrc`,
+4. **Secrets never travel as files.** Re-review (12-20): a "private + key-like name" rule alone
+   packed tools' logins with plain names (`~/.config/sops/age/keys.txt`, `doctl/config.yaml`,
+   `~/.fly/config.yml`, an `auth.json`, a `cookies.txt`). A file in a carried folder is:
+   - a **secret** (restored from Deploy, required) when `files::sensitive` matches it, or it is
+     private (no group or other read) and named like key material (`*.key`, `*.pem`, `*.p12`,
+     `*.pfx`, `*.seal`, `*.jks`, `*.keystore`, `*.gpg`, `*.asc`, `*.age`, `*.kdbx`, `id_*`, or a
+     name containing `auth`, `key`, `apikey`, `api_key`, `cookie`, `session`, `oauth`, `bearer`,
+     `token`, `secret`, `credential`, `password`, `passwd` or `signing`) or its first 4 KiB hold
+     key material (`-----BEGIN `, `AGE-SECRET-KEY-`, `PuTTY-User-Key-File`, `"private_key"`,
+     `"refresh_token"`, `"access_token"`);
+   - **data**, carried with its mode, when it is readable by others, or private and looks like
+     data (SQLite's header, `.db`, `.sqlite`, `.log`, `.jsonl`, `.ndjson`, `.csv`, `.parquet`,
+     empty, or over 64 KiB);
+   - else **left**: neither packed nor required, and listed in the note as a private file left
+     on the source, so nothing is packed silently and the move isn't blocked.
+
+   A script the session sources that is named like a secret is one whatever its mode. The
+   folders of tools' logins are never carried: `sops`, `age`, `glab-cli`, `doctl`, `railway`,
+   `wrangler`, `fly`, `netlify`, `heroku`, `stripe`, `kaggle`, `turborepo` (under `~/.config` and
+   as `~/.<tool>`). Env files the session sources or reads (by name `.env`, `*.env`, `.envrc`,
    `.env.*`, or a sourced file in a carried folder whose every line is `[export ]NAME=…`) are secrets too, wherever
    they are. Neither is ever packed (the pack refuses a sensitive path under `home/` on both ends).
    The source reads only the env file's **names**; the keys needed are the names that appear in
@@ -96,8 +115,11 @@ The case that must work: a session in a repo's main checkout depends on
      the keys out with a line in the note, never failing the move. Key names must be variable
      names.
    - **Deploy collisions.** When the source can read Deploy (it has a `pooltime secrets` login),
-     it compares the values of the keys the session uses with Deploy's, by SHA-256 in memory, and
-     puts only the names that differ in the manifest; the target's note names those it restored.
+     it compares the values of the keys the session uses with Deploy's, by SHA-256 of the trimmed
+     value in memory (as `secrets add` does), and puts only the names that differ in the
+     manifest; the target's note names those it restored. This runs before the wind-down, never
+     waits for another `bw` user, and gives up after 20 seconds (the note says it was not
+     compared), so a stopped session never waits on Bitwarden.
      `pooltime secrets add` does the same for a name already in the collection and says so by
      name.
    - A target that already has the file, or the keys, keeps its own and reads nothing.
@@ -126,12 +148,15 @@ The case that must work: a session in a repo's main checkout depends on
    entries and `manifest.deps` (paths and names only). The target merges and restores at the end
    of unpack. **Every change is journaled before it is made** (`<agent folder>/moves/<id>.deps.journal`,
    one synced JSON line each: a folder made, a file made, a file replaced with where its old copy
-   is, an env file merged with its mode before, lines appended with the length before); no value
-   is ever in it. An abort tells the restore (a blocking task the abort can't cancel) to stop
+   is, an env file merged with its mode before, lines appended with the length before and the
+   lines); no value is ever in it. Every write goes through a fixed temporary name beside its file
+   (`.<name>.pooltime-move`, synced before the rename), so an undo or the next try removes one a
+   crash left. An abort tells the restore (a blocking task the abort can't cancel) to stop
    before its next file and waits for it, then undoes the journal last change first: files and
    empty folders it made go, replaced files come back from `<id>.replaced/` with their own mode
    and time, the env block and the line end it added come out and the file's mode comes back,
-   appended lines are cut off. A restart in the middle undoes the journal before the secrets are
+   its appended lines come out (and only them). When a replaced file can't go back, the journal
+   and the old copies are kept. The lock an abort waits on is per move. A restart in the middle undoes the journal before the secrets are
    checked again, so a second try restores everything again. The source's upload step says what
    goes; the resume note tells the session what came, what was restored (names), what stayed (all
    of it, not a sample) and what is missing. Nothing new is asked of the session or the owner.

@@ -131,6 +131,12 @@ pub struct AgentMove {
     /// Source: home folders left out before the wind-down, so the pack fits the server's limit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deps_left_out: Vec<PathBuf>,
+    /// Source: the env keys the session uses whose value differs in Deploy (names only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps_differs: Vec<String>,
+    /// Source: Deploy could not be compared with in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deps_not_compared: bool,
     /// Target: what restoring the session's dependencies did here, for the resume note (an
     /// abort undoes it from the journal beside the record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,6 +221,8 @@ impl AgentMove {
             carry_deps: false,
             deps_summary: None,
             deps_left_out: Vec::new(),
+            deps_differs: Vec::new(),
+            deps_not_compared: false,
             deps_written: None,
             ff_from: None,
             ff_to: None,
