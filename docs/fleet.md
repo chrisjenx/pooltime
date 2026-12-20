@@ -3332,7 +3332,8 @@ laptop, `pooltime ssh` reaches the other machines, and what must outlast the ses
 project memory or Bitwarden. A new pooltime brings its newer text while the file still holds text
 pooltime wrote; once you edit or delete it, it is left alone, also by a machine that joins or is
 rebuilt later. Through the fleet server only the seed writes it (the others get it through sync),
-once its profile has a `rules` folder; in a shared folder, `.pooltime-fleet-rule` at the share's
+once its profile has a `rules` folder (`pooltime agent share --server --seed`, and answering
+the seed at `agent join`, make one when it is missing); in a shared folder, `.pooltime-fleet-rule` at the share's
 top records what was written last.
 
 #### How files stay in step

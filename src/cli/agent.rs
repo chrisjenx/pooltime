@@ -252,6 +252,27 @@ pub enum ServiceCmd {
 /// What a user types at `ask_share` to sync through the fleet server.
 const SHARE_VIA_SERVER: &str = "server";
 
+/// On the seed syncing through the server: make the default profile's `rules` folder when it
+/// has none, so the agent can add the fleet rule (it only writes into a folder already there,
+/// leaving sync's view of a missing folder alone). Claude Code reads the folder as is.
+fn seed_rules_dir(cfg: &AgentConfig) {
+    if !(cfg.share.server && cfg.share.seed) {
+        return;
+    }
+    let Some(profile) = cfg
+        .profile_dirs(Some(cfg.claude_cli().resolved_config_dir()))
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
+    if profile.is_dir() {
+        if let Err(e) = std::fs::create_dir_all(profile.join("rules")) {
+            eprintln!("could not make {}: {e}", profile.join("rules").display());
+        }
+    }
+}
+
 /// At join, on a terminal: share Claude files, and is this machine the seed?
 fn ask_share() -> anyhow::Result<Option<(PathBuf, bool)>> {
     use std::io::{BufRead, IsTerminal, Write};
@@ -1397,6 +1418,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 }
                 cfg.share.seed = seed;
                 cfg.save(&dir)?;
+                seed_rules_dir(&cfg);
             }
             println!("{}", join_next_step(&cfg));
             Ok(0)
@@ -1498,6 +1520,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.share.server = true;
                 cfg.share.seed = seed;
                 cfg.save(&dir)?;
+                seed_rules_dir(&cfg);
                 println!(
                     "syncing Claude files through the fleet server as {} (a running agent picks this up within seconds)",
                     if seed {
