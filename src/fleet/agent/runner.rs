@@ -305,7 +305,13 @@ impl HttpRelay {
             .unwrap_or_else(|| text.trim().to_owned());
         Err(match status {
             409 if why.contains("unknown sender") => RelayError::UnknownSender,
+            // The server's `SendRefusal::UnknownTarget` (any other 404 is not the route).
+            404 if why.contains("target session is not running") => RelayError::UnknownTarget,
             504 => RelayError::Timeout,
+            500 | 502 | 503 if why.is_empty() => {
+                RelayError::Unreachable(format!("the server answered {status}"))
+            }
+            500 | 502 | 503 => RelayError::Unreachable(why),
             _ if why.is_empty() => RelayError::Refused(format!("the server answered {status}")),
             _ => RelayError::Refused(why),
         })
@@ -5434,7 +5440,14 @@ esac
                     (409, r#"{"error":"unknown sender"}"#),
                     (429, r#"{"error":"too many messages"}"#),
                     (404, r#"{"error":"no such session"}"#),
+                    (
+                        404,
+                        r#"{"error":"the target session is not running (or its machine is offline)"}"#,
+                    ),
                     (502, r#"{"error":"session is not running"}"#),
+                    (500, ""),
+                    (503, r#"{"error":"down for maintenance"}"#),
+                    (403, r#"{"error":"not allowed"}"#),
                     (504, ""),
                 ],
             )
@@ -5464,7 +5477,23 @@ esac
             );
             assert_eq!(
                 relay.send(req.clone()).await,
-                Err(RelayError::Refused("session is not running".into()))
+                Err(RelayError::UnknownTarget)
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("session is not running".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("the server answered 500".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("down for maintenance".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("not allowed".into()))
             );
             assert_eq!(relay.send(req.clone()).await, Err(RelayError::Timeout));
             assert!(last_relay_error(&dir.path().join("peers-error.json"))

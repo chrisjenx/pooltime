@@ -12,7 +12,7 @@ use serde_json::json;
 use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::peers::{
-    scrub, sender_name, validate_send, SendBody, SendRefusal, SEND_LIMIT, SEND_WAIT,
+    route_send, scrub, sender_name, SendBody, SendRefusal, SEND_LIMIT, SEND_WAIT,
 };
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
@@ -74,10 +74,11 @@ async fn send(
         &body,
         r#"{"profile":…,"to_machine":…,"to_session":…,"from_session":…,"line":…}"#,
     )?;
-    let from_name = {
+    let (to_machine, from_name) = {
         let reg = state.registry();
-        validate_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
-        sender_name(&reg, &p.name, &req)
+        // The target's machine, or the one it moved to.
+        let to = route_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
+        (to, sender_name(&reg, &p.name, &req))
     };
     let command = crate::fleet::proto::Command::PeerDeliver {
         profile: req.profile,
@@ -88,7 +89,7 @@ async fn send(
         hop: 1,
         line: req.line,
     };
-    match state.call(&req.to_machine, command, SEND_WAIT).await {
+    match state.call(&to_machine, command, SEND_WAIT).await {
         Ok(r) if r.ok => Ok(Json(json!({ "ok": true })).into_response()),
         Ok(r) => Err(ApiError::new(
             StatusCode::BAD_GATEWAY,

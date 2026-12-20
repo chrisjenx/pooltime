@@ -3120,10 +3120,15 @@ also start new fleet sessions with the `fleet_start` tool, and stop or remove th
   it. A stand-in follows the remote session: a rename, a status change, a restart on the other
   side (a restarting session keeps its stand-in for 15 seconds) and its machine going offline
   all show up. At most 64 stand-ins per profile.
-- **Names.** A stand-in is called `<name> (<machine>)`, for example `refactor helper (mini-a)`. A
-  session without a name shows the first 8 characters of its session id instead. Its
-  folder is the remote session's folder, as the remote machine reports it (it need not exist
-  here).
+- **Names.** A stand-in has the remote session's name, for example `refactor helper`, when that
+  name is unique in the profile here. It is called `<name> (<machine>)`, for example
+  `refactor helper (mini-a)`, when a local session or another stand-in has the same name (in any
+  case). A session without a name shows the first 8 characters of its session id with the
+  machine, for example `0a1b2c3d (mini-a)`. Once a stand-in shows its machine it keeps it while
+  it runs, so a name a session uses doesn't change under it; a clash that comes later renames
+  the stand-in in place. The machine is always in the stand-in's peer entry (`pooltimePeer`) and
+  in every failure notice. Its folder is the remote session's folder, as the remote machine
+  reports it (it need not exist here).
 - **Same profile only.** A stand-in lives only in the same Claude Code profile as the session it
   stands for, and only on machines that serve that profile. Sessions never cross profiles
   (personal and work stay apart).
@@ -3155,15 +3160,33 @@ The server refuses a message in these cases:
 - one of the two machines doesn't serve the profile, or the target machine has
   `[peers] inbound = false`;
 - the server hasn't seen the target, or the sending session, in its machine's report in the last
-  30 seconds;
+  30 seconds (but see moved sessions below);
 - the line is over 1 MiB (the route's body limit is 2 MiB) or isn't one JSON line with
   `msgV: 1`.
 
+**Moved sessions.** When the target's machine doesn't list it any more but exactly one other
+online machine does (in the last 30 seconds), serves the profile, takes inbound messages and
+isn't the sender's machine, the server delivers the message there instead. This covers a session
+that just moved, before the sender's stand-in follows it.
+
+**Retries.** When the server answers that it hasn't seen the target, or it can't be reached or
+fails (HTTP 500, 502 or 503), the sender's agent tries again after 5 seconds and again 15 seconds
+after that. The target's machine drops a message id it already delivered in the last 10 minutes,
+so a retry never delivers twice. A timeout is never retried. An unknown sender gets one retry,
+3 seconds after the agent sends a fresh report.
+
 A machine may send 30 messages in a burst, then 2 a second (429 with `Retry-After`). The server
 waits up to 75 seconds for the target machine's answer; a timeout says the message may still
-arrive, so don't resend. When a message isn't delivered, the sender gets a short automatic notice
-from the stand-in, at most one per sending and target session every 5 minutes. The notice says
-not to reply, so a failure can't ping-pong.
+arrive, so don't resend.
+
+**Notices.** A message that isn't delivered in the end always gets the sender a short automatic
+notice, from the stand-in it wrote to. It names the target session and its machine and says why.
+When that stand-in is gone (it stopped while the message was in flight), another stand-in in the
+profile writes the notice; a line that reaches the agent after its stand-in stopped gets one too.
+There is at most one notice per sending session, target and kind of failure every 30 seconds;
+the next one says how many failures in between went without a notice. A notice that couldn't be
+written doesn't count. A notice that the target isn't running says to list agents again before
+resending. The notice says not to reply, so a failure can't ping-pong.
 
 A message from another machine is not owner activity: it doesn't count towards the assistant's
 `owner_quiet`, and nothing about it reaches the assistant or the phone. The only change to
@@ -3222,8 +3245,9 @@ tools, plus `fleet_fetch`, `fleet_show_app` and `fleet_action_status` (below):
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
   placed the same way among the machines at that location. The session starts in the same
-  profile, shows in `ListAgents` as `<name> (<machine>)` (just `<name>` on the machine that
-  asked), and pushes like any other session.
+  profile, shows in `ListAgents` under its name (with ` (<machine>)` added when that name isn't
+  unique there, as for any stand-in), and pushes like any other session. The tool's answer
+  doesn't promise one form, since only the asking machine knows the names it has.
 - `fleet_stop`: stops a session in the same profile, on whichever machine holds it (as Stop in
   the view: `claude stop`). Its worktree and transcript stay.
 - `fleet_remove`: removes a session in the same profile (as Remove in the view: `claude rm`). The

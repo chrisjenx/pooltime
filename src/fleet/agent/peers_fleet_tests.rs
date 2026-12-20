@@ -3,7 +3,7 @@
 //! real `standin::run_as` in-process, each under its own `sleep` process's pid; its "real
 //! sessions" are test listeners with unmarked entries. The server is a `Registry` fed with each
 //! manager's `export()`, snapshots come from `snapshot_for`, and sends go through
-//! `validate_send` to the target manager's `deliver`, as the route does.
+//! `route_send` to the target manager's `deliver`, as the route does.
 
 use std::sync::atomic::AtomicUsize;
 
@@ -16,12 +16,14 @@ use super::*;
 use crate::fleet::peers::{entry, standin};
 use crate::fleet::proto::{capability, MachineReport, ProfileInfo};
 use crate::fleet::server::peers::{
-    rev_of, scrub, sender_name, snapshot_for, validate_send, SendBody, SendRefusal,
+    rev_of, route_send, scrub, sender_name, snapshot_for, SendBody, SendRefusal,
 };
 use crate::fleet::server::registry::Registry as ServerRegistry;
 
 const PERSONAL: &str = "claude-personal";
 const WORK: &str = "claude-work";
+/// The relay retries' waits here (short, so the tests stay quick).
+const RETRIES: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(30)];
 /// A machine silent this long is offline to the server.
 const STALE: Duration = Duration::from_secs(60);
 
@@ -201,18 +203,18 @@ impl Server {
             from_session: req.from_session.clone(),
             line: req.line.clone(),
         };
-        let (target, from_name) = {
+        let (to_machine, target, from_name) = {
             let reg = self.reg.lock().unwrap();
-            match validate_send(&reg, reg.recent(), caller, &body, self.now()) {
-                Ok(()) => {}
+            let to = match route_send(&reg, reg.recent(), caller, &body, self.now()) {
+                Ok(to) => to,
                 Err(SendRefusal::UnknownSender) => return Err(RelayError::UnknownSender),
+                Err(SendRefusal::UnknownTarget) => return Err(RelayError::UnknownTarget),
                 Err(r) => return Err(RelayError::Refused(r.to_string())),
-            }
-            let target = self.managers.lock().unwrap().get(&req.to_machine).cloned();
-            (target, sender_name(&reg, caller, &body))
+            };
+            let target = self.managers.lock().unwrap().get(&to).cloned();
+            (to, target, sender_name(&reg, caller, &body))
         };
-        let target =
-            target.ok_or_else(|| RelayError::Refused(SendRefusal::UnknownTarget.to_string()))?;
+        let target = target.ok_or(RelayError::UnknownTarget)?;
         let args = PeerDeliverArgs {
             profile: req.profile,
             to_session: req.to_session.clone(),
@@ -228,10 +230,11 @@ impl Server {
                 self.delivered
                     .lock()
                     .unwrap()
-                    .push((req.to_machine, req.to_session, msg_id));
+                    .push((to_machine, req.to_session, msg_id));
                 Ok(())
             }
-            Err(e) => Err(RelayError::Refused(scrub(&format!("{e:#}")))),
+            // The route answers 502, which the relay reads as unreachable.
+            Err(e) => Err(RelayError::Unreachable(scrub(&format!("{e:#}")))),
         }
     }
 
@@ -291,6 +294,7 @@ impl Fleet {
                         tmp.0.join("fleet/peers.json"),
                     )
                     .with_fallback_sock_dir(tmp.sub("socks"))
+                    .with_retry_delays(RETRIES.to_vec(), Duration::from_millis(10))
                     .with_gate_open(),
                 );
                 server
@@ -415,7 +419,7 @@ async fn a_to_b_and_reply_back_to_a() {
     let got = r.recv().await;
     assert_eq!(from_of(&got), uds(&s_prime));
     let c = content_of(&got);
-    assert!(c.contains("from-name=\"sender (a)\""), "{c}");
+    assert!(c.contains("from-name=\"sender\""), "{c}");
     assert!(
         c.contains("hop-chain=\"abc123\"") && c.contains("\nping\n"),
         "{c}"
@@ -426,7 +430,7 @@ async fn a_to_b_and_reply_back_to_a() {
     let got = s.recv().await;
     assert_eq!(from_of(&got), uds(&r_prime));
     let c = content_of(&got);
-    assert!(c.contains("from-name=\"receiver (b)\""), "{c}");
+    assert!(c.contains("from-name=\"receiver\""), "{c}");
     assert!(c.contains("\npong\n"), "{c}");
 
     // Exactly two deliveries, no third hop anywhere.
@@ -534,7 +538,8 @@ async fn three_machines_never_forward() {
     assert_eq!(fleet.server.sends(), 4);
     sa.nothing_more().await;
 
-    // The server refuses a send to b for c's session: b never listed it.
+    // A send to b for c's session (b never listed it) goes to c, the one machine that does
+    // (as after a move), never through b.
     let req = SendRequest {
         profile: PERSONAL.into(),
         to_machine: "b".into(),
@@ -542,9 +547,13 @@ async fn three_machines_never_forward() {
         from_session: sa.sid.clone(),
         line: peer_line(&sa.socket, "m6", "via b", None),
     };
+    assert_eq!(fleet.server.send("a", req).await, Ok(()));
+    let got = sc.recv().await;
+    assert_eq!(from_of(&got), uds(&c.standin(PERSONAL, &sa.sid)));
+    assert!(content_of(&got).contains("via b"));
     assert_eq!(
-        fleet.server.send("a", req).await,
-        Err(RelayError::Refused(SendRefusal::UnknownTarget.to_string()))
+        fleet.server.delivered()[4],
+        ("c".into(), sc.sid.clone(), "m6".into())
     );
     // And b itself refuses a PeerDeliver for it (its only local copy is a stand-in): it waits
     // the 20 s for a real session, then errors.
@@ -569,7 +578,7 @@ async fn three_machines_never_forward() {
     let err = b.mgr.deliver(&args).await.unwrap_err().to_string();
     assert!(err.contains("hop 2"), "{err}");
     sb.nothing_more().await;
-    assert_eq!(fleet.server.delivered().len(), 4);
+    assert_eq!(fleet.server.delivered().len(), 5);
 }
 
 #[tokio::test]
@@ -713,7 +722,7 @@ async fn machine_offline_removes_its_standins() {
     };
     assert_eq!(
         fleet.server.send("a", req).await,
-        Err(RelayError::Refused(SendRefusal::UnknownTarget.to_string()))
+        Err(RelayError::UnknownTarget)
     );
 }
 
@@ -732,14 +741,14 @@ async fn rename_reaches_the_standin_entry() {
             .unwrap()
     };
     let before = standin_entry(&entries(&dir));
-    assert_eq!(before["name"], "worker (b)");
+    assert_eq!(before["name"], "worker", "a unique name shows plain");
     assert_eq!(before["status"], "idle");
 
     r.rename("reviewer", "busy");
     fleet.step(Instant::now()).await;
     eventually("the rename on a", || {
         let e = standin_entry(&entries(&dir));
-        e["name"] == "reviewer (b)" && e["status"] == "busy"
+        e["name"] == "reviewer" && e["status"] == "busy"
     })
     .await;
     let after = standin_entry(&entries(&dir));
