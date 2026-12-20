@@ -73,12 +73,6 @@ toml_edit = "0.25.22"
 # server's relay) and the in-process client used by its tests.
 russh = { version = "0.66.2", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr"] }
 
-# Writing Claude Code's Keychain item (`agent mcp adopt`): the Security framework, never argv.
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = { version = "3.7.0", default-features = false }
-# The value of a Keychain item updated in place (`security_framework::item::update_item`).
-core-foundation = "0.10.1"
-
 [dev-dependencies]
 assert_cmd = "2"
 insta = "1"

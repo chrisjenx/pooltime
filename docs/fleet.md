@@ -2925,12 +2925,16 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   `~/.pooltime/fleet/mcp-adopted-<profile>.json` and the agent writes the broker's entry and
   denies the upstream URL (as on the minis).
 - **Claude Code's store** is edited only for those entries: read, read again just before writing
-  (anything changed: start over), write (the Keychain item updated where it is through the
-  Security framework, never a new item made; macOS may ask once whether pooltime may use it),
-  read back. A store the write damaged is put back as it was. The agent (`--auto`) never lets
-  macOS ask (nobody would see the dialog): that write fails at once (see "When the store can't be
-  edited" below), and running `pooltime agent mcp adopt` in a terminal once lets you allow it. A
-  work profile (`claude-work`) is never read.
+  (anything changed: start over), write, read back. The Keychain item is read and written only
+  through `/usr/bin/security`, as Claude Code does it: a write is `security -i` with one
+  `add-generic-password -U` line (the value as hex) on its stdin, never in an argument, so the
+  item stays readable by `security` without a dialog, for Claude Code too. `security -i` takes a
+  line whole only up to 4032 bytes (about 1.9 KB of credentials); a bigger item is never written
+  (the edit fails, nothing changes; see "When the store can't be edited" below). A store the write
+  damaged (it read back cut short or not JSON) is put back as it was; a read back that was refused
+  only says so (nothing more is written, and it isn't called damaged). Every `security` run is
+  stopped and fails after 5 seconds in the agent (`--auto`; nobody would see a dialog) and after
+  60 seconds in a terminal. A work profile (`claude-work`) is never read.
 - **Sessions keep running.** Two refreshers of one refresh token sign each other out (providers
   that catch a reused refresh token revoke both copies), so no running session may refresh a
   sign-in while the broker does. Before it is sent, the sign-in is taken out of Claude Code's
@@ -2965,7 +2969,7 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
     exactly the sign-in it sent before, and puts it back or drops it by the answer.
   - **Refused** (`invalid_grant`): the copy is dead. It goes back only where nobody wrote since;
     an entry a session changed or emptied meanwhile stays, and the copy is dropped.
-  - **Putting held sign-ins back.** `adopt --auto off`, the agent (each minute) while adopting
+  - **Putting held sign-ins back.** `adopt --auto off`, the agent (each minute, less often after Keychain failures) while adopting
     is off, and `pooltime agent service uninstall` put held copies back, never over an entry
     Claude Code wrote meanwhile. Each first asks the fleet server, by the refresh token's hash,
     whether it took the sign-in (`POST /fleet/v1/mcp-broker/<profile>/<name>/adopt-check`,
@@ -2979,12 +2983,16 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   - The broker took it, but a session later saves an older copy of the store with it (Claude
     Code rewrites the whole store): the agent knows that refresh token by its hash (in
     `mcp-adopted-<profile>.json`, never the token) and takes it out again.
-- **When the store can't be edited.** The agent never lets macOS ask about the Keychain (nobody
-  would see the dialog), so after an update macOS may refuse its edit. A sign-in then moves while
-  it stays in Claude Code's store only if no session would refresh it meanwhile: none runs, or
-  its access token is good for more than about 14 minutes (Claude Code refreshes one only near
-  its expiry, or after the server turned it down). Otherwise it waits for its next refresh, and
-  running `pooltime agent mcp adopt` in a terminal once lets macOS ask.
+- **When the store can't be edited.** The agent never waits on a Keychain dialog, and an item too
+  big for `security -i` is never written, so an edit can fail. After a pass with a Keychain
+  failure the agent waits 2 minutes before the next, then twice as long each time it fails again,
+  up to 4 hours; it says so once when that starts and once when the Keychain works again (run
+  `pooltime agent mcp adopt`, or `--restore`, in a terminal to answer macOS sooner). A sign-in
+  then moves while it stays in Claude Code's store only if no session would refresh it meanwhile:
+  none runs, or its access token is good for more than about 14 minutes (Claude Code refreshes
+  one only near its expiry, or after the server turned it down). Otherwise it waits for its next
+  refresh; if macOS refused or wanted to ask, running `pooltime agent mcp adopt` in a terminal
+  lets it ask.
 - **When it fails.** A refused refresh, a server that can't be reached, or any error before the
   refresh changes nothing on the laptop. If the authorization server gave no answer to the refresh,
   or the fleet server couldn't store the result, the sign-in may be used up: the laptop keeps its

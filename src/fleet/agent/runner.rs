@@ -850,8 +850,10 @@ async fn share_loop(
     let mut adopt_said: Vec<String> = Vec::new();
     // A running adopt pass (`[mcp_broker] adopt`), its own task: whatever it waits on (the
     // fleet server, a Keychain item) never holds up the rest of this loop.
-    let mut adopt_task: Option<(tokio::task::JoinHandle<Vec<String>>, Instant)> = None;
+    let mut adopt_task: Option<(tokio::task::JoinHandle<AdoptDone>, Instant)> = None;
     let mut next_adopt = Instant::now();
+    // Passes that hit a Keychain failure come further and further apart.
+    let mut adopt_backoff = AdoptBackoff::default();
     // A running credentials pass (`[credentials] adopt`), its own task, and what it last said.
     let mut cred_task: Option<tokio::task::JoinHandle<Vec<String>>> = None;
     let mut next_cred = Instant::now();
@@ -962,13 +964,22 @@ async fn share_loop(
         if let Some((h, started)) = &adopt_task {
             if h.is_finished() {
                 if let Some((h, _)) = adopt_task.take() {
-                    if let Ok(lines) = h.await {
+                    if let Ok((lines, keychain_failed)) = h.await {
                         for l in &lines {
                             if !adopt_said.contains(l) {
                                 tracing::info!("mcp adopt: {l}");
                             }
                         }
                         adopt_said = lines;
+                        let (wait, said) = adopt_backoff.after(keychain_failed);
+                        match said {
+                            Some(BackoffSaid::Failing(l)) => tracing::warn!("mcp adopt: {l}"),
+                            Some(BackoffSaid::Working(l)) => tracing::info!("mcp adopt: {l}"),
+                            None => {}
+                        }
+                        if let Some(w) = wait {
+                            next_adopt = Instant::now() + w;
+                        }
                     }
                 }
                 adopt_slow_said = false;
@@ -1366,8 +1377,65 @@ struct BrokerPlace<'a> {
     sync_on: bool,
 }
 
+/// What an adopt pass said (lines) and whether it hit a Keychain failure.
+type AdoptDone = (Vec<String>, bool);
+
 /// An adopt pass running longer than this is said to be (once).
 const ADOPT_PASS_SLOW: Duration = Duration::from_secs(10 * 60);
+
+/// The wait before the next adopt pass after the first one in a row that hit a Keychain
+/// failure; it doubles with each further one, up to [`ADOPT_BACKOFF_MAX`].
+const ADOPT_BACKOFF_FIRST: Duration = Duration::from_secs(2 * 60);
+const ADOPT_BACKOFF_MAX: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Adopt passes that keep hitting a Keychain failure (refused, a dialog nobody answered, an
+/// item too big to write) come further apart, so the agent never pokes the Keychain each minute
+/// for nothing; said once when that starts and once when it ends.
+#[derive(Debug, Default)]
+struct AdoptBackoff {
+    /// The current wait, while passes fail.
+    wait: Option<Duration>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackoffSaid {
+    Failing(String),
+    Working(String),
+}
+
+impl AdoptBackoff {
+    /// After a pass (`failed`: it hit a Keychain failure): the wait before the next one, when
+    /// longer than the usual, and what to log, only when the state changed.
+    fn after(&mut self, failed: bool) -> (Option<Duration>, Option<BackoffSaid>) {
+        if !failed {
+            return (
+                None,
+                self.wait.take().map(|_| {
+                    BackoffSaid::Working(
+                        "Claude Code's Keychain item works again: passes run each minute again"
+                            .into(),
+                    )
+                }),
+            );
+        }
+        let (wait, said) = match self.wait {
+            None => (
+                ADOPT_BACKOFF_FIRST,
+                Some(BackoffSaid::Failing(format!(
+                    "Claude Code's Keychain item couldn't be read or written (see above): the \
+                     agent tries again in {} min, then less and less often (up to every {} h), \
+                     and never waits on a dialog. Run pooltime agent mcp adopt (or --restore) in \
+                     a terminal to answer macOS now",
+                    ADOPT_BACKOFF_FIRST.as_secs() / 60,
+                    ADOPT_BACKOFF_MAX.as_secs() / 3600
+                ))),
+            ),
+            Some(w) => ((w * 2).min(ADOPT_BACKOFF_MAX), None),
+        };
+        self.wait = Some(wait);
+        (Some(wait), said)
+    }
+}
 
 /// What an adopt pass works on, owned (it runs as its own task).
 struct AdoptPlace {
@@ -1382,14 +1450,17 @@ struct AdoptPlace {
 }
 
 /// Move the MCP sign-ins Claude Code made here into the broker (`[mcp_broker] adopt`), so a
-/// server the owner signs in to on this machine reaches every machine. A Keychain write never
-/// asks (nobody would see the dialog): it fails at once, and the name is used through the broker
-/// anyway (the deny keeps Claude Code here off its own copy). With adopting off, only puts back
-/// sign-ins still held out of Claude Code's store. What it did, as lines (names and reasons only).
-async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
+/// server the owner signs in to on this machine reaches every machine. A Keychain call never
+/// waits on a dialog (nobody would see it): it is stopped within seconds and fails, and the name
+/// is used through the broker anyway (the deny keeps Claude Code here off its own copy). With
+/// adopting off, only puts back sign-ins still held out of Claude Code's store. What it did, as
+/// lines (names and reasons only), and whether it hit a Keychain failure ([`AdoptBackoff`]).
+async fn adopt_pass(p: AdoptPlace) -> AdoptDone {
     if !p.restore && super::sync::find_pooltime(&p.home).is_none() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
+    // Only this pass reads Claude Code's Keychain item in the agent, one at a time.
+    let failures = crate::claude_code::mcp_oauth::keychain_failures();
     let pass = super::adopt::Pass {
         cfg: &p.cfg,
         state_dir: &p.state_dir,
@@ -1409,7 +1480,10 @@ async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
     } else {
         super::adopt::run(&pass).await
     };
-    super::adopt::describe(&r)
+    (
+        super::adopt::describe(&r),
+        crate::claude_code::mcp_oauth::keychain_failures() > failures,
+    )
 }
 
 /// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when
@@ -3402,6 +3476,35 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    #[test]
+    fn adopt_passes_hitting_the_keychain_back_off_to_hours_and_say_so_once() {
+        let mut b = AdoptBackoff::default();
+        // Working: the usual pace, nothing said.
+        assert_eq!(b.after(false), (None, None));
+        // The first failure: said once, a longer wait.
+        let (w, said) = b.after(true);
+        assert_eq!(w, Some(ADOPT_BACKOFF_FIRST));
+        assert!(matches!(said, Some(BackoffSaid::Failing(_))));
+        // Each further one: twice as long, nothing said, up to the most.
+        let mut last = ADOPT_BACKOFF_FIRST;
+        for _ in 0..20 {
+            let (w, said) = b.after(true);
+            let w = w.unwrap();
+            assert!(said.is_none());
+            assert_eq!(w, (last * 2).min(ADOPT_BACKOFF_MAX));
+            last = w;
+        }
+        assert_eq!(last, ADOPT_BACKOFF_MAX);
+        assert!(ADOPT_BACKOFF_MAX >= Duration::from_secs(60 * 60));
+        // Working again: said once, the usual pace.
+        let (w, said) = b.after(false);
+        assert_eq!(w, None);
+        assert!(matches!(said, Some(BackoffSaid::Working(_))));
+        assert_eq!(b.after(false), (None, None));
+        // Failing again starts over from the first wait.
+        assert_eq!(b.after(true).0, Some(ADOPT_BACKOFF_FIRST));
+    }
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

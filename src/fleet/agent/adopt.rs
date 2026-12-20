@@ -24,8 +24,8 @@
 //!    the broker's proved sign-in wins. Refused or failed: the copy goes back into the store as
 //!    it was. No answer: the copy stays held and the next pass asks again.
 //!
-//! When the store can't be edited (the agent never lets macOS ask about the Keychain), a
-//! sign-in moves while it stays in the store only if no session would refresh it meanwhile: no
+//! When the store can't be edited (the agent never waits on a Keychain dialog, and a Keychain
+//! item too big for `security -i` is never written), a sign-in moves while it stays in the store only if no session would refresh it meanwhile: no
 //! session runs, or its access token is good for longer than a move takes.
 //!
 //! The server answers `adopted-before` for this very sign-in handed over earlier (its answer
@@ -1218,8 +1218,8 @@ pub async fn run(p: &Pass<'_>) -> Report {
                 label: c.label(),
                 why: "Claude Code refreshed it just now: moved at the next pass".into(),
             }),
-            // The store can't be edited here (the agent never lets macOS ask about the
-            // Keychain): moved while it stays in the store only when no session would refresh
+            // The store can't be edited here (the agent never waits on a Keychain dialog, or
+            // the item is too big to write safely): moved while it stays in the store only when no session would refresh
             // it meanwhile. The deny keeps Claude Code off it afterwards.
             Hidden::Unwritable(_)
                 if running.is_empty() || lasts_the_move(&c.cred, crate::util::now_ms()) =>
@@ -1245,9 +1245,9 @@ pub async fn run(p: &Pass<'_>) -> Report {
                 label: c.label(),
                 why: format!(
                     "Claude Code's store can't be edited here ({e}) and a running session may \
-                     refresh this sign-in soon: kept until its next refresh (it moves then), or run \
-                     pooltime agent mcp adopt in a terminal once (macOS asks to let pooltime edit \
-                     Claude Code's Keychain item)"
+                     refresh this sign-in soon: kept until its next refresh (it moves then); if \
+                     macOS refused or wanted to ask, running pooltime agent mcp adopt in a \
+                     terminal lets it ask"
                 ),
             }),
         }
