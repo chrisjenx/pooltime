@@ -148,6 +148,8 @@ pub struct Link {
     tunnels: TunnelLimit,
     /// Places for open attach streams.
     attaches: TunnelLimit,
+    /// The SSH server's connections.
+    shells: crate::fleet::ssh::host::Shells,
 }
 
 impl Link {
@@ -159,6 +161,7 @@ impl Link {
             dialer: Some(Dialer::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token)?),
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
+            shells: Default::default(),
         })
     }
 
@@ -172,6 +175,7 @@ impl Link {
             dialer: None,
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
+            shells: Default::default(),
         }
     }
 
@@ -2314,6 +2318,7 @@ async fn run_command(
             peer_command(cfg, peers, command).await
         }
         Command::OpenAttach { id } => open_attach(cfg, link, profiles, id).await,
+        Command::OpenShell { id, from } => open_shell(cfg, link, id, from).await,
         Command::TranscriptWatch {
             session_id,
             after,
@@ -2507,6 +2512,24 @@ async fn open_attach(
         .as_ref()
         .context("this agent can't dial its server's websockets")?;
     crate::fleet::attach::host::open(&cfg.machine, dialer, id, profiles.clone(), place).await?;
+    Ok(CommandResult {
+        ok: true,
+        ..Default::default()
+    })
+}
+
+/// Run this agent's SSH server for connection `id` (from `from`), through the server.
+async fn open_shell(
+    cfg: &AgentConfig,
+    link: &Link,
+    id: &str,
+    from: &str,
+) -> anyhow::Result<CommandResult> {
+    let dialer = link
+        .dialer
+        .as_ref()
+        .context("this agent can't dial its server's websockets")?;
+    link.shells.open(cfg, dialer, id, from).await?;
     Ok(CommandResult {
         ok: true,
         ..Default::default()
@@ -3539,6 +3562,7 @@ async fn handle(
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
+        Command::OpenShell { .. } => bail!("shells are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
         Command::ActionFetch { .. }
         | Command::ActionReceive { .. }
@@ -3602,6 +3626,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
+        | Command::OpenShell { .. }
         | Command::ActionFetch { .. }
         | Command::ActionReceive { .. }
         | Command::ActionSend { .. }
@@ -3643,6 +3668,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
+        | Command::OpenShell { .. }
         | Command::ActionFetch { .. }
         | Command::ActionReceive { .. }
         | Command::ActionSend { .. }
@@ -3666,6 +3692,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Compare { .. }
             | Command::OpenTunnel { .. }
             | Command::OpenAttach { .. }
+            | Command::OpenShell { .. }
             | Command::FetchUpload { .. }
             | Command::ActionFetch { .. }
             | Command::ActionReceive { .. }
@@ -3699,6 +3726,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Compare { .. } => "compare",
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::OpenAttach { .. } => "open_attach",
+        Command::OpenShell { .. } => "open_shell",
         Command::FetchUpload { .. } => "fetch_upload",
         Command::ActionFetch { .. } => "action_fetch",
         Command::ActionReceive { .. } => "action_receive",
@@ -3764,6 +3792,7 @@ fn target_of(command: &Command) -> &str {
         Command::Peers { .. } => "peers",
         Command::PeerDeliver { to_session, .. } => to_session,
         Command::OpenAttach { .. } => "attach",
+        Command::OpenShell { .. } => "ssh",
         Command::Unsupported => "",
     }
 }
@@ -3980,6 +4009,7 @@ esac
             dialer: None,
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
+            shells: Default::default(),
         };
         let queued = QueuedCommand {
             id: "cmd-1".into(),
@@ -5285,6 +5315,7 @@ esac
                 dialer: None,
                 tunnels: TunnelLimit::default(),
                 attaches: TunnelLimit::new(MAX_ATTACHES),
+                shells: Default::default(),
             }
         }
 

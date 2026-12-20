@@ -411,6 +411,11 @@ impl FleetAuth {
         if !valid_name(name) {
             bail!("name must be 1-64 characters of letters, digits, `-`, `_` or `.`");
         }
+        // `NAME.pooltime` is how `pooltime ssh` reaches machine NAME: a machine of that name
+        // would read as another's alias.
+        if role == Role::Machine && crate::fleet::ssh::alias_like(name) {
+            bail!("a machine name can't end in .pooltime (pooltime ssh uses NAME.pooltime)");
+        }
         let code = random_hex(16);
         let trust_col = match trust {
             CodeTrust::Pinned(fp) => fp.to_string(),
@@ -986,6 +991,24 @@ mod tests {
             )
             .unwrap();
         code_of(&s)
+    }
+
+    #[test]
+    fn a_machine_named_like_an_ssh_alias_is_refused() {
+        let (_d, a) = auth();
+        let made = |role, name| {
+            a.create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                "https://127.0.0.1:3470",
+                CodeTrust::Pinned("ab"),
+            )
+        };
+        assert!(made(Role::Machine, "mini.pooltime").is_err());
+        assert!(made(Role::Machine, "Mini.POOLTIME").is_err());
+        assert!(made(Role::Machine, "mini.lan").is_ok());
+        assert!(made(Role::View, "phone.pooltime").is_ok());
     }
 
     #[test]

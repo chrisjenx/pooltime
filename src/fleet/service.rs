@@ -219,6 +219,26 @@ fn log_path(job: &Job, paths: &Paths) -> PathBuf {
     paths.logs.join(format!("{}.log", job.role.name()))
 }
 
+/// Make the services' log files private: the folder 0700, each role's log (created when
+/// missing) 0600. The agent's log names who opened shells and what they ran (in short), so it is
+/// the owner's alone. Called at install and when a service starts, so a log the service manager
+/// created with the default mode is tightened too.
+pub fn private_logs(paths: &Paths) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    crate::fsutil::create_private_dir(&paths.logs)?;
+    std::fs::set_permissions(&paths.logs, std::fs::Permissions::from_mode(0o700))?;
+    for role in [Role::Agent, Role::Server] {
+        let log = paths.logs.join(format!("{}.log", role.name()));
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log)?;
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// The `PATH` the service runs with: this shell's, so `claude`, `git` and `ssh` resolve as they
 /// do for the user.
 pub(crate) fn service_path() -> String {
@@ -396,7 +416,7 @@ pub fn install(
 ) -> anyhow::Result<Installed> {
     let env = Env::from_process(paths)?;
     let bin = stable_bin(&env.bin);
-    std::fs::create_dir_all(&paths.logs).context("create the log directory")?;
+    private_logs(paths).context("create the log directory")?;
     let path = definition_path(job, &env);
     if cfg!(target_os = "macos") {
         let gui_target = format!("gui/{}/{}", env.uid, job.label());
@@ -806,5 +826,23 @@ mod tests {
             sudo_line(&["install".into(), "/a b/it's".into()]),
             r"sudo install '/a b/it'\''s'"
         );
+    }
+
+    #[test]
+    fn logs_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&d.path().join("pt"));
+        std::fs::create_dir_all(&paths.logs).unwrap();
+        std::fs::set_permissions(&paths.logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = paths.logs.join("fleet-agent.log");
+        std::fs::write(&log, "x").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        private_logs(&paths).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&paths.logs), 0o700);
+        assert_eq!(mode(&log), 0o600);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "x");
+        assert_eq!(mode(&paths.logs.join("fleet-server.log")), 0o600);
     }
 }

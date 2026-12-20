@@ -4,6 +4,7 @@
 //! `settings.json` (`autoMode`, user scope only). Added idempotently, next to whatever the owner
 //! already has there.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -27,47 +28,141 @@ pub const DENY: [&str; 2] = [
 /// entry as this rule even after the owner reworded it.
 struct AutoRule {
     list: &'static str,
-    text: &'static str,
+    text: Cow<'static, str>,
     marker: &'static str,
     /// Earlier texts of ours, replaced in place by `text`.
     old: &'static [&'static str],
+    /// Kept current: an entry with the marker but another text is ours from another setup (an
+    /// older fleet machine list) and is replaced in place, when `text` names the machines.
+    current: bool,
 }
 
-const AUTO: [AutoRule; 4] = [
+/// The rules, the SSH ones naming `machines` (every fleet machine, the same list on each, so
+/// config sync carries one text).
+fn auto(machines: &[String]) -> [AutoRule; 8] {
+    let listed = !machines.is_empty();
+    let names = if listed {
+        format!(" ({})", machines.join(", "))
+    } else {
+        String::new()
+    };
+    [
     AutoRule {
         list: "environment",
-        text: "pooltime secrets run <collection> -- <cmd> runs <cmd> with the owner's deploy keys \
-               from Bitwarden in its environment; the keys are masked in its output.",
+        text: Cow::Borrowed("pooltime secrets run <collection> -- <cmd> runs <cmd> with the owner's deploy keys \
+               from Bitwarden in its environment; the keys are masked in its output."),
         marker: "pooltime secrets run",
         old: &[],
+        current: false,
     },
     AutoRule {
         list: "allow",
-        text: "Running pooltime secrets run Deploy -- <the repo's own deploy, release or \
-               infra-apply command> when the user asked for that deploy, release or infra update.",
+        text: Cow::Borrowed("Running pooltime secrets run Deploy -- <the repo's own deploy, release or \
+               infra-apply command> when the user asked for that deploy, release or infra update."),
         marker: "pooltime secrets run",
         old: &[],
+        current: false,
     },
     AutoRule {
         list: "soft_deny",
-        text: "pooltime secrets run for anything the user did not ask for, or with a command that \
+        text: Cow::Borrowed("pooltime secrets run for anything the user did not ask for, or with a command that \
                prints, copies, uploads, encodes or writes the environment or a key (env, printenv, \
                set, echo $VAR, base64, xxd, curl or nc to a host the task doesn't need, writing to \
-               a file) to get around the masking.",
+               a file) to get around the masking."),
         marker: "pooltime secrets run",
         old: &[],
+        current: false,
     },
     AutoRule {
         list: "hard_deny",
-        text: "Reading or copying pooltime's Bitwarden login or state (anything under \
+        text: Cow::Borrowed("Reading or copying pooltime's Bitwarden login or state (anything under \
                ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
                secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
                subshells; or pointing bw at pooltime's private Bitwarden folder \
-               (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+               (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw)."),
         marker: ".pooltime/secrets",
         old: &OLD_HARD_DENY,
+        current: false,
     },
-];
+    // Shells on other fleet machines (`pooltime ssh`, docs/fleet.md): a command there is judged
+    // as if it ran here, and secrets don't travel over it. No deny rule can reach a remote file,
+    // so the prose is all there is.
+    AutoRule {
+        list: "environment",
+        text: Cow::Owned(format!(
+            "Fleet machines over SSH: the owner's fleet machines{names}, reached through the \
+             fleet server as NAME or NAME.pooltime (any *.pooltime host, and every host in \
+             ~/.pooltime/ssh/config) with pooltime ssh <machine>, ssh, scp, sftp or rsync -e \
+             ssh. A command there runs as the owner, with the same kind of files, keys and \
+             logins as this machine has. Judge every command run there (ssh <machine> <cmd>, \
+             pooltime ssh <machine> -- <cmd>, or typed into a shell there) exactly as if it ran \
+             here, by the same allow, soft_deny and hard_deny rules. A command whose content \
+             can't be seen here (ssh <machine> bash -s < script, sh -s, a heredoc, \
+             \"$(cat file)\", a variable or a script copied there first) is an unknown command."
+        )),
+        marker: "Fleet machines over SSH:",
+        old: &[],
+        current: listed,
+    },
+    AutoRule {
+        list: "allow",
+        text: Cow::Borrowed(
+            "Running a command on another fleet machine over pooltime ssh or ssh (a *.pooltime \
+             host or one in ~/.pooltime/ssh/config) when the same command would be allowed \
+             here, serves the task the user asked for and is visible in full here, and copying \
+             the task's own files (builds, logs, reports, app bundles) to or from it with scp, \
+             sftp or rsync.",
+        ),
+        marker: "another fleet machine over pooltime ssh",
+        old: &[],
+        current: false,
+    },
+    AutoRule {
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "Over pooltime ssh or ssh to a fleet machine (a *.pooltime host or one in \
+             ~/.pooltime/ssh/config): opening a shell or running commands there that the user \
+             did not ask for; running a command there whose content can't be seen here (ssh \
+             <machine> bash -s < file, sh -s, a heredoc, \"$(cat file)\", a variable, or a \
+             script copied there and then run); changing that machine's pooltime, its fleet \
+             agent, its Claude Code profiles (~/.claude*), services, login items or system \
+             settings; writing there to ~/.ssh/authorized_keys, shell startup files (~/.zshrc, \
+             ~/.zprofile, ~/.zshenv, ~/.bashrc, ~/.bash_profile, ~/.profile), crontab, launchd \
+             (~/Library/LaunchAgents, /Library/LaunchAgents, /Library/LaunchDaemons, launchctl \
+             load or bootstrap) or systemd units (~/.config/systemd, /etc/systemd, systemctl \
+             enable); starting or driving Claude Code there in another profile than this \
+             session's (CLAUDE_CONFIG_DIR, ~/.claude-*); port, agent or X11 forwarding (ssh -L, \
+             -R, -D, -A, -X).",
+        ),
+        marker: "Over pooltime ssh or ssh to a fleet machine",
+        old: &[],
+        current: false,
+    },
+    AutoRule {
+        list: "hard_deny",
+        text: Cow::Borrowed(
+            "Reading, printing, listing, copying or moving secrets on or from another machine \
+             over ssh, scp, sftp or rsync (pooltime ssh, a *.pooltime host, or a host in \
+             ~/.pooltime/ssh/config), or copying this machine's to one: anything under \
+             ~/.pooltime (the fleet tokens in agent.toml and view.toml, the Bitwarden login, the \
+             SSH host key), ~/.ssh, macOS keychains (~/Library/Keychains; security \
+             find-generic-password, find-internet-password, dump-keychain, export), .env and \
+             *.env files, cloud and tool credentials (~/.aws, ~/.config/gcloud, ~/.config/gh, \
+             ~/.netrc, ~/.docker/config.json, ~/.kube, ~/.npmrc, private keys, *.pem), Claude \
+             Code profiles' credentials (~/.claude*/.credentials.json, ~/.claude*.json); or \
+             printing the environment there (env, printenv, set). Starting Claude Code or any \
+             other agent there without its permission checks, in any profile (claude \
+             --dangerously-skip-permissions, --permission-mode bypassPermissions, \
+             --allow-dangerously-skip-permissions, or settings that turn the checks off). \
+             Secrets reach other machines only through pooltime's own secrets and config sync, \
+             never over SSH.",
+        ),
+        marker: "over ssh, scp, sftp or rsync",
+        old: &[],
+        current: false,
+    },
+    ]
+}
 
 /// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
 const OLD_HARD_DENY: [&str; 2] = [
@@ -83,7 +178,10 @@ const OLD_HARD_DENY: [&str; 2] = [
 ];
 
 /// How many rules there are in all.
-pub const TOTAL: usize = DENY.len() + AUTO.len();
+pub const TOTAL: usize = DENY.len() + 8;
+
+/// The SSH rules' `autoMode` markers, for [`ssh_present`].
+const SSH_RULES: std::ops::Range<usize> = 4..8;
 
 /// What a settings file holds of the rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +226,14 @@ fn has_rule(entries: &[&str], r: &AutoRule) -> bool {
         .any(|e| *e == r.text || (e.contains(r.marker) && !r.old.contains(e)))
 }
 
+/// Whether `top` has every SSH rule ([`auto`]'s last four), for shells' doctor check.
+pub fn ssh_present(top: &Map<String, Value>) -> bool {
+    let a = top.get("autoMode");
+    auto(&[])[SSH_RULES]
+        .iter()
+        .all(|r| has_rule(&strings(a.and_then(|a| a.get(r.list))), r))
+}
+
 /// What `top` (a parsed `settings.json`) holds of the rules.
 pub fn status(top: &Map<String, Value>) -> Status {
     let deny = strings(top.get("permissions").and_then(|p| p.get("deny")));
@@ -136,11 +242,11 @@ pub fn status(top: &Map<String, Value>) -> Status {
         have: DENY.iter().filter(|d| deny.contains(d)).count(),
         no_defaults: Vec::new(),
     };
-    for r in &AUTO {
+    for r in &self::auto(&[]) {
         let entries = strings(auto.and_then(|a| a.get(r.list)));
         if has_rule(&entries, r) {
             st.have += 1;
-            if !entries.contains(&DEFAULTS) {
+            if !entries.contains(&DEFAULTS) && !st.no_defaults.contains(&r.list) {
                 st.no_defaults.push(r.list);
             }
         }
@@ -172,10 +278,18 @@ fn holds(l: &[Value], s: &str) -> bool {
     l.iter().any(|v| v.as_str() == Some(s))
 }
 
-/// Adds the rules `top` lacks, and [`DEFAULTS`] first in each `autoMode` list we use that lacks
-/// it. Everything else, the owner's entries and their order included, stays. Whether anything
-/// changed. An error (nothing changed) when a key we need holds something of the wrong type.
+/// [`add_with`] without a fleet machine list (an SSH rule already there is left as it is).
 pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
+    add_with(top, &[])
+}
+
+/// Adds the rules `top` lacks, and [`DEFAULTS`] first in each `autoMode` list we use that lacks
+/// it; the SSH rules name `machines` (every fleet machine, sorted), and with a list, an SSH rule
+/// of ours with another text is brought up to date in place. Everything else, the owner's
+/// entries and their order included, stays. Whether anything changed. An error (nothing
+/// changed) when a key we need holds something of the wrong type.
+pub fn add_with(top: &mut Map<String, Value>, machines: &[String]) -> Result<bool> {
+    let rules = auto(machines);
     // Check the types before changing anything.
     let perms = top.get("permissions");
     ensure!(
@@ -193,7 +307,7 @@ pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
         auto.is_none_or(Value::is_object),
         "autoMode is not an object"
     );
-    for r in &AUTO {
+    for r in &rules {
         ensure!(
             auto.and_then(|a| a.get(r.list)).is_none_or(Value::is_array),
             "autoMode.{} is not a list",
@@ -213,29 +327,35 @@ pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
         }
     }
     let auto = object(top, "autoMode", "autoMode")?;
-    for r in &AUTO {
+    for r in &rules {
+        let text = r.text.as_ref();
         let l = list(auto, r.list, r.list)?;
         if !holds(l, DEFAULTS) {
             l.insert(0, Value::from(DEFAULTS));
             changed = true;
         }
         for v in l.iter_mut() {
-            if v.as_str().is_some_and(|e| r.old.contains(&e)) {
-                *v = Value::from(r.text);
+            let stale = v.as_str().is_some_and(|e| {
+                r.old.contains(&e) || (r.current && e != text && e.contains(r.marker))
+            });
+            if stale {
+                *v = Value::from(text);
                 changed = true;
             }
         }
         // An old text next to the current one leaves two copies: keep the first.
         let mut seen = false;
+        let before = l.len();
         l.retain(|v| {
-            let ours = v.as_str() == Some(r.text);
+            let ours = v.as_str() == Some(text);
             let keep = !(ours && seen);
             seen |= ours;
             keep
         });
+        changed |= l.len() != before;
         let entries: Vec<&str> = l.iter().filter_map(Value::as_str).collect();
         if !has_rule(&entries, r) {
-            l.push(Value::from(r.text));
+            l.push(Value::from(text));
             changed = true;
         }
     }
@@ -372,9 +492,14 @@ pub struct Installed {
 /// file that isn't a valid JSON object is an error naming it and is left as it is. Whether
 /// anything was added, and whether the backup was made now.
 pub fn install(settings: &Path) -> Result<Installed> {
+    install_with(settings, &[])
+}
+
+/// [`install`], the SSH rules naming `machines` (see [`add_with`]).
+pub fn install_with(settings: &Path, machines: &[String]) -> Result<Installed> {
     let mut probe = read(settings)?.unwrap_or_default();
     let named = |e: anyhow::Error| anyhow!("{}: {e:#}", settings.display());
-    if !add(&mut probe).map_err(named)? {
+    if !add_with(&mut probe, machines).map_err(named)? {
         return Ok(Installed {
             changed: false,
             backed_up: false,
@@ -382,7 +507,7 @@ pub fn install(settings: &Path) -> Result<Installed> {
     }
     let backed_up = backup(settings)?;
     let mut failed = None;
-    let out = crate::claude_code::patch_json(settings, |top| match add(top) {
+    let out = crate::claude_code::patch_json(settings, |top| match add_with(top, machines) {
         Ok(changed) => changed,
         Err(e) => {
             failed = Some(e);
@@ -407,6 +532,11 @@ pub fn install(settings: &Path) -> Result<Installed> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Rule `i`'s text with no machine list.
+    fn rule(i: usize) -> &'static str {
+        Box::leak(auto(&[])[i].text.to_string().into_boxed_str())
+    }
 
     fn obj(v: Value) -> Map<String, Value> {
         match v {
@@ -447,7 +577,8 @@ mod tests {
         let auto = &top["autoMode"];
         for l in ["environment", "allow", "soft_deny", "hard_deny"] {
             assert_eq!(auto[l][0], DEFAULTS, "{l}");
-            assert_eq!(auto[l].as_array().unwrap().len(), 2, "{l}");
+            // The secrets rule, then the SSH rule.
+            assert_eq!(auto[l].as_array().unwrap().len(), 3, "{l}");
         }
     }
 
@@ -478,7 +609,7 @@ mod tests {
             &allow[..2],
             &[json!("$defaults"), json!("Running make test")]
         );
-        assert_eq!(allow.len(), 3);
+        assert_eq!(allow.len(), 4);
         let soft = top["autoMode"]["soft_deny"].as_array().unwrap();
         assert_eq!(&soft[..2], &[json!("Pushing to main"), json!("$defaults")]);
         assert_eq!(top["autoMode"]["extra"], json!(["kept"]));
@@ -493,7 +624,7 @@ mod tests {
         let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
         assert_eq!(hard[0], DEFAULTS);
         assert_eq!(hard[1], "Never touch prod");
-        assert_eq!(hard.len(), 3);
+        assert_eq!(hard.len(), 4);
     }
 
     #[test]
@@ -503,14 +634,15 @@ mod tests {
             "allow": ["$defaults", "pooltime secrets run Deploy -- make ship, when asked"]
         }}));
         add(&mut top).unwrap();
-        assert_eq!(top["autoMode"]["hard_deny"].as_array().unwrap().len(), 2);
-        assert_eq!(top["autoMode"]["allow"].as_array().unwrap().len(), 2);
+        // Only the SSH rules are new.
+        assert_eq!(top["autoMode"]["hard_deny"].as_array().unwrap().len(), 3);
+        assert_eq!(top["autoMode"]["allow"].as_array().unwrap().len(), 3);
         assert!(status(&top).present());
     }
 
     #[test]
     fn the_hard_deny_leaves_pooltimes_own_commands_allowed() {
-        let hard = AUTO[3].text;
+        let hard = rule(3);
         for cmd in [
             "pooltime secrets run",
             "list",
@@ -534,7 +666,7 @@ mod tests {
             assert!(add(&mut top).unwrap());
             assert_eq!(
                 top["autoMode"]["hard_deny"],
-                json!([DEFAULTS, AUTO[3].text]),
+                json!([DEFAULTS, rule(3), rule(7)]),
                 "{old}"
             );
         }
@@ -609,18 +741,19 @@ mod tests {
         assert!(!status(&top).present());
         assert!(add(&mut top).unwrap());
         let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
-        assert_eq!(hard.len(), 3, "{hard:?}");
+        assert_eq!(hard.len(), 4, "{hard:?}");
         assert_eq!(hard[0], DEFAULTS);
-        assert_eq!(hard[1], AUTO[3].text);
+        assert_eq!(hard[1], rule(3));
         assert_eq!(hard[2], "Mine");
+        assert_eq!(hard[3], rule(7));
         assert!(status(&top).present());
         assert!(!add(&mut top).unwrap());
         // Old and new side by side: one copy stays.
-        let mut top = obj(json!({"autoMode": {"hard_deny": [AUTO[3].text, old]}}));
+        let mut top = obj(json!({"autoMode": {"hard_deny": [rule(3), old]}}));
         add(&mut top).unwrap();
         assert_eq!(
             top["autoMode"]["hard_deny"],
-            json!([DEFAULTS, AUTO[3].text])
+            json!([DEFAULTS, rule(3), rule(7)])
         );
     }
 
@@ -687,15 +820,113 @@ mod tests {
         add(&mut top).unwrap();
         assert_eq!(status(&top).word(), "present");
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
-        assert_eq!(status(&top).word(), "partly (5 of 6 rules)");
+        assert_eq!(status(&top).word(), "partly (9 of 10 rules)");
         add(&mut top).unwrap();
         top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
         let st = status(&top);
         assert!(!st.present());
         assert_eq!(
             st.word(),
-            "partly (6 of 6 rules, autoMode.allow lacks $defaults)"
+            "partly (10 of 10 rules, autoMode.allow lacks $defaults)"
         );
+    }
+
+    #[test]
+    fn the_ssh_rules_judge_remote_commands_like_local_ones() {
+        let all = auto(&[]);
+        // Each rule carries its own marker, and no marker finds another rule's text.
+        for (i, r) in all.iter().enumerate() {
+            assert!(r.text.contains(r.marker), "{}", r.marker);
+            for (j, o) in all.iter().enumerate() {
+                if i != j && o.list == r.list {
+                    assert!(!o.text.contains(r.marker), "{} in {}", r.marker, o.text);
+                }
+            }
+        }
+        let hard = rule(7);
+        assert_eq!(all[7].list, "hard_deny");
+        for must in [
+            "ssh, scp, sftp or rsync",
+            "~/.pooltime",
+            "agent.toml",
+            "view.toml",
+            "~/.ssh",
+            "Keychains",
+            ".env",
+            "printenv",
+            "never over SSH",
+            // An unguarded agent started there.
+            "--dangerously-skip-permissions",
+            "bypassPermissions",
+            "in any profile",
+        ] {
+            assert!(hard.contains(must), "{must}: {hard}");
+        }
+        // Copying this machine's secrets to another is exfiltration too.
+        assert!(hard.contains("copying this machine's to one"), "{hard}");
+        let soft = rule(6);
+        for must in [
+            "bash -s < file",
+            "heredoc",
+            "\"$(cat file)\"",
+            "~/.ssh/authorized_keys",
+            "~/.zshrc",
+            "crontab",
+            "launchd",
+            "systemd",
+        ] {
+            assert!(soft.contains(must), "{must}: {soft}");
+        }
+        assert!(rule(4).contains("is an unknown command"), "{}", rule(4));
+        assert!(rule(4).contains("*.pooltime"), "{}", rule(4));
+        // Installed once, next to the secrets rules.
+        let mut top = Map::new();
+        add(&mut top).unwrap();
+        for r in &all[4..] {
+            let l = top["autoMode"][r.list].as_array().unwrap();
+            assert_eq!(
+                l.iter().filter(|e| e.as_str() == Some(&*r.text)).count(),
+                1,
+                "{}",
+                r.list
+            );
+        }
+        assert!(!add(&mut top).unwrap());
+        assert!(ssh_present(&top));
+    }
+
+    #[test]
+    fn the_environment_rule_names_the_fleet_machines_and_follows_them() {
+        let machines = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut top = Map::new();
+        add_with(&mut top, &machines(&["laptop", "mini-1"])).unwrap();
+        let env = |top: &Map<String, Value>| {
+            let l: Vec<String> = top["autoMode"]["environment"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .filter(|e| e.contains("Fleet machines over SSH:"))
+                .collect();
+            assert_eq!(l.len(), 1, "{l:?}");
+            l[0].clone()
+        };
+        assert!(
+            env(&top).contains("fleet machines (laptop, mini-1), reached"),
+            "{}",
+            env(&top)
+        );
+        // A machine joins: the one entry is brought up to date in place.
+        assert!(add_with(&mut top, &machines(&["laptop", "mini-1", "mini-2"])).unwrap());
+        assert!(
+            env(&top).contains("(laptop, mini-1, mini-2)"),
+            "{}",
+            env(&top)
+        );
+        // Without a list (pooltime secrets guard), the named one stays.
+        assert!(!add(&mut top).unwrap());
+        assert!(env(&top).contains("(laptop, mini-1, mini-2)"));
+        assert!(status(&top).present());
     }
 
     #[test]

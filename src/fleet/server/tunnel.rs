@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use futures_util::SinkExt;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::auth::Role;
 use super::registry::TunnelRefusal;
@@ -52,8 +52,15 @@ pub const ATTACH_PER_MACHINE: usize = 32;
 pub const ATTACH_PING: Duration = Duration::from_secs(5);
 /// An attach half heard nothing from for this long is closed.
 pub const ATTACH_DEAD_AFTER: Duration = Duration::from_secs(15);
+/// Concurrent SSH connections (granted or open) one asker (a machine or the admin's view) may
+/// have.
+pub const SSH_PER_ASKER: usize = 16;
+/// Concurrent SSH connections (granted or open) to one machine.
+pub const SSH_PER_MACHINE: usize = 16;
 /// What the view hears when the agent never connects.
 pub const NO_ANSWER: &str = "the machine didn't answer";
+/// Why a pairing closed when a token behind it was revoked.
+pub const REVOKED: &str = "a token behind this connection was revoked";
 
 enum Stage {
     /// Granted; the view hasn't connected.
@@ -71,6 +78,8 @@ pub enum Kind {
     Port { port: u16, any_port: bool },
     /// A terminal into one of the machine's sessions.
     Attach,
+    /// An SSH connection to the machine's agent (`pooltime ssh`).
+    Ssh,
 }
 
 impl Kind {
@@ -79,6 +88,7 @@ impl Kind {
         match self {
             Kind::Port { .. } => "the machine refused the tunnel",
             Kind::Attach => "the machine refused to open the session",
+            Kind::Ssh => "the machine refused the shell",
         }
     }
 
@@ -91,6 +101,7 @@ impl Kind {
         match self {
             Kind::Port { .. } => (PER_VIEW, PER_MACHINE),
             Kind::Attach => (ATTACH_PER_VIEW, ATTACH_PER_MACHINE),
+            Kind::Ssh => (SSH_PER_ASKER, SSH_PER_MACHINE),
         }
     }
 }
@@ -102,6 +113,41 @@ struct Tunnel {
     /// When it was granted, or when its view connected once it has.
     since: Instant,
     stage: Stage,
+    /// Set to true when the asker's or the machine's token is revoked: the pairing closes.
+    kill: watch::Sender<bool>,
+}
+
+/// Who still holds a live token, for [`Tunnels::close_revoked`].
+#[derive(Clone, Debug, Default)]
+pub struct LiveNames {
+    /// Machines with a live machine token.
+    pub machines: std::collections::HashSet<String>,
+    /// Views with a live admin token.
+    pub admins: std::collections::HashSet<String>,
+    /// Every name with a live token of any role.
+    pub any: std::collections::HashSet<String>,
+}
+
+impl LiveNames {
+    /// Whether `t`'s machine and asker both still hold their tokens. An SSH asker is a label
+    /// (`machine NAME`, `view NAME`) and needs that very role.
+    fn keeps(&self, t: &Tunnel) -> bool {
+        if !self.machines.contains(&t.machine) {
+            return false;
+        }
+        match t.kind {
+            Kind::Ssh => {
+                if let Some(m) = t.view.strip_prefix("machine ") {
+                    self.machines.contains(m)
+                } else if let Some(v) = t.view.strip_prefix("view ") {
+                    self.admins.contains(v)
+                } else {
+                    false
+                }
+            }
+            _ => self.any.contains(&t.view),
+        }
+    }
 }
 
 /// Why a tunnel id is refused.
@@ -127,6 +173,8 @@ pub struct Claimed {
     pub view: String,
     pub kind: Kind,
     pub agent: oneshot::Receiver<WebSocket>,
+    /// Becomes true when a token behind the pairing is revoked.
+    pub killed: watch::Receiver<bool>,
 }
 
 /// The in-memory pairing table.
@@ -192,6 +240,7 @@ impl Tunnels {
                 view: view.into(),
                 since: now,
                 stage: Stage::Granted,
+                kill: watch::channel(false).0,
             },
         );
         Ok(id)
@@ -215,6 +264,7 @@ impl Tunnels {
             view: t.view.clone(),
             kind: t.kind,
             agent: rx,
+            killed: t.kill.subscribe(),
         })
     }
 
@@ -240,6 +290,22 @@ impl Tunnels {
 
     pub fn remove(&mut self, id: &str) {
         self.map.remove(id);
+    }
+
+    /// Close every pairing (port tunnel, attach stream, SSH connection) whose machine or asker
+    /// lost its token: unused grants go, connected ones are told to close. How many.
+    pub fn close_revoked(&mut self, live: &LiveNames) -> usize {
+        let mut n = 0;
+        self.map.retain(|_, t| {
+            if live.keeps(t) {
+                return true;
+            }
+            n += 1;
+            let _ = t.kill.send(true);
+            // Connected ones leave the table when their task ends.
+            !matches!(t.stage, Stage::Granted)
+        });
+        n
     }
 
     pub fn len(&self) -> usize {
@@ -286,7 +352,7 @@ pub async fn await_agent(
     }
 }
 
-fn refused(r: Refused) -> ApiError {
+pub(super) fn refused(r: Refused) -> ApiError {
     match r {
         Refused::Unknown => ApiError::new(
             StatusCode::NOT_FOUND,
@@ -319,8 +385,12 @@ pub async fn create(
                 TunnelRefusal::UnknownMachine(_) => StatusCode::NOT_FOUND,
                 TunnelRefusal::Offline(_)
                 | TunnelRefusal::NoTunnels(_)
-                | TunnelRefusal::NoAttach(_) => StatusCode::CONFLICT,
-                TunnelRefusal::NoAnyPort(_) | TunnelRefusal::NotOwned(..) => StatusCode::FORBIDDEN,
+                | TunnelRefusal::NoAttach(_)
+                | TunnelRefusal::NoShell(_)
+                | TunnelRefusal::AskerNoShell(_) => StatusCode::CONFLICT,
+                TunnelRefusal::NoAnyPort(_)
+                | TunnelRefusal::NotOwned(..)
+                | TunnelRefusal::ShellNotAllowed(..) => StatusCode::FORBIDDEN,
             };
             ApiError::new(status, e.to_string())
         })?;
@@ -429,7 +499,7 @@ pub async fn view(
     id: Path<String>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    view_for(state, headers, id, ws, false).await
+    view_for(state, headers, id, ws, Route::Tunnel).await
 }
 
 /// `GET /fleet/v1/attach/{id}/view` (view, websocket).
@@ -439,7 +509,25 @@ pub async fn attach_view(
     id: Path<String>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    view_for(state, headers, id, ws, true).await
+    view_for(state, headers, id, ws, Route::Attach).await
+}
+
+/// Which `/view` route a grant is connected on: a grant of one kind is only for its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Tunnel,
+    Attach,
+    Ssh,
+}
+
+impl Route {
+    fn of(kind: Kind) -> Route {
+        match kind {
+            Kind::Port { .. } => Route::Tunnel,
+            Kind::Attach => Route::Attach,
+            Kind::Ssh => Route::Ssh,
+        }
+    }
 }
 
 async fn view_for(
@@ -447,15 +535,26 @@ async fn view_for(
     headers: HeaderMap,
     Path(id): Path<String>,
     ws: WebSocketUpgrade,
-    attach: bool,
+    route: Route,
 ) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::View)?;
+    upgrade_claimed(state, &p.name, id, ws, route)
+}
+
+/// Claim grant `id` for `asker` (as it was granted to) on `route`, and pair it once upgraded.
+pub fn upgrade_claimed(
+    state: Arc<FleetState>,
+    asker: &str,
+    id: String,
+    ws: WebSocketUpgrade,
+    route: Route,
+) -> Result<Response, ApiError> {
     let claimed = state
         .tunnels()
-        .claim_view(&id, &p.name, Instant::now())
+        .claim_view(&id, asker, Instant::now())
         .map_err(refused)?;
-    // A grant of one kind is not for the other's route; it is spent either way.
-    if matches!(claimed.kind, Kind::Attach) != attach {
+    // A grant of one kind is not for another's route; it is spent either way.
+    if Route::of(claimed.kind) != route {
         state.tunnels().remove(&id);
         return Err(refused(Refused::Unknown));
     }
@@ -471,6 +570,7 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
         view,
         kind,
         agent,
+        mut killed,
     } = claimed;
     // What differs between the kinds: the command, the log label and the splice's timing.
     let (command, label, port, ping, dead) = match kind {
@@ -492,6 +592,16 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
             ATTACH_PING,
             ATTACH_DEAD_AFTER,
         ),
+        Kind::Ssh => (
+            Command::OpenShell {
+                id: id.clone(),
+                from: view.clone(),
+            },
+            "ssh",
+            None,
+            PING,
+            DEAD_AFTER,
+        ),
     };
     let mut cleanup = Cleanup {
         state: state.clone(),
@@ -509,7 +619,11 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
             return;
         }
     };
-    let agent = match await_agent(agent, result, PAIR_WITHIN, kind.refused()).await {
+    let waited = tokio::select! {
+        a = await_agent(agent, result, PAIR_WITHIN, kind.refused()) => a,
+        _ = killed.wait_for(|k| *k) => Err(REVOKED.to_owned()),
+    };
+    let agent = match waited {
         Ok(a) => a,
         Err(reason) => {
             tracing::info!(%view, %machine, port, reason = %reason, "{label} not opened");
@@ -518,7 +632,17 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
         }
     };
     tracing::info!(%view, %machine, port, "{label} open");
-    let stats = splice(socket, agent, ping, dead).await;
+    let _shown = (kind == Kind::Ssh).then(|| super::ssh::Shown::new(&state, &id, &machine, &view));
+    // Dropping the splice drops both sockets: a revoked token ends the pairing at once.
+    let stats = tokio::select! {
+        s = splice(socket, agent, ping, dead) => Some(s),
+        _ = killed.wait_for(|k| *k) => None,
+    };
+    let Some(stats) = stats else {
+        tracing::info!(%view, %machine, port, "{label} closed: {REVOKED}");
+        drop(cleanup);
+        return;
+    };
     let end = match stats.end {
         End::AClosed(_) => "view closed",
         End::BClosed(_) => "machine closed",
@@ -620,6 +744,48 @@ mod tests {
         assert_eq!(t.claim_agent(&id, "laptop").unwrap_err(), Refused::Unknown);
         t.remove(&id);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn a_revoked_token_closes_its_pairings_on_both_sides() {
+        let t0 = Instant::now();
+        let names = |m: &[&str], a: &[&str], any: &[&str]| LiveNames {
+            machines: m.iter().map(|s| s.to_string()).collect(),
+            admins: a.iter().map(|s| s.to_string()).collect(),
+            any: any.iter().map(|s| s.to_string()).collect(),
+        };
+        let all = names(
+            &["laptop", "mini"],
+            &["owner"],
+            &["laptop", "mini", "owner", "phone"],
+        );
+        let mut t = Tunnels::default();
+        let ssh = t.grant("machine laptop", "mini", Kind::Ssh, t0).unwrap();
+        let c = t.claim_view(&ssh, "machine laptop", t0).unwrap();
+        let view = t.grant("view owner", "mini", Kind::Ssh, t0).unwrap();
+        let v = t.claim_view(&view, "view owner", t0).unwrap();
+        let port = t.grant("phone", "laptop", PORT, t0).unwrap();
+        let p = t.claim_view(&port, "phone", t0).unwrap();
+        let unused = t.grant("machine mini", "laptop", Kind::Ssh, t0).unwrap();
+        assert_eq!(t.close_revoked(&all), 0);
+        assert!(!*c.killed.borrow() && !*v.killed.borrow() && !*p.killed.borrow());
+        // The asker's machine token goes: its shell, and its unused grant, close.
+        let no_laptop = names(&["mini"], &["owner"], &["mini", "owner", "phone"]);
+        assert_eq!(t.close_revoked(&no_laptop), 3);
+        assert!(*c.killed.borrow(), "the asker side");
+        assert!(*p.killed.borrow(), "a tunnel to the revoked machine");
+        assert!(!*v.killed.borrow());
+        assert!(t.claim_view(&unused, "machine mini", t0).is_err());
+        // The target's goes: the admin's shell to it closes too.
+        let no_mini = names(&["laptop"], &["owner"], &["laptop", "owner", "phone"]);
+        assert_eq!(t.close_revoked(&no_mini), 2);
+        assert!(*v.killed.borrow(), "the target side");
+        // A view label never passes for a machine, nor a machine's name for the admin.
+        let mut t = Tunnels::default();
+        let id = t.grant("view mini", "laptop", Kind::Ssh, t0).unwrap();
+        let c = t.claim_view(&id, "view mini", t0).unwrap();
+        t.close_revoked(&names(&["laptop", "mini"], &[], &["laptop", "mini"]));
+        assert!(*c.killed.borrow());
     }
 
     #[test]

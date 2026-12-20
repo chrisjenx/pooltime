@@ -219,6 +219,7 @@ pooltime accounts --help
 - Debugging: https://github.com/chrisjenx/pooltime/blob/main/docs/debugging.md
 - Configuration: https://github.com/chrisjenx/pooltime/blob/main/docs/configuration.md
 - Fleet mode: https://github.com/chrisjenx/pooltime/blob/main/docs/fleet.md
+- SSH to any fleet machine (`pooltime ssh`): https://github.com/chrisjenx/pooltime/blob/main/docs/fleet.md#ssh-to-any-fleet-machine
 - Deploy keys (`pooltime secrets`): https://github.com/chrisjenx/pooltime/blob/main/docs/secrets.md
 - Phone app: https://github.com/chrisjenx/pooltime/blob/main/docs/mobile.md
 - Remote access (Tailscale, reverse proxy): https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md

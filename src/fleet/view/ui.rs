@@ -1221,6 +1221,17 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
             }
             out.push(Line::styled(text, grey()));
         }
+        // Shells open on this machine through the fleet server, from whom and for how long.
+        for sh in app.snap.ssh_sessions.iter().filter(|s| s.machine == m.name) {
+            out.push(Line::styled(
+                format!(
+                    "{indent}ssh from {} · {}",
+                    sh.from,
+                    age(now_ms, Some(sh.since_ms))
+                ),
+                Style::new().fg(AMBER),
+            ));
+        }
         if let Some(sh) = &r.share {
             let (text, warn) = share_text(sh);
             out.push(Line::styled(

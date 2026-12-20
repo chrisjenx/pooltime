@@ -1395,6 +1395,10 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         }
         AgentCmd::Run => {
             init_logging();
+            // Its log (stderr, which the service manager writes to a file) is the owner's alone.
+            if let Err(e) = crate::fleet::service::private_logs(paths) {
+                tracing::warn!("could not make the logs private: {e}");
+            }
             let cfg = AgentConfig::load(&dir)?;
             let _instance = agent::instance::acquire(&dir)?;
             let cli = cfg.claude_cli();
@@ -1586,6 +1590,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             report
                 .lines
                 .extend(super::secrets::guard_checks(home.as_deref(), &served));
+            report
+                .lines
+                .extend(super::secrets::shell_guard_checks(&cfg, &served));
             for line in &report.lines {
                 println!("{line}");
             }
@@ -1599,7 +1606,8 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                             super::secrets::guard_command(&d)
                         );
                     } else if super::client::confirm(&super::secrets::guard_question(&d)).await? {
-                        println!("{}", super::secrets::guard_install(&d));
+                        let machines = super::ssh::known_machines(paths);
+                        println!("{}", super::secrets::guard_install(&d, &machines));
                     }
                 }
             }

@@ -377,7 +377,7 @@ where
 }
 
 /// A child's exit status as a shell reports it: its code, or 128 + the signal that ended it.
-fn exit_code(st: ExitStatus) -> i32 {
+pub(crate) fn exit_code(st: ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     st.code()
         .or_else(|| st.signal().map(|s| 128 + s))
@@ -386,7 +386,7 @@ fn exit_code(st: ExitStatus) -> i32 {
 
 /// Signal the process group `pid` leads, unless it has been reaped (its pid may be someone
 /// else's after that).
-fn signal_group(pid: libc::pid_t, reaped: &AtomicBool, sig: libc::c_int) {
+pub(crate) fn signal_group(pid: libc::pid_t, reaped: &AtomicBool, sig: libc::c_int) {
     if !reaped.load(Ordering::SeqCst) {
         // SAFETY: plain kill of the child's process group.
         unsafe { libc::kill(-pid, sig) };
@@ -443,15 +443,22 @@ pub fn hang_up_children() -> usize {
 
 /// The child (leading its own session and process group). Dropped before it has been reaped
 /// (the task cancelled), it is hung up and then killed from a thread of its own.
-struct ChildGuard {
-    pid: libc::pid_t,
+pub(crate) struct ChildGuard {
+    pub(crate) pid: libc::pid_t,
     /// Set once the child has been reaped.
-    done: Arc<AtomicBool>,
+    pub(crate) done: Arc<AtomicBool>,
 }
 
 impl ChildGuard {
+    /// Guard `pid` (reaped once `done` is set), and hang it up with the rest before the agent
+    /// re-executes itself ([`hang_up_children`]). Used by the SSH server's children too.
+    pub(crate) fn track(pid: libc::pid_t, done: Arc<AtomicBool>) -> ChildGuard {
+        CHILDREN.add(pid, done.clone());
+        ChildGuard { pid, done }
+    }
+
     /// SIGHUP, then SIGKILL after [`HANGUP_GRACE`]; returns once it is reaped.
-    async fn hang_up(&self, mut exited: oneshot::Receiver<std::io::Result<ExitStatus>>) {
+    pub(crate) async fn hang_up(&self, mut exited: oneshot::Receiver<std::io::Result<ExitStatus>>) {
         signal_group(self.pid, &self.done, libc::SIGHUP);
         if tokio::time::timeout(HANGUP_GRACE, &mut exited)
             .await

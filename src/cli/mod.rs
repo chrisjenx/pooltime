@@ -20,6 +20,7 @@ pub mod secrets;
 pub mod server;
 pub mod service;
 pub mod setup;
+pub mod ssh;
 pub mod status;
 pub mod statusline;
 pub mod transfer;
@@ -168,6 +169,10 @@ pub enum Command {
     /// command with the keys (macOS).
     #[command(subcommand)]
     Secrets(secrets::SecretsCmd),
+    /// A shell, a command, scp or rsync on another fleet machine, through the fleet server (no
+    /// port opened, no Remote Login needed): `pooltime ssh <machine> [-- cmd]`, `setup` for
+    /// plain `ssh <machine>`.
+    Ssh(ssh::SshArgs),
 }
 
 /// `pooltime serve` flags. `--port`/`--host` override `config.toml` and `POOLTIME_PORT`/`POOLTIME_HOST`.
@@ -338,6 +343,7 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Plugin(cmd) => plugin::run(&paths, cmd).await,
             Command::RemoteAdmin(cmd) => remote::run_admin(&paths, cmd).await,
             Command::Pool(cmd) => remote::run_pool(&paths, cmd).await,
+            Command::Ssh(args) => ssh::run(&paths, args).await,
             Command::Statusline { .. } | Command::Secrets(_) => {
                 unreachable!("handled before the runtime starts")
             }

@@ -3979,6 +3979,7 @@ mod tests {
                 "attach",
                 "home_folder",
                 "session_model",
+                "ssh",
                 "move"
             ]
         );

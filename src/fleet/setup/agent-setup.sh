@@ -488,6 +488,16 @@ main() {
     fi
 
     step "[6/6] Check"
+    # Shells to the other fleet machines through the fleet server (an older pooltime has none).
+    # This runs on the machine being set up only: its ~/.ssh/config and its served profiles.
+    if "$pt" ssh setup --help >/dev/null 2>&1; then
+        note "on this machine only ($P_NAME): an Include line in ~/.ssh/config, and the SSH classifier rules in the profiles it serves"
+        if "$pt" ssh setup </dev/null; then
+            ok "ssh from $P_NAME to the other fleet machines through the fleet server: ssh NAME.pooltime, or $pt ssh NAME"
+        else
+            left "setting up ssh from $P_NAME to the other fleet machines failed (above): $pt ssh setup"
+        fi
+    fi
     if "$pt" agent doctor --help >/dev/null 2>&1; then
         "$pt" agent doctor </dev/null || left "$pt agent doctor found problems (above)"
     else
