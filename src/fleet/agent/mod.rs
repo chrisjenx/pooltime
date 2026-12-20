@@ -1,9 +1,7 @@
 //! The fleet agent: joins a server, reports this machine's Claude Code sessions and runs the
 //! commands the server sends.
 
-pub mod actions;
 pub mod adopt;
-pub mod android;
 pub mod cleanup;
 pub mod clone;
 pub mod colors;

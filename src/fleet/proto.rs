@@ -74,27 +74,25 @@ pub mod capability {
     /// Deploy collection, never packed). A source is asked to carry them
     /// ([`super::Command::MoveStart`]'s `deps`) only when both ends list it.
     pub const MOVE_DEPS: &str = "move_deps";
-    /// Serves a file to another machine ([`super::Command::ActionFetch`]) from its repos, repo
-    /// roots and `[actions] fetch_roots`; listed unless the owner set `[actions] fetch = false`.
-    pub const ACTIONS_FETCH: &str = "actions.fetch";
-    /// Takes a file another machine fetched for it ([`super::Command::ActionReceive`]).
-    pub const ACTIONS_RECEIVE: &str = "actions.receive";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
-    /// Uploads an app from its session places for another machine to show
-    /// ([`super::Command::ActionSend`]).
-    pub const ACTIONS_SEND: &str = "actions.send";
-    /// Installs and launches an app another machine sent in its Android emulator
-    /// ([`super::Command::ShowApp`]); listed unless the owner set `[actions] show_apps = false`.
-    pub const ACTIONS_SHOW_APP: &str = "actions.show_app";
     /// Changes a session's model and effort ([`super::Command::SetModel`]), reports
     /// [`super::SessionInfo::model_info`] and takes a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
     /// Runs an SSH server for shells another fleet machine or the admin view opens through the
     /// fleet server ([`super::Command::OpenShell`], `pooltime ssh`); listed unless the owner set
-    /// `[ssh] enabled = false`. A machine asking for a shell must list it too.
+    /// `[shell] enabled = false`. A machine asking for a shell must list it too.
     pub const SSH: &str = "ssh";
+    /// Names older agents list for `fleet_fetch` and `fleet_show_app`, removed now that
+    /// `pooltime ssh` (scp, rsync, `ssh <machine> adb …`) does both. Never reuse them: an older
+    /// agent or server still lists or looks for them.
+    pub const RETIRED: [&str; 4] = [
+        "actions.fetch",
+        "actions.receive",
+        "actions.send",
+        "actions.show_app",
+    ];
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -139,12 +137,6 @@ pub const MAX_UPLOAD_BYTES: u64 = 100 << 20;
 
 /// The largest pack a machine may upload when it moves a session to another machine.
 pub const MOVE_PACK_MAX: u64 = 200 << 20;
-
-/// The largest file a session may copy from another machine (`fleet_fetch`).
-pub const ACTION_FILE_MAX: u64 = 25 << 20;
-
-/// The largest app a session may send to another machine's emulator (`fleet_show_app`).
-pub const APP_FILE_MAX: u64 = 500 << 20;
 
 /// The size of each chunk of an upload but the last (a reverse proxy's body limit must allow it).
 pub const UPLOAD_CHUNK_BYTES: u64 = 4 << 20;
@@ -1903,37 +1895,6 @@ pub enum Command {
         size: u64,
         sha256: String,
     },
-    /// Source of a cross-machine fetch: upload the file at `path` (it must lie in a folder the
-    /// machine shares) to `/fleet/v1/actions/{action_id}/upload`; answer its `action_file`.
-    ActionFetch {
-        action_id: String,
-        path: String,
-    },
-    /// Destination of a cross-machine fetch: fetch the upload `upload_id` (checking `size` and
-    /// `sha256`) into `<to>/.pooltime-fetched/`, `to` being a folder in one of the machine's
-    /// session places; answer the absolute path it landed at in the result's `path`.
-    ActionReceive {
-        action_id: String,
-        upload_id: String,
-        name: String,
-        size: u64,
-        sha256: String,
-        to: String,
-    },
-    /// Requester of a show-app: upload the app at `path` (an `.apk` in one of the machine's
-    /// session places) to `/fleet/v1/actions/{action_id}/upload`; answer its `action_file`.
-    ActionSend {
-        action_id: String,
-        path: String,
-    },
-    /// Target of a show-app: fetch the upload `upload_id` (checking `size` and `sha256`), install
-    /// it in an Android emulator (starting one when none runs) and launch it; answer `show_app`.
-    ShowApp {
-        action_id: String,
-        upload_id: String,
-        size: u64,
-        sha256: String,
-    },
     /// Source: start moving the session to machine `to`: wind it down, stop it, pack it and
     /// upload the pack. `force` moves it even when it is busy or the target's Claude Code is
     /// older.
@@ -1997,12 +1958,22 @@ pub enum Command {
         hop: u32,
         line: String,
     },
+    /// What an older server sends for `fleet_fetch` and `fleet_show_app`, removed now that
+    /// `pooltime ssh` does both: answered with an error saying so (never sent).
+    #[serde(
+        alias = "action_fetch",
+        alias = "action_receive",
+        alias = "action_send",
+        alias = "show_app"
+    )]
+    Retired,
     #[serde(other)]
     Unsupported,
 }
 
 impl Command {
-    /// Capability an agent must list to receive this command; `None` for `Unsupported`.
+    /// Capability an agent must list to receive this command; `None` for `Retired` and
+    /// `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
             // First: agents that take it are newer than every other dispatch capability, and an
@@ -2046,17 +2017,13 @@ impl Command {
             Command::OpenAttach { .. } => Some(capability::ATTACH),
             Command::OpenShell { .. } => Some(capability::SSH),
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
-            Command::ActionFetch { .. } => Some(capability::ACTIONS_FETCH),
-            Command::ActionReceive { .. } => Some(capability::ACTIONS_RECEIVE),
-            Command::ActionSend { .. } => Some(capability::ACTIONS_SEND),
-            Command::ShowApp { .. } => Some(capability::ACTIONS_SHOW_APP),
             Command::MoveStart { .. }
             | Command::MoveUnpack { .. }
             | Command::MoveGo { .. }
             | Command::MoveFinish { .. }
             | Command::MoveAbort { .. } => Some(capability::MOVE),
             Command::Peers { .. } | Command::PeerDeliver { .. } => Some(capability::PEERS),
-            Command::Unsupported => None,
+            Command::Retired | Command::Unsupported => None,
         }
     }
 }
@@ -2136,38 +2103,9 @@ pub struct CommandResult {
     /// it out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// [`Command::ActionFetch`]'s answer: the file it uploaded.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub action_file: Option<ActionFile>,
-    /// [`Command::ShowApp`]'s answer: what it installed and where.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub show_app: Option<ShowAppOutcome>,
     /// [`Command::SetModel`]'s answer: a [`model_change`] value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_change: Option<String>,
-}
-
-/// What a show-app did on its target.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ShowAppOutcome {
-    /// The app's package name.
-    pub package: String,
-    /// The emulator's adb serial (`emulator-5554`).
-    pub device: String,
-    /// Whether no emulator was running, so it started one.
-    pub started_emulator: bool,
-}
-
-/// The file a source machine uploaded for a cross-machine fetch.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ActionFile {
-    pub upload_id: String,
-    /// The file's base name.
-    pub name: String,
-    pub size: u64,
-    pub sha256: String,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
@@ -3297,89 +3235,31 @@ mod tests {
     }
 
     #[test]
-    fn action_commands_round_trip_and_need_their_capabilities() {
-        let fetch = Command::ActionFetch {
-            action_id: "a1".into(),
-            path: "/srv/shared/report.pdf".into(),
-        };
-        let v = serde_json::to_value(&fetch).unwrap();
-        assert_eq!(v["kind"], "action_fetch");
-        assert_eq!(fetch.capability(), Some(capability::ACTIONS_FETCH));
-        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), fetch);
-        let receive = Command::ActionReceive {
-            action_id: "a1".into(),
-            upload_id: "u1".into(),
-            name: "report.pdf".into(),
-            size: 42,
-            sha256: "ab".repeat(32),
-            to: "laptop".into(),
-        };
-        let v = serde_json::to_value(&receive).unwrap();
-        assert_eq!(v["kind"], "action_receive");
-        assert_eq!(receive.capability(), Some(capability::ACTIONS_RECEIVE));
-        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), receive);
-        assert_eq!(capability::ACTIONS_FETCH, "actions.fetch");
-        assert_eq!(capability::ACTIONS_RECEIVE, "actions.receive");
-        assert_eq!(ACTION_FILE_MAX, 25 << 20);
-        // The fetch's answer is left out of a result that has none.
-        assert!(serde_json::to_value(CommandResult::default())
-            .unwrap()
-            .get("action_file")
-            .is_none());
-        let r = CommandResult {
-            ok: true,
-            action_file: Some(ActionFile {
-                upload_id: "u1".into(),
-                name: "report.pdf".into(),
-                size: 42,
-                sha256: "ab".repeat(32),
-            }),
-            ..Default::default()
-        };
-        let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v["action_file"]["upload_id"], "u1");
-        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
-    }
-
-    #[test]
-    fn show_app_commands_round_trip_and_need_their_capabilities() {
-        let send = Command::ActionSend {
-            action_id: "a1".into(),
-            path: "/Users/me/git/app/app-debug.apk".into(),
-        };
-        let v = serde_json::to_value(&send).unwrap();
-        assert_eq!(v["kind"], "action_send");
-        assert_eq!(send.capability(), Some(capability::ACTIONS_SEND));
-        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), send);
-        let show = Command::ShowApp {
-            action_id: "a1".into(),
-            upload_id: "u1".into(),
-            size: 42,
-            sha256: "ab".repeat(32),
-        };
-        let v = serde_json::to_value(&show).unwrap();
-        assert_eq!(v["kind"], "show_app");
-        assert_eq!(show.capability(), Some(capability::ACTIONS_SHOW_APP));
-        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), show);
-        assert_eq!(capability::ACTIONS_SEND, "actions.send");
-        assert_eq!(capability::ACTIONS_SHOW_APP, "actions.show_app");
-        assert_eq!(APP_FILE_MAX, 500 << 20);
-        assert!(serde_json::to_value(CommandResult::default())
-            .unwrap()
-            .get("show_app")
-            .is_none());
-        let r = CommandResult {
-            ok: true,
-            show_app: Some(ShowAppOutcome {
-                package: "com.example.app".into(),
-                device: "emulator-5554".into(),
-                started_emulator: true,
-            }),
-            ..Default::default()
-        };
-        let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v["show_app"]["package"], "com.example.app");
-        assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+    fn retired_commands_decode_to_a_refusal_not_a_parse_failure() {
+        // What an older server sends for fleet_fetch and fleet_show_app.
+        for v in [
+            serde_json::json!({"kind": "action_fetch", "action_id": "a1", "path": "/srv/x"}),
+            serde_json::json!({"kind": "action_receive", "action_id": "a1", "upload_id": "u1",
+                "name": "x", "size": 1, "sha256": "ab", "to": "/Users/me/git/app"}),
+            serde_json::json!({"kind": "action_send", "action_id": "a1", "path": "app.apk"}),
+            serde_json::json!({"kind": "show_app", "action_id": "a1", "upload_id": "u1",
+                "size": 1, "sha256": "ab"}),
+        ] {
+            let c: Command = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(c, Command::Retired, "{v}");
+            assert_eq!(c.capability(), None);
+        }
+        // An older agent's answer with the removed fields still decodes.
+        let r: CommandResult = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "action_file": {"upload_id": "u1", "name": "x", "size": 1, "sha256": "ab"},
+            "show_app": {"package": "com.example.app", "device": "emulator-5554"},
+        }))
+        .unwrap();
+        assert!(r.ok);
+        for name in capability::RETIRED {
+            assert!(name.starts_with("actions."), "{name}");
+        }
     }
 
     #[test]

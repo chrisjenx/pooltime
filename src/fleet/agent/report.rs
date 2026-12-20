@@ -79,9 +79,8 @@ fn load_cores() -> u32 {
         .unwrap_or(0)
 }
 
-/// The command kinds this agent runs; tunnels, uploads, attach and serving fetches as its
-/// `[tunnel]`, `[uploads]`, `[attach]` and `[actions]` allow (receiving a fetch always), and
-/// moves only on a Claude Code version they are tested with (the rewind range, or any with
+/// The command kinds this agent runs; tunnels, uploads, attach and shells as its `[tunnel]`,
+/// `[uploads]`, `[attach]` and `[shell]` allow, and moves only on a Claude Code version they are tested with (the rewind range, or any with
 /// `[rewind] any_claude_version`; turning rewind off does not turn moves off).
 fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     let mut caps: Vec<String> = [
@@ -118,14 +117,6 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     }
     if cfg.attach.enabled {
         caps.push(capability::ATTACH.into());
-    }
-    if cfg.actions.fetch {
-        caps.push(capability::ACTIONS_FETCH.into());
-    }
-    caps.push(capability::ACTIONS_RECEIVE.into());
-    caps.push(capability::ACTIONS_SEND.into());
-    if cfg.actions.show_apps {
-        caps.push(capability::ACTIONS_SHOW_APP.into());
     }
     if cfg.shell.enabled {
         caps.push(capability::SSH.into());
@@ -401,7 +392,7 @@ mod tests {
             .claude_cmd
             .as_deref()
             .is_some_and(|c| c.ends_with("env X=1 claude")));
-        let mut want = vec![
+        let want = vec![
             "dispatch",
             "stop",
             "remove",
@@ -424,45 +415,25 @@ mod tests {
             "tunnel",
             "uploads",
             "attach",
-            "actions.fetch",
-            "actions.receive",
-            "actions.send",
         ];
-        // `[actions] show_apps` is on by default on macOS only.
-        if cfg!(target_os = "macos") {
-            want.push("actions.show_app");
-        }
         assert_eq!(r.capabilities, want);
         assert_eq!(r.protocol, PROTOCOL_VERSION);
     }
 
     #[test]
-    fn capabilities_advertise_actions() {
-        let caps = |c: &AgentConfig| {
-            build(
-                c,
-                &id(),
-                None,
-                Load::default(),
-                vec![],
-                Resources::default(),
-            )
-            .capabilities
-        };
-        let mut c = cfg();
-        let on = caps(&c);
-        assert!(on.iter().any(|x| x == "actions.fetch"), "{on:?}");
-        assert!(on.iter().any(|x| x == "actions.receive"), "{on:?}");
-        assert!(on.iter().any(|x| x == "actions.send"), "{on:?}");
-        c.actions.show_apps = true;
-        assert!(caps(&c).iter().any(|x| x == "actions.show_app"));
-        c.actions.fetch = false;
-        c.actions.show_apps = false;
-        let off = caps(&c);
-        assert!(!off.iter().any(|x| x == "actions.fetch"), "{off:?}");
-        assert!(!off.iter().any(|x| x == "actions.show_app"), "{off:?}");
-        assert!(off.iter().any(|x| x == "actions.receive"), "{off:?}");
-        assert!(off.iter().any(|x| x == "actions.send"), "{off:?}");
+    fn retired_capabilities_are_never_listed() {
+        let caps = build(
+            &cfg(),
+            &id(),
+            Some("2.1.0".into()),
+            Load::default(),
+            vec![],
+            Resources::default(),
+        )
+        .capabilities;
+        for name in capability::RETIRED {
+            assert!(!caps.iter().any(|c| c == name), "{name} in {caps:?}");
+        }
     }
 
     #[test]

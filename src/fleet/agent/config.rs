@@ -114,9 +114,6 @@ pub struct AgentConfig {
     /// `[peers]`: sessions on other machines listed as local peers (macOS only).
     #[serde(default, skip_serializing_if = "PeersConfig::is_default")]
     pub peers: PeersConfig,
-    /// `[actions]`: what other machines' sessions may do here (`fleet_fetch`).
-    #[serde(default, skip_serializing_if = "ActionsConfig::is_default")]
-    pub actions: ActionsConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -343,38 +340,6 @@ impl PeersConfig {
     }
 }
 
-/// `[actions]`: what sessions on other machines may do here (`docs/fleet.md`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ActionsConfig {
-    /// Serve `fleet_fetch`: other machines' sessions copying a file from here.
-    pub fetch: bool,
-    /// Folders (`~` allowed) whose files are served besides the repos and repo roots.
-    pub fetch_roots: Vec<String>,
-    /// Serve `fleet_show_app`: other machines' sessions installing and launching an Android app
-    /// in this machine's emulator (default on on macOS).
-    pub show_apps: bool,
-    /// The AVD to start when no emulator runs (default: the first `emulator -list-avds` lists).
-    pub android_avd: String,
-}
-
-impl Default for ActionsConfig {
-    fn default() -> Self {
-        ActionsConfig {
-            fetch: true,
-            fetch_roots: Vec::new(),
-            show_apps: cfg!(target_os = "macos"),
-            android_avd: String::new(),
-        }
-    }
-}
-
-impl ActionsConfig {
-    pub fn is_default(&self) -> bool {
-        *self == ActionsConfig::default()
-    }
-}
-
 /// `[attach]`: a view opening this machine's sessions' `claude attach` through the fleet
 /// server, with no ssh (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -545,7 +510,6 @@ impl AgentConfig {
             mcp_broker: Default::default(),
             credentials: Default::default(),
             peers: PeersConfig::default(),
-            actions: ActionsConfig::default(),
             report_every: default_report_every(),
         }
     }
@@ -947,37 +911,19 @@ mod tests {
     }
 
     #[test]
-    fn actions_config_defaults_and_round_trip() {
+    fn an_actions_section_from_an_older_version_is_ignored() {
+        // `[actions]` configured fleet_fetch and fleet_show_app, removed for `pooltime ssh`.
         let dir = tempfile::tempdir().unwrap();
         let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
-        assert!(c.actions.fetch && c.actions.fetch_roots.is_empty());
         c.save(dir.path()).unwrap();
         let path = AgentConfig::path(dir.path());
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("actions"), "{text}");
         std::fs::write(
             &path,
-            format!("{text}\n[actions]\nfetch_roots = [\"~/Documents\"]\n"),
+            format!("{text}\n[actions]\nfetch = false\nfetch_roots = [\"~/Documents\"]\nshow_apps = false\nandroid_avd = \"Pixel_8\"\n"),
         )
         .unwrap();
-        let loaded = AgentConfig::load(dir.path()).unwrap();
-        assert!(loaded.actions.fetch);
-        assert_eq!(loaded.actions.fetch_roots, vec!["~/Documents".to_owned()]);
-        assert_eq!(loaded.actions.show_apps, cfg!(target_os = "macos"));
-        assert_eq!(loaded.actions.android_avd, "");
-        std::fs::write(
-            &path,
-            format!(
-                "{text}\n[actions]\nfetch = false\nshow_apps = false\nandroid_avd = \"Pixel_8\"\n"
-            ),
-        )
-        .unwrap();
-        let off = AgentConfig::load(dir.path()).unwrap();
-        assert!(!off.actions.fetch && off.actions.fetch_roots.is_empty());
-        assert!(!off.actions.show_apps);
-        assert_eq!(off.actions.android_avd, "Pixel_8");
-        off.save(dir.path()).unwrap();
-        assert_eq!(AgentConfig::load(dir.path()).unwrap().actions, off.actions);
+        assert_eq!(AgentConfig::load(dir.path()).unwrap(), c);
     }
 
     #[test]
