@@ -4181,9 +4181,10 @@ mod assistant {
         let top = lines_of(&a, 60, 17);
         assert!(top.iter().any(|l| l.contains("shop-app · checkout-v2")));
         assert!(
-            !top.iter().any(|l| l.contains("history line 0")),
+            !top.iter().any(|l| l.contains("▸")),
             "the end of the card doesn't fit: {top:#?}"
         );
+        assert!(top.iter().any(|l| l.trim() == "↓ more"), "{top:#?}");
         assert_eq!(press(&mut a, KeyCode::PageDown), Action::None);
         let first = lines_of(&a, 60, 17);
         assert!(!first.iter().any(|l| l.contains("shop-app · checkout-v2")));
@@ -4756,7 +4757,14 @@ mod assistant {
         assert!(mine.contains("← I'd pick this"), "{mine}");
         assert_eq!(text.matches("I'd pick this").count(), 1, "{text}");
         // One numbered list: the session's options, not the server's answers as well.
-        assert_eq!(text.matches("1  ").count(), 1, "{text}");
+        let numbered: Vec<&String> = lines
+            .iter()
+            .filter(|l| {
+                let t = l.trim_start();
+                t.len() > 3 && t.as_bytes()[0].is_ascii_digit() && t[1..].starts_with("  ")
+            })
+            .collect();
+        assert_eq!(numbered.len(), 3, "the three options only: {numbered:#?}");
         assert!(!text.contains("I'd say:"), "the marker says it: {text}");
         row_with(
             &lines,
@@ -4799,7 +4807,7 @@ mod assistant {
         let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
         let lines = lines_of(&a, 120, 16);
         assert!(
-            lines.iter().any(|l| l.ends_with("↓ more")),
+            lines.iter().any(|l| l.trim() == "↓ more"),
             "{}",
             lines.join("\n")
         );
@@ -4822,11 +4830,19 @@ mod assistant {
             lines.join("\n")
         );
         assert!(a.assistant.card_scroll() > 0);
-        press(&mut a, KeyCode::Up);
+        // The markers have rows of their own: nothing else is on them.
         assert!(
-            !a.assistant.writing(),
-            "the arrows only scroll while reading"
+            lines.iter().any(|l| l.trim() == "↑ more"),
+            "{}",
+            lines.join("\n")
         );
+        let at = a.assistant.card_scroll();
+        press(&mut a, KeyCode::Up);
+        assert_eq!(a.assistant.card_scroll(), at - 1, "up scrolls one row");
+        assert!(!a.assistant.writing(), "and doesn't start writing");
+        // The peek landing again (lines come in above) goes back to the top.
+        a.assistant_card_peek(1, Some(plan_peek()));
+        assert_eq!(a.assistant.card_scroll(), 0);
     }
 
     #[test]
@@ -4867,6 +4883,163 @@ mod assistant {
         assert!(lines[said + 2].trim().is_empty());
         assert!(lines[said + 3].contains("It deletes 1,204 old orders. Run it?"));
         row_with(&lines, "✓ I answered: Run it now");
+    }
+
+    #[test]
+    fn the_why_line_keeps_the_level_the_item_was_filed_at() {
+        // The project was raised to shadow after the item was listed at watch.
+        let mut a = on_app();
+        load(
+            &mut a,
+            overview(vec![plan_item(1, "held", "watch", |_| {})], vec![], vec![]),
+            vec![project(
+                "default",
+                "shop-app",
+                "shadow",
+                "normal",
+                figures(json!({})),
+            )],
+        );
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        press(&mut a, KeyCode::Enter);
+        let text = screen(&a, 140, 45);
+        assert!(text.contains("shadow · normal · held"), "{text}");
+        assert!(text.contains("Watch level: I only list this."), "{text}");
+        assert!(!text.contains("Shadow level"), "{text}");
+    }
+
+    #[test]
+    fn a_peek_from_after_the_owner_wrote_again_is_not_this_items() {
+        let mut peek = plan_peek();
+        peek.last_user_at = Some(NOW);
+        let mut a = card_app_with(vec![plan_item(1, "held", "watch", |_| {})], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(1, Some(peek));
+        let text = screen(&a, 120, 45);
+        assert!(!text.contains("The session said"), "{text}");
+        assert!(
+            !text.contains("Reliability first, then"),
+            "no live options: {text}"
+        );
+        assert!(text.contains("answer: The review found 3 gaps"), "{text}");
+        assert!(!text.contains("1-3 pick"), "{text}");
+    }
+
+    #[test]
+    fn a_question_item_without_an_open_question_falls_back() {
+        let mut peek = plan_peek();
+        peek.question = None;
+        let mut a = card_app_with(vec![plan_item(1, "held", "watch", |_| {})], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(1, Some(peek.clone()));
+        let text = screen(&a, 120, 45);
+        assert!(!text.contains("The session said"), "{text}");
+        assert!(text.contains("answer: The review found 3 gaps"), "{text}");
+        // An offer stall has no question to wait for: its peek is used.
+        let item = plan_item(1, "held", "watch", |v| v["stall"] = json!("offer"));
+        let mut a = card_app_with(vec![item], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(1, Some(peek));
+        assert!(screen(&a, 120, 45).contains("The session said"));
+    }
+
+    #[test]
+    fn without_the_peek_the_session_said_comes_from_the_transcript_redacted() {
+        use crate::fleet::view::assistant::{Said, Who};
+        let mut a = card_app_with(vec![plan_item(1, "held", "watch", |_| {})], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(1, None);
+        a.assistant_card_transcript(
+            1,
+            Some(vec![Said {
+                at: Some(NOW - 13 * 60_000),
+                who: Who::Session,
+                text: "Findings are in.\n\nThe token is xoxb-FAKE-0000-abcdef, rotate it.".into(),
+            }]),
+        );
+        let lines = lines_of(&a, 120, 45);
+        let said = row_with(&lines, "The session said");
+        assert!(lines[said + 1].contains("Findings are in."));
+        let text = lines.join("\n");
+        assert!(!text.contains("FAKE-0000"), "masked: {text}");
+        // The question stays the server's: no live options without the peek.
+        assert!(text.contains("answer: The review found 3 gaps"), "{text}");
+    }
+
+    #[test]
+    fn several_questions_or_a_multi_select_are_listed_unnumbered() {
+        let mut peek = plan_peek();
+        let mut second = peek.question.as_ref().unwrap().questions[0].clone();
+        second.header = Some("When".into());
+        second.question = "When should it start?".into();
+        peek.question.as_mut().unwrap().questions.push(second);
+        let mut a = card_app_with(vec![plan_item(1, "held", "watch", |_| {})], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(1, Some(peek.clone()));
+        let lines = lines_of(&a, 120, 80);
+        row_with(&lines, " When");
+        row_with(&lines, "·  All 4 PRs (Recommended)");
+        assert!(!lines.join("\n").contains("1  All 4"));
+        assert!(lines.last().unwrap().contains("space write ·"));
+        assert!(
+            !lines.last().unwrap().contains("pick"),
+            "{}",
+            lines.last().unwrap()
+        );
+        ch(&mut a, '1');
+        assert!(a.assistant.draft.is_empty(), "no number to pick");
+        // One question, many answers: unnumbered too.
+        let mut multi = plan_peek();
+        multi.question.as_mut().unwrap().questions[0].multi_select = true;
+        a.assistant_card_peek(1, Some(multi));
+        let lines = lines_of(&a, 120, 80);
+        row_with(&lines, "·  All 4 PRs (Recommended)");
+        row_with(&lines, "(pick any)");
+    }
+
+    #[test]
+    fn a_pick_made_before_the_peek_landed_stays_a_pick() {
+        let item = plan_item(1, "held", "watch", |v| {
+            v["suggested_answers"] = json!(["All 4 PRs", "Whole-worktree first"]);
+        });
+        let mut a = card_app_with(vec![item], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        ch(&mut a, '1');
+        assert_eq!(a.assistant.draft.text, "All 4 PRs");
+        press(&mut a, KeyCode::Esc);
+        a.assistant_card_peek(1, Some(plan_peek()));
+        let buf = rendered(&a, 120, 45);
+        assert_eq!(
+            fg_at(&buf, "All 4 PRs (Recommended)"),
+            (Color::Rgb(0xb1, 0xb9, 0xf9), true),
+            "the picked option stands out"
+        );
+        ch(&mut a, '2');
+        assert_eq!(a.assistant.draft.text, "Reliability only (PRs 1-2)");
+    }
+
+    #[test]
+    fn l_is_offered_only_where_it_acts() {
+        let item = plan_item(1, "held", "watch", |v| v["project"] = json!(""));
+        let mut a = card_app_with(vec![item], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        let foot = lines_of(&a, 160, 45).last().unwrap().clone();
+        assert!(!foot.contains("l level"), "no project to raise: {foot}");
+        // Not at shadow either.
+        let a = plan_card(plan_item(1, "held", "shadow", |_| {}));
+        let foot = lines_of(&a, 160, 45).last().unwrap().clone();
+        assert!(!foot.contains("l level"), "{foot}");
+    }
+
+    #[test]
+    fn a_sent_reply_doesnt_ask_for_the_peek() {
+        let mut a = sent_card("handled", "safe");
+        let req = a.assistant_card_wanted().unwrap();
+        assert!(!req.peek);
+        let mut b = card_app();
+        assert!(b.assistant_card_wanted().unwrap().peek);
     }
 }
 

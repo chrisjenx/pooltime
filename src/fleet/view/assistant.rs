@@ -191,6 +191,9 @@ pub struct CardRequest {
     pub profile: Option<String>,
     /// The machine the session shows on, for its transcript.
     pub machine: Option<String>,
+    /// Whether to read the session's peek (not for a reply already sent: the card doesn't use
+    /// it there).
+    pub peek: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -554,7 +557,10 @@ impl State {
                 }
                 keys.push("o open".into());
                 keys.push(take.into());
-                if i.level == Level::Watch {
+                if i.level == Level::Watch
+                    && !i.project.is_empty()
+                    && self.sel == Some(Sel::Item(i.id))
+                {
                     // The why-line points here: raising the project gets a suggested reply.
                     keys.push("l level".into());
                 }
@@ -663,17 +669,17 @@ fn asked(peek: Option<&Peek>) -> &[pooltime_plugin::Question] {
 }
 
 /// What `1`-`9` put on the card's reply line, and whether those are the session's own options
-/// (in order, across its questions) rather than the server's suggested answers: the options
-/// when the open question has them and every suggested answer is one of them. None for a reply
-/// already sent.
+/// rather than the server's suggested answers: the options when the session asks one question,
+/// picking one answer, and every suggested answer is one of them. None for a reply already
+/// sent. `peek` is the card's peek, used only when it is this item's ([`item_peek`]).
 fn picks(i: &AItem, peek: Option<&Peek>) -> (Vec<String>, bool) {
     if SENT_KINDS.contains(&i.kind.as_str()) {
         return (Vec::new(), false);
     }
-    let labels: Vec<String> = asked(peek)
-        .iter()
-        .flat_map(|q| q.options.iter().map(|o| o.label.clone()))
-        .collect();
+    let labels: Vec<String> = match asked(item_peek(i, peek)) {
+        [q] if !q.multi_select => q.options.iter().map(|o| o.label.clone()).collect(),
+        _ => Vec::new(),
+    };
     if !labels.is_empty() {
         let keys: Vec<String> = labels.iter().map(|l| answer_key(l)).collect();
         if i.suggested_answers
@@ -684,6 +690,28 @@ fn picks(i: &AItem, peek: Option<&Peek>) -> (Vec<String>, bool) {
         }
     }
     (i.suggested_answers.iter().take(9).cloned().collect(), false)
+}
+
+/// The card's peek when it is about this item, else `None`: never for a reply already sent;
+/// not when the owner has written to the session since the item was made (the session has
+/// moved on); and, for a question stall, only while the session has a question open.
+fn item_peek<'a>(i: &AItem, peek: Option<&'a Peek>) -> Option<&'a Peek> {
+    peek.filter(|p| {
+        !SENT_KINDS.contains(&i.kind.as_str())
+            && p.last_user_at.is_none_or(|t| t <= i.created_at)
+            && (i.stall != "question" || p.question.is_some())
+    })
+}
+
+/// Whether `draft` is one of the answers a number puts on the line (the server's or the
+/// session's options), as it was put there: a number may replace it.
+fn is_a_pick(i: &AItem, peek: Option<&Peek>, draft: &str) -> bool {
+    let key = answer_key(draft);
+    i.suggested_answers.iter().any(|a| answer_key(a) == key)
+        || asked(peek)
+            .iter()
+            .flat_map(|q| &q.options)
+            .any(|o| answer_key(&o.label) == key)
 }
 
 /// What happens if the owner leaves the item alone, by the kind of stall (fixed words: the
@@ -1004,6 +1032,7 @@ impl App {
             .find(|s| s.info.session_id == item.session_id)
             .map(|s| s.machine.clone());
         Some(CardRequest {
+            peek: !SENT_KINDS.contains(&item.kind.as_str()),
             id: item.id,
             session_id: item.session_id,
             profile: Some(item.profile).filter(|p| !p.is_empty()),
@@ -1032,6 +1061,8 @@ impl App {
     pub fn assistant_card_peek(&mut self, id: i64, peek: Option<Peek>) {
         if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == id) {
             card.peek = peek;
+            // Lines came in above where it was scrolled to: back to the top.
+            card.scroll = 0;
         }
     }
 
@@ -1040,7 +1071,14 @@ impl App {
         let len = self
             .assistant_card_lines(self.width as usize, crate::util::now_ms())
             .len();
-        let most = len.saturating_sub(self.page + 1);
+        // The screen's rows (`page` + 1); a card taller than that gives two of them to its
+        // "more" markers.
+        let rows = self.page + 1;
+        let most = if len > rows {
+            len.saturating_sub(rows.saturating_sub(2))
+        } else {
+            0
+        };
         if let Some(card) = self.assistant.card.as_mut() {
             card.scroll = (card.scroll as isize + delta).clamp(0, most as isize) as usize;
         }
@@ -1656,7 +1694,8 @@ impl App {
             // A reply of the owner's own is never swapped for an answer; one picked and left
             // as it was is.
             let draft = &self.assistant.draft.text;
-            if !draft.is_empty() && !list.contains(draft) {
+            let peek = self.assistant.card.as_ref().and_then(|c| c.peek.as_ref());
+            if !draft.is_empty() && !is_a_pick(&i, peek, draft) {
                 self.set_status("esc again to clear first", false, now);
                 return Some(Action::None);
             }
@@ -2188,14 +2227,17 @@ impl App {
 
         // What the session said last, in full: what its question follows (findings, a plan).
         // For a reply that was sent, the line it answered, from the transcript.
-        let peek = card.peek.as_ref().filter(|_| !sent);
-        let said = match peek {
-            Some(p) => p.last_text.clone(),
-            None if sent => card
-                .transcript
+        let peek = item_peek(&i, card.peek.as_ref());
+        let from_transcript = || {
+            // The agent redacts transcript text as it does the peek's; masked again here in
+            // case an older one didn't.
+            card.transcript
                 .as_deref()
-                .and_then(|t| ask_in(t, &i).map(|n| t[n].text.clone())),
-            None => None,
+                .and_then(|t| ask_in(t, &i).map(|n| crate::fleet::claude::peek::redact(&t[n].text)))
+        };
+        let said = match peek {
+            Some(p) => p.last_text.clone().or_else(from_transcript),
+            None => from_transcript(),
         }
         .filter(|t| !t.trim().is_empty());
         if let Some(text) = &said {
@@ -2228,6 +2270,7 @@ impl App {
         } else {
             let several = questions.len() > 1;
             let mut number = 0;
+            let server_q = i.question.as_deref().unwrap_or_default();
             for (n, q) in questions.iter().enumerate() {
                 if n > 0 {
                     out.push(Line::raw(""));
@@ -2242,8 +2285,14 @@ impl App {
                 if let Some(h) = head {
                     out.push(Line::styled(format!(" {h}"), bold));
                 }
-                let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
-                let text = strip_question(&q.question, &labels);
+                // The session's own words; the server's one-line form (stripped of what it
+                // adds) only when they are missing.
+                let text = if q.question.trim().is_empty() && !several {
+                    let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
+                    strip_question(server_q, &labels)
+                } else {
+                    q.question.trim().to_owned()
+                };
                 out.extend(
                     wrap(&text, room)
                         .into_iter()
@@ -2260,7 +2309,9 @@ impl App {
                     } else {
                         "·  ".to_owned()
                     };
-                    let picked = from_options && !draft.is_empty() && label == one_line(&draft);
+                    let picked = from_options
+                        && !draft.is_empty()
+                        && answer_key(&label) == answer_key(&draft);
                     let mine = pick_key.as_ref() == Some(&answer_key(&label));
                     marked |= mine;
                     let label_style = if picked {
@@ -2307,7 +2358,7 @@ impl App {
             // The answer a number put on the reply line stands out; the others step back.
             let picked = list
                 .iter()
-                .position(|a| !draft.is_empty() && a.trim() == draft);
+                .position(|a| !draft.is_empty() && answer_key(a) == answer_key(&draft));
             out.extend(answer_lines(&list, width, picked));
         }
 
@@ -2353,11 +2404,12 @@ impl App {
                 grey,
             );
             if let Some(r) = reason {
-                let level = self.assistant_level_of(&i);
+                // The level the item was filed at: a level raised since doesn't change why
+                // this one came.
                 let (plain, alone) = if i.kind == "would_reply" {
                     (sentence(&r), false)
                 } else {
-                    plain_reason(&r, level)
+                    plain_reason(&r, i.level)
                 };
                 let note = if alone {
                     plain
@@ -2400,7 +2452,8 @@ impl App {
                         Who::Session => "session",
                         Who::Assistant => "assistant",
                     };
-                    rows.push((l.at, who, one_line(&l.text.replace("**", "")), false));
+                    let text = crate::fleet::claude::peek::redact(&l.text.replace("**", ""));
+                    rows.push((l.at, who, one_line(&text), false));
                 }
                 // The line shown in full above is only marked here.
                 if let Some(n) = ask_in(said, i) {

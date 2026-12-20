@@ -462,17 +462,20 @@ fn ui_loop(
                 let _ = tx2.send(Msg::AssistantTranscript { id, said });
             });
             // The session's open question and latest message, from its machine: on its own
-            // too, so the card opens at once and fills in when it lands.
-            let (c, tx3) = (client.clone(), tx.clone());
-            let (id, session_id) = (req.id, req.session_id.clone());
-            rt.spawn(async move {
-                let peek = c
-                    .peek(&session_id, Some(0))
-                    .await
-                    .ok()
-                    .map(|(_, p)| Box::new(p));
-                let _ = tx3.send(Msg::AssistantPeek { id, peek });
-            });
+            // too, so the card opens at once and fills in when it lands (not for a reply
+            // already sent, whose card doesn't use it).
+            if req.peek {
+                let (c, tx3) = (client.clone(), tx.clone());
+                let (id, session_id) = (req.id, req.session_id.clone());
+                rt.spawn(async move {
+                    let peek = c
+                        .peek(&session_id, Some(0))
+                        .await
+                        .ok()
+                        .map(|(_, p)| Box::new(p));
+                    let _ = tx3.send(Msg::AssistantPeek { id, peek });
+                });
+            }
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
