@@ -1726,13 +1726,15 @@ impl CheckFinding {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MoveEstimate {
-    /// The files written on the target, before compression: the conversation, the ignored
-    /// files carried and the work tree's changes.
+    /// The checkout's files written on the target, before compression: the ignored files
+    /// carried and the work tree's changes.
     pub files_bytes: u64,
-    /// About how big the pack would be (the conversation compressed).
+    /// The conversation's files (written in the profile's folder, in the home folder).
+    pub conversation_bytes: u64,
+    /// About how big the pack would be, compressed, without home folders (they are fitted in).
     pub pack_bytes: u64,
-    /// The home folders the session uses, carried when both ends carry dependencies (they are
-    /// left out, the biggest first, when they don't fit).
+    /// The home folders the session uses that would go (carried when both ends carry
+    /// dependencies, and only those that fit the pack or rsync's limit).
     pub deps_bytes: u64,
     /// The repo's git objects: what a clone on the target would take, about.
     pub repo_bytes: u64,
@@ -1744,9 +1746,6 @@ pub struct MoveEstimate {
 #[serde(default)]
 pub struct MoveSurvey {
     pub findings: Vec<CheckFinding>,
-    /// The URL of the checkout's remote, without credentials.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_url: Option<String>,
     /// `owner/repo` when the remote is on GitHub.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,

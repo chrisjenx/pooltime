@@ -996,8 +996,8 @@ impl Client {
         let path = format!("/sessions/{}/move", crate::cli::client::seg(session_id));
         let resp = self
             .request(reqwest::Method::POST, &path)
-            // The server waits for the machines' answers, a minute at most.
-            .timeout(crate::fleet::server::moves::CHECK_TIMEOUT + Duration::from_secs(30))
+            // The server waits for each machine's answer, a minute at most.
+            .timeout(2 * crate::fleet::server::moves::CHECK_TIMEOUT + Duration::from_secs(30))
             .header("content-type", "application/json")
             .body(body)
             .send()

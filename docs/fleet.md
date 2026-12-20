@@ -1172,25 +1172,34 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    writes (the conversation, the ignored files carried, the work tree's changes, the home folders
    it uses, and the repo's size for a clone). Then the target checks, changing nothing: that the
    repo is there or can be cloned (and the folder a clone goes in can be written); where the
-   session would go (back to its old checkout, the main checkout, or a new worktree
-   `.claude/worktrees/<name>`, the name it had on the source unless that is taken here) and that
-   `.claude/worktrees` can be written; that the repo's volume has the estimate free plus a margin
-   (twice the estimate, and at least 1 GiB more); git 2.31 or newer (older than 2.40 is said, not
+   session would go (back to its old checkout, the main checkout when it is on the session's
+   branch and clean, or a new worktree `.claude/worktrees/<name>`, the name it had on the source
+   unless that is taken here) and, for a new worktree, that `.claude/worktrees` can be written;
+   that the volumes have room: the checkout's for the files and a clone, the home folder's for
+   the conversation and the home folders that would go (those a pack would leave out don't
+   count), each with 512 MiB to spare (one volume counts them together); git 2.31 or newer (older than 2.40 is said, not
    refused: a main checkout ahead of the session's commit can't take its uncommitted changes);
    `claude --version` in the range moving is tested on; that the session's profile is served
-   there; and the move's size against the pack's 200 MiB limit (when its files can't go with
-   rsync) or rsync's 10 GiB. Each finding is a line with a kind; a blocking one ends the move as
+   there; and the move's size against the pack's 200 MiB limit when its files would go as a pack
+   (no rsync, or over rsync's 10 GiB): the estimate is rough, so only twice the limit blocks,
+   and just over it is a note. Each finding is a line with a kind; a blocking one ends the move as
    **failed** with the findings as its error, the session untouched (no wind-down, no stop, no
    abort to undo), and the failure is pushed as any other. The others are kept with the move
-   (`GET /fleet/v1/moves/{id}`'s `findings`). A machine that doesn't answer within 60 seconds
-   fails the check the same way. An older target means no check (the move starts at wind-down,
-   as before); an older source only skips the source's part.
+   (`GET /fleet/v1/moves/{id}`'s `findings`). Each machine has a minute from when it is first
+   asked (the question is asked again every 20 seconds meanwhile), and each part of an agent's
+   check is limited (30 seconds, 15 for `claude --version` and `git --version`). A machine that
+   doesn't answer, or a part that takes too long, is **not checked**: a note, never blocking,
+   and a real move goes on as it did before checks (the record's `not_checked` names the
+   machines). An older target means no check (the move starts at wind-down, as before); an
+   older source only skips the source's part. `pooltime fleet move` prints the findings before
+   it says the move started, and stops there when the check blocks it.
 
    `pooltime fleet move <session> <to> --check` (or `fleet_move` with `check: true`) runs only
    this step and prints the findings, one per line (`ok` or `blocks`), then whether the move
    could go ahead; it exits 1 when it couldn't. Nothing is moved, the session's row never shows
-   it, and no push is sent. Against a fleet server or target too old to check, it says the
-   check "needs a newer pooltime on <machine>" and exits 1; it never passes without checking.
+   it, and no push is sent. A machine that didn't answer is said ("not fully checked") and
+   exits 1 too. Against a fleet server or target too old to check, it says the check "needs a
+   newer pooltime on <machine>" and exits 1; it never passes without checking.
    Over HTTP it is `POST /fleet/v1/sessions/{id}/move` with `"check": true`, answered `200` with
    the record once the check has ended (`state` `done` or `failed`).
 3. **Wind down.** The source checks the checkout again (the check may be a while ago, or not have
@@ -3521,9 +3530,11 @@ removing a helper once its pull request is merged.
   `pooltime fleet move` without `--force`
   ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
   moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
-  it is left out). It answers at once; the session winds down when its turn ends. With
-  `check: true` it only checks the move (as `pooltime fleet move --check`), waits for the
-  machines' answers (a minute at most) and says what they found; nothing moves.
+  it is left out). It answers once the machines have checked the move (a minute for each at
+  most): when the check blocks it, as an error saying why, and the session never winds down;
+  otherwise that the move started, with the check's notes, and the session winds down when its
+  turn ends. With `check: true` it only checks the move (as `pooltime fleet move --check`) and
+  says what was found; nothing moves.
 - The pooltime plugin for Claude Code (in this repo, `plugins/pooltime`) adds the skill
   `/pooltime:move [machine | @remote | @local]`: the session calls `fleet_move` with its own id
   (Claude Code fills in `${CLAUDE_SESSION_ID}`) and ends its turn; with no argument it lists the

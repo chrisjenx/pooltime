@@ -166,7 +166,9 @@ pub fn refuse_reason(top: &Path) -> Option<String> {
     }
 }
 
-fn refuse(top: &Path) -> Result<Option<String>> {
+/// [`refuse_reason`], with an error when the checkout could not be checked (its text may name
+/// paths: for the agent's log).
+pub fn refuse(top: &Path) -> Result<Option<String>> {
     let has = |name: &str| -> Result<bool> {
         let p = run(
             top,

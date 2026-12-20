@@ -1,12 +1,15 @@
 //! A move's check, before the session is told anything ([`crate::fleet::proto::capability::MOVE_CHECK`]):
 //! the source's survey ([`survey`]: its checkout's refusals, where the repo comes from, the
 //! move's estimated size) and the target's check ([`check`]: the repo, where the session would
-//! go, free disk, git, Claude Code, the profile and the size limits). Both only read.
+//! go, free disk, git, Claude Code, the profile and the size limits). Both only read, each part
+//! within [`STEP_TIMEOUT`] (one that takes longer is a note, never blocking).
 //!
-//! Finding texts go to the server and the owner: they name no absolute path.
+//! Finding texts go to the server and the owner: they name no path of the machine, and errors
+//! are said as plain reasons (their detail goes to the agent's log).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::{conversation, deps, git, home, ignored, pack, ship, source, target, MoveCtx};
 use crate::fleet::claude::rewind::{checkout_top, parse_version, TESTED_BELOW, TESTED_FROM};
@@ -19,8 +22,13 @@ pub const GIT_MIN: (u32, u32, u32) = (2, 31, 0);
 /// The git a main checkout ahead of the session's commit needs to take its uncommitted changes
 /// (`merge-tree --write-tree --merge-base`).
 pub const GIT_MERGE_TREE: (u32, u32, u32) = (2, 40, 0);
-/// Free disk kept beyond what a move writes: at least this much, and at least as much again.
-pub const DISK_MARGIN: u64 = 1 << 30;
+/// Free disk kept beyond what a move writes.
+pub const DISK_MARGIN: u64 = 512 << 20;
+/// How long each part of a check may take (the checkout's survey, the target's look at its
+/// repo and disk): within the server's minute for each side, with `claude` calls before it.
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `claude --version` and `git --version` may take; killed after it.
+pub const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// [`crate::fleet::proto::Command::MoveSurvey`].
 #[derive(Clone, Debug)]
@@ -44,27 +52,42 @@ pub struct CheckCmd {
     pub rsync: bool,
 }
 
-fn blocked(kind: CheckKind, text: impl Into<String>) -> MoveSurvey {
+fn only(f: CheckFinding) -> MoveSurvey {
     MoveSurvey {
-        findings: vec![CheckFinding::block(kind, text)],
+        findings: vec![f],
         ..MoveSurvey::default()
     }
+}
+
+fn blocked(kind: CheckKind, text: impl Into<String>) -> MoveSurvey {
+    only(CheckFinding::block(kind, text))
+}
+
+/// The note for a part of the check that took longer than it may.
+fn too_long(what: &str, machine: &str) -> CheckFinding {
+    CheckFinding::note(
+        CheckKind::Agent,
+        format!("not checked: {what} took too long on {machine}"),
+    )
 }
 
 /// `MoveSurvey`: what the source finds of the session (in `profile`) before it is told
 /// anything.
 pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd) -> MoveSurvey {
-    let prof = match ctx.profile(Some(profile)) {
-        Ok(p) => p.clone(),
-        Err(e) => return blocked(CheckKind::Agent, format!("{e:#}")),
+    let Ok(prof) = ctx.profile(Some(profile)).cloned() else {
+        return blocked(
+            CheckKind::Agent,
+            format!("the session's profile is not served on {}", ctx.machine),
+        );
     };
     let row = match prof.cli.session_row(&cmd.session_id).await {
         Ok((row, _)) => row,
-        Err(_) => {
+        Err(e) => {
+            tracing::info!(error = %format!("{e:#}"), "move check: the session's row");
             return blocked(
                 CheckKind::Session,
                 format!("the session is not listed on {}", ctx.machine),
-            )
+            );
         }
     };
     let Some(cwd) = source::folder_of(&row).filter(|f| f.is_dir()) else {
@@ -74,16 +97,26 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd) -> MoveSurvey 
         );
     };
     let (cfg, home, profiles) = (prof.dir.clone(), ctx.home.clone(), ctx.profile_dirs());
-    tokio::task::spawn_blocking(move || {
+    let run = tokio::task::spawn_blocking(move || {
         let places = SurveyPlaces {
             cfg: &cfg,
             home: &home,
             profiles: &profiles,
         };
         survey_checkout(&places, &cmd, &cwd)
-    })
-    .await
-    .unwrap_or_else(|e| blocked(CheckKind::Agent, format!("the check stopped: {e}")))
+    });
+    // A blocking task can't be stopped: one over its time is left to end by itself.
+    match tokio::time::timeout(STEP_TIMEOUT, run).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "move check: the survey stopped");
+            only(CheckFinding::note(
+                CheckKind::Agent,
+                format!("not checked: the check stopped on {}", ctx.machine),
+            ))
+        }
+        Err(_) => only(too_long("reading the checkout", &ctx.machine)),
+    }
 }
 
 /// Where a survey looks.
@@ -107,18 +140,29 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
             )
         }
         Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "move check: finding the checkout");
             return blocked(
                 CheckKind::Checkout,
-                format!("pooltime could not read the session's checkout: {e:#}"),
-            )
+                "pooltime could not read the session's checkout (the agent's log says why)",
+            );
         }
     };
     let mut s = MoveSurvey::default();
-    if let Some(why) = git::refuse_reason(&top) {
-        s.findings
-            .push(CheckFinding::block(CheckKind::Checkout, why));
+    match git::refuse(&top) {
+        Ok(Some(why)) => s
+            .findings
+            .push(CheckFinding::block(CheckKind::Checkout, why)),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "move check: checking the checkout");
+            s.findings.push(CheckFinding::block(
+                CheckKind::Checkout,
+                "pooltime could not check the session's checkout (the agent's log says why)",
+            ));
+        }
     }
-    (s.branch, s.remote_url, s.github) = git::identity(&top);
+    let (branch, _, github) = git::identity(&top);
+    (s.branch, s.github) = (branch, github);
     s.worktree = worktree_name(&top);
     let Some(transcript) = conversation::find(p.cfg, &cmd.session_id) else {
         s.findings.push(CheckFinding::block(
@@ -148,7 +192,7 @@ fn estimate(
     transcript: &Path,
 ) -> MoveEstimate {
     let conv = conversation::files(p.cfg, &cmd.session_id);
-    let conv_bytes: u64 = conv.iter().map(|(f, _)| size(f)).sum();
+    let conversation_bytes: u64 = conv.iter().map(|(f, _)| size(f)).sum();
     let canon_top = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
     let written = conversation::written_paths(transcript, &canon_top);
     let limits = if cmd.rsync {
@@ -159,23 +203,36 @@ fn estimate(
     let sel = ignored::select_with(top, &written, limits);
     let ignored_bytes: u64 = sel.files.iter().map(|r| size(&top.join(r))).sum();
     let changed = git::changed_bytes(top);
+    let files_bytes = ignored_bytes + changed;
     let deps_bytes = if cmd.deps {
         let caps = if cmd.rsync {
             deps::Caps::RSYNC
         } else {
             deps::Caps::PACK
         };
-        source::deps_of(p.cfg, &cmd.session_id, p.home, top, cwd, p.profiles, caps)
-            .map(|f| f.entries.iter().map(|(a, _)| size(a)).sum())
-            .unwrap_or(0)
+        match source::deps_of(p.cfg, &cmd.session_id, p.home, top, cwd, p.profiles, caps) {
+            Ok(mut f) => {
+                // Only what would go: the pack leaves the biggest folders out until they fit,
+                // and rsync stops at its limit.
+                if !cmd.rsync {
+                    source::fit_pack(&mut f, p.cfg, &cmd.session_id);
+                }
+                let all: u64 = f.entries.iter().map(|(a, _)| size(a)).sum();
+                if cmd.rsync {
+                    all.min(ship::RSYNC_MAX.saturating_sub(files_bytes + conversation_bytes))
+                } else {
+                    all
+                }
+            }
+            Err(_) => 0,
+        }
     } else {
         0
     };
     MoveEstimate {
-        files_bytes: conv_bytes + ignored_bytes + changed,
-        pack_bytes: deps::compressed_size(conv.iter().map(|(f, _)| f.as_path()))
-            + ignored_bytes
-            + changed,
+        files_bytes,
+        conversation_bytes,
+        pack_bytes: deps::compressed_size(conv.iter().map(|(f, _)| f.as_path())) + files_bytes,
         deps_bytes,
         repo_bytes: git::objects_bytes(top),
     }
@@ -201,14 +258,32 @@ fn plain_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// What a version probe found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// Its output.
+    Found(String),
+    /// The tool is not there, or failed.
+    Missing,
+    /// It did not answer in time (killed).
+    TimedOut,
+}
+
 /// `MoveCheck`: what this machine (the target) finds of a session coming from `cmd.from`.
 pub async fn check(ctx: &MoveCtx, cmd: CheckCmd) -> Vec<CheckFinding> {
     let mut out = Vec::new();
     match ctx.profile(cmd.profile.as_deref()) {
-        Ok(p) => out.extend(claude_finding(
-            &ctx.machine,
-            p.cli.version().await.as_deref(),
-        )),
+        Ok(p) => {
+            let probe = match p.cli.run_for(&["--version"], None, VERSION_TIMEOUT).await {
+                Ok(v) => Probe::Found(v),
+                Err(e) if format!("{e}").contains("timed out") => Probe::TimedOut,
+                Err(e) => {
+                    tracing::info!(error = %format!("{e:#}"), "move check: claude --version");
+                    Probe::Missing
+                }
+            };
+            out.extend(claude_finding(&ctx.machine, &probe));
+        }
         Err(_) => out.push(CheckFinding::block(
             CheckKind::Profile,
             format!(
@@ -221,64 +296,82 @@ pub async fn check(ctx: &MoveCtx, cmd: CheckCmd) -> Vec<CheckFinding> {
             ),
         )),
     }
+    let git_version = git_version().await;
     let repos = (ctx.repos)();
-    let (machine, clone_root, state_dir) = (
+    let (machine, clone_root, state_dir, home) = (
         ctx.machine.clone(),
         ctx.clone_root.clone(),
         ctx.state_dir.clone(),
+        ctx.home.clone(),
     );
-    let here = tokio::task::spawn_blocking(move || {
+    let run = tokio::task::spawn_blocking(move || {
         let h = Here {
             machine: &machine,
             repos: &repos,
             clone_root: &clone_root,
             state_dir: &state_dir,
-            git_version: git_version(),
+            home: &home,
+            git_version,
             free: &|p| crate::fleet::agent::resources::disk_usage(p).map(|(free, _)| free),
+            volume: &device,
         };
         check_here(&h, &cmd)
-    })
-    .await;
-    match here {
-        Ok(f) => out.extend(f),
-        Err(e) => out.push(CheckFinding::block(
-            CheckKind::Agent,
-            format!("the check stopped on {}: {e}", ctx.machine),
-        )),
+    });
+    match tokio::time::timeout(STEP_TIMEOUT, run).await {
+        Ok(Ok(f)) => out.extend(f),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "move check: the check stopped");
+            out.push(CheckFinding::note(
+                CheckKind::Agent,
+                format!("not checked: the check stopped on {}", ctx.machine),
+            ));
+        }
+        Err(_) => out.push(too_long("looking at the repo and disk", &ctx.machine)),
     }
     out
 }
 
 /// Claude Code's version here against the range moving is tested on.
-pub fn claude_finding(machine: &str, version: Option<&str>) -> Option<CheckFinding> {
+pub fn claude_finding(machine: &str, probe: &Probe) -> Option<CheckFinding> {
     let (a, b, c) = TESTED_FROM;
     let (x, y, _) = TESTED_BELOW;
-    match version.and_then(parse_version) {
+    let version = match probe {
+        Probe::TimedOut => return Some(too_long("claude --version", machine)),
+        Probe::Missing => {
+            return Some(CheckFinding::block(
+                CheckKind::Claude,
+                format!(
+                    "Claude Code does not answer on {machine} (claude --version), so the \
+                     session can't be resumed there"
+                ),
+            ))
+        }
+        Probe::Found(v) => v.lines().next().unwrap_or("").trim(),
+    };
+    let shown = version.strip_suffix(" (Claude Code)").unwrap_or(version);
+    match parse_version(version) {
         Some(v) if v >= TESTED_FROM && v < TESTED_BELOW => None,
-        Some(_) => Some(CheckFinding::block(
+        _ => Some(CheckFinding::block(
             CheckKind::Claude,
             format!(
                 "moving is tested with Claude Code {a}.{b}.{c} up to (not including) {x}.{y}; \
-                 {machine} has {}",
-                version.unwrap_or_default()
+                 {machine} has {shown}"
             ),
-        )),
-        None => Some(CheckFinding::block(
-            CheckKind::Claude,
-            format!("Claude Code does not answer on {machine} (claude --version), so the session can't be resumed there"),
         )),
     }
 }
 
-/// `git --version`'s first line, when git runs.
-fn git_version() -> Option<String> {
-    let out = crate::fleet::git::command()
-        .arg("--version")
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+/// `git --version`'s first line, killed after [`VERSION_TIMEOUT`].
+async fn git_version() -> Probe {
+    let mut cmd = tokio::process::Command::from(crate::fleet::git::command());
+    cmd.arg("--version").kill_on_drop(true);
+    match tokio::time::timeout(VERSION_TIMEOUT, cmd.output()).await {
+        Err(_) => Probe::TimedOut,
+        Ok(Ok(out)) if out.status.success() => {
+            Probe::Found(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        }
+        Ok(_) => Probe::Missing,
+    }
 }
 
 /// What the target checks without async calls.
@@ -290,16 +383,26 @@ pub struct Here<'a> {
     pub clone_root: &'a Path,
     /// The agent's folder (a session's home records).
     pub state_dir: &'a Path,
-    /// `git --version`'s output; `None`: git doesn't run here.
-    pub git_version: Option<String>,
+    /// The home folder: the conversation and the home folders the session uses go under it.
+    pub home: &'a Path,
+    /// `git --version`.
+    pub git_version: Probe,
     /// Free bytes of the volume holding a folder.
     pub free: &'a dyn Fn(&Path) -> Option<u64>,
+    /// The volume (device) holding a folder.
+    pub volume: &'a dyn Fn(&Path) -> Option<u64>,
+}
+
+/// The device of the volume holding `p`.
+fn device(p: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| m.dev())
 }
 
 /// [`check`]'s findings but the profile and Claude Code (a blocking call).
 pub fn check_here(h: &Here<'_>, cmd: &CheckCmd) -> Vec<CheckFinding> {
     let mut out = Vec::new();
-    out.extend(git_finding(h.machine, h.git_version.as_deref()));
+    out.extend(git_finding(h.machine, &h.git_version));
     let survey = cmd.survey.clone().unwrap_or_default();
     let repo = cmd
         .repo
@@ -317,7 +420,7 @@ pub fn check_here(h: &Here<'_>, cmd: &CheckCmd) -> Vec<CheckFinding> {
         .as_deref()
         .map(|r| format!(" {r}"))
         .unwrap_or_default();
-    // Where the session's files would be written.
+    // Where the checkout's files would be written.
     let place = match (&repo, project) {
         (Some(r), _) => {
             out.push(destination(h, cmd, &survey, r));
@@ -358,25 +461,47 @@ pub fn check_here(h: &Here<'_>, cmd: &CheckCmd) -> Vec<CheckFinding> {
     };
     if let Some(e) = &survey.estimate {
         let clone_bytes = if repo.is_none() { e.repo_bytes } else { 0 };
-        let need = e.files_bytes + e.deps_bytes + clone_bytes;
-        out.extend(disk_finding(
-            h.machine,
-            existing(&place).and_then(|p| (h.free)(&p)),
-            need,
-        ));
+        let places = [
+            (place, e.files_bytes + clone_bytes),
+            (h.home.to_path_buf(), e.conversation_bytes + e.deps_bytes),
+        ];
+        out.extend(disk_findings(h, &places));
         out.extend(size_finding(e, cmd.rsync));
     }
     out
 }
 
+/// Free disk on each volume against what the move writes there (`places`: a folder and the
+/// bytes written under it; two folders on one volume count together).
+fn disk_findings(h: &Here<'_>, places: &[(PathBuf, u64)]) -> Vec<CheckFinding> {
+    // (volume, a folder on it, bytes)
+    let mut volumes: Vec<(Option<u64>, PathBuf, u64)> = Vec::new();
+    for (p, need) in places {
+        let Some(dir) = existing(p) else { continue };
+        let dev = (h.volume)(&dir);
+        match volumes.iter_mut().find(|v| dev.is_some() && v.0 == dev) {
+            Some(v) => v.2 += need,
+            None => volumes.push((dev, dir, *need)),
+        }
+    }
+    volumes
+        .iter()
+        .filter_map(|(_, dir, need)| disk_finding(h.machine, (h.free)(dir), *need))
+        .collect()
+}
+
 /// git here against what the move code needs.
-pub fn git_finding(machine: &str, version: Option<&str>) -> Option<CheckFinding> {
+pub fn git_finding(machine: &str, probe: &Probe) -> Option<CheckFinding> {
     let word = |(a, b, _): (u32, u32, u32)| format!("{a}.{b}");
-    let Some(v) = version else {
-        return Some(CheckFinding::block(
-            CheckKind::Git,
-            format!("git does not run on {machine}"),
-        ));
+    let v = match probe {
+        Probe::TimedOut => return Some(too_long("git --version", machine)),
+        Probe::Missing => {
+            return Some(CheckFinding::block(
+                CheckKind::Git,
+                format!("git does not run on {machine}"),
+            ))
+        }
+        Probe::Found(v) => v.as_str(),
     };
     let shown = v.trim().strip_prefix("git version ").unwrap_or(v.trim());
     match parse_version(v) {
@@ -399,34 +524,46 @@ pub fn git_finding(machine: &str, version: Option<&str>) -> Option<CheckFinding>
     }
 }
 
-/// Where the session would go in the repo `repo` here, and whether that folder can be made.
+/// Whether the repo's main checkout `repo` could take the session: on its branch `branch`,
+/// with nothing changed (the move makes sure of the rest, and falls back to a worktree).
+fn main_could_take(repo: &Path, branch: &str) -> bool {
+    let on = crate::fleet::git::git_out(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let clean = crate::fleet::git::git_out(repo, &["status", "--porcelain"]);
+    on.is_some_and(|b| b.trim() == branch) && clean.is_some_and(|s| s.trim().is_empty())
+}
+
+/// Where the session would go in the repo `repo` here; when that is surely a new worktree,
+/// that `.claude/worktrees` can be made there.
 fn destination(h: &Here<'_>, cmd: &CheckCmd, survey: &MoveSurvey, repo: &Path) -> CheckFinding {
     let root = repo.join(".claude").join("worktrees");
-    if !writable_place(&root) {
-        return CheckFinding::block(
-            CheckKind::Destination,
-            "the repo's .claude/worktrees folder can't be written here",
-        );
-    }
     let keep = survey.worktree.as_deref().filter(|n| plain_name(n));
     let name =
         target::pick_name(&root, &cmd.session_id, keep).unwrap_or_else(|_| "a new name".to_owned());
     let worktree = format!("a new worktree .claude/worktrees/{name}");
     let went_home = home::get(h.state_dir, &cmd.session_id, cmd.profile.as_deref())
         .is_some_and(|r| r.home.top.is_dir());
+    let main = survey
+        .branch
+        .as_deref()
+        .filter(|b| main_could_take(repo, b));
     let text = if went_home {
         format!("back to its old checkout here if that is as it left it, else {worktree}")
-    } else if let Some(b) = &survey.branch {
-        format!("the main checkout if it is on {b} and clean, else {worktree}")
+    } else if let Some(b) = main {
+        format!("the main checkout (on {b} and clean) if it can take it, else {worktree}")
+    } else if !writable_place(&root) {
+        return CheckFinding::block(
+            CheckKind::Destination,
+            "the repo's .claude/worktrees folder can't be written here",
+        );
     } else {
         worktree
     };
     CheckFinding::note(CheckKind::Destination, text)
 }
 
-/// Free disk against what the move writes (`need`), with [`DISK_MARGIN`].
+/// Free disk on a volume against what the move writes there (`need`), with [`DISK_MARGIN`].
 pub fn disk_finding(machine: &str, free: Option<u64>, need: u64) -> Option<CheckFinding> {
-    let want = need.saturating_mul(2).max(need.saturating_add(DISK_MARGIN));
+    let want = need.saturating_add(DISK_MARGIN);
     match free {
         None => Some(CheckFinding::note(
             CheckKind::Disk,
@@ -435,8 +572,8 @@ pub fn disk_finding(machine: &str, free: Option<u64>, need: u64) -> Option<Check
         Some(f) if f < want => Some(CheckFinding::block(
             CheckKind::Disk,
             format!(
-                "{machine} has {} free where the session would go; the move writes about {} \
-                 and needs {} free to go ahead",
+                "{machine} has {} free where the session's files would go; the move writes \
+                 about {} there and needs {} free to go ahead",
                 ship::size_word(f),
                 ship::size_word(need),
                 ship::size_word(want)
@@ -446,33 +583,32 @@ pub fn disk_finding(machine: &str, free: Option<u64>, need: u64) -> Option<Check
     }
 }
 
-/// The estimate against the pack's limit, and rsync's when the files would go with it.
+/// The estimate against the pack's limit (when the files go as a pack: no rsync, or over
+/// rsync's limit). The estimate is rough, so only one clearly over (twice the limit) blocks; one
+/// just over is a note.
 pub fn size_finding(e: &MoveEstimate, rsync: bool) -> Option<CheckFinding> {
-    let over_pack = e.pack_bytes > pack::PACK_MAX;
-    let over_rsync = e.files_bytes > ship::RSYNC_MAX;
-    let pack_limit = ship::size_word(pack::PACK_MAX);
-    if rsync && over_rsync && over_pack {
-        Some(CheckFinding::block(
-            CheckKind::Size,
-            format!(
-                "the move's files are about {}, over the {} a move copies with rsync and the \
-                 {pack_limit} of a pack",
-                ship::size_word(e.files_bytes),
-                ship::size_word(ship::RSYNC_MAX)
-            ),
-        ))
-    } else if !rsync && over_pack {
-        Some(CheckFinding::block(
-            CheckKind::Size,
-            format!(
-                "the move's pack would be about {}, over its {pack_limit} limit (rsync over ssh \
-                 isn't possible between these machines)",
-                ship::size_word(e.pack_bytes)
-            ),
-        ))
-    } else {
-        None
+    let as_pack = !rsync || e.files_bytes + e.conversation_bytes > ship::RSYNC_MAX;
+    if !as_pack || e.pack_bytes <= pack::PACK_MAX {
+        return None;
     }
+    let why = if rsync {
+        format!(
+            "over the {} a move copies with rsync, so it would go as a pack",
+            ship::size_word(ship::RSYNC_MAX)
+        )
+    } else {
+        "rsync over ssh isn't possible between these machines".to_owned()
+    };
+    let text = format!(
+        "the move's pack would be about {}, and its limit is {} ({why})",
+        ship::size_word(e.pack_bytes),
+        ship::size_word(pack::PACK_MAX)
+    );
+    Some(if e.pack_bytes > 2 * pack::PACK_MAX {
+        CheckFinding::block(CheckKind::Size, text)
+    } else {
+        CheckFinding::note(CheckKind::Size, text)
+    })
 }
 
 /// `p`, else its nearest folder above that exists.
@@ -500,6 +636,7 @@ mod tests {
 
     const SID: &str = "8e1b4946-9a00-4707-9744-fc42659b67c7";
     const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = crate::fleet::git::command()
@@ -540,8 +677,10 @@ mod tests {
             repos,
             clone_root: root,
             state_dir: root,
-            git_version: Some("git version 2.45.1".into()),
+            home: root,
+            git_version: Probe::Found("git version 2.45.1".into()),
             free,
+            volume: &device,
         }
     }
 
@@ -559,6 +698,10 @@ mod tests {
         f.iter().filter(|f| f.blocking).map(|f| f.kind).collect()
     }
 
+    fn dest(f: &[CheckFinding]) -> &CheckFinding {
+        f.iter().find(|f| f.kind == CheckKind::Destination).unwrap()
+    }
+
     #[test]
     fn a_repo_here_passes_and_says_where_the_session_goes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -567,34 +710,74 @@ mod tests {
         let repos = BTreeMap::from([("app".to_owned(), app.display().to_string())]);
         let free = |_: &Path| Some(100 * GIB);
         let h = here(&repos, tmp.path(), &free);
-        let survey = MoveSurvey {
+        let mut survey = MoveSurvey {
             branch: Some("feat".into()),
             worktree: Some("fix".into()),
             estimate: Some(MoveEstimate::default()),
             ..MoveSurvey::default()
         };
+        // The main checkout is on another branch: surely a new worktree, with the source's name.
         let f = check_here(&h, &cmd(Some(survey.clone())));
         assert!(blocking(&f).is_empty(), "{f:?}");
-        let dest = f.iter().find(|f| f.kind == CheckKind::Destination).unwrap();
-        assert_eq!(
-            dest.text,
-            "the main checkout if it is on feat and clean, else a new worktree \
-             .claude/worktrees/fix"
-        );
+        assert_eq!(dest(&f).text, "a new worktree .claude/worktrees/fix");
         // Its name taken here: the moved name.
         std::fs::create_dir_all(app.join(".claude/worktrees/fix")).unwrap();
-        let f = check_here(&h, &cmd(Some(survey)));
-        let dest = f.iter().find(|f| f.kind == CheckKind::Destination).unwrap();
+        let f = check_here(&h, &cmd(Some(survey.clone())));
         assert!(
-            dest.text.ends_with(".claude/worktrees/moved-8e1b4946"),
+            dest(&f).text.ends_with(".claude/worktrees/moved-8e1b4946"),
             "{}",
-            dest.text
+            dest(&f).text
+        );
+        // On the session's branch and clean: the main checkout may take it.
+        survey.branch = Some("main".into());
+        let f = check_here(&h, &cmd(Some(survey.clone())));
+        assert!(
+            dest(&f)
+                .text
+                .starts_with("the main checkout (on main and clean)"),
+            "{}",
+            dest(&f).text
+        );
+        // Changed: not the main checkout.
+        std::fs::write(app.join("a.txt"), "changed\n").unwrap();
+        let f = check_here(&h, &cmd(Some(survey)));
+        assert!(
+            dest(&f).text.starts_with("a new worktree"),
+            "{}",
+            dest(&f).text
         );
         // No path of this machine is named.
         let home = tmp.path().display().to_string();
         assert!(f.iter().all(|x| !x.text.contains(&home)), "{f:?}");
         // The check made nothing.
         assert!(!app.join(".claude/worktrees/moved-8e1b4946").exists());
+    }
+
+    #[test]
+    fn an_unwritable_worktrees_folder_blocks_only_a_new_worktree() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root writes anywhere
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        repo(&app);
+        std::fs::create_dir_all(app.join(".claude/worktrees")).unwrap();
+        let wt = app.join(".claude/worktrees");
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let repos = BTreeMap::from([("app".to_owned(), app.display().to_string())]);
+        let free = |_: &Path| Some(100 * GIB);
+        let h = here(&repos, tmp.path(), &free);
+        let survey = |b: &str| MoveSurvey {
+            branch: Some(b.into()),
+            ..MoveSurvey::default()
+        };
+        let f = check_here(&h, &cmd(Some(survey("feat"))));
+        let main = check_here(&h, &cmd(Some(survey("main"))));
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(blocking(&f), [CheckKind::Destination], "{f:?}");
+        // The main checkout can take it: not blocked.
+        assert!(blocking(&main).is_empty(), "{main:?}");
     }
 
     #[test]
@@ -605,6 +788,7 @@ mod tests {
         let clones = tmp.path().join("clones");
         let mut h = here(&repos, &clones, &free);
         h.state_dir = tmp.path();
+        h.home = tmp.path();
         let f = check_here(&h, &cmd(None));
         assert_eq!(blocking(&f), [CheckKind::Repo]);
         assert_eq!(
@@ -636,67 +820,101 @@ mod tests {
     }
 
     #[test]
-    fn free_disk_must_cover_the_move_with_a_margin() {
-        assert_eq!(disk_finding("mini-1", Some(10 * GIB), GIB), None);
-        // Under 1 GiB of margin.
-        let f = disk_finding("mini-1", Some(GIB + (GIB / 2)), GIB).unwrap();
+    fn free_disk_must_cover_the_move_and_a_fixed_margin() {
+        assert_eq!(disk_finding("mini-1", Some(2 * GIB), GIB), None);
+        let f = disk_finding("mini-1", Some(GIB + 256 * MIB), GIB).unwrap();
         assert!(f.blocking);
         assert_eq!(
             f.text,
-            "mini-1 has 1.5 GiB free where the session would go; the move writes about 1 GiB \
-             and needs 2 GiB free to go ahead"
+            "mini-1 has 1.2 GiB free where the session's files would go; the move writes about \
+             1 GiB there and needs 1.5 GiB free to go ahead"
         );
-        // Twice the move when that is more.
-        assert!(
-            disk_finding("mini-1", Some(15 * GIB), 8 * GIB)
-                .unwrap()
-                .blocking
+        assert_eq!(
+            disk_finding("mini-1", Some(8 * GIB + 512 * MIB), 8 * GIB),
+            None
         );
-        assert_eq!(disk_finding("mini-1", Some(16 * GIB), 8 * GIB), None);
         // Unknown: said, not blocking.
         assert!(!disk_finding("mini-1", None, GIB).unwrap().blocking);
 
-        // Through the check: the repo's volume and a clone's size.
+        // Through the check: the checkout's volume (with a clone) and the home's.
         let tmp = tempfile::tempdir().unwrap();
         let repos = BTreeMap::new();
-        let free = |_: &Path| Some(3 * GIB);
+        let free = |_: &Path| Some(2 * GIB);
         let h = here(&repos, tmp.path(), &free);
-        let survey = MoveSurvey {
+        let est = |files, conversation, deps| MoveSurvey {
             github: Some("acme/app".into()),
             estimate: Some(MoveEstimate {
-                files_bytes: GIB,
-                repo_bytes: GIB,
+                files_bytes: files,
+                conversation_bytes: conversation,
+                deps_bytes: deps,
+                repo_bytes: GIB / 2,
                 ..MoveEstimate::default()
             }),
             ..MoveSurvey::default()
         };
-        let f = check_here(&h, &cmd(Some(survey)));
+        // 1 GiB + a 0.5 GiB clone + the margin: fits 2 GiB.
+        assert!(blocking(&check_here(&h, &cmd(Some(est(GIB, 0, 0))))).is_empty());
+        // The home folders on the same volume count too.
+        let f = check_here(&h, &cmd(Some(est(GIB, 0, GIB))));
         assert_eq!(blocking(&f), [CheckKind::Disk], "{f:?}");
+        // On different volumes each is checked alone: the home's lacks room.
+        let home = tempfile::tempdir().unwrap();
+        let homes = home.path().to_path_buf();
+        let free2 = move |p: &Path| {
+            Some(if p.starts_with(&homes) {
+                GIB
+            } else {
+                100 * GIB
+            })
+        };
+        let homes = home.path().to_path_buf();
+        let vol = move |p: &Path| Some(u64::from(p.starts_with(&homes)));
+        let mut h2 = here(&repos, tmp.path(), &free2);
+        h2.home = home.path();
+        h2.volume = &vol;
+        let f = check_here(&h2, &cmd(Some(est(GIB, GIB, 0))));
+        assert_eq!(blocking(&f), [CheckKind::Disk], "{f:?}");
+        assert!(
+            f.iter()
+                .any(|x| x.text.starts_with("mini-1 has 1 GiB free")),
+            "{f:?}"
+        );
+        // The home's volume with room: passes, the checkout's having plenty.
+        let f = check_here(&h2, &cmd(Some(est(GIB, 0, 0))));
+        assert!(blocking(&f).is_empty(), "{f:?}");
     }
 
     #[test]
     fn git_must_be_new_enough() {
-        assert_eq!(git_finding("mini-1", Some("git version 2.45.1")), None);
-        let f = git_finding("mini-1", Some("git version 2.39.5 (Apple Git-154)")).unwrap();
+        let found = |v: &str| Probe::Found(v.into());
+        assert_eq!(git_finding("mini-1", &found("git version 2.45.1")), None);
+        let f = git_finding("mini-1", &found("git version 2.39.5 (Apple Git-154)")).unwrap();
         assert!(!f.blocking);
         assert!(
             f.text.starts_with("mini-1 has git 2.39.5 (Apple Git-154)"),
             "{}",
             f.text
         );
-        let f = git_finding("mini-1", Some("git version 2.25.1")).unwrap();
+        let f = git_finding("mini-1", &found("git version 2.25.1")).unwrap();
         assert!(f.blocking);
         assert_eq!(
             f.text,
             "mini-1 has git 2.25.1; moving needs git 2.31 or newer"
         );
-        assert!(git_finding("mini-1", None).unwrap().blocking);
+        assert!(git_finding("mini-1", &Probe::Missing).unwrap().blocking);
+        // Too slow to answer: said, never blocking.
+        let slow = git_finding("mini-1", &Probe::TimedOut).unwrap();
+        assert!(!slow.blocking);
+        assert_eq!(
+            slow.text,
+            "not checked: git --version took too long on mini-1"
+        );
         // Through the check.
         let tmp = tempfile::tempdir().unwrap();
         let repos = BTreeMap::new();
         let free = |_: &Path| None;
         let mut h = here(&repos, tmp.path(), &free);
-        h.git_version = None;
+        h.git_version = Probe::Missing;
         assert!(check_here(&h, &cmd(None))
             .iter()
             .any(|f| f.kind == CheckKind::Git && f.blocking));
@@ -705,40 +923,40 @@ mod tests {
     #[test]
     fn claude_code_must_be_in_the_tested_range() {
         let (a, b, c) = TESTED_FROM;
-        assert_eq!(
-            claude_finding("mini-1", Some(&format!("{a}.{b}.{c} (Claude Code)"))),
-            None
-        );
-        let f = claude_finding("mini-1", Some("1.0.0")).unwrap();
+        let ok = Probe::Found(format!("{a}.{b}.{c} (Claude Code)"));
+        assert_eq!(claude_finding("mini-1", &ok), None);
+        let f = claude_finding("mini-1", &Probe::Found("1.0.0 (Claude Code)".into())).unwrap();
         assert!(f.blocking);
         assert!(f.text.ends_with("mini-1 has 1.0.0"), "{}", f.text);
-        assert!(claude_finding("mini-1", None).unwrap().blocking);
+        assert!(claude_finding("mini-1", &Probe::Missing).unwrap().blocking);
+        assert!(!claude_finding("mini-1", &Probe::TimedOut).unwrap().blocking);
     }
 
     #[test]
-    fn size_limits_are_enforced_from_the_estimate() {
-        let small = MoveEstimate {
-            files_bytes: 10 << 20,
-            pack_bytes: 5 << 20,
+    fn only_a_pack_clearly_over_its_limit_blocks() {
+        let est = |files: u64, pack: u64| MoveEstimate {
+            files_bytes: files,
+            pack_bytes: pack,
             ..MoveEstimate::default()
         };
-        assert_eq!(size_finding(&small, false), None);
-        let big = MoveEstimate {
-            files_bytes: 300 << 20,
-            pack_bytes: 250 << 20,
-            ..MoveEstimate::default()
-        };
-        let f = size_finding(&big, false).unwrap();
-        assert!(f.blocking);
-        assert!(f.text.contains("over its 200.0 MiB limit"), "{}", f.text);
+        assert_eq!(size_finding(&est(10 * MIB, 5 * MIB), false), None);
+        // Just over (the estimate is rough): a note.
+        let f = size_finding(&est(300 * MIB, 250 * MIB), false).unwrap();
+        assert!(!f.blocking);
+        assert!(f.text.contains("its limit is 200.0 MiB"), "{}", f.text);
+        // Clearly over: blocks.
+        assert!(
+            size_finding(&est(500 * MIB, 450 * MIB), false)
+                .unwrap()
+                .blocking
+        );
         // With rsync it goes, up to rsync's limit.
-        assert_eq!(size_finding(&big, true), None);
-        let huge = MoveEstimate {
-            files_bytes: 11 << 30,
-            pack_bytes: 11 << 30,
-            ..MoveEstimate::default()
-        };
-        assert!(size_finding(&huge, true).unwrap().blocking);
+        assert_eq!(size_finding(&est(500 * MIB, 450 * MIB), true), None);
+        assert!(
+            size_finding(&est(11 << 30, 11 << 30), true)
+                .unwrap()
+                .blocking
+        );
     }
 
     #[test]
@@ -781,6 +999,9 @@ mod tests {
         // No transcript here: said, blocking.
         assert_eq!(blocking(&s.findings), [CheckKind::Session]);
         assert_eq!(s.estimate, None);
+        // The remote's URL is not sent (it may name a path of this machine).
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("remote_url").is_none(), "{v}");
 
         // A transcript: estimated (the new file counted), nothing blocking.
         let proj = cfg.join("projects").join("p");
@@ -790,6 +1011,7 @@ mod tests {
         assert!(blocking(&s.findings).is_empty(), "{:?}", s.findings);
         let e = s.estimate.unwrap();
         assert!(e.files_bytes >= 5, "{e:?}");
+        assert!(e.conversation_bytes >= 3, "{e:?}");
         assert!(e.repo_bytes > 0, "{e:?}");
 
         // Mid rebase: refused, as the start would.

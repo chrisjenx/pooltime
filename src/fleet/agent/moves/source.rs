@@ -461,7 +461,7 @@ async fn send_files(ctx: &MoveCtx, rec: &mut AgentMove, farm: &Path) -> Result<(
 
 /// Leave out the biggest home folders `found` carries until they fit the pack, with the
 /// session's conversation (in the profile at `cfg`), before the pack is made.
-fn fit_pack(found: &mut deps::Found, cfg: &Path, sid: &str) {
+pub(super) fn fit_pack(found: &mut deps::Found, cfg: &Path, sid: &str) {
     let conv = conversation::files(cfg, sid);
     let rest = deps::compressed_size(conv.iter().map(|(p, _)| p.as_path()));
     found.fit(pack::PACK_MAX.saturating_sub(rest + PACK_MARGIN));

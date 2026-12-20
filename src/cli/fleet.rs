@@ -581,6 +581,30 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
             return Ok(1);
         }
     };
+    // The check first (when the target can): the move has started only once it passed.
+    let checked = loop {
+        match client.get_move(&accepted.move_id).await {
+            Ok(r) if r.state == MoveStep::Checking => {}
+            Ok(r) => break Some(r),
+            Err(e) if refused(&e).is_some_and(|r| definite(r.status)) => {
+                println!("can't follow the move of {name}: {}", refusal(&e));
+                return Ok(1);
+            }
+            // Not reachable now: the loop below keeps asking.
+            Err(_) => break None,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    if let Some(rec) = checked.as_ref().filter(|r| r.check) {
+        let (text, _) = check_report(name.as_str(), rec);
+        // The report's last line is the dry run's verdict: a real move says its own.
+        let lines: Vec<&str> = text.lines().collect();
+        println!("{}", lines[..lines.len() - 1].join("\n"));
+        if rec.ended() {
+            println!("the move of {name} {}", step_words(rec.state));
+            return Ok(1);
+        }
+    }
     println!(
         "moving {name} from {} to {} (move {}); ctrl+c stops following, not the move",
         s.machine, accepted.to, accepted.move_id
@@ -633,7 +657,8 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
 /// the move could go ahead.
 fn check_report(name: &str, rec: &MoveRecord) -> (String, i32) {
     use crate::fleet::proto::MoveStep;
-    let ok = rec.state == MoveStep::Done;
+    let done = rec.state == MoveStep::Done;
+    let ok = done && rec.not_checked.is_empty();
     let mut lines = vec![format!(
         "checked moving {name} from {} to {}:",
         rec.from, rec.to
@@ -643,12 +668,17 @@ fn check_report(name: &str, rec: &MoveRecord) -> (String, i32) {
         lines.push(format!("  {mark}  {}", f.text));
     }
     // An error the findings don't say (a machine that didn't answer).
-    if !ok && rec.findings.iter().all(|f| !f.blocking) {
+    if !done && rec.findings.iter().all(|f| !f.blocking) {
         let why = rec.error.as_deref().unwrap_or("the check did not finish");
         lines.push(format!("  blocks  {why}"));
     }
     lines.push(if ok {
         format!("{name} can move to {}; nothing was moved", rec.to)
+    } else if done {
+        format!(
+            "{name} was not fully checked ({} did not answer); nothing was moved",
+            rec.not_checked.join(" and ")
+        )
     } else {
         format!("{name} can't move to {} now; nothing was moved", rec.to)
     });
@@ -827,6 +857,15 @@ mod tests {
         )];
         let (text, code) = check_report("fix", &rec);
         assert_eq!(code, 0);
+        // A machine that didn't answer: done, but never a pass.
+        let mut unchecked = rec.clone();
+        unchecked.not_checked = vec!["mini-1".into()];
+        let (t, c) = check_report("fix", &unchecked);
+        assert_eq!(c, 1);
+        assert!(
+            t.ends_with("fix was not fully checked (mini-1 did not answer); nothing was moved"),
+            "{t}"
+        );
         assert_eq!(
             text,
             "checked moving fix from laptop to mini-1:\n  ok      a new worktree \

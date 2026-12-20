@@ -21,8 +21,11 @@ use crate::fleet::proto::{
     PackRef, Skipped, UploadState,
 };
 
-/// How long the machines have to answer a move's check, from when the move was asked for.
+/// How long each machine has to answer its part of a move's check, from when it was first
+/// asked. One that doesn't is not checked: a real move goes on without its answer.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// A check's question not answered is asked again this often (within [`CHECK_TIMEOUT`]).
+pub const CHECK_RESEND: Duration = Duration::from_secs(20);
 
 /// How long the target has to report `prepared` after the pack is uploaded.
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -147,6 +150,17 @@ pub struct MoveRecord {
     /// What the check found, the source's first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<CheckFinding>,
+    /// When the target was first asked its part of the check (its deadline counts from here).
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub check_asked_at: Option<SystemTime>,
+    /// The machines whose part of the check is missing (no answer in time, or they could not
+    /// check): the move went on without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_checked: Vec<String>,
     /// The session's name, passed on resume.
     #[serde(default)]
     pub name: String,
@@ -270,6 +284,8 @@ impl MoveRecord {
             survey: None,
             checked: false,
             findings: Vec::new(),
+            check_asked_at: None,
+            not_checked: Vec::new(),
             name,
             model: None,
             repo,
@@ -335,7 +351,10 @@ impl MoveRecord {
 
     /// Checking, and the source's answer is still to come.
     fn awaits_survey(&self) -> bool {
-        self.state == MoveStep::Checking && self.survey_source && self.survey.is_none()
+        self.state == MoveStep::Checking
+            && self.survey_source
+            && self.survey.is_none()
+            && !self.not_checked.contains(&self.from)
     }
 
     fn survey_command(&self) -> Command {
@@ -543,8 +562,8 @@ fn begin_abort(
     }
 }
 
-/// The source's answer to the check: a blocking finding (or no answer) ends the move, else the
-/// target is asked.
+/// The source's answer to the check: a blocking finding ends the move, else the target is
+/// asked. No answer (an error) leaves the source's side not checked.
 fn surveyed(
     r: &mut MoveRecord,
     res: Result<MoveSurvey, String>,
@@ -562,19 +581,41 @@ fn surveyed(
                 end_check(r, None, out);
                 return;
             }
-            r.detail = Some(format!("checking on {}", r.to));
-            let cmd = r.check_command();
-            send(r, MoveSide::Target, cmd, now, out);
+            ask_target(r, now, out);
         }
         Err(e) => {
-            let error = format!("machine {} could not check the move: {e}", r.from);
-            end_check(r, Some(error), out);
+            not_checked(r, MoveSide::Source, &e);
+            ask_target(r, now, out);
         }
     }
 }
 
-/// The target's answer to the check: a blocking finding (or no answer) ends the move, a dry
-/// run ends passed, else the source is told to start.
+/// Ask the target its part of the check.
+fn ask_target(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
+    r.detail = Some(format!("checking on {}", r.to));
+    r.check_asked_at = Some(now);
+    let cmd = r.check_command();
+    send(r, MoveSide::Target, cmd, now, out);
+}
+
+/// `side`'s part of the check is missing (`why`): noted on the record, never blocking.
+fn not_checked(r: &mut MoveRecord, side: MoveSide, why: &str) {
+    let m = if side == MoveSide::Source {
+        r.from.clone()
+    } else {
+        r.to.clone()
+    };
+    r.findings.push(CheckFinding::note(
+        crate::fleet::proto::CheckKind::Agent,
+        format!("not checked on {m} ({why})"),
+    ));
+    if !r.not_checked.contains(&m) {
+        r.not_checked.push(m);
+    }
+}
+
+/// The target's answer to the check: a blocking finding ends the move, a dry run ends, else the
+/// source is told to start. No answer (an error) leaves the target's side not checked.
 fn checked(
     r: &mut MoveRecord,
     res: Result<Vec<CheckFinding>, String>,
@@ -586,27 +627,27 @@ fn checked(
     }
     r.checked = true;
     match res {
-        Ok(found) => {
-            r.findings.extend(found);
-            if r.check_only || r.findings.iter().any(|f| f.blocking) {
-                end_check(r, None, out);
-                return;
-            }
-            r.state = MoveStep::Requested;
-            r.detail = None;
-            let cmd = r.start_command();
-            send(r, MoveSide::Source, cmd, now, out);
-        }
-        Err(e) => {
-            let error = format!("machine {} could not check the move: {e}", r.to);
-            end_check(r, Some(error), out);
-        }
+        Ok(found) => r.findings.extend(found),
+        Err(e) => not_checked(r, MoveSide::Target, &e),
     }
+    after_check(r, now, out);
+}
+
+/// Both parts in (or given up): end at a blocking finding or for a dry run, else start.
+fn after_check(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
+    if r.check_only || r.findings.iter().any(|f| f.blocking) {
+        end_check(r, None, out);
+        return;
+    }
+    r.state = MoveStep::Requested;
+    r.detail = None;
+    let cmd = r.start_command();
+    send(r, MoveSide::Source, cmd, now, out);
 }
 
 /// End a move at its check, nothing having been said to the session or done anywhere: failed
-/// with `error` or the blocking findings, else (a dry run) done. A real move's failure is
-/// pushed.
+/// with `error` or the blocking findings, else (a dry run) done, saying which machines were
+/// not checked. A real move's failure is pushed.
 fn end_check(r: &mut MoveRecord, error: Option<String>, out: &mut Vec<MoveAction>) {
     (r.source_done, r.target_done) = (true, true);
     r.detail = None;
@@ -624,7 +665,14 @@ fn end_check(r: &mut MoveRecord, error: Option<String>, out: &mut Vec<MoveAction
         }
         None => {
             r.state = MoveStep::Done;
-            r.detail = Some("the check passed".into());
+            r.detail = Some(if r.not_checked.is_empty() {
+                "the check passed".into()
+            } else {
+                format!(
+                    "not checked ({} did not answer)",
+                    r.not_checked.join(" and ")
+                )
+            });
         }
     }
 }
@@ -635,6 +683,11 @@ fn from_source(
     (now, resend): (SystemTime, Duration),
     out: &mut Vec<MoveAction>,
 ) {
+    // Nothing was asked of the source but the check (answered as a command): a stray report
+    // can't begin an abort.
+    if r.state == MoveStep::Checking {
+        return;
+    }
     if r.committed() {
         match p.step {
             MoveStep::Done => {
@@ -756,6 +809,9 @@ fn from_target(
     r.target_started |= p.started_job;
     // Heard from: a target still downloading or cloning holds the prepare deadline off.
     r.target_seen_at = Some(now);
+    if r.state == MoveStep::Checking {
+        return;
+    }
     if r.committed() {
         match p.step {
             MoveStep::Resuming if r.state == MoveStep::Committed => {
@@ -866,17 +922,31 @@ fn tick(r: &mut MoveRecord, (now, resend): (SystemTime, Duration), out: &mut Vec
         return;
     }
     if r.state == MoveStep::Checking {
-        let (side, sent) = match r.first_command().0 {
-            MoveSide::Source => (r.from.clone(), r.source_sent_at),
-            _ => (r.to.clone(), r.target_sent_at),
+        // Each side has its own deadline, from when it was first asked.
+        let source = r.awaits_survey();
+        let (machine, asked, sent) = if source {
+            (r.from.clone(), r.created_at, r.source_sent_at)
+        } else {
+            (
+                r.to.clone(),
+                r.check_asked_at.unwrap_or(r.created_at),
+                r.target_sent_at,
+            )
         };
-        if since(r.created_at, now) > CHECK_TIMEOUT {
-            let error = format!(
-                "machine {side} did not answer the move's check within {} s",
+        if since(asked, now) > CHECK_TIMEOUT {
+            let why = format!(
+                "{machine} did not answer within {} s",
                 CHECK_TIMEOUT.as_secs()
             );
-            end_check(r, Some(error), out);
-        } else if due(sent, now, resend) {
+            if source {
+                not_checked(r, MoveSide::Source, &why);
+                ask_target(r, now, out);
+            } else {
+                r.checked = true;
+                not_checked(r, MoveSide::Target, &why);
+                after_check(r, now, out);
+            }
+        } else if due(sent, now, resend.min(CHECK_RESEND)) {
             let (to, cmd) = r.first_command();
             send(r, to, cmd, now, out);
         }
@@ -1168,17 +1238,18 @@ impl FleetState {
         Ok(())
     }
 
-    /// Wait for move `id` (a dry run's check) to end, at most until its check's deadline, when
-    /// it is ended as timed out. `None` for an unknown move.
+    /// Wait for move `id`'s check to be over (each side answered, or its deadline passed):
+    /// ticked meanwhile, so a deadline counts to the second. `None` for an unknown move.
     pub(super) async fn wait_check(self: &Arc<Self>, id: &str) -> Option<MoveRecord> {
-        let deadline = Instant::now() + CHECK_TIMEOUT + Duration::from_secs(1);
+        let mut last_tick = Instant::now();
         loop {
             let rec = self.moves().get(id).cloned()?;
-            if rec.ended() {
+            if rec.state != MoveStep::Checking {
                 return Some(rec);
             }
-            if Instant::now() >= deadline {
-                return self.move_event(id, MoveEvent::Tick);
+            if last_tick.elapsed() >= Duration::from_secs(1) {
+                last_tick = Instant::now();
+                self.move_event(id, MoveEvent::Tick);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -2275,45 +2346,91 @@ mod tests {
         assert_eq!(same.state, MoveStep::Failed);
         assert!(a.is_empty());
 
-        // A machine that can't answer the check fails it too, saying why.
+        // A machine that can't answer the check (an error) is not checked: a real move goes
+        // on, with a note; only findings block.
         let (r, a) = advance(
             &checking(false),
             MoveEvent::Checked(Err("no such profile".into())),
             t0(),
         );
-        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(r.state, MoveStep::Requested);
+        assert_eq!(sends(&a), [s("laptop", "start")]);
+        assert_eq!(r.not_checked, ["mini-1"]);
         assert_eq!(
-            r.error.as_deref(),
-            Some("machine mini-1 could not check the move: no such profile")
+            r.findings[0].text,
+            "not checked on mini-1 (no such profile)"
+        );
+        assert!(!r.findings[0].blocking);
+    }
+
+    #[test]
+    fn each_side_has_its_own_deadline_and_no_answer_is_not_checked() {
+        let r = checking(true);
+        // Asked again while it waits (every 20 s at most), not given up before its time.
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + CHECK_RESEND);
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("laptop", "other")]);
+        // The source silent past its minute: not checked, and the target is asked (its own
+        // minute starts now).
+        let late = t0() + CHECK_TIMEOUT + MIN / 6;
+        let (r, a) = advance(&r, MoveEvent::Tick, late);
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("mini-1", "other")]);
+        assert_eq!(r.not_checked, ["laptop"]);
+        assert_eq!(r.check_asked_at, Some(late));
+        // Its late answer changes nothing.
+        let (same, _) = advance(&r, MoveEvent::Surveyed(Ok(survey(vec![block("x")]))), late);
+        assert_eq!(same, r);
+        // Within the target's minute it goes on waiting.
+        let (r, a) = advance(&r, MoveEvent::Tick, late + CHECK_TIMEOUT / 2);
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("mini-1", "other")]);
+        // The target silent too: a real move starts anyway, noted.
+        let (r, a) = advance(&r, MoveEvent::Tick, late + CHECK_TIMEOUT + MIN / 6);
+        assert_eq!(r.state, MoveStep::Requested);
+        assert_eq!(sends(&a), [s("laptop", "start")]);
+        assert_eq!(r.not_checked, ["laptop", "mini-1"]);
+        assert!(r.findings.iter().all(|f| !f.blocking));
+        assert!(
+            r.findings[1]
+                .text
+                .starts_with("not checked on mini-1 (mini-1 did not answer"),
+            "{:?}",
+            r.findings
+        );
+        // Its late answer is ignored.
+        let (same, a) = advance(
+            &r,
+            MoveEvent::Checked(Ok(vec![block("late")])),
+            t0() + 5 * MIN,
+        );
+        assert_eq!(same.state, MoveStep::Requested);
+        assert!(a.is_empty());
+
+        // A dry run says it wasn't checked.
+        let mut dry = checking(false);
+        dry.check_only = true;
+        let (dry, a) = advance(&dry, MoveEvent::Tick, t0() + 2 * MIN);
+        assert_eq!(dry.state, MoveStep::Done);
+        assert_eq!(
+            dry.detail.as_deref(),
+            Some("not checked (mini-1 did not answer)")
         );
         assert!(sends(&a).is_empty());
     }
 
     #[test]
-    fn a_check_unanswered_in_time_fails() {
+    fn a_stray_report_while_checking_begins_no_abort() {
         let r = checking(true);
-        // Sent again while it waits (every `resend`), not failed before its time.
-        let (r, a) = advance_every(&r, MoveEvent::Tick, t0() + MIN / 2, MIN / 4);
-        assert_eq!(r.state, MoveStep::Checking);
-        assert_eq!(sends(&a), [s("laptop", "other")]);
-        let (r, a) = advance(&r, MoveEvent::Tick, t0() + CHECK_TIMEOUT + MIN / 6);
-        assert_eq!(r.state, MoveStep::Failed);
-        assert_eq!(
-            r.error.as_deref(),
-            Some("machine laptop did not answer the move's check within 60 s")
-        );
-        assert!(sends(&a).is_empty());
-        // The target's part unanswered names the target.
-        let (r, _) = advance(
-            &checking(true),
-            MoveEvent::Surveyed(Ok(survey(vec![]))),
-            t0(),
-        );
-        let (r, _) = advance(&r, MoveEvent::Tick, t0() + 2 * MIN);
-        assert!(r
-            .error
-            .unwrap()
-            .starts_with("machine mini-1 did not answer"));
+        for ev in [
+            src(MoveStep::Failed),
+            src(MoveStep::Aborted),
+            tgt(MoveStep::Failed),
+        ] {
+            let (same, a) = advance(&r, ev, t0());
+            assert_eq!(same.state, MoveStep::Checking);
+            assert!(a.is_empty(), "{a:?}");
+        }
     }
 
     #[test]

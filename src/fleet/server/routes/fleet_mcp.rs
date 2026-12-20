@@ -172,7 +172,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_move",
-            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes, its schedules, the folders in home it uses, its project memory and (from Bitwarden's Deploy collection) its secrets go with it, and it carries on there as the same session, told it moved. It starts when the current turn ends, so after calling it finish your reply briefly and stop. Answers the move's id and the machine, or why it can't move there.",
+            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes, its schedules, the folders in home it uses, its project memory and (from Bitwarden's Deploy collection) its secrets go with it, and it carries on there as the same session, told it moved. The machines check the move first (up to two minutes): when the check finds it can't go ahead, it answers why as an error and nothing changes. Otherwise it answers the move's id and the machine, and the move starts when the current turn ends, so finish your reply briefly and stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -219,27 +219,59 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
             Err(e) => tool_error(format!("can't check moving {shown}: {}", e.1)),
         };
     }
-    match super::moves::start_move(state, &row.info.session_id, to, false, false) {
-        Ok((id, to)) => text(
-            format!(
-                "Moving {shown} from {} to {to} (move {id}). It winds down when this turn ends: \
-                 finish your reply briefly and stop. It carries on on {to} with this \
-                 conversation, its uncommitted work and its schedules, and is told it moved. \
-                 The owner can follow or abort it with `pooltime fleet move --abort {id}`.",
-                row.machine
-            ),
-            false,
+    let (id, to) = match super::moves::start_move(state, &row.info.session_id, to, false, false) {
+        Ok(started) => started,
+        Err(e) => return tool_error(format!("can't move {shown}: {}", e.1)),
+    };
+    // The check first: a session moving itself must hear when it can't, before it stops.
+    let Some(rec) = state.wait_check(&id).await else {
+        return tool_error(format!("the move of {shown} is gone"));
+    };
+    if rec.ended() {
+        return tool_error(format!(
+            "can't move {shown} from {} to {to}: {}",
+            row.machine,
+            rec.error
+                .as_deref()
+                .unwrap_or("the move ended at its check")
+        ));
+    }
+    text(
+        format!(
+            "Moving {shown} from {} to {to} (move {id}).{} It winds down when this turn ends: \
+             finish your reply briefly and stop. It carries on on {to} with this \
+             conversation, its uncommitted work and its schedules, and is told it moved. \
+             The owner can follow or abort it with `pooltime fleet move --abort {id}`.",
+            row.machine,
+            notes(&rec)
         ),
-        Err(e) => tool_error(format!("can't move {shown}: {}", e.1)),
+        false,
+    )
+}
+
+/// The check's notes on a move that goes ahead, as one sentence (or nothing).
+fn notes(rec: &crate::fleet::server::moves::MoveRecord) -> String {
+    let found = crate::fleet::server::moves::finding_texts(&rec.findings, false);
+    if found.is_empty() {
+        String::new()
+    } else {
+        format!(" The check noted: {}.", found.join("; "))
     }
 }
 
 /// What a dry run's check of moving `shown` found, as `fleet_move` says it.
 fn check_text(shown: &str, rec: &crate::fleet::server::moves::MoveRecord) -> String {
-    let mut t = if rec.state == crate::fleet::proto::MoveStep::Done {
-        format!("{shown} can move from {} to {}.", rec.from, rec.to)
-    } else {
+    let mut t = if rec.state != crate::fleet::proto::MoveStep::Done {
         format!("{shown} can't move from {} to {} now.", rec.from, rec.to)
+    } else if !rec.not_checked.is_empty() {
+        format!(
+            "Moving {shown} from {} to {} was not fully checked ({} did not answer).",
+            rec.from,
+            rec.to,
+            rec.not_checked.join(" and ")
+        )
+    } else {
+        format!("{shown} can move from {} to {}.", rec.from, rec.to)
     };
     for f in &rec.findings {
         t.push_str(if f.blocking {
@@ -1501,6 +1533,101 @@ mod tests {
         assert!(
             result_text(&r).contains("checking a move needs a newer pooltime on mini-2"),
             "{r}"
+        );
+    }
+
+    /// Answer every command queued for `machine` with `answer`, until the test ends.
+    fn answer_commands(
+        state: &Arc<FleetState>,
+        machine: &str,
+        answer: impl Fn(&crate::fleet::proto::Command) -> crate::fleet::proto::CommandResult
+            + Send
+            + 'static,
+    ) {
+        let (st, m) = (state.clone(), machine.to_owned());
+        tokio::spawn(async move {
+            loop {
+                let cmds = st.registry().take_commands(&m);
+                for q in cmds {
+                    let r = answer(&q.command);
+                    st.registry().complete(&m, &q.id, r, Instant::now());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_move_from_inside_hears_of_a_blocking_check_before_it_winds_down() {
+        use crate::fleet::proto::{CheckFinding, CheckKind, Command, CommandResult, MoveSurvey};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let version = format!("{a}.{b}.{c}");
+        let caps = [
+            STARTS,
+            &[
+                capability::STOP,
+                capability::REMOVE,
+                capability::MOVE,
+                capability::MOVE_CHECK,
+            ],
+        ]
+        .concat();
+        let mut m1 = machine(&caps, true);
+        let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
+        s.cwd = "/Users/me/git/app".into();
+        m1.sessions = vec![s];
+        m1.cc_version = Some(version.clone());
+        let mut m2 = machine(&caps, true);
+        m2.cc_version = Some(version);
+        {
+            let mut reg = state.registry();
+            reg.report("mini-1", m1, Instant::now());
+            reg.report("mini-2", m2, Instant::now());
+        }
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = started.clone();
+        answer_commands(&state, "mini-1", move |c| match c {
+            Command::MoveSurvey { .. } => CommandResult {
+                ok: true,
+                move_survey: Some(MoveSurvey::default()),
+                ..Default::default()
+            },
+            _ => {
+                st.store(true, std::sync::atomic::Ordering::SeqCst);
+                CommandResult {
+                    ok: true,
+                    ..Default::default()
+                }
+            }
+        });
+        answer_commands(&state, "mini-2", |_| CommandResult {
+            ok: true,
+            move_check: Some(vec![CheckFinding::block(
+                CheckKind::Disk,
+                "mini-2 has 1.0 GiB free",
+            )]),
+            ..Default::default()
+        });
+        let r = move_call(
+            &state,
+            &laptop,
+            json!({"to": "mini-2", "session": "s-1111"}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        let t = result_text(&r);
+        assert!(
+            t.contains("can't move \"watch slack\" from mini-1 to mini-2"),
+            "{t}"
+        );
+        assert!(t.contains("mini-2 has 1.0 GiB free"), "{t}");
+        assert!(!t.contains("winds down"), "{t}");
+        assert!(
+            !started.load(std::sync::atomic::Ordering::SeqCst),
+            "the source was never told to start"
         );
     }
 
