@@ -1,6 +1,6 @@
 [package]
 name = "pooltime-plugin-slack"
-version = "1.32.2"
+version = "1.33.0"
 edition = "2021"
 license = "MIT"
 publish = false
