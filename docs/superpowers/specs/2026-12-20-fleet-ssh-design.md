@@ -82,14 +82,23 @@ channel or connection goes, and before the agent re-executes itself for an updat
   most 10 channels, counted from open until the channel's relay ends (running ones included).
 - **Stdin never blocks teardown:** input waits in a small queue for the child; while the child doesn't take it,
   the channel isn't read (backpressure), but the child's exit and the transport's end still are. The agent's
-  websocket pipe keeps reading the websocket while the SSH side is slow (a queue of at most 8 MiB, more than an
-  SSH window), so a close is always seen and the child is hung up.
+  websocket pipe keeps reading the websocket while the SSH side is slow (see Backpressure for the queue's size), so
+  a close is seen and the child is hung up. When the connection ends for any reason (closed, transport gone, idle)
+  the session is dropped with it and every channel's child is hung up.
 - **Idle timeout:** `[shell] idle_minutes` (default 60; 0 = none). Idle means no channel data either way; SSH
   keepalives don't count, so a forgotten interactive shell is closed, and a long silent `sleep` is too.
-- **Backpressure:** SSH channel windows (2 MiB) bound what is in flight per channel; the agent's pipe between the
-  websocket and the SSH server awaits each write (no timeout on a slow consumer, unlike port tunnels'), the splice
-  holds one frame per direction, and frames are at most 1 MiB. An rsync of 1 GiB streams at the link's speed with
-  bounded memory.
+- **Backpressure:** russh 0.66 tops a channel's window (2 MiB) up when data reaches its session loop, not when
+  the channel's reader consumes it. The loop hands data to a channel through a buffer of 100 messages (at most
+  32 KiB each) and waits when that buffer is full, which stops the whole connection: a command that doesn't read
+  its input pauses every channel of its connection, output included, until it reads, exits or the connection
+  ends. What the client may still send then is bounded by the windows already open: 2 MiB per channel, 20 MiB for
+  the 10 channels a connection may have. The agent's queue between the websocket and the SSH server holds that
+  much plus a frame (21 MiB), so the websocket is still read and a close still seen; a client that ignores
+  windows can fill it, and then the idle timeout ends the connection. Memory per stalled connection is bounded by
+  the channel buffers, the 256 KiB pipe to the SSH server and that queue. On the asking side the queue is two
+  frames (OpenSSH reads all the time). Writes to the websocket are awaited (no timeout on a slow consumer, unlike
+  port tunnels'), the splice holds one frame per direction, and frames are at most 1 MiB. An rsync of 1 GiB
+  streams at the link's speed with bounded memory.
 
 ## Client
 

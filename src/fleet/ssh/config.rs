@@ -358,27 +358,27 @@ pub fn add_include(ssh_dir: &Path, home: &Path, config: &Path) -> anyhow::Result
     let mut backup = None;
     let line = include_line(config, home);
     let out = guarded_patch(&main, 0o600, 3, |current| {
-        let text = current.map(|c| String::from_utf8_lossy(c).into_owned());
-        if text
-            .as_deref()
-            .is_some_and(|t| has_include(t, config, ssh_dir, home))
+        // Read as text only to look for the line: what is written back keeps every byte, UTF-8
+        // or not (a comment in another encoding stays as it was).
+        if current.is_some_and(|c| has_include(&String::from_utf8_lossy(c), config, ssh_dir, home))
         {
             return Ok(Patch::Unchanged);
         }
         backup = None;
-        if let Some(t) = &text {
+        if let Some(c) = current {
             let mode = std::fs::metadata(&main)
                 .map(|m| m.permissions().mode() & 0o777)
                 .unwrap_or(0o600);
-            crate::fsutil::atomic_write(&b, t.as_bytes(), mode)
+            crate::fsutil::atomic_write(&b, c, mode)
                 .with_context(|| format!("writing {}", b.display()))?;
             backup = Some(b.clone());
         }
         let mut out = format!(
             "# Added by pooltime ssh setup: fleet machines through the fleet server.\n{line}\n\n"
-        );
-        out.push_str(text.as_deref().unwrap_or(""));
-        Ok(Patch::Write(out.into_bytes()))
+        )
+        .into_bytes();
+        out.extend_from_slice(current.unwrap_or_default());
+        Ok(Patch::Write(out))
     })
     .with_context(|| format!("writing {}", main.display()))?;
     match out {
@@ -603,6 +603,31 @@ mod tests {
             std::fs::read_to_string(ssh.join("config.pooltime-bak")).unwrap(),
             edited
         );
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let ssh = home.join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let main = ssh.join("config");
+        // A Latin-1 comment: lossy UTF-8 would turn the 0xe9 into U+FFFD.
+        let before = b"# caf\xe9\nHost mini-1\n    HostName 192.0.2.10\n".to_vec();
+        std::fs::write(&main, &before).unwrap();
+        let ours = home.join(".pooltime/ssh/config");
+        assert!(matches!(
+            add_include(&ssh, home, &ours).unwrap(),
+            Included::Added { .. }
+        ));
+        let after = std::fs::read(&main).unwrap();
+        assert!(after.ends_with(&before));
+        assert_eq!(
+            std::fs::read(ssh.join("config.pooltime-bak")).unwrap(),
+            before
+        );
+        assert_eq!(add_include(&ssh, home, &ours).unwrap(), Included::Already);
+        assert_eq!(std::fs::read(&main).unwrap(), after);
     }
 
     #[test]

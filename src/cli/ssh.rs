@@ -179,8 +179,31 @@ async fn setup(paths: &Paths, no_guard: bool) -> Result<i32> {
             );
         }
     }
+    if let Some(note) = allow_from_note(&paths.fleet_dir())? {
+        out.push_str(&note);
+        out.push('\n');
+    }
     print!("{out}");
     Ok(code)
+}
+
+/// On a machine that is also where the fleet is watched from (a joined view: the laptop), and
+/// takes shells from every fleet machine, a reminder that it can take fewer.
+fn allow_from_note(fleet: &Path) -> Result<Option<String>> {
+    use crate::fleet::agent::config::AgentConfig;
+    use crate::fleet::view::client::ViewConfig;
+    let agent = AgentConfig::path(fleet);
+    if !agent.exists() || !ViewConfig::path(fleet).exists() {
+        return Ok(None);
+    }
+    let shell = AgentConfig::load(fleet)?.shell;
+    Ok((shell.enabled && shell.allow_from.is_empty()).then(|| {
+        format!(
+            "  note: every fleet machine may open a shell on this one; to allow only some, set \
+             [shell] allow_from in {} (docs/fleet.md, SSH)",
+            agent.display()
+        )
+    }))
 }
 
 /// `pooltime ssh <machine> [-- command]`: OpenSSH with the generated config.
@@ -209,7 +232,7 @@ async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
             let Ok(text) = std::fs::read_to_string(&files.config) else {
                 return Err(e);
             };
-            if !config::host_names(&text).contains(&config::alias(machine)) {
+            if !last_listed(&text, machine) {
                 bail!(
                     "no machine {machine} in the last machine list, and the fleet server is out \
                      of reach ({e:#})"
@@ -222,6 +245,12 @@ async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
     Ok(exec_ssh(&files.config, &config::alias(machine), command))
 }
 
+/// Whether the generated config written last has a `Host` entry for `machine` (`host_names`
+/// lowercases, as OpenSSH matches host names regardless of case).
+fn last_listed(text: &str, machine: &str) -> bool {
+    config::host_names(text).contains(&config::alias(&machine.to_ascii_lowercase()))
+}
+
 /// Run `ssh -F <config> -- <host> [command]` in place of this process (`--`: nothing after it
 /// is read as an ssh option); its exit code when it can't be run.
 fn exec_ssh(config: &Path, host: &str, command: &[String]) -> i32 {
@@ -231,4 +260,46 @@ fn exec_ssh(config: &Path, host: &str, command: &[String]) -> i32 {
     let e = cmd.exec();
     eprintln!("pooltime ssh: running ssh: {e} (is OpenSSH installed?)");
     255
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_laptop_that_takes_shells_from_all_is_reminded_of_allow_from() {
+        use crate::fleet::agent::config::AgentConfig;
+        use crate::fleet::view::client::ViewConfig;
+        let d = tempfile::tempdir().unwrap();
+        let fleet = d.path();
+        let mut cfg = AgentConfig::new(
+            "https://fleet.example:7443".into(),
+            "tok".into(),
+            "laptop".into(),
+            fleet.join("ca.pem"),
+        );
+        cfg.save(fleet).unwrap();
+        // An agent only (a mini): nothing to say.
+        assert_eq!(allow_from_note(fleet).unwrap(), None);
+        std::fs::write(ViewConfig::path(fleet), "").unwrap();
+        let note = allow_from_note(fleet).unwrap().expect("a note");
+        assert!(note.contains("[shell] allow_from"), "{note}");
+        assert!(!note.contains('\n'), "one line: {note}");
+        cfg.shell.allow_from = vec!["mini".into()];
+        cfg.save(fleet).unwrap();
+        assert_eq!(allow_from_note(fleet).unwrap(), None);
+        cfg.shell.allow_from.clear();
+        cfg.shell.enabled = false;
+        cfg.save(fleet).unwrap();
+        assert_eq!(allow_from_note(fleet).unwrap(), None);
+    }
+
+    #[test]
+    fn the_last_machine_list_matches_names_in_any_case() {
+        let text = "# pooltime fleet machines: mini\nHost mini.pooltime\n  HostName mini\n";
+        assert!(last_listed(text, "mini"));
+        assert!(last_listed(text, "Mini"));
+        assert!(last_listed(text, "MINI"));
+        assert!(!last_listed(text, "studio"));
+    }
 }
