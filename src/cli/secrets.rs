@@ -42,7 +42,8 @@ pub enum SecretsCmd {
     Run(RunArgs),
     /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
     /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
-    /// lacks them after, or allows `pooltime secrets run` without auto mode's check.
+    /// still lacks them; with --check, also when one allows `pooltime secrets run` without auto
+    /// mode's check.
     Guard {
         /// A Claude Code profile folder, such as ~/.claude (repeatable).
         #[arg(long = "profile", value_name = "DIR")]
