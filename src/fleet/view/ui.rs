@@ -1580,7 +1580,31 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             } else {
                 scroll_offset(selected, lines.len(), a.list.height as usize)
             };
+            let total = lines.len();
             frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
+            if app.assistant.card_open() {
+                // A dim marker where the card goes on past the screen.
+                let height = a.list.height as usize;
+                let mark = |frame: &mut Frame, text: &str, y: u16| {
+                    let w = text.chars().count() as u16;
+                    if a.list.width > w + 1 {
+                        let at = Rect::new(a.list.right() - w - 1, y, w, 1);
+                        frame.render_widget(
+                            Paragraph::new(Line::styled(
+                                text.to_owned(),
+                                Style::new().fg(GREY).add_modifier(Modifier::DIM),
+                            )),
+                            at,
+                        );
+                    }
+                };
+                if offset > 0 && height > 0 {
+                    mark(frame, " ↑ more", a.list.y);
+                }
+                if offset + height < total && height > 1 {
+                    mark(frame, " ↓ more", a.list.bottom() - 1);
+                }
+            }
         }
         None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),
         Some(list) => {

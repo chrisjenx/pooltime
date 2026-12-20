@@ -3648,7 +3648,8 @@ mod assistant {
         );
         assert_eq!(
             (lines[1].who, lines[1].text.as_str()),
-            (Who::Session, "Moved. Re-arm it?")
+            (Who::Session, "Moved.\nRe-arm it?"),
+            "kept as written: the card shows the line it is about in full"
         );
         assert_eq!(lines[1].at, Some(1_797_671_640_000));
     }
@@ -4598,6 +4599,274 @@ mod assistant {
         assert!(a.input.is_empty());
         let st = a.status_now(Instant::now()).expect("said why");
         assert!(st.error && st.text.contains("image"), "{}", st.text);
+    }
+
+    // ---- the card with the session's own question (its peek) ----
+
+    pub(super) const FINDINGS: &str = "The review is back. The short version, then the \
+        decisions that are yours:\n\n**Where your model helps:** copying the whole worktree \
+        removes the 'what to carry' code (2 of the 9 live bugs gone).\n\n**Biggest gaps:**\n\
+        - no target check before the source stops\n- no check of the result\n- tests that fake \
+        the agent\n\nThe plan is 4 PRs, reliability first.";
+    pub(super) const PLAN_Q: &str = "The review found 3 gaps. Which plan should I follow?";
+
+    /// What the session's machine reads for the owner's case: the findings, then a question
+    /// with three options and their descriptions.
+    pub(super) fn plan_peek() -> pooltime_plugin::Peek {
+        use pooltime_plugin::{OpenQuestion, Peek, Question, QuestionOption};
+        let opt = |label: &str, d: &str| QuestionOption {
+            label: label.into(),
+            description: Some(d.into()),
+        };
+        Peek {
+            question: Some(OpenQuestion {
+                tool_use_id: "t1".into(),
+                questions: vec![Question {
+                    question: PLAN_Q.into(),
+                    header: Some("Plan".into()),
+                    multi_select: false,
+                    options: vec![
+                        opt(
+                            "All 4 PRs (Recommended)",
+                            "Reliability first, then the whole-worktree copy, then real tests.",
+                        ),
+                        opt(
+                            "Reliability only (PRs 1-2)",
+                            "The pre-flight and the result check.",
+                        ),
+                        opt(
+                            "Whole-worktree first",
+                            "Simplify first, fix the gaps after.",
+                        ),
+                    ],
+                }],
+            }),
+            last_text: Some(FINDINGS.into()),
+            said: vec![FINDINGS.into()],
+            transcript: true,
+            ..Peek::default()
+        }
+    }
+
+    /// The server's item for it: the one-line question, at `level` (`f` applied).
+    pub(super) fn plan_item(id: i64, kind: &str, level: &str, f: impl FnOnce(&mut Value)) -> Value {
+        let mut v = card_item(id, kind, |v| {
+            v["level"] = json!(level);
+            v["question"] = json!(format!(
+                "answer: {PLAN_Q} (All 4 PRs (Recommended) · Reliability only (PRs 1-2) · \
+                 Whole-worktree first)"
+            ));
+            v["suggested_answers"] = json!([]);
+            v["reason"] = json!("listed for you");
+        });
+        f(&mut v);
+        v
+    }
+
+    fn plan_card(item: Value) -> App {
+        let mut a = card_app_with(vec![item], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(1, Some(plan_peek()));
+        a
+    }
+
+    #[test]
+    fn the_card_shows_what_the_session_said_and_its_options() {
+        let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
+        let lines = lines_of(&a, 120, 45);
+        let text = lines.join("\n");
+        let said = row_with(&lines, "The session said");
+        assert!(said < row_with(&lines, "Biggest gaps:"), "{text}");
+        assert!(!text.contains("**"), "light markdown: {text}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(" - no check of the result")),
+            "bullets kept: {text}"
+        );
+        // The question in full, without the server's prefix and options summary.
+        let q = &lines[row_with(&lines, PLAN_Q)];
+        assert!(!q.contains("answer:") && !q.contains("· Whole"), "{q}");
+        assert!(
+            row_with(&lines, " Plan") < row_with(&lines, PLAN_Q),
+            "its header"
+        );
+        // Numbered options, each with its description under it.
+        let one = row_with(&lines, "1  All 4 PRs (Recommended)");
+        assert!(lines[one + 1].contains("Reliability first, then the whole-worktree copy"));
+        assert!(lines[row_with(&lines, "2  Reliability only (PRs 1-2)") + 1]
+            .contains("The pre-flight and the result check."));
+        row_with(&lines, "3  Whole-worktree first");
+        // Recent marks the message shown above, without its markdown.
+        a.assistant_card_transcript(
+            1,
+            Some(vec![crate::fleet::view::assistant::Said {
+                at: Some(NOW - 13 * 60_000),
+                who: crate::fleet::view::assistant::Who::Session,
+                text: FINDINGS.into(),
+            }]),
+        );
+        let tall = lines_of(&a, 120, 80);
+        let ask = &tall[row_with(&tall, "▸")];
+        assert!(
+            ask.contains("The review is back.") && !ask.contains("**"),
+            "{ask}"
+        );
+        // The why-line in plain words.
+        assert!(!text.contains("listed for you"), "{text}");
+        row_with(
+            &lines,
+            "Watch level: I only list this. Raise the project to shadow (l) and I'll suggest a",
+        );
+        assert!(!text.contains("Why it came to you"), "{text}");
+        let buf = rendered(&a, 120, 45);
+        assert_eq!(
+            fg_at(&buf, "All 4 PRs").0,
+            Color::Rgb(0x4e, 0xba, 0x65),
+            "green"
+        );
+        // A number fills that option's label; the footer offers the three.
+        assert!(screen(&a, 120, 45).contains("1-3 pick"));
+        ch(&mut a, '2');
+        assert_eq!(a.assistant.draft.text, "Reliability only (PRs 1-2)");
+        assert!(a.assistant.writing());
+    }
+
+    #[test]
+    fn a_number_never_replaces_the_owners_own_words_on_the_card() {
+        let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
+        press(&mut a, KeyCode::Char(' '));
+        type_text(&mut a, "mine");
+        press(&mut a, KeyCode::Esc);
+        ch(&mut a, '1');
+        assert_eq!(a.assistant.draft.text, "mine");
+    }
+
+    #[test]
+    fn at_shadow_the_assistants_pick_is_marked_on_the_sessions_options() {
+        let item = plan_item(1, "would_reply", "shadow", |v| {
+            v["suggested_answers"] = json!(["All 4 PRs", "Reliability only (PRs 1-2)"]);
+            v["reply"] = json!("Reliability only (PRs 1-2)");
+            v["reason"] = json!("the owner asked for reliability first yesterday");
+        });
+        let a = plan_card(item);
+        let lines = lines_of(&a, 120, 45);
+        let text = lines.join("\n");
+        let mine = &lines[row_with(&lines, "2  Reliability only (PRs 1-2)")];
+        assert!(mine.contains("← I'd pick this"), "{mine}");
+        assert_eq!(text.matches("I'd pick this").count(), 1, "{text}");
+        // One numbered list: the session's options, not the server's answers as well.
+        assert_eq!(text.matches("1  ").count(), 1, "{text}");
+        assert!(!text.contains("I'd say:"), "the marker says it: {text}");
+        row_with(
+            &lines,
+            "Why I'd say that: the owner asked for reliability first yesterday.",
+        );
+    }
+
+    #[test]
+    fn answers_that_arent_the_sessions_options_keep_todays_list() {
+        let item = plan_item(1, "would_reply", "shadow", |v| {
+            v["suggested_answers"] = json!(["Do PR 1 now, the rest next week"]);
+            v["reply"] = json!("Do PR 1 now, the rest next week");
+        });
+        let mut a = plan_card(item);
+        let lines = lines_of(&a, 120, 45);
+        let text = lines.join("\n");
+        row_with(&lines, "·  All 4 PRs (Recommended)");
+        row_with(&lines, "1  Do PR 1 now, the rest next week");
+        row_with(&lines, "I'd say: 1, Do PR 1 now, the rest next week");
+        assert!(!text.contains("1  All 4"), "{text}");
+        ch(&mut a, '1');
+        assert_eq!(a.assistant.draft.text, "Do PR 1 now, the rest next week");
+    }
+
+    #[test]
+    fn without_the_peek_the_card_is_as_before() {
+        let mut a = card_app_with(vec![plan_item(1, "held", "watch", |_| {})], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(1, None);
+        let text = screen(&a, 120, 45);
+        assert!(!text.contains("The session said"), "{text}");
+        assert!(text.contains("answer: The review found 3 gaps"), "{text}");
+        // A peek for a card since closed or replaced is dropped.
+        a.assistant_card_peek(2, Some(plan_peek()));
+        assert!(!screen(&a, 120, 45).contains("The session said"));
+    }
+
+    #[test]
+    fn a_long_card_scrolls_with_markers() {
+        let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
+        let lines = lines_of(&a, 120, 16);
+        assert!(
+            lines.iter().any(|l| l.ends_with("↓ more")),
+            "{}",
+            lines.join("\n")
+        );
+        assert!(!lines.iter().any(|l| l.contains("↑ more")));
+        a.width = 120;
+        a.page = crate::fleet::view::ui::hit(
+            &a,
+            ratatui::layout::Rect::new(0, 0, 120, 16),
+            Instant::now(),
+            NOW,
+        )
+        .list_rows()
+        .saturating_sub(1)
+        .max(1);
+        press(&mut a, KeyCode::PageDown);
+        let lines = lines_of(&a, 120, 16);
+        assert!(
+            lines.iter().any(|l| l.contains("↑ more")),
+            "{}",
+            lines.join("\n")
+        );
+        assert!(a.assistant.card_scroll() > 0);
+        press(&mut a, KeyCode::Up);
+        assert!(
+            !a.assistant.writing(),
+            "the arrows only scroll while reading"
+        );
+    }
+
+    #[test]
+    fn l_on_the_card_opens_the_projects_level_picker() {
+        let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
+        let lines = lines_of(&a, 160, 45);
+        assert!(
+            lines.last().unwrap().contains("· l level ·"),
+            "at watch the footer offers it"
+        );
+        ch(&mut a, 'l');
+        let footer = screen(&a, 120, 45);
+        assert!(footer.contains("level: off · [watch]"), "{footer}");
+    }
+
+    #[test]
+    fn a_sent_reply_shows_the_line_it_answered_in_full() {
+        use crate::fleet::view::assistant::{Said, Who};
+        let mut a = sent_card("handled", "safe");
+        a.assistant_card_transcript(
+            5,
+            Some(vec![
+                Said {
+                    at: Some(NOW - 13 * 60_000),
+                    who: Who::Session,
+                    text: "Migration is ready.\n\nIt deletes 1,204 old orders. Run it?".into(),
+                },
+                Said {
+                    at: Some(NOW - 12 * 60_000),
+                    who: Who::Assistant,
+                    text: "Run it now".into(),
+                },
+            ]),
+        );
+        let lines = lines_of(&a, 120, 45);
+        let said = row_with(&lines, "The session said");
+        assert!(lines[said + 1].contains("Migration is ready."));
+        assert!(lines[said + 2].trim().is_empty());
+        assert!(lines[said + 3].contains("It deletes 1,204 old orders. Run it?"));
+        row_with(&lines, "✓ I answered: Run it now");
     }
 }
 

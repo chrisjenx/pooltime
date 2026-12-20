@@ -1881,18 +1881,32 @@ The footer shows the keys of the row under the cursor, and the input line says w
 do there.
 
 The **item card** shows one item in full: project, session, level, care and how long it has waited (or
-was held, or since it was answered); the question with its numbered suggested answers; "If you don't
-answer" and why it is here in grey ("Why it came to you", "Why I'd say that" for a shadow reply);
-"I'd say: 3, …" for a shadow reply (with the answer's number when it is one); and **Recent**, the last
+was held, or since it was answered); **The session said**, the session's latest message in full (the
+findings or the plan its question follows, wrapped, with bold marks dropped and lists and paragraphs
+kept), read from its machine when the card opens; the question with its answers; "If you don't
+answer" and why it is here in grey, in plain words ("Why it came to you", "Why I'd say that" for a
+shadow reply; at `watch`, "Watch level: I only list this. Raise the project to shadow (l) and I'll
+suggest a reply."); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
+the answer's number when it is one); and **Recent**, the last
 lines of the session's conversation (`you`, `session`, and `assistant` for what the assistant sent), the
 line it is about marked with an amber `▸`. When the session's transcript can't be read (its machine is
 offline, or an older agent), Recent is the assistant's activity for the session instead, titled
 "Assistant activity". A card for a reply the assistant sent shows "✓ I answered: …" and "Why I
-answered: …", and its keys are review keys.
+answered: …", and its keys are review keys; its "The session said" is the line the reply answered,
+from the transcript.
+
+When the session has a question prompt open, the card shows it as the session asked it: each
+question in full (with its header when there are several), and its options numbered, each with its
+description in grey under it and a recommended option in green. The numbers pick those options, and
+the assistant's pick (at `shadow`) is marked `← I'd pick this` beside its option. When the
+assistant's answers aren't among the options, the options are listed with `·` and the numbers pick
+the assistant's answers, as before. When the session can't be read (its machine is offline, or an
+older agent) or has no question open, the card shows the question as the server has it.
 
 The card opens for **reading**: nothing you type goes to the session. Letters are commands (`o` opens the
-session, `t` takes it over or hands it back, `k` / `u` / `w` for a reply the assistant sent at `safe` or
-`autopilot`, `k` / `w` for a shadow reply), and any other letter only says "press space to write". `space`
+session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as the
+list, `k` / `u` / `w` for a reply the assistant sent at `safe` or `autopilot`, `k` / `w` for a shadow
+reply), and any other letter only says "press space to write". `space`
 starts **writing**, and `1`-`9` fill the reply line with that answer (it stands out in the list) and start
 writing too; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
 an answer picked and left as it was is. While writing, every key is text and the footer names who it goes
@@ -1902,8 +1916,8 @@ could not be checked, the footer asks `shop-app · checkout-v2: the session has 
 send · n cancel`, with the reply on the input line; Enter never sends it, and `n` puts the reply back on
 the line), and `esc` stops writing and keeps the line: `enter` then goes back to writing it (the footer
 says "enter to keep writing"), a `w` note leaves it alone, and a second `esc` goes back to the list with
-the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal
-(the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that
+the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card when it is taller than
+the screen (the reply line stays put), and a dim `↑ more` / `↓ more` at the right says there is more. If the server refuses a reply, the words come back on the line. A profile that
 keeps no text shows "(text isn't kept for this profile)" in place of what it doesn't have (the live
 question, when the session still shows it).
 

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use pooltime_plugin::Peek;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
@@ -154,8 +155,10 @@ pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> 
                     _ => None,
                 })
                 .collect::<Vec<_>>()
-                .join(" ");
-            let text = one_line(&text);
+                .join("\n\n");
+            // Kept as written (the card shows the line it is about in full); Recent puts each
+            // on one line.
+            let text = text.trim().to_owned();
             if text.is_empty() {
                 return None;
             }
@@ -414,6 +417,9 @@ struct Card {
     recent: Vec<Act>,
     /// The tail of the session's conversation, oldest first (see [`CardFetched::transcript`]).
     transcript: Option<Vec<Said>>,
+    /// The session as its machine reads it now: its open question with the options and their
+    /// descriptions, and its latest message. `None` until it lands, or when it couldn't be read.
+    peek: Option<Peek>,
     /// Whether the card's fetch was handed out.
     requested: bool,
     /// Writing: every key is text for the reply line (`space`, a number or `r` starts it, `esc`
@@ -431,6 +437,7 @@ impl Card {
             fetched: None,
             recent: Vec::new(),
             transcript: None,
+            peek: None,
             requested: false,
             typing,
             scroll: 0,
@@ -510,7 +517,7 @@ impl State {
         if sent_and_open(&i) {
             return Some("k keep · u undo · w that was wrong · space to write a follow-up".into());
         }
-        Some(match pick_count(&i) {
+        Some(match self.card_picks(&i).0.len() {
             0 => "space to write".into(),
             1 => "space to write · 1 to pick the answer".into(),
             n => format!("space to write · 1-{n} to pick an answer"),
@@ -540,13 +547,17 @@ impl State {
             }
             Some(i) => {
                 keys.push("space write".into());
-                match pick_count(i) {
+                match self.card_picks(i).0.len() {
                     0 => {}
                     1 => keys.push("1 pick".into()),
                     n => keys.push(format!("1-{n} pick")),
                 }
                 keys.push("o open".into());
                 keys.push(take.into());
+                if i.level == Level::Watch {
+                    // The why-line points here: raising the project gets a suggested reply.
+                    keys.push("l level".into());
+                }
                 if reviewable(i) {
                     keys.push("k would've been right".into());
                     keys.push("w wrong".into());
@@ -559,6 +570,11 @@ impl State {
         }
         keys.push("esc back".into());
         Some(keys.join(" · "))
+    }
+
+    /// [`picks`] for the open card's item.
+    fn card_picks(&self, i: &AItem) -> (Vec<String>, bool) {
+        picks(i, self.card.as_ref().and_then(|c| c.peek.as_ref()))
     }
 
     /// Whether a reply is being written: on the card, or a "wrong" note.
@@ -639,13 +655,35 @@ fn reviewable(i: &AItem) -> bool {
     sent_and_open(i) || (i.kind == "would_reply" && i.resolution.is_none())
 }
 
-/// How many suggested answers a number picks on the card: none for a reply already sent.
-fn pick_count(i: &AItem) -> usize {
+/// The questions of the session's open question prompt, as the card's peek read them (none
+/// when it hasn't landed, couldn't be read or the session has none open).
+fn asked(peek: Option<&Peek>) -> &[pooltime_plugin::Question] {
+    peek.and_then(|p| p.question.as_ref())
+        .map_or(&[], |q| q.questions.as_slice())
+}
+
+/// What `1`-`9` put on the card's reply line, and whether those are the session's own options
+/// (in order, across its questions) rather than the server's suggested answers: the options
+/// when the open question has them and every suggested answer is one of them. None for a reply
+/// already sent.
+fn picks(i: &AItem, peek: Option<&Peek>) -> (Vec<String>, bool) {
     if SENT_KINDS.contains(&i.kind.as_str()) {
-        0
-    } else {
-        i.suggested_answers.len().min(9)
+        return (Vec::new(), false);
     }
+    let labels: Vec<String> = asked(peek)
+        .iter()
+        .flat_map(|q| q.options.iter().map(|o| o.label.clone()))
+        .collect();
+    if !labels.is_empty() {
+        let keys: Vec<String> = labels.iter().map(|l| answer_key(l)).collect();
+        if i.suggested_answers
+            .iter()
+            .all(|a| keys.contains(&answer_key(a)))
+        {
+            return (labels.into_iter().take(9).collect(), true);
+        }
+    }
+    (i.suggested_answers.iter().take(9).cloned().collect(), false)
 }
 
 /// What happens if the owner leaves the item alone, by the kind of stall (fixed words: the
@@ -986,6 +1024,14 @@ impl App {
     pub fn assistant_card_transcript(&mut self, id: i64, said: Option<Vec<Said>>) {
         if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == id) {
             card.transcript = said;
+        }
+    }
+
+    /// The session's peek for the open card landed (`None`: it couldn't be read, and the card
+    /// shows the item as the server has it); one for a card since closed or replaced is dropped.
+    pub fn assistant_card_peek(&mut self, id: i64, peek: Option<Peek>) {
+        if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == id) {
+            card.peek = peek;
         }
     }
 
@@ -1603,17 +1649,18 @@ impl App {
         let i = self.assistant.card_item()?;
         if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
             // A number fills the line with that answer (it isn't sent) and starts writing.
-            if d as usize > pick_count(&i) {
+            let (list, _) = self.assistant.card_picks(&i);
+            if d as usize > list.len() {
                 return None;
             }
             // A reply of the owner's own is never swapped for an answer; one picked and left
             // as it was is.
             let draft = &self.assistant.draft.text;
-            if !draft.is_empty() && !i.suggested_answers.contains(draft) {
+            if !draft.is_empty() && !list.contains(draft) {
                 self.set_status("esc again to clear first", false, now);
                 return Some(Action::None);
             }
-            let answer = i.suggested_answers.get(d as usize - 1)?.clone();
+            let answer = list.get(d as usize - 1)?.clone();
             self.assistant.draft.set(&answer);
             self.card_typing(true);
             return Some(Action::None);
@@ -1625,6 +1672,10 @@ impl App {
             }
             'o' => Some(self.open_session(&i.session_id, now)),
             't' => Some(self.drive_session(&i.session_id)),
+            // The project's level, from the picker the list uses (the cursor is on this item).
+            'l' if self.assistant.sel == Some(Sel::Item(i.id)) => {
+                Some(self.assistant_level(false, now))
+            }
             'u' if sent_and_open(&i) => Some(Action::AssistantUndo(i.id)),
             'k' if reviewable(&i) => Some(Action::AssistantConfirm(i.id)),
             'w' if reviewable(&i) => {
@@ -2135,36 +2186,133 @@ impl App {
             Style::new().fg(DARK_GREY),
         ));
 
-        // The question, and the answers it can be given (none once it was answered).
-        match i
-            .question
-            .as_deref()
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-        {
-            Some(q) => out.extend(
-                wrap(q, room)
-                    .into_iter()
-                    .map(|l| Line::raw(format!(" {l}"))),
-            ),
-            None if !i.text_stored => out.push(Line::styled(format!(" {NOT_KEPT}"), grey)),
-            None => out.push(Line::styled(format!(" {}", stall_label(&i.stall)), grey)),
+        // What the session said last, in full: what its question follows (findings, a plan).
+        // For a reply that was sent, the line it answered, from the transcript.
+        let peek = card.peek.as_ref().filter(|_| !sent);
+        let said = match peek {
+            Some(p) => p.last_text.clone(),
+            None if sent => card
+                .transcript
+                .as_deref()
+                .and_then(|t| ask_in(t, &i).map(|n| t[n].text.clone())),
+            None => None,
         }
-        if !sent && !i.suggested_answers.is_empty() {
+        .filter(|t| !t.trim().is_empty());
+        if let Some(text) = &said {
+            out.push(Line::styled(" The session said", bold));
+            out.extend(message_lines(text, room));
+            out.push(Line::raw(""));
+        }
+
+        // The question, and the answers it can be given (none once it was answered).
+        let questions = asked(peek);
+        let (list, from_options) = self.assistant.card_picks(&i);
+        let draft = self.assistant.draft.text.trim().to_owned();
+        let pick_key = i.reply.as_deref().map(answer_key).filter(|k| !k.is_empty());
+        let mut marked = false;
+        if questions.is_empty() {
+            match i
+                .question
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+            {
+                Some(q) => out.extend(
+                    wrap(q, room)
+                        .into_iter()
+                        .map(|l| Line::raw(format!(" {l}"))),
+                ),
+                None if !i.text_stored => out.push(Line::styled(format!(" {NOT_KEPT}"), grey)),
+                None => out.push(Line::styled(format!(" {}", stall_label(&i.stall)), grey)),
+            }
+        } else {
+            let several = questions.len() > 1;
+            let mut number = 0;
+            for (n, q) in questions.iter().enumerate() {
+                if n > 0 {
+                    out.push(Line::raw(""));
+                }
+                let head = q
+                    .header
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| several.then(|| format!("Question {}", n + 1)));
+                if let Some(h) = head {
+                    out.push(Line::styled(format!(" {h}"), bold));
+                }
+                let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
+                let text = strip_question(&q.question, &labels);
+                out.extend(
+                    wrap(&text, room)
+                        .into_iter()
+                        .map(|l| Line::raw(format!(" {l}"))),
+                );
+                if q.multi_select {
+                    out.push(Line::styled("   (pick any)", grey));
+                }
+                for o in &q.options {
+                    let label = one_line(&o.label);
+                    let lead = if from_options && number < 9 {
+                        number += 1;
+                        format!("{number}  ")
+                    } else {
+                        "·  ".to_owned()
+                    };
+                    let picked = from_options && !draft.is_empty() && label == one_line(&draft);
+                    let mine = pick_key.as_ref() == Some(&answer_key(&label));
+                    marked |= mine;
+                    let label_style = if picked {
+                        Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD)
+                    } else if o.recommended() {
+                        Style::new().fg(GREEN)
+                    } else {
+                        Style::new()
+                    };
+                    let tag = if mine { "  ← I'd pick this" } else { "" };
+                    let lines = wrap(&label, room.saturating_sub(6 + tag.chars().count()).max(8));
+                    let last = lines.len().saturating_sub(1);
+                    for (k, l) in lines.into_iter().enumerate() {
+                        let mut spans = vec![
+                            Span::raw("   "),
+                            Span::styled(
+                                if k == 0 {
+                                    lead.clone()
+                                } else {
+                                    "   ".to_owned()
+                                },
+                                Style::new().fg(LAVENDER),
+                            ),
+                            Span::styled(l, label_style),
+                        ];
+                        if k == last && mine {
+                            spans.push(Span::styled(
+                                tag,
+                                Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                        out.push(Line::from(spans));
+                    }
+                    if let Some(d) = o.description.as_deref().map(str::trim) {
+                        for l in wrap(d, room.saturating_sub(6).max(8)) {
+                            out.push(Line::styled(format!("      {l}"), grey));
+                        }
+                    }
+                }
+            }
+        }
+        if !sent && !from_options && !list.is_empty() {
             out.push(Line::raw(""));
             // The answer a number put on the reply line stands out; the others step back.
-            let draft = self.assistant.draft.text.trim();
-            let picked = i
-                .suggested_answers
+            let picked = list
                 .iter()
                 .position(|a| !draft.is_empty() && a.trim() == draft);
-            out.extend(answer_lines(&i.suggested_answers, width, picked));
+            out.extend(answer_lines(&list, width, picked));
         }
 
         let reply = i.reply.as_deref().map(one_line).filter(|r| !r.is_empty());
-        let reason = Some(one_line(&i.reason))
-            .filter(|r| !r.is_empty())
-            .map(|r| sentence(&r));
+        let reason = Some(one_line(&i.reason)).filter(|r| !r.is_empty());
         out.push(Line::raw(""));
         if sent {
             // What it answered, then why.
@@ -2189,7 +2337,12 @@ impl App {
                 }
             }
             if let Some(r) = reason {
-                push_note(&mut out, &format!("Why I answered: {r}"), room, grey);
+                push_note(
+                    &mut out,
+                    &format!("Why I answered: {}", sentence(&r)),
+                    room,
+                    grey,
+                );
             }
         } else {
             // What it means to leave it, why it is here, what the assistant would say.
@@ -2200,15 +2353,25 @@ impl App {
                 grey,
             );
             if let Some(r) = reason {
-                let why = match i.kind.as_str() {
-                    "would_reply" => "Why I'd say that",
-                    _ => "Why it came to you",
+                let level = self.assistant_level_of(&i);
+                let (plain, alone) = if i.kind == "would_reply" {
+                    (sentence(&r), false)
+                } else {
+                    plain_reason(&r, level)
                 };
-                push_note(&mut out, &format!("{why}: {r}"), room, grey);
+                let note = if alone {
+                    plain
+                } else {
+                    let why = match i.kind.as_str() {
+                        "would_reply" => "Why I'd say that",
+                        _ => "Why it came to you",
+                    };
+                    format!("{why}: {}", sentence(&plain))
+                };
+                push_note(&mut out, &note, room, grey);
             }
-            if let Some(r) = reply.filter(|_| i.kind != "held") {
-                let number = i
-                    .suggested_answers
+            if let Some(r) = reply.filter(|_| i.kind != "held" && !marked) {
+                let number = list
                     .iter()
                     .position(|a| one_line(a) == r)
                     .map(|n| format!("{}, ", n + 1))
@@ -2237,25 +2400,10 @@ impl App {
                         Who::Session => "session",
                         Who::Assistant => "assistant",
                     };
-                    rows.push((l.at, who, l.text.clone(), false));
+                    rows.push((l.at, who, one_line(&l.text.replace("**", "")), false));
                 }
-                // The ask is the session's last line before the item was made; for a reply it
-                // sent, the session's last line before that reply.
-                let until = if SENT_KINDS.contains(&i.kind.as_str()) {
-                    let reply = i.reply.as_deref().map(one_line);
-                    rows.iter()
-                        .rposition(|r| r.1 == "assistant" && Some(&r.2) == reply.as_ref())
-                        .or_else(|| rows.iter().rposition(|r| r.1 == "assistant"))
-                } else {
-                    None
-                };
-                let ask = match until {
-                    Some(n) => rows[..n].iter().rposition(|r| r.1 == "session"),
-                    None => rows.iter().rposition(|r| {
-                        r.1 == "session" && r.0.is_none_or(|at| at <= i.created_at + 1000)
-                    }),
-                };
-                if let Some(n) = ask {
+                // The line shown in full above is only marked here.
+                if let Some(n) = ask_in(said, i) {
                     rows[n].3 = true;
                 }
                 let skip = rows.len().saturating_sub(CARD_RECENT);
@@ -2586,6 +2734,25 @@ enum Resolve {
     Confirm,
 }
 
+/// Which line of the card's transcript the item is about: the session's last line before the
+/// item was made; for a reply the assistant sent, the session's last line before that reply.
+fn ask_in(said: &[Said], i: &AItem) -> Option<usize> {
+    let until = if SENT_KINDS.contains(&i.kind.as_str()) {
+        let reply = i.reply.as_deref().map(one_line);
+        said.iter()
+            .rposition(|r| r.who == Who::Assistant && Some(one_line(&r.text)) == reply)
+            .or_else(|| said.iter().rposition(|r| r.who == Who::Assistant))
+    } else {
+        None
+    };
+    match until {
+        Some(n) => said[..n].iter().rposition(|r| r.who == Who::Session),
+        None => said.iter().rposition(|r| {
+            r.who == Who::Session && r.at.is_none_or(|at| at <= i.created_at + 1000)
+        }),
+    }
+}
+
 /// `text` with a closing full stop, unless it already ends a sentence.
 fn sentence(text: &str) -> String {
     let t = text.trim_end();
@@ -2594,6 +2761,210 @@ fn sentence(text: &str) -> String {
     } else {
         format!("{t}.")
     }
+}
+
+/// The question text without what the server adds for its one-line form: a leading `answer: `
+/// and, when the session's own `labels` are known, the trailing ` (a · b · c)` that lists
+/// them. Anything else is left as it is.
+fn strip_question(question: &str, labels: &[&str]) -> String {
+    let mut q = question.trim();
+    q = q.strip_prefix("answer: ").unwrap_or(q).trim_start();
+    if let Some(first) = labels.first().filter(|f| !f.is_empty()) {
+        let whole = format!(" ({})", labels.join(" · "));
+        if let Some(rest) = q.strip_suffix(whole.as_str()) {
+            q = rest;
+        } else if q.ends_with(')') {
+            // A summary the server cut or worded a little differently: it still opens on the
+            // first option.
+            if let Some(at) = q.rfind(&format!(" ({first}")) {
+                q = &q[..at];
+            }
+        }
+    }
+    q.trim_end().to_owned()
+}
+
+/// An answer as compared with an option label: one line, any case, without Claude Code's
+/// "(Recommended)" mark.
+fn answer_key(text: &str) -> String {
+    one_line(&text.replace("(Recommended)", "")).to_lowercase()
+}
+
+/// Why an item is here, in plain words: the server's reasons name its internal rules
+/// ("listed for you", "low confidence: …", "hard limit: money: …"). The flag says the words
+/// stand alone (no "Why it came to you:" before them). An unknown reason is left as it is.
+fn plain_reason(reason: &str, level: Level) -> (String, bool) {
+    let reason = one_line(reason);
+    if reason == "listed for you" {
+        let text = if level == Level::Watch {
+            "Watch level: I only list this. Raise the project to shadow (l) and I'll suggest a \
+             reply."
+                .to_owned()
+        } else {
+            format!("{} level: I only list this.", capitalized(level.as_str()))
+        };
+        return (text, true);
+    }
+    let rules: Vec<(&str, String)> =
+        vec![
+        (
+            "level does not send replies",
+            format!("at {} I don't send replies", level.as_str()),
+        ),
+        (
+            "judge held it for the owner",
+            "I think this one is yours to decide".into(),
+        ),
+        ("no reply to send", "I had no reply to suggest".into()),
+        ("low confidence", "I wasn't sure enough to answer".into()),
+        ("permission prompt", "permission prompts are always yours".into()),
+        (
+            "not a low-risk step at safe",
+            "at safe I only send low-risk steps".into(),
+        ),
+        (
+            "medium confidence at strict care",
+            "at strict care I only answer when I'm sure".into(),
+        ),
+        (
+            "not a private, reversible step or a rule at strict care",
+            "at strict care I only answer private steps that can be undone, or ones a rule covers"
+                .into(),
+        ),
+        (
+            "medium confidence on a risky step at normal care",
+            "I wasn't sure, and the step is risky".into(),
+        ),
+        (
+            "medium confidence on an irreversible step at relaxed care",
+            "I wasn't sure, and the step can't be undone".into(),
+        ),
+        ("hard limit: money", "spending money is always yours".into()),
+        (
+            "hard limit: destructive",
+            "deleting data is always yours".into(),
+        ),
+        ("hard limit: going public", "going public is always yours".into()),
+        (
+            "hard limit: contacting people",
+            "contacting people is always yours".into(),
+        ),
+        (
+            "hard limit: physical step",
+            "a physical step is always yours".into(),
+        ),
+        ("hard limit: secrets", "secrets are always yours".into()),
+        (
+            "hard limit: risky deploy",
+            "a risky deploy is always yours".into(),
+        ),
+        (
+            "hard limit: direction",
+            "the direction of the work is always yours".into(),
+        ),
+    ];
+    let rest_of = |prefix: &str| -> Option<String> {
+        let rest = reason.strip_prefix(prefix)?;
+        if rest.is_empty() {
+            Some(String::new())
+        } else {
+            rest.strip_prefix(": ").map(str::to_owned)
+        }
+    };
+    let join = |plain: &str, rest: &str| -> String {
+        if rest.trim().is_empty() {
+            sentence(&capitalized(plain))
+        } else {
+            format!(
+                "{} {}",
+                sentence(&capitalized(plain)),
+                sentence(&capitalized(rest.trim()))
+            )
+        }
+    };
+    for (prefix, plain) in &rules {
+        if let Some(rest) = rest_of(prefix) {
+            return (join(plain, &rest), false);
+        }
+    }
+    if let Some(rest) = rest_of("keyword screen") {
+        // "keyword screen: deploy" or "keyword screen: deploy: <judge's reason>".
+        let (word, rest) = rest.split_once(": ").unwrap_or((rest.as_str(), ""));
+        let plain = format!("it mentions \"{word}\", which I always leave to you");
+        return (join(&plain, rest), false);
+    }
+    if let Some(why) = rest_of("couldn't judge") {
+        let plain = if why.is_empty() {
+            "I couldn't judge it".to_owned()
+        } else {
+            format!("I couldn't judge it ({why})")
+        };
+        return (join(&plain, ""), false);
+    }
+    (reason, false)
+}
+
+fn capitalized(text: &str) -> String {
+    let mut c = text.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// The session's message as card lines `room` wide, with light markdown: `**` and heading
+/// marks dropped, list items kept with their marks and wrapped under themselves, code fences
+/// dropped, and one blank line between paragraphs.
+fn message_lines(text: &str, room: usize) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut blank = false;
+    for raw in text.lines() {
+        let line = raw.replace("**", "");
+        let trimmed = line.trim_end();
+        if trimmed.trim_start().starts_with("```") {
+            continue;
+        }
+        if trimmed.trim().is_empty() {
+            blank = !out.is_empty();
+            continue;
+        }
+        if blank {
+            out.push(Line::raw(""));
+            blank = false;
+        }
+        let indent = trimmed.chars().take_while(|c| *c == ' ').count().min(8);
+        let body = trimmed.trim_start();
+        let body = body.trim_start_matches('#').trim_start();
+        // The list mark, kept, and the room it takes for the lines under it.
+        let mark = list_mark(body);
+        let (head, rest) = body.split_at(mark);
+        let hang = indent + head.chars().count();
+        let lines = wrap(rest, room.saturating_sub(hang).max(8));
+        for (n, l) in lines.into_iter().enumerate() {
+            let lead = if n == 0 {
+                format!("{}{head}", " ".repeat(indent))
+            } else {
+                " ".repeat(hang)
+            };
+            out.push(Line::raw(format!(" {lead}{l}")));
+        }
+    }
+    out
+}
+
+/// The byte length of a list mark at the start of `line` with its space (`- `, `* `, `• `,
+/// `12. `), or 0.
+fn list_mark(line: &str) -> usize {
+    for m in ["- ", "* ", "• "] {
+        if line.starts_with(m) {
+            return m.len();
+        }
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if (1..=3).contains(&digits) && line[digits..].starts_with(". ") {
+        return digits + 2;
+    }
+    0
 }
 
 /// What marks an item the owner always decides, and whether it is red: every hard limit the
@@ -3152,6 +3523,105 @@ mod tests {
         assert!(
             text.contains("default: budget 4% of 15% this week"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn the_question_loses_the_servers_prefix_and_options_summary() {
+        let labels = [
+            "Plan A (Recommended)",
+            "Reliability only (PRs 1-2)",
+            "Copy first",
+        ];
+        let q = "answer: The review found 3 gaps (2 small). Which plan should I follow? \
+                 (Plan A (Recommended) · Reliability only (PRs 1-2) · Copy first)";
+        assert_eq!(
+            strip_question(q, &labels),
+            "The review found 3 gaps (2 small). Which plan should I follow?"
+        );
+        // A summary cut short still goes, from where its first option starts.
+        let cut = "answer: Which plan? (Plan A (Recommended) · Reliab…)";
+        assert_eq!(strip_question(cut, &labels), "Which plan?");
+        // The session's own text is left alone: no prefix, or parentheses that aren't options.
+        assert_eq!(
+            strip_question("Which plan (of 3)?", &labels),
+            "Which plan (of 3)?"
+        );
+        assert_eq!(
+            strip_question("Use the cache (v2)", &labels),
+            "Use the cache (v2)"
+        );
+        // Without options only the prefix goes.
+        assert_eq!(
+            strip_question("answer: Ship it? (yes · no)", &[]),
+            "Ship it? (yes · no)"
+        );
+    }
+
+    #[test]
+    fn internal_reasons_read_as_plain_words() {
+        assert_eq!(
+            plain_reason("listed for you", Level::Watch),
+            (
+                "Watch level: I only list this. Raise the project to shadow (l) and I'll \
+                 suggest a reply."
+                    .to_owned(),
+                true
+            )
+        );
+        let plain = |r: &str| plain_reason(r, Level::Safe).0;
+        assert_eq!(
+            plain("low confidence: the owner never said which region"),
+            "I wasn't sure enough to answer. The owner never said which region."
+        );
+        assert_eq!(
+            plain("hard limit: money: it buys a domain"),
+            "Spending money is always yours. It buys a domain."
+        );
+        assert_eq!(
+            plain("hard limit: destructive"),
+            "Deleting data is always yours."
+        );
+        assert_eq!(
+            plain("keyword screen: deploy: looks routine"),
+            "It mentions \"deploy\", which I always leave to you. Looks routine."
+        );
+        assert_eq!(
+            plain("couldn't judge: the judge timed out"),
+            "I couldn't judge it (the judge timed out)."
+        );
+        assert_eq!(
+            plain("judge held it for the owner: a product call"),
+            "I think this one is yours to decide. A product call."
+        );
+        // What the view doesn't know stays as the server wrote it.
+        assert_eq!(
+            plain("deletes data (always asked)"),
+            "deletes data (always asked)"
+        );
+        assert!(!plain_reason("low confidence", Level::Shadow).1);
+    }
+
+    #[test]
+    fn the_message_keeps_its_paragraphs_and_lists_and_drops_bold() {
+        let text = "**Short version:** two gaps.\n\n\n- first gap, which is long enough to wrap \
+                    onto a second line\n2. second\n```\ncode\n```";
+        let lines: Vec<String> = message_lines(text, 30)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                " Short version: two gaps.",
+                "",
+                " - first gap, which is long",
+                "   enough to wrap onto a second",
+                "   line",
+                " 2. second",
+                " code",
+            ],
+            "{lines:#?}"
         );
     }
 }
