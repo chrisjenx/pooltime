@@ -763,6 +763,10 @@ const CREDENTIALS: &[&[u8]] = &[
     b"\"password\"",
     b"\"api_key\"",
     b"\"apiKey\"",
+    b"\"accessToken\"",
+    b"\"refreshToken\"",
+    b"\"clientSecret\"",
+    b"\"idToken\"",
 ];
 
 /// Prefixes that mark a token only at the start of a word and followed by at least this many
@@ -913,6 +917,10 @@ fn raw_key(h: &[u8], len: u64) -> bool {
 fn known_format(h: &[u8]) -> bool {
     const MAGIC: &[&[u8]] = &[
         b"SQLite format 3\0",
+        // An SQLite write-ahead log, and a rollback journal.
+        b"\x37\x7f\x06\x82",
+        b"\x37\x7f\x06\x83",
+        b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7",
         b"\x89PNG\r\n\x1a\n",
         b"\xff\xd8\xff",
         b"GIF87a",
@@ -953,6 +961,96 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     // required, never packed. Nor a private file shaped like a raw key, whatever its name, or any
     // file holding a credential: no list of markers knows every format.
     if named || material || (private && raw) || holds_credentials(abs) {
+        Kind::Private
+    } else {
+        Kind::Data
+    }
+}
+
+/// The files of a store that only works whole, in a carried folder `fabs` (home-relative
+/// `folder`) whose files are `items` (relative to it, with what [`kind`] made of each): an SQLite
+/// database and its `-wal`, `-shm` and `-journal` files, or a LevelDB folder (`CURRENT` and a
+/// `MANIFEST-*`). Its files other than the database go by what they hold ([`member_kind`]: a
+/// credential, or a sensitive name), not their shape; then the store goes whole, or is left
+/// whole (its secrets still secrets) when any of it is not data. Never half of it.
+fn stores_together(fabs: &Path, folder: &Path, items: &mut [(PathBuf, std::fs::Metadata, Kind)]) {
+    const SIBLINGS: &[&str] = &["-wal", "-shm", "-journal"];
+    let index: BTreeMap<PathBuf, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (rel, _, _))| (rel.clone(), i))
+        .collect();
+    // Each store's files, and whether its first is a database (kept as [`kind`] made it).
+    let mut groups: Vec<(Vec<usize>, bool)> = Vec::new();
+    let mut in_group = BTreeSet::new();
+    // LevelDB folders.
+    let stores: BTreeSet<PathBuf> = items
+        .iter()
+        .filter_map(|(rel, _, _)| {
+            let dir = rel.parent()?;
+            let manifest = rel.file_name()?.to_str()?.starts_with("MANIFEST-");
+            (manifest && index.contains_key(&dir.join("CURRENT"))).then(|| dir.to_path_buf())
+        })
+        .collect();
+    for dir in &stores {
+        let g: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(i, (rel, _, _))| rel.starts_with(dir) && !in_group.contains(i))
+            .map(|(i, _)| i)
+            .collect();
+        in_group.extend(g.iter().copied());
+        groups.push((g, false));
+    }
+    // Databases and their siblings (the database first).
+    for (i, (rel, _, _)) in items.iter().enumerate() {
+        if in_group.contains(&i) {
+            continue;
+        }
+        let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if SIBLINGS.iter().any(|x| name.ends_with(x)) {
+            continue;
+        }
+        let sibs: Vec<usize> = SIBLINGS
+            .iter()
+            .filter_map(|x| {
+                index
+                    .get(&rel.with_file_name(format!("{name}{x}")))
+                    .copied()
+            })
+            .filter(|j| !in_group.contains(j))
+            .collect();
+        if !sibs.is_empty() {
+            let mut g = vec![i];
+            g.extend(sibs);
+            groups.push((g, true));
+        }
+    }
+    for (g, db) in groups {
+        for (n, &i) in g.iter().enumerate() {
+            if !(db && n == 0) {
+                let rel = items[i].0.clone();
+                items[i].2 = member_kind(&fabs.join(&rel), &folder.join(&rel));
+            }
+        }
+        if g.iter().any(|&i| items[i].2 != Kind::Data) {
+            for &i in &g {
+                if items[i].2 == Kind::Data {
+                    items[i].2 = Kind::Private;
+                }
+            }
+        }
+    }
+}
+
+/// What a file of a store ([`stores_together`]) is by what it holds: a secret when its name is
+/// sensitive, left when it holds a credential, else data.
+fn member_kind(abs: &Path, rel: &Path) -> Kind {
+    if sensitive(rel) {
+        Kind::Secret
+    } else if holds_credentials(abs) {
         Kind::Private
     } else {
         Kind::Data
@@ -1277,17 +1375,23 @@ pub fn detect_with(transcript: &Path, p: &Places<'_>, caps: Caps) -> Result<Foun
             path: folder.clone(),
             ..Folder::default()
         };
+        let mut items = Vec::new();
         for (rel, m) in files {
             let hrel = folder.join(&rel);
             if env_files.contains_key(&hrel) {
                 continue;
             }
+            let k = kind(&fabs.join(&rel), &hrel, &m);
+            items.push((rel, m, k));
+        }
+        stores_together(&fabs, folder, &mut items);
+        for (rel, m, k) in items {
+            let hrel = folder.join(&rel);
             // A script it sources (not only `NAME=` lines): the keys it names count.
             let sourced = homes.iter().any(|h| uses.sourced.contains(&h.join(&hrel)));
             if sourced {
                 scanned.push(fabs.join(&rel));
             }
-            let k = kind(&fabs.join(&rel), &hrel, &m);
             if k == Kind::Private {
                 note(shown(&hrel), PRIVATE_LEFT, m.len());
                 continue;
@@ -1881,7 +1985,11 @@ mod tests {
             assert_eq!(k(name, b"{\"a\": 1}", 0o600), Kind::Data, "{name}");
         }
         assert_eq!(k("a/blob", &[7u8; 64], 0o600), Kind::Private, "raw bytes");
-        // A private image or database is not a raw key.
+        // A private image, database or database log is not a raw key.
+        assert_eq!(
+            k("a/x.db-wal", b"\x37\x7f\x06\x82\0\0\x01", 0o600),
+            Kind::Data
+        );
         assert_eq!(
             k("a/p.png", b"\x89PNG\r\n\x1a\n\0\0\x01", 0o600),
             Kind::Data
@@ -2020,6 +2128,10 @@ mod tests {
             "password",
             "api_key",
             "apiKey",
+            "accessToken",
+            "refreshToken",
+            "clientSecret",
+            "idToken",
         ] {
             let body = format!("{{\"pad\": \"{}\", \"{key}\": \"x\"}}", "x".repeat(5000));
             assert_eq!(
@@ -2056,6 +2168,70 @@ mod tests {
         // Sensitive: a secret whatever its mode.
         assert_eq!(k("a/.env", b"A=1", 0o644), Kind::Secret);
         assert_eq!(k("a/id_rsa", b"x", 0o644), Kind::Secret);
+    }
+
+    #[test]
+    fn a_store_goes_whole_or_stays_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fabs = tmp.path().join(".app");
+        let files: &[(&str, &[u8])] = &[
+            // A database with its write-ahead log and shared memory: data, all three.
+            ("data.db", b"SQLite format 3\0rows"),
+            ("data.db-wal", b"\x37\x7f\x06\x82\0\0\x01\x02"),
+            ("data.db-shm", &[3u8; 64]),
+            // A database named like a key: left, and its journal with it.
+            ("tokens.db", b"SQLite format 3\0rows"),
+            ("tokens.db-journal", &[9u8; 64]),
+            // A database carried alone, but its log holds a token: both left.
+            ("cache.db", b"SQLite format 3\0rows"),
+            ("cache.db-wal", b"\x37\x7f\x06\x83 Bearer ghp_x"),
+            // A LevelDB folder: data, all of it.
+            ("ldb/CURRENT", b"MANIFEST-000001\n"),
+            ("ldb/MANIFEST-000001", &[5u8; 64]),
+            ("ldb/000003.log", &[6u8; 64]),
+            ("ldb/LOCK", b""),
+            // One holding a token somewhere: left, all of it.
+            ("ldb2/CURRENT", b"MANIFEST-000002\n"),
+            ("ldb2/MANIFEST-000002", &[5u8; 64]),
+            ("ldb2/000005.ldb", b"\x01\x02 \"refreshToken\" \x03"),
+            ("ldb2/LOCK", b""),
+            // Bytes in no store: left, as before.
+            ("blob", &[7u8; 64]),
+        ];
+        let mut items = Vec::new();
+        for (rel, body) in files {
+            let abs = fabs.join(rel);
+            put(&abs, body, 0o600);
+            let m = std::fs::metadata(&abs).unwrap();
+            let hrel = Path::new(".app").join(rel);
+            let k = kind(&abs, &hrel, &m);
+            items.push((PathBuf::from(rel), m, k));
+        }
+        stores_together(&fabs, Path::new(".app"), &mut items);
+        let got: BTreeMap<String, Kind> = items
+            .into_iter()
+            .map(|(rel, _, k)| (rel.display().to_string(), k))
+            .collect();
+        for (rel, want) in [
+            ("data.db", Kind::Data),
+            ("data.db-wal", Kind::Data),
+            ("data.db-shm", Kind::Data),
+            ("tokens.db", Kind::Private),
+            ("tokens.db-journal", Kind::Private),
+            ("cache.db", Kind::Private),
+            ("cache.db-wal", Kind::Private),
+            ("ldb/CURRENT", Kind::Data),
+            ("ldb/MANIFEST-000001", Kind::Data),
+            ("ldb/000003.log", Kind::Data),
+            ("ldb/LOCK", Kind::Data),
+            ("ldb2/CURRENT", Kind::Private),
+            ("ldb2/MANIFEST-000002", Kind::Private),
+            ("ldb2/000005.ldb", Kind::Private),
+            ("ldb2/LOCK", Kind::Private),
+            ("blob", Kind::Private),
+        ] {
+            assert_eq!(got[rel], want, "{rel}");
+        }
     }
 
     #[test]

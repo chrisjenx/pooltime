@@ -93,8 +93,8 @@ fn scrub(s: &str) -> String {
     }
 }
 
-/// `s` with `home` said `~` where it is a whole path: followed by `/` or by nothing of a name
-/// (`/home/user` is not changed in `/home/username/x`).
+/// `s` with `home` said `~` where it is a whole path: followed by `/`, a sentence's full stop or
+/// nothing of a name (`/home/user` is not changed in `/home/username/x`).
 fn scrub_home(s: &str, home: &str) -> String {
     if home.len() < 2 {
         return s.to_owned();
@@ -103,10 +103,13 @@ fn scrub_home(s: &str, home: &str) -> String {
     let mut rest = s;
     while let Some(at) = rest.find(home) {
         let after = &rest[at + home.len()..];
-        let whole = after
-            .chars()
-            .next()
-            .is_none_or(|c| c == '/' || !(c.is_alphanumeric() || "._-+@".contains(c)));
+        let mut next = after.chars();
+        let whole = match next.next() {
+            None | Some('/') => true,
+            // A sentence's full stop: at the end, or before a space.
+            Some('.') => next.next().is_none_or(char::is_whitespace),
+            Some(c) => !(c.is_alphanumeric() || "_-+@".contains(c)),
+        };
         out.push_str(&rest[..at]);
         out.push_str(if whole { "~" } else { home });
         rest = after;
@@ -634,6 +637,14 @@ mod tests {
         assert_eq!(
             scrub_home("at /home/user: gone", "/home/user"),
             "at ~: gone"
+        );
+        assert_eq!(
+            scrub_home("in /home/user. Then /home/user.", "/home/user"),
+            "in ~. Then ~."
+        );
+        assert_eq!(
+            scrub_home("/home/user.old/x", "/home/user"),
+            "/home/user.old/x"
         );
         assert!(Copy {
             code: Some(12),

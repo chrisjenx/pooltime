@@ -1400,15 +1400,20 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
     `session`, `cookie` and `jwt`) or holding key material that is not one of those (readable by
     others, or not key-shaped), whatever else it holds;
   - a private file that looks like a raw key, whatever its name (an image, a PDF, an SQLite
-    database or a compressed file does not);
+    database or its log, or a compressed file does not);
   - any file, whatever its mode, holding a credential anywhere in it: any PEM block
     (`-----BEGIN`), `PRIVATE KEY`, `Bearer `, a GitHub, GitLab, Slack, npm, Hugging Face,
     Google or AWS token or key (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`,
     `glpat-`, `xoxb-`, `xoxp-`, `xoxa-`, `xoxe-`, `xapp-`, `npm_`, `hf_`, `ya29.`, `AIza`,
     `AKIA`, `ASIA`), an `sk-` or `sk_live_` key, a JWT, or a JSON key `"access_token"`,
-    `"refresh_token"`, `"client_secret"`, `"id_token"`, `"password"`, `"api_key"` or
-    `"apiKey"`;
+    `"refresh_token"`, `"client_secret"`, `"id_token"`, `"password"`, `"api_key"`, `"apiKey"`,
+    `"accessToken"`, `"refreshToken"`, `"clientSecret"` or `"idToken"`;
   - a file that can't be read all through.
+
+  A store that only works whole goes whole or stays whole, never half of it: an SQLite database
+  with its `-wal`, `-shm` and `-journal` files, or a LevelDB folder (`CURRENT` and a
+  `MANIFEST-*`). Its files are judged by the credentials they hold, not by how they look, and
+  when any of them is left, all of them are.
 
   Every other file goes with the session, private ones still private, whatever it is (a ledger,
   a cached page, a script, a config): a file's mode says nothing about what it holds. The search
