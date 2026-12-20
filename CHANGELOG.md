@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.31.0](https://github.com/chrisjenx/pooltime/compare/v1.30.0...v1.31.0) (2026-12-20)
+
+
+### Features
+
+* **secrets:** run deploys with keys from a Bitwarden collection ([#199](https://github.com/chrisjenx/pooltime/issues/199)) ([2bca410](https://github.com/chrisjenx/pooltime/commit/2bca4103e9e17ab522482a7caf2a4af100bf0089))
+
 ## [1.30.0](https://github.com/chrisjenx/pooltime/compare/v1.29.0...v1.30.0) (2026-12-19)
 
 
