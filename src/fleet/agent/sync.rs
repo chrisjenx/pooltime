@@ -140,6 +140,10 @@ struct State {
     /// The paths rule (`rules/portable-paths.md`) was offered once; never again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     paths_rule: bool,
+    /// sha256 of the fleet rule (`rules/pooltime-fleet.md`) as last written here, `""` once it
+    /// was found the user's own; `None`: never offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fleet_rule: Option<String>,
     /// Each repo key's local folder as Claude Code keys it, when its local-scope state was last
     /// agreed: a clone that moved meets the fleet's copy again as at first contact.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -520,6 +524,7 @@ impl Engine {
             },
         );
         self.add_paths_rule(&mut problems);
+        self.keep_fleet_rule(&mut problems);
         self.join_permissions(&mut problems);
         self.seed_trust(&mut problems);
         let settings = SETTINGS.to_owned();
@@ -793,6 +798,33 @@ impl Engine {
             }
         }
         self.state.paths_rule = true;
+    }
+
+    /// Keep `rules/pooltime-fleet.md` current on the seed, when `rules` syncs and the folder is
+    /// there ([`super::share::keep_fleet_rule`]); the others get it through sync.
+    fn keep_fleet_rule(&mut self, problems: &mut Vec<String>) {
+        // Only after a pass reached the server, so the agreed files show whether the rule was
+        // deleted before: a rebuilt or new seed doesn't bring back a rule the user removed.
+        if !self.ctx.cfg.seed
+            || !self.state.seeded
+            || !self.ctx.cfg.dirs.iter().any(|d| d == "rules")
+        {
+            return;
+        }
+        let rules = self.ctx.config_dir.join("rules");
+        if !rules.is_dir() {
+            return;
+        }
+        let key = format!("config/rules/{}", super::share::FLEET_RULE);
+        if self.state.fleet_rule.is_none() && self.state.files.get(&key).is_some_and(|a| a.deleted)
+        {
+            self.state.fleet_rule = Some(String::new());
+            return;
+        }
+        match super::share::keep_fleet_rule(&rules, self.state.fleet_rule.as_deref()) {
+            Ok(v) => self.state.fleet_rule = v,
+            Err(e) => problems.push(format!("fleet rule: {e:#}")),
+        }
     }
 
     /// Files of the config dir (relative paths) that sync as scripts: those this profile's

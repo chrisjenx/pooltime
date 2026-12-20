@@ -2554,7 +2554,9 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   `~/…` (`~/src/app/src` on a mini that cloned it to `~/src/app`); other home paths are swapped as
   in every shared file. Only a whole path counts (not one inside a longer path or name). The seed
   also adds the rule `rules/portable-paths.md` (described under [Kept per machine](#kept-per-machine))
-  once, when its profile has a `rules` folder; the other machines get it through sync. A machine on
+  once, when its profile has a `rules` folder; the other machines get it through sync. It also
+  adds and keeps current `rules/pooltime-fleet.md` (see the fleet rule under
+  [Kept per machine](#kept-per-machine)), after its first pass reaches the server. A machine on
   an older pooltime writes the marker as it is; once updated, the agent replaces a marker it finds
   in a memory file with that machine's clone.
 - **Memory of a moved repo:** Claude Code keeps memory under the project's path, so a repo moved or
@@ -3322,6 +3324,17 @@ marker and filled back in on each machine, so paths fit every machine.
 **Paths rule:** sharing adds one rule, `rules/portable-paths.md`, asking every session to write
 lasting paths relative to the repo or with `~`/`$HOME`, never as an absolute home path. It is added
 once; edit or delete it as you like.
+
+**Fleet rule:** sharing also adds `rules/pooltime-fleet.md`, so every session, in any project,
+knows it is on a fleet machine: machines and checkouts are temporary and unattended, keys come
+from [`pooltime secrets`](secrets.md) rather than the machine's disk, sign-ins arrive from the
+laptop, `pooltime ssh` reaches the other machines, and what must outlast the session goes to git,
+project memory or Bitwarden. A new pooltime brings its newer text while the file still holds text
+pooltime wrote; once you edit or delete it, it is left alone, also by a machine that joins or is
+rebuilt later. Through the fleet server only the seed writes it (the others get it through sync),
+once its profile has a `rules` folder (`pooltime agent share --server --seed`, and answering
+the seed at `agent join`, make one when it is missing); in a shared folder, `.pooltime-fleet-rule` at the share's
+top records what was written last.
 
 #### How files stay in step
 
