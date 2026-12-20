@@ -664,7 +664,7 @@ mod tests {
     async fn an_open_attach_closes_when_its_session_starts_moving() {
         use tokio_tungstenite::tungstenite::protocol::Role;
         let fp = FakeProfiles::new(&[".claude-a"]);
-        // The fake `claude attach` stays up until it is hung up.
+        // The fake `claude attach` says "attached", then stays up until it is hung up.
         std::fs::write(fp.dir(0).join("attach-wait"), "").unwrap();
         let cwd = fp.root().to_string_lossy().into_owned();
         let sid = "a77ac401-0000-0000-0000-000000000001";
@@ -684,7 +684,20 @@ mod tests {
         view.send(Message::Text(start.to_text().into()))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Marked moving only once the attach is up (its output arrives): marked earlier, the
+        // start itself would be refused, with another message.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut out = Vec::new();
+            while !out.windows(8).any(|w| w == b"attached") {
+                match view.next().await {
+                    Some(Ok(Message::Binary(b))) => out.extend_from_slice(&b),
+                    Some(Ok(_)) => {}
+                    other => panic!("the stream ended before the attach was up: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the attach is up");
         assert!(!served.is_finished(), "the attach is open");
         crate::fleet::claude::lock::set_moving(sid, "mini-1");
         let message = tokio::time::timeout(Duration::from_secs(10), async {
