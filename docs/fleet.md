@@ -1115,8 +1115,8 @@ headless install is `remote`. In `pooltime view`, `Ctrl+G` on a session opens a 
 `@remote`, `@local` and each machine that can take it, with its load; `Enter` moves. While the
 session is moving, `Ctrl+G` offers **abort move** instead. The phone app has **Move to…** in a
 session's menu ([mobile.md](mobile.md#moving-a-session)). From inside a session, type
-`/pooltime-fleet:move @remote` (or a machine, or `@local`), or just ask it to move; it uses the
-`fleet_move` tool ([below](#moving-a-session-from-inside-it-fleet_move-and-pooltime-fleetmove)). The action is hidden when the fleet
+`/pooltime:move @remote` (or a machine, or `@local`; with the pooltime plugin), or just ask it to
+move; it uses the `fleet_move` tool ([below](#moving-a-session-from-inside-it-fleet_move-and-pooltimemove)). The action is hidden when the fleet
 server is too old to move sessions.
 
 **What the owner sees.** The session's row says `moving → mini-1 · packing`, and the step changes as
@@ -3164,19 +3164,27 @@ Both take `session`: the session id `fleet_start` answered, its job id, or its e
 only one session has it). This lets a session clean up after the ones it started, for example
 removing a helper once its pull request is merged.
 
-### Moving a session from inside it: `fleet_move` and `/pooltime-fleet:move`
+### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 
-- `fleet_move { to, session? }`: moves a session in the same profile to `to` (a machine,
+- `fleet_move { to, session }`: moves a session in the same profile to `to` (a machine,
   `@remote` or `@local`), exactly as `pooltime fleet move` without `--force`
-  ([Moving a session](#moving-a-session)). Without `session` it moves the calling session: the
-  header helper sends Claude Code's `CLAUDE_CODE_SESSION_ID` as `X-Pooltime-Session` (to the
-  fleet's own tools only), and when it can't, the tool answers that the id is in that variable.
-  It answers at once; the session winds down when its turn ends.
-- The server also offers an MCP prompt, `move`, which Claude Code lists in the `/` menu as
-  `/pooltime-fleet:move`. `/pooltime-fleet:move @remote` (or a machine name, or `@local`) has the
-  session call `fleet_move` and end its turn; with no argument it lists the machines and asks.
-  It is a prompt, not an MCP skill: Claude Code turns MCP skills off behind a custom
-  `ANTHROPIC_BASE_URL` such as the pool.
+  ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
+  moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
+  it is left out). It answers at once; the session winds down when its turn ends.
+- The pooltime plugin for Claude Code (in this repo, `plugins/pooltime`) adds the skill
+  `/pooltime:move [machine | @remote | @local]`: the session calls `fleet_move` with its own id
+  (Claude Code fills in `${CLAUDE_SESSION_ID}`) and ends its turn; with no argument it lists the
+  machines and asks. Install it once, on any machine of the fleet (profile sync installs it on
+  the others):
+
+  ```sh
+  claude plugin marketplace add chrisjenx/pooltime
+  claude plugin install pooltime@pooltime
+  ```
+
+  It is a plugin skill because Claude Code names MCP prompts `/mcp__<server>__<prompt>` (no
+  argument hints or suggestions) and turns MCP skills off behind a custom `ANTHROPIC_BASE_URL`
+  such as the pool; plugin skills work there.
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
@@ -3294,6 +3302,13 @@ installed at a time on each machine; a second request answers at once that the m
 `[actions] show_apps = false`, and only on macOS by default), and the calling machine must list
 `actions.send`. The tool says which one is missing. An emulator window opened earlier is not
 brought to the front.
+
+### Deploying from any machine: `pooltime secrets`
+
+A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
+read-only "fleet" account can see, even with the laptop off:
+`pooltime secrets run Deploy -- ./deploy.sh`. Set it up once per machine with
+`pooltime secrets setup`. See [Deploy keys](secrets.md).
 
 ### Peers: trust and limits
 

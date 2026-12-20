@@ -74,23 +74,10 @@ async fn handle(
         return Ok(rpc_error(id, INVALID_REQUEST, "method must be a string"));
     };
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
-    // The calling session, when its machine's header helper could tell (Claude Code's
-    // `CLAUDE_CODE_SESSION_ID`): what `fleet_move` moves when not told otherwise.
-    let own = headers
-        .get(SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| valid_session_header(v))
-        .map(str::to_owned);
     let result = match method {
         "initialize" => initialize(&params),
         "ping" => json!({}),
         "tools/list" => tools(),
-        "prompts/list" => prompts(),
-        "prompts/get" => match prompt(&params) {
-            Ok(v) => v,
-            Err(e) => return Ok(rpc_error(id, INVALID_PARAMS, &e)),
-        },
         "tools/call" => {
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match params.get("name").and_then(Value::as_str) {
@@ -101,7 +88,7 @@ async fn handle(
                     fleet_end(&state, &caller, &profile, &args, End::Remove).await
                 }
                 Some("fleet_fetch") => fleet_fetch(&state, &caller, &profile, &args).await,
-                Some("fleet_move") => fleet_move(&state, &caller, &profile, &args, own.as_deref()),
+                Some("fleet_move") => fleet_move(&state, &caller, &profile, &args),
                 Some("fleet_show_app") => fleet_show_app(&state, &caller, &profile, &args).await,
                 Some("fleet_action_status") => {
                     fleet_action_status(&state, &caller, &profile, &args)
@@ -137,7 +124,6 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": {
             "tools": { "listChanged": false },
-            "prompts": { "listChanged": false },
         },
         "serverInfo": { "name": "pooltime-fleet", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "The pooltime fleet: fleet_machines lists the machines serving this \
@@ -204,14 +190,14 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_move",
-            "description": "Move a Claude Code session in this profile (by default this session) to another fleet machine: its conversation, its uncommitted work, its ignored notes and its schedules go with it, and it carries on there as the same session, told it moved. It starts when the current turn ends, so after calling it finish your reply briefly and stop. Answers the move's id and the machine, or why it can't move there.",
+            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes and its schedules go with it, and it carries on there as the same session, told it moved. It starts when the current turn ends, so after calling it finish your reply briefly and stop. Answers the move's id and the machine, or why it can't move there.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location" },
-                    "session": { "type": "string", "description": "The session to move: its id, job id or exact name. Leave out for this session; if the answer asks for it, it is in $CLAUDE_CODE_SESSION_ID" },
+                    "session": { "type": "string", "description": "The session to move: its id, job id or exact name. This session's id is in $CLAUDE_CODE_SESSION_ID (run `echo $CLAUDE_CODE_SESSION_ID`)" },
                 },
-                "required": ["to"],
+                "required": ["to", "session"],
                 "additionalProperties": false,
             },
         },
@@ -243,68 +229,8 @@ fn tools() -> Value {
     ]})
 }
 
-/// The header the agent's header helper sends with the calling session's id.
-const SESSION_HEADER: &str = "x-pooltime-session";
-
-/// A session id: letters, digits, `-` and `_` (a UUID, as Claude Code makes them), never
-/// anything else.
-fn valid_session_header(v: &str) -> bool {
-    !v.is_empty()
-        && v.len() <= 64
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn prompts() -> Value {
-    json!({ "prompts": [{
-        "name": "move",
-        "title": "Move this session",
-        "description": "Move this session to another fleet machine, with its conversation, uncommitted work and schedules",
-        "arguments": [{
-            "name": "to",
-            "description": "A machine name, @remote or @local",
-            "required": false,
-        }],
-    }]})
-}
-
-fn prompt(params: &Value) -> Result<Value, String> {
-    if params.get("name").and_then(Value::as_str) != Some("move") {
-        return Err("no such prompt; the only one is `move`".into());
-    }
-    let to = params
-        .pointer("/arguments/to")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
-    let text = match to {
-        Some(to) => format!(
-            "Move this session to `{to}`: call the pooltime-fleet tool fleet_move with \
-             to = \"{to}\". If it asks for `session`, run `echo $CLAUDE_CODE_SESSION_ID` with \
-             Bash and call it again with that. If it answers that the move started, say in one \
-             line where you are with your work, then end your turn: the move happens when it \
-             ends. If it can't move, say why."
-        ),
-        None => "Move this session to another fleet machine: call the pooltime-fleet tool \
-             fleet_machines, show me the machines that could take it (with their load) and \
-             ask me which one, or @remote / @local; then move it with fleet_move."
-            .to_owned(),
-    };
-    Ok(json!({
-        "description": "Move this session to another fleet machine",
-        "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
-    }))
-}
-
-/// `fleet_move`: move `session` (else the calling session, `own`) to `to`, as
-/// `pooltime fleet move` does (never forced).
-fn fleet_move(
-    state: &Shared,
-    caller: &str,
-    profile: &str,
-    args: &Value,
-    own: Option<&str>,
-) -> Value {
+/// `fleet_move`: move `session` to `to`, as `pooltime fleet move` does (never forced).
+fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
@@ -313,9 +239,9 @@ fn fleet_move(
             "fleet_move needs `to`: a machine (see fleet_machines), @remote or @local",
         );
     };
-    let Some(name) = arg(args, "session").or(own) else {
+    let Some(name) = arg(args, "session") else {
         return tool_error(
-            "fleet_move needs `session` here: this session's id is in $CLAUDE_CODE_SESSION_ID \
+            "fleet_move needs `session`: this session's id is in $CLAUDE_CODE_SESSION_ID \
              (run `echo $CLAUDE_CODE_SESSION_ID`)",
         );
     };
@@ -2527,20 +2453,12 @@ mod tests {
         assert!(split_project("-x/app").is_err());
     }
 
-    async fn rpc_as(
-        state: &Arc<FleetState>,
-        token: &str,
-        session: Option<&str>,
-        msg: Value,
-    ) -> Value {
-        let mut req = Request::builder()
+    async fn rpc_as(state: &Arc<FleetState>, token: &str, msg: Value) -> Value {
+        let req = Request::builder()
             .method("POST")
             .uri("/fleet/v1/fleet-mcp/personal")
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json");
-        if let Some(s) = session {
-            req = req.header("x-pooltime-session", s);
-        }
         let resp = crate::fleet::server::router(state.clone())
             .oneshot(req.body(Body::from(msg.to_string())).unwrap())
             .await
@@ -2552,16 +2470,10 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    async fn move_call(
-        state: &Arc<FleetState>,
-        token: &str,
-        session: Option<&str>,
-        args: Value,
-    ) -> Value {
+    async fn move_call(state: &Arc<FleetState>, token: &str, args: Value) -> Value {
         rpc_as(
             state,
             token,
-            session,
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                    "params": {"name": "fleet_move", "arguments": args}}),
         )
@@ -2570,92 +2482,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_move_prompt_is_listed_and_asks_for_fleet_move() {
+    async fn fleet_move_is_listed_and_there_are_no_prompts() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
         let laptop = three(&state);
         let init = rpc_as(
             &state,
             &laptop,
-            None,
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
         )
         .await;
-        assert!(init["result"]["capabilities"]["prompts"].is_object());
+        // `/pooltime:move` is the plugin's skill now, not an MCP prompt.
+        assert!(init["result"]["capabilities"]["prompts"].is_null());
         let tools = rpc_as(
             &state,
             &laptop,
-            None,
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
         )
         .await;
-        assert!(tools["result"]["tools"]
+        let mv = tools["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["name"] == "fleet_move"));
-        let list = rpc_as(
-            &state,
-            &laptop,
-            None,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/list"}),
-        )
-        .await;
-        assert_eq!(list["result"]["prompts"][0]["name"], "move");
-        let got = rpc_as(
-            &state,
-            &laptop,
-            None,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/get",
-                   "params": {"name": "move", "arguments": {"to": "@remote"}}}),
-        )
-        .await;
-        let text = got["result"]["messages"][0]["content"]["text"]
-            .as_str()
+            .find(|t| t["name"] == "fleet_move")
+            .cloned()
             .unwrap();
-        assert!(
-            text.contains("fleet_move") && text.contains("\"@remote\""),
-            "{text}"
-        );
-        let bare = rpc_as(
-            &state,
-            &laptop,
-            None,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/get", "params": {"name": "move"}}),
-        )
-        .await;
-        let text = bare["result"]["messages"][0]["content"]["text"]
-            .as_str()
-            .unwrap();
-        assert!(text.contains("fleet_machines"), "{text}");
-        let other = rpc_as(
-            &state,
-            &laptop,
-            None,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "prompts/get", "params": {"name": "nope"}}),
-        )
-        .await;
-        assert_eq!(other["error"]["code"], INVALID_PARAMS);
+        assert_eq!(mv["inputSchema"]["required"], json!(["to", "session"]));
     }
 
     #[tokio::test]
-    async fn fleet_move_moves_the_calling_session_or_says_how_to_name_it() {
+    async fn fleet_move_moves_the_named_session_or_says_how_to_name_it() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
         let laptop = with_sessions(&state);
-        // No session named and none in the header: it says where this session's id is.
-        let r = move_call(&state, &laptop, None, json!({"to": "mini-2"})).await;
+        // No session named: it says where this session's id is.
+        let r = move_call(&state, &laptop, json!({"to": "mini-2"})).await;
         assert_eq!(r["isError"], true);
         assert!(result_text(&r).contains("CLAUDE_CODE_SESSION_ID"), "{r}");
-        // The header names the session: it is found, and the server says why it can't move
-        // (no folder in a repo here).
-        let r = move_call(&state, &laptop, Some("s-1111"), json!({"to": "mini-2"})).await;
+        // Named, it is found, and the server says why it can't move (no folder in a repo here).
+        let r = move_call(
+            &state,
+            &laptop,
+            json!({"to": "mini-2", "session": "s-1111"}),
+        )
+        .await;
         assert_eq!(r["isError"], true);
         assert!(result_text(&r).contains("\"watch slack\""), "{r}");
         assert!(result_text(&r).contains("in no repo"), "{r}");
-        // A bad header is ignored.
-        let r = move_call(&state, &laptop, Some("s 1111;"), json!({"to": "mini-2"})).await;
-        assert!(result_text(&r).contains("CLAUDE_CODE_SESSION_ID"), "{r}");
 
         // Both minis can move sessions, on a tested Claude Code, and the session is in the repo.
         let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
@@ -2677,18 +2550,22 @@ mod tests {
             reg.report("mini-1", m1, Instant::now());
             reg.report("mini-2", m2, Instant::now());
         }
-        let r = move_call(&state, &laptop, Some("s-1111"), json!({"to": "mini-2"})).await;
+        let r = move_call(
+            &state,
+            &laptop,
+            json!({"to": "mini-2", "session": "s-1111"}),
+        )
+        .await;
         assert_eq!(r["isError"], false, "{r}");
         let t = result_text(&r);
         assert!(
             t.starts_with("Moving \"watch slack\" from mini-1 to mini-2 (move m"),
             "{t}"
         );
-        // Named explicitly it works the same (here: already moving).
+        // By its name it is the same session (here: already moving).
         let r = move_call(
             &state,
             &laptop,
-            None,
             json!({"to": "mini-2", "session": "watch slack"}),
         )
         .await;

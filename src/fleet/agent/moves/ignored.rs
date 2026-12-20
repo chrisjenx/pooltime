@@ -5,7 +5,8 @@
 //! 1. the checkout's `.pooltime/move` file: a file matching a `+pattern` line is always carried,
 //!    one matching a `-pattern` line never (the last matching line wins);
 //! 2. files in a build or dependency folder ([`SKIP_DIRS`], [`BUILD_DIR_NAMES`]) at any depth,
-//!    `.DS_Store` and `*.log` are left (not listed as skipped: they are rebuilt or noise);
+//!    `.DS_Store`, `*.log` and Claude Code's own locks (`.claude/*.lock`) are left (not listed as
+//!    skipped: they are rebuilt or noise);
 //! 3. files the session wrote are always carried, whatever their size;
 //! 4. `.env*` and `*.local*` files are always carried;
 //! 5. the rest: each at most [`FILE_MAX`], smallest first until [`TOTAL_MAX`] in all (the
@@ -362,7 +363,12 @@ pub fn select(top: &Path, written: &[PathBuf]) -> Selection {
         let in_skip_dir = rel
             .parent()
             .is_some_and(|p| p.components().any(|c| is_skip_dir(c.as_os_str())));
-        let noise = in_skip_dir || name == ".DS_Store" || name.ends_with(".log");
+        // Claude Code's locks (`.claude/scheduled_tasks.lock`) name a process here.
+        let claude_lock = name.ends_with(".lock")
+            && rel
+                .parent()
+                .is_some_and(|p| p.file_name() == Some(OsStr::new(".claude")));
+        let noise = in_skip_dir || claude_lock || name == ".DS_Store" || name.ends_with(".log");
         if meta.is_symlink() {
             // Never carried (its target may be anywhere), but listed, unless it is noise.
             if rule == Some(Rule::Carry) || !noise {
@@ -487,8 +493,9 @@ mod tests {
 
     #[test]
     fn skip_dirs_never_carried() {
-        let (_t, top) = repo("node_modules/\nsub/\n*.log\n.DS_Store\n");
+        let (_t, top) = repo("node_modules/\nsub/\n*.log\n.DS_Store\n.claude/*.lock\n");
         put(&top, "node_modules/x.js", 10);
+        put(&top, ".claude/scheduled_tasks.lock", 10);
         put(&top, "sub/target/debug/x", 10);
         put(&top, "sub/keep.txt", 10);
         put(&top, "run.log", 10);

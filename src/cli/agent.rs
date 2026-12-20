@@ -849,14 +849,8 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
         let url = std::env::var("CLAUDE_CODE_MCP_SERVER_URL").ok();
         // Claude Code shows nothing when a helper fails (it falls back to OAuth): every refusal
         // is logged for `pooltime agent mcp list`.
-        let answer = AgentConfig::load(fdir).and_then(|cfg| {
-            agent::mcp::header_json_for(
-                &cfg.server,
-                &cfg.token,
-                url.as_deref(),
-                std::env::var("CLAUDE_CODE_SESSION_ID").ok().as_deref(),
-            )
-        });
+        let answer = AgentConfig::load(fdir)
+            .and_then(|cfg| agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref()));
         return match answer {
             Ok(h) => {
                 println!("{h}");
@@ -1510,6 +1504,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let mut report = agent::doctor::run(&cfg).await;
             report.lines.extend(agent::doctor::local_checks(paths));
             report.lines.extend(sync_checks(&cfg, &dir));
+            report.lines.extend(super::secrets::doctor_checks());
             for line in &report.lines {
                 println!("{line}");
             }

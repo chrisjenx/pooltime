@@ -20,6 +20,7 @@ pub mod redact;
 pub mod release;
 pub mod remote_admin;
 pub mod routing;
+pub mod secrets;
 pub mod server;
 pub mod service;
 pub mod signin;

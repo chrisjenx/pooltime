@@ -118,6 +118,7 @@ pooltime update                       # latest release, service moved onto it wi
 | [Debugging](docs/debugging.md) | find and explain a failed request, debug mode, doctor |
 | [Configuration](docs/configuration.md) | every `config.toml` key and `POOLTIME_*` variable |
 | [Fleet](docs/fleet.md) | preview: sessions on several machines in one terminal (server, agents, view) |
+| [Deploy keys](docs/secrets.md) | run a deploy on any fleet machine with keys from a Bitwarden collection (`pooltime secrets`) |
 | [Fleet rollout](docs/fleet-rollout.md) | runbook and Ansible playbooks for adding Mac minis as fleet agents |
 | [Phone app](docs/mobile.md) | preview: the Android and iOS app; join, chat, pool status, building it |
 | [Remote access](docs/remote-access.md) | Tailscale or a reverse proxy (Traefik, Caddy, nginx); what is safe to expose |

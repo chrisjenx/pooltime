@@ -1268,42 +1268,21 @@ pub fn denied_project_servers(
 /// which Claude Code puts in `CLAUDE_CODE_MCP_SERVER_URL`), so the helper can't be pointed
 /// elsewhere.
 pub fn header_json(server: &str, token: &str, server_url: Option<&str>) -> Result<String> {
-    header_json_for(server, token, server_url, None)
-}
-
-/// [`header_json`], plus the calling session's id (Claude Code's `CLAUDE_CODE_SESSION_ID`, as
-/// `X-Pooltime-Session`) for the fleet's own MCP tools, so `fleet_move` knows which session asks.
-/// Never sent to a brokered server.
-pub fn header_json_for(
-    server: &str,
-    token: &str,
-    server_url: Option<&str>,
-    session: Option<&str>,
-) -> Result<String> {
     let base = server.trim_end_matches('/');
     let prefix = format!("{base}{PROXY_PREFIX}");
     let pool = format!("{base}{POOL_MCP_PATH}");
     let fleet = format!("{base}{FLEET_MCP_PREFIX}");
-    let mut own_tools = false;
     match server_url {
         Some(u) if u.starts_with(&prefix) || u == pool => {}
-        Some(u) if u.len() > fleet.len() && u.starts_with(&fleet) => own_tools = true,
+        Some(u) if u.len() > fleet.len() && u.starts_with(&fleet) => {}
         Some(_) => anyhow::bail!("refused: CLAUDE_CODE_MCP_SERVER_URL is not this agent's fleet server proxy ({prefix}…)"),
         None => anyhow::bail!(
             "refused: CLAUDE_CODE_MCP_SERVER_URL is not set (this is Claude Code's headersHelper for brokered MCP servers)"
         ),
     }
-    let mut headers = json!({ "Authorization": format!("Bearer {token}") });
-    if let Some(sid) = session.filter(|s| {
-        own_tools
-            && !s.is_empty()
-            && s.len() <= 64
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    }) {
-        headers["X-Pooltime-Session"] = json!(sid);
-    }
-    Ok(serde_json::to_string(&headers)?)
+    Ok(serde_json::to_string(
+        &json!({ "Authorization": format!("Bearer {token}") }),
+    )?)
 }
 
 /// The helper's refusals, for `pooltime agent mcp list` (Claude Code doesn't show them): one
@@ -1684,37 +1663,6 @@ mod tests {
         .unwrap_err();
         assert!(!format!("{e:#}").contains("tok-1"));
         assert!(header_json("https://fleet.example.com", "tok-1", None).is_err());
-        // The calling session goes to the fleet's own tools only, and only a session id.
-        let sid = "0b5e6c2a-1111-4222-8333-444455556666";
-        let fleet_url = "https://fleet.example.com/fleet/v1/fleet-mcp/personal";
-        let v: serde_json::Value = serde_json::from_str(
-            &header_json_for(
-                "https://fleet.example.com",
-                "tok-1",
-                Some(fleet_url),
-                Some(sid),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(v["X-Pooltime-Session"], sid);
-        let pool = format!("https://fleet.example.com{POOL_MCP_PATH}");
-        let v: serde_json::Value = serde_json::from_str(
-            &header_json_for("https://fleet.example.com", "tok-1", Some(&pool), Some(sid)).unwrap(),
-        )
-        .unwrap();
-        assert!(v.get("X-Pooltime-Session").is_none());
-        let v: serde_json::Value = serde_json::from_str(
-            &header_json_for(
-                "https://fleet.example.com",
-                "tok-1",
-                Some(fleet_url),
-                Some("a b\n"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(v.get("X-Pooltime-Session").is_none());
     }
 
     /// The state saved before the write names a new server; if that write then fails, the next

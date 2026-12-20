@@ -832,6 +832,11 @@ async fn go_removes_stale_job_record_first() {
     assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
     assert!(done.started_job);
     assert!(done.finished());
+    // Started: the bundle's refs are no longer needed.
+    assert_eq!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
     let calls = w.tgt.calls();
     let rm = index_of(&calls, &format!("rm {}", w.job));
     let resume = index_of(&calls, &format!("--bg --resume {}", w.sid));
