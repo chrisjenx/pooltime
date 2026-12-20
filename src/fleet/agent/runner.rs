@@ -849,11 +849,15 @@ async fn share_loop(
     let mut next_broker = Instant::now();
     let mut broker_cfg = (cfg.mcp_broker.clone(), cfg.role);
     let mut broker_warned = false;
+    // Which handed-over names keep their deny for a used-up sign-in Claude Code still holds.
+    let mut deny_check = DenyCheck::default();
     let mut adopt_said: Vec<String> = Vec::new();
     // A running adopt pass (`[mcp_broker] adopt`), its own task: whatever it waits on (the
     // fleet server, a Keychain item) never holds up the rest of this loop.
-    let mut adopt_task: Option<(tokio::task::JoinHandle<Vec<String>>, Instant)> = None;
+    let mut adopt_task: Option<(tokio::task::JoinHandle<AdoptDone>, Instant)> = None;
     let mut next_adopt = Instant::now();
+    // Passes that hit a Keychain failure come further and further apart.
+    let mut adopt_backoff = AdoptBackoff::default();
     // A running credentials pass (`[credentials] adopt`), its own task, and what it last said.
     let mut cred_task: Option<tokio::task::JoinHandle<Vec<String>>> = None;
     let mut next_cred = Instant::now();
@@ -964,13 +968,23 @@ async fn share_loop(
         if let Some((h, started)) = &adopt_task {
             if h.is_finished() {
                 if let Some((h, _)) = adopt_task.take() {
-                    if let Ok(lines) = h.await {
+                    if let Ok((lines, keychain_failed)) = h.await {
                         for l in &lines {
                             if !adopt_said.contains(l) {
                                 tracing::info!("mcp adopt: {l}");
                             }
                         }
                         adopt_said = lines;
+                        deny_check.dirty = true;
+                        let (wait, said) = adopt_backoff.after(keychain_failed);
+                        match said {
+                            Some(BackoffSaid::Failing(l)) => tracing::warn!("mcp adopt: {l}"),
+                            Some(BackoffSaid::Working(l)) => tracing::info!("mcp adopt: {l}"),
+                            None => {}
+                        }
+                        if let Some(w) = wait {
+                            next_adopt = Instant::now() + w;
+                        }
                     }
                 }
                 adopt_slow_said = false;
@@ -990,7 +1004,10 @@ async fn share_loop(
             next_broker = Instant::now();
         }
         // Adopting turned off with a sign-in still held out of Claude Code's store: it goes back.
-        let restore = !fresh.mcp_broker.adopt && super::adopt::holds(&state_dir, &profile);
+        // (And hand-overs left unsettled are settled, through the fleet server only.)
+        let restore = !fresh.mcp_broker.adopt
+            && (super::adopt::holds_to_settle(&state_dir, &profile)
+                || super::adopt::unsettled_due(&state_dir, &profile));
         if ((link.is_some() && fresh.mcp_broker.adopt) || restore)
             && adopt_task.is_none()
             && Instant::now() >= next_adopt
@@ -1060,7 +1077,26 @@ async fn share_loop(
                     config_dir: &default.dir,
                     sync_on: current.server,
                 };
-                deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
+                let failed = deliver_broker(
+                    link,
+                    cfg,
+                    &broker_cfg,
+                    &place,
+                    &mut broker_warned,
+                    &mut deny_check,
+                )
+                .await;
+                // A failed read of Claude Code's store for it backs off like an adopt pass's.
+                if failed == Some(true) {
+                    let (wait, said) = adopt_backoff.after(true);
+                    if let Some(BackoffSaid::Failing(l)) = said {
+                        tracing::warn!("mcp adopt: {l}");
+                    }
+                    if let Some(w) = wait {
+                        deny_check.not_before = Some(Instant::now() + w);
+                        next_adopt = next_adopt.max(Instant::now() + w);
+                    }
+                }
             }
         }
         // `crossSessionInbound` while peers are on here (`[peers] inbound`, and the profile
@@ -1368,8 +1404,61 @@ struct BrokerPlace<'a> {
     sync_on: bool,
 }
 
+/// What an adopt pass said (lines) and whether it hit a Keychain failure.
+type AdoptDone = (Vec<String>, bool);
+
 /// An adopt pass running longer than this is said to be (once).
 const ADOPT_PASS_SLOW: Duration = Duration::from_secs(10 * 60);
+
+/// The wait before the next adopt pass after the first one in a row that hit a Keychain
+/// failure; it doubles with each further one, up to [`ADOPT_BACKOFF_MAX`].
+const ADOPT_BACKOFF_FIRST: Duration = Duration::from_secs(2 * 60);
+const ADOPT_BACKOFF_MAX: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Adopt passes that keep hitting a Keychain failure (a read refused, or killed waiting on a
+/// dialog nobody answered) come further apart, so the agent never pokes the Keychain each minute
+/// for nothing; said once when that starts and once when it ends.
+#[derive(Debug, Default)]
+struct AdoptBackoff {
+    /// The current wait, while passes fail.
+    wait: Option<Duration>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackoffSaid {
+    Failing(String),
+    Working(String),
+}
+
+impl AdoptBackoff {
+    /// After a pass (`failed`: it hit a Keychain failure): the wait before the next one, when
+    /// longer than the usual, and what to log, only when the state changed.
+    fn after(&mut self, failed: bool) -> (Option<Duration>, Option<BackoffSaid>) {
+        if !failed {
+            return (
+                None,
+                self.wait.take().map(|_| {
+                    BackoffSaid::Working("passes work again: they run each minute again".into())
+                }),
+            );
+        }
+        let (wait, said) = match self.wait {
+            None => (
+                ADOPT_BACKOFF_FIRST,
+                Some(BackoffSaid::Failing(format!(
+                    "a pass couldn't read Claude Code's Keychain item or settle a sign-in (see \
+                     above): the agent tries again in {} min, then less and less often (up to \
+                     every {} h), and never waits on a dialog",
+                    ADOPT_BACKOFF_FIRST.as_secs() / 60,
+                    ADOPT_BACKOFF_MAX.as_secs() / 3600
+                ))),
+            ),
+            Some(w) => ((w * 2).min(ADOPT_BACKOFF_MAX), None),
+        };
+        self.wait = Some(wait);
+        (Some(wait), said)
+    }
+}
 
 /// What an adopt pass works on, owned (it runs as its own task).
 struct AdoptPlace {
@@ -1384,14 +1473,17 @@ struct AdoptPlace {
 }
 
 /// Move the MCP sign-ins Claude Code made here into the broker (`[mcp_broker] adopt`), so a
-/// server the owner signs in to on this machine reaches every machine. A Keychain write never
-/// asks (nobody would see the dialog): it fails at once, and the name is used through the broker
-/// anyway (the deny keeps Claude Code here off its own copy). With adopting off, only puts back
-/// sign-ins still held out of Claude Code's store. What it did, as lines (names and reasons only).
-async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
+/// server the owner signs in to on this machine reaches every machine. A Keychain call never
+/// waits on a dialog (nobody would see it): it is stopped within seconds and fails, and the name
+/// is used through the broker anyway (the deny keeps Claude Code here off its own copy). With
+/// adopting off, only puts back sign-ins still held out of Claude Code's store. What it did, as
+/// lines (names and reasons only), and whether it hit a Keychain failure ([`AdoptBackoff`]).
+async fn adopt_pass(p: AdoptPlace) -> AdoptDone {
     if !p.restore && super::sync::find_pooltime(&p.home).is_none() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
+    // Only this pass reads Claude Code's Keychain item in the agent, one at a time.
+    let failures = crate::claude_code::mcp_oauth::keychain_failures();
     let pass = super::adopt::Pass {
         cfg: &p.cfg,
         state_dir: &p.state_dir,
@@ -1405,13 +1497,17 @@ async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
         client: None,
         sessions: super::adopt::claude_processes,
         settle: super::adopt::SETTLE,
+        retry_stuck: false,
     };
     let r = if p.restore {
         super::adopt::restore(&pass, false).await
     } else {
         super::adopt::run(&pass).await
     };
-    super::adopt::describe(&r)
+    (
+        super::adopt::describe(&r),
+        r.back_off || crate::claude_code::mcp_oauth::keychain_failures() > failures,
+    )
 }
 
 /// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when
@@ -1425,13 +1521,28 @@ async fn deliver_broker(
     (broker, role): &(super::mcp::BrokerConfig, crate::fleet::proto::MachineRole),
     place: &BrokerPlace<'_>,
     warned: &mut bool,
-) {
+    deny: &mut DenyCheck,
+) -> Option<bool> {
     use crate::fleet::proto::McpBrokerList;
     let pool_name = crate::claude_code::mcp::MCP_SERVER_NAME;
     // Names this machine handed to the broker (`agent mcp adopt`) are used here whatever `use`
-    // says: their sign-in left this machine.
-    let adopted = super::adopt::adopted(place.state_dir, place.profile);
+    // says: their sign-in left this machine. A record that can't be read changes nothing (its
+    // denies stay: fail closed).
+    let adopted = match super::adopt::adopted_checked(place.state_dir, place.profile) {
+        Ok(a) => a,
+        Err(e) => {
+            let line = format!("{e:#}");
+            if !deny.said.contains(&line) {
+                tracing::warn!("mcp broker: {line}: brokered servers and their denies left as they are until it can be read");
+                deny.said.push(line);
+            }
+            return None;
+        }
+    };
     let enabled = broker.enabled(*role);
+    // What the broker serves for this profile, when known: a name handed over from here that it
+    // no longer serves has no successor there to protect.
+    let mut listed: Option<Vec<(String, Option<String>)>> = None;
     let (servers, pool, pool_off): (Vec<crate::fleet::proto::McpBrokered>, bool, Option<String>) =
         if !enabled && adopted.is_empty() {
             (Vec::new(), false, None)
@@ -1458,23 +1569,32 @@ async fn deliver_broker(
             {
                 Ok(r) => match json_of::<McpBrokerList>(r).await {
                     Ok(l) => (
-                        l.servers
-                            .into_iter()
-                            .filter(|s| {
-                                s.profile == place.profile
-                                    && super::adopt::used_here(
-                                        broker,
-                                        *role,
-                                        &adopted,
-                                        &s.name,
-                                        s.repo.as_deref(),
-                                    )
-                            })
-                            .collect(),
+                        {
+                            listed = Some(
+                                l.servers
+                                    .iter()
+                                    .filter(|s| s.profile == place.profile)
+                                    .map(|s| (s.name.clone(), s.repo.clone()))
+                                    .collect(),
+                            );
+                            l.servers
+                        }
+                        .into_iter()
+                        .filter(|s| {
+                            s.profile == place.profile
+                                && super::adopt::used_here(
+                                    broker,
+                                    *role,
+                                    &adopted,
+                                    &s.name,
+                                    s.repo.as_deref(),
+                                )
+                        })
+                        .collect(),
                         enabled && l.pool_mcp && !broker.skip.iter().any(|n| n == pool_name),
                         l.pool_mcp_off.filter(|_| enabled),
                     ),
-                    Err(_) => return,
+                    Err(_) => return None,
                 },
                 Err(e)
                     if retry::refused(&e)
@@ -1482,7 +1602,7 @@ async fn deliver_broker(
                 {
                     (Vec::new(), false, None)
                 }
-                Err(_) => return,
+                Err(_) => return None,
             }
         };
     let wanted: Vec<super::mcp::Wanted> = servers
@@ -1497,6 +1617,26 @@ async fn deliver_broker(
         .into_iter()
         .filter_map(|s| Some((s.name, s.url, s.repo?)))
         .collect();
+    // Handed over from here and no longer brokered here (`use --skip` from before it was
+    // refused, a revoked token, a pinned server): their deny stays while Claude Code still holds
+    // the used-up sign-in. One the broker no longer serves has no successor to protect: its deny
+    // goes.
+    let brokered_here: Vec<(String, Option<String>)> = wanted
+        .iter()
+        .map(|w| (w.name.clone(), None))
+        .chain(bound.iter().map(|(n, _, r)| (n.clone(), Some(r.clone()))))
+        .collect();
+    let released = super::adopt::released_to_guard(&adopted, &brokered_here, listed.as_deref());
+    // Claude Code's store is read for that at most hourly, right after an adopt pass, or for a
+    // name not checked yet, and never while a failed read's backoff lasts: otherwise the last
+    // answer stands (a name never checked keeps its deny).
+    let key = |a: &super::adopt::AdoptedName| (a.name.clone(), a.repo.clone());
+    let recheck = deny.should_recheck(&released, Instant::now());
+    let cached: Vec<super::adopt::AdoptedName> = released
+        .iter()
+        .filter(|a| deny.held.get(&key(a)) != Some(&false))
+        .cloned()
+        .collect();
     let state_dir = place.state_dir.to_path_buf();
     let nothing = wanted.is_empty() && bound.is_empty() && !pool;
     let helper = match super::sync::find_pooltime(place.home) {
@@ -1509,7 +1649,7 @@ async fn deliver_broker(
                 );
                 *warned = true;
             }
-            return;
+            return None;
         }
     };
     let (cj, st, profile, server, home, config_dir, sync_on) = (
@@ -1533,6 +1673,16 @@ async fn deliver_broker(
         (folders, roots)
     });
     let r = tokio::task::spawn_blocking(move || {
+        let (kept, checked): (Vec<super::adopt::AdoptedName>, Option<bool>) = if recheck {
+            // Not counted for the adopt pass: this check keeps its own backoff.
+            let stores = crate::claude_code::mcp_oauth::uncounted_stores(&config_dir, &home);
+            let refs: Vec<&super::adopt::AdoptedName> = released.iter().collect();
+            let (kept, unreadable) = super::adopt::still_held_copies(&refs, &stores);
+            (kept.into_iter().cloned().collect(), Some(unreadable))
+        } else {
+            (cached, None)
+        };
+        let keep_denied: Vec<String> = kept.iter().map(|a| a.url.clone()).collect();
         // This machine's checkouts of each repo a sign-in is bound to, by config sync's key,
         // each where Claude Code keys its local scope (a git checkout's main worktree root).
         let mut checkouts: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -1571,6 +1721,7 @@ async fn deliver_broker(
             settings: &st,
             state_dir: &state_dir,
             profile: &profile,
+            keep_denied: &keep_denied,
         };
         let r = super::mcp::apply_all(
             &place,
@@ -1597,11 +1748,70 @@ async fn deliver_broker(
         if let Err(e) = super::mcp::apply_pool(&place, want_pool, pool_off) {
             tracing::warn!("mcp: {e:#}");
         }
-        r
+        (r, kept, checked, released)
     })
     .await;
-    if let Ok(Err(e)) = r {
-        tracing::warn!("mcp broker: {e:#}");
+    match r {
+        Ok((r, kept, checked, released)) => {
+            if let Err(e) = r {
+                tracing::warn!("mcp broker: {e:#}");
+            }
+            if checked.is_some() {
+                deny.held = released
+                    .iter()
+                    .map(|a| (key(a), kept.iter().any(|k| key(k) == key(a))))
+                    .collect();
+                deny.at = Some(Instant::now());
+                deny.dirty = false;
+            }
+            // Said once per name while it lasts.
+            let lines: Vec<String> = kept.iter().map(super::adopt::kept_deny_line).collect();
+            for l in &lines {
+                if !deny.said.contains(l) {
+                    tracing::info!("mcp broker: {l}");
+                }
+            }
+            deny.said = lines;
+            checked
+        }
+        Err(e) => {
+            tracing::warn!("mcp broker: {e}");
+            None
+        }
+    }
+}
+
+/// How often, at most, Claude Code's store is read again for [`DenyCheck`].
+const DENY_RECHECK: Duration = Duration::from_secs(60 * 60);
+
+/// The last check of which handed-over names Claude Code's store still holds the used-up copy
+/// of ([`super::adopt::still_held_copies`]), so their deny stays: read at most hourly, right
+/// after an adopt pass, or for a name not checked yet; never while a failed read backs off.
+#[derive(Debug, Default)]
+struct DenyCheck {
+    /// Per name and repo checked: whether the copy is still there.
+    held: HashMap<(String, Option<String>), bool>,
+    at: Option<Instant>,
+    /// An adopt pass ran since: read again at the next broker pass.
+    dirty: bool,
+    /// A read failed: not again before this ([`AdoptBackoff`]).
+    not_before: Option<Instant>,
+    /// What was said last (once per line).
+    said: Vec<String>,
+}
+
+impl DenyCheck {
+    /// Whether to read Claude Code's store again for `released`.
+    fn should_recheck(&self, released: &[super::adopt::AdoptedName], now: Instant) -> bool {
+        !released.is_empty()
+            && self.not_before.is_none_or(|t| now >= t)
+            && (self.dirty
+                || self
+                    .at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= DENY_RECHECK)
+                || released
+                    .iter()
+                    .any(|a| !self.held.contains_key(&(a.name.clone(), a.repo.clone()))))
     }
 }
 
@@ -1644,6 +1854,7 @@ async fn deliver_fleet_mcp(
             settings: &st,
             state_dir: &sd,
             profile: &profile,
+            keep_denied: &[],
         };
         super::mcp::apply_fleet(&place, want)
     })
@@ -3467,6 +3678,60 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    #[test]
+    fn the_deny_check_reads_the_keychain_at_most_hourly_and_never_while_backing_off() {
+        let a = crate::fleet::agent::adopt::AdoptedName {
+            name: "tracker".into(),
+            handed: Some("h".into()),
+            ..Default::default()
+        };
+        let released = vec![a];
+        let now = Instant::now();
+        let mut d = DenyCheck::default();
+        assert!(!d.should_recheck(&[], now), "nothing let go: no read");
+        assert!(d.should_recheck(&released, now), "never checked");
+        d.held.insert(("tracker".into(), None), true);
+        d.at = Some(now);
+        assert!(!d.should_recheck(&released, now + Duration::from_secs(60)));
+        assert!(d.should_recheck(&released, now + DENY_RECHECK));
+        // Right after an adopt pass.
+        d.dirty = true;
+        assert!(d.should_recheck(&released, now + Duration::from_secs(60)));
+        // Never while a failed read backs off.
+        d.not_before = Some(now + Duration::from_secs(600));
+        assert!(!d.should_recheck(&released, now + Duration::from_secs(60)));
+        assert!(d.should_recheck(&released, now + Duration::from_secs(601)));
+    }
+
+    #[test]
+    fn adopt_passes_hitting_the_keychain_back_off_to_hours_and_say_so_once() {
+        let mut b = AdoptBackoff::default();
+        // Working: the usual pace, nothing said.
+        assert_eq!(b.after(false), (None, None));
+        // The first failure: said once, a longer wait.
+        let (w, said) = b.after(true);
+        assert_eq!(w, Some(ADOPT_BACKOFF_FIRST));
+        assert!(matches!(said, Some(BackoffSaid::Failing(_))));
+        // Each further one: twice as long, nothing said, up to the most.
+        let mut last = ADOPT_BACKOFF_FIRST;
+        for _ in 0..20 {
+            let (w, said) = b.after(true);
+            let w = w.unwrap();
+            assert!(said.is_none());
+            assert_eq!(w, (last * 2).min(ADOPT_BACKOFF_MAX));
+            last = w;
+        }
+        assert_eq!(last, ADOPT_BACKOFF_MAX);
+        assert!(ADOPT_BACKOFF_MAX >= Duration::from_secs(60 * 60));
+        // Working again: said once, the usual pace.
+        let (w, said) = b.after(false);
+        assert_eq!(w, None);
+        assert!(matches!(said, Some(BackoffSaid::Working(_))));
+        assert_eq!(b.after(false), (None, None));
+        // Failing again starts over from the first wait.
+        assert_eq!(b.after(true).0, Some(ADOPT_BACKOFF_FIRST));
+    }
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

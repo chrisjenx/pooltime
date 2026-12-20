@@ -374,6 +374,7 @@ mod tests {
             settings: &st,
             state_dir: &state,
             profile: "claude-personal",
+            keep_denied: &[],
         };
         crate::fleet::agent::mcp::apply(
             &place,

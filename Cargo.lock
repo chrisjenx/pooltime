@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "harness"
-version = "1.36.0"
+version = "1.37.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3052,7 +3052,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime"
-version = "1.36.0"
+version = "1.37.1"
 dependencies = [
  "age",
  "anyhow",
@@ -3063,7 +3063,6 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "clap",
- "core-foundation",
  "crossterm",
  "filetime",
  "flate2",
@@ -3093,7 +3092,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
- "security-framework",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3117,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-plugin"
-version = "1.36.0"
+version = "1.37.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3126,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-plugin-slack"
-version = "1.36.0"
+version = "1.37.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3149,7 +3147,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-release-sign"
-version = "1.36.0"
+version = "1.37.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",

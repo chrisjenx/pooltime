@@ -364,6 +364,9 @@ pub struct Place<'a> {
     pub settings: &'a Path,
     pub state_dir: &'a Path,
     pub profile: &'a str,
+    /// Upstream URLs whose deny entries stay even with nothing brokered for them (a used-up
+    /// sign-in Claude Code still holds: [`crate::fleet::agent::adopt::still_held_copies`]).
+    pub keep_denied: &'a [String],
 }
 
 /// What [`apply`] left: the names pointed at the broker, and those let go after an edit here
@@ -650,7 +653,11 @@ pub fn apply_all(
             crate::fleet::server::mcp::valid_repo_key(&w.repo) && usable(&w.name, &w.upstream)
         })
         .collect();
-    if wanted.is_empty() && repo_wanted.is_empty() && before == Written::default() {
+    if wanted.is_empty()
+        && repo_wanted.is_empty()
+        && place.keep_denied.is_empty()
+        && before == Written::default()
+    {
         return Ok(Applied::default());
     }
     // A missing file has no entries (and nothing is taken for an owner's edit); one that exists
@@ -769,6 +776,9 @@ pub fn apply_all(
     };
     for w in wanted.iter().filter(|w| user.names.contains(&w.name)) {
         deny(&w.upstream);
+    }
+    for u in place.keep_denied {
+        deny(u);
     }
     for (path, plan) in &local {
         for n in &plan.names {
@@ -1423,6 +1433,7 @@ mod tests {
             settings: st,
             state_dir: d,
             profile: "claude-personal",
+            keep_denied: &[],
         }
     }
 
@@ -1438,6 +1449,38 @@ mod tests {
             name: name.into(),
             upstream: upstream.into(),
         }
+    }
+
+    #[test]
+    fn a_deny_kept_for_a_used_up_copy_stays_after_the_name_is_let_go() {
+        let d = tempfile::tempdir().unwrap();
+        let cj = d.path().join(".claude.json");
+        let st = d.path().join("settings.json");
+        let state = d.path().join("fleet");
+        std::fs::write(&cj, "{}").unwrap();
+        let p = place(&state, &cj, &st);
+        let wanted = vec![w("tracker", "https://tracker.example.com/mcp")];
+        apply(&p, SERVER, HELPER, &wanted, None).unwrap();
+        let denied = |st: &Path| {
+            read(st)["deniedMcpServers"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0)
+        };
+        assert_eq!(denied(&st), 2);
+        // Let go (`use --skip`, uninstall) while Claude Code still holds the used-up copy: the
+        // entry goes, the deny stays.
+        let keep = vec!["https://tracker.example.com/mcp".to_owned()];
+        let kept = Place {
+            keep_denied: &keep,
+            ..place(&state, &cj, &st)
+        };
+        apply(&kept, SERVER, "", &[], None).unwrap();
+        assert!(read(&cj)["mcpServers"].get("tracker").is_none());
+        assert_eq!(denied(&st), 2, "still denied");
+        // Signed in again (the copy replaced): the deny goes.
+        apply(&p, SERVER, "", &[], None).unwrap();
+        assert_eq!(denied(&st), 0);
     }
 
     #[test]
