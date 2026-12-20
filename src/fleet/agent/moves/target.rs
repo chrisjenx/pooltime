@@ -231,11 +231,14 @@ async fn unpack_steps(
             tracing::warn!(move_id = %id, "undoing a cut-off return home: {why}");
         }
         drop_incoming(&h.top, &id);
-        (rec.home, rec.home_applied) = (None, None);
+        (rec.home, rec.home_applied, rec.adopted) = (None, None, false);
         ctx.save(rec)?;
     }
     let home_wt = if rec.workdir.is_none() {
-        go_home(ctx, rec, &repo, &dir, &code).await?
+        match go_home(ctx, rec, &repo, &dir, &code).await? {
+            Some(w) => Some(w),
+            None => adopt_main(ctx, rec, &repo, &dir, &code).await?,
+        }
     } else {
         None
     };
@@ -256,7 +259,11 @@ async fn unpack_steps(
             }
             let name = match rec.workdir.as_deref().and_then(Path::file_name) {
                 Some(n) => n.to_string_lossy().into_owned(),
-                None => pick_name(&root, &sid)?,
+                None => pick_name(
+                    &root,
+                    &sid,
+                    source_worktree_name(&manifest, &code).as_deref(),
+                )?,
             };
             let before = match rec.workdir {
                 Some(_) if !rec.branches_before.is_empty() => {
@@ -363,44 +370,110 @@ async fn go_home(
     dir: &Path,
     code: &git::CodeState,
 ) -> Result<Option<PathBuf>> {
-    let sid = rec.session_id.clone();
-    let Some(h) = home::get(&ctx.state_dir, &sid, rec.profile.as_deref()) else {
+    let Some(h) = home::get(&ctx.state_dir, &rec.session_id, rec.profile.as_deref()) else {
         return Ok(None);
     };
-    let top = h.home.top.clone();
+    enter_checkout(ctx, rec, repo, dir, code, h.home, false).await
+}
+
+/// Put the session in the repo's main checkout `repo` when that is on the session's branch (or
+/// one with its upstream), clean, with nothing staged or in progress, and at or behind the
+/// session's commit: the branch is fast-forwarded and the session's work put there unstaged,
+/// as when it goes home. Else `None` (it gets a worktree; nothing changed).
+async fn adopt_main(
+    ctx: &MoveCtx,
+    rec: &mut AgentMove,
+    repo: &Path,
+    dir: &Path,
+    code: &git::CodeState,
+) -> Result<Option<PathBuf>> {
+    if code.branch.is_none() {
+        return Ok(None);
+    }
+    let r = repo.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || {
+        let branch = git_out(&r, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+        let head = git_out(&r, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok()?;
+        let upstream = git_out(
+            &r,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        )
+        .ok();
+        Some((branch, head, upstream))
+    })
+    .await?;
+    let Some((branch, head, upstream)) = found else {
+        return Ok(None);
+    };
+    let as_is = git::Home {
+        top: repo.to_path_buf(),
+        branch: Some(branch),
+        upstream,
+        kept: head.clone(),
+        head,
+        index_tree: None,
+    };
+    enter_checkout(ctx, rec, repo, dir, code, as_is, true).await
+}
+
+/// Take the session into the checkout `to` (its home, or with `adopted` the repo's main
+/// checkout as it is now) when [`git::home_misfit`] finds nothing against it.
+async fn enter_checkout(
+    ctx: &MoveCtx,
+    rec: &mut AgentMove,
+    repo: &Path,
+    dir: &Path,
+    code: &git::CodeState,
+    to: git::Home,
+    adopted: bool,
+) -> Result<Option<PathBuf>> {
+    let what = if adopted {
+        "not into the main checkout"
+    } else {
+        "not back to its old checkout"
+    };
+    let top = to.top.clone();
     // Another session running in the checkout doesn't keep it away: the checkout must be exactly
-    // as the session left it (below), so that one changed nothing, and its files update under it
-    // as with a pull.
+    // as recorded (below), so that one changed nothing, and its files update under it as with
+    // a pull.
     let (r, hm, c, s) = (
         repo.to_path_buf(),
-        h.home.clone(),
+        to.clone(),
         code.clone(),
-        sid.clone(),
+        rec.session_id.clone(),
     );
     let misfit = tokio::task::spawn_blocking(move || git::home_misfit(&r, &hm, &c, &s)).await?;
     match misfit {
         Ok(None) => {}
         Ok(Some(why)) => {
-            tracing::info!(move_id = %rec.id, "not back to its old checkout: {why}");
+            tracing::info!(move_id = %rec.id, "{what}: {why}");
             return Ok(None);
         }
         Err(e) => {
-            tracing::info!(move_id = %rec.id, "not back to its old checkout: {e:#}");
+            tracing::info!(move_id = %rec.id, "{what}: {e:#}");
             return Ok(None);
         }
     }
     rec.step = MoveStep::Unpacking;
-    rec.detail = Some("back to its old checkout".into());
+    rec.detail = Some(
+        if adopted {
+            "into the main checkout"
+        } else {
+            "back to its old checkout"
+        }
+        .into(),
+    );
     // Kept before anything there changes: an abort or a restart meanwhile undoes it.
-    rec.home = Some(h.home.clone());
-    rec.home_applied = Some(git::planned_home(code, &h.home));
+    rec.home = Some(to.clone());
+    rec.home_applied = Some(git::planned_home(code, &to));
     rec.applied = false;
+    rec.adopted = false;
     ctx.save(rec)?;
     let (r, b, c, hm, name) = (
         repo.to_path_buf(),
         dir.join("code.bundle"),
         code.clone(),
-        h.home.clone(),
+        to.clone(),
         rec.id.clone(),
     );
     let (moves, mid) = (ctx.moves.clone(), rec.id.clone());
@@ -414,12 +487,13 @@ async fn go_home(
             .await?;
     match applied {
         Ok(Some(a)) => {
-            rec.ref_name = h.home.branch.clone();
+            rec.ref_name = to.branch.clone();
             rec.created_branch = false;
             (rec.ff_from, rec.ff_to) = (None, None);
             rec.home_applied = Some(a);
             rec.workdir = Some(top.clone());
             rec.applied = true;
+            rec.adopted = adopted;
             rec.detail = None;
             ctx.save(rec)?;
             Ok(Some(top))
@@ -428,14 +502,14 @@ async fn go_home(
             drop_incoming(repo, &rec.id);
             (rec.home, rec.home_applied) = (None, None);
             ctx.save(rec)?;
-            tracing::info!(move_id = %rec.id, "not back to its old checkout: its branch went another way, or a file it adds is there already");
+            tracing::info!(move_id = %rec.id, "{what}: its branch went another way, or a file it adds is there already");
             Ok(None)
         }
         Err(e) => {
             drop_incoming(repo, &rec.id);
             (rec.home, rec.home_applied) = (None, None);
             ctx.save(rec)?;
-            tracing::info!(move_id = %rec.id, "not back to its old checkout: {e:#}");
+            tracing::info!(move_id = %rec.id, "{what}: {e:#}");
             Ok(None)
         }
     }
@@ -514,7 +588,10 @@ fn elapsed(d: std::time::Duration) -> String {
 }
 
 /// The new worktree's name: `moved-<first 8 of the session id>`, then `-2`, `-3`… while taken.
-fn pick_name(root: &Path, session_id: &str) -> Result<String> {
+fn pick_name(root: &Path, session_id: &str, keep: Option<&str>) -> Result<String> {
+    if let Some(k) = keep.filter(|k| std::fs::symlink_metadata(root.join(k)).is_err()) {
+        return Ok(k.to_owned());
+    }
     let base = format!("moved-{}", job_of(session_id)?);
     if std::fs::symlink_metadata(root.join(&base)).is_err() {
         return Ok(base);
@@ -526,6 +603,27 @@ fn pick_name(root: &Path, session_id: &str) -> Result<String> {
         }
     }
     bail!("too many moved copies of the session in this repo")
+}
+
+/// The name of the Claude Code worktree (`<repo>/.claude/worktrees/<name>`) the session left on
+/// its source, to give its new one the same: `None` for any other folder, or a name that isn't
+/// a plain one.
+fn source_worktree_name(m: &Manifest, code: &git::CodeState) -> Option<String> {
+    let mut top = m.old_cwd.as_path();
+    for _ in code.rel_cwd.components() {
+        top = top.parent()?;
+    }
+    let parent = top.parent()?;
+    if !parent.ends_with(".claude/worktrees") {
+        return None;
+    }
+    let name = top.file_name()?.to_str()?;
+    let plain = !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    plain.then(|| name.to_owned())
 }
 
 /// The repo's local branches.
@@ -648,6 +746,7 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
         drop_incoming(&h.top, &rec.id);
         rec.workdir = None;
         rec.applied = false;
+        rec.adopted = false;
     } else if let Some(wt) = rec.workdir.clone() {
         // `<repo>/.claude/worktrees/<name>`.
         let repo = wt.ancestors().nth(3).map(Path::to_path_buf);
@@ -990,6 +1089,12 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
     };
     let was = m.code.as_ref().and_then(|c| c.branch.as_deref());
     match rec.ref_name.as_deref() {
+        Some(b) if rec.home.is_some() && rec.adopted => {
+            s.push_str(&format!(
+                " That is this machine's main checkout of the repo: branch `{b}`, moved up to \
+                 your latest commit; all changes are unstaged."
+            ));
+        }
         Some(b) if rec.home.is_some() => {
             s.push_str(&format!(
                 " That is the folder you left on this machine, unchanged since: you are back on \
@@ -1017,19 +1122,23 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
         ));
     }
     if let Some(c) = m.code.as_ref().filter(|c| !c.other_unpushed.is_empty()) {
-        const SHOWN: usize = 10;
-        let mut list = c
-            .other_unpushed
-            .iter()
-            .take(SHOWN)
-            .map(|b| format!("`{b}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if c.other_unpushed.len() > SHOWN {
-            list.push_str(&format!(" and {} more", c.other_unpushed.len() - SHOWN));
-        }
+        // A few by name; past that only how many (the owner was told which).
+        let n = c.other_unpushed.len();
+        let which = if n <= 3 {
+            format!(
+                ": {}",
+                c.other_unpushed
+                    .iter()
+                    .map(|b| format!("`{b}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            " Other local branches with unpushed commits stayed on {}: {list}.",
+            " {n} other local branch{} with unpushed commits stayed on {}{which}.",
+            if n == 1 { "" } else { "es" },
             m.from_machine
         ));
     }
@@ -1162,6 +1271,47 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
 mod tests {
     use super::*;
     use crate::fleet::claude::activity::LiveCron;
+
+    #[test]
+    fn a_worktree_keeps_its_name_and_other_folders_get_none() {
+        let mut m = manifest();
+        let mut code = git::CodeState {
+            top: PathBuf::new(),
+            rel_cwd: "sub".into(),
+            branch: Some("fix/login".into()),
+            head: "0".repeat(40),
+            upstream: None,
+            remote_url: None,
+            github: None,
+            wip: None,
+            wip_ref: None,
+            other_unpushed: Vec::new(),
+        };
+        m.old_cwd = "/Users/me/git/demo/.claude/worktrees/fix-login/sub".into();
+        assert_eq!(
+            source_worktree_name(&m, &code).as_deref(),
+            Some("fix-login")
+        );
+        code.rel_cwd = "".into();
+        m.old_cwd = "/Users/me/git/demo/.claude/worktrees/fix-login".into();
+        assert_eq!(
+            source_worktree_name(&m, &code).as_deref(),
+            Some("fix-login")
+        );
+        m.old_cwd = "/Users/me/git/demo".into();
+        assert_eq!(source_worktree_name(&m, &code), None);
+        m.old_cwd = "/Users/me/git/demo/.claude/worktrees/-x".into();
+        assert_eq!(source_worktree_name(&m, &code), None);
+        // Taken on the target: the usual `moved-<job>`.
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("fix-login")).unwrap();
+        let sid = "8e1b4946-9a00-4707-9744-fc42659b67c7";
+        assert_eq!(pick_name(t.path(), sid, Some("free")).unwrap(), "free");
+        assert_eq!(
+            pick_name(t.path(), sid, Some("fix-login")).unwrap(),
+            "moved-8e1b4946"
+        );
+    }
 
     fn manifest() -> Manifest {
         serde_json::from_value(serde_json::json!({

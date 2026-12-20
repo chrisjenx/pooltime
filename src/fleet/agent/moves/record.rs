@@ -76,6 +76,10 @@ pub struct AgentMove {
     pub home: Option<super::git::Home>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_applied: Option<super::git::HomeApplied>,
+    /// Target: the checkout in `home` is the repo's main checkout as it was found (the session
+    /// never lived there), not the session's home.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
     /// Target: the worktree's branch (`ref_name`) was made by the move.
     #[serde(default)]
     pub created_branch: bool,
@@ -184,6 +188,7 @@ impl AgentMove {
             resume_attempted: false,
             home: None,
             home_applied: None,
+            adopted: false,
             created_branch: false,
             applied: false,
             branches_before: Vec::new(),

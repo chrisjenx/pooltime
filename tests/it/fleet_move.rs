@@ -398,11 +398,9 @@ impl Rig {
             .await
     }
 
-    /// Where the session moves to on the mini.
+    /// Where the session moves to on the mini: a worktree with the name it had on the laptop.
     fn mini_folder(&self) -> PathBuf {
-        self.mini_repo
-            .join(".claude/worktrees")
-            .join(format!("moved-{}", self.job))
+        self.mini_repo.join(".claude/worktrees").join("feat")
     }
 
     /// The `claude --bg --resume` calls on the mini.
