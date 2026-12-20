@@ -78,8 +78,11 @@ class IosNotifier : Notifier {
         center.getDeliveredNotificationsWithCompletionHandler { delivered ->
             val gone = delivered.orEmpty().mapNotNull { it as? UNNotification }
                 .filter {
-                    // A push carries its category in its data; older servers threaded by category.
-                    it.request.content.userInfo["category"] == NotifyCategory.Finished.key ||
+                    // A push carries its category in its data, and its event ("moved" is a
+                    // finish too); older servers threaded by category.
+                    val info = it.request.content.userInfo
+                    info["category"] == NotifyCategory.Finished.key ||
+                        info["event"] in FINISHED_EVENTS ||
                         it.request.content.threadIdentifier == NotifyCategory.Finished.key
                 }
                 .map { it.request.identifier }
@@ -91,6 +94,9 @@ class IosNotifier : Notifier {
 
     companion object {
         private const val CATEGORY = "waiting"
+
+        /** The `event` of a push that the "clear the finished" message removes. */
+        private val FINISHED_EVENTS = setOf("finished", "moved")
 
         /** The app's notifier once Koin made it; a push that woke the app first gets one of its own. */
         private var shared: IosNotifier? = null

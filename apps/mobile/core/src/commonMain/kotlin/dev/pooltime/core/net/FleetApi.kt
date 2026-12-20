@@ -500,15 +500,15 @@ class FleetApi(
 
     /**
      * Register this device's push token for this view (stored even while push is off on the server),
-     * with what it wants to be notified of. True when the server kept [prefs]: it echoes them back;
-     * a server from before notification settings ignores them and answers without.
+     * with what it wants to be notified of. The settings as the server kept them (it echoes them
+     * back), or null: a server from before notification settings ignores them and answers without.
      */
     suspend fun pushRegister(
         token: String,
         platform: String,
         prefs: dev.pooltime.core.repo.NotificationPrefs? = null,
         caps: dev.pooltime.core.push.PushCaps? = null,
-    ): Boolean = call {
+    ): JsonObject? = call {
         val body = kotlinx.serialization.json.buildJsonObject {
             put("token", kotlinx.serialization.json.JsonPrimitive(token))
             put("platform", kotlinx.serialization.json.JsonPrimitive(platform))
@@ -521,14 +521,14 @@ class FleetApi(
             setBody(body)
         }
         val text = checked(resp).bodyAsText()
-        val echoed = runCatching {
-            (FleetJson.parseToJsonElement(text) as? JsonObject)?.get("prefs")
-        }.getOrNull()
-        echoed != null && echoed !is kotlinx.serialization.json.JsonNull
+        echoedPrefs(text)
     }
 
-    /** `POST /fleet/v1/push/prefs`: this device's notification settings; 404 when the server has no such device. */
-    suspend fun pushPrefs(token: String, prefs: dev.pooltime.core.repo.NotificationPrefs, caps: dev.pooltime.core.push.PushCaps? = null): Unit = call {
+    /**
+     * `POST /fleet/v1/push/prefs`: this device's notification settings; 404 when the server has no
+     * such device. The settings as the server kept them (null when it answered without).
+     */
+    suspend fun pushPrefs(token: String, prefs: dev.pooltime.core.repo.NotificationPrefs, caps: dev.pooltime.core.push.PushCaps? = null): JsonObject? = call {
         val body = kotlinx.serialization.json.buildJsonObject {
             put("token", kotlinx.serialization.json.JsonPrimitive(token))
             put("prefs", dev.pooltime.core.push.pushPrefsJson(prefs, caps))
@@ -539,9 +539,13 @@ class FleetApi(
             contentType(ContentType.Application.Json)
             setBody(body)
         }
-        checked(resp)
-        Unit
+        echoedPrefs(checked(resp).bodyAsText())
     }
+
+    /** The `prefs` object of a push answer, or null (absent, null, or not JSON). */
+    private fun echoedPrefs(text: String): JsonObject? = runCatching {
+        (FleetJson.parseToJsonElement(text) as? JsonObject)?.get("prefs") as? JsonObject
+    }.getOrNull()
 
     suspend fun pushUnregister(token: String): Unit = call {
         val body = kotlinx.serialization.json.buildJsonObject { put("token", kotlinx.serialization.json.JsonPrimitive(token)) }.toString()

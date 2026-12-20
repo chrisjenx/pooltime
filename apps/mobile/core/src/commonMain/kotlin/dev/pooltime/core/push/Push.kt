@@ -73,6 +73,17 @@ fun pushPrefsJson(prefs: NotificationPrefs, caps: PushCaps?): kotlinx.serializat
     )
 }
 
+/**
+ * Whether the server kept what was sent: it echoed settings ([echoed] not null) and, with [caps],
+ * the same `draws` and `clears` (absent reads as false, as the server leaves out a false one).
+ */
+fun keptAll(echoed: kotlinx.serialization.json.JsonObject?, caps: PushCaps?): Boolean {
+    if (echoed == null) return false
+    if (caps == null) return true
+    fun flag(key: String) = (echoed[key] as? kotlinx.serialization.json.JsonPrimitive)?.content == "true"
+    return flag("draws") == caps.draws && flag("clears") == caps.clears
+}
+
 /** No push on this build (and in tests by default). */
 object NoPush : PushProvider {
     override val platform = "none"
@@ -174,22 +185,23 @@ class PushRegistrar(
             if (registered() != server to token || config.registered == 0) {
                 // A token registered elsewhere (another server, or before a rotation) is replaced.
                 registered()?.let { (srv, old) -> if (srv == server && old != token) runCatching { api.pushUnregister(old) } }
-                val kept = api.pushRegister(token, provider.platform, notify, caps)
+                val echoed = api.pushRegister(token, provider.platform, notify, caps)
                 prefs.set(KEY, "$server\n$token")
-                prefs.set(SENT, if (kept) sent else null)
+                prefs.set(SENT, if (keptAll(echoed, caps)) sent else null)
             } else if (prefs.get(SENT) != sent) {
                 // Settings changed (or were never kept: an app upgraded from before them, or a
                 // server from before them, which may have been upgraded since).
-                val kept = try {
+                val echoed = try {
                     api.pushPrefs(token, notify, caps)
-                    true
                 } catch (e: ApiError.Server) {
                     if (e.status != 404) throw e
                     // The server does not know this device after all (or has no `push/prefs`):
                     // register it afresh.
                     api.pushRegister(token, provider.platform, notify, caps)
                 }
-                prefs.set(SENT, if (kept) sent else null)
+                // A server from before the capabilities keeps the settings but drops them: not
+                // marked as sent, so they go again (next start), and are kept once it upgrades.
+                prefs.set(SENT, if (keptAll(echoed, caps)) sent else null)
             }
             _status.value = if (config.enabled) PushStatus.Registered else PushStatus.ServerOff
         } catch (e: CancellationException) {
