@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.37.0](https://github.com/chrisjenx/pooltime/compare/v1.36.0...v1.37.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** files and apps go over pooltime ssh; fleet_fetch and fleet_show_app are removed ([#228](https://github.com/chrisjenx/pooltime/issues/228)) ([19f5b08](https://github.com/chrisjenx/pooltime/commit/19f5b08b9bdc4008a5ce4881a4eb8398275e0f00))
+* **fleet:** moves copy files with rsync over fleet ssh ([#231](https://github.com/chrisjenx/pooltime/issues/231)) ([4ecfb22](https://github.com/chrisjenx/pooltime/commit/4ecfb22711311b8ccbbab9714e3964410500b219))
+
+
+### Bug Fixes
+
+* **fleet:** a repo's worktrees, branches and folders share its assistant level ([#234](https://github.com/chrisjenx/pooltime/issues/234)) ([589c69d](https://github.com/chrisjenx/pooltime/commit/589c69d376cdae82be14dbb30fea6be8db2a12aa))
+* **fleet:** adopt never edits Claude Code's Keychain item or waits on a dialog ([#232](https://github.com/chrisjenx/pooltime/issues/232)) ([aa30b25](https://github.com/chrisjenx/pooltime/commit/aa30b2526966dd72ac280efb991d2a5a20414bdb))
+* **fleet:** ssh follow-ups ([#227](https://github.com/chrisjenx/pooltime/issues/227)) ([f59f766](https://github.com/chrisjenx/pooltime/commit/f59f7668f21513644ee15d7e442cf0275ecaf4da))
+* **fleet:** ssh handshake timeout and recipe fixes ([#230](https://github.com/chrisjenx/pooltime/issues/230)) ([37ad840](https://github.com/chrisjenx/pooltime/commit/37ad8405071203f454a1497a09794029914e1366))
+
 ## [1.36.0](https://github.com/chrisjenx/pooltime/compare/v1.35.1...v1.36.0) (2026-12-20)
 
 
