@@ -31,7 +31,7 @@ pub fn needs_input(s: &FleetSession) -> bool {
 
 /// Working, or its turn ended while work it started (subagents, shells, MCP tasks) still runs:
 /// "finished" waits for that work too.
-fn busy(s: &FleetSession) -> bool {
+pub(crate) fn busy(s: &FleetSession) -> bool {
     s.info.state == SessionState::Working
         || (s.info.state == SessionState::Done
             && s.info
@@ -246,6 +246,25 @@ impl Limiter {
             q.back()
                 .is_some_and(|t| now.duration_since(*t) < GLOBAL_WINDOW)
         });
+    }
+
+    /// Whether a catch-up push (one held while the owner was at a view) may go to `device` now,
+    /// counted if so: only the global cap applies, not the per-session interval (it may repeat an
+    /// event sent shortly before the owner came back, and it must not be lost to that).
+    pub fn allow_catch_up(&mut self, device: &str, now: Instant) -> bool {
+        let recent = self.recent.entry(device.to_owned()).or_default();
+        while recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= GLOBAL_WINDOW)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= GLOBAL_CAP {
+            return false;
+        }
+        recent.push_back(now);
+        self.prune(now);
+        true
     }
 
     /// Whether `device` has had [`GLOBAL_CAP`] pushes in the last [`GLOBAL_WINDOW`]; counts
@@ -618,6 +637,27 @@ mod tests {
         assert_eq!(display_name(&s), "example/app");
         s.info.project.clear();
         assert_eq!(display_name(&s), "01234567");
+    }
+
+    #[test]
+    fn a_catch_up_skips_the_interval_but_counts_toward_the_cap() {
+        let mut l = Limiter::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(l.allow("dev", "s1", PushEvent::NeedsInput, t0));
+        // The same session and event again at once: refused as a new push, fine as a catch-up.
+        assert!(!l.allow("dev", "s1", PushEvent::NeedsInput, t0));
+        assert!(l.allow_catch_up("dev", t0));
+        for _ in 2..GLOBAL_CAP {
+            assert!(l.allow_catch_up("dev", t0));
+        }
+        assert!(l.full("dev", t0));
+        assert!(!l.allow_catch_up("dev", t0), "at the cap");
+        assert!(!l.allow("dev", "s9", PushEvent::NeedsInput, t0));
+        assert!(l.allow_catch_up("other", t0), "per device");
+        assert!(
+            l.allow_catch_up("dev", t0 + GLOBAL_WINDOW),
+            "the window moved on"
+        );
     }
 
     #[test]

@@ -387,10 +387,16 @@ and the fleet server keeps the choice with the phone's push registration, so it 
   (Needs you, Reminders, Finished, System) is its own channel (Android) with its own sound,
   vibration and importance.
 
-Notifications stack per category: the app's own under a summary ("3 sessions need you") on
-Android, and in one thread per category on iOS. A session's newer notification still replaces its
-older one. A fleet server from before these settings ignores them and keeps sending everything to
-the Needs you channel.
+Each session has one notification, whatever its kind: a reminder or its finish replaces the
+question before it, and it is removed from the phone once the session no longer waits (answered
+anywhere; on iOS best effort, as iOS throttles background pushes). Notifications stack per profile
+when the fleet spans two or more (the profile label shown under the title), otherwise in one
+`pooltime` stack, under a summary ("3 sessions need you") on Android and in one thread on iOS. The
+Android app draws the server's pushes itself (it registers as one that does), so the app's own
+notifications and the server's share one entry per session and one stack. While you are at a
+pooltime view on a computer, the phone stays quiet: the server holds its pushes and the app posts
+none of its own ([push.md](push.md)). A fleet server from before these settings ignores them and
+keeps sending everything to the Needs you channel.
 
 | Pool (iOS) | Accounts (iOS) | Pool (Android) | A session starts waiting (Android) | The notification |
 |---|---|---|---|---|

@@ -7,6 +7,10 @@ import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import dev.pooltime.core.DeepLinks
+import dev.pooltime.core.notify.AndroidNotifier
+import dev.pooltime.core.notify.AppForeground
+import dev.pooltime.core.notify.Notifier
+import org.koin.core.context.GlobalContext
 import dev.pooltime.core.push.PushConfig
 import dev.pooltime.core.push.PushProvider
 import dev.pooltime.core.push.PushTokens
@@ -41,11 +45,14 @@ class FcmPushProvider(private val context: Context) : PushProvider {
 }
 
 /**
- * Receives token rotations and pushes. A push that arrives while the app is in the foreground is
- * dropped: no system notifications while the app is on screen (D41); the list already shows the
- * change. In the background the system shows the push itself (tagged with its session id, so the
- * app can clear it); its tap opens [MainActivity] with the push's data, whose `url` is
- * `pooltime://session/<id>`.
+ * Receives token rotations and pushes. This app registers as one that draws its own
+ * ([dev.pooltime.core.push.PushCaps.draws]), so the fleet server sends it data-only messages,
+ * which come here in the background too: [AndroidNotifier.remote] draws them (one per session,
+ * grouped, replaced) or removes them (`clear`). One that arrives while the app is in the foreground
+ * is not drawn: no system notifications while the app is on screen (D41); the list already shows
+ * the change. A clear is applied either way. A notification message from an older server is drawn
+ * by the system itself in the background (tagged with its session id, so the app can clear it);
+ * its tap opens [MainActivity] with the push's data, whose `url` is `pooltime://session/<id>`.
  */
 class PooltimeMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
@@ -53,9 +60,11 @@ class PooltimeMessagingService : FirebaseMessagingService() {
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
-        // Only pushes that arrive in the foreground (and data-only ones) come here, and none is
-        // shown: the app posts nothing while it is on screen (AppForeground), and in the background
-        // the system has already shown the push itself.
+        val data = message.data
+        if (data.isEmpty()) return
+        val notifier = GlobalContext.getOrNull()?.getOrNull<Notifier>() as? AndroidNotifier ?: return
+        if (data["event"] != "clear" && AppForeground.visible.value) return
+        notifier.remote(data)
     }
 }
 

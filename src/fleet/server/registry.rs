@@ -537,6 +537,7 @@ impl Registry {
             server_capabilities: self.server_capabilities.clone(),
             assistant: None,
             offline_sessions: self.offline_sessions(now),
+            owner_active: false,
         }
     }
 

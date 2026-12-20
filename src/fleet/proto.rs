@@ -889,6 +889,10 @@ pub struct Snapshot {
     /// older servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline_sessions: Vec<FleetSession>,
+    /// The owner is at a pooltime view right now (a view reported input lately): the phone app
+    /// posts no local notification while it is. False (left out) from older servers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_active: bool,
 }
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].

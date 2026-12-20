@@ -25,10 +25,16 @@ struct Sent {
     count: u32,
 }
 
+/// How long a [`Reminders::restart`] is kept: longer than any wait's reminders take.
+const RESTART_KEEP: std::time::Duration = std::time::Duration::from_secs(86_400);
+
 /// Per (device, session): which wait it was and how many reminders it is past.
 #[derive(Default)]
 pub struct Reminders {
     sent: HashMap<(String, String), Sent>,
+    /// Sessions whose reminder clock starts over at a later moment than their wait began: the
+    /// owner was at a view, or the push that told of the wait went late ([`Reminders::restart`]).
+    restarted: HashMap<String, Instant>,
 }
 
 /// A reminder that is due: [`Reminders::sent`] counts it once it was handed to the sender.
@@ -56,6 +62,10 @@ impl Reminders {
         let mut out = Vec::new();
         let mut live = HashSet::new();
         for w in waiting {
+            let mut w = w.clone();
+            if let Some(at) = self.restarted.get(&w.session_id) {
+                w.since = w.since.max(*at);
+            }
             for d in devices {
                 let key = (d.token.clone(), w.session_id.clone());
                 live.insert(key.clone());
@@ -94,6 +104,15 @@ impl Reminders {
         }
         self.sent.retain(|k, _| live.contains(k));
         out
+    }
+
+    /// Count session `session_id`'s reminders from `now` on (the owner just saw it, or was just
+    /// told): its next one is an interval away. A wait that begins later counts from its start.
+    pub fn restart(&mut self, session_id: &str, now: Instant) {
+        // A restart older than a wait's start changes nothing: those are only kept for a while.
+        self.restarted
+            .retain(|_, at| now.saturating_duration_since(*at) < RESTART_KEEP);
+        self.restarted.insert(session_id.to_owned(), now);
     }
 
     /// Count `due` as sent (it was handed to the sender), unless its wait has ended since.
@@ -335,5 +354,28 @@ mod tests {
             r.due(t0 + Duration::from_secs(s), &w, &d);
         }
         assert_eq!(at(&run(&mut r, t0, 36, 120, &w, &d)), [36, 45]);
+    }
+
+    #[test]
+    fn a_restart_counts_reminders_from_then() {
+        let t0 = Instant::now();
+        let w = [wait("s1", t0)];
+        let d = [device("phone", Some(PushPrefs::default()))];
+        let mut r = Reminders::default();
+        // The owner was at a view until minute 20 (restarted every tick): no reminder while
+        // there, the first an interval after they left.
+        for m in 0..=20 {
+            r.restart("s1", t0 + MIN * m);
+            assert!(r.due(t0 + MIN * m, &w, &d).is_empty(), "minute {m}");
+        }
+        assert_eq!(at(&run(&mut r, t0, 21, 120, &w, &d)), [35, 50, 65]);
+        // A new wait after the restart counts from its own start.
+        let mut r = Reminders::default();
+        r.restart("s1", t0);
+        let later = [wait("s1", t0 + MIN * 10)];
+        assert_eq!(at(&run(&mut r, t0, 0, 60, &later, &d)), [25, 40, 55]);
+        // Restarts are forgotten after a while.
+        r.restart("s2", t0 + RESTART_KEEP);
+        assert_eq!(r.restarted.len(), 1);
     }
 }

@@ -478,6 +478,8 @@ data class Snapshot(
      * moves to [sessions] once its machine lists it again. Empty from older servers.
      */
     @SerialName("offline_sessions") val offlineSessions: List<FleetSession> = emptyList(),
+    /** The owner is active at a pooltime view (it reported input lately): the app posts no local notification. */
+    @SerialName("owner_active") val ownerActive: Boolean = false,
 )
 
 /** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */
