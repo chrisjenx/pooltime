@@ -8,7 +8,8 @@
 //! 1. Each signed-in HTTP server of the default profile is found in its config: a plugin's
 //!    (`plugin:<plugin>:<server>`, brokered as `<server>`), the user scope's, or a repo's (local
 //!    scope or `.mcp.json`, brokered bound to that repo, as `server mcp login --repo`).
-//! 2. It is taken out of Claude Code's store, a copy kept by this machine
+//! 2. It is taken out of Claude Code's store (its `.credentials.json`; a sign-in in the macOS
+//!    Keychain stays where it is, see below), a copy kept by this machine
 //!    (`<fleet dir>/mcp-adopt-held-<profile>.json`, 0600), so no running session can refresh it
 //!    while the broker does (two refreshers of one rotating refresh token sign each other out).
 //!    With sessions running, the store is looked at again a moment later: a session that
@@ -24,9 +25,13 @@
 //!    the broker's proved sign-in wins. Refused or failed: the copy goes back into the store as
 //!    it was. No answer: the copy stays held and the next pass asks again.
 //!
-//! When the store can't be edited (the agent never lets macOS ask about the Keychain), a
-//! sign-in moves while it stays in the store only if no session would refresh it meanwhile: no
-//! session runs, or its access token is good for longer than a move takes.
+//! Claude Code's Keychain item (macOS) is only ever read, never written: a sign-in there moves
+//! while Claude Code's copy stays in the item, and the deny keeps Claude Code here off it once
+//! the broker has it. Nothing is taken out of the Keychain, so nothing is put back; a sign-in an
+//! older version took out of it is handed to the broker, never written back. The same goes for a
+//! store that can't be edited: a sign-in moves while it stays in the store only if no session
+//! would refresh it meanwhile (no session runs, or its access token is good for longer than a
+//! move takes).
 //!
 //! The server answers `adopted-before` for this very sign-in handed over earlier (its answer
 //! lost; the server finishes an adopt even when this machine stops waiting): this machine's copy
@@ -67,6 +72,24 @@ pub struct AdoptedName {
     /// a session writes back into Claude Code's store is used up, and taken out again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handed: Option<String>,
+    /// Handed over from Claude Code's Keychain item with no answer: denied here until the fleet
+    /// server says whether it took it (kept) or never used it (let go).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsettled: bool,
+    /// An unsettled one: when the server is asked again (ms since the epoch), and how many
+    /// times it couldn't say (its own backoff: other names keep moving).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub next_check_ms: u64,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub checks: u32,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 impl AdoptedName {
@@ -88,19 +111,168 @@ fn adopted_file(state_dir: &Path, profile: &str) -> PathBuf {
     state_dir.join(format!("mcp-adopted-{profile}.json"))
 }
 
-/// The names this machine handed to the broker for `profile`.
+/// The names this machine handed to the broker for `profile` (none when the record can't be
+/// read: [`adopted_checked`] for anything that would let go of a deny).
 pub fn adopted(state_dir: &Path, profile: &str) -> Vec<AdoptedName> {
-    std::fs::read(adopted_file(state_dir, profile))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<AdoptedFile>(&b).ok())
-        .map(|f| f.adopted)
-        .unwrap_or_default()
+    adopted_checked(state_dir, profile).unwrap_or_default()
+}
+
+/// [`adopted`], failing when the record exists but can't be read or parsed: whoever would let
+/// go of a deny on it then changes nothing (fail closed).
+pub fn adopted_checked(state_dir: &Path, profile: &str) -> Result<Vec<AdoptedName>> {
+    use anyhow::Context;
+    let f = adopted_file(state_dir, profile);
+    match std::fs::read(&f) {
+        Ok(b) => serde_json::from_slice::<AdoptedFile>(&b)
+            .map(|f| f.adopted)
+            .with_context(|| format!("{} can't be read", f.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("{} can't be read", f.display())),
+    }
+}
+
+/// Of `names` (handed over from here), those whose used-up sign-in Claude Code's store still
+/// holds: the same refresh token, known by the hash recorded at the hand-over (never the token),
+/// for the same URL. A Claude Code allowed to reach the upstream would refresh it and sign the
+/// broker out, so their deny stays (only `pooltime agent mcp forget NAME --force` lifts it: a
+/// denied URL can't be signed in to again). A store that can't be read counts as holding it
+/// (fail closed); so does a hand-over still unsettled. Also whether a store couldn't be read.
+pub fn still_held_copies<'a>(
+    names: &[&'a AdoptedName],
+    stores: &[Box<dyn mcp_oauth::Store>],
+) -> (Vec<&'a AdoptedName>, bool) {
+    let mut creds = Vec::new();
+    let mut unreadable = false;
+    for s in stores {
+        match s.read() {
+            Ok(Some(body)) => match mcp_oauth::parse(&body) {
+                Ok(c) => creds.extend(c),
+                Err(_) => unreadable = true,
+            },
+            Ok(None) => {}
+            Err(_) => unreadable = true,
+        }
+    }
+    let kept = names
+        .iter()
+        .copied()
+        .filter(|a| {
+            a.unsettled
+                || a.handed.is_some()
+                    && (unreadable
+                        || creds.iter().any(|c| {
+                            same_url(&a.url, &c.server_url)
+                                && token_hash(c.refresh_token.as_deref()) == a.handed
+                        }))
+        })
+        .collect();
+    (kept, unreadable)
+}
+
+/// The names handed over from here whose deny may have to stay ([`still_held_copies`]): no
+/// longer brokered here (`brokered_here`, name and repo), and either still served by the broker
+/// (`listed`; unknown: assumed so, fail closed) or unsettled. One the broker no longer serves
+/// holds no successor there, so its deny goes.
+pub fn released_to_guard(
+    adopted: &[AdoptedName],
+    brokered_here: &[(String, Option<String>)],
+    listed: Option<&[(String, Option<String>)]>,
+) -> Vec<AdoptedName> {
+    let at = |l: &[(String, Option<String>)], a: &AdoptedName| {
+        l.iter().any(|(n, r)| *n == a.name && *r == a.repo)
+    };
+    adopted
+        .iter()
+        .filter(|a| a.handed.is_some() || a.unsettled)
+        .filter(|a| !at(brokered_here, a))
+        .filter(|a| a.unsettled || listed.is_none_or(|l| at(l, a)))
+        .cloned()
+        .collect()
+}
+
+/// What is said (once) of a deny kept for [`still_held_copies`].
+pub fn kept_deny_line(a: &AdoptedName) -> String {
+    format!(
+        "{}: its upstream stays denied here: Claude Code's store still holds the sign-in handed \
+         to the broker, which the broker has used, so Claude Code here must never refresh it; \
+         pooltime agent mcp forget {} --force lifts the deny (the provider may then revoke the \
+         broker's sign-in for every machine)",
+        a.label(),
+        a.name
+    )
+}
+
+/// Wait up to [`LOCK_WAIT`] for the adopt pass lock of `profile` (outside a pass: `--drop`,
+/// `forget`).
+fn lock_now(state_dir: &Path, profile: &str) -> Result<crate::fsutil::FileLock> {
+    crate::fsutil::create_private_dir(state_dir)?;
+    let path = lock_file(state_dir, profile);
+    let until = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match crate::fsutil::FileLock::try_acquire(&path)? {
+            Some(l) => return Ok(l),
+            None if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            None => anyhow::bail!(
+                "another pass is moving sign-ins (the agent's, or another terminal's): nothing \
+                 changed; try again in a minute"
+            ),
+        }
+    }
+}
+
+/// `pooltime agent mcp forget NAME --force`: stop treating `names` (a name, or its label with
+/// the repo) as handed over from here, so the agent lifts their deny at its next broker pass.
+/// The labels forgotten. Claude Code here may then refresh a sign-in the broker already used.
+pub fn forget(state_dir: &Path, profile: &str, names: &[String]) -> Result<Vec<String>> {
+    let _one = lock_now(state_dir, profile)?;
+    let list = adopted_checked(state_dir, profile)?;
+    let (gone, kept): (Vec<AdoptedName>, Vec<AdoptedName>) = list
+        .into_iter()
+        .partition(|a| names.iter().any(|n| *n == a.name || *n == a.label()));
+    if !gone.is_empty() {
+        save_adopted(state_dir, profile, kept)?;
+    }
+    Ok(gone.iter().map(AdoptedName::label).collect())
+}
+
+/// The names handed over from here whose deny a release would keep, for refusing `use --skip`
+/// ([`still_held_copies`] with Claude Code's stores as a terminal reads them).
+pub fn skip_blocked(
+    state_dir: &Path,
+    profile: &str,
+    stores: &[Box<dyn mcp_oauth::Store>],
+    skip: &[String],
+) -> Result<Vec<String>> {
+    let list = adopted_checked(state_dir, profile)?;
+    let named: Vec<&AdoptedName> = list.iter().filter(|a| skip.contains(&a.name)).collect();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(still_held_copies(&named, stores)
+        .0
+        .iter()
+        .map(|a| a.name.clone())
+        .collect())
 }
 
 fn record_name(state_dir: &Path, profile: &str, a: AdoptedName) -> Result<()> {
-    let mut list = adopted(state_dir, profile);
+    // Never over a record that can't be read: that would drop every name (and its deny).
+    let mut list = adopted_checked(state_dir, profile)?;
     list.retain(|x| !(x.name == a.name && x.repo == a.repo));
     list.push(a);
+    save_adopted(state_dir, profile, list)
+}
+
+/// Let go of a name recorded as handed over (the server never used what was sent).
+fn forget_name(state_dir: &Path, profile: &str, a: &AdoptedName) -> Result<()> {
+    let mut list = adopted_checked(state_dir, profile)?;
+    list.retain(|x| !(x.name == a.name && x.repo == a.repo));
+    save_adopted(state_dir, profile, list)
+}
+
+fn save_adopted(state_dir: &Path, profile: &str, list: Vec<AdoptedName>) -> Result<()> {
     crate::fsutil::create_private_dir(state_dir)?;
     crate::fsutil::atomic_write(
         &adopted_file(state_dir, profile),
@@ -437,6 +609,9 @@ pub struct Report {
     pub failed: Vec<Note>,
     /// Why nothing could be done at all.
     pub blocked: Option<String>,
+    /// A hand-over failed in a way worth trying again later, not each minute (the agent backs
+    /// off).
+    pub back_off: bool,
 }
 
 /// Hand over the sign-ins of `profile` (config dir `config_dir`, `.claude.json` at
@@ -461,6 +636,9 @@ pub struct Pass<'a> {
     pub sessions: fn(&Path, &Path) -> Vec<String>,
     /// [`SETTLE`] (tests: none).
     pub settle: std::time::Duration,
+    /// Try again the held sign-ins an earlier pass stopped trying ([`Pending::stuck`]): a
+    /// terminal's run; never the agent's.
+    pub retry_stuck: bool,
 }
 
 /// Profiles whose sign-ins are never read or moved: a work profile's belong to another account.
@@ -636,6 +814,10 @@ struct Pending {
     sent_hash: Option<String>,
     /// When it left Claude Code's store (ms since the epoch).
     at_ms: u64,
+    /// Why passes stopped trying it (the broker can't take it, and it never goes back into
+    /// Claude Code's Keychain item): said once, then left alone until a terminal's run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stuck: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -690,11 +872,29 @@ pub fn held_lines(state_dir: &Path, profile: &str, now_ms: u64) -> Vec<String> {
                 m if m < 120 => format!("{m} min"),
                 m => format!("{} h", m / 60),
             };
-            format!(
-                "{}: held out of Claude Code's store for {age} by a move the fleet server hasn't \
-                 settled (asked again each pass; pooltime agent mcp adopt --restore puts it back)",
-                p.record.label()
-            )
+            let keychain = p.held.iter().any(|h| mcp_oauth::is_keychain(&h.store));
+            match &p.stuck {
+                Some(why) => format!(
+                    "{}: held out of Claude Code's store for {age}, not tried again by the agent: \
+                     {why} (pooltime agent mcp adopt --drop {} deletes the copy)",
+                    p.record.label(),
+                    p.record.name
+                ),
+                None if keychain => format!(
+                    "{}: held out of Claude Code's Keychain item for {age} by an older pooltime \
+                     (never put back there): handed to the broker at the next pass; signing in \
+                     to it again with /mcp replaces it, and pooltime agent mcp adopt --drop {} \
+                     deletes the copy",
+                    p.record.label(),
+                    p.record.name
+                ),
+                None => format!(
+                    "{}: held out of Claude Code's store for {age} by a move the fleet server \
+                     hasn't settled (asked again each pass; pooltime agent mcp adopt --restore \
+                     puts it back)",
+                    p.record.label()
+                ),
+            }
         })
         .collect()
 }
@@ -702,6 +902,220 @@ pub fn held_lines(state_dir: &Path, profile: &str, now_ms: u64) -> Vec<String> {
 /// Whether this machine holds sign-ins out of Claude Code's store (a hand-over not settled).
 pub fn holds(state_dir: &Path, profile: &str) -> bool {
     !load_pending(state_dir, profile).is_empty()
+}
+
+/// Whether it holds one the agent still tries to settle (not [`Pending::stuck`]).
+pub fn holds_to_settle(state_dir: &Path, profile: &str) -> bool {
+    load_pending(state_dir, profile)
+        .iter()
+        .any(|p| p.stuck.is_none())
+}
+
+/// Delete the held copies of `names` (a name, or its label with the repo), whatever their state
+/// (`pooltime agent mcp adopt --drop`): the labels dropped. Nothing is put back anywhere.
+pub fn drop_held(state_dir: &Path, profile: &str, names: &[String]) -> Result<Vec<String>> {
+    let _one = lock_now(state_dir, profile)?;
+    let list = load_pending(state_dir, profile);
+    let (gone, kept): (Vec<Pending>, Vec<Pending>) = list.into_iter().partition(|p| {
+        names
+            .iter()
+            .any(|n| *n == p.record.name || *n == p.record.label())
+    });
+    if !gone.is_empty() {
+        save_pending(state_dir, profile, kept)?;
+    }
+    Ok(gone.iter().map(|p| p.record.label()).collect())
+}
+
+/// Mark a held sign-in as one passes no longer try ([`Pending::stuck`]).
+fn mark_stuck(state_dir: &Path, profile: &str, record: &AdoptedName, why: &str) -> Result<()> {
+    let mut list = load_pending(state_dir, profile);
+    for x in list.iter_mut().filter(|x| same_place(&x.record, record)) {
+        x.stuck = Some(why.to_owned());
+    }
+    save_pending(state_dir, profile, list)
+}
+
+/// What `--restore` (or adopting turned off) says of a sign-in an older pooltime took out of
+/// Claude Code's Keychain item.
+const NO_KEYCHAIN_RESTORE: &str = "an older pooltime took it out of Claude Code's Keychain \
+     item; pooltime no longer edits the Keychain, so it isn't put back (this machine keeps the \
+     copy). Sign in to the server again with /mcp if you need it here, or run pooltime agent \
+     mcp adopt to hand the copy to the broker";
+
+/// Whether `item` was taken out of a store pooltime no longer edits (the Keychain item).
+fn in_keychain(p: &Pass<'_>, item: &Pending) -> bool {
+    mcp_oauth::held_in_unedited(&(p.stores)(p.config_dir, p.home), &item.held)
+}
+
+/// Settle a sign-in an older pooltime took out of Claude Code's Keychain item. It never goes
+/// back there: handed to the broker (taken, or the broker has the name already: the held copy
+/// is dropped); a dead copy is dropped; one the broker refuses stays held and passes stop
+/// trying it (said once); no answer: asked again at the next pass.
+async fn settle_keychain_held(
+    p: &Pass<'_>,
+    http: &reqwest::Client,
+    item: &Pending,
+    report: &mut Report,
+) {
+    let label = item.record.label();
+    let stuck = |why: String, report: &mut Report| {
+        let why = match mark_stuck(p.state_dir, p.profile, &item.record, &why) {
+            Ok(()) => why,
+            Err(e) => format!("{why} (and marking it here failed: {e:#})"),
+        };
+        report.failed.push(Note {
+            label: label.clone(),
+            why,
+        });
+    };
+    let Some(c) = item.candidate() else {
+        return stuck(
+            "held out of Claude Code's Keychain item by an older pooltime, with no sign-in that \
+             can be sent: this machine keeps the copy and stops trying; sign in to the server \
+             again with /mcp if you need it here"
+                .into(),
+            report,
+        );
+    };
+    match hand_over(http, p, &c).await {
+        Handed::Outcome(o) if used_up(&o) => {
+            settle(p, &c, &item.held, Handed::Outcome(o), report).await
+        }
+        // The broker serves the name with another sign-in: this one isn't needed.
+        Handed::Outcome(o) => {
+            let mut record = record_of(&c);
+            record.at_ms = crate::util::now_ms();
+            match record_name(p.state_dir, p.profile, record)
+                .and_then(|()| drop_pending(p.state_dir, p.profile, &item.record))
+            {
+                Ok(()) => report.moved.push((label, o)),
+                Err(e) => report.failed.push(Note {
+                    label,
+                    why: format!("the broker has it, but recording that here failed ({e:#})"),
+                }),
+            }
+        }
+        // Dead only for `invalid_grant`; a refused client (`invalid_client`,
+        // `unauthorized_client`) may be the server's registration, not the sign-in.
+        Handed::Refused(why) if why.contains("invalid_grant") => {
+            let _ = drop_pending(p.state_dir, p.profile, &item.record);
+            report.failed.push(Note {
+                label,
+                why: format!(
+                    "{why}: the held copy is dead and was dropped; sign in to the server again \
+                     with /mcp if you need it here"
+                ),
+            });
+        }
+        Handed::NotAllowed(why) => stuck(
+            format!(
+                "{why}: the broker can't take the copy held out of Claude Code's Keychain item \
+                 (pooltime no longer edits it, so it isn't put back): this machine keeps it and \
+                 stops trying; run pooltime agent mcp adopt to try again, or sign in to the \
+                 server again with /mcp"
+            ),
+            report,
+        ),
+        Handed::Refused(why)
+        | Handed::Failed(why)
+        | Handed::Unreached(why)
+        | Handed::Unknown(why) => {
+            report.back_off = true;
+            report.failed.push(Note {
+                label,
+                why: format!("{why}; the held copy is kept and handed over again later"),
+            });
+        }
+    }
+}
+
+/// The first wait before an unsettled hand-over is asked about again; it doubles each time the
+/// server can't say, up to [`UNSETTLED_WAIT_MAX`].
+const UNSETTLED_WAIT_FIRST_MS: u64 = 2 * 60 * 1000;
+const UNSETTLED_WAIT_MAX_MS: u64 = 4 * 60 * 60 * 1000;
+
+/// Whether an unsettled hand-over is due to be asked about ([`settle_unsettled`]).
+pub fn unsettled_due(state_dir: &Path, profile: &str) -> bool {
+    let now = crate::util::now_ms();
+    adopted(state_dir, profile)
+        .iter()
+        .any(|a| a.unsettled && a.next_check_ms <= now)
+}
+
+/// Hand-overs from the Keychain that got no answer (denied here meanwhile), asked about through
+/// `adopt-check` (no Keychain involved): kept once the server says it took it, let go once it
+/// says it never used it. One it can't say for is asked again later on its own backoff, so other
+/// names keep moving.
+async fn settle_unsettled(p: &Pass<'_>, http: &reqwest::Client, report: &mut Report) {
+    let now = crate::util::now_ms();
+    let due: Vec<AdoptedName> = adopted(p.state_dir, p.profile)
+        .into_iter()
+        .filter(|a| a.unsettled && a.next_check_ms <= now)
+        .collect();
+    for a in due {
+        let Some(hash) = a.handed.as_deref() else {
+            continue;
+        };
+        match check_hash(http, p, &a.name, a.repo.as_deref(), hash).await {
+            Some(true) => {
+                let mut a = a.clone();
+                a.unsettled = false;
+                a.next_check_ms = 0;
+                a.checks = 0;
+                if record_name(p.state_dir, p.profile, a.clone()).is_ok() {
+                    report.moved.push((a.label(), "adopted-before".into()));
+                }
+            }
+            Some(false) => {
+                if forget_name(p.state_dir, p.profile, &a).is_ok() {
+                    report.kept.push(Note {
+                        label: a.label(),
+                        why: "the fleet server never used the sign-in sent without an answer: \
+                              its deny goes, and Claude Code here uses its own again"
+                            .into(),
+                    });
+                }
+            }
+            None => {
+                let mut a = a.clone();
+                let wait = UNSETTLED_WAIT_FIRST_MS
+                    .saturating_mul(1u64 << a.checks.min(16))
+                    .min(UNSETTLED_WAIT_MAX_MS);
+                a.checks = a.checks.saturating_add(1);
+                a.next_check_ms = now + wait;
+                let _ = record_name(p.state_dir, p.profile, a);
+            }
+        }
+    }
+}
+
+/// A sign-in held out of the Keychain item that Claude Code has a fresh one for now (a new
+/// sign-in: another refresh token under one of its keys): the held copy is superseded.
+fn superseded(stores: &[Box<dyn mcp_oauth::Store>], item: &Pending) -> bool {
+    let held: Vec<Option<String>> = item
+        .held
+        .iter()
+        .map(|h| h.cred().and_then(|c| c.refresh_token))
+        .collect();
+    // Only Claude Code's Keychain item: a copy in `.credentials.json` says nothing about it.
+    let keychain: Vec<&dyn mcp_oauth::Store> = stores
+        .iter()
+        .map(|s| s.as_ref())
+        .filter(|s| !s.editable())
+        .collect();
+    keychain.iter().any(|s| {
+        let Ok(Some(body)) = s.read() else {
+            return false;
+        };
+        mcp_oauth::parse(&body).is_ok_and(|creds| {
+            creds.iter().any(|c| {
+                item.keys.contains(&c.key)
+                    && c.refresh_token.is_some()
+                    && !held.contains(&c.refresh_token)
+            })
+        })
+    })
 }
 
 /// Put the sign-ins this machine holds out of Claude Code's store back into it: for a fleet
@@ -725,18 +1139,39 @@ pub async fn restore(p: &Pass<'_>, force: bool) -> Report {
             return report;
         }
     };
+    if let Err(e) = adopted_checked(p.state_dir, p.profile) {
+        report.blocked = Some(format!("{e:#}: nothing changed until it can be read"));
+        return report;
+    }
+    let http = p.client.clone().map_or_else(|| http(p.cfg), Ok).ok();
+    // Unsettled hand-overs are settled with adopting off too (the fleet server only).
+    if let Some(h) = &http {
+        settle_unsettled(p, h, &mut report).await;
+    }
     let pending = load_pending(p.state_dir, p.profile);
     if pending.is_empty() {
         return report;
     }
-    let http = p.client.clone().map_or_else(|| http(p.cfg), Ok).ok();
     for item in pending {
         let label = item.record.label();
+        let keychain = in_keychain(p, &item);
+        if keychain && item.stuck.is_some() && !force && !p.retry_stuck {
+            continue;
+        }
         let c = item.candidate();
         let taken = match (&c, &http) {
             (Some(c), Some(http)) => check_taken(http, p, c).await,
             _ => None,
         };
+        if keychain && taken != Some(true) {
+            // Never written back into Claude Code's Keychain item.
+            let why = match mark_stuck(p.state_dir, p.profile, &item.record, NO_KEYCHAIN_RESTORE) {
+                Ok(()) => NO_KEYCHAIN_RESTORE.to_owned(),
+                Err(e) => format!("{NO_KEYCHAIN_RESTORE} (marking it here failed: {e:#})"),
+            };
+            report.failed.push(Note { label, why });
+            continue;
+        }
         match (taken, c) {
             (Some(true), Some(c)) => {
                 settle(
@@ -782,14 +1217,26 @@ pub async fn restore(p: &Pass<'_>, force: bool) -> Report {
 /// Whether the fleet server took `c`'s sign-in from here (by its refresh token's hash); `None`
 /// when it can't say (unreachable, no answer, or a server too old to be asked).
 async fn check_taken(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Option<bool> {
+    let hash = token_hash(c.cred.refresh_token.as_deref())?;
+    check_hash(http, p, &c.name, c.repo.as_deref(), &hash).await
+}
+
+/// [`check_taken`] by the name and the refresh token's hash.
+async fn check_hash(
+    http: &reqwest::Client,
+    p: &Pass<'_>,
+    name: &str,
+    repo: Option<&str>,
+    hash: &str,
+) -> Option<bool> {
     let body = crate::fleet::proto::McpAdoptCheck {
-        repo: c.repo.clone(),
-        token_hash: token_hash(c.cred.refresh_token.as_deref())?,
+        repo: repo.map(str::to_owned),
+        token_hash: hash.to_owned(),
     };
     let path = format!(
         "/fleet/v1/mcp-broker/{}/{}/adopt-check",
         crate::fleet::server::mcp::form_value(p.profile),
-        crate::fleet::server::mcp::form_value(&c.name)
+        crate::fleet::server::mcp::form_value(name)
     );
     let r = req(http, p.cfg, reqwest::Method::POST, &path)
         .timeout(ADOPT_ANSWER_WAIT)
@@ -867,6 +1314,9 @@ fn record_of(c: &Candidate) -> AdoptedName {
         source: c.source.describe(),
         at_ms: 0,
         handed: None,
+        unsettled: false,
+        next_check_ms: 0,
+        checks: 0,
     }
 }
 
@@ -954,6 +1404,11 @@ pub async fn run(p: &Pass<'_>) -> Report {
             "{}: a work profile's sign-ins are never read or moved",
             p.profile
         ));
+        return report;
+    }
+    // No hand-over without a record of it that can be written.
+    if let Err(e) = adopted_checked(p.state_dir, p.profile) {
+        report.blocked = Some(format!("{e:#}: nothing moved until it can be read"));
         return report;
     }
     if p.cfg.trust.is_pinned() {
@@ -1061,7 +1516,7 @@ pub async fn run(p: &Pass<'_>) -> Report {
         }
     }
     let pending = load_pending(p.state_dir, p.profile);
-    if cands.is_empty() && pending.is_empty() {
+    if cands.is_empty() && pending.is_empty() && !unsettled_due(p.state_dir, p.profile) {
         return report;
     }
     let http = match p.client.clone().map_or_else(|| http(p.cfg), Ok) {
@@ -1073,7 +1528,29 @@ pub async fn run(p: &Pass<'_>) -> Report {
     };
     // Hand-overs a pass before left unsettled (no answer, or this machine stopped): asked
     // about again with the same sign-in, which the server knows by its hash.
+    settle_unsettled(p, &http, &mut report).await;
+    let stores_now = (p.stores)(p.config_dir, p.home);
     for item in &pending {
+        // A fresh sign-in (another refresh token) replaced one held out of the Keychain item:
+        // the held copy is superseded, and the fresh one moves below.
+        if in_keychain(p, item) && superseded(&stores_now, item) {
+            if drop_pending(p.state_dir, p.profile, &item.record).is_ok() {
+                report.kept.push(Note {
+                    label: item.record.label(),
+                    why: "Claude Code has a new sign-in for it: the copy held out of its Keychain \
+                          item was dropped"
+                        .into(),
+                });
+            }
+            continue;
+        }
+        if item.stuck.is_some() && !p.retry_stuck {
+            continue;
+        }
+        if in_keychain(p, item) {
+            settle_keychain_held(p, &http, item, &mut report).await;
+            continue;
+        }
         match item.candidate() {
             Some(c) => {
                 // This machine may have stopped before the sign-in left the store, or a session
@@ -1107,6 +1584,8 @@ pub async fn run(p: &Pass<'_>) -> Report {
                         label: c.label(),
                         why: "Claude Code saved a newer sign-in for it: that one is kept, and moves at a later pass".into(),
                     }),
+                    // Only for a store pooltime edits (a Keychain one is settled above).
+                    Hidden::Left => {}
                     Hidden::Unwritable(e) => report.failed.push(Note {
                         label: c.label(),
                         why: format!("Claude Code's store couldn't be edited to settle an earlier hand-over ({e}): tried again at the next pass"),
@@ -1128,6 +1607,8 @@ pub async fn run(p: &Pass<'_>) -> Report {
             }
         }
     }
+    // Settled above (a superseded copy dropped): those names may move now.
+    let pending = load_pending(p.state_dir, p.profile);
     if cands.is_empty() {
         return report;
     }
@@ -1218,13 +1699,47 @@ pub async fn run(p: &Pass<'_>) -> Report {
                 label: c.label(),
                 why: "Claude Code refreshed it just now: moved at the next pass".into(),
             }),
-            // The store can't be edited here (the agent never lets macOS ask about the
-            // Keychain): moved while it stays in the store only when no session would refresh
-            // it meanwhile. The deny keeps Claude Code off it afterwards.
-            Hidden::Unwritable(_)
+            // Claude Code's Keychain item (never edited): moved while its copy stays there, only
+            // with no Claude Code session of the profile running (none can then be connected to
+            // the server, nor refresh it, while it moves; a running one isn't relied on to drop a
+            // server denied mid-session). A store that can't be edited here: only when no
+            // session would refresh it meanwhile. The deny keeps Claude Code off it afterwards.
+            Hidden::Left if !running.is_empty() => report.kept.push(Note {
+                label: c.label(),
+                why: "its sign-in is in Claude Code's Keychain item, which pooltime never edits, \
+                      and a Claude Code session of this profile is running: moves at a pass with \
+                      none running"
+                    .into(),
+            }),
+            Hidden::Left if !lasts_the_move(&c.cred, crate::util::now_ms()) => {
+                report.kept.push(Note {
+                    label: c.label(),
+                    why: "its sign-in is in Claude Code's Keychain item, which pooltime never \
+                          edits, and Claude Code may refresh it soon: moves after its next refresh"
+                        .into(),
+                })
+            }
+            Hidden::Unwritable(_) | Hidden::Left
                 if running.is_empty() || lasts_the_move(&c.cred, crate::util::now_ms()) =>
             {
-                match hand_over(&http, p, &c).await {
+                let left = matches!(hidden, Hidden::Left);
+                let handed = hand_over(&http, p, &c).await;
+                // A session that started while it moved may hold the Keychain copy: the deny is
+                // in, but only a restart makes sure it stops using that copy.
+                if left
+                    && matches!(&handed, Handed::Outcome(o) if used_up(o))
+                        | matches!(&handed, Handed::Unknown(_))
+                    && !(p.sessions)(p.config_dir, p.home).is_empty()
+                {
+                    report.kept.push(Note {
+                        label: c.label(),
+                        why: "a Claude Code session of this profile started while it moved: its \
+                              upstream is denied here now; restart that session so it stops \
+                              using its old copy"
+                            .into(),
+                    });
+                }
+                match handed {
                     Handed::Outcome(o) => match switch(p, &c, used_up(&o)).await {
                         Ok(()) => report.moved.push((c.label(), o)),
                         Err(why) => report.failed.push(Note {
@@ -1232,7 +1747,27 @@ pub async fn run(p: &Pass<'_>) -> Report {
                             why,
                         }),
                     },
+                    // The server may hold its successor while Claude Code's copy stays in the
+                    // Keychain: denied here at once (fail closed), until the server confirms
+                    // (kept) or says it never used it (let go) at a later pass.
+                    Handed::Unknown(why) if left => {
+                        let mut record = record_of(&c);
+                        record.at_ms = crate::util::now_ms();
+                        record.handed = token_hash(c.cred.refresh_token.as_deref());
+                        record.unsettled = true;
+                        let why = match record_name(p.state_dir, p.profile, record) {
+                            Ok(()) => format!(
+                                "{why}; denied here until the fleet server says whether it took it"
+                            ),
+                            Err(e) => format!("{why} (and recording it here failed: {e:#})"),
+                        };
+                        report.failed.push(Note {
+                            label: c.label(),
+                            why,
+                        });
+                    }
                     Handed::Failed(why)
+                    | Handed::NotAllowed(why)
                     | Handed::Refused(why)
                     | Handed::Unreached(why)
                     | Handed::Unknown(why) => report.failed.push(Note {
@@ -1245,11 +1780,11 @@ pub async fn run(p: &Pass<'_>) -> Report {
                 label: c.label(),
                 why: format!(
                     "Claude Code's store can't be edited here ({e}) and a running session may \
-                     refresh this sign-in soon: kept until its next refresh (it moves then), or run \
-                     pooltime agent mcp adopt in a terminal once (macOS asks to let pooltime edit \
-                     Claude Code's Keychain item)"
+                     refresh this sign-in soon: kept until its next refresh (it moves then)"
                 ),
             }),
+            // Caught above (a session runs).
+            Hidden::Left => {}
         }
     }
     report
@@ -1294,6 +1829,8 @@ enum Hidden {
     Changed,
     /// The store couldn't be edited (or the copy kept): nothing changed.
     Unwritable(String),
+    /// In Claude Code's Keychain item, which pooltime never edits: left where it is.
+    Left,
 }
 
 /// Take `c` out of Claude Code's store, keeping it as [`Pending`] first. `settle_for`: how long
@@ -1313,6 +1850,11 @@ fn hide(h: &Here, c: &Candidate, settle_for: std::time::Duration) -> Hidden {
     {
         return Hidden::Changed;
     }
+    // Claude Code's Keychain item is never written: the sign-in moves while its copy stays
+    // there (the deny keeps Claude Code here off it once the broker has it).
+    if mcp_oauth::held_in_unedited(&stores, &held) {
+        return Hidden::Left;
+    }
     if let Err(e) = put_pending(
         &h.state_dir,
         &h.profile,
@@ -1323,6 +1865,7 @@ fn hide(h: &Here, c: &Candidate, settle_for: std::time::Duration) -> Hidden {
             sent_key: c.cred.key.clone(),
             sent_hash: token_hash(sent),
             at_ms: 0,
+            stuck: None,
         },
     ) {
         return Hidden::Unwritable(format!("keeping a copy here: {e:#}"));
@@ -1469,7 +2012,7 @@ async fn settle(
                 give_back(&h, false)?;
                 Ok((o, false))
             }
-            Handed::Failed(why) | Handed::Unreached(why) => {
+            Handed::Failed(why) | Handed::NotAllowed(why) | Handed::Unreached(why) => {
                 give_back(&h, false).map_err(|e| format!("{why}; {e}"))?;
                 Err(why)
             }
@@ -1527,6 +2070,8 @@ enum Handed {
     Unreached(String),
     /// Sent twice with no answer: the server may have taken it.
     Unknown(String),
+    /// Refused as not allowed or not valid (403, 400): sending it again won't change that.
+    NotAllowed(String),
 }
 
 async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Handed {
@@ -1537,6 +2082,7 @@ async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Hande
     match send_adopt(http, p, c).await {
         Sent::Answer(r) => answer(r),
         Sent::Refused(e) => Handed::Refused(e),
+        Sent::NotAllowed(e) => Handed::NotAllowed(e),
         Sent::Unreachable(e) => Handed::Unreached(format!(
             "couldn't reach the fleet server ({e}); nothing changed here"
         )),
@@ -1546,6 +2092,7 @@ async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Hande
         Sent::NoAnswer(e) => match send_adopt(http, p, c).await {
             Sent::Answer(r) => answer(r),
             Sent::Refused(e) => Handed::Refused(e),
+            Sent::NotAllowed(e) => Handed::NotAllowed(e),
             Sent::Unreachable(_) | Sent::NoAnswer(_) => Handed::Unknown(format!(
                 "no answer from the fleet server ({e}): it may have moved the sign-in"
             )),
@@ -1555,6 +2102,8 @@ async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Hande
 
 enum Sent {
     Answer(std::result::Result<String, String>),
+    /// 403 or 400: this machine may not hand it over, or the request isn't valid.
+    NotAllowed(String),
     /// The authorization server refused the refresh token: the sign-in is dead.
     Refused(String),
     /// Nothing reached the server.
@@ -1623,6 +2172,12 @@ async fn send_adopt(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Sent
     }
     if r.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         return Sent::Refused(format!("the fleet server said: {}", error_of(r).await));
+    }
+    if matches!(
+        r.status(),
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::BAD_REQUEST
+    ) {
+        return Sent::NotAllowed(format!("the fleet server said: {}", error_of(r).await));
     }
     if !r.status().is_success() {
         return Sent::Answer(Err(format!("the fleet server said: {}", error_of(r).await)));
@@ -1699,7 +2254,7 @@ pub fn describe(r: &Report) -> Vec<String> {
             "adopted-before" => format!("{label}: moved to the broker earlier (its answer was lost); this machine uses it through the broker now"),
             "restored" => format!("{label}: the fleet server never took it: its sign-in is back in Claude Code's store"),
             "restored-unasked" => format!("{label}: its sign-in is back in Claude Code's store without asking the fleet server (if the broker had taken it, it is used up: sign in again with /mcp)"),
-            "already" => format!("{label}: the broker already had a working sign-in; this machine uses it now, and its own sign-in is kept unused (pooltime agent mcp use --skip {} goes back to it)", label.split(' ').next().unwrap_or(label)),
+            "already" => format!("{label}: the broker already had a working sign-in; this machine uses it now (pooltime agent mcp use --skip {} stops using the broker for it here)", label.split(' ').next().unwrap_or(label)),
             other => format!("{label}: {other}"),
         });
     }

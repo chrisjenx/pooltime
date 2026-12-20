@@ -2966,6 +2966,8 @@ pooltime agent mcp adopt                # move every signed-in server (or name s
 pooltime agent mcp adopt --auto on      # and every new sign-in, each minute (the agent does it)
 pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay moved)
 pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move holds (below)
+pooltime agent mcp adopt --drop NAME    # delete a held copy of NAME's sign-in (put back nowhere)
+pooltime agent mcp forget NAME --force  # stop treating NAME as moved from here (lifts its deny)
 ```
 
 - **A transfer, not a copy.** Refresh tokens rotate, so the laptop and the broker can't both hold
@@ -2982,18 +2984,55 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   there. Once it took the sign-in, the name is recorded in
   `~/.pooltime/fleet/mcp-adopted-<profile>.json` and the agent writes the broker's entry and
   denies the upstream URL (as on the minis).
-- **Claude Code's store** is edited only for those entries: read, read again just before writing
-  (anything changed: start over), write (the Keychain item updated where it is through the
-  Security framework, never a new item made; macOS may ask once whether pooltime may use it),
-  read back. A store the write damaged is put back as it was. The agent (`--auto`) never lets
-  macOS ask (nobody would see the dialog): that write fails at once (see "When the store can't be
-  edited" below), and running `pooltime agent mcp adopt` in a terminal once lets you allow it. A
-  work profile (`claude-work`) is never read.
+- **Claude Code's Keychain item (macOS) is never written.** pooltime only reads it, through
+  `/usr/bin/security` (which the item trusts, so no dialog), and never needs anyone to answer a
+  Keychain dialog: a write from another program would change who may read the item silently, and
+  every later read (Claude Code's own too) would then ask for the login Keychain's password. A
+  sign-in in the Keychain moves while Claude Code's copy stays in the item, and only at a pass
+  with no Claude Code process of the profile running and its access token good for more than
+  about 14 minutes (none can then be connected to the server
+  or refresh it meanwhile; a session isn't relied on to drop a server denied mid-session). Once
+  the broker has it, the deny keeps Claude Code here off the upstream, so it never refreshes that
+  copy, and the broker serves the name. If a session started while it moved, the agent says so
+  once: the deny is in, and that session should be restarted. A hand-over that got no answer is
+  denied here at once (the broker may hold its successor) until the fleet server says it took it
+  (kept) or never used it (let go); each such name is asked again on its own backoff (2 minutes,
+  doubling up to 4 hours), also while adopting is off, so other names keep moving. If a sign-in is in `.credentials.json` too, that copy is taken out as usual; only
+  the Keychain's stays. Nothing is taken out of the Keychain, so nothing is put back. Every
+  `security` run is stopped and fails after 5 seconds in the agent (`--auto`; nobody would see a
+  dialog) and after 60 seconds in a terminal. After a pass with a Keychain read that failed
+  (refused, or stopped), or a held sign-in that couldn't be settled, the agent waits 2 minutes
+  before the next, then twice as long each time it fails again, up to 4 hours; it says so once
+  when that starts and once when passes work again. Only a `security` that ran counts.
+- **A deny stays while Claude Code holds the used-up copy.** The hash of the refresh token
+  handed over is recorded (never the token). While Claude Code's store still holds that refresh
+  token (a store that can't be read counts as holding it), the name's deny stays: a Claude Code
+  that reached the upstream would refresh a token the broker already used, and the provider may
+  then revoke the broker's sign-in for every machine. (A denied URL can't be signed in to again
+  with `/mcp` either.) So:
+  - `pooltime agent mcp use --skip NAME` refuses such a name and says why.
+  - A revoked machine token or a pinned server keeps the deny, and the agent says so once.
+  - `pooltime agent service uninstall` keeps the deny and says so.
+  - If the broker no longer serves the name, it holds no successor to protect, so the deny goes.
+  - `pooltime agent mcp forget NAME` explains the risk; with `--force` it takes the adopt lock,
+    stops treating the name as moved from here, and the agent lifts its deny at its next pass
+    (run it before an uninstall to lift one).
+
+  The agent reads Claude Code's store for this at most hourly, right after an adopt pass, or for a
+  name not checked yet, and never while the backoff above lasts (a failed read starts it, and
+  isn't counted for the adopt pass). A record of moved names (`mcp-adopted-<profile>.json`) that
+  can't be read changes nothing: no adopt pass runs, and brokered servers and their denies stay
+  as they are.
+- **`.credentials.json`** (Linux, or a profile without the Keychain) is edited only for those
+  entries: read, read again just before writing (anything changed: start over), write, read back.
+  A store the write damaged (it read back cut short or not JSON) is put back as it was; a read
+  back that failed only says so (nothing more is written, and it isn't called damaged). A work
+  profile (`claude-work`) is never read.
 - **Sessions keep running.** Two refreshers of one refresh token sign each other out (providers
   that catch a reused refresh token revoke both copies), so no running session may refresh a
   sign-in while the broker does. Before it is sent, the sign-in is taken out of Claude Code's
-  store and the laptop keeps the copy (`~/.pooltime/fleet/mcp-adopt-held-<profile>.json`, 0600,
-  gone once settled). A session that needs it meanwhile finds no sign-in (that server asks for
+  `.credentials.json` (never its Keychain item) and the laptop keeps the copy
+  (`~/.pooltime/fleet/mcp-adopt-held-<profile>.json`, 0600, gone once settled). A session that needs it meanwhile finds no sign-in (that server asks for
   one in that session until the move ends; it can't reuse the old token). With a Claude Code
   process of the profile running (a session, a session host, its daemon, one run by Node;
   `claude attach` aside; processes that can't be listed count as one), the store is read again
@@ -3034,15 +3073,26 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
     `pooltime agent mcp adopt --restore` asks the same way but, for a fleet server that is gone,
     puts the copy back anyway: if the broker had taken it, it is used up, and that server then
     needs a new sign-in with `/mcp`.
+  - **Held out of the Keychain by an older pooltime.** Never written back. The next pass hands
+    it to the broker: taken, or the broker already serves the name, and the held copy is dropped;
+    a dead copy (422 with `invalid_grant`) is dropped. Refused as not allowed or not valid (403,
+    400), the copy stays held, the agent says so once and stops trying it (`agent doctor` shows
+    it); `pooltime agent mcp adopt` in a terminal tries again. Any other refusal (a refused client,
+    424, 409, 429, 401, 404) or no answer is tried again later, under the backoff above. A new
+    sign-in for the name in Claude Code's Keychain item (another refresh token; a copy in
+    `.credentials.json` doesn't count) replaces the held copy, which is dropped, and the new one
+    moves. `pooltime agent mcp adopt --drop NAME` deletes a held copy (put back nowhere; it takes
+    the adopt lock). `--restore` (and adopting turned off) says pooltime no longer edits the
+    Keychain and keeps the copy: sign in to the server again with `/mcp` if you need it here.
   - The broker took it, but a session later saves an older copy of the store with it (Claude
     Code rewrites the whole store): the agent knows that refresh token by its hash (in
-    `mcp-adopted-<profile>.json`, never the token) and takes it out again.
-- **When the store can't be edited.** The agent never lets macOS ask about the Keychain (nobody
-  would see the dialog), so after an update macOS may refuse its edit. A sign-in then moves while
-  it stays in Claude Code's store only if no session would refresh it meanwhile: none runs, or
-  its access token is good for more than about 14 minutes (Claude Code refreshes one only near
-  its expiry, or after the server turned it down). Otherwise it waits for its next refresh, and
-  running `pooltime agent mcp adopt` in a terminal once lets macOS ask.
+    `mcp-adopted-<profile>.json`, never the token) and takes it out of `.credentials.json` again
+    (in the Keychain it stays, unused behind the deny).
+- **When the store can't be edited** (the Keychain item always, or a `.credentials.json` that
+  can't be written). A sign-in then moves while it stays in Claude Code's store only if no
+  session would refresh it meanwhile: none runs, or its access token is good for more than about
+  14 minutes (Claude Code refreshes one only near its expiry, or after the server turned it
+  down). Otherwise it waits for its next refresh.
 - **When it fails.** A refused refresh, a server that can't be reached, or any error before the
   refresh changes nothing on the laptop. If the authorization server gave no answer to the refresh,
   or the fleet server couldn't store the result, the sign-in may be used up: the laptop keeps its
@@ -3063,7 +3113,7 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   signed in on claude.ai, not by Claude Code; out of scope).
 - **Already brokered.** For a name the broker serves at the same URL and that works, nothing is
   sent: the laptop switches to the broker's sign-in and keeps its own unused (it may be another
-  account; `--skip NAME` goes back to it). At another URL the name stays on the laptop (pointing a
+  account; `--skip NAME` stops using the broker for it here). At another URL the name stays on the laptop (pointing a
   name elsewhere is `server mcp login`'s). One whose sign-in the server refused (`needs_login`)
   takes the laptop's.
 - **Interrupted transfers.** The server keeps a hash (never the token) of each refresh token it
