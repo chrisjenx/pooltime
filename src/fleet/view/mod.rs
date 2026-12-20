@@ -89,6 +89,11 @@ enum Msg {
     },
     /// What an open item card asked for.
     AssistantCard(assistant::CardFetched),
+    /// The tail of an open card's conversation (`None`: it couldn't be read).
+    AssistantTranscript {
+        id: i64,
+        said: Option<Vec<assistant::Said>>,
+    },
     /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
     AssistantLevelFailed(assistant::Scope),
     /// The server wants the owner's say before sending this answer anyway.
@@ -398,6 +403,21 @@ fn ui_loop(
         }
 
         if let Some(req) = app.assistant_card_wanted() {
+            // The transcript comes from the session's machine, maybe slowly: on its own.
+            let (c, tx2) = (client.clone(), tx.clone());
+            let (id, session_id, machine) = (req.id, req.session_id.clone(), req.machine.clone());
+            rt.spawn(async move {
+                let said = c
+                    .transcript_tail(
+                        &session_id,
+                        machine.as_deref(),
+                        assistant::CARD_TRANSCRIPT_FETCH,
+                    )
+                    .await
+                    .ok()
+                    .map(|p| assistant::said_lines(&p));
+                let _ = tx2.send(Msg::AssistantTranscript { id, said });
+            });
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
@@ -909,18 +929,17 @@ async fn fetch_assistant(
     })
 }
 
-/// What the item card shows beyond the lists: the item as the server has it now, its session's
-/// latest activity and the tail of its conversation (the transcript route the session screen
-/// reads). Any failing leaves the card with what the lists gave it.
+/// What the item card shows beyond the lists: the item as the server has it now and its
+/// session's latest activity (the tail of its conversation is fetched on its own). Any failing
+/// leaves the card with what the lists gave it.
 async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardFetched {
-    let (item, recent, transcript) = tokio::join!(
+    let (item, recent) = tokio::join!(
         c.assistant_item(req.id),
         c.assistant_activity(
             Some(assistant::CARD_RECENT_FETCH),
             Some(&req.session_id),
             req.profile.as_deref()
-        ),
-        c.transcript_tail(&req.session_id, assistant::CARD_TRANSCRIPT_FETCH)
+        )
     );
     assistant::CardFetched {
         id: req.id,
@@ -929,7 +948,6 @@ async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardF
             .ok()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default(),
-        transcript: transcript.ok().map(|p| assistant::said_lines(&p)),
     }
 }
 
@@ -1091,6 +1109,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
+            Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
             Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {

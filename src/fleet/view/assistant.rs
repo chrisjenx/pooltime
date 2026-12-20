@@ -117,6 +117,8 @@ pub struct Act {
 pub enum Who {
     You,
     Session,
+    /// A reply the assistant sent (the server tags it: `by_assistant`).
+    Assistant,
 }
 
 /// A line of the session's own conversation, for the card's Recent.
@@ -139,6 +141,7 @@ pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> 
         .filter(|e| e.agent_id.is_none() && !e.meta && !e.compact_summary && e.compact.is_none())
         .filter_map(|e| {
             let who = match e.role.as_str() {
+                "user" if e.by_assistant => Who::Assistant,
                 "user" => Who::You,
                 "assistant" => Who::Session,
                 _ => return None,
@@ -166,17 +169,15 @@ pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> 
 }
 
 /// What the card's own fetch brought back: the item as `GET items/{id}` has it now (a live
-/// question for an item whose text isn't kept), the session's latest activity, and the tail of
-/// its conversation.
+/// question for an item whose text isn't kept) and the session's latest activity. The tail of
+/// its conversation comes on its own ([`App::assistant_card_transcript`]), so a slow machine
+/// doesn't hold the rest up.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardFetched {
     pub id: i64,
     pub item: Option<AItem>,
     /// Newest first, as the route gives it.
     pub recent: Vec<Act>,
-    /// The session's latest messages, oldest first; `None` when its transcript couldn't be read
-    /// (offline, or an older agent), and the card falls back to the assistant's activity.
-    pub transcript: Option<Vec<Said>>,
 }
 
 /// What the event loop is asked to fetch for an open card ([`App::assistant_card_wanted`]).
@@ -185,6 +186,8 @@ pub struct CardRequest {
     pub id: i64,
     pub session_id: String,
     pub profile: Option<String>,
+    /// The machine the session shows on, for its transcript.
+    pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -956,10 +959,17 @@ impl App {
         self.assistant.card.as_ref().filter(|c| !c.requested)?;
         let item = self.assistant.card_item()?;
         self.assistant.card.as_mut()?.requested = true;
+        let machine = self
+            .snap
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == item.session_id)
+            .map(|s| s.machine.clone());
         Some(CardRequest {
             id: item.id,
             session_id: item.session_id,
             profile: Some(item.profile).filter(|p| !p.is_empty()),
+            machine,
         })
     }
 
@@ -968,7 +978,14 @@ impl App {
         if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == f.id) {
             card.fetched = f.item;
             card.recent = f.recent;
-            card.transcript = f.transcript;
+        }
+    }
+
+    /// The tail of the open card's conversation landed (`None`: it couldn't be read, and the
+    /// card shows the assistant's activity instead); one for a card since closed is dropped.
+    pub fn assistant_card_transcript(&mut self, id: i64, said: Option<Vec<Said>>) {
+        if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == id) {
+            card.transcript = said;
         }
     }
 
@@ -2208,34 +2225,29 @@ impl App {
         match card.transcript.as_deref().filter(|t| !t.is_empty()) {
             Some(said) => {
                 title = "Recent";
-                // What the assistant sent this session: those lines are its, not the owner's.
-                let sent: HashSet<String> = self
-                    .assistant
-                    .overview
-                    .iter()
-                    .flat_map(|ov| ov.handled.iter().chain(&ov.needs_you).chain(&ov.to_check))
-                    .chain(std::iter::once(i))
-                    .filter(|h| {
-                        h.session_id == i.session_id && SENT_KINDS.contains(&h.kind.as_str())
-                    })
-                    .filter_map(|h| h.reply.as_deref().map(one_line))
-                    .collect();
                 for l in said {
                     let who = match l.who {
-                        Who::You if sent.contains(&l.text) => "assistant",
                         Who::You => "you",
                         Who::Session => "session",
+                        Who::Assistant => "assistant",
                     };
                     rows.push((l.at, who, l.text.clone(), false));
                 }
-                let ask = if SENT_KINDS.contains(&i.kind.as_str()) {
+                // The ask is the session's last line before the item was made; for a reply it
+                // sent, the session's last line before that reply.
+                let until = if SENT_KINDS.contains(&i.kind.as_str()) {
                     let reply = i.reply.as_deref().map(one_line);
                     rows.iter()
                         .rposition(|r| r.1 == "assistant" && Some(&r.2) == reply.as_ref())
+                        .or_else(|| rows.iter().rposition(|r| r.1 == "assistant"))
                 } else {
-                    rows.iter().rposition(|r| {
+                    None
+                };
+                let ask = match until {
+                    Some(n) => rows[..n].iter().rposition(|r| r.1 == "session"),
+                    None => rows.iter().rposition(|r| {
                         r.1 == "session" && r.0.is_none_or(|at| at <= i.created_at + 1000)
-                    })
+                    }),
                 };
                 if let Some(n) = ask {
                     rows[n].3 = true;

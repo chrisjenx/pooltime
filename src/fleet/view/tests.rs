@@ -3446,7 +3446,6 @@ mod assistant {
             id: 1,
             item: Some(fetched_item(live)),
             recent: vec![],
-            transcript: None,
         });
         let text = screen(&a, 120, 34);
         assert!(
@@ -3468,7 +3467,6 @@ mod assistant {
             id: 1,
             item: None,
             recent: vec![],
-            transcript: None,
         });
         assert!(screen(&a, 120, 34).contains("(text isn't kept for this profile)"));
     }
@@ -3501,8 +3499,9 @@ mod assistant {
             said(40, Who::Session, "line one (cut)"),
             said(30, Who::You, "ship the retention work tonight"),
             said(20, Who::Session, "Merged #218 after green CI"),
-            said(15, Who::You, "Run it now"),
+            said(15, Who::Assistant, "Run it now"),
             said(13, Who::Session, "Ready to deploy. Run it?"),
+            said(12, Who::You, "Run it now"),
             said(11, Who::Session, "Waiting for you."),
         ];
         // "Run it now" is what the assistant sent this session earlier.
@@ -3513,23 +3512,29 @@ mod assistant {
         });
         let ov = overview(vec![card_item(1, "held", |_| {})], vec![], vec![earlier]);
         load(&mut a, ov, vec![]);
+        // The transcript can land before the item and activity: neither wipes the other.
+        a.assistant_card_transcript(1, Some(transcript));
         a.assistant_card_loaded(CardFetched {
             id: 1,
             item: None,
             recent: vec![],
-            transcript: Some(transcript),
         });
         let lines = lines_of(&a, 120, 34);
         let recent_at = row_with(&lines, "Recent");
         let text = lines.join("\n");
         assert!(!text.contains("cut"), "only the last five: {text}");
-        assert!(lines[row_with(&lines, "ship the retention")].contains("you "));
+        assert!(
+            !text.contains("ship the retention"),
+            "only the last five: {text}"
+        );
         assert!(lines[row_with(&lines, "Merged #218")].contains("session"));
-        let sent = lines[recent_at..]
+        let runs: Vec<&String> = lines[recent_at..]
             .iter()
-            .find(|l| l.contains("Run it now"))
-            .unwrap();
-        assert!(sent.contains("assistant"), "{sent}");
+            .filter(|l| l.contains("Run it now"))
+            .collect();
+        // The server's tag says which is the assistant's; the owner's same words stay "you".
+        assert!(runs[0].contains("assistant"), "{}", runs[0]);
+        assert!(runs[1].contains("you "), "{}", runs[1]);
         let ask = row_with(&lines, "▸");
         assert!(
             ask > recent_at && lines[ask].contains("Ready to deploy"),
@@ -3563,7 +3568,6 @@ mod assistant {
                 act(20, "You took this session over", None, true),
                 act(30, "Answered \"yes\"", Some(9), false),
             ],
-            transcript: None,
         });
         let lines = lines_of(&a, 120, 34);
         row_with(&lines, "Assistant activity");
@@ -3623,11 +3627,19 @@ mod assistant {
                     ..entry("assistant", vec![text("a subagent's words")])
                 },
                 entry("assistant", vec![text("Moved.\nRe-arm it?")]),
+                TranscriptEntry {
+                    by_assistant: true,
+                    ..entry("user", vec![text("yes, re-arm it")])
+                },
             ],
             ..Default::default()
         };
         let lines = said_lines(&page);
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(
+            (lines[2].who, lines[2].text.as_str()),
+            (Who::Assistant, "yes, re-arm it")
+        );
         assert_eq!(
             (lines[0].who, lines[0].text.as_str()),
             (Who::You, "move to @remote")
@@ -3951,7 +3963,6 @@ mod assistant {
             id: 1,
             item: None,
             recent: vec![],
-            transcript: None,
         });
         press(&mut a, KeyCode::Enter);
         assert!(
@@ -4147,12 +4158,7 @@ mod assistant {
                 text: format!("history line {n}"),
             })
             .collect();
-        a.assistant_card_loaded(CardFetched {
-            id: 1,
-            item: None,
-            recent: vec![],
-            transcript: Some(said),
-        });
+        a.assistant_card_transcript(1, Some(said));
         a.width = 60;
         a.page = crate::fleet::view::ui::hit(
             &a,
@@ -4522,6 +4528,44 @@ mod assistant {
         press(&mut a, KeyCode::Enter);
         assert!(!screen(&a, 120, 30).contains("OK to run it?"));
         assert!(on(&a, "checkout-v2"));
+    }
+
+    #[test]
+    fn a_sent_cards_recent_marks_the_ask_it_answered_not_the_reply() {
+        use crate::fleet::view::assistant::{Said, Who};
+        let mut a = sent_card("handled", "safe");
+        let said = |min: u64, who: Who, text: &str| Said {
+            at: Some(NOW - min * 60_000),
+            who,
+            text: text.into(),
+        };
+        a.assistant_card_transcript(
+            5,
+            Some(vec![
+                said(20, Who::Session, "Merged #218"),
+                said(14, Who::Session, "Ready to deploy. Run it?"),
+                said(12, Who::Assistant, "Run it now"),
+                said(10, Who::Session, "Deployed."),
+            ]),
+        );
+        let lines = lines_of(&a, 120, 34);
+        let ask = row_with(&lines, "▸");
+        assert!(lines[ask].contains("Ready to deploy"), "{}", lines[ask]);
+        assert_eq!(lines.join("\n").matches('▸').count(), 1);
+    }
+
+    #[test]
+    fn the_card_asks_for_the_transcript_on_the_sessions_machine() {
+        let mut a = card_app();
+        let req = a.assistant_card_wanted().expect("a fetch");
+        let machine = a
+            .snap
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == req.session_id)
+            .map(|s| s.machine.clone());
+        assert!(machine.is_some());
+        assert_eq!(req.machine, machine);
     }
 
     #[test]

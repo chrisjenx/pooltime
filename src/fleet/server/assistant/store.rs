@@ -943,6 +943,23 @@ impl AssistantStore {
             .map(|v| v as u64))
     }
 
+    /// The replies the assistant sent session `sid` (its handled and guessed items, made just
+    /// after each send), newest first, as (when the item was made, the reply). Items whose text
+    /// is not stored have none to give.
+    pub fn sent_replies(&self, sid: &str) -> anyhow::Result<Vec<(u64, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT created_at, reply FROM assistant_items \
+             WHERE session_id = ?1 AND kind IN ('handled', 'guessed') \
+               AND text_stored = 1 AND reply IS NOT NULL \
+             ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map([sid], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn set_note(&self, key: &str, value: &str) -> anyhow::Result<()> {
         self.conn().execute(
             "INSERT OR REPLACE INTO assistant_kv (key, value) VALUES (?1, ?2)",
@@ -1206,6 +1223,32 @@ mod tests {
         }
         assert_eq!(s.last_sent_at("s1").unwrap(), Some(30));
         assert_eq!(s.last_sent_at("s2").unwrap(), None);
+    }
+
+    #[test]
+    fn sent_replies_are_the_handled_and_guessed_replies_kept() {
+        let (s, _d) = store();
+        for (fp, kind, at, reply, stored) in [
+            ("a", ItemKind::Handled, 10, Some("yes"), true),
+            ("b", ItemKind::Guessed, 30, Some("UTC"), true),
+            ("c", ItemKind::WouldReply, 40, Some("no"), true),
+            ("d", ItemKind::Handled, 50, Some("hidden"), false),
+            ("e", ItemKind::Handled, 60, None, true),
+        ] {
+            s.insert_item(&Item {
+                kind,
+                created_at: at,
+                reply: reply.map(String::from),
+                text_stored: stored,
+                ..held("s1", fp)
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            s.sent_replies("s1").unwrap(),
+            vec![(30, "UTC".to_owned()), (10, "yes".to_owned())]
+        );
+        assert!(s.sent_replies("s2").unwrap().is_empty());
     }
 
     #[test]

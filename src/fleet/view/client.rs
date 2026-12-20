@@ -754,13 +754,17 @@ impl Client {
     pub async fn transcript_tail(
         &self,
         session_id: &str,
+        machine: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<crate::fleet::transcript::TranscriptPage> {
+        let on = machine.map_or_else(String::new, |m| {
+            format!("&machine={}", crate::cli::client::seg(m))
+        });
         let resp = self
             .request(
                 reqwest::Method::GET,
                 &format!(
-                    "/sessions/{}/transcript_page?limit={limit}",
+                    "/sessions/{}/transcript_page?limit={limit}{on}",
                     crate::cli::client::seg(session_id)
                 ),
             )

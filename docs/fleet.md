@@ -977,7 +977,9 @@ last view closes, the lease runs out and the agent stops reading. Pass `?after=`
 the last page or batch) to resume after a reconnect without gaps.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
-(`?agent=ID` reads a subagent's transcript), and `GET /fleet/v1/sessions/{id}/files?q=` lists
+(`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine
+while a move shows it on two; with the assistant on, a user message that is one of its replies
+carries `"by_assistant": true`), and `GET /fleet/v1/sessions/{id}/files?q=` lists
 files in the session's folder for `@` mentions (git's files, 200 at most; outside a git repo a
 walk at most 12 folders deep that skips hidden, build and dependency folders; credentials files
 are left out and a credentials folder is refused).
