@@ -196,7 +196,7 @@ pub enum Reopen {
     Done,
     /// Open, missing, or resolved some other way than dismissed.
     NotDismissed,
-    /// Another item of its session is open, or newer.
+    /// Another stall item of its session is open, or any item is newer.
     Replaced,
 }
 
@@ -601,8 +601,9 @@ impl AssistantStore {
     }
 
     /// Open item `id` again when the owner dismissed it, and nothing took its place: no other
-    /// item of its session is open, and none is newer (so a session never has two rows). An
-    /// item resolved any other way, or open, is left alone.
+    /// stall item of its session is open (a sent reply stays unresolved for good and doesn't
+    /// count), and no item is newer (so a session never has two rows). An item resolved any
+    /// other way, or open, is left alone.
     pub fn reopen_dismissed(&self, id: i64, at: u64) -> anyhow::Result<Reopen> {
         let conn = self.conn();
         let Some(item) = get_item(&conn, id)? else {
@@ -613,7 +614,8 @@ impl AssistantStore {
         }
         let replaced: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM assistant_items \
-             WHERE session_id = ?1 AND id != ?2 AND (id > ?2 OR resolution IS NULL))",
+             WHERE session_id = ?1 AND id != ?2 AND (id > ?2 OR (resolution IS NULL \
+               AND kind IN ('held', 'would_hold', 'would_reply'))))",
             params![item.session_id, id],
             |r| r.get(0),
         )?;

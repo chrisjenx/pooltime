@@ -3222,6 +3222,17 @@ mod tests {
         let (status, _) = post(format!("/fleet/v1/assistant/items/{later}/restore")).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(stored(&state, open).resolution, None);
+        // A reply the assistant sent stays open (resolution unset) for good: no stall, no block.
+        let sent = insert(
+            &state,
+            &item("default", "s6", ItemKind::Handled, Some("yes"), true),
+        );
+        let held = insert(&state, &item("default", "s6", ItemKind::Held, None, true));
+        assert!(held > sent);
+        post(format!("/fleet/v1/assistant/items/{held}/dismiss")).await;
+        let (status, v) = post(format!("/fleet/v1/assistant/items/{held}/restore")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(stored(&state, sent).resolution, None);
         // Another session's newer items don't count.
         let mine = insert(&state, &item("default", "s4", ItemKind::Held, None, true));
         post(format!("/fleet/v1/assistant/items/{mine}/dismiss")).await;

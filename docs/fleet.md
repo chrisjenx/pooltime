@@ -1697,7 +1697,7 @@ starts a reply, as it does there:
 | `t` | take the session over, or hand it back |
 | `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked |
 | `c` | set the care of the project the same way: strict, normal, relaxed |
-| `x` | dismiss an item (on a project: its level suggestion); `u` right after brings the item back, unless the session has another open or newer item by then |
+| `x` | dismiss an item (on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
 | `u` / `w` | undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
 | `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
 | `enter` on the Handled line | open or close the handled items |
