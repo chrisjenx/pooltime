@@ -943,7 +943,11 @@ fn known_format(h: &[u8]) -> bool {
 ///   ([`has_credential`]);
 /// - else **data**, whatever its mode: a private ledger, cached page or script goes with the
 ///   session (its mode kept).
-fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
+///
+/// `scan`: whether to read the whole file for credentials ([`holds_credentials`]). Off for a
+/// folder over the cap on its own, which is always left out: only its secrets matter (they still
+/// come from Deploy), and reading every byte of it would only cost time.
+fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, scan: bool) -> Kind {
     if sensitive(rel) {
         return Kind::Secret;
     }
@@ -960,7 +964,7 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     // Named like a key, or holding key material, but not a key file anyone keeps private: never
     // required, never packed. Nor a private file shaped like a raw key, whatever its name, or any
     // file holding a credential: no list of markers knows every format.
-    if named || material || (private && raw) || holds_credentials(abs) {
+    if named || material || (private && raw) || (scan && holds_credentials(abs)) {
         Kind::Private
     } else {
         Kind::Data
@@ -1375,16 +1379,21 @@ pub fn detect_with(transcript: &Path, p: &Places<'_>, caps: Caps) -> Result<Foun
             path: folder.clone(),
             ..Folder::default()
         };
+        // Over the cap on its own: it is left out below whatever it holds, so its files aren't
+        // read through (a big folder would only cost time); its secrets are still found.
+        let scan = files.iter().map(|(_, m)| m.len()).sum::<u64>() <= caps.home;
         let mut items = Vec::new();
         for (rel, m) in files {
             let hrel = folder.join(&rel);
             if env_files.contains_key(&hrel) {
                 continue;
             }
-            let k = kind(&fabs.join(&rel), &hrel, &m);
+            let k = kind(&fabs.join(&rel), &hrel, &m, scan);
             items.push((rel, m, k));
         }
-        stores_together(&fabs, folder, &mut items);
+        if scan {
+            stores_together(&fabs, folder, &mut items);
+        }
         for (rel, m, k) in items {
             let hrel = folder.join(&rel);
             // A script it sources (not only `NAME=` lines): the keys it names count.
@@ -1931,7 +1940,7 @@ mod tests {
             let abs = tmp.path().join(rel);
             put(&abs, body, mode);
             let m = std::fs::metadata(&abs).unwrap();
-            kind(&abs, Path::new(rel), &m)
+            kind(&abs, Path::new(rel), &m, true)
         };
         const OPENSSH: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n";
         // Private and holding key material, or named like a key and looking like one: secrets.
@@ -2161,7 +2170,7 @@ mod tests {
         if std::fs::File::open(&unreadable).is_err() {
             let m = std::fs::metadata(&unreadable).unwrap();
             assert_eq!(
-                kind(&unreadable, Path::new("a/locked.json"), &m),
+                kind(&unreadable, Path::new("a/locked.json"), &m, true),
                 Kind::Private
             );
         }
@@ -2204,7 +2213,7 @@ mod tests {
             put(&abs, body, 0o600);
             let m = std::fs::metadata(&abs).unwrap();
             let hrel = Path::new(".app").join(rel);
-            let k = kind(&abs, &hrel, &m);
+            let k = kind(&abs, &hrel, &m, true);
             items.push((PathBuf::from(rel), m, k));
         }
         stores_together(&fabs, Path::new(".app"), &mut items);
@@ -2269,6 +2278,13 @@ mod tests {
         std::fs::create_dir_all(home.join(".big")).unwrap();
         let f = std::fs::File::create(home.join(".big/blob")).unwrap();
         f.set_len(HOME_MAX + 1).unwrap();
+        // A key in the folder over the cap: still found (it comes from Deploy), though the
+        // folder's files aren't read through.
+        put(
+            &home.join(".big/id_ed25519"),
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE\n-----END OPENSSH PRIVATE KEY-----\n",
+            0o600,
+        );
         // Bytes that don't compress, and a small folder.
         let mut x: u32 = 1;
         let noise: Vec<u8> = (0..256 << 10)
@@ -2318,6 +2334,11 @@ mod tests {
             .find(|s| s.path == "~/.big/")
             .unwrap();
         assert!(big.why.contains("over the 1024.0 MiB"), "{}", big.why);
+        assert!(found
+            .deps
+            .secret_files
+            .iter()
+            .any(|h| h == Path::new(".big/id_ed25519")));
         assert!(!found
             .entries
             .iter()
