@@ -1703,7 +1703,8 @@ the fleet server (`pooltime server run`, its service, or `pooltime serve` when t
 config is read at start. Nothing changes for your sessions yet: every project and session of the
 pooled profile starts at `watch`, which lists stalls with the session's own question and runs no
 model (other profiles stay `off`; see [Automating a work profile](#automating-a-work-profile)). Then,
-one project at a time:
+one project at a time (a project is a GitHub repo, `owner/repo`: its worktrees, branches and folders
+share its level, care, figures and suggestions; a folder outside GitHub is its own project):
 
 1. Raise a project to `shadow` to gather figures: the assistant judges each stall and shows what it
    would have said beside the item, and sends nothing.
@@ -1880,18 +1881,36 @@ The footer shows the keys of the row under the cursor, and the input line says w
 do there.
 
 The **item card** shows one item in full: project, session, level, care and how long it has waited (or
-was held, or since it was answered); the question with its numbered suggested answers; "If you don't
-answer" and why it is here in grey ("Why it came to you", "Why I'd say that" for a shadow reply);
-"I'd say: 3, …" for a shadow reply (with the answer's number when it is one); and **Recent**, the last
+was held, or since it was answered); **The session said**, the session's latest message in full (the
+findings or the plan its question follows, wrapped, with bold marks dropped and lists and paragraphs
+kept), read from its machine when the card opens (or, when that can't be read, the line the item is
+about from its transcript); the question with its answers; "If you don't
+answer" and why it is here in grey, in plain words ("Why it came to you", "Why I'd say that" for a
+shadow reply; at `watch`, "Watch level: I only list this. Raise the project to shadow (l) and I'll
+suggest a reply."); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
+the answer's number when it is one); and **Recent**, the last
 lines of the session's conversation (`you`, `session`, and `assistant` for what the assistant sent), the
 line it is about marked with an amber `▸`. When the session's transcript can't be read (its machine is
 offline, or an older agent), Recent is the assistant's activity for the session instead, titled
 "Assistant activity". A card for a reply the assistant sent shows "✓ I answered: …" and "Why I
-answered: …", and its keys are review keys.
+answered: …", and its keys are review keys; its "The session said" is the line the reply answered,
+from the transcript.
+
+When the session has a question prompt open, the card shows it as the session asked it: each
+question in full (with its header when there are several), and its options, each with its
+description in grey under it and a recommended option in green. For a single question with one
+answer to pick, the options are numbered and the numbers pick them, and the assistant's pick (at
+`shadow`) is marked `← I'd pick this` beside its option. Several questions, a question with several
+answers to pick, or assistant answers that aren't among the options list the options with `·`, and
+the numbers (if any) pick the assistant's answers, as before. The card uses what it reads only while
+it is about this item: not once you have written to the session since, and for a question only while
+the session still has it open. Otherwise, or when the session can't be read (its machine is offline,
+or an older agent), the card shows the question as the server has it.
 
 The card opens for **reading**: nothing you type goes to the session. Letters are commands (`o` opens the
-session, `t` takes it over or hands it back, `k` / `u` / `w` for a reply the assistant sent at `safe` or
-`autopilot`, `k` / `w` for a shadow reply), and any other letter only says "press space to write". `space`
+session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as the
+list (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe` or `autopilot`, `k` / `w` for a shadow
+reply), and any other letter only says "press space to write". `space`
 starts **writing**, and `1`-`9` fill the reply line with that answer (it stands out in the list) and start
 writing too; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
 an answer picked and left as it was is. While writing, every key is text and the footer names who it goes
@@ -1901,8 +1920,8 @@ could not be checked, the footer asks `shop-app · checkout-v2: the session has 
 send · n cancel`, with the reply on the input line; Enter never sends it, and `n` puts the reply back on
 the line), and `esc` stops writing and keeps the line: `enter` then goes back to writing it (the footer
 says "enter to keep writing"), a `w` note leaves it alone, and a second `esc` goes back to the list with
-the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal
-(the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that
+the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card when it is taller than
+the screen (the reply line stays put), and a dim `↑ more` / `↓ more` on a row of its own above and below says there is more. If the server refuses a reply, the words come back on the line. A profile that
 keeps no text shows "(text isn't kept for this profile)" in place of what it doesn't have (the live
 question, when the session still shows it).
 
@@ -2965,6 +2984,8 @@ pooltime agent mcp adopt                # move every signed-in server (or name s
 pooltime agent mcp adopt --auto on      # and every new sign-in, each minute (the agent does it)
 pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay moved)
 pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move holds (below)
+pooltime agent mcp adopt --drop NAME    # delete a held copy of NAME's sign-in (put back nowhere)
+pooltime agent mcp forget NAME --force  # stop treating NAME as moved from here (lifts its deny)
 ```
 
 - **A transfer, not a copy.** Refresh tokens rotate, so the laptop and the broker can't both hold
@@ -2981,18 +3002,55 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   there. Once it took the sign-in, the name is recorded in
   `~/.pooltime/fleet/mcp-adopted-<profile>.json` and the agent writes the broker's entry and
   denies the upstream URL (as on the minis).
-- **Claude Code's store** is edited only for those entries: read, read again just before writing
-  (anything changed: start over), write (the Keychain item updated where it is through the
-  Security framework, never a new item made; macOS may ask once whether pooltime may use it),
-  read back. A store the write damaged is put back as it was. The agent (`--auto`) never lets
-  macOS ask (nobody would see the dialog): that write fails at once (see "When the store can't be
-  edited" below), and running `pooltime agent mcp adopt` in a terminal once lets you allow it. A
-  work profile (`claude-work`) is never read.
+- **Claude Code's Keychain item (macOS) is never written.** pooltime only reads it, through
+  `/usr/bin/security` (which the item trusts, so no dialog), and never needs anyone to answer a
+  Keychain dialog: a write from another program would change who may read the item silently, and
+  every later read (Claude Code's own too) would then ask for the login Keychain's password. A
+  sign-in in the Keychain moves while Claude Code's copy stays in the item, and only at a pass
+  with no Claude Code process of the profile running and its access token good for more than
+  about 14 minutes (none can then be connected to the server
+  or refresh it meanwhile; a session isn't relied on to drop a server denied mid-session). Once
+  the broker has it, the deny keeps Claude Code here off the upstream, so it never refreshes that
+  copy, and the broker serves the name. If a session started while it moved, the agent says so
+  once: the deny is in, and that session should be restarted. A hand-over that got no answer is
+  denied here at once (the broker may hold its successor) until the fleet server says it took it
+  (kept) or never used it (let go); each such name is asked again on its own backoff (2 minutes,
+  doubling up to 4 hours), also while adopting is off, so other names keep moving. If a sign-in is in `.credentials.json` too, that copy is taken out as usual; only
+  the Keychain's stays. Nothing is taken out of the Keychain, so nothing is put back. Every
+  `security` run is stopped and fails after 5 seconds in the agent (`--auto`; nobody would see a
+  dialog) and after 60 seconds in a terminal. After a pass with a Keychain read that failed
+  (refused, or stopped), or a held sign-in that couldn't be settled, the agent waits 2 minutes
+  before the next, then twice as long each time it fails again, up to 4 hours; it says so once
+  when that starts and once when passes work again. Only a `security` that ran counts.
+- **A deny stays while Claude Code holds the used-up copy.** The hash of the refresh token
+  handed over is recorded (never the token). While Claude Code's store still holds that refresh
+  token (a store that can't be read counts as holding it), the name's deny stays: a Claude Code
+  that reached the upstream would refresh a token the broker already used, and the provider may
+  then revoke the broker's sign-in for every machine. (A denied URL can't be signed in to again
+  with `/mcp` either.) So:
+  - `pooltime agent mcp use --skip NAME` refuses such a name and says why.
+  - A revoked machine token or a pinned server keeps the deny, and the agent says so once.
+  - `pooltime agent service uninstall` keeps the deny and says so.
+  - If the broker no longer serves the name, it holds no successor to protect, so the deny goes.
+  - `pooltime agent mcp forget NAME` explains the risk; with `--force` it takes the adopt lock,
+    stops treating the name as moved from here, and the agent lifts its deny at its next pass
+    (run it before an uninstall to lift one).
+
+  The agent reads Claude Code's store for this at most hourly, right after an adopt pass, or for a
+  name not checked yet, and never while the backoff above lasts (a failed read starts it, and
+  isn't counted for the adopt pass). A record of moved names (`mcp-adopted-<profile>.json`) that
+  can't be read changes nothing: no adopt pass runs, and brokered servers and their denies stay
+  as they are.
+- **`.credentials.json`** (Linux, or a profile without the Keychain) is edited only for those
+  entries: read, read again just before writing (anything changed: start over), write, read back.
+  A store the write damaged (it read back cut short or not JSON) is put back as it was; a read
+  back that failed only says so (nothing more is written, and it isn't called damaged). A work
+  profile (`claude-work`) is never read.
 - **Sessions keep running.** Two refreshers of one refresh token sign each other out (providers
   that catch a reused refresh token revoke both copies), so no running session may refresh a
   sign-in while the broker does. Before it is sent, the sign-in is taken out of Claude Code's
-  store and the laptop keeps the copy (`~/.pooltime/fleet/mcp-adopt-held-<profile>.json`, 0600,
-  gone once settled). A session that needs it meanwhile finds no sign-in (that server asks for
+  `.credentials.json` (never its Keychain item) and the laptop keeps the copy
+  (`~/.pooltime/fleet/mcp-adopt-held-<profile>.json`, 0600, gone once settled). A session that needs it meanwhile finds no sign-in (that server asks for
   one in that session until the move ends; it can't reuse the old token). With a Claude Code
   process of the profile running (a session, a session host, its daemon, one run by Node;
   `claude attach` aside; processes that can't be listed count as one), the store is read again
@@ -3033,15 +3091,26 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
     `pooltime agent mcp adopt --restore` asks the same way but, for a fleet server that is gone,
     puts the copy back anyway: if the broker had taken it, it is used up, and that server then
     needs a new sign-in with `/mcp`.
+  - **Held out of the Keychain by an older pooltime.** Never written back. The next pass hands
+    it to the broker: taken, or the broker already serves the name, and the held copy is dropped;
+    a dead copy (422 with `invalid_grant`) is dropped. Refused as not allowed or not valid (403,
+    400), the copy stays held, the agent says so once and stops trying it (`agent doctor` shows
+    it); `pooltime agent mcp adopt` in a terminal tries again. Any other refusal (a refused client,
+    424, 409, 429, 401, 404) or no answer is tried again later, under the backoff above. A new
+    sign-in for the name in Claude Code's Keychain item (another refresh token; a copy in
+    `.credentials.json` doesn't count) replaces the held copy, which is dropped, and the new one
+    moves. `pooltime agent mcp adopt --drop NAME` deletes a held copy (put back nowhere; it takes
+    the adopt lock). `--restore` (and adopting turned off) says pooltime no longer edits the
+    Keychain and keeps the copy: sign in to the server again with `/mcp` if you need it here.
   - The broker took it, but a session later saves an older copy of the store with it (Claude
     Code rewrites the whole store): the agent knows that refresh token by its hash (in
-    `mcp-adopted-<profile>.json`, never the token) and takes it out again.
-- **When the store can't be edited.** The agent never lets macOS ask about the Keychain (nobody
-  would see the dialog), so after an update macOS may refuse its edit. A sign-in then moves while
-  it stays in Claude Code's store only if no session would refresh it meanwhile: none runs, or
-  its access token is good for more than about 14 minutes (Claude Code refreshes one only near
-  its expiry, or after the server turned it down). Otherwise it waits for its next refresh, and
-  running `pooltime agent mcp adopt` in a terminal once lets macOS ask.
+    `mcp-adopted-<profile>.json`, never the token) and takes it out of `.credentials.json` again
+    (in the Keychain it stays, unused behind the deny).
+- **When the store can't be edited** (the Keychain item always, or a `.credentials.json` that
+  can't be written). A sign-in then moves while it stays in Claude Code's store only if no
+  session would refresh it meanwhile: none runs, or its access token is good for more than about
+  14 minutes (Claude Code refreshes one only near its expiry, or after the server turned it
+  down). Otherwise it waits for its next refresh.
 - **When it fails.** A refused refresh, a server that can't be reached, or any error before the
   refresh changes nothing on the laptop. If the authorization server gave no answer to the refresh,
   or the fleet server couldn't store the result, the sign-in may be used up: the laptop keeps its
@@ -3062,7 +3131,7 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   signed in on claude.ai, not by Claude Code; out of scope).
 - **Already brokered.** For a name the broker serves at the same URL and that works, nothing is
   sent: the laptop switches to the broker's sign-in and keeps its own unused (it may be another
-  account; `--skip NAME` goes back to it). At another URL the name stays on the laptop (pointing a
+  account; `--skip NAME` stops using the broker for it here). At another URL the name stays on the laptop (pointing a
   name elsewhere is `server mcp login`'s). One whose sign-in the server refused (`needs_login`)
   takes the laptop's.
 - **Interrupted transfers.** The server keeps a hash (never the token) of each refresh token it

@@ -590,7 +590,7 @@ impl Supervisor {
         let now = now_ms();
         let mut projects: BTreeMap<(String, String), (ProfilePolicy, Level, u64)> = BTreeMap::new();
         for r in &survey.rows {
-            let project = &r.session.info.project;
+            let project = super::repo_project(&r.session.info.project);
             if project.is_empty() {
                 continue;
             }
@@ -598,8 +598,8 @@ impl Supervisor {
             projects.entry(key).or_insert_with(|| {
                 let level = survey
                     .lookup
-                    .project_level(&r.policy.profile, project, &r.policy);
-                let set_at = survey.lookup.project_set_at(&r.policy.profile, project);
+                    .project_level(&r.policy.profile, &project, &r.policy);
+                let set_at = survey.lookup.project_set_at(&r.policy.profile, &project);
                 (r.policy.clone(), level, set_at)
             });
         }
@@ -1335,7 +1335,7 @@ impl Recorder<'_> {
             at: now_ms(),
             profile: self.job.policy.profile.clone(),
             session_id: Some(s.session_id.clone()),
-            project: Some(s.project.clone()),
+            project: Some(super::repo_project(&s.project)),
             kind: kind.into(),
             text,
             item_id: None,
@@ -1379,7 +1379,7 @@ impl Recorder<'_> {
             text_stored: store_text,
             session_id: s.info.session_id.clone(),
             machine: s.machine.clone(),
-            project: s.info.project.clone(),
+            project: super::repo_project(&s.info.project),
             name: s.info.name.clone(),
             level: d.level,
             care: d.care,

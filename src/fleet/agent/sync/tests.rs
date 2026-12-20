@@ -795,6 +795,7 @@ fn giving_a_brokered_name_back_never_deletes_or_rolls_back_the_laptops_entry() {
         settings: &settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     let wanted = [
         mcp::Wanted {
@@ -2323,6 +2324,7 @@ fn a_repo_bound_name_given_back_takes_the_fleets_agreed_project_entry() {
         settings: &broker_settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     let (server, helper) = (
         "https://fleet.example.com",
@@ -2652,6 +2654,7 @@ fn fleet_entry_is_machine_local_for_config_sync() {
         settings: &settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     mcp::apply_fleet(&place, Some(e.clone())).unwrap();
     pass(&f, &mut mini);

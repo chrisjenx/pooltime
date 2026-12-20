@@ -434,10 +434,21 @@ impl PrScanner {
     }
 }
 
-/// `dir` relative to the top of its checkout, without the trailing `/`.
+/// `dir` relative to the top of its checkout, without the trailing `/`. A folder under a
+/// Claude Code worktree folder (`.claude/worktrees/<name>`) that git doesn't know as a worktree
+/// (one left behind by a rename or a move) counts as the checkout itself, so it files under the
+/// repo like the worktree did.
 fn git_prefix(dir: &str) -> Option<String> {
     let out = git_out(Path::new(dir), &["rev-parse", "--show-prefix"])?;
-    Some(out.trim().trim_end_matches('/').to_owned())
+    Some(outside_worktree_folder(out.trim().trim_end_matches('/')).to_owned())
+}
+
+/// `sub` with a leading `.claude/worktrees/<name>` dropped.
+fn outside_worktree_folder(sub: &str) -> &str {
+    let Some(rest) = sub.strip_prefix(".claude/worktrees/") else {
+        return sub;
+    };
+    rest.split_once('/').map_or("", |(_, inner)| inner)
 }
 
 /// `origin_repo`, remembered per folder for the life of the process (remotes rarely change).
@@ -716,6 +727,21 @@ mod tests {
 
     fn urls_of(s: &[(SessionInfo, Option<PathBuf>)]) -> Vec<String> {
         s[0].0.prs.iter().map(|p| p.url.clone()).collect()
+    }
+
+    #[test]
+    fn a_leftover_worktree_folder_is_the_checkout() {
+        assert_eq!(outside_worktree_folder(""), "");
+        assert_eq!(outside_worktree_folder("web"), "web");
+        assert_eq!(outside_worktree_folder(".claude/worktrees/moved-1"), "");
+        assert_eq!(
+            outside_worktree_folder(".claude/worktrees/x/web/src"),
+            "web/src"
+        );
+        assert_eq!(
+            outside_worktree_folder(".claude/settings"),
+            ".claude/settings"
+        );
     }
 
     #[test]
