@@ -32,9 +32,10 @@ struct AutoRule {
     marker: &'static str,
     /// Earlier texts of ours, replaced in place by `text`.
     old: &'static [&'static str],
-    /// Kept current: an entry with the marker but another text is ours from another setup (an
-    /// older fleet machine list) and is replaced in place, when `text` names the machines.
-    current: bool,
+    /// Kept current: an entry this says we generated, with another text (an older fleet machine
+    /// list), is replaced in place, when `text` names the machines. One the owner reworded is
+    /// left alone.
+    current: Option<fn(&str) -> bool>,
 }
 
 /// The rules, the SSH ones naming `machines` (every fleet machine, the same list on each, so
@@ -53,7 +54,7 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
                from Bitwarden in its environment; the keys are masked in its output."),
         marker: "pooltime secrets run",
         old: &[],
-        current: false,
+        current: None,
     },
     AutoRule {
         list: "allow",
@@ -61,7 +62,7 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
                infra-apply command> when the user asked for that deploy, release or infra update."),
         marker: "pooltime secrets run",
         old: &[],
-        current: false,
+        current: None,
     },
     AutoRule {
         list: "soft_deny",
@@ -71,7 +72,7 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
                a file) to get around the masking."),
         marker: "pooltime secrets run",
         old: &[],
-        current: false,
+        current: None,
     },
     AutoRule {
         list: "hard_deny",
@@ -82,27 +83,17 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
                (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw)."),
         marker: ".pooltime/secrets",
         old: &OLD_HARD_DENY,
-        current: false,
+        current: None,
     },
     // Shells on other fleet machines (`pooltime ssh`, docs/fleet.md): a command there is judged
     // as if it ran here, and secrets don't travel over it. No deny rule can reach a remote file,
     // so the prose is all there is.
     AutoRule {
         list: "environment",
-        text: Cow::Owned(format!(
-            "Fleet machines over SSH: the owner's fleet machines{names}, reached through the \
-             fleet server as NAME or NAME.pooltime (any *.pooltime host, and every host in \
-             ~/.pooltime/ssh/config) with pooltime ssh <machine>, ssh, scp, sftp or rsync -e \
-             ssh. A command there runs as the owner, with the same kind of files, keys and \
-             logins as this machine has. Judge every command run there (ssh <machine> <cmd>, \
-             pooltime ssh <machine> -- <cmd>, or typed into a shell there) exactly as if it ran \
-             here, by the same allow, soft_deny and hard_deny rules. A command whose content \
-             can't be seen here (ssh <machine> bash -s < script, sh -s, a heredoc, \
-             \"$(cat file)\", a variable or a script copied there first) is an unknown command."
-        )),
+        text: Cow::Owned(ssh_environment(&names)),
         marker: "Fleet machines over SSH:",
         old: &[],
-        current: listed,
+        current: listed.then_some(generated_ssh_environment as fn(&str) -> bool),
     },
     AutoRule {
         list: "allow",
@@ -115,7 +106,7 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         ),
         marker: "another fleet machine over pooltime ssh",
         old: &[],
-        current: false,
+        current: None,
     },
     AutoRule {
         list: "soft_deny",
@@ -136,7 +127,7 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         ),
         marker: "Over pooltime ssh or ssh to a fleet machine",
         old: &[],
-        current: false,
+        current: None,
     },
     AutoRule {
         list: "hard_deny",
@@ -159,9 +150,48 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         ),
         marker: "over ssh, scp, sftp or rsync",
         old: &[],
-        current: false,
+        current: None,
     },
     ]
+}
+
+/// The `environment` rule for shells on fleet machines; `names` is empty or ` (a, b)`.
+fn ssh_environment(names: &str) -> String {
+    format!(
+        "Fleet machines over SSH: the owner's fleet machines{names}, reached through the \
+             fleet server as NAME or NAME.pooltime (any *.pooltime host, and every host in \
+             ~/.pooltime/ssh/config) with pooltime ssh <machine>, ssh, scp, sftp or rsync -e \
+             ssh. A command there runs as the owner, with the same kind of files, keys and \
+             logins as this machine has. Judge every command run there (ssh <machine> <cmd>, \
+             pooltime ssh <machine> -- <cmd>, or typed into a shell there) exactly as if it ran \
+             here, by the same allow, soft_deny and hard_deny rules. A command whose content \
+             can't be seen here (ssh <machine> bash -s < script, sh -s, a heredoc, \
+             \"$(cat file)\", a variable or a script copied there first) is an unknown command."
+    )
+}
+
+/// Whether `entry` is a text [`ssh_environment`] made, for any list of machine names: only those
+/// are brought up to date in place, never one the owner reworded.
+fn generated_ssh_environment(entry: &str) -> bool {
+    let bare = ssh_environment("");
+    let cut = bare
+        .find(", reached")
+        .expect("the rule says how machines are reached");
+    let (head, tail) = bare.split_at(cut);
+    if entry == bare {
+        return true;
+    }
+    let Some(names) = entry
+        .strip_prefix(head)
+        .and_then(|m| m.strip_suffix(tail))
+        .and_then(|m| m.strip_prefix(" ("))
+        .and_then(|m| m.strip_suffix(')'))
+    else {
+        return false;
+    };
+    names
+        .split(", ")
+        .all(crate::fleet::server::auth::valid_name)
 }
 
 /// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
@@ -336,7 +366,7 @@ pub fn add_with(top: &mut Map<String, Value>, machines: &[String]) -> Result<boo
         }
         for v in l.iter_mut() {
             let stale = v.as_str().is_some_and(|e| {
-                r.old.contains(&e) || (r.current && e != text && e.contains(r.marker))
+                r.old.contains(&e) || (e != text && r.current.is_some_and(|ours| ours(e)))
             });
             if stale {
                 *v = Value::from(text);
@@ -927,6 +957,42 @@ mod tests {
         assert!(!add(&mut top).unwrap());
         assert!(env(&top).contains("(laptop, mini-1, mini-2)"));
         assert!(status(&top).present());
+    }
+
+    #[test]
+    fn an_environment_rule_the_owner_reworded_is_left_alone() {
+        let machines = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(generated_ssh_environment(&ssh_environment("")));
+        assert!(generated_ssh_environment(&ssh_environment(" (a, b-2)")));
+        let ours = ssh_environment(" (laptop)");
+        let reworded = ours.replace("as the owner", "as the owner, never as root");
+        for not_ours in [
+            reworded.clone(),
+            format!("{ours} Also the NAS."),
+            ssh_environment(" (laptop, two words)"),
+            ssh_environment(" ()"),
+            "Fleet machines over SSH: mine, all of them.".to_owned(),
+        ] {
+            assert!(!generated_ssh_environment(&not_ours), "{not_ours}");
+        }
+        let mut top = Map::new();
+        top.insert(
+            "autoMode".into(),
+            serde_json::json!({ "environment": [DEFAULTS, reworded] }),
+        );
+        add_with(&mut top, &machines(&["laptop", "mini-1"])).unwrap();
+        let env: Vec<&str> = top["autoMode"]["environment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|e| e.contains("Fleet machines over SSH:"))
+            .collect();
+        assert_eq!(
+            env,
+            [reworded.as_str()],
+            "kept as the owner wrote it, not doubled"
+        );
     }
 
     #[test]

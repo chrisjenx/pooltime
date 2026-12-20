@@ -160,19 +160,24 @@ pub struct PipeStats {
     pub reason: Option<String>,
 }
 
-/// Bytes from the websocket that may wait for a slow local side. More than an SSH channel's
-/// window (2 MiB), so with SSH on top the websocket is always read: its close is seen even when
-/// the local side has stopped reading.
-pub const DOWN_QUEUE: usize = 8 << 20;
+/// Bytes from the websocket that may wait for the local side on the asking machine, where it
+/// is OpenSSH: it reads all the time (its windows open as it consumes), so a frame or two will do.
+pub const PROXY_QUEUE: usize = 2 * crate::fleet::tunnel::client::FRAME_LIMIT;
 /// How long what is queued still goes to the local side once the websocket has closed.
 const DOWN_DRAIN: Duration = Duration::from_secs(5);
 
 /// Pipe `local` and `ws` both ways until either ends: the local side's EOF sends a close; a
 /// close frame or the websocket going silent for `silent` shuts the local side down. Writes
 /// to the websocket are awaited (a slow server slows the local side); what comes from it waits
-/// in a queue of at most [`DOWN_QUEUE`] bytes for a slow local side, so memory stays bounded and
-/// a close is still seen.
-pub async fn pipe_ws<T, S>(local: T, ws: WebSocketStream<S>, silent: Duration) -> PipeStats
+/// in a queue of at most `queue_bytes` bytes for a slow local side, so memory stays bounded. The
+/// websocket is read while the queue has room: a close is seen as long as the other side never
+/// has more than `queue_bytes` bytes in flight.
+pub async fn pipe_ws<T, S>(
+    local: T,
+    ws: WebSocketStream<S>,
+    silent: Duration,
+    queue_bytes: usize,
+) -> PipeStats
 where
     T: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -202,7 +207,7 @@ where
         std::future::pending::<Option<String>>().await
     };
     let down = async {
-        let budget = Arc::new(Semaphore::new(DOWN_QUEUE));
+        let budget = Arc::new(Semaphore::new(queue_bytes));
         let (queue, mut queued) =
             tokio::sync::mpsc::unbounded_channel::<(Bytes, OwnedSemaphorePermit)>();
         let reader = async move {
@@ -219,7 +224,7 @@ where
                     }
                     _ => continue,
                 };
-                let n = data.len().clamp(1, DOWN_QUEUE) as u32;
+                let n = data.len().clamp(1, queue_bytes) as u32;
                 let Ok(permit) = budget.clone().acquire_many_owned(n).await else {
                     break;
                 };
@@ -270,7 +275,7 @@ pub async fn proxy(creds: &Creds, machine: &str) -> anyhow::Result<()> {
     }
     let ws = creds.connect(machine).await?;
     let stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-    let stats = pipe_ws(stdio, ws, SERVER_SILENT).await;
+    let stats = pipe_ws(stdio, ws, SERVER_SILENT, PROXY_QUEUE).await;
     if stats.down == 0 {
         if let Some(r) = stats.reason {
             bail!("{r}");

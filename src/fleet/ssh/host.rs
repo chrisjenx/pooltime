@@ -48,6 +48,16 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 const IDLE_TICK: Duration = Duration::from_secs(15);
 /// The buffer between the websocket and the SSH server.
 const DUPLEX: usize = 256 << 10;
+/// Each channel's SSH window. russh tops a window up when data reaches its session loop, not when
+/// the channel's reader takes it; the loop hands data to each channel through a buffer of 100
+/// messages and, when one channel's buffer is full (its command doesn't read its input), waits
+/// there, for every channel of the connection. What the client may still send then is what the
+/// windows allow: at most this much per channel.
+const WINDOW: u32 = 2 << 20;
+/// What may wait between the websocket and a stalled session: every channel's whole window plus
+/// a frame for SSH's own packets, so the websocket is still read (and its close seen) whatever a
+/// well-behaved client sends.
+const QUEUE: usize = MAX_CHANNELS * WINDOW as usize + crate::fleet::tunnel::client::FRAME_LIMIT;
 /// The server pings every 20 s; silence for this long means it is gone.
 const SERVER_SILENT: Duration = Duration::from_secs(60);
 /// Where an `sftp-server` may be; the first found wins.
@@ -144,7 +154,7 @@ impl Shells {
             // `gone` ends with the websocket: whatever a channel waits on, its child is hung up.
             let (gone_tx, gone) = watch::channel(());
             let pump = tokio::spawn(async move {
-                let stats = super::client::pipe_ws(theirs, ws, SERVER_SILENT).await;
+                let stats = super::client::pipe_ws(theirs, ws, SERVER_SILENT, QUEUE).await;
                 drop(gone_tx);
                 stats
             });
@@ -303,25 +313,31 @@ pub async fn serve<S>(
         inactivity_timeout: None,
         keepalive_interval: Some(KEEPALIVE),
         keepalive_max: 4,
+        window_size: WINDOW,
         ..Default::default()
     });
     let idle = opts.idle;
+    // Dropped when this returns, however the connection ended: every channel's child is hung up
+    // then, even one whose stdin is full and so no longer reads its channel.
+    let (_ending, ending) = watch::channel(());
     let handler = Handler {
         opts: Arc::new(opts),
         from: from.to_owned(),
         channels: HashMap::new(),
         live: Arc::new(AtomicUsize::new(0)),
         activity: activity.clone(),
-        gone: gone.clone(),
+        gone: ending,
         next: 0,
     };
     let mut gone = gone;
     tracing::info!(target: AUDIT, ?from, "ssh connection open");
     let t0 = Instant::now();
-    let ended = match russh::server::run_stream(config, stream, handler).await {
+    // The session is polled here, not spawned: when this returns, it and the stream are dropped,
+    // so a session stuck delivering to a channel that isn't read can't outlive its place.
+    let ended = match russh::server::start_stream(config, stream, handler).await {
         Err(e) => format!("failed: {e:#}"),
-        Ok(running) => {
-            let handle = running.handle();
+        Ok((handle, session)) => {
+            tokio::pin!(session);
             let watch = async {
                 let Some(idle) = idle else {
                     return std::future::pending::<()>().await;
@@ -334,20 +350,32 @@ pub async fn serve<S>(
                 }
             };
             tokio::select! {
-                r = running => match r {
+                r = &mut session => match r {
                     Ok(()) => "closed".to_owned(),
                     Err(e) => format!("ended: {e:#}"),
                 },
                 _ = gone.changed() => "the connection to the server closed".to_owned(),
                 () = watch => {
                     let mins = idle.map_or(0, |d| d.as_secs() / 60);
-                    let _ = handle
-                        .disconnect(
-                            russh::Disconnect::ByApplication,
-                            format!("idle for {mins} minutes"),
-                            String::new(),
-                        )
-                        .await;
+                    // Say why, then let the session send it and end, for a moment at most: a
+                    // session stuck on a channel nobody reads never gets to it.
+                    let bye = async {
+                        let _ = handle
+                            .disconnect(
+                                russh::Disconnect::ByApplication,
+                                format!("idle for {mins} minutes"),
+                                String::new(),
+                            )
+                            .await;
+                        std::future::pending::<()>().await
+                    };
+                    let _ = tokio::time::timeout(DRAIN, async {
+                        tokio::select! {
+                            _ = &mut session => {}
+                            () = bye => {}
+                        }
+                    })
+                    .await;
                     format!("idle for {mins} minutes")
                 }
             }
@@ -390,6 +418,7 @@ struct Handler {
     /// Channels open, pending or running: running ones count until their relay ends.
     live: Arc<AtomicUsize>,
     activity: Arc<Activity>,
+    /// Changes when [`serve`] returns: the connection has ended, its children are hung up.
     gone: watch::Receiver<()>,
     next: u32,
 }
@@ -1184,12 +1213,21 @@ mod tests {
         watch::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
+        connected_with(opts(home)).await
+    }
+
+    async fn connected_with(
+        o: Options,
+    ) -> (
+        russh::client::Handle<Client>,
+        watch::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use russh::keys::ssh_key::private::Ed25519Keypair;
         let (theirs, ours) = tokio::io::duplex(DUPLEX);
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let (gone_tx, gone) = watch::channel(());
         let place = Slot::take(&Arc::new(AtomicUsize::new(0)), 1).unwrap();
-        let o = opts(home);
         let server = tokio::spawn(async move {
             serve(ours, key, o, "machine laptop", place, gone).await;
         });
@@ -1328,6 +1366,45 @@ mod tests {
             .await
             .expect("the connection ends")
             .unwrap();
+        feeding.abort();
+        drop(h);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_idle_connection_ends_even_when_a_child_stops_taking_input() {
+        let d = tempfile::tempdir().unwrap();
+        let o = Options {
+            idle: Some(Duration::from_secs(1)),
+            ..opts(d.path())
+        };
+        let (h, _gone, server) = connected_with(o).await;
+        let mut c = h.channel_open_session().await.unwrap();
+        c.exec(true, "echo $$; exec sleep 1000").await.unwrap();
+        let pid: libc::pid_t = first_line(&mut c).await.trim().parse().unwrap();
+        // Input the child never takes: the session stalls delivering it, so it can't take the
+        // goodbye either, and nothing moves (idle).
+        let (_rx, tx) = c.split();
+        let feeding = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 << 10];
+            for _ in 0..256 {
+                if tx.data(&chunk[..]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("an idle connection ends though its session is stuck")
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while alive(pid) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "pid {pid} still runs after its connection ended"
+        );
         feeding.abort();
         drop(h);
     }
