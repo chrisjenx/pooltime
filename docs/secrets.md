@@ -124,7 +124,8 @@ How items become keys:
 - A name that appears twice in the collection is an error naming it. Nothing runs.
 
 - An item named `file:~/<path>` is a file, not a key: a Secure Note whose notes are the file's
-  bytes in base64 (up to 4 KiB of file). `run` never gives it to a command and `list` doesn't
+  bytes in base64 (up to 2 KiB of file: Bitwarden caps an encrypted note at about 10,000
+  characters). `run` never gives it to a command and `list` doesn't
   name it as a bad key. A session [moving to another machine](fleet.md#moving-a-session) gets
   such files restored at that path, mode 0600, and the keys of the env files it uses merged into
   its env file there.
@@ -139,9 +140,10 @@ pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app
 ```
 
 - `add <collection> [--env FILE:NAME,…]… [--file PATH]…` reads every value first (a name the
-  env file lacks, or a file over 4 KiB, adds nothing), then makes one Login item per key (named
+  env file lacks, or a file over 2 KiB, adds nothing), then makes one Login item per key (named
   as the key, the value as its password) and one Secure Note per file (`file:~/<path>`), in the
-  collection's organization. An item already there under the same name is left as it is.
+  collection's organization. An item already there under the same name is left as it is; when
+  its value differs from yours, that is said by name (the two are compared by hash, in memory).
 - It uses your `bw` as it is set up (your own data folder, never pooltime's private one) with
   the `BW_SESSION` you exported; pooltime never stores it. Values reach `bw` only on its stdin,
   never on argv, and what `bw` prints back (the new item) is never shown.

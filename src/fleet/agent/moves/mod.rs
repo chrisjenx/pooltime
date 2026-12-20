@@ -272,6 +272,11 @@ pub struct MoveCtx {
     /// Held while a pack is made (in a blocking task an abort can't stop): an abort cleans up
     /// after it.
     pub(crate) packing: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a session's dependencies are put back (in a blocking task an abort can't
+    /// stop): an abort tells it to stop ([`MoveCtx::stop_restore`]), waits, then undoes it.
+    pub(crate) restoring: Arc<tokio::sync::Mutex<()>>,
+    /// The stop flag of each move's restore running.
+    restore_stops: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Where a moved session's secrets come from here.
     pub deploy: DeployRead,
 }
@@ -302,6 +307,8 @@ impl MoveCtx {
             peers: None,
             active: Mutex::new(HashMap::new()),
             packing: Arc::default(),
+            restoring: Arc::default(),
+            restore_stops: Mutex::default(),
             deploy: deploy_reader(&home),
             home,
         }
@@ -317,6 +324,41 @@ impl MoveCtx {
                 .with_context(|| format!("profile {id} isn't served on {}", self.machine)),
             None => self.profiles.first().context("no profile is served here"),
         }
+    }
+
+    /// A new stop flag for move `id`'s restore.
+    pub(crate) fn restore_flag(&self, id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.restore_stops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned(), flag.clone());
+        flag
+    }
+
+    /// Tell move `id`'s restore, if one runs, to stop before its next file.
+    pub(crate) fn stop_restore(&self, id: &str) {
+        if let Some(f) = self
+            .restore_stops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id)
+        {
+            f.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Forget move `id`'s restore's stop flag (it finished).
+    pub(crate) fn restore_done(&self, id: &str) {
+        self.restore_stops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+
+    /// The profile folders served here.
+    pub fn profile_dirs(&self) -> Vec<PathBuf> {
+        self.profiles.iter().map(|p| p.dir.clone()).collect()
     }
 
     /// Keep `rec` (stamped now) and report it at once.

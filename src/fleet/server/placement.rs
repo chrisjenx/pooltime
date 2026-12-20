@@ -501,6 +501,23 @@ pub fn choose(
     candidates: &[Candidate<'_>],
     req: &Request<'_>,
 ) -> Result<Placement, PlacementError> {
+    choose_in(candidates, req, false)
+}
+
+/// [`choose`], where an automatic pick also takes the online machines that can clone the repo
+/// (as a requested machine may): a moved session's new machine.
+pub fn choose_cloning(
+    candidates: &[Candidate<'_>],
+    req: &Request<'_>,
+) -> Result<Placement, PlacementError> {
+    choose_in(candidates, req, true)
+}
+
+fn choose_in(
+    candidates: &[Candidate<'_>],
+    req: &Request<'_>,
+    cloning: bool,
+) -> Result<Placement, PlacementError> {
     let repo = req.repo;
     let weight = repo_weight(req.weights, candidates, repo);
     let busy_of = |c: &Candidate<'_>| active_weight(req.weights, c.report) + c.pending + weight;
@@ -563,9 +580,12 @@ pub fn choose(
             able
         }
         Target::Auto => {
+            let clonable = cloning && clone_source(candidates, repo).is_some();
             let with_repo: Vec<&Candidate<'_>> = candidates
                 .iter()
-                .filter(|c| c.online && has_repo(c.report, repo))
+                .filter(|c| {
+                    c.online && (has_repo(c.report, repo) || (clonable && can_clone(c.report)))
+                })
                 .collect();
             if with_repo.is_empty() {
                 let any = candidates.iter().any(|c| has_repo(c.report, repo));
@@ -1432,5 +1452,34 @@ mod tests {
             ("mini-2", &busy_has, true),
         ];
         assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-2");
+    }
+
+    #[test]
+    fn a_moves_automatic_pick_takes_machines_that_can_clone() {
+        let laptop = report(&["app"], &["dispatch"]);
+        let mini = report(&[], &["dispatch", capability::CLONE]);
+        let c = [
+            Candidate {
+                name: "laptop",
+                report: &laptop,
+                online: false,
+                pending: 0.0,
+            },
+            Candidate {
+                name: "mini-1",
+                report: &mini,
+                online: true,
+                pending: 0.0,
+            },
+        ];
+        let req = Request {
+            repo: "app",
+            requested: Target::Auto,
+            weights: &Weights::new(),
+            round_robin: 0,
+        };
+        // A new session only goes where the repo is; a moved one may be cloned.
+        assert!(choose(&c, &req).is_err());
+        assert_eq!(choose_cloning(&c, &req).unwrap().machine, "mini-1");
     }
 }

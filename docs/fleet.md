@@ -1112,7 +1112,9 @@ The session is its id, the start of its id, or its name. `--abort` also takes th
 and 16 hex digits, printed when the move starts): a session's row is gone while its machine is
 offline. With no target, the server picks the machine by the placement rules
 ([Targeting and grouping](#targeting-and-grouping)) among all online machines that can move
-sessions and serve its profile, never the session's own, as it does for a new session. `@remote` /
+sessions and serve its profile, never the session's own, as it does for a new session, except
+that a machine that can clone the repo counts as a named one does, and the machines whose agents
+carry a session's dependencies (below) come first. `@remote` /
 `@local` pick a machine by the same rules among the online machines at that location. Tag a machine with `pooltime agent set --location
 local|remote` (see [New sessions](#new-sessions)): the laptop is `local` once you say so, a
 headless install is `remote`. In `pooltime view`, `Ctrl+G` on a session opens a picker with
@@ -1323,29 +1325,45 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   `source`). Each path in the home folder is rolled up to its folder directly in it
   (`~/.foo/results/x` → `~/.foo/`; under `~/.config/`, `~/.local/share/` and `~/.local/state/`
   one level deeper, `~/.config/<app>/`). Only hidden folders are carried; never other repos,
-  Claude Code's folders (`~/.claude*`), `~/.pooltime`, credential folders (`~/.ssh`, `~/.aws`,
-  `~/.gnupg`, …), `~/Library`, caches, package managers and toolchains (`~/.cache`, `~/.cargo`,
-  `~/.gradle`, `~/.npm`, `~/.m2`, …), nor logins under `~/.config` (`gh`, `gcloud`, …). Inside a
-  carried folder, `node_modules`, `.venv`, `__pycache__` and nested checkouts stay. The files keep
-  their modes (less group/other write). At most 1 GiB in all, else the move is refused before the
-  session is told anything (and the pack's own 200 MiB limit still applies after compression).
-  On the target they are merged in at the same paths: a file missing there is written, one older
-  there replaced (the old copy is kept in `<agent folder>/moves/<move id>.replaced/` until the
-  record goes, a week), one newer there kept. The source's folders are not touched.
-- **Project memory and rules.** The session's `projects/<slug>/memory/` and the profile's
-  `rules/` go too and are merged the same way, the memory into the folder Claude Code uses for
-  the repo's path on the target. Config sync carries rules, and memory of the repos it knows, only
-  when `[share]` is on; carrying them here as well changes nothing when they are already equal.
-- **Secrets never travel over the fleet.** A file in a carried folder that is private (no group
-  or other access; not empty, not a `.lock` or `.pid`) or that pooltime treats as sensitive (a
-  key, `.env`, credentials, …) is not packed. Neither is an env file the session sources or reads
+  Claude Code's folders (`~/.claude*`, and any profile folder the agent serves whatever its
+  name), `~/.pooltime`, credential folders (`~/.ssh`, `~/.aws`, `~/.gnupg`, …), `~/Library`, the
+  trash, caches, package managers, toolchains and their data (`~/.cache`, `~/.cargo`,
+  `~/.gradle`, `~/.npm`, `~/.m2`, `~/.conda`, `~/.ollama`, `~/.local/share/uv`, …), virtual
+  machines (`~/.minikube`, `~/.vagrant.d`, `~/.wine`), shell, editor and browser settings
+  (`~/.zsh`, `~/.config/fish`, `~/.config/nvim`, `~/.vscode`, `~/.mozilla`, …), what starts at
+  login (`~/.config/autostart`, `~/.config/systemd`), nor logins under `~/.config` (`gh`,
+  `gcloud`, …). Inside a carried folder, `node_modules`, `.venv`, `__pycache__` and nested
+  checkouts stay. The files keep their modes (less group/other write). At most 1 GiB in all, and
+  the pack must fit the server's 200 MiB limit once compressed: before the session is told
+  anything, the biggest folders are left out until the rest fits, and said; the move goes on.
+  On the target they are merged in at the same paths, only inside the folders the move carries: a
+  file missing there is written, one older there replaced (the old copy, its mode and time too,
+  is kept in `<agent folder>/moves/<move id>.replaced/` until the record goes, a week), one newer
+  there kept. The source's folders are not touched.
+- **Project memory and rules.** The session's `projects/<slug>/memory/` (every different copy
+  under the slugs of the repo's main checkout, its checkout and its folder) and the profile's
+  `rules/` go too, the memory into the folder Claude Code uses for the repo's path on the target.
+  Neither side loses an entry: a file missing there is written, the same one left, and one that
+  differs is kept, the session's copy written beside it as `<name>.from-<machine>.md` with a line
+  pointing at it added to the target's `MEMORY.md`. `MEMORY.md` itself gets the session's lines
+  it lacks, never replaced. Config sync carries rules, and memory of the repos it knows, only when
+  `[share]` is on; carrying them here as well changes nothing when they are already equal.
+- **Secrets never travel over the fleet.** A file in a carried folder that pooltime treats as
+  sensitive (a key, `.env`, credentials, …), or that is private (no group or other access) and
+  named like key material (`*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.seal`, `id_*`, a name with
+  `token`, `secret`, `credential`, `password` or `signing` in it), is not packed. Any other private
+  file is ordinary data and goes, still private. Neither is an env file the session sources or reads
   (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
   `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file
   at the same path, mode 0600, from the item `file:~/<path>`; an env file at the same path with
   only the keys the session uses (named in its commands, its repo's tracked files or the carried
   folders' scripts) that the target's copy lacks, added in one marked block, the file's other
-  lines untouched, 0600. A target that already has the file, or the keys, keeps its own. Values
-  never enter a transcript, a log, argv or the pack.
+  lines untouched, 0600. An env file there that is a link (stow, chezmoi) gets the keys in its
+  real file when that is in the home folder, in no place a move never writes; otherwise its keys
+  are not restored, and the note says so (the move goes on). A target that already has the file,
+  or the keys, keeps its own. Values never enter a transcript, a log, argv or the pack. When the
+  source can read Deploy too, it compares the keys the session uses with Deploy's, in memory, and
+  the note names those whose value differs.
 - **Missing from Deploy.** Before it unpacks anything, the target checks Deploy. When something
   is missing, the move fails before its commit (the session carries on at the source) and says
   what by name, never by value, with the one command that adds exactly those from the files on
@@ -1364,9 +1382,14 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
 - **What it says.** The source's upload step says what goes (`carrying ~/.app-state/ (41.0 MiB),
   project memory, rules, 4 secrets from Deploy`). The resume note tells the session what came
   with it, what was restored from Deploy (names only), what stayed on the source (a non-hidden
-  folder, a private file over 4 KiB, links) and what is missing on the new machine.
-- An abort before the commit takes out what the target wrote: the files it made, the copies it
-  replaced put back, and the keys it added to an env file.
+  folder, a key over 2 KiB, folders over the caps, links: all of them) and what is missing on the
+  new machine.
+- Every change the target makes is written to a journal (`<agent folder>/moves/<move
+  id>.deps.journal`) before it is made. An abort before the commit stops the restore between
+  files, waits for it, and undoes what the journal says: the files and folders it made go, the
+  files it replaced come back with their modes and times, its block (and the line end it added)
+  comes out of env files, whose modes come back too, and the lines it appended come off. An
+  agent restart in the middle undoes the first try the same way before it tries again.
 
 **Abort.** `pooltime fleet move --abort SESSION`, `Ctrl+G` in the view, or **Abort move** in the
 app, until the move is committed. The target stops and deletes what it made, the source respawns

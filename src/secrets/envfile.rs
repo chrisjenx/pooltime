@@ -46,36 +46,48 @@ pub fn names(text: &str) -> Vec<String> {
     out
 }
 
-/// A value as a shell reads it: `'…'` literally, `"…"` with `\"`, `\\`, `\$` and `` \` ``
-/// unescaped, else up to an unquoted ` #` comment, trimmed.
+/// A value as a shell reads it: quoted parts joined (`'…'` literally, `"…"` with `\"`, `\\`,
+/// `\$` and `` \` `` unescaped, a backslash outside quotes taking the next character as it is),
+/// up to unquoted white space (and a ` #` comment after it).
 fn unquote(raw: &str) -> String {
-    let raw = raw.trim();
-    if let Some(inner) = raw.strip_prefix('\'') {
-        return inner.split('\'').next().unwrap_or("").to_owned();
-    }
-    if let Some(inner) = raw.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => break,
-                '\\' => match chars.next() {
-                    Some(n @ ('"' | '\\' | '$' | '`')) => out.push(n),
-                    Some(n) => {
-                        out.push('\\');
-                        out.push(n);
+    let mut out = String::new();
+    let mut chars = raw.trim().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                for n in chars.by_ref() {
+                    if n == '\'' {
+                        break;
                     }
-                    None => out.push('\\'),
-                },
-                c => out.push(c),
+                    out.push(n);
+                }
             }
+            '"' => {
+                while let Some(n) = chars.next() {
+                    match n {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some(e @ ('"' | '\\' | '$' | '`')) => out.push(e),
+                            Some(e) => {
+                                out.push('\\');
+                                out.push(e);
+                            }
+                            None => out.push('\\'),
+                        },
+                        n => out.push(n),
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            c if c.is_whitespace() => break,
+            c => out.push(c),
         }
-        return out;
     }
-    match raw.find(" #") {
-        Some(i) => raw[..i].trim_end().to_owned(),
-        None => raw.to_owned(),
-    }
+    out
 }
 
 /// Every name's value (the last line wins, as when the file is sourced).
@@ -106,6 +118,12 @@ fn begin_marker(tag: &str) -> String {
     format!("# added by pooltime ({tag}) from Bitwarden's Deploy collection")
 }
 
+/// The begin marker when the file's last line had no line end: [`unmerge`] takes the one
+/// [`merge`] added out again.
+fn begin_marker_nl(tag: &str) -> String {
+    format!("{} after a line end it added", begin_marker(tag))
+}
+
 fn end_marker(tag: &str) -> String {
     format!("# end of what pooltime ({tag}) added")
 }
@@ -132,8 +150,10 @@ pub fn merge(
     let mut out = text.to_owned();
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
+        out.push_str(&begin_marker_nl(tag));
+    } else {
+        out.push_str(&begin_marker(tag));
     }
-    out.push_str(&begin_marker(tag));
     out.push('\n');
     for (n, v) in &missing {
         if export {
@@ -149,18 +169,25 @@ pub fn merge(
     )
 }
 
-/// `text` without the block [`merge`] added with `tag`; `None` when it has none.
+/// `text` without the block [`merge`] added with `tag` (and the line end it added before it,
+/// when nothing follows it); `None` when it has none.
 pub fn unmerge(text: &str, tag: &str) -> Option<String> {
-    let (begin, end) = (begin_marker(tag), end_marker(tag));
+    let (begin, begin_nl, end) = (begin_marker(tag), begin_marker_nl(tag), end_marker(tag));
     let mut out = String::new();
     let mut inside = false;
     let mut found = false;
+    let mut added_nl = false;
     for line in text.split_inclusive('\n') {
         let t = line.trim_end_matches('\n');
-        if !inside && t == begin {
+        if !inside && (t == begin || t == begin_nl) {
             inside = true;
             found = true;
+            added_nl = t == begin_nl;
             continue;
+        }
+        if !inside && added_nl && !line.is_empty() {
+            // Something follows the block: the line end stays.
+            added_nl = false;
         }
         if inside {
             if t == end {
@@ -169,6 +196,9 @@ pub fn unmerge(text: &str, tag: &str) -> Option<String> {
             continue;
         }
         out.push_str(line);
+    }
+    if added_nl && out.ends_with('\n') {
+        out.pop();
     }
     found.then_some(out)
 }
@@ -220,14 +250,21 @@ mod tests {
             text.starts_with("export A=kept\nexport OTHER=x\n"),
             "{text}"
         );
+        // Out again exactly as it was, without the line end merge added.
+        assert_eq!(unmerge(&text, "m1").unwrap(), old);
         assert!(text.contains("export B='with space'\\'''\n"), "{text}");
         assert!(!text.contains("new-a"));
-        assert_eq!(values(&text)["B"].expose(), "with space");
-        assert_eq!(
-            unmerge(&text, "m1").unwrap(),
-            "export A=kept\nexport OTHER=x\n"
-        );
+        assert_eq!(values(&text)["B"].expose(), "with space'");
         assert_eq!(unmerge(&text, "m2"), None);
+        // A file that ended with a line end keeps it; lines added after the block stay.
+        let old = "export A=kept\n";
+        let text = merge(Some(old), &add, "m1").1.unwrap();
+        assert_eq!(unmerge(&text, "m1").unwrap(), old);
+        let after = format!(
+            "{}export LATER=1\n",
+            merge(Some("A=1"), &add, "m1").1.unwrap()
+        );
+        assert_eq!(unmerge(&after, "m1").unwrap(), "A=1\nexport LATER=1\n");
         // Nothing missing: nothing written.
         assert_eq!(merge(Some("A=1\nB=2\n"), &add, "m1"), (Vec::new(), None));
         // A new file: exported lines; a file of bare lines gets bare ones.

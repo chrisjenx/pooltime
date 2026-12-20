@@ -128,7 +128,11 @@ pub struct AgentMove {
     /// Source: what goes with the session from outside its checkout, said with the upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps_summary: Option<String>,
-    /// Target: what restoring the session's dependencies wrote here (an abort undoes it).
+    /// Source: home folders left out before the wind-down, so the pack fits the server's limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps_left_out: Vec<PathBuf>,
+    /// Target: what restoring the session's dependencies did here, for the resume note (an
+    /// abort undoes it from the journal beside the record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps_written: Option<super::restore::Written>,
     /// When this agent first heard of the move (older records: the epoch).
@@ -210,6 +214,7 @@ impl AgentMove {
             held_crons: Vec::new(),
             carry_deps: false,
             deps_summary: None,
+            deps_left_out: Vec::new(),
             deps_written: None,
             ff_from: None,
             ff_to: None,
@@ -286,6 +291,7 @@ pub(super) fn remove(dir: &Path, id: &str) {
         let _ = std::fs::remove_file(path);
         // A target's copies of the files the move replaced, kept until the record goes.
         let _ = std::fs::remove_dir_all(dir.join(format!("{id}.replaced")));
+        let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
     }
 }
 

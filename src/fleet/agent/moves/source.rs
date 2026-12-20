@@ -165,16 +165,31 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 let c = cwd.clone();
                 let top = tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
                 if rec.carry_deps && rec.step == MoveStep::Requested {
-                    // Home folders over the cap fail the move before the session is told.
-                    let (cfg, s, home, t, c) = (
+                    // Before the session is told: the home folders that would make the pack
+                    // too big for the server are left out (the biggest first).
+                    let (cfg, s, home, t, c, profiles) = (
                         prof.dir.clone(),
                         sid.clone(),
                         ctx.home.clone(),
                         top.clone(),
                         cwd.clone(),
+                        ctx.profile_dirs(),
                     );
-                    tokio::task::spawn_blocking(move || deps_of(&cfg, &s, &home, &t, &c).map(drop))
-                        .await??;
+                    rec.deps_left_out = tokio::task::spawn_blocking(move || {
+                        let mut found = deps_of(&cfg, &s, &home, &t, &c, &profiles)?;
+                        let before: Vec<PathBuf> =
+                            found.deps.folders.iter().map(|f| f.path.clone()).collect();
+                        let conv = conversation::files(&cfg, &s);
+                        let rest = deps::compressed_size(conv.iter().map(|(p, _)| p.as_path()));
+                        found.fit(pack::PACK_MAX.saturating_sub(rest + PACK_MARGIN));
+                        anyhow::Ok(
+                            before
+                                .into_iter()
+                                .filter(|b| !found.deps.folders.iter().any(|f| f.path == *b))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .await??;
                 }
                 rec.step = MoveStep::WindingDown;
                 rec.detail = None;
@@ -240,6 +255,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
             }
             MoveStep::Packing => {
                 let (cfg, r, home) = (prof.dir.clone(), rec.clone(), ctx.home.clone());
+                let (profiles, deploy) = (ctx.profile_dirs(), ctx.deploy.clone());
                 let (machine, out, bundle, carried) = (
                     ctx.machine.clone(),
                     ctx.file(&rec.id, "pack"),
@@ -249,7 +265,13 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 let held = ctx.packing.clone().lock_owned().await;
                 let packed = tokio::task::spawn_blocking(move || {
                     let _held = held;
-                    make_pack(&cfg, &home, &r, &machine, &out, &bundle, &carried)
+                    let places = PackPlaces {
+                        cfg: &cfg,
+                        home: &home,
+                        profiles: &profiles,
+                        deploy: &deploy,
+                    };
+                    make_pack(&places, &r, &machine, &out, &bundle, &carried)
                 })
                 .await??;
                 rec.deps_summary = packed.deps_summary;
@@ -721,8 +743,19 @@ struct Packed {
     deps_summary: Option<String>,
 }
 
+/// Room kept in a pack for its code bundle and ignored files when home folders are fitted in
+/// before the wind-down (the pack is checked again when it is made).
+const PACK_MARGIN: u64 = 16 << 20;
+
 /// What the session (in the profile at `cfg`) depends on outside its checkout `top`.
-fn deps_of(cfg: &Path, sid: &str, home: &Path, top: &Path, cwd: &Path) -> Result<deps::Found> {
+fn deps_of(
+    cfg: &Path,
+    sid: &str,
+    home: &Path,
+    top: &Path,
+    cwd: &Path,
+    profiles: &[PathBuf],
+) -> Result<deps::Found> {
     let transcript =
         conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
     deps::detect(
@@ -732,21 +765,61 @@ fn deps_of(cfg: &Path, sid: &str, home: &Path, top: &Path, cwd: &Path) -> Result
             top,
             cwd,
             cfg,
+            profiles,
         },
     )
+}
+
+/// The env keys the session uses whose value in Deploy (read with `read`) differs from the one
+/// in its env file here: names only, the values compared in memory and never kept. Deploy
+/// unreadable here (no login for the fleet): none.
+fn deploy_differs(d: &deps::Deps, home: &Path, read: &super::DeployRead) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    if !d.env_files.iter().any(|e| !e.keys.is_empty()) {
+        return Vec::new();
+    }
+    let Ok(entries) = read() else {
+        return Vec::new();
+    };
+    let hash = |s: &crate::secrets::Secret| Sha256::digest(s.expose().as_bytes());
+    let mut out = Vec::new();
+    for e in &d.env_files {
+        let Ok(text) = std::fs::read_to_string(home.join(&e.path)) else {
+            continue;
+        };
+        let values = crate::secrets::envfile::values(&text);
+        for k in &e.keys {
+            if let (Some(here), Some(there)) = (values.get(k), entries.keys.get(k)) {
+                if hash(here) != hash(there) && !out.contains(k) {
+                    out.push(k.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Where [`make_pack`] looks.
+struct PackPlaces<'a> {
+    cfg: &'a Path,
+    home: &'a Path,
+    /// The profile folders here (never carried as home folders).
+    profiles: &'a [PathBuf],
+    /// Deploy, to compare the session's env keys with.
+    deploy: &'a super::DeployRead,
 }
 
 /// Pack the stopped session: refuse a checkout that can't move, keep its work tree in the WIP
 /// ref, bundle its commits, and write the pack (conversation, ignored files, crons, hints).
 fn make_pack(
-    cfg: &Path,
-    home: &Path,
+    places: &PackPlaces<'_>,
     rec: &AgentMove,
     machine: &str,
     out: &Path,
     bundle: &Path,
     carried: &Path,
 ) -> Result<Packed> {
+    let (cfg, home) = (places.cfg, places.home);
     let sid = rec.session_id.as_str();
     let cwd = rec
         .workdir
@@ -830,14 +903,22 @@ fn make_pack(
         .as_deref()
         .map(|j| launch_flags(cfg, j))
         .unwrap_or_default();
-    let found = if rec.carry_deps {
-        Some(deps_of(cfg, sid, home, &top, &cwd)?)
+    let mut found = if rec.carry_deps {
+        let mut f = deps_of(cfg, sid, home, &top, &cwd, places.profiles)?;
+        let why = format!(
+            "it would make the move's pack over its {} limit",
+            deps::mib(pack::PACK_MAX)
+        );
+        for left in &rec.deps_left_out {
+            f.drop_folder(left, &why);
+        }
+        f.deps.deploy_differs = deploy_differs(&f.deps, home, places.deploy);
+        Some(f)
     } else {
         None
     };
-    let deps_summary = found.as_ref().and_then(|f| f.deps.summary());
     git::bundle(&code, bundle)?;
-    let manifest = pack::Manifest {
+    let mut manifest = pack::Manifest {
         version: pack::VERSION,
         move_id: rec.id.clone(),
         session_id: sid.to_owned(),
@@ -872,8 +953,22 @@ fn make_pack(
             deps: found.as_ref().map(|f| f.deps.clone()),
         },
     };
-    let entries = found.map(|f| f.entries).unwrap_or_default();
-    let written = pack::write_with(&manifest, Some(bundle), Some(&top), &conv, &entries, out);
+    // Over the server's limit with home folders in it: the biggest goes, and it is made again.
+    let written = loop {
+        let entries = found.as_ref().map(|f| f.entries.as_slice()).unwrap_or(&[]);
+        let w = pack::write_with(&manifest, Some(bundle), Some(&top), &conv, entries, out);
+        let over = matches!(&w, Err(e) if e.downcast_ref::<pack::OverCap>().is_some());
+        match found.as_mut() {
+            Some(f) if over => {
+                if !f.drop_biggest() {
+                    break w;
+                }
+                manifest.extra.deps = Some(f.deps.clone());
+            }
+            _ => break w,
+        }
+    };
+    let deps_summary = found.as_ref().and_then(|f| f.deps.summary());
     let _ = std::fs::remove_file(bundle);
     written?;
     let mut skipped = sel.skipped;

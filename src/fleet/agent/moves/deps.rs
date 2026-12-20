@@ -5,9 +5,11 @@
 //!   words of its Bash commands, `cd` and `source` followed), rolled up to their folder directly
 //!   in the home folder (`~/.foo/…` → `~/.foo/`; `~/.config/<app>/`, `~/.local/share/<app>/`
 //!   one deeper). Only hidden folders are carried; other repos, Claude Code's and pooltime's
-//!   folders, caches, package managers and toolchains, and anything [`sensitive`] are never;
-//! - **secrets**: the private or [`sensitive`] files in those folders (never packed: the target
-//!   restores them from Bitwarden's Deploy collection), and the env files it sourced or read
+//!   folders, caches, package managers and toolchains, shells, editors and browsers, and anything
+//!   [`sensitive`] are never; folders over the caps are left out, the biggest first, and said;
+//! - **secrets**: the [`sensitive`] files in those folders, and the private ones named like key
+//!   material ([`key_like`]) (never packed: the target restores them from Bitwarden's Deploy
+//!   collection), and the env files it sourced or read
 //!   (`~/.infra.env`) with the keys of theirs it uses (named in its commands, its repo's files or
 //!   the carried folders' scripts); only names are read here, never values;
 //! - its **project memory** (`projects/<slug>/memory/`) and the profile's **`rules/`**, merged on
@@ -21,7 +23,7 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -29,7 +31,8 @@ use crate::fleet::agent::files::sensitive;
 use crate::fleet::proto::Skipped;
 use crate::secrets::envfile;
 
-/// The most a move carries from home folders, in all (before compression).
+/// The most a move carries from home folders, in all (before compression); the biggest folders
+/// are left out until the rest fits.
 pub const HOME_MAX: u64 = 1 << 30;
 /// The most a move carries of project memory and rules, each.
 const PROFILE_MAX: u64 = 20 << 20;
@@ -37,11 +40,9 @@ const PROFILE_MAX: u64 = 20 << 20;
 const SCAN_FILE_MAX: u64 = 256 << 10;
 /// …and this much in all.
 const SCAN_TOTAL_MAX: u64 = 32 << 20;
-/// The most paths listed as not carried.
-const NOT_CARRIED_MAX: usize = 20;
-
 /// Folders directly in the home folder never carried (lowercase; `.claude*` too): Claude Code's,
-/// pooltime's, credentials, caches, package managers, toolchains, editors and shells.
+/// pooltime's, credentials, caches, the trash, package managers, toolchains and their data,
+/// virtual machines, editors, shells and browsers.
 const NEVER: &[&str] = &[
     ".pooltime",
     ".codex",
@@ -101,6 +102,24 @@ const NEVER: &[&str] = &[
     ".vim",
     ".emacs.d",
     ".tmux",
+    ".zsh",
+    ".mozilla",
+    ".conda",
+    ".miniconda3",
+    ".anaconda3",
+    ".miniforge3",
+    ".mambaforge",
+    ".minikube",
+    ".vagrant.d",
+    ".lmstudio",
+    ".ghcup",
+    ".cabal",
+    ".stack",
+    ".platformio",
+    ".arduino15",
+    ".julia",
+    ".wine",
+    ".var",
     ".git",
     ".github",
 ];
@@ -108,7 +127,8 @@ const NEVER: &[&str] = &[
 /// Folders whose own folders are the units carried (`~/.config/<app>/`), by depth.
 const CONTAINERS: &[&[&str]] = &[&[".config"], &[".local", "share"], &[".local", "state"]];
 
-/// Apps of those never carried (lowercase): logins and pooltime's own.
+/// Apps of those never carried (lowercase): logins, pooltime's own, shells, editors, what starts
+/// at login, the trash, browsers, and toolchains' data.
 const NEVER_IN_CONTAINERS: &[&str] = &[
     "gh",
     "hub",
@@ -123,6 +143,22 @@ const NEVER_IN_CONTAINERS: &[&str] = &[
     "github-copilot",
     "keyrings",
     "containers",
+    "fish",
+    "zsh",
+    "nvim",
+    "tmux",
+    "code",
+    "autostart",
+    "systemd",
+    "trash",
+    "google-chrome",
+    "chromium",
+    "bravesoftware",
+    "mozilla",
+    "firefox",
+    "uv",
+    "pnpm",
+    "mise",
 ];
 
 /// Folders in a carried folder that are never carried: dependencies and other checkouts.
@@ -164,7 +200,8 @@ pub struct Deps {
     pub secret_files: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_files: Vec<EnvNeed>,
-    /// Project memory files (under `memory/`), relative to the memory folder.
+    /// Project memory files (under `memory/`), `<n>/<file>`: the `n`th different copy of the
+    /// file (relative to the memory folder) the session's memory folders have.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<PathBuf>,
     /// The profile's rules (under `rules/`), relative to `rules/`.
@@ -179,6 +216,10 @@ pub struct Deps {
     /// Paths it used that are not carried, and why (`~/…`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_carried: Vec<Skipped>,
+    /// Env keys it uses whose value in Deploy differs from the source's (names only: the source
+    /// compared them in memory).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deploy_differs: Vec<String>,
 }
 
 impl Deps {
@@ -514,6 +555,8 @@ pub struct Places<'a> {
     pub cwd: &'a Path,
     /// The profile's folder.
     pub cfg: &'a Path,
+    /// Every Claude Code profile folder here (never carried, whatever its name).
+    pub profiles: &'a [PathBuf],
 }
 
 /// What [`detect`] found: the manifest's part, and the files to pack (where they are, their
@@ -580,19 +623,47 @@ pub(super) fn folder_of(rel: &Path) -> Result<PathBuf, Option<&'static str>> {
     Ok(parts[..depth].iter().collect())
 }
 
-/// Whether a file in a carried folder is a secret (restored from Deploy, never packed): one
-/// [`sensitive`] matches, or a private one (no group or other access). Empty files, locks and
-/// pid files never are.
-fn is_secret(rel: &Path, meta: &std::fs::Metadata) -> bool {
-    if sensitive(rel) {
-        return true;
-    }
-    let name = rel
+/// Whether a file's name looks like key material: `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.seal`
+/// and other key stores, `id_*`, or a name with `token`, `secret`, `credential`, `password` or
+/// `signing` in it.
+pub(super) fn key_like(rel: &Path) -> bool {
+    let n = rel
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let private = meta.permissions().mode() & 0o077 == 0;
-    private && meta.len() > 0 && !name.ends_with(".lock") && !name.ends_with(".pid")
+    const EXT: &[&str] = &[
+        ".key",
+        ".pem",
+        ".p12",
+        ".pfx",
+        ".seal",
+        ".jks",
+        ".keystore",
+        ".gpg",
+        ".asc",
+        ".age",
+        ".kdbx",
+    ];
+    const WORDS: &[&str] = &["token", "secret", "credential", "password", "signing"];
+    EXT.iter().any(|e| n.ends_with(e))
+        || n.starts_with("id_")
+        || WORDS.iter().any(|w| n.contains(w))
+}
+
+/// Whether a file in a carried folder is a secret (restored from Deploy, never packed): one
+/// [`sensitive`] matches, or a private one (no group or other access) named like key material
+/// ([`key_like`]). Any other private file is ordinary data, carried with its mode.
+fn is_secret(rel: &Path, meta: &std::fs::Metadata) -> bool {
+    sensitive(rel) || (meta.permissions().mode() & 0o077 == 0 && key_like(rel))
+}
+
+/// Whether the folder `a` is, holds or is in one of `profiles`.
+fn overlaps(a: &Path, profiles: &[PathBuf]) -> bool {
+    let a = with_canon(a);
+    profiles
+        .iter()
+        .flat_map(|p| with_canon(p))
+        .any(|p| a.iter().any(|a| a.starts_with(&p) || p.starts_with(a)))
 }
 
 /// The plain files under `dir` (relative to it), skipping [`SKIP_IN_FOLDERS`] and other
@@ -642,9 +713,12 @@ pub fn main_root(top: &Path) -> PathBuf {
 }
 
 /// The files of the session's project memory folders (the repo's main checkout's first, then
-/// its checkout's and folder's), newest copy of each.
-fn memory_files(p: &Places<'_>) -> Vec<(PathBuf, PathBuf)> {
-    let mut by_rel: BTreeMap<PathBuf, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
+/// its checkout's and folder's): every different copy of each, named `<n>/<file>` (the `n`th
+/// different copy of the file). [`sensitive`] ones are left out, and said in `not_carried`.
+fn memory_files(p: &Places<'_>, not_carried: &mut Vec<Skipped>) -> Vec<(PathBuf, PathBuf)> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::new();
+    let mut copies: BTreeMap<PathBuf, Vec<Vec<u8>>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for project in [main_root(p.top), p.top.to_path_buf(), p.cwd.to_path_buf()] {
         for project in with_canon(&project) {
@@ -653,17 +727,33 @@ fn memory_files(p: &Places<'_>) -> Vec<(PathBuf, PathBuf)> {
                 continue;
             }
             for (rel, m) in walk(&dir).0 {
-                let t = m.modified().unwrap_or(std::time::UNIX_EPOCH);
-                if by_rel.get(&rel).is_none_or(|(bt, _)| t > *bt) {
-                    by_rel.insert(rel.clone(), (t, dir.join(&rel)));
+                if sensitive(&rel) {
+                    let path = format!("project memory's {}", rel.display());
+                    if !not_carried.iter().any(|s| s.path == path) {
+                        not_carried.push(Skipped {
+                            path,
+                            bytes: m.len(),
+                            why: "a sensitive file, never carried".into(),
+                        });
+                    }
+                    continue;
                 }
+                let abs = dir.join(&rel);
+                let Ok(body) = std::fs::read(&abs) else {
+                    continue;
+                };
+                let digest = Sha256::digest(&body).to_vec();
+                let have = copies.entry(rel.clone()).or_default();
+                if have.contains(&digest) {
+                    continue;
+                }
+                let n = have.len();
+                have.push(digest);
+                out.push((abs, PathBuf::from(n.to_string()).join(&rel)));
             }
         }
     }
-    by_rel
-        .into_iter()
-        .map(|(rel, (_, abs))| (abs, rel))
-        .collect()
+    out
 }
 
 /// Up to `max` bytes of the files `list` (where, relative name), else they are left and said.
@@ -751,7 +841,8 @@ fn shown(rel: &Path) -> String {
 }
 
 /// Find what the stopped session (its transcript at `transcript`) depends on outside its
-/// checkout. Refused (with why) when its home folders are over [`HOME_MAX`].
+/// checkout. Home folders over [`HOME_MAX`] in all are left out, the biggest first, and said in
+/// `not_carried` (as is everything else not carried).
 pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
     let homes = with_canon(p.home);
     let tops = with_canon(p.top);
@@ -860,7 +951,7 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
             .ancestors()
             .take_while(|a| a.starts_with(&fabs))
             .any(|a| std::fs::symlink_metadata(a.join(".git")).is_ok());
-        if in_checkout || sensitive(&folder) {
+        if in_checkout || sensitive(&folder) || overlaps(&fabs, p.profiles) {
             continue;
         }
         folders.insert(folder);
@@ -881,11 +972,20 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
             if env_files.contains_key(&hrel) {
                 continue;
             }
-            if is_secret(&hrel, &m) {
+            // A script it sources (not only `NAME=` lines): the keys it names count, and one
+            // named like a secret is one, whatever its mode.
+            let sourced = homes.iter().any(|h| uses.sourced.contains(&h.join(&hrel)));
+            if sourced {
+                scanned.push(fabs.join(&rel));
+            }
+            if is_secret(&hrel, &m) || (sourced && key_like(&hrel)) {
                 if m.len() > crate::secrets::FILE_ITEM_MAX {
                     note(
                         shown(&hrel),
-                        "a private file too big to restore from Bitwarden (over 4 KiB)",
+                        &format!(
+                            "too big for a secret: over the {} KiB a Bitwarden item holds",
+                            crate::secrets::FILE_ITEM_MAX >> 10
+                        ),
                         m.len(),
                     );
                 } else {
@@ -895,7 +995,9 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
             }
             f.files += 1;
             f.bytes += m.len();
-            scanned.push(fabs.join(&rel));
+            if !sourced {
+                scanned.push(fabs.join(&rel));
+            }
             entries.push((fabs.join(&rel), Path::new("home").join(&hrel)));
             deps.home_files.push(hrel);
         }
@@ -912,21 +1014,6 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
         }
         total += f.bytes;
         deps.folders.push(f);
-    }
-    if total > HOME_MAX {
-        let mut big: Vec<&Folder> = deps.folders.iter().collect();
-        big.sort_by_key(|f| std::cmp::Reverse(f.bytes));
-        let list: Vec<String> = big
-            .iter()
-            .take(3)
-            .map(|f| format!("{}/ {}", shown(&f.path), mib(f.bytes)))
-            .collect();
-        bail!(
-            "the session uses {} of folders in the home folder, over the {} a move carries: {}",
-            mib(total),
-            mib(HOME_MAX),
-            list.join(", ")
-        );
     }
 
     // The keys of each env file it uses.
@@ -957,12 +1044,8 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
     }
 
     // Project memory and rules.
-    let mem = capped(
-        memory_files(p),
-        PROFILE_MAX,
-        "project memory",
-        &mut not_carried,
-    );
+    let mem = memory_files(p, &mut not_carried);
+    let mem = capped(mem, PROFILE_MAX, "project memory", &mut not_carried);
     for (abs, rel) in mem {
         entries.push((abs, Path::new("memory").join(&rel)));
         deps.memory.push(rel);
@@ -979,9 +1062,126 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
         deps.rules.push(rel);
     }
 
-    not_carried.truncate(NOT_CARRIED_MAX);
     deps.not_carried = not_carried;
-    Ok(Found { deps, entries })
+    let mut found = Found { deps, entries };
+    // The biggest folders go first until the rest is within the cap.
+    while total > HOME_MAX {
+        let Some(big) = found.biggest_folder(|f| f.bytes) else {
+            break;
+        };
+        let why = format!("over the {} a move carries of home folders", mib(HOME_MAX));
+        total -= found.drop_folder(&big, &why);
+    }
+    Ok(found)
+}
+
+/// Counts what is written to it.
+#[derive(Default)]
+struct Counter(u64);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0 += b.len() as u64;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// About how big the files `files` are once compressed as a pack compresses them.
+pub fn compressed_size<'a>(files: impl IntoIterator<Item = &'a Path>) -> u64 {
+    let Ok(mut enc) = zstd::Encoder::new(Counter::default(), super::pack::ZSTD_LEVEL) else {
+        return u64::MAX;
+    };
+    for f in files {
+        if let Ok(mut file) = std::fs::File::open(f) {
+            let _ = std::io::copy(&mut file, &mut enc);
+        }
+        // A tar header and padding.
+        let _ = std::io::Write::write_all(&mut enc, &[0u8; 512]);
+    }
+    enc.finish().map_or(u64::MAX, |c| c.0)
+}
+
+impl Found {
+    /// The carried folder that is biggest by `size`.
+    fn biggest_folder(&self, size: impl Fn(&Folder) -> u64) -> Option<PathBuf> {
+        self.deps
+            .folders
+            .iter()
+            .max_by_key(|f| size(f))
+            .map(|f| f.path.clone())
+    }
+
+    /// The files of the carried folder `folder` in the pack (where they are).
+    fn folder_files(&self, folder: &Path) -> Vec<&Path> {
+        let name = Path::new("home").join(folder);
+        self.entries
+            .iter()
+            .filter(|(_, n)| n.starts_with(&name))
+            .map(|(a, _)| a.as_path())
+            .collect()
+    }
+
+    /// Leave the carried folder `folder` out (its files, secrets and env files too), saying
+    /// `why` in `not_carried`; its size before compression.
+    pub fn drop_folder(&mut self, folder: &Path, why: &str) -> u64 {
+        let d = &mut self.deps;
+        let Some(i) = d.folders.iter().position(|f| f.path == folder) else {
+            return 0;
+        };
+        let f = d.folders.remove(i);
+        let name = Path::new("home").join(folder);
+        self.entries.retain(|(_, n)| !n.starts_with(&name));
+        d.home_files.retain(|h| !h.starts_with(folder));
+        d.secret_files.retain(|h| !h.starts_with(folder));
+        d.env_files.retain(|e| !e.path.starts_with(folder));
+        d.not_carried.push(Skipped {
+            path: format!("{}/", shown(folder)),
+            bytes: f.bytes,
+            why: why.to_owned(),
+        });
+        f.bytes
+    }
+
+    /// Leave out the biggest carried folders (by their compressed size) until they come to at
+    /// most `budget` bytes compressed: a pack over the server's limit fails the move. The ones
+    /// left out are said in `not_carried`.
+    pub fn fit(&mut self, budget: u64) {
+        let mut sizes: BTreeMap<PathBuf, u64> = self
+            .deps
+            .folders
+            .iter()
+            .map(|f| (f.path.clone(), compressed_size(self.folder_files(&f.path))))
+            .collect();
+        while sizes.values().sum::<u64>() > budget {
+            let Some(big) = self.biggest_folder(|f| sizes.get(&f.path).copied().unwrap_or(0))
+            else {
+                break;
+            };
+            let why = format!(
+                "it would make the move's pack over its {} limit",
+                mib(super::pack::PACK_MAX)
+            );
+            self.drop_folder(&big, &why);
+            sizes.remove(&big);
+        }
+    }
+
+    /// Leave out the carried folder biggest before compression (the pack came out over its
+    /// limit); `false` when none is left.
+    pub fn drop_biggest(&mut self) -> bool {
+        let Some(big) = self.biggest_folder(|f| f.bytes) else {
+            return false;
+        };
+        let why = format!(
+            "it would make the move's pack over its {} limit",
+            mib(super::pack::PACK_MAX)
+        );
+        self.drop_folder(&big, &why);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1101,13 +1301,23 @@ mod tests {
             0o755,
         );
         put(&st.join("signing"), &[7u8; 64], 0o600);
+        // Private, but not key material: carried, its mode kept. A key too big for Bitwarden
+        // is said, never carried.
         put(&st.join("big-private.db"), &vec![1u8; 5000], 0o600);
+        put(&st.join("big.key"), &vec![1u8; 5000], 0o600);
+        // A script it sources, named like a secret: restored from Deploy whatever its mode, and
+        // the keys it names count.
+        put(
+            &st.join("api-token.sh"),
+            b"login() { curl -H \"$D_KEY\" x; }\n",
+            0o644,
+        );
         put(&st.join("node_modules/x/i.js"), b"x", 0o644);
         put(&st.join("empty.lock"), b"", 0o600);
         // A shared env file with many keys, three of them used.
         put(
             &home.join(".infra.env"),
-            b"export A_TOKEN=v1\nexport B_TOKEN=v2\nexport C_KEY=v3\nexport UNUSED=v4\nPATH=/x\n",
+            b"export A_TOKEN=v1\nexport B_TOKEN=v2\nexport C_KEY=v3\nexport D_KEY=v5\nexport UNUSED=v4\nPATH=/x\n",
             0o600,
         );
         // Excluded: another repo, the profile, a toolchain, a plain folder.
@@ -1120,6 +1330,18 @@ mod tests {
         put(&cfg.join("rules/paths.md"), b"rule", 0o644);
         let mem = crate::fleet::agent::sync::memory_dir(&cfg, &top.canonicalize().unwrap());
         put(&mem.join("MEMORY.md"), b"- note", 0o644);
+        put(&mem.join(".env"), b"A=1", 0o644);
+        // The session's folder's memory: its different copy goes too, its same one doesn't.
+        let sub = top.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_mem = crate::fleet::agent::sync::memory_dir(&cfg, &sub.canonicalize().unwrap());
+        put(&sub_mem.join("MEMORY.md"), b"- other note", 0o644);
+        put(&sub_mem.join("same.md"), b"same", 0o644);
+        put(&mem.join("same.md"), b"same", 0o644);
+        // Another profile, not named `.claude*`, and an editor's config.
+        let alt = home.join(".config/claude-alt");
+        put(&alt.join("settings.json"), b"{}", 0o644);
+        put(&home.join(".config/nvim/init.lua"), b"x", 0o644);
 
         let t = tmp.path().join("t.jsonl");
         let lines = [
@@ -1131,7 +1353,7 @@ mod tests {
             row(
                 &top,
                 "Bash",
-                json!({"command": "cd ~/.app-state && python3 tools/sync.py && echo $A_TOKEN"}),
+                json!({"command": "cd ~/.app-state && source api-token.sh && python3 tools/sync.py && echo $A_TOKEN"}),
             ),
             row(
                 &top,
@@ -1144,6 +1366,11 @@ mod tests {
                 json!({"command": "ls ~/git/other/src ~/.cargo/bin ~/Documents/n.md ~/.claude-test/x && rsync -a a b"}),
             ),
             row(&top, "Grep", json!({"path": home.join(".ssh")})),
+            row(
+                &top,
+                "Bash",
+                json!({"command": "cat ~/.config/claude-alt/settings.json ~/.config/nvim/init.lua"}),
+            ),
         ];
         std::fs::write(&t, lines.join("\n")).unwrap();
         let found = detect(
@@ -1151,8 +1378,9 @@ mod tests {
             &Places {
                 home: &home,
                 top: &top,
-                cwd: &top,
+                cwd: &sub,
                 cfg: &cfg,
+                profiles: &[cfg.clone(), alt.clone()],
             },
         )
         .unwrap();
@@ -1164,19 +1392,37 @@ mod tests {
         assert_eq!(
             d.home_files,
             [
+                PathBuf::from(".app-state/big-private.db"),
                 PathBuf::from(".app-state/empty.lock"),
                 PathBuf::from(".app-state/results/r1.json"),
                 PathBuf::from(".app-state/tools/sync.py"),
             ]
         );
-        assert_eq!(d.secret_files, [PathBuf::from(".app-state/signing")]);
         assert_eq!(
+            d.secret_files,
+            [
+                PathBuf::from(".app-state/api-token.sh"),
+                PathBuf::from(".app-state/signing")
+            ]
+        );
+        let big = d
+            .not_carried
+            .iter()
+            .find(|s| s.path.contains("big.key"))
+            .unwrap();
+        assert_eq!(big.bytes, 5000);
+        assert!(big.why.starts_with("too big for a secret"), "{}", big.why);
+        assert!(
             d.not_carried
                 .iter()
-                .find(|s| s.path.contains("big-private"))
-                .map(|s| s.bytes),
-            Some(5000)
+                .any(|s| s.path == "project memory's .env"),
+            "{:?}",
+            d.not_carried
         );
+        assert!(!d
+            .not_carried
+            .iter()
+            .any(|s| s.path.contains("claude-alt") || s.path.contains("nvim")));
         assert!(
             d.not_carried.iter().any(|s| s.path == "~/Documents"),
             "{:?}",
@@ -1190,12 +1436,24 @@ mod tests {
             d.env_files,
             [EnvNeed {
                 path: ".infra.env".into(),
-                keys: vec!["A_TOKEN".into(), "B_TOKEN".into(), "C_KEY".into()],
+                keys: vec![
+                    "A_TOKEN".into(),
+                    "B_TOKEN".into(),
+                    "C_KEY".into(),
+                    "D_KEY".into()
+                ],
             }]
         );
         assert_eq!(d.tools, [PathBuf::from("build/install/app/bin/app")]);
         assert_eq!(d.toolchains, ["JDK", "python3", "rsync"]);
-        assert_eq!(d.memory, [PathBuf::from("MEMORY.md")]);
+        assert_eq!(
+            d.memory,
+            [
+                PathBuf::from("0/MEMORY.md"),
+                PathBuf::from("0/same.md"),
+                PathBuf::from("1/MEMORY.md"),
+            ]
+        );
         assert_eq!(d.rules, [PathBuf::from("paths.md")]);
         // Nothing secret is packed.
         let names: Vec<String> = found
@@ -1204,45 +1462,129 @@ mod tests {
             .map(|(_, n)| n.to_string_lossy().into_owned())
             .collect();
         assert!(names.contains(&"home/.app-state/tools/sync.py".to_owned()));
-        assert!(names.contains(&"memory/MEMORY.md".to_owned()));
+        assert!(names.contains(&"memory/1/MEMORY.md".to_owned()));
         assert!(names.contains(&"rules/paths.md".to_owned()));
         assert!(!names.iter().any(|n| n.contains("signing")
             || n.contains("infra")
-            || n.contains("big-private")
+            || n.contains("big.key")
+            || n.contains(".env")
+            || n.contains("claude-alt")
+            || n.contains("nvim")
             || n.contains("node_modules")));
         assert!(d.needs_secrets());
         assert_eq!(
             d.summary().unwrap(),
-            "carrying ~/.app-state/ (0.0 MiB), project memory, rules, 4 secrets from Deploy"
+            "carrying ~/.app-state/ (0.0 MiB), project memory, rules, 6 secrets from Deploy"
         );
     }
 
     #[test]
-    fn home_folders_over_the_cap_are_refused() {
+    fn the_secret_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("f");
+        put(&f, b"x", 0o600);
+        let private = std::fs::metadata(&f).unwrap();
+        put(&f, b"x", 0o644);
+        let shared = std::fs::metadata(&f).unwrap();
+        for key in [
+            "a/x.key",
+            "a/x.pem",
+            "a/x.p12",
+            "a/x.pfx",
+            "a/id_deploy",
+            "a/api-token",
+            "a/client_secret.txt",
+            "a/credentials",
+            "a/password.txt",
+            "a/vault.seal",
+        ] {
+            assert!(is_secret(Path::new(key), &private), "{key}");
+        }
+        for data in ["a/cache.db", "a/state.json", "a/notes.md", "a/empty.lock"] {
+            assert!(!is_secret(Path::new(data), &private), "{data}");
+        }
+        assert!(
+            !is_secret(Path::new("a/api-token"), &shared),
+            "a shared key-named file"
+        );
+        assert!(
+            is_secret(Path::new("a/.env"), &shared),
+            "sensitive whatever its mode"
+        );
+        assert!(is_secret(Path::new("a/id_rsa"), &shared));
+    }
+
+    #[test]
+    fn folders_over_the_caps_are_left_out_and_said() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let top = home.join("app");
         std::fs::create_dir_all(&top).unwrap();
-        let f = std::fs::File::create({
-            std::fs::create_dir_all(home.join(".big")).unwrap();
-            home.join(".big/blob")
-        })
-        .unwrap();
+        std::fs::create_dir_all(home.join(".big")).unwrap();
+        let f = std::fs::File::create(home.join(".big/blob")).unwrap();
         f.set_len(HOME_MAX + 1).unwrap();
+        // Bytes that don't compress, and a small folder.
+        let mut x: u32 = 1;
+        let noise: Vec<u8> = (0..256 << 10)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
+        put(&home.join(".noisy/data.bin"), &noise, 0o644);
+        put(&home.join(".small/a.txt"), b"small", 0o644);
         let t = tmp.path().join("t.jsonl");
-        std::fs::write(&t, row(&top, "Bash", json!({"command": "cat ~/.big/blob"}))).unwrap();
-        let err = detect(
+        std::fs::write(
+            &t,
+            row(
+                &top,
+                "Bash",
+                json!({"command": "cat ~/.big/blob ~/.noisy/data.bin ~/.small/a.txt"}),
+            ),
+        )
+        .unwrap();
+        let mut found = detect(
             &t,
             &Places {
                 home: &home,
                 top: &top,
                 cwd: &top,
                 cfg: &home.join(".claude"),
+                profiles: &[],
             },
         )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("over the 1024.0 MiB a move carries"), "{err}");
-        assert!(err.contains("~/.big/"), "{err}");
+        .unwrap();
+        let folders =
+            |f: &Found| -> Vec<PathBuf> { f.deps.folders.iter().map(|f| f.path.clone()).collect() };
+        assert_eq!(
+            folders(&found),
+            [PathBuf::from(".noisy"), PathBuf::from(".small")]
+        );
+        let big = found
+            .deps
+            .not_carried
+            .iter()
+            .find(|s| s.path == "~/.big/")
+            .unwrap();
+        assert!(big.why.contains("over the 1024.0 MiB"), "{}", big.why);
+        assert!(!found
+            .entries
+            .iter()
+            .any(|(_, n)| n.starts_with("home/.big")));
+        // Compressed, the noisy folder is over what is left of the pack: it goes, the small
+        // one stays.
+        found.fit(64 << 10);
+        assert_eq!(folders(&found), [PathBuf::from(".small")]);
+        assert!(found
+            .deps
+            .not_carried
+            .iter()
+            .any(|s| s.path == "~/.noisy/" && s.why.contains("pack over its")));
+        assert!(!found
+            .entries
+            .iter()
+            .any(|(_, n)| n.starts_with("home/.noisy")));
+        assert!(found.drop_biggest());
+        assert!(!found.drop_biggest());
     }
 }

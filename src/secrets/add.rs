@@ -5,7 +5,8 @@
 //!
 //! Values go to `bw` only on its stdin (base64 JSON, as `bw encode` makes), never on argv; what
 //! `bw` prints back (the new item, value included) is never shown. An item already in the
-//! collection under the same name is left as it is.
+//! collection under the same name is left as it is; when its value differs from the one given,
+//! that is said, by name only (the two are compared by hash, in memory).
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -78,14 +79,31 @@ struct Collection {
 struct FieldName {
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    value: Option<Secret>,
 }
 
-/// An item's names only (its values are never read here).
+/// An item's names, and its values only to compare (never shown or kept).
 #[derive(Deserialize)]
 struct ItemNames {
     name: String,
     #[serde(default)]
     fields: Option<Vec<FieldName>>,
+    #[serde(default)]
+    login: Option<LoginValue>,
+    #[serde(default)]
+    notes: Option<Secret>,
+}
+
+#[derive(Deserialize)]
+struct LoginValue {
+    #[serde(default)]
+    password: Option<Secret>,
+}
+
+fn digest(s: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(s.trim().as_bytes()).to_vec()
 }
 
 struct Out {
@@ -312,18 +330,41 @@ pub fn add(
             .trim(),
     )
     .map_err(|_| anyhow!("bw list items printed something unexpected"))?;
-    let have: std::collections::BTreeSet<String> = items
-        .iter()
-        .flat_map(|i| {
-            std::iter::once(i.name.clone())
-                .chain(i.fields.iter().flatten().filter_map(|f| f.name.clone()))
-        })
-        .collect();
+    // Each name there, with the hash of its value (an item's password or notes, a field's
+    // value).
+    let mut have: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    for i in &items {
+        let value = i
+            .login
+            .as_ref()
+            .and_then(|l| l.password.as_ref())
+            .or(i.notes.as_ref())
+            .map(|v| digest(v.expose()));
+        have.entry(i.name.clone()).or_insert(value);
+        for f in i.fields.iter().flatten() {
+            if let Some(n) = &f.name {
+                have.entry(n.clone())
+                    .or_insert(f.value.as_ref().map(|v| digest(v.expose())));
+            }
+        }
+    }
 
     let mut added = 0;
     for e in &entries {
-        if have.contains(&e.name) {
-            writeln!(out, "{} is in {collection} already; left as it is", e.shown)?;
+        if let Some(there) = have.get(&e.name) {
+            if there
+                .as_ref()
+                .is_some_and(|d| *d != digest(e.value.expose()))
+            {
+                writeln!(
+                    out,
+                    "{} is in {collection} already, with a different value; left as it is \
+                     (change it in Bitwarden if that one is stale)",
+                    e.shown
+                )?;
+            } else {
+                writeln!(out, "{} is in {collection} already; left as it is", e.shown)?;
+            }
             continue;
         }
         let item = if e.file {
@@ -449,9 +490,12 @@ esac
             "{out}"
         );
         assert!(
-            out.contains("HAVE_IT (from ~/.infra.env) is in Deploy already"),
+            out.contains(
+                "HAVE_IT (from ~/.infra.env) is in Deploy already, with a different value"
+            ),
             "{out}"
         );
+        assert!(!out.contains("old") && !out.contains("\"x\""), "{out}");
         assert!(
             out.contains("added file ~/.state/signing.key to Deploy"),
             "{out}"

@@ -24,7 +24,7 @@ use crate::fleet::proto::Skipped;
 pub const PACK_MAX: u64 = 200 << 20;
 /// The manifest version this agent writes; it reads no newer one.
 pub const VERSION: u32 = 1;
-const ZSTD_LEVEL: i32 = 3;
+pub(super) const ZSTD_LEVEL: i32 = 3;
 
 /// What the pack holds, and what the target needs to put the session back.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -317,12 +317,13 @@ fn write_capped(
                 .take(3)
                 .map(|(k, v)| format!("{k} {}", mib(*v)))
                 .collect();
-            bail!(
+            return Err(OverCap(format!(
                 "the pack is {}, over the {} limit; biggest parts (before compression): {}",
                 mib(size),
                 mib(cap),
                 list.join(", ")
-            );
+            ))
+            .into());
         }
         Ok(size)
     })();
@@ -331,6 +332,18 @@ fn write_capped(
     }
     res
 }
+
+/// A pack over its limit (the move may leave home folders out and make it again).
+#[derive(Debug)]
+pub struct OverCap(String);
+
+impl std::fmt::Display for OverCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverCap {}
 
 /// The part of the pack a dependency's file (`home/…`, `memory/…`, `rules/…`) is in.
 fn dep_part(name: &Path) -> Option<&'static str> {
@@ -343,7 +356,7 @@ fn dep_part(name: &Path) -> Option<&'static str> {
 
 /// An entry's place: `manifest.json`, `code.bundle`, or under `ignored/` / `conversation/` /
 /// `home/` / `memory/` / `rules/`. Nothing [`crate::fleet::agent::files::sensitive`] is ever
-/// under `home/` (secrets come from Bitwarden, never in a pack).
+/// under `home/`, `memory/` or `rules/` (secrets come from Bitwarden, never in a pack).
 fn allowed(p: &Path) -> bool {
     if !clean_rel(p) {
         return false;
@@ -351,10 +364,10 @@ fn allowed(p: &Path) -> bool {
     let mut c = p.components();
     match (c.next().and_then(|c| c.as_os_str().to_str()), c.next()) {
         (Some("manifest.json" | "code.bundle"), None) | (Some("conversation"), Some(_)) => true,
-        (Some("ignored" | "memory" | "rules"), Some(_)) => !has_git_dir(p),
-        (Some("home"), Some(_)) => {
+        (Some("ignored"), Some(_)) => !has_git_dir(p),
+        (Some(part @ ("home" | "memory" | "rules")), Some(_)) => {
             !has_git_dir(p)
-                && !crate::fleet::agent::files::sensitive(p.strip_prefix("home").unwrap_or(p))
+                && !crate::fleet::agent::files::sensitive(p.strip_prefix(part).unwrap_or(p))
         }
         _ => false,
     }

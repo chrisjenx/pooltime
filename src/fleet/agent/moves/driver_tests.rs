@@ -2394,7 +2394,7 @@ async fn a_move_carries_what_the_session_uses_outside_its_checkout() {
     let into = w.root.join("pack-check");
     let m = pack::read(&pf, &into).unwrap();
     assert!(into.join("home/.app-state/results/r1.json").is_file());
-    assert!(into.join("memory/MEMORY.md").is_file());
+    assert!(into.join("memory/0/MEMORY.md").is_file());
     assert!(into.join("rules/house.md").is_file());
     assert!(!into.join("home/.app-state/signing").exists());
     assert!(!into.join("home/.infra.env").exists());
@@ -2526,15 +2526,33 @@ async fn an_abort_undoes_restored_dependencies() {
     let id = w.move_id();
     let up = w.src.settle(&id).await;
     assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
-    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.unwrap())).unwrap();
-    let rec = w.tgt.settle(&id).await;
+    let pack = up.pack.unwrap();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack.clone())).unwrap();
+    let mut rec = w.tgt.settle(&id).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
     assert!(home2.join(".app-state/signing").is_file());
+    assert!(home2.join(".app-state/results/r1.json").is_file());
+    // Cut off by a restart while it put them back (its record says nothing was written): the
+    // journal undoes the first try, and the second puts all of it back, the key too.
+    rec.step = MoveStep::Unpacking;
+    rec.deps_written = None;
+    w.tgt.ctx.save(&mut rec).unwrap();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert_eq!(
+        std::fs::read_to_string(home2.join(".app-state/signing")).unwrap(),
+        "KEY"
+    );
     assert!(home2.join(".app-state/results/r1.json").is_file());
     target::abort(&w.tgt.ctx, &id).unwrap();
     let gone = w.tgt.settle(&id).await;
     assert_eq!(gone.step, MoveStep::Aborted, "{:?}", gone.error);
     assert!(!home2.join(".app-state/signing").exists());
     assert!(!home2.join(".app-state/results/r1.json").exists());
+    assert!(
+        !home2.join(".app-state").exists(),
+        "the folders the move made go too"
+    );
     lock::clear_moving(&w.sid);
 }

@@ -109,9 +109,10 @@ pub const DEPLOY: &str = "Deploy";
 /// `pooltime secrets run` never gives it to a command.
 pub const FILE_PREFIX: &str = "file:";
 
-/// The largest file kept as an item (Bitwarden caps an encrypted note at 10,000 characters;
-/// base64 and encryption grow a file by about 80 %).
-pub const FILE_ITEM_MAX: u64 = 4096;
+/// The largest file kept as an item: Bitwarden caps an encrypted note at about 10,000
+/// characters, and base64 (a third more) and encryption (base64 again, plus its header) must
+/// fit in that.
+pub const FILE_ITEM_MAX: u64 = 2048;
 
 /// The item name of the file at `rel` in the home folder.
 pub fn file_item_name(rel: &std::path::Path) -> String {
