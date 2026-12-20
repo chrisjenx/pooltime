@@ -2345,7 +2345,7 @@ impl App {
             spans.extend(text_spans(i, text_w, text_style));
             spans.extend([
                 Span::raw("  "),
-                Span::styled(pad(level.as_str(), LEVEL_WIDTH), grey),
+                Span::styled(format!("{:>w$}", level.as_str(), w = LEVEL_WIDTH), grey),
                 Span::styled(
                     format!("{:>w$}", age(now_ms, Some(i.created_at)), w = AGE_WIDTH + 2),
                     grey,
@@ -2382,18 +2382,19 @@ impl App {
             cursor_line = out.len();
         }
         let mark = if at == cursor { "❯ " } else { "  " };
-        let open = if self.assistant.handled_open {
-            "▾"
-        } else {
-            "▸"
+        // Nothing handled: nothing to open, so no ▸ (the same width, so Working stays put).
+        let handled_n = self.assistant_handled().count();
+        let open = match (handled_n, self.assistant.handled_open) {
+            (0, _) => " ",
+            (_, true) => "▾",
+            (_, false) => "▸",
         };
         out.push(Line::from(vec![
             Span::styled(mark, Style::new().fg(LAVENDER)),
             Span::styled(
                 format!(
-                    "Handled since {}  {} {open}",
+                    "Handled since {}  {handled_n} {open}",
                     clock(self.assistant.since),
-                    self.assistant_handled().count()
                 ),
                 grey,
             ),
@@ -2436,7 +2437,7 @@ impl App {
             Span::styled(
                 format!(
                     "{}{}{}since level set (max 2 weeks)",
-                    " ".repeat((name_w + 3).saturating_sub(9)),
+                    " ".repeat((name_w + 4).saturating_sub(9)),
                     pad("level", level_w + 2),
                     pad("care", CARE_WIDTH + 2)
                 ),

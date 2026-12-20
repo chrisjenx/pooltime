@@ -1800,6 +1800,47 @@ mod assistant {
     }
 
     #[test]
+    fn the_projects_header_sits_over_its_columns_and_levels_sit_by_the_age() {
+        let a = mode_app();
+        let lines = lines_of(&a, 120, 30);
+        let head = &lines[row_with(&lines, "Projects")];
+        let home = &lines[row_with(&lines, "homelab")];
+        let col = |l: &str, w: &str| l.find(w).unwrap();
+        assert_eq!(col(head, "level"), col(home, "safe"), "{head}\n{home}");
+        assert_eq!(col(head, "care"), col(home, "relaxed"), "{head}\n{home}");
+        // An item's level ends where the age column starts.
+        let held = &lines[row_with(&lines, "shop-app · checkout-v2")];
+        assert!(held.trim_end().ends_with("shadow   12m"), "{held}");
+        // Nothing handled: no ▸ to open.
+        let counts = &lines[row_with(&lines, "Handled since")];
+        assert!(!counts.contains('▸'), "{counts}");
+    }
+
+    #[test]
+    fn the_footer_follows_the_row_under_the_cursor() {
+        let mut a = mode_app();
+        let foot = |a: &App| lines_of(a, 120, 30).pop().unwrap().trim().to_owned();
+        assert_eq!(
+            foot(&a),
+            "space reply · enter card · o open · t take over · x dismiss · ? help"
+        );
+        press(&mut a, KeyCode::Down); // the would-reply to check
+        assert_eq!(
+            foot(&a),
+            "space reply · enter card · k would've been right · w wrong · o open · x dismiss · ? help"
+        );
+        press(&mut a, KeyCode::Down); // the Handled line
+        assert_eq!(foot(&a), "enter show / hide · ? help");
+        press(&mut a, KeyCode::Down); // shop-app: no suggestion
+        assert_eq!(foot(&a), "l level · c care · P pause all · ? help");
+        press(&mut a, KeyCode::Down); // homelab: a suggestion
+        assert_eq!(
+            foot(&a),
+            "l level · c care · x dismiss the suggestion · P pause all · ? help"
+        );
+    }
+
+    #[test]
     fn projects_show_level_care_figures_and_suggestion() {
         let a = mode_app();
         let lines = lines_of(&a, 120, 30);
