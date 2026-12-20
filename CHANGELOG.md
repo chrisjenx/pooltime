@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.32.0](https://github.com/chrisjenx/pooltime/compare/v1.31.0...v1.32.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** /pooltime:move plugin skill, and a move back home isn't blocked by the repo's worktrees ([#201](https://github.com/chrisjenx/pooltime/issues/201)) ([72e2fc4](https://github.com/chrisjenx/pooltime/commit/72e2fc41cf0b0ceb33ee0beb90e65e58834534bb))
+* **fleet:** plugin skills for the other fleet tools: /pooltime:machines, start, fetch, show-app ([#204](https://github.com/chrisjenx/pooltime/issues/204)) ([3563c09](https://github.com/chrisjenx/pooltime/commit/3563c090acdda59c3a3a20a2fa277f2c3c88cebb))
+
+
+### Bug Fixes
+
+* **fleet:** fleet update shows which install step a machine is on instead of "updating…" ([#200](https://github.com/chrisjenx/pooltime/issues/200)) ([f0bdce7](https://github.com/chrisjenx/pooltime/commit/f0bdce7f1ccc07d01951ac02e2ed52eca08d2610))
+
 ## [1.31.0](https://github.com/chrisjenx/pooltime/compare/v1.30.0...v1.31.0) (2026-12-20)
 
 
