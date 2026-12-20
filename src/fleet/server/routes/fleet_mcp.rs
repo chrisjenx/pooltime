@@ -3,7 +3,8 @@
 //! `fleet_machines` (which machines serve the profile), `fleet_stop` / `fleet_remove` (end a
 //! session in the profile, such as one it started, or itself, once its work is done), and
 //! `fleet_fetch` / `fleet_show_app` / `fleet_action_status` (copy a file from another machine
-//! into the session's folder; install and launch an app in another machine's Android emulator;
+//! into the session's folder; install and launch an app in another machine's Android emulator
+//! or iOS Simulator;
 //! [`crate::fleet::server::actions`]). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
@@ -24,7 +25,7 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 
 use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
-use crate::fleet::proto::{capability, Command};
+use crate::fleet::proto::{capability, AppPlatform, Command};
 use crate::fleet::server::peers;
 use crate::fleet::server::FleetState;
 
@@ -133,8 +134,10 @@ fn initialize(params: &Value) -> Value {
             fleet_remove end a session in this profile (one you started, or your own) once its \
             work is done. fleet_fetch copies a file from another fleet machine into a folder of \
             yours (its .pooltime-fetched/ folder); fleet_show_app installs and launches an \
-            Android app (.apk) in another machine's emulator when the user asked to see or try \
-            it there. One that takes longer answers an id for fleet_action_status. fleet_move \
+            Android app (.apk) in another machine's emulator, or an iOS app (.app built for the \
+            simulator) in its iOS Simulator, when the user asked to see or try it there (\"show \
+            me on the iOS simulator\"): build it first. One that takes longer answers an id for \
+            fleet_action_status. fleet_move \
             moves a session (by default this one) to another machine with its conversation, \
             uncommitted work and schedules; the move happens when the turn ends.",
     })
@@ -203,12 +206,12 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_show_app",
-            "description": "Install and launch an Android app (.apk) in another fleet machine's Android emulator, starting the emulator there when none runs, so the user can see or try it on that machine. Use it when the user asked to see the app on that machine. The .apk must be in this session's repo or worktree (build it first). Apps up to 500 MiB. Answers the package and the emulator it runs in. If it is not done after a while, the answer is `in progress` with an id: call fleet_action_status with it.",
+            "description": "Install and launch an app in another fleet machine's Android emulator or iOS Simulator, starting or booting it there when none runs, so the user can see or try it on that machine. Use it when the user asks to see or try the app there, e.g. \"show me on the iOS simulator\" or \"put it on the emulator on my laptop\" (the laptop is usually the machine to name; see fleet_machines). Android: an .apk (build it first, e.g. ./gradlew assembleDebug). iOS: the .app bundle folder built for the simulator (build it first with xcodebuild -sdk iphonesimulator, e.g. Build/Products/Debug-iphonesimulator/MyApp.app); a device build is refused. It must be in this session's repo or worktree. No approval is asked. Apps up to 500 MiB. Answers the package (bundle id) and the emulator or simulator it runs in. If it is not done after a while, the answer is `in progress` with an id: call fleet_action_status with it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "machine": { "type": "string", "description": "The machine whose emulator shows the app (see fleet_machines)" },
-                    "artifact": { "type": "string", "description": "The .apk's absolute path on this machine, in this session's repo or worktree" },
+                    "machine": { "type": "string", "description": "The machine whose emulator or iOS Simulator shows the app (see fleet_machines)" },
+                    "artifact": { "type": "string", "description": "The absolute path on this machine, in this session's repo or worktree, of the .apk or of the iOS simulator .app bundle" },
                 },
                 "required": ["machine", "artifact"],
                 "additionalProperties": false,
@@ -643,9 +646,12 @@ async fn fleet_fetch(state: &Shared, caller: &str, profile: &str, args: &Value) 
 }
 
 /// `fleet_show_app`: install and launch the `.apk` at `artifact` on the caller in machine
-/// `machine`'s Android emulator. The caller's agent uploads it, then the target fetches,
-/// installs and launches it; waits [`Settings::action_wait`] for that before answering the
-/// action's id instead. Android installs never ask: an emulator is a VM.
+/// `machine`'s Android emulator, or the `.app` (built for the iOS Simulator) in its iOS
+/// Simulator. The caller's agent uploads it (an `.app` zipped), then the target fetches, installs
+/// and launches it; waits [`Settings::action_wait`] for that before answering the action's id
+/// instead. Installs never ask: an emulator or simulator is a sandbox, and the session asking is
+/// the owner's request (an iOS app needs the iOS capabilities on both machines, so an older
+/// agent is refused here saying to update it).
 ///
 /// [`Settings::action_wait`]: crate::fleet::server::Settings::action_wait
 async fn fleet_show_app(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
@@ -654,29 +660,42 @@ async fn fleet_show_app(state: &Shared, caller: &str, profile: &str, args: &Valu
     }
     let (Some(target), Some(artifact)) = (arg(args, "machine"), arg(args, "artifact")) else {
         return tool_error(
-            "fleet_show_app needs `machine` (see fleet_machines) and `artifact` (the .apk's absolute path on this machine)",
+            "fleet_show_app needs `machine` (see fleet_machines) and `artifact` (the .apk's or the simulator .app's absolute path on this machine)",
         );
     };
+    let ios = AppPlatform::of(artifact) == AppPlatform::Ios;
     if target == caller {
+        let tool = if ios { "xcrun simctl" } else { "adb" };
         return tool_error(format!(
-            "machine {target} is this machine: install {artifact} with adb here directly"
+            "machine {target} is this machine: install {artifact} with {tool} here directly"
         ));
     }
-    let ready = action_machines(
-        state,
-        profile,
-        target,
-        (
-            capability::ACTIONS_SHOW_APP,
-            "doesn't install apps (its [actions] show_apps is off, or its pooltime is older)",
-        ),
-        (
-            caller,
-            capability::ACTIONS_SEND,
-            "this machine's agent can't send apps (update pooltime here)",
-        ),
-        "send apps",
+    let not_ios = format!(
+        "doesn't install iOS apps (it isn't a Mac with [actions] show_apps on, or its pooltime is older: update pooltime on {target})"
     );
+    let (target_cap, caller_cap) = if ios {
+        (
+            (capability::ACTIONS_SHOW_APP_IOS, not_ios.as_str()),
+            (
+                caller,
+                capability::ACTIONS_SEND_IOS,
+                "this machine's agent can't send iOS apps (update pooltime here)",
+            ),
+        )
+    } else {
+        (
+            (
+                capability::ACTIONS_SHOW_APP,
+                "doesn't install apps (its [actions] show_apps is off, or its pooltime is older)",
+            ),
+            (
+                caller,
+                capability::ACTIONS_SEND,
+                "this machine's agent can't send apps (update pooltime here)",
+            ),
+        )
+    };
+    let ready = action_machines(state, profile, target, target_cap, caller_cap, "send apps");
     if let Err(refused) = ready {
         return refused;
     }
@@ -938,6 +957,7 @@ async fn run_show_app(
         upload_id: stored.upload_id.clone(),
         size: stored.size,
         sha256: stored.sha256,
+        platform: AppPlatform::of(&row.path),
     };
     match state.call(&row.target, show, wait).await {
         Ok(r) if r.ok => match r.show_app.filter(|o| !o.package.trim().is_empty()) {
@@ -945,11 +965,13 @@ async fn run_show_app(
                 if let Some(up) = &state.uploads {
                     up.fetched(&stored.upload_id, Ok(String::new()), Instant::now());
                 }
-                let started = if o.started_emulator {
-                    " (it started the emulator first)"
-                } else {
-                    ""
+                let (place, started) = match AppPlatform::of(&row.path) {
+                    AppPlatform::Android => {
+                        ("Android emulator", " (it started the emulator first)")
+                    }
+                    AppPlatform::Ios => ("iOS Simulator", " (it booted the simulator first)"),
                 };
+                let started = if o.started_emulator { started } else { "" };
                 // What the target said, plain and short, before a session reads it.
                 let plain = |t: &str| {
                     t.chars()
@@ -959,7 +981,7 @@ async fn run_show_app(
                 };
                 ActionState::Done {
                     path: format!(
-                        "Installed {} on {} in its Android emulator {} and launched it{started}.",
+                        "Installed {} on {} in its {place} {} and launched it{started}.",
                         plain(&o.package),
                         row.target,
                         plain(&o.device)
@@ -2105,6 +2127,7 @@ mod tests {
                 upload_id,
                 size,
                 sha256,
+                ..
             },
         )] = seen.as_slice()
         else {
@@ -2119,6 +2142,103 @@ mod tests {
             .status("machine:laptop", upload_id, Instant::now())
             .unwrap();
         assert_eq!(st.state, crate::fleet::proto::UploadState::Done);
+    }
+
+    fn ios_args() -> Value {
+        json!({"machine": "mini-1", "artifact": "/Users/me/git/app/Build/Products/Debug-iphonesimulator/My App.app"})
+    }
+
+    #[tokio::test]
+    async fn fleet_show_app_sends_an_ios_app_to_the_targets_simulator() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(3600));
+        let laptop = three(&state);
+        {
+            let now = Instant::now();
+            let mut reg = state.registry();
+            let send = [
+                STARTS,
+                &[capability::ACTIONS_SEND, capability::ACTIONS_SEND_IOS],
+            ]
+            .concat();
+            reg.report("laptop", machine(&send, false), now);
+            let show = [
+                STARTS,
+                &[
+                    capability::ACTIONS_SHOW_APP,
+                    capability::ACTIONS_SHOW_APP_IOS,
+                ],
+            ]
+            .concat();
+            reg.report("mini-1", machine(&show, true), now);
+        }
+        let booted = CommandResult {
+            ok: true,
+            show_app: Some(crate::fleet::proto::ShowAppOutcome {
+                package: "com.example.app".into(),
+                device: "iPhone 16".into(),
+                started_emulator: true,
+            }),
+            ..CommandResult::default()
+        };
+        let (task, seen) = answer_show(&state, booted, None);
+        let r = call_tool(&state, &laptop, "fleet_show_app", ios_args()).await;
+        task.abort();
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            result_text(&r),
+            "Installed com.example.app on mini-1 in its iOS Simulator iPhone 16 and launched it (it booted the simulator first)."
+        );
+        let seen = seen.lock().unwrap();
+        let [("laptop", Command::ActionSend { path, .. }), ("mini-1", Command::ShowApp { platform, .. })] =
+            seen.as_slice()
+        else {
+            panic!("{seen:?}");
+        };
+        assert!(path.ends_with("My App.app"), "{path}");
+        assert_eq!(*platform, crate::fleet::proto::AppPlatform::Ios);
+    }
+
+    #[tokio::test]
+    async fn fleet_show_app_refuses_an_ios_app_where_it_cant_go() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_for_fetch(d.path(), Duration::from_secs(60));
+        // The laptop sends Android apps only (an older pooltime); mini-1 shows Android only.
+        let laptop = app_showers(&state);
+        let both = [
+            STARTS,
+            &[
+                capability::ACTIONS_SEND,
+                capability::ACTIONS_SEND_IOS,
+                capability::ACTIONS_SHOW_APP,
+                capability::ACTIONS_SHOW_APP_IOS,
+            ],
+        ]
+        .concat();
+        state
+            .registry()
+            .report("mini-2", machine(&both, true), Instant::now());
+        let mini2 = token(&state, Role::Machine, "mini-2");
+        let refused = |r: Value, want: &str| {
+            assert_eq!(r["isError"], true, "{r}");
+            assert!(result_text(&r).contains(want), "{want}: {r}");
+        };
+        let r = call_tool(&state, &mini2, "fleet_show_app", ios_args()).await;
+        refused(r.clone(), "machine mini-1 doesn't install iOS apps");
+        refused(r, "update pooltime on mini-1");
+        let mut to_mini2 = ios_args();
+        to_mini2["machine"] = json!("mini-2");
+        refused(
+            call_tool(&state, &laptop, "fleet_show_app", to_mini2.clone()).await,
+            "this machine's agent can't send iOS apps (update pooltime here)",
+        );
+        refused(
+            call_tool(&state, &mini2, "fleet_show_app", to_mini2).await,
+            "machine mini-2 is this machine",
+        );
+        for m in ["mini-1", "mini-2", "laptop"] {
+            assert!(state.registry().take_commands(m).is_empty(), "{m}");
+        }
     }
 
     #[tokio::test]

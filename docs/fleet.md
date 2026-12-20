@@ -395,8 +395,9 @@ enabled = true                    # false: not offered here; views then use ssh 
 [actions]                         # see "Fetching files from another machine" and "Showing an app"
 fetch = true                      # false: other machines' sessions can't fetch files from here
 fetch_roots = []                  # folders (~ allowed) served besides the repos and repo roots
-show_apps = true                  # default true on macOS: install and launch apps sent here in the Android emulator
+show_apps = true                  # default true on macOS: install and launch apps sent here (Android emulator, iOS Simulator)
 android_avd = ""                  # the AVD to start when no emulator runs (default: the first listed)
+ios_device = ""                   # the iOS simulator (name or UDID) to boot when none is booted (default: the newest iPhone)
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -3214,7 +3215,7 @@ removing a helper once its pull request is merged.
   | `/pooltime:machines` | lists the machines (`fleet_machines`) |
   | `/pooltime:start [machine \| @remote \| @local] <task>` | starts a session in this project doing the task (`fleet_start`) |
   | `/pooltime:fetch <machine> <path>` | copies a file from that machine into this session's folder (`fleet_fetch`) |
-  | `/pooltime:show-app [machine]` | builds this project's debug `.apk` if needed and runs it in that machine's emulator (`fleet_show_app`) |
+  | `/pooltime:show-app [machine]` | builds this project's debug `.apk` or iOS simulator `.app` if needed and runs it in that machine's emulator or iOS Simulator (`fleet_show_app`) |
 
   The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
 
@@ -3288,32 +3289,52 @@ is ignored.
 
 ### Showing an app on another machine: `fleet_show_app`
 
-A session can install and launch an Android app it built in another fleet machine's Android
-emulator. For example, when you ask a session on a mini to "put the APK on the emulator on my
-laptop", the app opens on the laptop's screen.
+A session can install and launch an app it built in another fleet machine's Android emulator
+or iOS Simulator. For example, when you ask a session on a mini to "put the APK on the emulator
+on my laptop" or "show me on the iOS simulator", the app opens on the laptop's screen.
 
-- `fleet_show_app { machine, artifact }`: `artifact` is the absolute path of an `.apk` on the
-  calling machine. The answer is `Installed <package> on <machine> in its Android emulator
-  <device> and launched it.`, adding `(it started the emulator first)` when none was running.
-  Otherwise it gives the reason it failed. As with `fleet_fetch`, an install that is not done
-  after 45 seconds answers `in progress (<id>)` for `fleet_action_status`.
+- `fleet_show_app { machine, artifact }`: `artifact` is the absolute path, on the calling
+  machine, of an `.apk` or of an iOS app built for the simulator: the `.app` bundle folder
+  `xcodebuild -sdk iphonesimulator` makes (for example
+  `.../Build/Products/Debug-iphonesimulator/MyApp.app`). The answer is
+  `Installed <package> on <machine> in its Android emulator <device> and launched it.`, adding
+  `(it started the emulator first)` when none was running, or for iOS
+  `Installed <bundle id> on <machine> in its iOS Simulator <device name> and launched it.`, adding
+  `(it booted the simulator first)`. Otherwise it gives the reason it failed. As with
+  `fleet_fetch`, an install that is not done after 45 seconds answers `in progress (<id>)` for
+  `fleet_action_status`.
 
 How it travels: the reverse of a fetch.
-1. The calling machine checks the app and uploads it to the fleet server.
+1. The calling machine checks the app and uploads it to the fleet server. An iOS `.app` is a
+   folder, so it is zipped first (`ditto -c -k --norsrc --keepParent`, links kept as links) into a
+   temporary file that is deleted whatever happens.
 2. The target's agent downloads it and checks its sha256. It keeps it under its own name
-   (`<action id>.apk` in the agent's state folder, never the sender's name).
-3. The agent installs and launches it, then deletes the file whatever happened.
+   (`<action id>.apk`, or `<action id>.zip` unpacked as `<action id>/App.app`, in the agent's
+   state folder, never the sender's names).
+3. The agent installs and launches it, then deletes the file (and the unpacked app) whatever
+   happened. Anything an interrupted install left there is deleted on the next one, never
+   following a link.
 4. The server deletes its copy once the app is installed, when the action fails, or an hour after
    the upload at the latest.
 
-Android installs never ask for approval, because the emulator is a VM.
+Installs never ask for approval, Android or iOS: the emulator or simulator is a sandbox on the
+owner's machine, and the session asking is the owner's request. `[actions] show_apps` on the
+target is the switch.
 
-**What can be sent.** Only an `.apk` (of at most 500 MiB) inside a session place on the calling
-machine: a repo or repo root, or the repo or worktree of a session running there. The same
+**What can be sent.** An `.apk`, or an iOS simulator `.app` bundle, inside a session place on the
+calling machine: a repo or repo root, or the repo or worktree of a session running there. The same
 credentials and `.claude` exclusions as for a fetch apply, and links are resolved before the
-check. Anything else is refused with a message starting `not sent:`.
+check. An `.apk`, or an `.app` once zipped, may be at most 500 MiB. For an `.app`:
 
-**On the target**, the agent:
+- It must have an `Info.plist` with a `CFBundleIdentifier`, and be built for the simulator (its
+  `CFBundleSupportedPlatforms` lists `iPhoneSimulator`, or its `DTPlatformName` is
+  `iphonesimulator`). A device build is refused: "built for a device; build with -sdk
+  iphonesimulator".
+- Every link inside it must point inside it.
+
+Anything else is refused with a message starting `not sent:`.
+
+**On the target, for an Android app**, the agent:
 
 1. Finds the Android SDK: `$ANDROID_HOME`, then `$ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`
    (where Android Studio puts it). The agent's own environment counts, so on a Mac the default
@@ -3327,13 +3348,31 @@ check. Anything else is refused with a message starting `not sent:`.
 4. Runs `adb install -r`, then launches the app's launcher activity, or uses
    `monkey -p <package> -c android.intent.category.LAUNCHER 1` when the activity isn't known.
 
-Every SDK tool runs with a plain argument list (never a shell) and a time limit. One app is
-installed at a time on each machine; a second request answers at once that the machine is busy.
+**On the target, for an iOS app** (macOS only), the agent:
 
-**Limits and versions.** The target must list `actions.show_app` (it does unless
+1. Checks that Xcode's `xcrun simctl` runs, before downloading anything. Without it the answer
+   says that Xcode and its iOS Simulator runtime are needed.
+2. Checks every entry of the zip before unpacking it: one top-level `.app` folder, no absolute
+   paths or `..`, only files, folders and links, and every link pointing inside the app. It then
+   unpacks it with `ditto` and checks the links again.
+3. Reads the bundle id from the app's `Info.plist` (`plutil`). One that is not plain (letters,
+   digits, `.` and `-`) is refused before anything is installed.
+4. Uses a booted iPhone simulator if there is one. Otherwise it boots the simulator named in
+   `[actions] ios_device` (a device name or UDID), or the newest available iPhone, and waits up
+   to 3 minutes for it to boot (`simctl bootstatus`). The simulator keeps running afterwards.
+   It runs `open -a Simulator` so the window shows.
+5. Runs `xcrun simctl install <udid> <app>`, then `xcrun simctl launch <udid> <bundle id>`.
+
+Every SDK or Xcode tool runs with a plain argument list (never a shell) and a time limit; past
+it, the tool's whole process group is killed. One app is installed at a time on each machine,
+Android or iOS; a second request answers at once that the machine is busy.
+
+**Limits and versions.** For an `.apk`, the target must list `actions.show_app` (it does unless
 `[actions] show_apps = false`, and only on macOS by default), and the calling machine must list
-`actions.send`. The tool says which one is missing. An emulator window opened earlier is not
-brought to the front.
+`actions.send`. For an iOS `.app`, the target must list `actions.show_app_ios` (macOS with
+`show_apps` on) and the calling machine `actions.send_ios`; an older pooltime on either side is
+refused with a message saying to update it. The tool says which one is missing. An emulator
+window opened earlier is not brought to the front.
 
 ### Deploying from any machine: `pooltime secrets`
 

@@ -14,6 +14,7 @@ pub mod files;
 pub mod images;
 pub mod inbox;
 pub mod instance;
+pub mod ios;
 pub mod judge;
 pub mod ledger;
 pub mod mcp;

@@ -6,7 +6,8 @@
 //! `[actions] fetch_roots`, and never reaches credentials. Receiving one ([`destination`]) only
 //! ever writes into `.pooltime-fetched/` of a folder in a session's own places, so a compromised
 //! machine can't plant hooks or settings into a repo. Sending an app to another machine
-//! ([`sent_app`]) is limited to an `.apk` in a session's own places.
+//! ([`sent_app`], [`sent_bundle`]) is limited to an `.apk` or an iOS simulator `.app` in a
+//! session's own places.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -268,6 +269,68 @@ pub fn sent_app(path: &str, places: &[PathBuf], home: Option<&Path>) -> Result<P
         return Err(too_big_app(path, meta.len()));
     }
     Ok(real)
+}
+
+/// The iOS simulator app bundle (a `.app` folder) at `path` on this machine (`~` meaning `home`)
+/// that a session may send to another machine's iOS Simulator (`fleet_show_app`), resolved.
+///
+/// As [`sent_app`] for an `.apk`, but the path must resolve to a folder named `*.app` with an
+/// `Info.plist`, and every link inside it must resolve inside it ([`super::ios::check_tree`]), so
+/// zipping it sends nothing else. Its size is checked once zipped. Errors start `not sent:` or
+/// `no such file:`.
+pub fn sent_bundle(path: &str, places: &[PathBuf], home: Option<&Path>) -> Result<PathBuf, String> {
+    if home.is_none() {
+        return Err("not sent: this machine's home folder is unknown".into());
+    }
+    let given = files::expand_tilde(path, home);
+    if !given.is_absolute() {
+        return Err(format!("not sent: {path} is not an absolute path"));
+    }
+    if !is_bundle(&given) {
+        return Err(format!("not sent: {path} is not an .app bundle"));
+    }
+    if files::sensitive(&given) || hidden_private(&given, home) {
+        return Err(format!(
+            "not sent: {path} is in a credentials or settings folder"
+        ));
+    }
+    let not_in_places = || {
+        format!("not sent: {path} is not in this session's repo or worktree; build or copy it there first")
+    };
+    let Ok(real) = given.canonicalize() else {
+        let plain = given
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+        return Err(if plain && files::covered(places, &given, home) {
+            format!("no such file: {path}")
+        } else {
+            not_in_places()
+        });
+    };
+    if !is_bundle(&real) || files::sensitive(&real) || hidden_private(&real, home) {
+        return Err(format!(
+            "not sent: {path} is not an .app bundle outside credentials and settings folders"
+        ));
+    }
+    if !files::covered(places, &real, home) {
+        return Err(not_in_places());
+    }
+    if !real.is_dir() {
+        return Err(format!("not sent: {path} is not an app bundle (a folder)"));
+    }
+    if !std::fs::symlink_metadata(real.join("Info.plist")).is_ok_and(|m| m.is_file()) {
+        return Err(format!(
+            "not sent: {path} has no Info.plist; build the app for the simulator (-sdk iphonesimulator) and give its .app"
+        ));
+    }
+    super::ios::check_tree(&real).map_err(|e| format!("not sent: {e}"))?;
+    Ok(real)
+}
+
+/// Whether `p`'s name ends in `.app` (any case).
+fn is_bundle(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("app"))
 }
 
 /// The refusal of an app of `len` bytes, over [`APP_FILE_MAX`].
@@ -772,6 +835,88 @@ mod tests {
         let places = files::resolved(&[s.home.join("git/app")]);
         let p = write(&s.home.join("git/app/ok.apk"), "x");
         assert!(sent_app(&p, &places, None)
+            .unwrap_err()
+            .starts_with("not sent:"));
+    }
+
+    // sent_bundle.
+
+    fn send_bundle(s: &Setup, path: &str) -> Result<PathBuf, String> {
+        let places = files::resolved(&[s.home.join("git/app")]);
+        sent_bundle(path, &places, Some(&s.home))
+    }
+
+    /// An app bundle at `rel` in home (its Info.plist and a link inside it).
+    fn bundle(s: &Setup, rel: &str) -> PathBuf {
+        let p = s.home.join(rel);
+        write(&p.join("Info.plist"), "plist");
+        write(&p.join("Frameworks/lib"), "lib");
+        std::os::unix::fs::symlink("Frameworks/lib", p.join("lib")).unwrap();
+        p
+    }
+
+    #[test]
+    fn an_app_bundle_in_a_session_place_is_sent() {
+        let s = setup();
+        let app = bundle(
+            &s,
+            "git/app/Build/Products/Debug-iphonesimulator/My App.app",
+        );
+        let p = app.to_string_lossy().into_owned();
+        assert_eq!(send_bundle(&s, &p).unwrap(), app);
+        assert_eq!(send_bundle(&s, &format!("{p}/")).unwrap(), app);
+        assert!(send_bundle(
+            &s,
+            "~/git/app/Build/Products/Debug-iphonesimulator/My App.app"
+        )
+        .is_ok());
+        // A link in the place to a bundle in the place is fine too.
+        let link = s.home.join("git/app/Latest.app");
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+        assert_eq!(send_bundle(&s, &link.to_string_lossy()).unwrap(), app);
+    }
+
+    #[test]
+    fn only_an_app_bundle_in_a_session_place_is_sent() {
+        let s = setup();
+        let refused = |p: &str, start: &str, has: &str| {
+            let e = send_bundle(&s, p).unwrap_err();
+            assert!(e.starts_with(start) && e.contains(has), "{p}: {e}");
+        };
+        let outside = bundle(&s, "Downloads/My.app");
+        refused(&outside.to_string_lossy(), "not sent:", "repo or worktree");
+        // A link in the place to a bundle outside it.
+        let link = s.home.join("git/app/Out.app");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        refused(&link.to_string_lossy(), "not sent:", "repo or worktree");
+        // Claude Code and credentials folders.
+        let claude = bundle(&s, "git/app/.claude/My.app");
+        refused(&claude.to_string_lossy(), "not sent:", "");
+        let ssh = bundle(&s, "git/app/.ssh/My.app");
+        refused(&ssh.to_string_lossy(), "not sent:", "");
+        // No Info.plist: not an app bundle.
+        let empty = s.home.join("git/app/Empty.app");
+        std::fs::create_dir_all(&empty).unwrap();
+        refused(&empty.to_string_lossy(), "not sent:", "Info.plist");
+        // A file named like a bundle.
+        let file = write(&s.home.join("git/app/File.app"), "x");
+        refused(&file, "not sent:", "not an app bundle");
+        // A link inside the bundle out of it (to a file of home's, or the repo's).
+        let leaky = bundle(&s, "git/app/Leaky.app");
+        let secret = write(&s.home.join("git/app/notes.txt"), "s");
+        std::os::unix::fs::symlink(&secret, leaky.join("Frameworks/notes")).unwrap();
+        refused(&leaky.to_string_lossy(), "not sent:", "link out of it");
+        // Missing: said so only plainly inside the place.
+        refused(
+            &s.home.join("git/app/Gone.app").to_string_lossy(),
+            "no such file:",
+            "",
+        );
+        // Not absolute, and no home.
+        refused("git/app/My.app", "not sent:", "absolute");
+        let places = files::resolved(&[s.home.join("git/app")]);
+        let ok = bundle(&s, "git/app/Ok.app");
+        assert!(sent_bundle(&ok.to_string_lossy(), &places, None)
             .unwrap_err()
             .starts_with("not sent:"));
     }

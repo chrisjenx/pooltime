@@ -1,5 +1,6 @@
 //! `fleet_show_app` on its target: install an `.apk` another machine sent into this machine's
-//! Android emulator and launch it, starting the emulator when none runs.
+//! Android emulator and launch it, starting the emulator when none runs. (The iOS Simulator's
+//! side is [`super::ios`], which shares this module's tool runner and one-at-a-time turn.)
 //!
 //! Every tool of the Android SDK is run with an argv, never through a shell here, each with a
 //! time limit (its process group is killed past it). `adb shell` does hand its words to the
@@ -392,20 +393,20 @@ fn wait_for_boot(sdk: &Sdk, child: &mut Child, name: &str, t: &Timing) -> Result
 }
 
 /// A finished tool run.
-struct Ran {
-    ok: bool,
-    out: String,
-    err: String,
+pub(super) struct Ran {
+    pub(super) ok: bool,
+    pub(super) out: String,
+    pub(super) err: String,
 }
 
 impl Ran {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         format!("{}\n{}", self.out, self.err)
     }
 }
 
 /// The last few non-empty lines of a tool's output, short, for an error.
-fn last_words(text: &str) -> String {
+pub(super) fn last_words(text: &str) -> String {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -427,7 +428,11 @@ fn tool_name(prog: &Path) -> String {
 
 /// Run `prog` with `args` (an argv: no shell), stdin closed, for at most `limit`: its process
 /// group is killed past that. The output is cut at [`OUTPUT_MAX`].
-fn run<S: AsRef<OsStr>>(prog: &Path, args: &[S], limit: Duration) -> Result<Ran, String> {
+pub(super) fn run<S: AsRef<OsStr>>(
+    prog: &Path,
+    args: &[S],
+    limit: Duration,
+) -> Result<Ran, String> {
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -496,7 +501,7 @@ fn run<S: AsRef<OsStr>>(prog: &Path, args: &[S], limit: Duration) -> Result<Ran,
 }
 
 /// [`run`] with no output kept (nothing of ours is left open to what it starts).
-fn run_quiet(prog: &Path, args: &[&str], limit: Duration) -> Result<bool, String> {
+pub(super) fn run_quiet(prog: &Path, args: &[&str], limit: Duration) -> Result<bool, String> {
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args)
         .stdin(Stdio::null())

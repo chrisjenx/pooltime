@@ -83,6 +83,13 @@ pub mod capability {
     /// Installs and launches an app another machine sent in its Android emulator
     /// ([`super::Command::ShowApp`]); listed unless the owner set `[actions] show_apps = false`.
     pub const ACTIONS_SHOW_APP: &str = "actions.show_app";
+    /// Uploads an iOS simulator app (a `.app` bundle, zipped) from its session places for another
+    /// machine to show ([`super::Command::ActionSend`] of a `.app`).
+    pub const ACTIONS_SEND_IOS: &str = "actions.send_ios";
+    /// Installs and launches an iOS simulator app another machine sent in its iOS Simulator
+    /// ([`super::Command::ShowApp`] with [`super::AppPlatform::Ios`]); listed on macOS unless the
+    /// owner set `[actions] show_apps = false`.
+    pub const ACTIONS_SHOW_APP_IOS: &str = "actions.show_app_ios";
     /// Changes a session's model and effort ([`super::Command::SetModel`]), reports
     /// [`super::SessionInfo::model_info`] and takes a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
@@ -1832,19 +1839,25 @@ pub enum Command {
         sha256: String,
         to: String,
     },
-    /// Requester of a show-app: upload the app at `path` (an `.apk` in one of the machine's
-    /// session places) to `/fleet/v1/actions/{action_id}/upload`; answer its `action_file`.
+    /// Requester of a show-app: upload the app at `path` (an `.apk`, or an iOS simulator `.app`
+    /// zipped, in one of the machine's session places) to `/fleet/v1/actions/{action_id}/upload`;
+    /// answer its `action_file`.
     ActionSend {
         action_id: String,
         path: String,
     },
     /// Target of a show-app: fetch the upload `upload_id` (checking `size` and `sha256`), install
-    /// it in an Android emulator (starting one when none runs) and launch it; answer `show_app`.
+    /// it in an Android emulator (starting one when none runs) or, for `platform` iOS (a zipped
+    /// `.app`), in the iOS Simulator (booting one when none is booted) and launch it; answer
+    /// `show_app`.
     ShowApp {
         action_id: String,
         upload_id: String,
         size: u64,
         sha256: String,
+        /// Left out for Android, as older servers send it.
+        #[serde(default, skip_serializing_if = "AppPlatform::is_android")]
+        platform: AppPlatform,
     },
     /// Source: start moving the session to machine `to`: wind it down, stop it, pack it and
     /// upload the pack. `force` moves it even when it is busy or the target's Claude Code is
@@ -1955,8 +1968,14 @@ impl Command {
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
             Command::ActionFetch { .. } => Some(capability::ACTIONS_FETCH),
             Command::ActionReceive { .. } => Some(capability::ACTIONS_RECEIVE),
-            Command::ActionSend { .. } => Some(capability::ACTIONS_SEND),
-            Command::ShowApp { .. } => Some(capability::ACTIONS_SHOW_APP),
+            Command::ActionSend { path, .. } => Some(match AppPlatform::of(path) {
+                AppPlatform::Android => capability::ACTIONS_SEND,
+                AppPlatform::Ios => capability::ACTIONS_SEND_IOS,
+            }),
+            Command::ShowApp { platform, .. } => Some(match platform {
+                AppPlatform::Android => capability::ACTIONS_SHOW_APP,
+                AppPlatform::Ios => capability::ACTIONS_SHOW_APP_IOS,
+            }),
             Command::MoveStart { .. }
             | Command::MoveUnpack { .. }
             | Command::MoveGo { .. }
@@ -2054,15 +2073,47 @@ pub struct CommandResult {
     pub model_change: Option<String>,
 }
 
+/// Which kind of app a show-app installs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppPlatform {
+    /// An `.apk`, into an Android emulator.
+    #[default]
+    Android,
+    /// A `.app` bundle built for the iOS Simulator, into the iOS Simulator.
+    Ios,
+}
+
+impl AppPlatform {
+    /// The platform of the artifact at `path`: iOS for a `.app` (any case, a trailing `/` allowed),
+    /// else Android.
+    pub fn of(path: &str) -> AppPlatform {
+        let name = path.trim_end_matches('/');
+        let ios = name.len() > ".app".len()
+            && name.is_char_boundary(name.len() - 4)
+            && name[name.len() - 4..].eq_ignore_ascii_case(".app")
+            && !name[..name.len() - 4].ends_with('/');
+        if ios {
+            AppPlatform::Ios
+        } else {
+            AppPlatform::Android
+        }
+    }
+
+    pub fn is_android(&self) -> bool {
+        *self == AppPlatform::Android
+    }
+}
+
 /// What a show-app did on its target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShowAppOutcome {
-    /// The app's package name.
+    /// The app's package name (an iOS app's bundle id).
     pub package: String,
-    /// The emulator's adb serial (`emulator-5554`).
+    /// The emulator's adb serial (`emulator-5554`), or the iOS Simulator device's name.
     pub device: String,
-    /// Whether no emulator was running, so it started one.
+    /// Whether no emulator was running (no simulator was booted), so it started one.
     pub started_emulator: bool,
 }
 
@@ -3257,6 +3308,7 @@ mod tests {
             upload_id: "u1".into(),
             size: 42,
             sha256: "ab".repeat(32),
+            platform: AppPlatform::Android,
         };
         let v = serde_json::to_value(&show).unwrap();
         assert_eq!(v["kind"], "show_app");
@@ -3281,6 +3333,49 @@ mod tests {
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["show_app"]["package"], "com.example.app");
         assert_eq!(serde_json::from_value::<CommandResult>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn an_ios_show_app_says_so_and_an_android_one_is_as_before() {
+        // Android leaves the platform out, so older servers' and agents' commands are the same.
+        let v = serde_json::to_value(Command::ShowApp {
+            action_id: "a1".into(),
+            upload_id: "u1".into(),
+            size: 1,
+            sha256: "ab".repeat(32),
+            platform: AppPlatform::Android,
+        })
+        .unwrap();
+        assert!(v.get("platform").is_none(), "{v}");
+        let show = Command::ShowApp {
+            action_id: "a1".into(),
+            upload_id: "u1".into(),
+            size: 1,
+            sha256: "ab".repeat(32),
+            platform: AppPlatform::Ios,
+        };
+        let v = serde_json::to_value(&show).unwrap();
+        assert_eq!(v["platform"], "ios");
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), show);
+        // An agent without the iOS capabilities is never sent an iOS command.
+        assert_eq!(show.capability(), Some(capability::ACTIONS_SHOW_APP_IOS));
+        let send = Command::ActionSend {
+            action_id: "a1".into(),
+            path: "/Users/me/git/app/build/My.app".into(),
+        };
+        assert_eq!(send.capability(), Some(capability::ACTIONS_SEND_IOS));
+        // Which artifact is which.
+        for ios in [
+            "/Users/me/git/app/Build/Products/Debug-iphonesimulator/My App.app",
+            "/Users/me/git/app/build/My.APP/",
+        ] {
+            assert_eq!(AppPlatform::of(ios), AppPlatform::Ios, "{ios}");
+        }
+        for android in ["/Users/me/git/app/app-debug.apk", "/x/app", "/x/.app.apk"] {
+            assert_eq!(AppPlatform::of(android), AppPlatform::Android, "{android}");
+        }
+        assert_eq!(capability::ACTIONS_SEND_IOS, "actions.send_ios");
+        assert_eq!(capability::ACTIONS_SHOW_APP_IOS, "actions.show_app_ios");
     }
 
     #[test]

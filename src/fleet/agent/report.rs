@@ -113,8 +113,13 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     }
     caps.push(capability::ACTIONS_RECEIVE.into());
     caps.push(capability::ACTIONS_SEND.into());
+    caps.push(capability::ACTIONS_SEND_IOS.into());
     if cfg.actions.show_apps {
         caps.push(capability::ACTIONS_SHOW_APP.into());
+        // Only a Mac runs the iOS Simulator.
+        if cfg!(target_os = "macos") {
+            caps.push(capability::ACTIONS_SHOW_APP_IOS.into());
+        }
     }
     let move_gate = crate::fleet::claude::rewind::Gate {
         enabled: true,
@@ -408,10 +413,12 @@ mod tests {
             "actions.fetch",
             "actions.receive",
             "actions.send",
+            "actions.send_ios",
         ];
-        // `[actions] show_apps` is on by default on macOS only.
+        // `[actions] show_apps` is on by default on macOS only; the iOS Simulator is macOS's.
         if cfg!(target_os = "macos") {
             want.push("actions.show_app");
+            want.push("actions.show_app_ios");
         }
         assert_eq!(r.capabilities, want);
         assert_eq!(r.protocol, PROTOCOL_VERSION);
@@ -435,13 +442,19 @@ mod tests {
         assert!(on.iter().any(|x| x == "actions.fetch"), "{on:?}");
         assert!(on.iter().any(|x| x == "actions.receive"), "{on:?}");
         assert!(on.iter().any(|x| x == "actions.send"), "{on:?}");
+        assert!(on.iter().any(|x| x == "actions.send_ios"), "{on:?}");
         c.actions.show_apps = true;
         assert!(caps(&c).iter().any(|x| x == "actions.show_app"));
+        assert_eq!(
+            caps(&c).iter().any(|x| x == "actions.show_app_ios"),
+            cfg!(target_os = "macos")
+        );
         c.actions.fetch = false;
         c.actions.show_apps = false;
         let off = caps(&c);
         assert!(!off.iter().any(|x| x == "actions.fetch"), "{off:?}");
         assert!(!off.iter().any(|x| x == "actions.show_app"), "{off:?}");
+        assert!(!off.iter().any(|x| x == "actions.show_app_ios"), "{off:?}");
         assert!(off.iter().any(|x| x == "actions.receive"), "{off:?}");
         assert!(off.iter().any(|x| x == "actions.send"), "{off:?}");
     }

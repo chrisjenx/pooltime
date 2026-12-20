@@ -21,8 +21,8 @@ use super::report::{self, Identity, Sent};
 use crate::fleet::attach::host::MAX_ATTACHES;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, ACTION_FILE_MAX,
-    APP_FILE_MAX, PROTOCOL_VERSION, VERSION_HEADER,
+    AppPlatform, Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER,
+    ACTION_FILE_MAX, APP_FILE_MAX, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -2350,27 +2350,35 @@ async fn run_command(
         Command::ActionSend { action_id, path } => {
             let places = session_places(cfg, profiles).await;
             let home = crate::config::home_dir();
-            action_send(link, action_id, path, &places, home.as_deref()).await
+            let ios = super::ios::Tools::system();
+            action_send(link, action_id, path, &places, home.as_deref(), &ios).await
         }
         Command::ShowApp {
             action_id,
             upload_id,
             size,
             sha256,
+            platform,
         } => {
-            let sdk = super::android::sdk_dir(
-                std::env::var_os("ANDROID_HOME").as_deref(),
-                std::env::var_os("ANDROID_SDK_ROOT").as_deref(),
-                crate::config::home_dir().as_deref(),
-            );
             let show = ShowRequest {
                 action_id: action_id.clone(),
                 upload_id: upload_id.clone(),
                 size: *size,
                 sha256: sha256.clone(),
+                platform: *platform,
             };
             let timing = super::android::Timing::default();
-            show_app(cfg, link, sdk, &show, &timing).await
+            if show.platform == AppPlatform::Ios {
+                let tools = super::ios::Tools::system();
+                show_ios_app(cfg, link, &tools, &show, &timing).await
+            } else {
+                let sdk = super::android::sdk_dir(
+                    std::env::var_os("ANDROID_HOME").as_deref(),
+                    std::env::var_os("ANDROID_SDK_ROOT").as_deref(),
+                    crate::config::home_dir().as_deref(),
+                );
+                show_app(cfg, link, sdk, &show, &timing).await
+            }
         }
         command @ (Command::MoveStart { .. }
         | Command::MoveUnpack { .. }
@@ -2657,33 +2665,60 @@ fn upload_name(path: &str, real: &Path, fallback: &str) -> String {
 }
 
 /// Send the app at `path` for show-app `action_id` (a session here showing it in another
-/// machine's emulator): check it with [`super::actions::sent_app`] against `places`, open what
-/// that resolved without following a link, upload it to `/fleet/v1/actions/{action_id}/upload`,
-/// and answer the upload. A refusal (`not sent:`, `too big:`, `no such file:`) is the answer's
-/// error, and nothing is uploaded.
+/// machine's emulator or iOS Simulator): check it with [`super::actions::sent_app`] (an `.apk`)
+/// or [`super::actions::sent_bundle`] and [`super::ios::simulator_build`] (a `.app`, then zipped
+/// with `ios`'s `ditto` into a temporary folder deleted whatever happens) against `places`, open
+/// what that resolved without following a link, upload it to
+/// `/fleet/v1/actions/{action_id}/upload`, and answer the upload. A refusal (`not sent:`,
+/// `too big:`, `no such file:`) is the answer's error, and nothing is uploaded.
 async fn action_send(
     link: &Link,
     action_id: &str,
     path: &str,
     places: &[PathBuf],
     home: Option<&Path>,
+    ios: &super::ios::Tools,
 ) -> anyhow::Result<CommandResult> {
     if !super::moves::record::valid_id(action_id) {
         bail!("not an action id");
     }
-    let (path, places, home) = (
+    let (path, places, home, ios) = (
         path.to_owned(),
         places.to_vec(),
         home.map(Path::to_path_buf),
+        ios.clone(),
     );
-    let sent = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, String), String> {
-        let real = super::actions::sent_app(&path, &places, home.as_deref())?;
+    type Sent = (
+        std::fs::File,
+        String,
+        &'static str,
+        Option<tempfile::TempDir>,
+    );
+    let sent = tokio::task::spawn_blocking(move || -> Result<Sent, String> {
         let too_big = |len: u64| super::actions::too_big_app(&path, len);
+        if AppPlatform::of(&path) == AppPlatform::Ios {
+            let real = super::actions::sent_bundle(&path, &places, home.as_deref())?;
+            let t = super::android::Timing::default();
+            super::ios::simulator_build(&ios, &real, &path, &t)?;
+            let bundle = upload_name(&path, &real, "App.app");
+            let tmp = tempfile::Builder::new()
+                .prefix("pooltime-send-app-")
+                .tempdir()
+                .map_err(|e| format!("can't make a folder to zip the app in: {e}"))?;
+            let name = format!("{bundle}.zip");
+            let zip = tmp.path().join(&name);
+            super::ios::zip_bundle(&ios, &real, &zip, &t)?;
+            let file = open_checked(&zip, &path, "not sent", APP_FILE_MAX, too_big)?;
+            return Ok((file, name, "application/zip", Some(tmp)));
+        }
+        let real = super::actions::sent_app(&path, &places, home.as_deref())?;
         let file = open_checked(&real, &path, "not sent", APP_FILE_MAX, too_big)?;
-        Ok((file, upload_name(&path, &real, "app.apk")))
+        let name = upload_name(&path, &real, "app.apk");
+        Ok((file, name, "application/vnd.android.package-archive", None))
     })
     .await?;
-    let (file, name) = match sent {
+    // `_zipped` (an iOS app's zip) is deleted when this returns, uploaded or not.
+    let (file, name, mime, _zipped) = match sent {
         Ok(v) => v,
         Err(refused) => return Ok(CommandResult::err(refused)),
     };
@@ -2694,7 +2729,7 @@ async fn action_send(
         &start,
         finish,
         &name,
-        "application/vnd.android.package-archive",
+        mime,
         file,
         &mut |_, _| {},
     )
@@ -2718,6 +2753,7 @@ struct ShowRequest {
     upload_id: String,
     size: u64,
     sha256: String,
+    platform: AppPlatform,
 }
 
 /// The folder in the agent's state folder an app being shown is fetched into.
@@ -2734,26 +2770,11 @@ async fn show_app(
     r: &ShowRequest,
     timing: &super::android::Timing,
 ) -> anyhow::Result<CommandResult> {
-    if !cfg.actions.show_apps {
-        return Ok(CommandResult::err(
-            "not allowed: this machine doesn't show apps ([actions] show_apps = false)",
-        ));
-    }
-    if !super::moves::record::valid_id(&r.action_id)
-        || !super::moves::record::valid_id(&r.upload_id)
-    {
-        bail!("not an action or upload id");
-    }
-    if r.size > APP_FILE_MAX {
-        return Ok(CommandResult::err(format!(
-            "too big: the app is over {} MiB",
-            APP_FILE_MAX >> 20
-        )));
+    if let Some(refused) = show_refusal(cfg, r)? {
+        return Ok(refused);
     }
     let Some(turn) = super::android::Showing::take() else {
-        return Ok(CommandResult::err(
-            "busy: this machine is installing another app; try again in a minute",
-        ));
+        return Ok(show_busy());
     };
     let Some(dir) = sdk else {
         return Ok(CommandResult::err(
@@ -2768,7 +2789,7 @@ async fn show_app(
     let (f, size) = (folder.clone(), r.size);
     let mut incoming = tokio::task::spawn_blocking(move || {
         // Whatever an earlier show left (a crash): one runs at a time, so none is in use.
-        clear_plain_files(&f.join(SHOW_APP_DIR));
+        clear_show_dir(&f.join(SHOW_APP_DIR));
         super::uploads::Incoming::begin_in(&f, SHOW_APP_DIR, size, SystemTime::now())
     })
     .await??;
@@ -2801,15 +2822,115 @@ async fn show_app(
     })
 }
 
-/// Delete the plain files directly in `dir` (never following a link, `dir` included; folders
-/// are left).
-fn clear_plain_files(dir: &Path) {
+/// The refusal of a show-app, or `None` when it may go ahead: shows are on here, the ids are
+/// plain and the app isn't over [`APP_FILE_MAX`].
+fn show_refusal(cfg: &AgentConfig, r: &ShowRequest) -> anyhow::Result<Option<CommandResult>> {
+    if !cfg.actions.show_apps {
+        return Ok(Some(CommandResult::err(
+            "not allowed: this machine doesn't show apps ([actions] show_apps = false)",
+        )));
+    }
+    if !super::moves::record::valid_id(&r.action_id)
+        || !super::moves::record::valid_id(&r.upload_id)
+    {
+        bail!("not an action or upload id");
+    }
+    if r.size > APP_FILE_MAX {
+        return Ok(Some(CommandResult::err(format!(
+            "too big: the app is over {} MiB",
+            APP_FILE_MAX >> 20
+        ))));
+    }
+    Ok(None)
+}
+
+/// The refusal of a show-app while another runs.
+fn show_busy() -> CommandResult {
+    CommandResult::err("busy: this machine is installing another app; try again in a minute")
+}
+
+/// Fetch iOS app `r` (a zipped `.app`) into the agent's state folder as `<action id>.zip`,
+/// checking its hash, unpack it as `<action id>/App.app` ([`super::ios::unpack`], never the
+/// sender's names), install it into the iOS Simulator with `tools` (booting one when none is) and
+/// launch it ([`super::ios::show`]); answer what it did. One show at a time (shared with
+/// Android); Xcode is checked before anything is fetched; the zip and the unpacked app are deleted
+/// whatever happens. A refusal is the answer's error.
+async fn show_ios_app(
+    cfg: &AgentConfig,
+    link: &Link,
+    tools: &super::ios::Tools,
+    r: &ShowRequest,
+    timing: &super::android::Timing,
+) -> anyhow::Result<CommandResult> {
+    if let Some(refused) = show_refusal(cfg, r)? {
+        return Ok(refused);
+    }
+    let Some(turn) = super::android::Showing::take() else {
+        return Ok(show_busy());
+    };
+    let (tools, t) = (tools.clone(), *timing);
+    let probe = tools.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || super::ios::xcode_ready(&probe, &t)).await?
+    {
+        return Ok(CommandResult::err(e));
+    }
+    let folder = state_dir(cfg);
+    let (f, size) = (folder.clone(), r.size);
+    let mut incoming = tokio::task::spawn_blocking(move || {
+        clear_show_dir(&f.join(SHOW_APP_DIR));
+        super::uploads::Incoming::begin_in(&f, SHOW_APP_DIR, size, SystemTime::now())
+    })
+    .await??;
+    super::moves::transfer::fetch_content(
+        link,
+        &r.upload_id,
+        r.size,
+        &mut incoming,
+        &mut |_, _| {},
+    )
+    .await?;
+    let (name, sha) = (format!("{}.zip", r.action_id), r.sha256.clone());
+    let rel = tokio::task::spawn_blocking(move || incoming.finish(&name, &sha)).await??;
+    let zip = folder.join(rel);
+    let dest = folder.join(SHOW_APP_DIR).join(&r.action_id);
+    let device = cfg.actions.ios_device.clone();
+    let shown = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        let shown = super::ios::unpack(&tools, &zip, &dest, &t)
+            .and_then(|app| super::ios::show(&tools, &app, device.trim(), &t));
+        let _ = std::fs::remove_file(&zip);
+        if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
+            // Never follows a link inside.
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+        shown
+    })
+    .await?;
+    Ok(match shown {
+        Ok(outcome) => CommandResult {
+            ok: true,
+            show_app: Some(outcome),
+            ..Default::default()
+        },
+        Err(e) => CommandResult::err(e),
+    })
+}
+
+/// Delete everything directly in `dir`: files and links (never followed, `dir` included), and
+/// folders with what is in them (an unpacked iOS app; `remove_dir_all` never follows a link).
+fn clear_show_dir(dir: &Path) {
     if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return;
     }
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()) {
-            let _ = std::fs::remove_file(e.path());
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(e.path());
+            }
+            Err(_) => {}
         }
     }
 }
@@ -4009,13 +4130,13 @@ esac
 
         /// A fleet server holding one upload (`u1`) in memory, and every request it got.
         #[derive(Default)]
-        struct Fake {
-            req: Option<UploadRequest>,
+        pub(super) struct Fake {
+            pub(super) req: Option<UploadRequest>,
             chunks: std::collections::BTreeMap<u32, Vec<u8>>,
-            content: Vec<u8>,
-            hits: Vec<String>,
+            pub(super) content: Vec<u8>,
+            pub(super) hits: Vec<String>,
         }
-        type Shared = Arc<Mutex<Fake>>;
+        pub(super) type Shared = Arc<Mutex<Fake>>;
 
         const CHUNK: u64 = 4;
 
@@ -4041,7 +4162,7 @@ esac
             }
         }
 
-        async fn serve(fake: Shared) -> Link {
+        pub(super) async fn serve(fake: Shared) -> Link {
             let app = axum::Router::new()
                 .route(
                     "/fleet/v1/actions/{a}/upload",
@@ -4117,14 +4238,14 @@ esac
             Link::plain(&format!("http://127.0.0.1:{port}"), "t")
         }
 
-        struct Home {
+        pub(super) struct Home {
             _dir: tempfile::TempDir,
-            home: PathBuf,
-            cfg: AgentConfig,
+            pub(super) home: PathBuf,
+            pub(super) cfg: AgentConfig,
         }
 
         /// A home with `git/` as a repo root and `git/app` a repo folder.
-        fn home() -> Home {
+        pub(super) fn home() -> Home {
             let dir = tempfile::tempdir().unwrap();
             let home = dir.path().canonicalize().unwrap();
             std::fs::create_dir_all(home.join("git/app")).unwrap();
@@ -4137,7 +4258,7 @@ esac
             }
         }
 
-        fn sha(b: &[u8]) -> String {
+        pub(super) fn sha(b: &[u8]) -> String {
             hex::encode(Sha256::digest(b))
         }
 
@@ -4276,9 +4397,16 @@ esac
             std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
             std::fs::write(&outside, "x").unwrap();
             for p in [&notes, &outside] {
-                let r = action_send(&link, "a1", &p.to_string_lossy(), &places, Some(&h.home))
-                    .await
-                    .unwrap();
+                let r = action_send(
+                    &link,
+                    "a1",
+                    &p.to_string_lossy(),
+                    &places,
+                    Some(&h.home),
+                    &crate::fleet::agent::ios::Tools::system(),
+                )
+                .await
+                .unwrap();
                 let e = r.error.unwrap_or_default();
                 assert!(e.starts_with("not sent:"), "{e}");
             }
@@ -4287,9 +4415,16 @@ esac
             let apk = app.join("build/app-debug.apk");
             std::fs::create_dir_all(apk.parent().unwrap()).unwrap();
             std::fs::write(&apk, data).unwrap();
-            let r = action_send(&link, "a1", &apk.to_string_lossy(), &places, Some(&h.home))
-                .await
-                .unwrap();
+            let r = action_send(
+                &link,
+                "a1",
+                &apk.to_string_lossy(),
+                &places,
+                Some(&h.home),
+                &crate::fleet::agent::ios::Tools::system(),
+            )
+            .await
+            .unwrap();
             assert!(r.ok, "{:?}", r.error);
             let got = r.action_file.unwrap();
             assert_eq!(got.name, "app-debug.apk");
@@ -4299,8 +4434,91 @@ esac
             assert_eq!(f.hits.last().map(String::as_str), Some("finish a1 u1"));
         }
 
+        #[tokio::test]
+        async fn an_action_send_zips_and_uploads_an_ios_app_bundle_then_deletes_the_zip() {
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let h = home();
+            let places = vec![h.home.join("git/app")];
+            let x = crate::fleet::agent::ios::fake::FakeXcode::new();
+            let data = b"PK zipped bundle".to_vec();
+            x.set_bytes("zip", &data);
+            let app = h
+                .home
+                .join("git/app/Build/Products/Debug-iphonesimulator/My App.app");
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::write(app.join("Info.plist"), "plist").unwrap();
+            let p = app.to_string_lossy().into_owned();
+            let r = action_send(&link, "a1", &p, &places, Some(&h.home), &x.tools())
+                .await
+                .unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            let got = r.action_file.unwrap();
+            assert_eq!(got.name, "My App.app.zip");
+            assert_eq!(got.sha256, sha(&data));
+            {
+                let f = fake.lock().unwrap();
+                assert_eq!(f.content, data);
+                assert_eq!(f.req.as_ref().unwrap().mime, "application/zip");
+            }
+            // The zip it made is gone.
+            let zipped = x
+                .log()
+                .into_iter()
+                .find_map(|l| {
+                    l.strip_prefix(&format!("ditto -c -k --norsrc --keepParent {p} "))
+                        .map(str::to_owned)
+                })
+                .expect("zipped");
+            assert!(zipped.ends_with("My App.app.zip"), "{zipped}");
+            assert!(!Path::new(&zipped).exists(), "{zipped}");
+            // A device build, or a zip over the limit: refused, nothing uploaded, zip gone.
+            let before = fake.lock().unwrap().hits.len();
+            x.set("plist-CFBundleSupportedPlatforms", "[\"iPhoneOS\"]");
+            let r = action_send(&link, "a2", &p, &places, Some(&h.home), &x.tools())
+                .await
+                .unwrap();
+            let e = r.error.unwrap_or_default();
+            assert!(e.contains("built for a device"), "{e}");
+            x.set("plist-CFBundleSupportedPlatforms", "[\"iPhoneSimulator\"]");
+            x.set("zip-size", &(APP_FILE_MAX + 1).to_string());
+            let r = action_send(&link, "a3", &p, &places, Some(&h.home), &x.tools())
+                .await
+                .unwrap();
+            let e = r.error.unwrap_or_default();
+            assert!(e.starts_with("too big:") && e.contains("501 MiB"), "{e}");
+            let last = x
+                .log()
+                .into_iter()
+                .rev()
+                .find_map(|l| {
+                    l.strip_prefix(&format!("ditto -c -k --norsrc --keepParent {p} "))
+                        .map(str::to_owned)
+                })
+                .unwrap();
+            assert!(!Path::new(&last).exists(), "{last}");
+            // Outside the session's places: refused before anything runs.
+            let other = h.home.join("Downloads/Other.app");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("Info.plist"), "p").unwrap();
+            let logged = x.log().len();
+            let r = action_send(
+                &link,
+                "a4",
+                &other.to_string_lossy(),
+                &places,
+                Some(&h.home),
+                &x.tools(),
+            )
+            .await
+            .unwrap();
+            assert!(r.error.unwrap_or_default().starts_with("not sent:"));
+            assert_eq!(x.log().len(), logged);
+            assert_eq!(fake.lock().unwrap().hits.len(), before);
+        }
+
         /// `h`'s config with its state folder in its home.
-        fn with_state(h: &mut Home) -> PathBuf {
+        pub(super) fn with_state(h: &mut Home) -> PathBuf {
             let state = h.home.join("state");
             std::fs::create_dir_all(&state).unwrap();
             h.cfg.cert = state.join("agent.pem");
@@ -4336,6 +4554,7 @@ esac
                 upload_id: "u1".into(),
                 size: data.len() as u64,
                 sha256: sha(&data),
+                platform: AppPlatform::Android,
             };
             let r = show_app(&h.cfg, &link, Some(sdk.root()), &req, &quick())
                 .await
@@ -4378,6 +4597,7 @@ esac
                 upload_id: "u1".into(),
                 size: 3,
                 sha256: "ab".repeat(32),
+                platform: AppPlatform::Android,
             };
             let sdk = crate::fleet::agent::android::fake::FakeSdk::new();
             let t = quick();
@@ -4402,6 +4622,169 @@ esac
             refused(r.await.unwrap(), "busy:");
             drop(held);
             // Nothing was fetched.
+            assert!(fake.lock().unwrap().hits.is_empty());
+        }
+    }
+
+    mod show_ios {
+        use super::super::*;
+        use super::actions::{home, serve, sha, with_state, Shared};
+        use crate::fleet::agent::ios::fake::{zip, Entry, FakeXcode, LIST};
+
+        fn quick() -> crate::fleet::agent::android::Timing {
+            crate::fleet::agent::android::Timing {
+                boot: Duration::from_secs(10),
+                poll: Duration::from_millis(50),
+                call: Duration::from_secs(10),
+                install: Duration::from_secs(10),
+            }
+        }
+
+        fn request(data: &[u8]) -> ShowRequest {
+            ShowRequest {
+                action_id: "a1234567890abcdef".into(),
+                upload_id: "u1".into(),
+                size: data.len() as u64,
+                sha256: sha(data),
+                platform: AppPlatform::Ios,
+            }
+        }
+
+        fn booted() -> FakeXcode {
+            let x = FakeXcode::new();
+            x.set(
+                "devices",
+                &LIST.replace(
+                    "\"Shutdown\", \"name\" : \"iPhone 15\"",
+                    "\"Booted\", \"name\" : \"iPhone 15\"",
+                ),
+            );
+            x
+        }
+
+        #[tokio::test]
+        async fn an_ios_show_app_unpacks_installs_launches_and_deletes_the_app() {
+            let _turn = crate::fleet::agent::android::fake::SHOW_TESTS.lock().await;
+            let fake = Shared::default();
+            let data = zip(&[
+                Entry::Dir("My.app/"),
+                Entry::File("My.app/Info.plist", b"p"),
+            ]);
+            fake.lock().unwrap().content = data.clone();
+            let link = serve(fake.clone()).await;
+            let mut h = home();
+            h.cfg.actions.show_apps = true;
+            let state = with_state(&mut h);
+            // Left by an earlier show that crashed: a file, and an unpacked app with a link out
+            // (to a file that must survive the cleanup).
+            let dir = state.join(SHOW_APP_DIR);
+            std::fs::create_dir_all(dir.join("old/App.app")).unwrap();
+            std::fs::write(dir.join("old.zip"), "x").unwrap();
+            let keep = h.home.join("keep.txt");
+            std::fs::write(&keep, "keep").unwrap();
+            std::os::unix::fs::symlink(&keep, dir.join("old/App.app/out")).unwrap();
+            let x = booted();
+            let r = show_ios_app(&h.cfg, &link, &x.tools(), &request(&data), &quick())
+                .await
+                .unwrap();
+            assert!(r.ok, "{:?}", r.error);
+            let out = r.show_app.unwrap();
+            assert_eq!(out.package, "com.example.app");
+            assert_eq!(out.device, "iPhone 15");
+            assert!(!out.started_emulator);
+            // Unpacked under the action's name, never the sender's; then deleted.
+            let app = dir.join("a1234567890abcdef/App.app");
+            let udid = "AAAA0000-0000-0000-0000-000000000001";
+            let log = x.log();
+            assert!(
+                log.contains(&format!("xcrun simctl install {udid} {}", app.display())),
+                "{log:?}"
+            );
+            assert!(
+                log.contains(&format!("xcrun simctl launch {udid} com.example.app")),
+                "{log:?}"
+            );
+            let left: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+            // A wrong hash: nothing is unpacked or installed.
+            let bad = ShowRequest {
+                sha256: "00".repeat(32),
+                ..request(&data)
+            };
+            let before = x.log().len();
+            assert!(show_ios_app(&h.cfg, &link, &x.tools(), &bad, &quick())
+                .await
+                .is_err());
+            assert!(!x.log()[before..]
+                .iter()
+                .any(|l| l.starts_with("ditto") || l.contains("install")));
+        }
+
+        #[tokio::test]
+        async fn an_unsafe_archive_is_never_installed_and_is_deleted() {
+            let _turn = crate::fleet::agent::android::fake::SHOW_TESTS.lock().await;
+            let fake = Shared::default();
+            let data = zip(&[Entry::Dir("My.app/"), Entry::Link("My.app/x", "../../etc")]);
+            fake.lock().unwrap().content = data.clone();
+            let link = serve(fake.clone()).await;
+            let mut h = home();
+            h.cfg.actions.show_apps = true;
+            let state = with_state(&mut h);
+            let x = booted();
+            let r = show_ios_app(&h.cfg, &link, &x.tools(), &request(&data), &quick())
+                .await
+                .unwrap();
+            let e = r.error.unwrap_or_default();
+            assert!(!r.ok && e.contains("link out of the app"), "{e}");
+            assert!(
+                !x.log()
+                    .iter()
+                    .any(|l| l.starts_with("ditto") || l.contains("simctl install")),
+                "{:?}",
+                x.log()
+            );
+            let left: Vec<_> = std::fs::read_dir(state.join(SHOW_APP_DIR))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+
+        #[tokio::test]
+        async fn an_ios_show_app_is_refused_without_xcode_when_off_or_busy_before_fetching() {
+            let _turn = crate::fleet::agent::android::fake::SHOW_TESTS.lock().await;
+            let fake = Shared::default();
+            let link = serve(fake.clone()).await;
+            let mut h = home();
+            with_state(&mut h);
+            let req = request(b"abc");
+            let x = FakeXcode::new();
+            let (tools, t) = (x.tools(), quick());
+            let refused = |r: CommandResult, want: &str| {
+                let e = r.error.unwrap_or_default();
+                assert!(!r.ok && e.contains(want), "{want}: {e}");
+            };
+            h.cfg.actions.show_apps = false;
+            let r = show_ios_app(&h.cfg, &link, &tools, &req, &t);
+            refused(r.await.unwrap(), "show_apps = false");
+            h.cfg.actions.show_apps = true;
+            x.set("noxcode", "");
+            let r = show_ios_app(&h.cfg, &link, &tools, &req, &t);
+            refused(
+                r.await.unwrap(),
+                "needs Xcode and its iOS Simulator runtime",
+            );
+            x.unset("noxcode");
+            let held = crate::fleet::agent::android::Showing::take().unwrap();
+            let r = show_ios_app(&h.cfg, &link, &tools, &req, &t);
+            refused(r.await.unwrap(), "busy:");
+            drop(held);
             assert!(fake.lock().unwrap().hits.is_empty());
         }
     }

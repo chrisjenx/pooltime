@@ -348,10 +348,13 @@ pub struct ActionsConfig {
     /// Folders (`~` allowed) whose files are served besides the repos and repo roots.
     pub fetch_roots: Vec<String>,
     /// Serve `fleet_show_app`: other machines' sessions installing and launching an Android app
-    /// in this machine's emulator (default on on macOS).
+    /// in this machine's emulator, or an iOS app in its iOS Simulator (default on on macOS).
     pub show_apps: bool,
     /// The AVD to start when no emulator runs (default: the first `emulator -list-avds` lists).
     pub android_avd: String,
+    /// The iOS simulator (a device name or UDID) to boot when none is booted (default: the newest
+    /// available iPhone).
+    pub ios_device: String,
 }
 
 impl Default for ActionsConfig {
@@ -361,6 +364,7 @@ impl Default for ActionsConfig {
             fetch_roots: Vec::new(),
             show_apps: cfg!(target_os = "macos"),
             android_avd: String::new(),
+            ios_device: String::new(),
         }
     }
 }
@@ -922,10 +926,11 @@ mod tests {
         assert_eq!(loaded.actions.fetch_roots, vec!["~/Documents".to_owned()]);
         assert_eq!(loaded.actions.show_apps, cfg!(target_os = "macos"));
         assert_eq!(loaded.actions.android_avd, "");
+        assert_eq!(loaded.actions.ios_device, "");
         std::fs::write(
             &path,
             format!(
-                "{text}\n[actions]\nfetch = false\nshow_apps = false\nandroid_avd = \"Pixel_8\"\n"
+                "{text}\n[actions]\nfetch = false\nshow_apps = false\nandroid_avd = \"Pixel_8\"\nios_device = \"iPhone 16\"\n"
             ),
         )
         .unwrap();
@@ -933,6 +938,7 @@ mod tests {
         assert!(!off.actions.fetch && off.actions.fetch_roots.is_empty());
         assert!(!off.actions.show_apps);
         assert_eq!(off.actions.android_avd, "Pixel_8");
+        assert_eq!(off.actions.ios_device, "iPhone 16");
         off.save(dir.path()).unwrap();
         assert_eq!(AgentConfig::load(dir.path()).unwrap().actions, off.actions);
     }

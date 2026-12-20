@@ -88,7 +88,8 @@ the same arguments, or with `approval: <id>`, picks up the result.
    - `artifact` is an `.apk`, or a simulator `.app` bundle zipped by the caller's agent, under the
      caller's session places.
    - The target starts an Android emulator (the first AVD, or `[actions] android_avd`) or boots an
-     iOS simulator (the newest booted one, else `[actions] ios_device`).
+     iOS simulator (a booted iPhone simulator, else `[actions] ios_device`, else the newest
+     available iPhone).
    - It installs (`adb install -r`, `xcrun simctl install`) and launches the app (the launcher
      activity, `simctl launch <bundle id>`).
    - It brings the emulator window forward and answers what it did.
@@ -223,10 +224,18 @@ before the classifier (<https://code.claude.com/docs/en/auto-mode-config>,
   - Anything else under home asks; credentials never pass.
 - **Show-app approvals (owner, 2026-12-19).**
   - An Android emulator is a VM, so Android installs never ask.
-  - An iOS simulator app runs as the owner with the host's files. So the first iOS install from each
-    requesting machine asks once, with "always" offered. After that, installs from that machine
-    never ask.
-  - This replaces "show_apps lets it through without approval" for iOS.
+  - ~~An iOS simulator app runs as the owner with the host's files. So the first iOS install from
+    each requesting machine asks once, with "always" offered. After that, installs from that
+    machine never ask.~~ Superseded on 2026-12-20, below.
+- **iOS needs no approval either (owner, 2026-12-20).** The owner decided iOS installs need no
+  approval prompt or card, the same as Android: the session asking ("show me on the iOS
+  simulator") is the approval. `[actions] show_apps` (on by default on macOS) is the target's only
+  switch. What still holds: only a `.app` built for the simulator, from the caller's session places,
+  links inside it staying inside it, zipped by the caller and unpacked on the target under the
+  agent's own name after its sha256 and every archive entry are checked. Shipped as
+  `actions.send_ios` (caller) and `actions.show_app_ios` (target, macOS), so an older agent on
+  either side is refused with "update pooltime on <machine>" instead of being sent a zip it would
+  treat as an `.apk`.
 - **Grants are per requesting machine,** not per session. The server can't tell sessions apart, so
   an "always" covers every session on that machine. The card says so.
 - **Versions.**

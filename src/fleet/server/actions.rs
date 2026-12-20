@@ -18,7 +18,8 @@ pub const MAX_RUNNING: usize = 4;
 pub enum ActionKind {
     /// Copy a file from the target machine to the requester.
     Fetch,
-    /// Install and launch an app the requester sends in the target's Android emulator.
+    /// Install and launch an app the requester sends in the target's Android emulator or iOS
+    /// Simulator.
     ShowApp,
 }
 
