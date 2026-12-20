@@ -95,6 +95,11 @@ enum Msg {
         id: i64,
         said: Option<Vec<assistant::Said>>,
     },
+    /// The open card's session as its machine reads it (`None`: it couldn't be read).
+    AssistantPeek {
+        id: i64,
+        peek: Option<Box<pooltime_plugin::Peek>>,
+    },
     /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
     AssistantLevelFailed(assistant::Scope),
     /// The server wants the owner's say before sending this answer anyway.
@@ -456,6 +461,21 @@ fn ui_loop(
                     .map(|p| assistant::said_lines(&p));
                 let _ = tx2.send(Msg::AssistantTranscript { id, said });
             });
+            // The session's open question and latest message, from its machine: on its own
+            // too, so the card opens at once and fills in when it lands (not for a reply
+            // already sent, whose card doesn't use it).
+            if req.peek {
+                let (c, tx3) = (client.clone(), tx.clone());
+                let (id, session_id) = (req.id, req.session_id.clone());
+                rt.spawn(async move {
+                    let peek = c
+                        .peek(&session_id, Some(0))
+                        .await
+                        .ok()
+                        .map(|(_, p)| Box::new(p));
+                    let _ = tx3.send(Msg::AssistantPeek { id, peek });
+                });
+            }
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
@@ -1156,6 +1176,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
             Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
+            Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
             Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
             Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {

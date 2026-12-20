@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.37.1](https://github.com/chrisjenx/pooltime/compare/v1.37.0...v1.37.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **view:** the assistant card shows what the session said and asked ([#236](https://github.com/chrisjenx/pooltime/issues/236)) ([4b16bc7](https://github.com/chrisjenx/pooltime/commit/4b16bc7c0efff2b8bb5c8753910596c79f830470))
+
 ## [1.37.0](https://github.com/chrisjenx/pooltime/compare/v1.36.0...v1.37.0) (2026-12-20)
 
 

@@ -1573,14 +1573,40 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             } else {
                 app.assistant_lines(width, now_ms)
             };
-            let offset = if app.assistant.card_open() {
-                app.assistant
-                    .card_scroll()
-                    .min(lines.len().saturating_sub(a.list.height as usize))
+            let height = a.list.height as usize;
+            let total = lines.len();
+            if app.assistant.card_open() && total > height && height >= 3 {
+                // A card taller than the screen: its body between two rows of its own, which
+                // say (dim) where there is more.
+                let body = Rect::new(a.list.x, a.list.y + 1, a.list.width, a.list.height - 2);
+                let rows = body.height as usize;
+                let offset = app.assistant.card_scroll().min(total - rows);
+                frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), body);
+                let mark = |frame: &mut Frame, text: &str, y: u16| {
+                    let w = (text.chars().count() as u16).min(a.list.width);
+                    let at = Rect::new(a.list.right().saturating_sub(w + 1), y, w, 1);
+                    frame.render_widget(
+                        Paragraph::new(Line::styled(
+                            text.to_owned(),
+                            Style::new().fg(GREY).add_modifier(Modifier::DIM),
+                        )),
+                        at,
+                    );
+                };
+                if offset > 0 {
+                    mark(frame, "↑ more", a.list.y);
+                }
+                if offset + rows < total {
+                    mark(frame, "↓ more", a.list.bottom() - 1);
+                }
             } else {
-                scroll_offset(selected, lines.len(), a.list.height as usize)
-            };
-            frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
+                let offset = if app.assistant.card_open() {
+                    0
+                } else {
+                    scroll_offset(selected, total, height)
+                };
+                frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
+            }
         }
         None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),
         Some(list) => {
