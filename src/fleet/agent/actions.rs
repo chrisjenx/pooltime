@@ -906,6 +906,12 @@ mod tests {
         let secret = write(&s.home.join("git/app/notes.txt"), "s");
         std::os::unix::fs::symlink(&secret, leaky.join("Frameworks/notes")).unwrap();
         refused(&leaky.to_string_lossy(), "not sent:", "link out of it");
+        // A chain of links that are each inside the bundle as text but end outside it.
+        let chained = bundle(&s, "git/app/Chained.app");
+        std::os::unix::fs::symlink(".", chained.join("a")).unwrap();
+        assert!(send_bundle(&s, &chained.to_string_lossy()).is_ok());
+        std::os::unix::fs::symlink("a/..", chained.join("b")).unwrap();
+        refused(&chained.to_string_lossy(), "not sent:", "link out of it");
         // Missing: said so only plainly inside the place.
         refused(
             &s.home.join("git/app/Gone.app").to_string_lossy(),

@@ -9,7 +9,8 @@ use std::path::PathBuf;
 /// Fake `xcrun`, `plutil`, `ditto` and `open`: shell scripts logging their argv to `log` and
 /// answering from files in `state`: `devices` (simctl's list), `plist-<key>` (an Info.plist
 /// value), `noxcode`, `noboot`, `install` / `launch` (fail saying it), `zip` (what `ditto -c`
-/// writes; `zip-size`: an empty one of that size), `unpack-name` / `unpack-escape` (what `ditto -x` makes).
+/// writes; `zip-size`: an empty one of that size), `unpack-name` / `unpack-escape` / `unpack-big` / `unpack-grow` (what `ditto -x` makes),
+/// `boot-says-booted` (an older Xcode's answer to booting a booted simulator), `plist-broken`.
 pub(crate) struct FakeXcode {
     dir: tempfile::TempDir,
 }
@@ -29,7 +30,9 @@ if [ -f "{s}/noxcode" ]; then echo 'xcrun: error: unable to find utility "simctl
 if [ "$1" = "--find" ]; then echo /Applications/Xcode.app/simctl; exit 0; fi
 case "$2" in
   list) cat "{s}/devices" ;;
-  boot) touch "{s}/booted-$3" ;;
+  boot)
+    if [ -f "{s}/boot-says-booted" ]; then echo "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):" >&2; echo "Unable to boot device in current state: Booted" >&2; exit 149; fi
+    touch "{s}/booted-$3" ;;
   bootstatus)
     if [ -f "{s}/noboot" ]; then while :; do sleep 0.1; done; fi
     echo "Device already booted" ;;
@@ -43,6 +46,7 @@ esac
         let plutil = format!(
             r#"#!/bin/sh
 echo "plutil $*" >> "{log}"
+if [ -f "{s}/plist-broken" ]; then echo "Info.plist: Property List error: Unexpected character b at line 1" >&2; exit 1; fi
 if [ -f "{s}/plist-$2" ]; then cat "{s}/plist-$2"; echo; exit 0; fi
 echo "Could not extract value, error: No value at that key path" >&2; exit 1
 "#
@@ -62,6 +66,8 @@ if [ -f "{s}/unpack-name" ]; then name=$(cat "{s}/unpack-name"); fi
 mkdir -p "$last/$name"
 echo plist > "$last/$name/Info.plist"
 if [ -f "{s}/unpack-escape" ]; then ln -s /etc "$last/$name/out"; fi
+if [ -f "{s}/unpack-big" ]; then head -c 300000 /dev/zero > "$last/$name/big"; fi
+if [ -f "{s}/unpack-grow" ]; then while :; do head -c 65536 /dev/zero >> "$last/$name/big"; sleep 0.05; done; fi
 "#
         );
         let open = format!(
@@ -139,18 +145,71 @@ echo "open $*" >> "{log}"
 pub(crate) const LIST: &str = r#"{
   "devices" : {
     "com.apple.CoreSimulator.SimRuntime.iOS-17-5" : [
-      { "udid" : "AAAA0000-0000-0000-0000-000000000001", "isAvailable" : true, "state" : "Shutdown", "name" : "iPhone 15" }
+      {
+        "dataPath" : "/Users/me/Library/Developer/CoreSimulator/Devices/AAAA0000-0000-0000-0000-000000000001/data",
+        "dataPathSize" : 18337792,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-15",
+        "isAvailable" : true,
+        "lastUsedAt" : "2026-11-02T10:00:00Z",
+        "logPath" : "/Users/me/Library/Logs/CoreSimulator/AAAA0000-0000-0000-0000-000000000001",
+        "logPathSize" : 4096,
+        "name" : "iPhone 15", "state" : "Shutdown",
+        "udid" : "AAAA0000-0000-0000-0000-000000000001"
+      }
     ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-16-4" : [],
     "com.apple.CoreSimulator.SimRuntime.iOS-18-2" : [
-      { "udid" : "BBBB0000-0000-0000-0000-000000000002", "isAvailable" : true, "state" : "Shutdown", "name" : "iPhone 16" },
-      { "udid" : "BBBB0000-0000-0000-0000-000000000003", "isAvailable" : true, "state" : "Shutdown", "name" : "iPad Air 11-inch (M2)" },
-      { "udid" : "BBBB0000-0000-0000-0000-000000000004", "isAvailable" : false, "state" : "Shutdown", "name" : "iPhone 17" }
+      {
+        "dataPath" : "/Users/me/Library/Developer/CoreSimulator/Devices/BBBB0000-0000-0000-0000-000000000002/data",
+        "dataPathSize" : 0,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+        "isAvailable" : true,
+        "logPath" : "/Users/me/Library/Logs/CoreSimulator/BBBB0000-0000-0000-0000-000000000002",
+        "name" : "iPhone 16", "state" : "Shutdown",
+        "udid" : "BBBB0000-0000-0000-0000-000000000002"
+      },
+      {
+        "dataPath" : "/Users/me/Library/Developer/CoreSimulator/Devices/BBBB0000-0000-0000-0000-000000000003/data",
+        "dataPathSize" : 0,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M2",
+        "isAvailable" : true,
+        "logPath" : "/Users/me/Library/Logs/CoreSimulator/BBBB0000-0000-0000-0000-000000000003",
+        "name" : "iPad Air 11-inch (M2)", "state" : "Shutdown",
+        "udid" : "BBBB0000-0000-0000-0000-000000000003"
+      },
+      {
+        "dataPath" : "/Users/me/Library/Developer/CoreSimulator/Devices/BBBB0000-0000-0000-0000-000000000004/data",
+        "dataPathSize" : 0,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+        "isAvailable" : false,
+        "logPath" : "/Users/me/Library/Logs/CoreSimulator/BBBB0000-0000-0000-0000-000000000004",
+        "name" : "iPhone 17", "state" : "Shutdown",
+        "udid" : "BBBB0000-0000-0000-0000-000000000004"
+      }
     ],
     "com.apple.CoreSimulator.SimRuntime.watchOS-11-2" : [
-      { "udid" : "CCCC0000-0000-0000-0000-000000000005", "isAvailable" : true, "state" : "Booted", "name" : "Apple Watch Series 10" }
+      {
+        "dataPath" : "/Users/me/Library/Developer/CoreSimulator/Devices/CCCC0000-0000-0000-0000-000000000005/data",
+        "dataPathSize" : 0,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10-46mm",
+        "isAvailable" : true,
+        "logPath" : "/Users/me/Library/Logs/CoreSimulator/CCCC0000-0000-0000-0000-000000000005",
+        "name" : "Apple Watch Series 10", "state" : "Booted",
+        "udid" : "CCCC0000-0000-0000-0000-000000000005"
+      }
     ]
   }
 }"#;
+
+/// `list` with the simulator named `name` booted.
+pub(crate) fn booted(list: &str, name: &str) -> String {
+    let from = format!("\"name\" : \"{name}\", \"state\" : \"Shutdown\"");
+    assert!(list.contains(&from), "{name}");
+    list.replace(
+        &from,
+        &format!("\"name\" : \"{name}\", \"state\" : \"Booted\""),
+    )
+}
 
 /// One entry of a [`zip`].
 pub(crate) enum Entry<'a> {
@@ -160,6 +219,8 @@ pub(crate) enum Entry<'a> {
     /// A link whose target is stored deflated.
     DeflatedLink(&'a str, &'a str),
     Fifo(&'a str),
+    /// An empty file that says it unpacks to this many bytes.
+    Sized(&'a str, u32),
 }
 
 /// A zip of `entries`, as made on Unix (modes in the external attributes; no CRCs).
@@ -176,12 +237,22 @@ pub(crate) fn zip(entries: &[Entry]) -> Vec<u8> {
                 enc.write_all(t.as_bytes()).unwrap();
                 (n, 0o120755, 8, enc.finish().unwrap())
             }
-            Entry::Fifo(n) => (n, 0o010644, 0, vec![]),
+            Entry::Fifo(n) | Entry::Sized(n, _) => (
+                n,
+                if matches!(e, Entry::Fifo(_)) {
+                    0o010644
+                } else {
+                    0o100644
+                },
+                0,
+                vec![],
+            ),
         };
         let offset = out.len() as u32;
         let size = data.len() as u32;
         let usize_ = match e {
             Entry::DeflatedLink(_, t) => t.len() as u32,
+            Entry::Sized(_, n) => *n,
             _ => size,
         };
         out.extend_from_slice(&0x04034b50u32.to_le_bytes());

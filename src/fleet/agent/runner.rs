@@ -4654,10 +4654,7 @@ esac
             let x = FakeXcode::new();
             x.set(
                 "devices",
-                &LIST.replace(
-                    "\"Shutdown\", \"name\" : \"iPhone 15\"",
-                    "\"Booted\", \"name\" : \"iPhone 15\"",
-                ),
+                &crate::fleet::agent::ios::fake::booted(LIST, "iPhone 15"),
             );
             x
         }
@@ -4728,8 +4725,21 @@ esac
         #[tokio::test]
         async fn an_unsafe_archive_is_never_installed_and_is_deleted() {
             let _turn = crate::fleet::agent::android::fake::SHOW_TESTS.lock().await;
+            for data in [
+                zip(&[Entry::Dir("My.app/"), Entry::Link("My.app/x", "../../etc")]),
+                zip(&[
+                    Entry::Dir("My.app/"),
+                    Entry::Link("My.app/a", "."),
+                    Entry::Link("My.app/b", "a/.."),
+                    Entry::Link("My.app/c", "b/.."),
+                ]),
+            ] {
+                unsafe_archive_refused(data).await;
+            }
+        }
+
+        async fn unsafe_archive_refused(data: Vec<u8>) {
             let fake = Shared::default();
-            let data = zip(&[Entry::Dir("My.app/"), Entry::Link("My.app/x", "../../etc")]);
             fake.lock().unwrap().content = data.clone();
             let link = serve(fake.clone()).await;
             let mut h = home();

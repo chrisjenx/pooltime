@@ -1,6 +1,6 @@
 //! Tests of [`super::ios`], with Xcode's tools faked by shell scripts.
 
-use super::fake::{zip, Entry, FakeXcode, LIST};
+use super::fake::{booted, zip, Entry, FakeXcode, LIST};
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -255,13 +255,7 @@ fn only_a_simulator_build_is_sent() {
 #[test]
 fn an_app_goes_into_the_booted_simulator() {
     let x = FakeXcode::new();
-    x.set(
-        "devices",
-        &LIST.replace(
-            "\"Shutdown\", \"name\" : \"iPhone 15\"",
-            "\"Booted\", \"name\" : \"iPhone 15\"",
-        ),
-    );
+    x.set("devices", &booted(LIST, "iPhone 15"));
     let app = x.app();
     let out = show(&x.tools(), &app, "", &quick()).unwrap();
     assert_eq!(
@@ -430,4 +424,231 @@ fn an_archive_is_unpacked_under_our_own_name() {
     x.set("unpack-escape", "");
     let e = unpack(&x.tools(), &z, &d.path().join("a3"), &quick()).unwrap_err();
     assert!(e.contains("link"), "{e}");
+}
+
+// Fix round: real simctl shapes, caps, mismatched headers, link chains.
+
+#[test]
+fn iphones_are_told_by_their_device_type_so_a_renamed_one_counts() {
+    let d = devices(LIST).unwrap();
+    assert!(d[0].iphone && d[1].iphone && !d[2].iphone, "{d:?}");
+    assert_eq!(d[1].model, Some(16));
+    // A booted iPhone renamed by its owner is used, not another one booted.
+    let renamed = booted(LIST, "iPhone 15").replace("\"iPhone 15\"", "\"MRE Demo iPhone\"");
+    let d = devices(&renamed).unwrap();
+    let (dev, boot) = choose(&d, "").unwrap();
+    assert_eq!((dev.name.as_str(), boot), ("MRE Demo iPhone", false));
+    // With no device type, the name says.
+    let bare = r#"{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-18-2": [
+        {"udid": "DDDD0000-0000-0000-0000-000000000006", "isAvailable": true, "state": "Booted", "name": "iPhone X"},
+        {"udid": "DDDD0000-0000-0000-0000-000000000007", "isAvailable": true, "state": "Booted", "name": "Tablet"}
+    ], "com.apple.CoreSimulator.SimRuntime.iOS-17-0": []}}"#;
+    let d = devices(bare).unwrap();
+    assert!(d[0].iphone && !d[1].iphone);
+    // An iPad named like an iPhone isn't one.
+    let fake_name = LIST.replace("\"iPad Air 11-inch (M2)\"", "\"iPhone Look-alike\"");
+    let d = devices(&fake_name).unwrap();
+    assert!(!d[2].iphone);
+}
+
+#[test]
+fn booting_a_simulator_that_is_already_booted_is_fine_either_way() {
+    // An older Xcode says so and fails; a current one says nothing (the default stub).
+    let x = FakeXcode::new();
+    x.set("boot-says-booted", "");
+    let out = show(&x.tools(), &x.app(), "", &quick()).unwrap();
+    assert!(out.started_emulator);
+    assert!(x.log().iter().any(|l| l.contains("simctl launch")));
+}
+
+#[test]
+fn a_plutil_failure_is_not_taken_for_a_missing_key() {
+    let x = FakeXcode::new();
+    x.set("plist-broken", "");
+    let e = simulator_build(&x.tools(), &x.app(), "/x/My.app", &quick()).unwrap_err();
+    assert!(
+        e.contains("plutil couldn't read") && e.contains("Unexpected character"),
+        "{e}"
+    );
+    assert!(!e.contains("no CFBundleIdentifier"), "{e}");
+}
+
+#[test]
+fn an_archive_that_unpacks_too_big_or_too_many_is_refused() {
+    // By the directory: past 2 GiB in all.
+    let (_d, p) = archive(&[
+        Entry::Dir("My.app/"),
+        Entry::Sized("My.app/a", 1 << 30),
+        Entry::Sized("My.app/b", (1 << 30) + 1),
+    ]);
+    let e = check_archive(&p).unwrap_err();
+    assert!(e.contains("unpacks to more than 2048 MiB"), "{e}");
+    let (_d, p) = archive(&[Entry::Dir("My.app/"), Entry::Sized("My.app/a", 1 << 30)]);
+    check_archive(&p).unwrap();
+    // Too many entries.
+    let (_d, p) = archive(&[
+        Entry::Dir("My.app/"),
+        Entry::File("My.app/a", b""),
+        Entry::File("My.app/b", b""),
+    ]);
+    let e = check_archive_capped(&p, UNPACKED_MAX, 2).unwrap_err();
+    assert!(e.contains("too many files"), "{e}");
+}
+
+/// Offsets of the local headers in `zip`.
+fn locals(zip: &[u8]) -> Vec<usize> {
+    let cd = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    (0..cd)
+        .filter(|&i| zip[i..].starts_with(b"PK\x03\x04"))
+        .collect()
+}
+
+#[test]
+fn local_headers_that_disagree_with_the_directory_are_refused() {
+    let entries = [
+        Entry::Dir("My.app/"),
+        Entry::File("My.app/Info.plist", b"plist"),
+    ];
+    let check = |z: &[u8]| {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.zip");
+        std::fs::write(&p, z).unwrap();
+        check_archive(&p)
+    };
+    check(&zip(&entries)).unwrap();
+    // Another name in the local header (what ditto unpacks by).
+    let mut z = zip(&entries);
+    let at = locals(&z)[1] + 30;
+    z[at..at + 2].copy_from_slice(b"Zz");
+    let e = check(&z).unwrap_err();
+    assert!(e.contains("disagree"), "{e}");
+    // Another size there.
+    let mut z = zip(&entries);
+    let at = locals(&z)[1] + 22;
+    z[at..at + 4].copy_from_slice(&999_999u32.to_le_bytes());
+    assert!(check(&z).unwrap_err().contains("disagree"));
+    // Encrypted (flag bit 0, in both).
+    let mut z = zip(&entries);
+    let cd = z.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+    z[cd + 8] |= 1;
+    let at = locals(&z)[1] + 6;
+    z[at] |= 1;
+    assert!(check(&z).unwrap_err().contains("encrypted"));
+}
+
+#[test]
+fn link_chains_that_climb_out_are_refused_in_the_archive() {
+    use Entry::*;
+    let ok = [
+        Dir("My.app/"),
+        File("My.app/Info.plist", b"p"),
+        Link("My.app/a", "."),
+    ];
+    let (_d, p) = archive(&ok);
+    check_archive(&p).unwrap();
+    for chain in [
+        vec![
+            Dir("My.app/"),
+            Link("My.app/a", "."),
+            Link("My.app/b", "a/.."),
+        ],
+        vec![
+            Dir("My.app/"),
+            Link("My.app/a", "."),
+            Link("My.app/b", "a/.."),
+            Link("My.app/c", "b/.."),
+        ],
+        // Case doesn't hide a link (macOS ignores it).
+        vec![
+            Dir("My.app/"),
+            Link("My.app/A", "."),
+            Link("My.app/b", "a/.."),
+        ],
+        // A loop.
+        vec![Dir("My.app/"), Link("My.app/x", "y"), Link("My.app/y", "x")],
+    ] {
+        let (_d, p) = archive(&chain);
+        let e = check_archive(&p).unwrap_err();
+        assert!(e.contains("link out of the app"), "{e}");
+    }
+    // An entry under a link is never written through it.
+    let (_d, p) = archive(&[
+        Dir("My.app/"),
+        Dir("My.app/Frameworks/"),
+        Link("My.app/a", "Frameworks"),
+        File("My.app/a/x", b"x"),
+    ]);
+    assert!(check_archive(&p).unwrap_err().contains("inside a link"));
+}
+
+#[test]
+fn link_chains_that_climb_out_are_refused_on_disk() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let app = root.join("My.app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("Info.plist"), "p").unwrap();
+    std::os::unix::fs::symlink(".", app.join("a")).unwrap();
+    check_tree(&app).unwrap();
+    std::os::unix::fs::symlink("a/..", app.join("b")).unwrap();
+    let e = check_tree(&app).unwrap_err();
+    assert!(e.contains('b') && e.contains("link out of it"), "{e}");
+    std::fs::remove_file(app.join("b")).unwrap();
+    std::fs::create_dir(app.join("sub")).unwrap();
+    std::os::unix::fs::symlink("../a/..", app.join("sub/c")).unwrap();
+    assert!(check_tree(&app).unwrap_err().contains("link out of it"));
+}
+
+#[test]
+fn a_folder_over_the_cap_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let app = d.path().join("My.app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("big"), vec![0u8; 5000]).unwrap();
+    check_tree_capped(&app, 5000, 10).unwrap();
+    let e = check_tree_capped(&app, 4999, 10).unwrap_err();
+    assert!(e.contains("more than"), "{e}");
+    std::fs::write(app.join("more"), "").unwrap();
+    assert!(check_tree_capped(&app, 10_000, 1)
+        .unwrap_err()
+        .contains("too many"));
+}
+
+#[test]
+fn unpacking_past_the_cap_is_stopped_and_cleaned_up() {
+    let x = FakeXcode::new();
+    let d = tempfile::tempdir().unwrap();
+    let z = d.path().join("in.zip");
+    std::fs::write(
+        &z,
+        zip(&[
+            Entry::Dir("My.app/"),
+            Entry::File("My.app/Info.plist", b"p"),
+        ]),
+    )
+    .unwrap();
+    // ditto keeps writing past what the directory said: stopped while it runs.
+    x.set("unpack-grow", "");
+    let out = d.path().join("a1");
+    let started = Instant::now();
+    let e = unpack_capped(&x.tools(), &z, &out, &quick(), 200_000, 1000).unwrap_err();
+    assert!(e.contains("stopped"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!out.exists());
+    let pids = std::process::Command::new("pgrep")
+        .args(["-f", &x.marker()])
+        .output()
+        .unwrap();
+    assert!(
+        pids.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&pids.stdout)
+    );
+    // Done before a look: caught once unpacked.
+    x.unset("unpack-grow");
+    x.set("unpack-big", "");
+    let out = d.path().join("a2");
+    let e = unpack_capped(&x.tools(), &z, &out, &quick(), 200_000, 1000).unwrap_err();
+    assert!(e.contains("more than"), "{e}");
+    assert!(!out.exists());
 }

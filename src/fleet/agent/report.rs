@@ -113,7 +113,10 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     }
     caps.push(capability::ACTIONS_RECEIVE.into());
     caps.push(capability::ACTIONS_SEND.into());
-    caps.push(capability::ACTIONS_SEND_IOS.into());
+    // iOS apps are checked (plutil) and zipped (ditto) with macOS's tools.
+    if cfg!(target_os = "macos") {
+        caps.push(capability::ACTIONS_SEND_IOS.into());
+    }
     if cfg.actions.show_apps {
         caps.push(capability::ACTIONS_SHOW_APP.into());
         // Only a Mac runs the iOS Simulator.
@@ -413,10 +416,10 @@ mod tests {
             "actions.fetch",
             "actions.receive",
             "actions.send",
-            "actions.send_ios",
         ];
-        // `[actions] show_apps` is on by default on macOS only; the iOS Simulator is macOS's.
+        // `[actions] show_apps` is on by default on macOS only; iOS apps are macOS's.
         if cfg!(target_os = "macos") {
+            want.push("actions.send_ios");
             want.push("actions.show_app");
             want.push("actions.show_app_ios");
         }
@@ -442,7 +445,11 @@ mod tests {
         assert!(on.iter().any(|x| x == "actions.fetch"), "{on:?}");
         assert!(on.iter().any(|x| x == "actions.receive"), "{on:?}");
         assert!(on.iter().any(|x| x == "actions.send"), "{on:?}");
-        assert!(on.iter().any(|x| x == "actions.send_ios"), "{on:?}");
+        assert_eq!(
+            on.iter().any(|x| x == "actions.send_ios"),
+            cfg!(target_os = "macos"),
+            "{on:?}"
+        );
         c.actions.show_apps = true;
         assert!(caps(&c).iter().any(|x| x == "actions.show_app"));
         assert_eq!(

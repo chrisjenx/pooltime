@@ -135,8 +135,9 @@ bitwarden_folder = ""        # the only folder fleet_secret may read
   - **Anywhere else under home:** asks the owner.
   - **Never served, whatever the grants:** credentials (`files::sensitive`) and the never-shared
     hidden folders (`files::NEVER_SHARED`, `.claude*`).
-- **Show-app:** installing into an emulator or simulator is sandboxed, so `show_apps = true` lets it
-  through without approval. The owner's intent is checked on the requester, by the classifier.
+- **Show-app:** `show_apps = true` lets an install through without approval. The owner's intent is
+  checked on the requester, by the classifier. An Android emulator is a VM; an iOS Simulator app
+  is not sandboxed (see "iOS needs no approval either" below).
 
 ### Approvals
 
@@ -224,13 +225,17 @@ before the classifier (<https://code.claude.com/docs/en/auto-mode-config>,
   - Anything else under home asks; credentials never pass.
 - **Show-app approvals (owner, 2026-12-19).**
   - An Android emulator is a VM, so Android installs never ask.
-  - ~~An iOS simulator app runs as the owner with the host's files. So the first iOS install from
+  - An iOS simulator app runs as the owner with the host's files. ~~So the first iOS install from
     each requesting machine asks once, with "always" offered. After that, installs from that
-    machine never ask.~~ Superseded on 2026-12-20, below.
-- **iOS needs no approval either (owner, 2026-12-20).** The owner decided iOS installs need no
-  approval prompt or card, the same as Android: the session asking ("show me on the iOS
-  simulator") is the approval. `[actions] show_apps` (on by default on macOS) is the target's only
-  switch. What still holds: only a `.app` built for the simulator, from the caller's session places,
+    machine never ask.~~ (The fact stands; the approval rule was superseded on 2026-12-20, below.)
+- **iOS needs no approval either (owner, 2026-12-20, re-confirmed after review).** iOS installs
+  get no approval prompt or card, and no separate opt-in switch: `[actions] show_apps` (on by
+  default on macOS) is the target's only switch. The owner made this choice knowing that a
+  Simulator app is not in a VM: it is a native macOS process running as the owner on the target
+  Mac, able to read their files, so an install runs the sending session's code as the owner
+  there. Reason: the owner relies on Claude Code's auto-mode classifier on the sending session,
+  which judges each `fleet_show_app` call, to catch prompt injection; the session asking ("show me
+  on the iOS simulator") is the approval. The docs and the tool description say this plainly. What still holds: only a `.app` built for the simulator, from the caller's session places,
   links inside it staying inside it, zipped by the caller and unpacked on the target under the
   agent's own name after its sha256 and every archive entry are checked. Shipped as
   `actions.send_ios` (caller) and `actions.show_app_ios` (target, macOS), so an older agent on

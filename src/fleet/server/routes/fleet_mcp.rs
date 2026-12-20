@@ -206,7 +206,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_show_app",
-            "description": "Install and launch an app in another fleet machine's Android emulator or iOS Simulator, starting or booting it there when none runs, so the user can see or try it on that machine. Use it when the user asks to see or try the app there, e.g. \"show me on the iOS simulator\" or \"put it on the emulator on my laptop\" (the laptop is usually the machine to name; see fleet_machines). Android: an .apk (build it first, e.g. ./gradlew assembleDebug). iOS: the .app bundle folder built for the simulator (build it first with xcodebuild -sdk iphonesimulator, e.g. Build/Products/Debug-iphonesimulator/MyApp.app); a device build is refused. It must be in this session's repo or worktree. No approval is asked. Apps up to 500 MiB. Answers the package (bundle id) and the emulator or simulator it runs in. If it is not done after a while, the answer is `in progress` with an id: call fleet_action_status with it.",
+            "description": "Install and launch an app in another fleet machine's Android emulator or iOS Simulator, starting or booting it there when none runs, so the user can see or try it on that machine. Use it when the user asks to see or try the app there, e.g. \"show me on the iOS simulator\" or \"put it on the emulator on my laptop\" (the laptop is usually the machine to name; see fleet_machines). Android: an .apk (build it first, e.g. ./gradlew assembleDebug). iOS: the .app bundle folder built for the simulator; build it first inside the repo or worktree, e.g. xcodebuild -scheme <scheme> -sdk iphonesimulator -derivedDataPath build, then build/Build/Products/Debug-iphonesimulator/MyApp.app (Xcode's default DerivedData folder is outside the session's places, so it is refused; keep build/ git-ignored). A device build is refused. It must be in this session's repo or worktree. No approval is asked on the target: an Android app runs in the emulator's VM, but an iOS Simulator app runs as the user on that Mac with access to their files, so only call this when the user asked to see this app there. Apps up to 500 MiB. Answers the package (bundle id) and the emulator or simulator it runs in. If it is not done after a while, the answer is `in progress` with an id: call fleet_action_status with it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -649,9 +649,11 @@ async fn fleet_fetch(state: &Shared, caller: &str, profile: &str, args: &Value) 
 /// `machine`'s Android emulator, or the `.app` (built for the iOS Simulator) in its iOS
 /// Simulator. The caller's agent uploads it (an `.app` zipped), then the target fetches, installs
 /// and launches it; waits [`Settings::action_wait`] for that before answering the action's id
-/// instead. Installs never ask: an emulator or simulator is a sandbox, and the session asking is
-/// the owner's request (an iOS app needs the iOS capabilities on both machines, so an older
-/// agent is refused here saying to update it).
+/// instead. Installs never ask, by the owner's choice. An Android emulator is a VM, but an iOS
+/// Simulator app is a native process running as the owner on the target Mac, with their files:
+/// the owner relies on Claude Code's auto-mode classifier judging this call on the sending
+/// session. An iOS app needs the iOS capabilities on both machines, so an older agent is refused
+/// here saying to update it.
 ///
 /// [`Settings::action_wait`]: crate::fleet::server::Settings::action_wait
 async fn fleet_show_app(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {

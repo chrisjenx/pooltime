@@ -3317,9 +3317,18 @@ How it travels: the reverse of a fetch.
 4. The server deletes its copy once the app is installed, when the action fails, or an hour after
    the upload at the latest.
 
-Installs never ask for approval, Android or iOS: the emulator or simulator is a sandbox on the
-owner's machine, and the session asking is the owner's request. `[actions] show_apps` on the
-target is the switch.
+Installs never ask for approval, Android or iOS, and `[actions] show_apps` on the target is the
+only switch. The two are not alike:
+
+- An Android app runs inside the emulator, which is a VM.
+- An iOS Simulator app is not in a VM. It is a native macOS process that runs as the owner on the
+  target Mac, and it can read and write the owner's files there (`~/.ssh`, browser data, other
+  apps' state). Installing one means running the sending session's code as the owner on that Mac.
+
+The owner chose no approval for iOS too (2026-12-20). The safeguard is on the sending side:
+Claude Code's auto-mode classifier judges each `fleet_show_app` call the session makes, so a
+session steered by injected content (a web page, an issue) is meant to be stopped there.
+Nothing on the target asks.
 
 **What can be sent.** An `.apk`, or an iOS simulator `.app` bundle, inside a session place on the
 calling machine: a repo or repo root, or the repo or worktree of a session running there. The same
@@ -3330,9 +3339,12 @@ check. An `.apk`, or an `.app` once zipped, may be at most 500 MiB. For an `.app
   `CFBundleSupportedPlatforms` lists `iPhoneSimulator`, or its `DTPlatformName` is
   `iphonesimulator`). A device build is refused: "built for a device; build with -sdk
   iphonesimulator".
-- Every link inside it must point inside it.
+- Every link inside it, followed through any other links, must end inside it.
+- Its files may add up to at most 2 GiB.
 
-Anything else is refused with a message starting `not sent:`.
+Anything else is refused with a message starting `not sent:`. These checks keep a careless path
+from sending the wrong files. They don't stop a session that means harm: a session runs as the
+owner, so it could copy any file it can read into its bundle (or hard-link one there) first.
 
 **On the target, for an Android app**, the agent:
 
@@ -3352,9 +3364,15 @@ Anything else is refused with a message starting `not sent:`.
 
 1. Checks that Xcode's `xcrun simctl` runs, before downloading anything. Without it the answer
    says that Xcode and its iOS Simulator runtime are needed.
-2. Checks every entry of the zip before unpacking it: one top-level `.app` folder, no absolute
-   paths or `..`, only files, folders and links, and every link pointing inside the app. It then
-   unpacks it with `ditto` and checks the links again.
+2. Checks every entry of the zip before unpacking it:
+   - one top-level `.app` folder, with no absolute paths or `..`;
+   - only files, folders and links, none encrypted, nothing stored inside a link;
+   - every link, followed through the archive's other links, ending inside the app;
+   - each entry's local header (what `ditto` unpacks by) agreeing with the zip's directory;
+   - at most 100,000 entries and 2 GiB unpacked.
+
+   It then unpacks it with `ditto`, stopping `ditto` and deleting what it wrote if that passes
+   either limit, and checks the result again (links resolved on disk, sizes added up).
 3. Reads the bundle id from the app's `Info.plist` (`plutil`). One that is not plain (letters,
    digits, `.` and `-`) is refused before anything is installed.
 4. Uses a booted iPhone simulator if there is one. Otherwise it boots the simulator named in

@@ -7,19 +7,27 @@
 //! group is killed past it), through [`super::android`]'s runner. The bundle id and the device's
 //! UDID are checked before they are passed on ([`valid_bundle_id`], [`valid_udid`]).
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub use super::android::Timing;
-use super::android::{last_words, run, run_quiet};
+use super::android::{last_words, run, run_quiet, run_watched};
 use crate::fleet::proto::ShowAppOutcome;
 
 /// What a target without a working `xcrun simctl` says.
 pub const XCODE_NEEDED: &str = "this machine can't run the iOS Simulator: it needs Xcode and its iOS Simulator runtime (install Xcode, then the iOS platform in Xcode's Settings > Components; if Xcode is installed, `sudo xcode-select -s /Applications/Xcode.app`)";
 
-/// The most entries an app's archive may hold.
-const MAX_ENTRIES: usize = 200_000;
+/// The most entries an app (its archive, its folder) may hold.
+const MAX_ENTRIES: usize = 100_000;
+
+/// The most an app may hold once unpacked (its files' sizes added up): what its archive's
+/// directory says, what `ditto` writes, and what the sender zips.
+pub const UNPACKED_MAX: u64 = 2 << 30;
+
+/// How many links a link inside an app's archive may go through.
+const MAX_HOPS: usize = 40;
 
 /// The longest link target an app's archive may hold.
 const MAX_LINK: u64 = 4096;
@@ -71,6 +79,11 @@ pub struct Device {
     pub booted: bool,
     /// Its runtime's iOS version (`[18, 2]`).
     pub runtime: Vec<u64>,
+    /// Whether it is an iPhone: its `deviceTypeIdentifier` says so (a renamed iPhone still is),
+    /// or, with none, its name starts with `iPhone`.
+    pub iphone: bool,
+    /// Its model's number (`iPhone-18-Pro` → 18), from the device type, else the name.
+    pub model: Option<u64>,
 }
 
 /// The available iOS simulators in `xcrun simctl list devices available --json`'s answer, in its
@@ -92,11 +105,28 @@ pub fn devices(json: &str) -> Result<Vec<Device>, String> {
             let (Some(udid), Some(name)) = (d["udid"].as_str(), d["name"].as_str()) else {
                 continue;
             };
+            let first_number = |s: &str| -> Option<u64> {
+                s.split(|ch: char| !ch.is_ascii_digit())
+                    .find_map(|n| n.parse().ok())
+            };
+            let kind = d["deviceTypeIdentifier"]
+                .as_str()
+                .and_then(|t| t.split_once("SimDeviceType."))
+                .map(|(_, k)| k);
+            let (iphone, model) = match kind {
+                Some(k) => (
+                    k.starts_with("iPhone"),
+                    first_number(k).or_else(|| first_number(name)),
+                ),
+                None => (name.starts_with("iPhone"), first_number(name)),
+            };
             out.push(Device {
                 udid: udid.to_owned(),
                 name: name.to_owned(),
                 booted: d["state"].as_str() == Some("Booted"),
                 runtime: runtime.clone(),
+                iphone,
+                model,
             });
         }
     }
@@ -109,7 +139,7 @@ pub fn devices(json: &str) -> Result<Vec<Device>, String> {
 pub fn choose(devices: &[Device], configured: &str) -> Result<(Device, bool), String> {
     let c = configured.trim();
     let named = |d: &&Device| !c.is_empty() && (d.udid.eq_ignore_ascii_case(c) || d.name == c);
-    let iphone = |d: &&Device| d.name.starts_with("iPhone");
+    let iphone = |d: &&Device| d.iphone;
     let booted = devices
         .iter()
         .filter(|d| d.booted)
@@ -118,17 +148,12 @@ pub fn choose(devices: &[Device], configured: &str) -> Result<(Device, bool), St
     if let Some(d) = booted {
         return Ok((d.clone(), false));
     }
-    let model = |d: &Device| -> Option<u64> {
-        d.name
-            .split(|ch: char| !ch.is_ascii_digit())
-            .find_map(|n| n.parse().ok())
-    };
     let mut best: Option<&Device> = None;
     for d in devices
         .iter()
         .filter(|d| if c.is_empty() { iphone(d) } else { named(d) })
     {
-        let newer = best.is_none_or(|b| (&d.runtime, model(d)) > (&b.runtime, model(b)));
+        let newer = best.is_none_or(|b| (&d.runtime, d.model) > (&b.runtime, b.model));
         if newer {
             best = Some(d);
         }
@@ -144,10 +169,23 @@ pub fn choose(devices: &[Device], configured: &str) -> Result<(Device, bool), St
     }
 }
 
-/// The name of the one `.app` the zip at `zip` holds, once every entry is checked: a plain
-/// relative path (no `/` start, `..`, `.`, `\` or control characters) under that `.app` folder,
-/// a file, folder or link, every link pointing inside the app. Errors start `the app's archive`.
+/// The name of the one `.app` the zip at `zip` holds, once every entry is checked:
+///
+/// - a plain relative path (no `/` start, `..`, `.`, `\` or control characters) under that
+///   `.app` folder, never inside an entry that is a link;
+/// - a file, folder or link, not encrypted; every link, followed through the archive's other
+///   links, ending inside the app;
+/// - its local header (what `ditto` unpacks by) agreeing with the directory read here: name,
+///   method, flags, and sizes (or none, with a data descriptor);
+/// - at most [`MAX_ENTRIES`] entries, unpacking to at most [`UNPACKED_MAX`] bytes by the
+///   directory (a data descriptor may lie, so [`unpack`] caps what is written too).
+///
+/// Errors start `the app's archive`.
 pub fn check_archive(zip: &Path) -> Result<String, String> {
+    check_archive_capped(zip, UNPACKED_MAX, MAX_ENTRIES)
+}
+
+fn check_archive_capped(zip: &Path, max_bytes: u64, max_entries: usize) -> Result<String, String> {
     let bad = |why: &str| format!("the app's archive {why}; not installed");
     let mut f = std::fs::File::open(zip).map_err(|e| bad(&format!("can't be read ({e})")))?;
     let len = f.metadata().map_err(|_| bad("can't be read"))?.len();
@@ -175,7 +213,7 @@ pub fn check_archive(zip: &Path) -> Result<String, String> {
     if u64::from(cd_off) + u64::from(cd_size) > len || cd_size > 64 << 20 {
         return Err(bad("is damaged"));
     }
-    if total as usize > MAX_ENTRIES {
+    if total as usize > max_entries {
         return Err(bad("holds too many files"));
     }
     let mut cd = vec![0; cd_size as usize];
@@ -184,20 +222,39 @@ pub fn check_archive(zip: &Path) -> Result<String, String> {
         .map_err(|_| bad("is damaged"))?;
     let mut top: Option<String> = None;
     let mut at = 0usize;
+    let mut unpacked = 0u64;
+    // Every entry's path (lowercase, as macOS's file system ignores case), and each link's target.
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    let mut links: HashMap<String, String> = HashMap::new();
     for _ in 0..total {
         let field16 = |o: usize| le16(&cd, at + o).ok_or_else(|| bad("is damaged"));
         let field32 = |o: usize| le32(&cd, at + o).ok_or_else(|| bad("is damaged"));
         if field32(0)? != 0x02014b50 {
             return Err(bad("is damaged"));
         }
-        let (made_by, method) = (field16(4)?, field16(10)?);
-        let csize = field32(20)?;
+        let (made_by, flags, method) = (field16(4)?, field16(8)?, field16(10)?);
+        let (csize, usize_) = (field32(20)?, field32(24)?);
         let (nlen, elen, clen) = (field16(28)? as usize, field16(30)?, field16(32)?);
         let (attr, local) = (field32(38)?, field32(42)?);
         let name = cd
             .get(at + 46..at + 46 + nlen)
             .ok_or_else(|| bad("is damaged"))?;
         at += 46 + nlen + elen as usize + clen as usize;
+        if flags & 0x41 != 0 {
+            return Err(bad("is encrypted"));
+        }
+        unpacked += u64::from(usize_);
+        if unpacked > max_bytes {
+            return Err(bad(&format!(
+                "unpacks to more than {} MiB",
+                max_bytes >> 20
+            )));
+        }
+        let local_ok = local_agrees(&mut f, local.into(), name, flags, method, csize, usize_)
+            .is_some_and(|end| end <= u64::from(cd_off));
+        if !local_ok {
+            return Err(bad("has local headers that disagree with its directory"));
+        }
         let name = std::str::from_utf8(name).map_err(|_| bad("has a name that isn't UTF-8"))?;
         if name.starts_with('/') {
             return Err(bad("has an absolute path"));
@@ -236,15 +293,57 @@ pub fn check_archive(zip: &Path) -> Result<String, String> {
             Some(_) => {}
             None => top = Some(first.to_owned()),
         }
+        let lower: Vec<String> = parts.iter().map(|p| p.to_lowercase()).collect();
         if kind == Kind::Link {
             let target =
                 link_target(&mut f, local.into(), method, csize.into()).map_err(|w| bad(&w))?;
-            if !link_inside(&parts, &target) {
-                return Err(bad("has a link out of the app"));
-            }
+            links.insert(lower.join("/"), target);
+        }
+        paths.push(lower);
+    }
+    let top = top.ok_or_else(|| bad("holds no .app"))?;
+    for p in &paths {
+        if (1..p.len()).any(|n| links.contains_key(&p[..n].join("/"))) {
+            return Err(bad("has an entry inside a link"));
         }
     }
-    top.ok_or_else(|| bad("holds no .app"))
+    for (link, target) in &links {
+        let parts: Vec<String> = link.split('/').map(str::to_owned).collect();
+        if !link_inside(&links, &parts, target) {
+            return Err(bad("has a link out of the app"));
+        }
+    }
+    Ok(top)
+}
+
+/// Whether the local header at `local` agrees with its directory entry (`name`, `flags`,
+/// `method`, and the sizes, which a data descriptor may leave 0 there); where its data ends.
+fn local_agrees(
+    f: &mut std::fs::File,
+    local: u64,
+    name: &[u8],
+    flags: u16,
+    method: u16,
+    csize: u32,
+    usize_: u32,
+) -> Option<u64> {
+    let mut header = [0u8; 30];
+    f.seek(SeekFrom::Start(local)).ok()?;
+    f.read_exact(&mut header).ok()?;
+    let (nlen, elen) = (le16(&header, 26)? as usize, le16(&header, 28)?);
+    if le32(&header, 0)? != 0x04034b50
+        || le16(&header, 6)? != flags
+        || le16(&header, 8)? != method
+        || nlen != name.len()
+    {
+        return None;
+    }
+    let (lcs, lus) = (le32(&header, 18)?, le32(&header, 22)?);
+    let sizes = (lcs == csize && lus == usize_) || (flags & 8 != 0 && lcs == 0 && lus == 0);
+    let mut local_name = vec![0; nlen];
+    f.read_exact(&mut local_name).ok()?;
+    (sizes && local_name == name)
+        .then(|| local + 30 + nlen as u64 + u64::from(elen) + u64::from(csize))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,19 +404,24 @@ fn link_target(
     String::from_utf8(target).map_err(|_| "has a link that isn't UTF-8".into())
 }
 
-/// Whether link `target`, at archive path `parts` (its first part the app's folder), points
-/// inside the app.
-fn link_inside(parts: &[&str], target: &str) -> bool {
-    if target.is_empty()
-        || target.starts_with('/')
-        || target.contains('\\')
-        || target.chars().any(char::is_control)
-    {
+/// Whether link `target`, at archive path `parts` (lowercase, its first part the app's folder),
+/// ends inside the app, following the archive's other `links` on the way (`a -> .` then
+/// `b -> a/..` climbs out), for at most [`MAX_HOPS`] links.
+fn link_inside(links: &HashMap<String, String>, parts: &[String], target: &str) -> bool {
+    let plain = |t: &str| {
+        !t.is_empty()
+            && !t.starts_with('/')
+            && !t.contains('\\')
+            && !t.chars().any(char::is_control)
+    };
+    if !plain(target) {
         return false;
     }
-    let mut at: Vec<&str> = parts[..parts.len() - 1].to_vec();
-    for p in target.split('/') {
-        match p {
+    let mut at: Vec<String> = parts[..parts.len() - 1].to_vec();
+    let mut queue: VecDeque<String> = target.split('/').map(str::to_lowercase).collect();
+    let mut hops = 0;
+    while let Some(p) = queue.pop_front() {
+        match p.as_str() {
             "" | "." => {}
             ".." => {
                 at.pop();
@@ -325,29 +429,46 @@ fn link_inside(parts: &[&str], target: &str) -> bool {
                     return false;
                 }
             }
-            p => at.push(p),
+            _ => {
+                at.push(p);
+                if let Some(next) = links.get(&at.join("/")) {
+                    hops += 1;
+                    if hops > MAX_HOPS || !plain(next) {
+                        return false;
+                    }
+                    at.pop();
+                    for q in next.split('/').rev() {
+                        queue.push_front(q.to_lowercase());
+                    }
+                }
+            }
         }
     }
     !at.is_empty()
 }
 
 /// Check the app folder at `app` (not a link): everything in it is a file, a folder, or a link
-/// that resolves inside it.
+/// that resolves (fully, through any other links) inside it; at most [`MAX_ENTRIES`] entries
+/// whose files add up to at most [`UNPACKED_MAX`] bytes.
 pub fn check_tree(app: &Path) -> Result<(), String> {
+    check_tree_capped(app, UNPACKED_MAX, MAX_ENTRIES)
+}
+
+fn check_tree_capped(app: &Path, max_bytes: u64, max_entries: usize) -> Result<(), String> {
     if !std::fs::symlink_metadata(app).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{} is not an app folder", app.display()));
     }
     let real = app
         .canonicalize()
         .map_err(|e| format!("can't read {}: {e}", app.display()))?;
-    let (mut dirs, mut seen) = (vec![app.to_path_buf()], 0usize);
+    let (mut dirs, mut seen, mut bytes) = (vec![app.to_path_buf()], 0usize, 0u64);
     while let Some(dir) = dirs.pop() {
         let entries =
             std::fs::read_dir(&dir).map_err(|e| format!("can't read {}: {e}", dir.display()))?;
         for e in entries {
             let e = e.map_err(|e| format!("can't read {}: {e}", dir.display()))?;
             seen += 1;
-            if seen > MAX_ENTRIES {
+            if seen > max_entries {
                 return Err("the app holds too many files".into());
             }
             let path = e.path();
@@ -367,7 +488,13 @@ pub fn check_tree(app: &Path) -> Result<(), String> {
                         "{rel} in the app is a link out of it (or to nothing)"
                     ));
                 }
-            } else if !ft.is_file() {
+            } else if ft.is_file() {
+                // The entry's own size (`DirEntry::metadata` never follows a link).
+                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                if bytes > max_bytes {
+                    return Err(too_big(max_bytes));
+                }
+            } else {
                 return Err(format!(
                     "{rel} in the app is neither a file, a folder nor a link"
                 ));
@@ -375,6 +502,30 @@ pub fn check_tree(app: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn too_big(max_bytes: u64) -> String {
+    format!("the app holds more than {} MiB", max_bytes >> 20)
+}
+
+/// How many entries `dir` holds and its files' sizes added up, never following a link; stops
+/// counting past `max_entries`.
+fn tree_size(dir: &Path, max_entries: usize) -> (usize, u64) {
+    let (mut dirs, mut seen, mut bytes) = (vec![dir.to_path_buf()], 0usize, 0u64);
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > max_entries {
+                return (seen, bytes);
+            }
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(e.path()),
+                Ok(t) if t.is_file() => bytes += e.metadata().map(|m| m.len()).unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    (seen, bytes)
 }
 
 /// The value at `key` of the Info.plist at `plist`, as `plutil` prints it in `format` (`raw`,
@@ -398,7 +549,17 @@ fn plist_value(
         ],
         t.call,
     )?;
-    Ok(r.ok.then(|| r.out.trim().to_owned()))
+    if r.ok {
+        return Ok(Some(r.out.trim().to_owned()));
+    }
+    if r.text().contains("No value at that key path") {
+        return Ok(None);
+    }
+    Err(format!(
+        "plutil couldn't read {}: {}",
+        plist.display(),
+        last_words(&r.text())
+    ))
 }
 
 /// The bundle id of the app folder at `app` (sent as `path`), once its Info.plist says it is
@@ -485,10 +646,50 @@ pub fn xcode_ready(tools: &Tools, t: &Timing) -> Result<(), String> {
 
 /// Unpack the app's zip at `zip` into the new folder `dest` once [`check_archive`] passes it,
 /// as `dest/App.app` (never the sender's name), and check what came out ([`check_tree`]).
+/// `ditto` is stopped once what it wrote passes [`UNPACKED_MAX`] or [`MAX_ENTRIES`]. On any
+/// failure `dest` is deleted.
 pub fn unpack(tools: &Tools, zip: &Path, dest: &Path, t: &Timing) -> Result<PathBuf, String> {
-    let top = check_archive(zip)?;
+    unpack_capped(tools, zip, dest, t, UNPACKED_MAX, MAX_ENTRIES)
+}
+
+fn unpack_capped(
+    tools: &Tools,
+    zip: &Path,
+    dest: &Path,
+    t: &Timing,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<PathBuf, String> {
+    let top = check_archive_capped(zip, max_bytes, max_entries)?;
     std::fs::create_dir(dest).map_err(|e| format!("can't make {}: {e}", dest.display()))?;
-    let r = run(
+    let unpacked = unpack_into(tools, zip, dest, &top, t, max_bytes, max_entries);
+    if unpacked.is_err() {
+        // Never follows a link inside.
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    unpacked
+}
+
+fn unpack_into(
+    tools: &Tools,
+    zip: &Path,
+    dest: &Path,
+    top: &str,
+    t: &Timing,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<PathBuf, String> {
+    let mut watch = || {
+        let (entries, bytes) = tree_size(dest, max_entries);
+        if entries > max_entries || bytes > max_bytes {
+            return Err(format!(
+                "the app's archive unpacks to more than {} MiB or {max_entries} files; stopped, not installed",
+                max_bytes >> 20
+            ));
+        }
+        Ok(())
+    };
+    let r = run_watched(
         &tools.ditto,
         &[
             OsStr::new("-x"),
@@ -498,8 +699,15 @@ pub fn unpack(tools: &Tools, zip: &Path, dest: &Path, t: &Timing) -> Result<Path
             dest.as_os_str(),
         ],
         t.install,
+        &mut watch,
     )
-    .map_err(|e| format!("couldn't unpack the app: {e}"))?;
+    .map_err(|e| {
+        if e.starts_with("the app's archive") {
+            e
+        } else {
+            format!("couldn't unpack the app: {e}")
+        }
+    })?;
     if !r.ok {
         return Err(format!(
             "couldn't unpack the app: {}",
@@ -511,7 +719,7 @@ pub fn unpack(tools: &Tools, zip: &Path, dest: &Path, t: &Timing) -> Result<Path
         .flatten()
         .map(|e| e.file_name())
         .collect();
-    let src = dest.join(&top);
+    let src = dest.join(top);
     if names.len() != 1 || !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
         return Err("the app's archive didn't unpack into one app folder; not installed".into());
     }
@@ -519,7 +727,8 @@ pub fn unpack(tools: &Tools, zip: &Path, dest: &Path, t: &Timing) -> Result<Path
     if top != "App.app" {
         std::fs::rename(&src, &app).map_err(|e| format!("can't rename the app: {e}"))?;
     }
-    check_tree(&app).map_err(|e| format!("the app is refused: {e}; not installed"))?;
+    check_tree_capped(&app, max_bytes, max_entries)
+        .map_err(|e| format!("the app is refused: {e}; not installed"))?;
     Ok(app)
 }
 

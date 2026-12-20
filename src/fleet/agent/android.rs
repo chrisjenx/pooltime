@@ -433,6 +433,17 @@ pub(super) fn run<S: AsRef<OsStr>>(
     args: &[S],
     limit: Duration,
 ) -> Result<Ran, String> {
+    run_watched(prog, args, limit, &mut || Ok(()))
+}
+
+/// [`run`], calling `watch` every quarter second while the tool runs: when it answers an error,
+/// the tool's process group is killed and that error is the answer.
+pub(super) fn run_watched<S: AsRef<OsStr>>(
+    prog: &Path,
+    args: &[S],
+    limit: Duration,
+    watch: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Ran, String> {
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -467,10 +478,20 @@ pub(super) fn run<S: AsRef<OsStr>>(
         });
     }
     let deadline = Instant::now() + limit;
+    let mut next_watch = Instant::now() + Duration::from_millis(250);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if Instant::now() < deadline => {
+                if Instant::now() >= next_watch {
+                    next_watch = Instant::now() + Duration::from_millis(250);
+                    if let Err(e) = watch() {
+                        kill_group(&mut child);
+                        return Err(e);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20))
+            }
             other => {
                 kill_group(&mut child);
                 return Err(match other {
