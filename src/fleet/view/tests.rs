@@ -1675,9 +1675,9 @@ mod assistant {
     #[test]
     fn l_cycles_project_level_and_c_cycles_care() {
         let mut a = mode_app();
-        // On the first row, an item of project shop-app: l cycles that project's level (the
-        // resolved one, shadow) to safe.
-        let act = ch(&mut a, 'l');
+        // On the first row, an item of project shop-app: l opens the picker on that project's
+        // level (the resolved one, shadow); one step right and enter set safe.
+        let act = pick(&mut a, 'l');
         assert_eq!(
             act,
             Action::AssistantSetting {
@@ -1694,7 +1694,7 @@ mod assistant {
         for _ in 0..4 {
             press(&mut a, KeyCode::Down);
         }
-        let act = ch(&mut a, 'l');
+        let act = pick(&mut a, 'l');
         assert_eq!(
             act,
             Action::AssistantSetting {
@@ -1706,7 +1706,7 @@ mod assistant {
                 care: None,
             }
         );
-        let act = ch(&mut a, 'c');
+        let act = pick(&mut a, 'c');
         assert_eq!(
             act,
             Action::AssistantSetting {
@@ -1728,7 +1728,7 @@ mod assistant {
         for _ in 0..5 {
             let Action::AssistantSetting {
                 level: Some(next), ..
-            } = ch(&mut b, 'l')
+            } = pick(&mut b, 'l')
             else {
                 panic!("l sets a level")
             };
@@ -1770,7 +1770,7 @@ mod assistant {
         with_brief(&mut a, |b| {
             b.levels = BTreeMap::from([("laptop-SSE:RVRoutes".to_owned(), Level::Safe)]);
         });
-        let act = ch(&mut a, 'L');
+        let act = pick(&mut a, 'L');
         assert_eq!(
             act,
             Action::AssistantSetting {
@@ -1797,8 +1797,15 @@ mod assistant {
         .unwrap()
     }
 
+    /// `key` opens the footer's picker, one step right, `enter` sets it.
+    fn pick(a: &mut App, key: char) -> Action {
+        assert_eq!(ch(a, key), Action::None, "nothing is sent before enter");
+        press(a, KeyCode::Right);
+        press(a, KeyCode::Enter)
+    }
+
     fn level_sent(a: &mut App, key: char) -> Option<Level> {
-        match ch(a, key) {
+        match pick(a, key) {
             Action::AssistantSetting { level, .. } => level,
             _ => None,
         }
@@ -1823,14 +1830,14 @@ mod assistant {
         // Nothing stored: from the level in effect.
         let mut a = on_item_with(capped("shop-app", "watch", None, "autopilot"));
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Shadow));
-        // Capped at off: nothing to step through, and it says why.
+        // Capped at off: nothing to step through, and it says why (not as an error).
         let mut a = on_item_with(capped("shop-app", "off", Some("safe"), "off"));
         assert_eq!(ch(&mut a, 'l'), Action::None);
         let status = a.status_now(Instant::now()).unwrap();
-        assert!(
-            status.error && status.text.contains("max_level"),
-            "{}",
-            status.text
+        assert!(!status.error, "{}", status.text);
+        assert_eq!(
+            status.text,
+            "default is capped at off (max_level in the server's config)"
         );
         // A server that sends neither (older): as before, from the level shown.
         let mut a = on_item_with(project(
@@ -1841,6 +1848,117 @@ mod assistant {
             figures(json!({})),
         ));
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+    }
+
+    #[test]
+    fn l_opens_a_footer_picker_that_sends_nothing_until_enter() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "safe"));
+        assert_eq!(ch(&mut a, 'l'), Action::None);
+        let foot = lines_of(&a, 140, 30).pop().unwrap();
+        assert_eq!(
+            foot.trim(),
+            "shop-app level: off · watch · [shadow] · safe · autopilot (capped)  ←/→ choose · enter set · esc cancel"
+        );
+        let buf = rendered(&a, 140, 30);
+        let (x, y) = find(&buf, "autopilot (capped)");
+        assert!(
+            buf[(x, y)].modifier.contains(Modifier::DIM),
+            "above the cap: dim"
+        );
+        // Right past the cap wraps to off; esc sends nothing.
+        press(&mut a, KeyCode::Right);
+        press(&mut a, KeyCode::Right);
+        assert!(lines_of(&a, 140, 30).pop().unwrap().contains("[off]"));
+        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
+        assert!(!lines_of(&a, 140, 30).pop().unwrap().contains("level:"));
+        assert_eq!(a.mode, ViewMode::Assistant, "esc closed only the picker");
+        // Care: the same, its three values.
+        ch(&mut a, 'c');
+        let foot = lines_of(&a, 140, 30).pop().unwrap();
+        assert!(
+            foot.contains("shop-app care: strict · [normal] · relaxed"),
+            "{foot}"
+        );
+        press(&mut a, KeyCode::Left);
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantSetting {
+                scope: Scope::Project {
+                    profile: "default".into(),
+                    project: "shop-app".into()
+                },
+                level: None,
+                care: Some(Care::Strict),
+            }
+        );
+    }
+
+    #[test]
+    fn a_capped_project_says_so_and_its_suggestion_asks_in_the_text_colour() {
+        let mut a = mode_app();
+        let mut work = capped("work-app", "off", Some("safe"), "off");
+        work.figures.sent = 2;
+        work.figures.kept = 2;
+        let mut home = project(
+            "default",
+            "homelab",
+            "safe",
+            "relaxed",
+            figures(json!({"sent": 11, "kept": 11})),
+        );
+        home.suggestion = serde_json::from_value(json!({"raise": "autopilot"})).unwrap();
+        let ov = a.assistant.overview.clone().unwrap();
+        load(&mut a, ov, vec![home, work]);
+        let lines = lines_of(&a, 140, 30);
+        assert!(lines[row_with(&lines, "Projects")].contains("since level set (max 2 weeks)"));
+        let row = &lines[row_with(&lines, "work-app")];
+        assert!(
+            row.contains("capped at off by the profile (set: safe) · 2 sent · 2 kept"),
+            "{row}"
+        );
+        let buf = rendered(&a, 140, 30);
+        assert_eq!(fg_at(&buf, "move to autopilot?").0, Color::Reset);
+        assert!(!lines[row_with(&lines, "homelab")].contains("l to change"));
+        // On its row, what to do about it.
+        for _ in 0..3 {
+            press(&mut a, KeyCode::Down);
+        }
+        let lines = lines_of(&a, 140, 30);
+        let row = &lines[row_with(&lines, "homelab")];
+        assert!(
+            row.contains("move to autopilot? · l to change · x to dismiss"),
+            "{row}"
+        );
+    }
+
+    #[test]
+    fn paused_says_what_runs_and_project_levels_show_shadow() {
+        let mut a = mode_app();
+        with_brief(&mut a, |b| b.paused = true);
+        let lines = lines_of(&a, 120, 30);
+        row_with(
+            &lines,
+            "Paused: nothing is sent, everything runs at shadow · P to resume",
+        );
+        let home = &lines[row_with(&lines, "homelab")];
+        assert!(
+            home.contains("shadow (paused)") && !home.contains("safe "),
+            "{home}"
+        );
+        let shop = lines
+            .iter()
+            .find(|l| l.contains("shop-app ") && l.contains("strict"))
+            .unwrap();
+        assert!(!shop.contains("(paused)"), "already at shadow: {shop}");
+        // The footer offers resume.
+        for _ in 0..3 {
+            press(&mut a, KeyCode::Down);
+        }
+        let foot = lines_of(&a, 120, 30).pop().unwrap();
+        assert!(
+            foot.contains("P resume") && !foot.contains("P pause all"),
+            "{foot}"
+        );
     }
 
     #[test]
@@ -2452,7 +2570,7 @@ mod assistant {
         let st = a.status_now(Instant::now()).expect("said why");
         assert!(st.error && st.text.contains("paused"), "{}", st.text);
         // The project's level is not pause-capped: `l` still works.
-        assert!(matches!(ch(&mut a, 'l'), Action::AssistantSetting { .. }));
+        assert!(matches!(pick(&mut a, 'l'), Action::AssistantSetting { .. }));
     }
 
     #[test]

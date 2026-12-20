@@ -311,6 +311,45 @@ struct Compose {
     label: String,
 }
 
+/// The footer's picker for a level or a care: nothing is sent until `enter`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Picker {
+    scope: Scope,
+    /// What the footer names: the project, or "project · session".
+    label: String,
+    /// `Some(cap)` for a level (values above the cap can't be picked), `None` for a care.
+    cap: Option<Level>,
+    /// Where it stands, in [`LEVELS`] or [`CARES`].
+    at: usize,
+}
+
+impl Picker {
+    fn len(&self) -> usize {
+        if self.cap.is_some() {
+            LEVELS.len()
+        } else {
+            CARES.len()
+        }
+    }
+
+    fn allowed(&self, at: usize) -> bool {
+        self.cap.is_none_or(|cap| LEVELS[at] <= cap)
+    }
+
+    /// One step left or right, past the values above the cap, wrapping.
+    fn step(&mut self, delta: isize) {
+        let n = self.len() as isize;
+        let mut at = self.at as isize;
+        for _ in 0..n {
+            at = (at + delta).rem_euclid(n);
+            if self.allowed(at as usize) {
+                break;
+            }
+        }
+        self.at = at as usize;
+    }
+}
+
 /// An answer the server wanted a second thought about (a 409 that `force` overrides).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Confirm {
@@ -350,6 +389,8 @@ pub struct State {
     /// The level last sent for a scope, at the brief's version then: the next `l` or `L` on it
     /// steps from there until a later fetch says where it stands.
     pending: Option<(Scope, Level, u64)>,
+    /// The level or care picker open in the footer.
+    picker: Option<Picker>,
 }
 
 /// An open item card: which item, and what its own fetch brought.
@@ -398,6 +439,7 @@ impl State {
 
     /// Leaving the mode: nothing typed or asked carries over.
     pub fn leave(&mut self) {
+        self.picker = None;
         self.card = None;
         self.compose = None;
         self.confirm = None;
@@ -650,23 +692,6 @@ pub fn force_reason(message: &str) -> Option<String> {
     Some(why.to_owned())
 }
 
-/// The next level in the cycle `l` steps through (off, watch, shadow, safe, autopilot, then off).
-pub fn next_level(level: Level) -> Level {
-    let at = LEVELS.iter().position(|l| *l == level).unwrap_or(0);
-    LEVELS[(at + 1) % LEVELS.len()]
-}
-
-/// The next level after `level` within off up to `cap`, wrapping to off; a level above the cap
-/// (stored before the cap was lowered) wraps to off too.
-pub fn next_level_within(level: Level, cap: Level) -> Level {
-    let next = next_level(level);
-    if level >= cap || next > cap {
-        Level::Off
-    } else {
-        next
-    }
-}
-
 /// The status line for a setting the server stored: `{name}: level …, care …`, the level as it
 /// stands ("autopilot (capped at safe)", "default (watch)") when the server says what is in
 /// effect.
@@ -680,12 +705,6 @@ pub fn setting_words(name: &str, v: &serde_json::Value) -> String {
     };
     let care = word("care").unwrap_or_else(|| "default".to_owned());
     format!("{name}: level {level}, care {care}")
-}
-
-/// The next care in the cycle `c` steps through (strict, normal, relaxed, then strict).
-pub fn next_care(care: Care) -> Care {
-    let at = CARES.iter().position(|c| *c == care).unwrap_or(0);
-    CARES[(at + 1) % CARES.len()]
 }
 
 /// `HH:MM` on this machine's clock.
@@ -753,6 +772,22 @@ fn stall_label(stall: &str) -> &'static str {
 /// The track record in one line: how shadow decisions matched, what was sent and kept, and the
 /// level the figures argue for.
 pub fn figures_text(p: &ProjectRow) -> String {
+    let mut parts = vec![figures_only(p)];
+    parts.extend(suggestion_text(p));
+    parts.retain(|t| !t.is_empty());
+    parts.join(" · ")
+}
+
+/// The level the figures argue for, as a question.
+fn suggestion_text(p: &ProjectRow) -> Option<String> {
+    match p.suggestion {
+        Some(Suggest::Raise(to) | Suggest::Lower(to)) => Some(format!("move to {}?", to.as_str())),
+        None => None,
+    }
+}
+
+/// The figures alone, without the suggestion.
+fn figures_only(p: &ProjectRow) -> String {
     let f = &p.figures;
     let mut parts = Vec::new();
     let shadow = f.shadow_matched + f.shadow_differed;
@@ -775,10 +810,23 @@ pub fn figures_text(p: &ProjectRow) -> String {
     if f.wrong > 0 {
         parts.push(format!("{} wrong", f.wrong));
     }
-    if let Some(Suggest::Raise(to) | Suggest::Lower(to)) = p.suggestion {
-        parts.push(format!("move to {}?", to.as_str()));
-    }
     parts.join(" · ")
+}
+
+/// `pieces` one after another in at most `room` columns, the last that fits cut with `…`.
+fn fit_spans(pieces: Vec<(String, Style)>, room: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut used = 0;
+    for (text, style) in pieces {
+        let left = room.saturating_sub(used);
+        if left == 0 {
+            break;
+        }
+        let t = truncate(&text, left);
+        used += t.chars().count();
+        out.push(Span::styled(t, style));
+    }
+    out
 }
 
 fn budget_text(b: &Budget) -> String {
@@ -975,7 +1023,8 @@ impl App {
     /// The level shown for a session: the one the server gave for it, else the one the brief
     /// gives (sessions at shadow or above), else its project's, else what the item was made at.
     fn assistant_level_of(&self, i: &AItem) -> Level {
-        self.assistant_session_levels(&i.session_id)
+        let level = self
+            .assistant_session_levels(&i.session_id)
             .map(|l| l.level)
             .or_else(|| {
                 self.snap
@@ -987,7 +1036,13 @@ impl App {
                 self.assistant_project(&i.profile, &i.project)
                     .map(|p| p.level)
             })
-            .unwrap_or(i.level)
+            .unwrap_or(i.level);
+        // The server caps a session's level while paused; a project's it does not.
+        if self.assistant_paused() {
+            level.min(Level::Shadow)
+        } else {
+            level
+        }
     }
 
     /// What `l` steps a project from, and the cap it wraps at: its stored level (else the one
@@ -1259,6 +1314,9 @@ impl App {
                 }
                 _ => Action::None,
             };
+        }
+        if self.assistant.picker.is_some() {
+            return self.picker_key(key);
         }
         if self.assistant.compose.is_some() {
             return self.compose_key(key);
@@ -1590,12 +1648,12 @@ impl App {
     }
 
     /// `l`: the level of the project under the cursor (of an item's project too); `L`: the
-    /// override of an item's own session. Each steps from the stored level (the one in effect
-    /// when none is stored, or the one just sent until a fetch says otherwise) and wraps within
-    /// off up to the profile's cap.
+    /// override of an item's own session. Opens the footer's picker on the stored level (the
+    /// one in effect when none is stored, or the one just sent until a fetch says otherwise),
+    /// with the values above the profile's cap shown but not pickable.
     fn assistant_level(&mut self, session: bool, now: Instant) -> Action {
         let rows = self.assistant_rows();
-        let (scope, current, cap) = match rows.into_iter().nth(self.assistant.idx) {
+        let (scope, label, profile, current, cap) = match rows.into_iter().nth(self.assistant.idx) {
             Some(Row::Item(_)) if session && self.assistant_paused() => {
                 self.set_status(
                     "paused: levels are capped at shadow, so a session's level can't be set; resume first",
@@ -1612,7 +1670,13 @@ impl App {
                     ),
                     None => (self.assistant_level_of(i), Level::Autopilot),
                 };
-                (Scope::Session(i.session_id.clone()), base, cap)
+                (
+                    Scope::Session(i.session_id.clone()),
+                    item_label(i),
+                    i.profile.clone(),
+                    base,
+                    cap,
+                )
             }
             Some(Row::Item(i)) if i.project.is_empty() => {
                 self.set_status(
@@ -1629,6 +1693,8 @@ impl App {
                         profile: i.profile.clone(),
                         project: i.project.clone(),
                     },
+                    i.project.clone(),
+                    i.profile.clone(),
                     base,
                     cap,
                 )
@@ -1640,6 +1706,8 @@ impl App {
                         profile: p.profile.clone(),
                         project: p.project.clone(),
                     },
+                    p.project.clone(),
+                    p.profile.clone(),
                     base,
                     cap,
                 )
@@ -1655,9 +1723,15 @@ impl App {
             }
         };
         if cap == Level::Off {
+            // Not an error: the profile's owner chose it.
+            let who = if profile.is_empty() {
+                "This profile".to_owned()
+            } else {
+                self.profile_label(&profile)
+            };
             self.set_status(
-                "this profile is capped at off: raise its max_level in the server's config",
-                true,
+                format!("{who} is capped at off (max_level in the server's config)"),
+                false,
                 now,
             );
             return Action::None;
@@ -1666,24 +1740,24 @@ impl App {
             Some((s, l, _)) if *s == scope => *l,
             _ => current,
         };
-        let next = next_level_within(current, cap);
-        let version = self.snap.assistant.as_ref().map_or(0, |b| b.version);
-        self.assistant.pending = Some((scope.clone(), next, version));
-        Action::AssistantSetting {
+        self.assistant.picker = Some(Picker {
             scope,
-            level: Some(next),
-            care: None,
-        }
+            label,
+            cap: Some(cap),
+            at: LEVELS.iter().position(|l| *l == current).unwrap_or(0),
+        });
+        Action::None
     }
 
     fn assistant_care(&mut self, now: Instant) -> Action {
         let rows = self.assistant_rows();
-        let (scope, current) = match rows.into_iter().nth(self.assistant.idx) {
+        let (scope, label, current) = match rows.into_iter().nth(self.assistant.idx) {
             Some(Row::Item(i)) if !i.project.is_empty() => (
                 Scope::Project {
                     profile: i.profile.clone(),
                     project: i.project.clone(),
                 },
+                i.project.clone(),
                 self.assistant_project(&i.profile, &i.project)
                     .map_or(i.care, |p| p.care),
             ),
@@ -1692,6 +1766,7 @@ impl App {
                     profile: p.profile.clone(),
                     project: p.project.clone(),
                 },
+                p.project.clone(),
                 p.care,
             ),
             _ => {
@@ -1699,11 +1774,90 @@ impl App {
                 return Action::None;
             }
         };
-        Action::AssistantSetting {
+        self.assistant.picker = Some(Picker {
             scope,
-            level: None,
-            care: Some(next_care(current)),
+            label,
+            cap: None,
+            at: CARES.iter().position(|c| *c == current).unwrap_or(0),
+        });
+        Action::None
+    }
+
+    /// Keys while the footer's picker is open: ←/→ (or the key that opened it) choose,
+    /// `enter` sets it, `esc` cancels.
+    fn picker_key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(picker) = self.assistant.picker.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Char('s') if ctrl => {
+                self.switch_view();
+            }
+            KeyCode::Left | KeyCode::Up => picker.step(-1),
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => picker.step(1),
+            KeyCode::Char('l' | 'L') if picker.cap.is_some() => picker.step(1),
+            KeyCode::Char('c') if picker.cap.is_none() => picker.step(1),
+            KeyCode::Esc => self.assistant.picker = None,
+            KeyCode::Enter => {
+                let Some(picker) = self.assistant.picker.take() else {
+                    return Action::None;
+                };
+                if picker.cap.is_none() {
+                    return Action::AssistantSetting {
+                        scope: picker.scope,
+                        level: None,
+                        care: Some(CARES[picker.at]),
+                    };
+                }
+                if !picker.allowed(picker.at) {
+                    // Opened on a level above the cap and left there: nothing to set.
+                    return Action::None;
+                }
+                let level = LEVELS[picker.at];
+                let version = self.snap.assistant.as_ref().map_or(0, |b| b.version);
+                self.assistant.pending = Some((picker.scope.clone(), level, version));
+                return Action::AssistantSetting {
+                    scope: picker.scope,
+                    level: Some(level),
+                    care: None,
+                };
+            }
+            _ => {}
         }
+        Action::None
+    }
+
+    /// The footer while the level or care picker is open: the values, the one chosen in
+    /// brackets, those above the cap dim.
+    pub fn assistant_picker_line(&self) -> Option<Line<'static>> {
+        let p = self.assistant.picker.as_ref()?;
+        let grey = Style::new().fg(GREY);
+        let (what, names): (&str, Vec<&str>) = match p.cap {
+            Some(_) => ("level", LEVELS.iter().map(|l| l.as_str()).collect()),
+            None => ("care", CARES.iter().map(|c| c.as_str()).collect()),
+        };
+        let mut spans = vec![Span::styled(format!("  {} {what}: ", p.label), grey)];
+        for (n, name) in names.iter().enumerate() {
+            if n > 0 {
+                spans.push(Span::styled(" · ", grey));
+            }
+            if n == p.at {
+                spans.push(Span::styled(
+                    format!("[{name}]"),
+                    Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD),
+                ));
+            } else if p.allowed(n) {
+                spans.push(Span::raw(name.to_string()));
+            } else {
+                spans.push(Span::styled(
+                    format!("{name} (capped)"),
+                    grey.add_modifier(Modifier::DIM),
+                ));
+            }
+        }
+        spans.push(Span::styled("  ←/→ choose · enter set · esc cancel", grey));
+        Some(Line::from(spans))
     }
 
     fn assistant_resolve(&mut self, what: Resolve, now: Instant) -> Action {
@@ -1809,6 +1963,10 @@ impl App {
             Some(Row::Project(_)) => vec!["l level", "c care", "P pause all"],
             None => vec![],
         };
+        if self.assistant_paused() {
+            keys.retain(|k| *k != "P pause all");
+            keys.push("P resume");
+        }
         keys.push("? help");
         keys.join(" · ")
     }
@@ -2087,7 +2245,7 @@ impl App {
         }
         if self.snap.assistant.as_ref().is_some_and(|b| b.paused) {
             out.push(Line::styled(
-                " Paused: nothing is sent",
+                " Paused: nothing is sent, everything runs at shadow · P to resume",
                 Style::new().fg(AMBER),
             ));
         }
@@ -2204,13 +2362,28 @@ impl App {
             .max()
             .unwrap_or(0)
             .clamp(8, (width / 3).max(8));
+        // Paused: a level above shadow runs at shadow, and says so.
+        let paused = self.assistant_paused();
+        let level_word = |p: &ProjectRow| -> String {
+            if paused && p.level > Level::Shadow {
+                "shadow (paused)".into()
+            } else {
+                p.level.as_str().into()
+            }
+        };
+        let level_w = projects
+            .iter()
+            .map(|p| level_word(p).chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(LEVEL_WIDTH);
         out.push(Line::from(vec![
             Span::styled(" Projects", bold),
             Span::styled(
                 format!(
-                    "{}{}{}last 2 weeks",
+                    "{}{}{}since level set (max 2 weeks)",
                     " ".repeat((name_w + 3).saturating_sub(9)),
-                    pad("level", LEVEL_WIDTH + 2),
+                    pad("level", level_w + 2),
                     pad("care", CARE_WIDTH + 2)
                 ),
                 grey,
@@ -2241,13 +2414,36 @@ impl App {
             } else {
                 Style::new()
             };
-            let used = 2 + name_w + 2 + LEVEL_WIDTH + 2 + CARE_WIDTH + 2;
-            out.push(Line::from(vec![
+            let used = 2 + name_w + 2 + level_w + 2 + CARE_WIDTH + 2;
+            // The figures column: a cap that holds the stored level down, the figures, then
+            // the suggestion (in the text colour: it asks something of the owner).
+            let mut said: Vec<String> = Vec::new();
+            if let (Some(stored), Some(max)) = (p.stored_level, p.max_level) {
+                if stored > max {
+                    said.push(format!(
+                        "capped at {} by the profile (set: {})",
+                        max.as_str(),
+                        stored.as_str()
+                    ));
+                }
+            }
+            said.push(figures_only(p));
+            said.retain(|t| !t.is_empty());
+            let mut pieces = vec![(said.join(" · "), grey)];
+            if let Some(sugg) = suggestion_text(p) {
+                let sep = if pieces[0].0.is_empty() { "" } else { " · " };
+                pieces.push((sep.to_owned(), grey));
+                pieces.push((sugg, Style::new()));
+                if selected {
+                    pieces.push((" · l to change · x to dismiss".to_owned(), grey));
+                }
+            }
+            let mut spans = vec![
                 Span::styled(mark, Style::new().fg(LAVENDER)),
                 Span::styled(pad(&truncate(&p.project, name_w), name_w), name_style),
                 Span::raw("  "),
                 Span::styled(
-                    pad(p.level.as_str(), LEVEL_WIDTH),
+                    pad(&level_word(p), level_w),
                     Style::new().fg(if p.level == Level::Off {
                         DARK_GREY
                     } else {
@@ -2257,8 +2453,9 @@ impl App {
                 Span::raw("  "),
                 Span::styled(pad(p.care.as_str(), CARE_WIDTH), grey),
                 Span::raw("  "),
-                Span::styled(truncate(&figures_text(p), width.saturating_sub(used)), grey),
-            ]));
+            ];
+            spans.extend(fit_spans(pieces, width.saturating_sub(used)));
+            out.push(Line::from(spans));
             at += 1;
         }
         if projects.is_empty() {
@@ -2634,26 +2831,29 @@ mod tests {
     }
 
     #[test]
-    fn levels_and_cares_cycle_and_wrap() {
-        let mut level = Level::Off;
+    fn the_picker_steps_past_capped_levels_and_wraps() {
+        let mut p = Picker {
+            scope: Scope::Session("s".into()),
+            label: "x".into(),
+            cap: Some(Level::Safe),
+            at: 2,
+        };
         let mut seen = vec![];
-        for _ in 0..6 {
-            level = next_level(level);
-            seen.push(level);
+        for _ in 0..4 {
+            p.step(1);
+            seen.push(LEVELS[p.at]);
         }
-        assert_eq!(
-            seen,
-            [
-                Level::Watch,
-                Level::Shadow,
-                Level::Safe,
-                Level::Autopilot,
-                Level::Off,
-                Level::Watch
-            ]
-        );
-        assert_eq!(next_care(Care::Strict), Care::Normal);
-        assert_eq!(next_care(Care::Relaxed), Care::Strict);
+        assert_eq!(seen, [Level::Safe, Level::Off, Level::Watch, Level::Shadow]);
+        p.at = 0;
+        p.step(-1);
+        assert_eq!(LEVELS[p.at], Level::Safe, "left from off wraps to the cap");
+        let mut care = Picker {
+            cap: None,
+            at: 2,
+            ..p
+        };
+        care.step(1);
+        assert_eq!(CARES[care.at], Care::Strict);
     }
 
     #[test]

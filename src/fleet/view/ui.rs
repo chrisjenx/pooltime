@@ -592,6 +592,12 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
             ),
         ]);
     }
+    if let Some(line) = app
+        .assistant_picker_line()
+        .filter(|_| app.mode == ViewMode::Assistant)
+    {
+        return line;
+    }
     if app.mode == ViewMode::Assistant && app.assistant.confirming() {
         return Line::styled(
             format!("  {}", footer_text(app, now, width, head)),
