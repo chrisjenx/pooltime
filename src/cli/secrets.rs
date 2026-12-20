@@ -68,8 +68,23 @@ enum Input<'a> {
     Missing,
 }
 
-/// `pooltime secrets …`. Runs with no async runtime.
+/// `pooltime secrets …`. Runs with no async runtime. `run` exits as env(1) does: 125 when
+/// pooltime itself fails, 126 or 127 when the command can't start, else the command's code.
 pub fn run(cmd: SecretsCmd) -> Result<i32> {
+    let is_run = matches!(cmd, SecretsCmd::Run(_));
+    match dispatch(cmd) {
+        Err(e) if is_run => Ok(failed(&e, &mut std::io::stderr().lock())),
+        r => r,
+    }
+}
+
+/// Says `e` and gives `run`'s exit code for pooltime's own failure.
+fn failed(e: &anyhow::Error, err: &mut dyn Write) -> i32 {
+    let _ = writeln!(err, "error: {e:#}");
+    crate::secrets::run::EXIT_FAILED
+}
+
+fn dispatch(cmd: SecretsCmd) -> Result<i32> {
     if !cfg!(target_os = "macos") {
         bail!(NEEDS_MACOS);
     }
@@ -103,14 +118,18 @@ pub fn run(cmd: SecretsCmd) -> Result<i32> {
             )?;
             Ok(0)
         }
-        SecretsCmd::Run(a) => {
-            let source = source(&store, &make)?;
-            let (keys, skipped) = source.keys(&a.collection)?;
-            // Not held while the command runs: its output goes to stderr too.
-            say_skipped(&skipped, &mut std::io::stderr().lock());
-            crate::secrets::run::run(keys, a.only.as_deref(), &a.cmd)
-        }
+        SecretsCmd::Run(a) => run_with(&a, &store, &make),
     }
+}
+
+/// `run`: reads the collection's keys, then runs the command with them. An error is pooltime's
+/// own failure; the command's exit code (or 126/127) is `Ok`.
+fn run_with(a: &RunArgs, store: &dyn CredStore, make: MakeSource) -> Result<i32> {
+    let source = source(store, make)?;
+    let (keys, skipped) = source.keys(&a.collection)?;
+    // Not held while the command runs: its output goes to stderr too.
+    say_skipped(&skipped, &mut std::io::stderr().lock());
+    crate::secrets::run::run(keys, a.only.as_deref(), &a.cmd)
 }
 
 /// The source for the stored login.
@@ -144,13 +163,16 @@ fn setup(
     };
     store.save(&creds)?;
     writeln!(out, "Saved the Bitwarden login in {CREDS_FILE}.")?;
-    bw::reset_state(bw_state)?;
-    let names = make(creds).and_then(|s| s.collections()).map_err(|e| {
+    let stays_saved = |e: anyhow::Error| {
         anyhow!(
             "{e:#}\nThe login stays saved in {CREDS_FILE}: once Bitwarden is fixed, check with \
              `pooltime secrets list`, or run `pooltime secrets setup` again to change it."
         )
-    })?;
+    };
+    bw::reset_state(bw_state).map_err(stays_saved)?;
+    let names = make(creds)
+        .and_then(|s| s.collections())
+        .map_err(stays_saved)?;
     if names.is_empty() {
         writeln!(
             out,
@@ -253,13 +275,28 @@ fn say_skipped(skipped: &[String], err: &mut dyn Write) {
     }
 }
 
-/// `pooltime agent doctor`'s lines for deploy keys (none off macOS).
+/// `pooltime agent doctor`'s lines for deploy keys (none off macOS). Blocking: `bw` runs.
 pub fn doctor_checks() -> Vec<Check> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    let Some(home) = crate::config::home_dir() else {
-        return Vec::new();
+    doctor_checks_in(crate::config::home_dir())
+}
+
+/// The doctor's line when [`doctor_checks`] itself failed (a panic on its thread).
+pub fn doctor_crashed(e: &dyn std::fmt::Display) -> Check {
+    Check {
+        mark: Mark::Warn,
+        text: format!("deploy keys: the check failed ({e})"),
+    }
+}
+
+fn doctor_checks_in(home: Option<PathBuf>) -> Vec<Check> {
+    let Some(home) = home else {
+        return vec![Check {
+            mark: Mark::Info,
+            text: "deploy keys: not checked (HOME is not set)".into(),
+        }];
     };
     checks(
         bw::find_bw(),
@@ -277,13 +314,19 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
     };
     let creds = store.load();
     let set_up = matches!(creds, Ok(Some(_)));
-    let mut out = vec![match &bw {
-        Some(p) => match bw::version(p, dir) {
+    // A folder problem is that, not a broken `bw`; with it, `bw` isn't run at all.
+    let folder = bw.as_ref().map(|_| bw::private_state(dir));
+    let mut out = vec![match (&bw, &folder) {
+        (Some(_), Some(Err(e))) => line(
+            if set_up { Mark::Fail } else { Mark::Warn },
+            format!("bw's folder isn't usable ({e:#})"),
+        ),
+        (Some(p), _) => match bw::version(p, dir) {
             Ok(v) => line(Mark::Ok, format!("bw {v} installed")),
             Err(e) => line(Mark::Warn, format!("bw found but not working ({e:#})")),
         },
-        None if set_up => line(Mark::Fail, bw::INSTALL_HINT.to_owned()),
-        None => line(Mark::Info, bw::INSTALL_HINT.to_owned()),
+        (None, _) if set_up => line(Mark::Fail, bw::INSTALL_HINT.to_owned()),
+        (None, _) => line(Mark::Info, bw::INSTALL_HINT.to_owned()),
     }];
     let creds = match creds {
         Ok(Some(c)) => {
@@ -307,7 +350,7 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
             return out;
         }
     };
-    let Some(bw) = bw else {
+    let (Some(bw), Some(Ok(()))) = (bw, folder) else {
         return out;
     };
     out.push(
@@ -333,6 +376,7 @@ mod tests {
     use crate::secrets::bw::tests::Stub;
     use crate::secrets::store::MemStore;
     use clap::Parser;
+    use std::os::unix::fs::PermissionsExt;
 
     fn creds() -> Creds {
         Creds {
@@ -477,6 +521,109 @@ mod tests {
         assert!(e.contains("unlock") && e.contains("stays saved"), "{e}");
         assert!(!e.contains("FAKE"), "{e}");
         assert_eq!(*store.0.borrow(), Some(creds()));
+    }
+
+    #[test]
+    fn setup_keeps_the_login_when_bw_state_cant_be_cleared() {
+        let s = Stub::new();
+        // A folder in bw's state that can't be emptied.
+        let stuck = s.state().join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("f"), "x").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let store = MemStore::default();
+        let mut lines: &[u8] = b"user.ID-FAKE\nSECRET-FAKE\nPW-FAKE\n";
+        let e = setup(
+            Input::Lines(&mut lines),
+            &store,
+            &maker(&s),
+            &s.state(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = format!("{e:#}");
+        assert!(e.contains("clear") && e.contains("stays saved"), "{e}");
+        assert!(e.contains("pooltime secrets setup"), "{e}");
+        assert!(!e.contains("FAKE"), "{e}");
+        assert_eq!(*store.0.borrow(), Some(creds()));
+    }
+
+    #[test]
+    fn doctor_names_a_folder_problem_as_such() {
+        let s = Stub::new();
+        let store = MemStore::default();
+        *store.0.borrow_mut() = Some(creds());
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(s.state().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), s.state()).unwrap();
+        let c = checks(Some(s.bw()), &s.state(), &store);
+        let text = shown(&c);
+        assert!(!text.contains("not working"), "{text}");
+        assert!(
+            text.contains(&s.state().display().to_string()) && text.contains("symlink"),
+            "{text}"
+        );
+        assert!(c.iter().any(|c| c.mark == Mark::Fail), "{text}");
+        assert!(s.steps().is_empty(), "bw never ran: {:?}", s.steps());
+    }
+
+    fn run_args(collection: &str, only: Option<&[&str]>, cmd: &[&str]) -> RunArgs {
+        RunArgs {
+            collection: collection.into(),
+            only: only.map(|o| o.iter().map(|s| s.to_string()).collect()),
+            cmd: cmd.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// `run`'s exit code, as `pooltime secrets run` exits.
+    fn exit_code(a: &RunArgs, store: &dyn CredStore, s: &Stub) -> i32 {
+        run_with(a, store, &maker(s)).unwrap_or_else(|e| failed(&e, &mut Vec::new()))
+    }
+
+    #[test]
+    fn run_exits_like_env() {
+        let s = Stub::new();
+        s.put(
+            "items.json",
+            r#"[{"name":"A_KEY","type":1,"login":{"password":"aaaa-FAKE"}}]"#,
+        );
+        let store = MemStore::default();
+        let ok = run_args("Deploy", None, &["/bin/sh", "-c", "exit 3"]);
+        // pooltime's own failures: 125.
+        assert_eq!(exit_code(&ok, &store, &s), 125, "no setup");
+        *store.0.borrow_mut() = Some(creds());
+        let unknown = run_args("Prod", None, &["/bin/sh", "-c", "exit 0"]);
+        assert_eq!(exit_code(&unknown, &store, &s), 125, "unknown collection");
+        let only = run_args("Deploy", Some(&["NOPE"]), &["/bin/sh", "-c", "exit 0"]);
+        assert_eq!(exit_code(&only, &store, &s), 125, "unknown key");
+        // The command's own outcome.
+        assert_eq!(exit_code(&ok, &store, &s), 3);
+        let killed = run_args("Deploy", None, &["/bin/sh", "-c", "kill -TERM $$"]);
+        assert_eq!(exit_code(&killed, &store, &s), 128 + 15);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing").display().to_string();
+        assert_eq!(
+            exit_code(&run_args("Deploy", None, &[&missing]), &store, &s),
+            127
+        );
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+        let plain = plain.display().to_string();
+        assert_eq!(
+            exit_code(&run_args("Deploy", None, &[&plain]), &store, &s),
+            126
+        );
+        s.put("fail-unlock", "Invalid master password.");
+        assert_eq!(exit_code(&ok, &store, &s), 125, "bw error");
+    }
+
+    #[test]
+    fn doctor_without_home_says_so() {
+        let c = doctor_checks_in(None);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].mark, Mark::Info);
+        assert!(c[0].text.contains("HOME is not set"), "{}", c[0].text);
     }
 
     #[test]

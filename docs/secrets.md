@@ -58,7 +58,16 @@ The fleet account sees these collections:
   symlink, isn't yours, or others can read it, and says how to fix that. pooltime runs `bw` with
   its own state folder, `~/.pooltime/secrets/bw` (mode 0700), so it never touches a `bw` login of
   yours. `bw` keeps its login state and the vault there, the vault encrypted, as it always does.
-  pooltime writes no deploy key to disk.
+  pooltime writes no deploy key to disk. It refuses a symlink in place of `~/.pooltime`,
+  `~/.pooltime/secrets` or the state folder, and never changes permissions through one. A save
+  cut short (a crash between writing the new file and renaming it) can leave a temp copy of the
+  login, `.creds.tmp-…`, in the folder; the next `setup`, `list` or `run` removes it.
+- **One at a time.** Every use of `bw`'s state (`setup` emptying it, and each `list`, `run` or
+  doctor check from unlock to lock) holds a lock, `~/.pooltime/secrets/bw.lock`. A second
+  `pooltime secrets` command on the machine, such as two deploys at once, waits for the first to
+  finish with Bitwarden (the command itself runs after the lock is let go), and gives up after
+  60 seconds with `another pooltime secrets command is using Bitwarden on this machine`. A vault
+  found unlocked (a run killed before it could lock) is locked again first.
 - **Why a file, not the Keychain.** Fleet sessions on a mini run under the agent's launchd daemon,
   and there the login Keychain is locked ("User interaction is not allowed"), even while someone
   is logged in at the console. A file works with nobody there, the same way `gh` keeps its token
@@ -78,8 +87,16 @@ pooltime secrets run Deploy --only PLAY_STORE_KEY,FLY_API_TOKEN -- make release
   collection, locks the vault again, then runs the command with the keys added to its
   environment. Everything after `--` is the command, so its own flags are never taken for
   pooltime's. `--only` gives the command just the keys named; naming one the collection doesn't
-  have is an error. `run` exits with the command's exit code (128 plus the signal when a signal
-  ended it), and passes on `SIGTERM` (and `SIGINT` when there is no terminal) to the command.
+  have is an error. `run` passes on `SIGTERM` (and `SIGINT` when there is no terminal) to the
+  command.
+- `run` exits the way `env` does:
+
+  | Exit code | Meaning |
+  |---|---|
+  | 125 | pooltime itself failed: no setup, a Bitwarden error, an unknown collection or key |
+  | 126 | the command was found but couldn't be run (not executable) |
+  | 127 | the command was not found |
+  | other | the command's own exit code, or 128 plus the signal when a signal ended it |
 - The command's stdout and stderr pass through a masker: each value, and its base64 and
   URL-encoded forms, shows as `<redacted:NAME>`. Values shorter than 4 characters are not masked
   (they would mangle the output); `run` names them on stderr first.
@@ -121,6 +138,7 @@ runs can unlock (see Limits).
 | An unknown collection | the collections the fleet account can see |
 | A key name that isn't a valid variable | the name |
 | The command failed | its exit code, passed through |
+| Bitwarden busy for over 60 s | `another pooltime secrets command is using Bitwarden…` |
 
 ## Limits
 
@@ -139,14 +157,20 @@ runs can unlock (see Limits).
   machine with the login as able to read all of `Deploy`. To revoke, see Revoking.
 - **No rules guard its use yet.** Don't put `pooltime secrets run` in a profile's
   `permissions.allow`. Auto mode rules that allow it only for deploys you asked for come later.
+- **A background process keeps `run` waiting.** `run` passes on the command's output until its
+  stdout and stderr close. A command that leaves a background process holding them open (a
+  daemon it started, `cmd &` in a script) keeps `run` waiting until that process exits too.
+- **The masker can hold back the end of a line.** Output that could be the start of a key is
+  held until the next bytes show whether it is one, so the end of a line without a newline (a
+  prompt such as `Continue? `) can show a moment late, or only when the command ends.
 - **Speed.** Unlocking and syncing take about 1 to 3 seconds per run.
 
 ## Revoking
 
 Rotate the fleet account's API key and change its password in Bitwarden. Every machine then fails
 to unlock until you run `pooltime secrets setup` on it with the new login; run it on each mini
-that should keep access. A machine you don't set up again keeps a login that no longer works. To take one collection
-away, remove the fleet account's access to it.
+that should keep access. A machine you don't set up again keeps a login that no longer works. To
+take one collection away, remove the fleet account's access to it.
 
 ## Fallback: Bitwarden Secrets Manager
 

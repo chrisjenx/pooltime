@@ -1504,7 +1504,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let mut report = agent::doctor::run(&cfg).await;
             report.lines.extend(agent::doctor::local_checks(paths));
             report.lines.extend(sync_checks(&cfg, &dir));
-            report.lines.extend(super::secrets::doctor_checks());
+            // `bw` runs (and may wait for another secrets command): off the async workers.
+            report.lines.extend(
+                tokio::task::spawn_blocking(super::secrets::doctor_checks)
+                    .await
+                    .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
+            );
             for line in &report.lines {
                 println!("{line}");
             }

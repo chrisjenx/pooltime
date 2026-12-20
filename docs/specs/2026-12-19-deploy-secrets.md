@@ -95,7 +95,10 @@ Bitwarden product with its own logins to manage.
   5. runs the command with the keys added to its environment, and pipes its stdout and stderr
      through a masker that replaces every value (and its base64 and URL-encoded forms) with
      `<redacted:NAME>`;
-  6. exits with the command's code.
+  6. exits with the command's code, or as `env` does when it can't: 125 for pooltime's own
+     failure, 126 for a command that can't be run, 127 for one not found.
+  - Steps 1–4 (and setup's reset of `bw`'s state) hold `~/.pooltime/secrets/bw.lock`, waiting up
+    to 60 s for another `pooltime secrets` command; a vault found unlocked is locked first.
   - No deploy key is written to disk by pooltime.
   - `bw`'s own `data.json` in the private folder holds the vault encrypted, as `bw` always does.
 - **The source seam.** Values come from a `SecretSource` (`bw` collection now, `bws` project as the

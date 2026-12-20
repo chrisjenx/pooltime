@@ -11,10 +11,19 @@ use anyhow::{bail, Context, Result};
 use super::mask::{self, Masker};
 use super::Keys;
 
+/// What `pooltime secrets run` exits with when it fails itself (no setup, a `bw` error, an
+/// unknown collection or key), as env(1) does.
+pub const EXIT_FAILED: i32 = 125;
+/// The command was found but couldn't be run (not executable).
+pub const EXIT_CANNOT_RUN: i32 = 126;
+/// The command was not found.
+pub const EXIT_NOT_FOUND: i32 = 127;
+
 /// Runs `cmd` with `keys` (or just the `only` ones) added to this process's environment, its
 /// stdin inherited, and its stdout and stderr each passed through a [`Masker`] to ours. Returns
-/// its exit code, or 128+signal when a signal ended it. Keys too short to mask are named on
-/// stderr first.
+/// its exit code, or 128+signal when a signal ended it; [`EXIT_NOT_FOUND`] or
+/// [`EXIT_CANNOT_RUN`] (said on stderr) when it couldn't start. Keys too short to mask are named
+/// on stderr first. An error is pooltime's own failure ([`EXIT_FAILED`]).
 pub fn run(keys: Keys, only: Option<&[String]>, cmd: &[String]) -> Result<i32> {
     run_to(keys, only, cmd, std::io::stdout(), std::io::stderr())
 }
@@ -55,14 +64,26 @@ fn run_to<O: Write + Send, E: Write + Send>(
 
     let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let _signals = Forwarding::install();
-    let mut child = Command::new(program)
+    let spawned = Command::new(program)
         .args(args)
         .envs(keys.iter().map(|(k, v)| (k, v.expose())))
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running {program}"))?;
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                EXIT_NOT_FOUND
+            } else {
+                EXIT_CANNOT_RUN
+            };
+            let _ = writeln!(err, "pooltime: couldn't run {program}: {e}");
+            let _ = err.flush();
+            return Ok(code);
+        }
+    };
     started(child.id() as i32);
     let child_out = child.stdout.take().context("the command's stdout")?;
     let child_err = child.stderr.take().context("the command's stderr")?;
@@ -102,22 +123,31 @@ fn pipe(mut from: impl Read, mut masker: Masker, mut to: impl Write) {
 static RUNNING: Mutex<()> = Mutex::new(());
 /// The running command's pid, or 0.
 static CHILD: AtomicI32 = AtomicI32::new(0);
-/// A signal to pass on that arrived before the command's pid was known, or 0.
+/// The first signal to pass on that arrived before the command's pid was known, or 0.
 static PENDING: AtomicI32 = AtomicI32::new(0);
 /// `SIGINT` is passed on too (this process has no controlling terminal).
 static FORWARD_INT: AtomicBool = AtomicBool::new(false);
 
 /// Passes `SIGTERM` on to the command, and `SIGINT` too when there is no controlling terminal.
-/// With one (even with stdin piped), Ctrl-C already reaches the command, which shares our process group, so passing it
-/// on would deliver it twice; this process only has to outlive the command to pass on its last
-/// output and its exit code. A signal that comes before the command's pid is known is kept for
-/// [`started`].
+/// With one (even with stdin piped), Ctrl-C already reaches the command, which shares our
+/// process group, so passing it on would deliver it twice; this process only has to outlive the
+/// command to pass on its last output and its exit code. The first signal that comes before the
+/// command's pid is known is kept for [`started`].
 extern "C" fn forward(sig: libc::c_int) {
     if sig != libc::SIGTERM && !(sig == libc::SIGINT && FORWARD_INT.load(Ordering::SeqCst)) {
         return;
     }
-    // Recorded first, then taken by whichever of this handler and `started` sees the pid.
-    PENDING.store(sig, Ordering::SeqCst);
+    let pid = CHILD.load(Ordering::SeqCst);
+    if pid > 0 {
+        // SAFETY: kill(2) is async-signal-safe.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+        return;
+    }
+    // Kept for `started`; of several, the first.
+    let _ = PENDING.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+    // `started` may have stored the pid (and taken what was pending) since the check above.
     let pid = CHILD.load(Ordering::SeqCst);
     if pid > 0 {
         let sig = PENDING.swap(0, Ordering::SeqCst);
@@ -256,6 +286,40 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_cant_start_exits_like_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-command");
+        let not_exec = dir.path().join("not-executable");
+        std::fs::write(&not_exec, "#!/bin/sh\necho hi\n").unwrap();
+        for (path, want) in [(&missing, EXIT_NOT_FOUND), (&not_exec, EXIT_CANNOT_RUN)] {
+            let err = Captured::default();
+            let cmd = [path.display().to_string()];
+            let code = run_to(
+                Keys::default(),
+                None,
+                &cmd,
+                Captured::default(),
+                err.clone(),
+            );
+            assert_eq!(code.unwrap(), want, "{}", path.display());
+            assert!(err.text().contains("couldn't run"), "{}", err.text());
+        }
+        assert_eq!(
+            (EXIT_FAILED, EXIT_CANNOT_RUN, EXIT_NOT_FOUND),
+            (125, 126, 127)
+        );
+        let only = ["NOPE".to_owned()];
+        assert!(run_to(
+            Keys::default(),
+            Some(&only),
+            &sh("true"),
+            Captured::default(),
+            Captured::default()
+        )
+        .is_err());
+    }
+
+    #[test]
     fn only_limits_the_keys_given() {
         let k = keys(&[("A_KEY", "aaaa-FAKE"), ("B_KEY", "bbbb-FAKE")]);
         let only = ["A_KEY".to_owned()];
@@ -386,6 +450,17 @@ mod tests {
         let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let child = sleeper(true);
         forward(libc::SIGTERM);
+        started(child.id() as i32);
+        assert_eq!(ended_by(child), Some(libc::SIGTERM));
+        CHILD.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn of_two_signals_before_the_command_started_the_first_is_kept() {
+        let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let child = sleeper(true);
+        forward(libc::SIGTERM);
+        forward(libc::SIGINT);
         started(child.id() as i32);
         assert_eq!(ended_by(child), Some(libc::SIGTERM));
         CHILD.store(0, Ordering::SeqCst);
