@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::fleet::proto::{MachineInfo, ServerUpdate, UpdateState};
+use crate::fleet::proto::{MachineInfo, SelfUpdateAttempt, ServerUpdate, UpdateState};
 use crate::version::Version;
 
 /// A machine missing from the server's list this long (it restarted and the machine hasn't
@@ -90,27 +90,34 @@ impl Watch {
                 Server::Done(format!("server {} ✓", st.running))
             };
         }
-        if let Some(a) = st
-            .attempt
-            .as_ref()
-            .filter(|a| a.at_ms >= self.since_ms && !a.ok)
-        {
+        // On the target is done, even after a failed attempt (restarted by hand meanwhile).
+        if !behind && st.target.as_deref().and_then(at).is_some() && at(&st.running).is_some() {
+            return Server::Done(format!("server {} ✓", st.running));
+        }
+        if let Some(a) = self.failed_attempt(st) {
             return Server::Failed(format!("server: self-update failed: {}", a.result));
         }
-        match (at(&st.running), st.target.as_deref().and_then(at)) {
-            (Some(r), Some(t)) if r >= t => Server::Done(format!("server {} ✓", st.running)),
-            _ => Server::Waiting(format!("server {} → {target}: updating…", st.running)),
-        }
+        Server::Waiting(format!("server {} → {target}: updating…", st.running))
+    }
+
+    /// This update's self-update of the server, when it failed.
+    fn failed_attempt<'a>(&self, st: &'a ServerUpdate) -> Option<&'a SelfUpdateAttempt> {
+        st.attempt
+            .as_ref()
+            .filter(|a| a.at_ms >= self.since_ms && !a.ok)
     }
 
     /// The version machines go to: the pin; under `latest` the newest release; under `server`
     /// the server's new version when it is moving (agents are told its old one until it
-    /// restarts), else its own.
+    /// restarts), else its own. A server whose self-update failed keeps running, and telling
+    /// agents, its old version: they stay there, so that is what they are waited for.
     pub fn agents_target(&self, st: &ServerUpdate) -> Option<Version> {
         use crate::fleet::proto::TargetPolicy;
         let v = match st.policy {
             TargetPolicy::Pinned => st.agents_target.as_deref(),
-            TargetPolicy::Server if !self.server_moves => st.agents_target.as_deref(),
+            TargetPolicy::Server if !self.server_moves || self.failed_attempt(st).is_some() => {
+                st.agents_target.as_deref()
+            }
             _ => st.target.as_deref(),
         };
         v.and_then(Version::parse)
@@ -311,5 +318,50 @@ mod tests {
         assert!(matches!(w.server(&st), Server::Done(_)));
         st.running = "1.24.0".into();
         assert!(matches!(w.server(&st), Server::Failed(_)));
+    }
+
+    #[test]
+    fn a_failed_server_self_update_keeps_agents_on_its_old_version() {
+        // Under `server`, agents are told the version the server runs. Its self-update installed
+        // 1.25.0 but it never restarted: agents stay on 1.24.0, so they aren't waited for past it.
+        let w = Watch::new(vec![], 100, true);
+        let mut st = ServerUpdate {
+            running: "1.24.0".into(),
+            target: Some("1.25.0".into()),
+            agents_target: Some("1.24.0".into()),
+            policy: crate::fleet::proto::TargetPolicy::Server,
+            attempt: Some(SelfUpdateAttempt {
+                at_ms: 150,
+                ok: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(w.server(&st), Server::Failed(_)));
+        assert_eq!(w.agents_target(&st), Some(v("1.24.0")));
+        let on_old = m("a", "1.24.0", UpdateState::Current);
+        assert!(matches!(
+            w.machine(&on_old, w.agents_target(&st).as_ref()),
+            Machine::Done(_)
+        ));
+        // An earlier failure isn't this update's: agents still head for the new version.
+        st.attempt.as_mut().unwrap().at_ms = 50;
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
+        // Restarted onto the new version by hand during the watch: done, and agents are told it.
+        st.running = "1.25.0".into();
+        st.agents_target = Some("1.25.0".into());
+        assert!(matches!(w.server(&st), Server::Done(_)));
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
+        st.running = "1.24.0".into();
+        st.agents_target = Some("1.24.0".into());
+        // A pin is what agents go to, failed self-update or not.
+        st.policy = crate::fleet::proto::TargetPolicy::Pinned;
+        st.agents_target = Some("1.25.0".into());
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
+        // `latest` doesn't follow the server: agents go to the newest release regardless.
+        st.attempt.as_mut().unwrap().at_ms = 150;
+        st.policy = crate::fleet::proto::TargetPolicy::Latest;
+        st.agents_target = None;
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
     }
 }

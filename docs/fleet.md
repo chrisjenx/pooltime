@@ -2109,7 +2109,11 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
 - **Progress:** one line per machine listed when the command started, as it changes; it ends
   when the server and every machine are there. Machines that are offline, have auto-update off or
   run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
-  who is still behind and why, and exits 1.
+  who is still behind and why, and exits 1. While a machine installs, its line says which step
+  runs (`running \`brew upgrade\` (up to 30 min)`): a Homebrew install can take that long.
+- **The server's self-update failed:** the server keeps running, and naming, its old version, so
+  machines that follow it (the default) stay there too. The command says so and waits for them
+  only up to that version: fix the server (the line says why it failed) and run it again.
 - **First time:** a server older than this command answers that it can't be updated from here;
   run `pooltime server self-update` on its host once.
 
