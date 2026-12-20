@@ -1761,7 +1761,7 @@ mod assistant {
     }
 
     #[test]
-    fn only_a_named_risk_is_red_and_any_other_always_ask_is_neutral() {
+    fn every_named_risk_is_red_in_plain_words_and_only_a_permission_is_neutral() {
         let risky = |reason: &str| {
             let mut v = item(
                 1,
@@ -1780,18 +1780,33 @@ mod assistant {
             }
             a
         };
-        let a = risky("hard limit: destructive: it purges orders");
-        let lines = lines_of(&a, 120, 30);
-        let row = &lines[row_with(&lines, "shop-app · checkout-v2")];
-        assert!(row.contains("OK to run?  destructive"), "{row}");
-        let buf = rendered(&a, 120, 30);
-        assert_eq!(fg_at(&buf, "destructive").0, Color::Rgb(0xe5, 0x53, 0x4b));
-        // A class that is no risk to anything, or none named: bold, not red.
-        for reason in ["hard limit: physical step: reboot", "permission prompt"] {
+        let red = Color::Rgb(0xe5, 0x53, 0x4b);
+        for (reason, word) in [
+            ("hard limit: destructive: it purges orders", "deletes data"),
+            ("hard limit: money", "spends money"),
+            ("hard limit: going public", "goes public"),
+            ("hard limit: contacting people", "contacts someone"),
+            ("hard limit: physical step: reboot", "physical step"),
+            ("hard limit: secrets", "secrets"),
+            ("hard limit: risky deploy", "risky deploy"),
+            ("hard limit: direction", "your call"),
+        ] {
+            let a = risky(reason);
+            let lines = lines_of(&a, 120, 30);
+            let row = &lines[row_with(&lines, "shop-app · checkout-v2")];
+            assert!(
+                row.contains(&format!("OK to run?  {word}")),
+                "{reason}: {row}"
+            );
+            let buf = rendered(&a, 120, 30);
+            assert_eq!(fg_at(&buf, word).0, red, "{reason}");
+        }
+        // A permission prompt, or a kind the server doesn't name: bold, not red.
+        for reason in ["permission prompt", "hard limit: something new", ""] {
             let a = risky(reason);
             let buf = rendered(&a, 120, 30);
             let (fg, bold) = fg_at(&buf, "always asked");
-            assert!(bold && fg != Color::Rgb(0xe5, 0x53, 0x4b), "{reason}");
+            assert!(bold && fg != red, "{reason}");
         }
         // Not always asked: no tag.
         let mut plain = mode_app();

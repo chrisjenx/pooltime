@@ -1680,9 +1680,10 @@ input asks). With it off, the view looks and behaves as before.
 Needs you (in amber; a shadow item reads `question · I'd say "…"`), To check, the collapsed Handled and
 Working counts, then each project's level, care and track record since its level was set (with "move to
 autopilot?" when the figures argue for it, and "capped at off by the profile (set: safe)" when the
-profile's `max_level` holds a stored level down). An item you always decide is tagged in red when the
-server names the risk it was held for (destructive, risky deploy, money, secrets, going public), else
-"always asked" in bold. Projects are grouped by profile when more than one is shown, and `p` still
+profile's `max_level` holds a stored level down). An item you always decide is tagged in red, in plain words, with the
+hard limit it was held for ("deletes data", "spends money", "goes public", "contacts someone",
+"physical step", "secrets", "risky deploy", "your call"); a permission prompt, or a kind the server
+doesn't name, reads "always asked" in bold. Projects are grouped by profile when more than one is shown, and `p` still
 switches the profile. Letters are commands there, as ctrl-keys are in the session list, and `space`
 starts a reply, as it does there:
 

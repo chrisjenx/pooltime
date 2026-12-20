@@ -2536,20 +2536,23 @@ fn sentence(text: &str) -> String {
     }
 }
 
-/// What marks an item the owner always decides, and whether it is red: a risk the server
-/// names (the hard limit it was held for, from its reason) is red; any other always-ask item is
-/// a neutral bold "always asked" (red is kept for real risk).
+/// What marks an item the owner always decides, and whether it is red: every hard limit the
+/// server names (from its reason) is red, in plain words ("deletes data"); a permission prompt,
+/// or a kind the server doesn't name, is a neutral bold "always asked".
 fn risk_tag(i: &AItem) -> Option<(String, bool)> {
     if !i.always_ask || SENT_KINDS.contains(&i.kind.as_str()) {
         return None;
     }
     let kind = i.reason.trim().strip_prefix("hard limit: ").unwrap_or("");
     let named = [
-        ("destructive", "destructive"),
-        ("risky deploy", "risky deploy"),
-        ("money", "money"),
-        ("secrets", "secrets"),
+        ("destructive", "deletes data"),
+        ("money", "spends money"),
         ("going public", "goes public"),
+        ("contacting people", "contacts someone"),
+        ("physical step", "physical step"),
+        ("secrets", "secrets"),
+        ("risky deploy", "risky deploy"),
+        ("direction", "your call"),
     ]
     .into_iter()
     .find(|(k, _)| kind.starts_with(k));
