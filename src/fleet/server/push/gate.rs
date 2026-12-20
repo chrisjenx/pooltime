@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use super::watch::Transition;
+use super::watch::{Transition, FORGET_AFTER};
 use super::Notice;
 use crate::config::PushEvent;
 
@@ -20,6 +20,21 @@ struct Item {
     at: Instant,
     /// The devices it has reached in a catch-up that the cap cut short.
     reached: HashSet<String>,
+    /// Since when nobody can tell whether its wait goes on (its session is offline or missing):
+    /// it is kept, unsent, and forgotten [`FORGET_AFTER`] after that.
+    unknown_since: Option<Instant>,
+}
+
+/// Whether a held wait still waits on the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Still {
+    /// Yes: it goes at idle.
+    Waits,
+    /// Its session is offline or missing: kept (not sent) until it is back or for
+    /// [`FORGET_AFTER`].
+    Unknown,
+    /// Answered, or the item closed: forgotten.
+    Done,
 }
 
 /// A held move push ("Moved to", "Move stuck", "Move failed").
@@ -29,8 +44,9 @@ struct Move {
     at: Instant,
 }
 
-/// The pushes held back while the owner is active, at most one per session (a newer one
-/// replaces it, as it would replace it on the phone).
+/// The pushes held back while the owner is active, at most one per session and kind (a newer one
+/// replaces it, as it would replace it on the phone): a session's held wait and its held move
+/// are kept apart, so a move never drops a needs-input that still waits.
 #[derive(Default)]
 pub struct Held {
     items: HashMap<String, Item>,
@@ -52,13 +68,21 @@ impl Held {
         if self.len() >= HELD_MAX && !self.items.contains_key(&t.session_id) {
             return Some(t);
         }
-        self.moves.remove(&t.session_id);
+        // A newer push replaces a held "Moved to" (old news); a stuck or failed move stays.
+        if self
+            .moves
+            .get(&t.session_id)
+            .is_some_and(|m| m.notice.event == "moved")
+        {
+            self.moves.remove(&t.session_id);
+        }
         self.items.insert(
             t.session_id.clone(),
             Item {
                 transition: t,
                 at: now,
                 reached: HashSet::new(),
+                unknown_since: None,
             },
         );
         None
@@ -72,7 +96,14 @@ impl Held {
         if self.len() >= HELD_MAX && !self.moves.contains_key(&id) {
             return Some(n);
         }
-        self.items.remove(&id);
+        // A held finish is replaced; a held wait is kept (it goes at idle if it still waits).
+        if self
+            .items
+            .get(&id)
+            .is_some_and(|i| !waits(i.transition.event))
+        {
+            self.items.remove(&id);
+        }
         self.moves.insert(id, Move { notice: n, at: now });
         None
     }
@@ -86,24 +117,39 @@ impl Held {
     }
 
     /// The held pushes still worth sending now that the owner is away, in the order they
-    /// happened; what is no longer is forgotten. A wait (needs input, held item) goes while its
-    /// session `still_waiting`; a finish while its session `still_finished` (it did not start a
+    /// happened; what is no longer is forgotten. A wait (needs input, held item) goes while
+    /// `still` says it [`Still::Waits`], is kept unsent while that is [`Still::Unknown`] (for at
+    /// most [`FORGET_AFTER`]); a finish while its session `still_finished` (it did not start a
     /// new turn) and no view saw input after it (`seen_after`). What it returns stays held until
     /// [`Held::sent`] (a catch-up the cap cut short is retried).
     pub fn release(
         &mut self,
-        still_waiting: impl Fn(&str) -> bool,
+        now: Instant,
+        still: impl Fn(&Transition) -> Still,
         still_finished: impl Fn(&str) -> bool,
         seen_after: impl Fn(Instant) -> bool,
     ) -> Vec<Transition> {
         self.items.retain(|id, item| {
-            if waits(item.transition.event) {
-                still_waiting(id)
-            } else {
-                still_finished(id) && !seen_after(item.at)
+            if !waits(item.transition.event) {
+                return still_finished(id) && !seen_after(item.at);
+            }
+            match still(&item.transition) {
+                Still::Waits => {
+                    item.unknown_since = None;
+                    true
+                }
+                Still::Done => false,
+                Still::Unknown => {
+                    let since = *item.unknown_since.get_or_insert(now);
+                    now.saturating_duration_since(since) < FORGET_AFTER
+                }
             }
         });
-        let mut due: Vec<&Item> = self.items.values().collect();
+        let mut due: Vec<&Item> = self
+            .items
+            .values()
+            .filter(|i| i.unknown_since.is_none())
+            .collect();
         due.sort_by_key(|i| i.at);
         due.into_iter().map(|i| i.transition.clone()).collect()
     }
@@ -161,6 +207,14 @@ mod tests {
         }
     }
 
+    fn yes(_: &Transition) -> Still {
+        Still::Waits
+    }
+
+    fn done(_: &Transition) -> Still {
+        Still::Done
+    }
+
     fn ids(v: &[Transition]) -> Vec<(&str, PushEvent)> {
         v.iter().map(|t| (t.session_id.as_str(), t.event)).collect()
     }
@@ -172,7 +226,7 @@ mod tests {
         assert!(h.hold(t("s1", PushEvent::NeedsInput), t0).is_none());
         assert_eq!(h.len(), 1);
         // Released while it still waits, and kept until sent (a catch-up may be cut short).
-        let due = h.release(|_| true, |_| false, |_| false);
+        let due = h.release(t0, yes, |_| false, |_| false);
         assert_eq!(ids(&due), [("s1", PushEvent::NeedsInput)]);
         assert_eq!(h.len(), 1);
         h.sent("s1", PushEvent::NeedsInput);
@@ -185,7 +239,7 @@ mod tests {
         let t0 = Instant::now();
         h.hold(t("s1", PushEvent::NeedsInput), t0);
         h.hold(t("s2", PushEvent::Held), t0);
-        assert!(h.release(|_| false, |_| true, |_| false).is_empty());
+        assert!(h.release(t0, done, |_| true, |_| false).is_empty());
         assert!(h.is_empty(), "forgotten once the session stops waiting");
     }
 
@@ -200,7 +254,18 @@ mod tests {
         );
         h.hold(t("item", PushEvent::Held), t0 + Duration::from_secs(2));
         // Input after them does not matter: a wait is sent while it waits.
-        let due = h.release(|id| id != "answered", |_| false, |_| true);
+        let due = h.release(
+            t0,
+            |t| {
+                if t.session_id == "answered" {
+                    Still::Done
+                } else {
+                    Still::Waits
+                }
+            },
+            |_| false,
+            |_| true,
+        );
         assert_eq!(
             ids(&due),
             [("waits", PushEvent::NeedsInput), ("item", PushEvent::Held)]
@@ -213,12 +278,12 @@ mod tests {
         let t0 = Instant::now();
         h.hold(t("s1", PushEvent::Finished), t0);
         assert!(h
-            .release(|_| false, |_| true, |at| at <= t0 + Duration::from_secs(1))
+            .release(t0, done, |_| true, |at| at <= t0 + Duration::from_secs(1))
             .is_empty());
         assert!(h.is_empty());
         // A new turn before idle: dropped too.
         h.hold(t("s1", PushEvent::Finished), t0);
-        assert!(h.release(|_| false, |_| false, |_| false).is_empty());
+        assert!(h.release(t0, done, |_| false, |_| false).is_empty());
         assert!(h.is_empty());
     }
 
@@ -227,7 +292,7 @@ mod tests {
         let mut h = Held::default();
         let t0 = Instant::now();
         h.hold(t("s1", PushEvent::Finished), t0);
-        let due = h.release(|_| false, |id| id == "s1", |_| false);
+        let due = h.release(t0, done, |id| id == "s1", |_| false);
         assert_eq!(ids(&due), [("s1", PushEvent::Finished)]);
     }
 
@@ -238,7 +303,7 @@ mod tests {
         h.hold(t("s1", PushEvent::NeedsInput), t0);
         h.hold(t("s1", PushEvent::Finished), t0);
         assert_eq!(h.len(), 1);
-        let due = h.release(|_| true, |_| true, |_| false);
+        let due = h.release(t0, yes, |_| true, |_| false);
         assert_eq!(ids(&due), [("s1", PushEvent::Finished)]);
         // `sent` for an older event leaves a newer one held.
         h.sent("s1", PushEvent::NeedsInput);
@@ -301,5 +366,52 @@ mod tests {
         assert!(h.is_empty());
         h.hold_move(n("a", "moved"), t0);
         assert_eq!(h.release_moves(|_| false).len(), 1, "unseen: sent");
+    }
+
+    #[test]
+    fn an_offline_wait_is_kept_until_it_is_back_or_forgotten() {
+        let mut h = Held::default();
+        let t0 = Instant::now();
+        h.hold(t("s1", PushEvent::NeedsInput), t0);
+        let unknown = |_: &Transition| Still::Unknown;
+        // Its machine is offline at the first idle tick: kept, not sent.
+        assert!(h.release(t0, unknown, |_| false, |_| false).is_empty());
+        assert_eq!(h.len(), 1);
+        // Back and still waiting: it goes.
+        let later = t0 + Duration::from_secs(60);
+        let due = h.release(later, yes, |_| false, |_| false);
+        assert_eq!(ids(&due), [("s1", PushEvent::NeedsInput)]);
+        // Gone again for longer than the detector remembers: forgotten.
+        assert!(h.release(later, unknown, |_| false, |_| false).is_empty());
+        let gone = later + FORGET_AFTER;
+        assert!(h.release(gone, unknown, |_| false, |_| false).is_empty());
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn a_move_keeps_a_held_wait() {
+        let n = |id: &str, event: &str| Notice {
+            event: event.into(),
+            session: Some(id.into()),
+            ..Notice::test()
+        };
+        let mut h = Held::default();
+        let t0 = Instant::now();
+        h.hold(t("s1", PushEvent::NeedsInput), t0);
+        assert!(h.hold_move(n("s1", "moved"), t0).is_none());
+        assert_eq!(h.len(), 2, "both kept");
+        assert_eq!(h.release_moves(|_| false).len(), 1);
+        let due = h.release(t0, yes, |_| false, |_| false);
+        assert_eq!(ids(&due), [("s1", PushEvent::NeedsInput)]);
+        // A held finish is replaced by the move, as on the phone.
+        let mut h = Held::default();
+        h.hold(t("s2", PushEvent::Finished), t0);
+        h.hold_move(n("s2", "moved"), t0);
+        assert_eq!(h.len(), 1);
+        // A stuck move stays when a new wait comes; a "moved" goes.
+        h.hold_move(n("s3", "move_stuck"), t0);
+        h.hold(t("s3", PushEvent::NeedsInput), t0);
+        h.hold(t("s2", PushEvent::NeedsInput), t0);
+        assert_eq!(h.len(), 3);
     }
 }

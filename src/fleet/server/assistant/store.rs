@@ -1069,7 +1069,7 @@ fn setting_from_row(r: &Row<'_>) -> rusqlite::Result<Setting> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fleet::server::auth::FleetAuth;
 
@@ -1080,7 +1080,7 @@ mod tests {
         (s, d)
     }
 
-    fn held(session: &str, fp: &str) -> Item {
+    pub(crate) fn held(session: &str, fp: &str) -> Item {
         Item {
             id: 0,
             profile: "default".into(),

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use self::fcm::{Fcm, Outcome};
-use self::gate::Held;
+use self::gate::{Held, Still};
 use self::remind::{Reminders, Wait};
 use self::watch::{Detector, Limiter, Transition};
 use super::assistant::claims::Fate;
@@ -456,6 +456,8 @@ impl Notice {
         let alert = json!({ "title": title, "body": body });
         if !legacy {
             data["group"] = json!(self.group());
+            // The kind, so an app can tell its own notifications apart (iOS clears "finished").
+            data["category"] = json!(c.key());
             aps["thread-id"] = json!(self.group());
             let level = if self.silent {
                 "passive"
@@ -576,13 +578,23 @@ pub struct Dispatcher {
     /// What each device's shade shows of each session, as far as this server sent it:
     /// (device token, session) → the kind of the last push that reached it.
     shown: HashMap<(String, String), Shown>,
+    /// Devices owed a "clear the finished" (the owner came to a view): retried until it goes.
+    owed_finished: HashSet<String>,
+    /// Failed clears per (device token, session): given up after [`CLEAR_TRIES`].
+    clear_failures: HashMap<(String, String), u32>,
 }
+
+/// A clear that keeps failing (not a backoff: FCM refused it) is given up after this many tries.
+const CLEAR_TRIES: u32 = 5;
 
 /// The kind of a session's notification on a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
-    /// Needs input, a reminder or a held item: removed once the session no longer waits.
+    /// Needs input or a reminder: removed once the session no longer waits.
     Waiting,
+    /// The assistant's held item ("Needs you"): removed once the item closes or the session is
+    /// gone, whether or not the session waits for input (a finished session's stall).
+    Item,
     /// Finished: removed when the owner comes to a view.
     Finished,
     /// A move: removed only with its session.
@@ -590,8 +602,11 @@ pub enum Shown {
 }
 
 impl Shown {
-    fn of(c: Category) -> Shown {
-        match c {
+    fn of(n: &Notice) -> Shown {
+        if n.event == PushEvent::Held.as_str() {
+            return Shown::Item;
+        }
+        match n.category {
             Category::NeedsInput | Category::Reminder => Shown::Waiting,
             Category::Finished => Shown::Finished,
             Category::System => Shown::Other,
@@ -607,33 +622,51 @@ impl Dispatcher {
             step: Duration::ZERO,
             last_failure: None,
             shown: HashMap::new(),
+            owed_finished: HashSet::new(),
+            clear_failures: HashMap::new(),
         }
     }
 
-    /// The notifications to remove now: of sessions that no longer wait (`live` and not
-    /// `waiting`), and of every session no longer `known` at all. Forgotten here as they are
-    /// returned, `(device token, session)`.
+    /// The notifications to remove now, `(device token, session)`: of sessions that no longer
+    /// wait (`live` and not `waiting`), of held items no longer `item_open`, and of every session
+    /// no longer `known` at all. Each stays until its clear is sent ([`Dispatcher::forget`]),
+    /// so one a backoff or a failure held back is retried.
     fn stale(
-        &mut self,
+        &self,
         waiting: impl Fn(&str) -> bool,
         live: impl Fn(&str) -> bool,
         known: impl Fn(&str) -> bool,
+        item_open: impl Fn(&str) -> bool,
     ) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        self.shown.retain(|(token, id), kind| {
-            let gone = !known(id) || (*kind == Shown::Waiting && live(id) && !waiting(id));
-            if gone {
-                out.push((token.clone(), id.clone()));
-            }
-            !gone
-        });
+        let mut out: Vec<(String, String)> = self
+            .shown
+            .iter()
+            .filter(|((_, id), kind)| {
+                !known(id)
+                    || match kind {
+                        Shown::Waiting => live(id) && !waiting(id),
+                        Shown::Item => !item_open(id),
+                        Shown::Finished | Shown::Other => false,
+                    }
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
         out.sort();
         out
     }
 
-    /// The owner came to a view: the "finished" notifications are to go.
-    fn forget_finished(&mut self) {
+    /// Session `id`'s notification on device `token` is gone (or never will be cleared).
+    fn forget(&mut self, token: &str, id: &str) {
+        let key = (token.to_owned(), id.to_owned());
+        self.shown.remove(&key);
+        self.clear_failures.remove(&key);
+    }
+
+    /// The owner came to a view: the "finished" notifications are to go, from each device of
+    /// `tokens` (those that take clears) until the clear reaches it.
+    fn owe_finished(&mut self, tokens: impl IntoIterator<Item = String>) {
         self.shown.retain(|_, k| *k != Shown::Finished);
+        self.owed_finished.extend(tokens);
     }
 
     fn backing_off(&self) -> bool {
@@ -647,15 +680,26 @@ impl Dispatcher {
             Outcome::Sent => {
                 self.step = Duration::ZERO;
                 self.last_failure = None;
-                if let (Some(id), false) = (&notice.session, notice.clear) {
-                    self.shown.insert(
-                        (device.token.clone(), id.clone()),
-                        Shown::of(notice.category),
-                    );
+                match (&notice.session, notice.clear) {
+                    (Some(id), false) => {
+                        let kind = Shown::of(notice);
+                        if kind == Shown::Finished {
+                            // A clear of the finished still owed would remove this new one.
+                            self.owed_finished.remove(&device.token);
+                        }
+                        self.shown.insert((device.token.clone(), id.clone()), kind);
+                    }
+                    (Some(id), true) => self.forget(&device.token, id),
+                    (None, true) => {
+                        self.owed_finished.remove(&device.token);
+                    }
+                    (None, false) => {}
                 }
             }
             Outcome::Unregistered => {
                 self.shown.retain(|(t, _), _| *t != device.token);
+                self.clear_failures.retain(|(t, _), _| *t != device.token);
+                self.owed_finished.remove(&device.token);
                 if let Err(e) = auth.push_drop(&device.token) {
                     tracing::warn!(error = %e, "could not forget an unregistered push token");
                 }
@@ -679,9 +723,33 @@ impl Dispatcher {
                     tracing::warn!(error = %why, "push failed");
                     self.last_failure = Some(why.clone());
                 }
+                if notice.clear {
+                    self.clear_failed(&device.token, notice.session.as_deref());
+                }
             }
         }
         outcome
+    }
+}
+
+impl Dispatcher {
+    /// A clear to device `token` (of session `session`, or of the finished) failed: tried again
+    /// on the next tick, up to [`CLEAR_TRIES`] times.
+    fn clear_failed(&mut self, token: &str, session: Option<&str>) {
+        let key = (token.to_owned(), session.unwrap_or_default().to_owned());
+        let tries = self.clear_failures.entry(key).or_insert(0);
+        *tries += 1;
+        if *tries < CLEAR_TRIES {
+            return;
+        }
+        match session {
+            Some(id) => self.forget(token, id),
+            None => {
+                self.owed_finished.remove(token);
+                self.clear_failures
+                    .remove(&(token.to_owned(), String::new()));
+            }
+        }
     }
 }
 
@@ -1002,15 +1070,31 @@ pub fn spawn(state: &Arc<FleetState>) {
                             "fleet push"
                         );
                     }
+                    let live: HashSet<&str> = snap
+                        .sessions
+                        .iter()
+                        .map(|s| s.info.session_id.as_str())
+                        .collect();
+                    let item_open = |id: &str| open_item(&state, id);
                     if !active && !held.is_empty() {
                         let seen = |at| state.presence.input_after(at);
+                        // Moves first: a session's wait, sent after, is what its entry shows.
+                        let moves = held.release_moves(seen);
+                        let mut tally = Tally::default();
+                        for n in &moves {
+                            let t = send_move(&state.auth, n, limiter, dispatcher).await;
+                            tally.sent += t.sent;
+                            tally.dropped += t.dropped;
+                            tally.failed += t.failed;
+                            tally.skipped += t.skipped;
+                        }
                         let due = held.release(
-                            |id| waiting.contains(id),
+                            now,
+                            |t| still_waits(t, &waiting, &live, item_open),
                             |id| finished_now(&snap, id),
                             seen,
                         );
-                        let moves = held.release_moves(seen);
-                        let mut tally = catch_up(
+                        let t = catch_up(
                             &state.auth,
                             &cfg,
                             &due,
@@ -1024,13 +1108,10 @@ pub fn spawn(state: &Arc<FleetState>) {
                             now,
                         )
                         .await;
-                        for n in &moves {
-                            let t = send_move(&state.auth, n, limiter, dispatcher).await;
-                            tally.sent += t.sent;
-                            tally.dropped += t.dropped;
-                            tally.failed += t.failed;
-                            tally.skipped += t.skipped;
-                        }
+                        tally.sent += t.sent;
+                        tally.dropped += t.dropped;
+                        tally.failed += t.failed;
+                        tally.skipped += t.skipped;
                         if !due.is_empty() || !moves.is_empty() {
                             tracing::info!(
                                 held = due.len() + moves.len(),
@@ -1042,13 +1123,9 @@ pub fn spawn(state: &Arc<FleetState>) {
                             );
                         }
                     }
-                    // Remove from the phones what no longer matters: a wait that ended, a
-                    // session that is gone, and the finishes once the owner is at a view.
-                    let live: HashSet<&str> = snap
-                        .sessions
-                        .iter()
-                        .map(|s| s.info.session_id.as_str())
-                        .collect();
+                    // Remove from the phones what no longer matters: a wait that ended, a held
+                    // item that closed, a session that is gone, and the finishes once the owner
+                    // is at a view.
                     let known = |id: &str| {
                         live.contains(id)
                             || snap
@@ -1056,14 +1133,17 @@ pub fn spawn(state: &Arc<FleetState>) {
                                 .iter()
                                 .any(|s| s.info.session_id == id)
                     };
-                    let gone =
-                        dispatcher.stale(|id| waiting.contains(id), |id| live.contains(id), known);
-                    let arrived = active && !was_active;
-                    if arrived {
-                        dispatcher.forget_finished();
+                    let gone = dispatcher.stale(
+                        |id| waiting.contains(id),
+                        |id| live.contains(id),
+                        known,
+                        item_open,
+                    );
+                    if active && !was_active {
+                        dispatcher.owe_finished(clear_devices(&state.auth));
                     }
-                    if !gone.is_empty() || arrived {
-                        let tally = send_clears(&state.auth, &gone, arrived, dispatcher).await;
+                    if !gone.is_empty() || !dispatcher.owed_finished.is_empty() {
+                        let tally = send_clears(&state.auth, &gone, dispatcher).await;
                         if tally != Tally::default() {
                             tracing::info!(
                                 sent = tally.sent,
@@ -1314,13 +1394,14 @@ async fn send_move(
     tally
 }
 
-/// Remove the notifications `gone` (device token, session) from the phones, and with
-/// `finished` every "finished" one: silent messages to the devices whose app takes them
+/// Remove the notifications `gone` (device token, session) from the phones, and the "finished"
+/// ones the dispatcher owes a clear: silent messages to the devices whose app takes them
 /// (`clears`), outside the rate limits (they never crowd out a real push), within a backoff.
+/// A clear that is skipped or fails stays due and goes on a later tick; one for a device that is
+/// gone or takes no clears is forgotten.
 async fn send_clears(
     auth: &FleetAuth,
     gone: &[(String, String)],
-    finished: bool,
     dispatcher: &mut Dispatcher,
 ) -> Tally {
     let mut tally = Tally::default();
@@ -1334,13 +1415,19 @@ async fn send_clears(
     let clears = |d: &&PushToken| d.prefs.is_some_and(|p| p.clears);
     let mut sends: Vec<(Notice, &PushToken)> = Vec::new();
     for (token, id) in gone {
-        if let Some(d) = devices.iter().filter(clears).find(|d| d.token == *token) {
-            sends.push((Notice::clear(id), d));
+        match devices.iter().filter(clears).find(|d| d.token == *token) {
+            Some(d) => sends.push((Notice::clear(id), d)),
+            None => dispatcher.forget(token, id),
         }
     }
-    if finished {
-        for d in devices.iter().filter(clears) {
-            sends.push((Notice::clear_finished(), d));
+    let mut owed: Vec<String> = dispatcher.owed_finished.iter().cloned().collect();
+    owed.sort();
+    for token in owed {
+        match devices.iter().filter(clears).find(|d| d.token == token) {
+            Some(d) => sends.push((Notice::clear_finished(), d)),
+            None => {
+                dispatcher.owed_finished.remove(&token);
+            }
         }
     }
     for (notice, device) in sends {
@@ -1352,6 +1439,56 @@ async fn send_clears(
         count(&mut tally, &o);
     }
     tally
+}
+
+/// Whether the assistant still has an open item for session `id` (its held push still
+/// matters); false without an assistant.
+fn open_item(state: &FleetState, id: &str) -> bool {
+    state
+        .assistant
+        .as_ref()
+        .is_some_and(|a| a.has_open_item(id))
+}
+
+/// Whether held wait `t` still waits on the owner: a held item while the assistant's item is
+/// open (its session may have finished: a stall), a needs-input while its session waits. A
+/// session that is offline or missing from the snapshot (its machine may come back) is unknown.
+fn still_waits(
+    t: &Transition,
+    waiting: &HashSet<&str>,
+    live: &HashSet<&str>,
+    item_open: impl Fn(&str) -> bool,
+) -> Still {
+    let id = t.session_id.as_str();
+    if t.event == PushEvent::Held {
+        return if item_open(id) {
+            Still::Waits
+        } else {
+            Still::Done
+        };
+    }
+    if waiting.contains(id) {
+        Still::Waits
+    } else if live.contains(id) {
+        Still::Done
+    } else {
+        Still::Unknown
+    }
+}
+
+/// The devices whose app takes clears.
+fn clear_devices(auth: &FleetAuth) -> Vec<String> {
+    match auth.push_tokens(None) {
+        Ok(d) => d
+            .into_iter()
+            .filter(|d| d.prefs.is_some_and(|p| p.clears))
+            .map(|d| d.token)
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            Vec::new()
+        }
+    }
 }
 
 /// Whether session `id` is finished now (done or failed, nothing it started still running):
@@ -2650,6 +2787,7 @@ mod tests {
             presence::Report {
                 focused: Some(true),
                 idle_ms: 0,
+                view: None,
             },
         );
     }
@@ -2705,6 +2843,7 @@ mod tests {
             presence::Report {
                 focused: Some(true),
                 idle_ms: 600_000,
+                view: None,
             },
         );
         let w = info("s0", SessionState::Working, "claude-work", "Work");
@@ -2763,7 +2902,7 @@ mod tests {
         for id in ids {
             assert!(held.hold(needs(id), now).is_none());
         }
-        let due = held.release(|_| true, |_| false, |_| false);
+        let due = held.release(now, |_| Still::Waits, |_| false, |_| false);
         let mut reminders = Reminders::default();
         catch_up(
             &state.auth,
@@ -3187,5 +3326,205 @@ mod tests {
             json!({"event": "clear", "scope": "finished"})
         );
         assert_eq!(to(&fake, "live-token").len(), 1);
+    }
+
+    #[test]
+    fn every_current_message_names_its_category() {
+        for event in [PushEvent::NeedsInput, PushEvent::Finished, PushEvent::Held] {
+            let n = Notice::of(&transition(event, "fix-login"), true, 1);
+            let key = Category::of(event).key();
+            // iOS needs it to clear the finished; on Android it is one more data field.
+            assert_eq!(n.message(&iphone("t"))["data"]["category"], key);
+            assert_eq!(n.message(&current("t"))["data"]["category"], key);
+            assert_eq!(n.message(&drawing("t"))["data"]["category"], key);
+            // An app from before categories gets the message as before.
+            assert!(n.message(&legacy("t"))["data"].get("category").is_none());
+        }
+    }
+
+    #[test]
+    fn a_held_wait_still_waits_by_its_kind() {
+        let waiting: HashSet<&str> = ["waits"].into();
+        let live: HashSet<&str> = ["waits", "answered", "done"].into();
+        let of = |id: &str, event| Transition {
+            session_id: id.into(),
+            ..transition(event, "fix-login")
+        };
+        let open = |id: &str| id == "done" || id == "away";
+        let still = |id, event| still_waits(&of(id, event), &waiting, &live, open);
+        assert_eq!(still("waits", PushEvent::NeedsInput), Still::Waits);
+        assert_eq!(still("answered", PushEvent::NeedsInput), Still::Done);
+        // Offline or missing: nobody knows yet.
+        assert_eq!(still("away", PushEvent::NeedsInput), Still::Unknown);
+        // A held item goes by its item, not by the session waiting (it may have finished).
+        assert_eq!(still("done", PushEvent::Held), Still::Waits);
+        assert_eq!(still("away", PushEvent::Held), Still::Waits);
+        assert_eq!(still("waits", PushEvent::Held), Still::Done);
+    }
+
+    #[tokio::test]
+    async fn a_held_item_notification_stays_while_the_item_is_open() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        let dispatcher = &mut sender.dispatcher;
+        let n = Notice::of(&transition(PushEvent::Held, "fix-login"), false, 1);
+        assert_eq!(Shown::of(&n), Shown::Item);
+        dispatcher
+            .shown
+            .insert(("t".into(), ID.into()), Shown::Item);
+        // Live and not waiting (it finished): still shown while the item is open.
+        let stale = |d: &Dispatcher, open: bool| d.stale(|_| false, |_| true, |_| true, |_| open);
+        assert!(stale(dispatcher, true).is_empty());
+        assert_eq!(
+            stale(dispatcher, false),
+            [("t".to_string(), ID.to_string())]
+        );
+        // Gone: cleared whatever the item.
+        assert_eq!(
+            dispatcher
+                .stale(|_| false, |_| false, |_| false, |_| true)
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_item_for_a_finished_session_is_not_cleared_while_open() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let clears = PushPrefs {
+            draws: true,
+            clears: true,
+            ..PushPrefs::default()
+        };
+        let state = fleet_with(d.path(), &fake, true, Some(clears), |p| {
+            p.idle_after = Duration::from_secs(2)
+        });
+        report(
+            &state,
+            vec![info("s1", SessionState::Done, "claude-work", "Work")],
+        );
+        let a = state.assistant.as_ref().unwrap();
+        let id = a
+            .store()
+            .insert_item(&crate::fleet::server::assistant::store::tests::held(
+                "s1", "fp",
+            ))
+            .unwrap();
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        held(&state, "s1", "fix-login").await;
+        fake.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(fake.events(), [("held".to_string(), "s1".to_string())]);
+        // The item closes: now it goes from the phone.
+        a.store()
+            .resolve(
+                id,
+                crate::fleet::server::assistant::store::Resolution::Answered,
+                1,
+            )
+            .unwrap();
+        state.bump();
+        fake.wait_for(2).await;
+        assert_eq!(fake.events()[1], ("clear".to_string(), "s1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_held_item_of_a_finished_session_goes_at_idle() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), &fake, true, |p| {
+            p.idle_after = Duration::from_secs(2)
+        });
+        report(
+            &state,
+            vec![info("s1", SessionState::Done, "claude-work", "Work")],
+        );
+        state
+            .assistant
+            .as_ref()
+            .unwrap()
+            .store()
+            .insert_item(&crate::fleet::server::assistant::store::tests::held(
+                "s1", "fp",
+            ))
+            .unwrap();
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        typing(&state);
+        held(&state, "s1", "fix-login").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(fake.messages().is_empty(), "held while active");
+        fake.wait_for(1).await;
+        assert_eq!(fake.events(), [("held".to_string(), "s1".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_clear_held_back_by_a_backoff_goes_later() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = two_phones(d.path(), &fake).await;
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        let dispatcher = &mut sender.dispatcher;
+        let key = |t: &str, id: &str| (t.to_string(), id.to_string());
+        dispatcher
+            .shown
+            .insert(key("new-token", "s1"), Shown::Waiting);
+        dispatcher.owe_finished(["new-token".to_string()]);
+        let stale = |d: &Dispatcher| d.stale(|_| false, |_| true, |_| true, |_| true);
+        let gone = stale(dispatcher);
+        assert_eq!(gone, [key("new-token", "s1")]);
+        // Backing off: nothing goes, and nothing is forgotten.
+        dispatcher.until = Some(Instant::now() + Duration::from_secs(3600));
+        let t = send_clears(&state.auth, &gone, dispatcher).await;
+        assert_eq!((t.sent, t.skipped), (0, 2));
+        assert_eq!(stale(dispatcher), gone);
+        assert!(dispatcher.owed_finished.contains("new-token"));
+        // Later: both go, and are done with.
+        dispatcher.until = None;
+        let t = send_clears(&state.auth, &gone, dispatcher).await;
+        assert_eq!(t.sent, 2);
+        assert!(stale(dispatcher).is_empty());
+        assert!(dispatcher.owed_finished.is_empty());
+        assert_eq!(
+            fake.events(),
+            [key("clear", "s1"), key("clear", "")],
+            "a session's clear, then the finished"
+        );
+        // A device that takes no clears: forgotten without a message.
+        dispatcher
+            .shown
+            .insert(key("live-token", "s2"), Shown::Waiting);
+        let gone = stale(dispatcher);
+        let t = send_clears(&state.auth, &gone, dispatcher).await;
+        assert_eq!(t, Tally::default());
+        assert!(stale(dispatcher).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_clear_is_given_up_after_some_tries() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        let dispatcher = &mut sender.dispatcher;
+        dispatcher
+            .shown
+            .insert(("t".into(), "s1".into()), Shown::Waiting);
+        dispatcher.owe_finished(["t".to_string()]);
+        for _ in 1..CLEAR_TRIES {
+            dispatcher.clear_failed("t", Some("s1"));
+            dispatcher.clear_failed("t", None);
+        }
+        assert_eq!(dispatcher.shown.len(), 1, "retried");
+        assert!(dispatcher.owed_finished.contains("t"));
+        dispatcher.clear_failed("t", Some("s1"));
+        dispatcher.clear_failed("t", None);
+        assert!(dispatcher.shown.is_empty());
+        assert!(dispatcher.owed_finished.is_empty());
+        assert!(dispatcher.clear_failures.is_empty());
     }
 }

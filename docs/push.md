@@ -147,14 +147,18 @@ Troubleshooting:
 The phone is where you hear from your sessions when you are away, so pushes wait while you use
 `pooltime view`. Each view tells the fleet server (`POST /fleet/v1/presence`, every 30 seconds and
 on changes) whether its terminal has focus and how long since your last key or mouse input,
-there or in a session you attached to; nothing else (no keystrokes, no window titles). You count
+there or in a session you attached to, with a random id of that view process (so two views on
+one token are told apart); nothing else (no keystrokes, no window titles). A pointer only
+passing over the window is not input; clicks, drags and scrolls are. You count
 as active while some view saw input less than `idle_after` ago (default 5 minutes); leaving the
 window starts that cool-off at once, and a view that stops reporting (lid closed, view quit) ages
 out on it too.
 
 - While active, nothing is pushed and reminders wait. Once you have been away `idle_after`, the
   server catches up: one push for each session that still needs input (never dropped, only
-  delayed; one past a device's limit goes on a later tick), and each finish or "Moved to" you did
+  delayed; one past a device's limit goes on a later tick; one whose machine is offline waits
+  for it to come back, for up to an hour), each assistant item still open (even for a session
+  that finished), and each finish or "Moved to" you did
   not see at a view (no input there since). A session you answered meanwhile gets nothing. Only
   the first push of a catch-up sounds. A wait's reminders count from the catch-up.
 - `pooltime server push-test` is never held. Views older than this feature report nothing: pushes
@@ -166,8 +170,9 @@ out on it too.
 Every push for a session replaces the one before it (needs input, reminder and finished share one
 entry), and the shade groups them in one stack (one per profile when the title names sessions).
 When a session no longer needs input (answered anywhere) or is gone, the server sends the phone a
-silent message that removes its notification; when you come to a view it removes the "finished"
-ones, which the view shows. The Android app from this change draws these notifications itself
+silent message that removes its notification (an assistant item's "Needs you" goes when the item
+is closed or the session is gone); when you come to a view it removes the "finished" ones, which
+the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. The Android app from this change draws these notifications itself
 (it registers `draws` and `clears`): grouped with a summary, the profile under the title. On
 iOS the removal is a background push, which iOS may delay or drop when the phone is low on power
 or the app has not run lately: best effort. Older apps get the notifications as before and no
