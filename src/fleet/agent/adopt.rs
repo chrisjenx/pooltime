@@ -465,7 +465,7 @@ pub struct Pass<'a> {
 
 /// Profiles whose sign-ins are never read or moved: a work profile's belong to another account.
 fn refused_profile(profile: &str, config_dir: &Path) -> bool {
-    profile == "claude-work"
+    profile == crate::fleet::server::mcp::WORK_PROFILE
         || config_dir
             .file_name()
             .is_some_and(|n| n.to_string_lossy() == ".claude-work")
@@ -630,6 +630,10 @@ struct Pending {
     record: AdoptedName,
     keys: Vec<String>,
     held: Vec<mcp_oauth::Held>,
+    /// The store key and the hash of the refresh token sent (or about to be): a retry sends
+    /// exactly that one, whatever else is held.
+    sent_key: String,
+    sent_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -644,6 +648,70 @@ fn pending_file(state_dir: &Path, profile: &str) -> PathBuf {
 
 fn lock_file(state_dir: &Path, profile: &str) -> PathBuf {
     state_dir.join(format!("mcp-adopt-{profile}.lock"))
+}
+
+/// How long a pass waits for another to finish before it gives up.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One pass at a time (the agent's tick and a terminal's run): each takes sign-ins out of the
+/// store and keeps them in one file. Waits a little: a child process another thread is just
+/// starting holds a copy of the lock's descriptor until it runs its program.
+async fn one_pass(p: &Pass<'_>) -> std::result::Result<crate::fsutil::FileLock, String> {
+    crate::fsutil::create_private_dir(p.state_dir).map_err(|e| format!("{e:#}"))?;
+    let path = lock_file(p.state_dir, p.profile);
+    let until = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match crate::fsutil::FileLock::try_acquire(&path) {
+            Ok(Some(l)) => return Ok(l),
+            Ok(None) if std::time::Instant::now() < until => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await
+            }
+            Ok(None) => {
+                return Err("another pass is moving sign-ins (the agent's, or another \
+                            terminal's): nothing moved; try again in a minute"
+                    .into())
+            }
+            Err(e) => return Err(format!("{e:#}")),
+        }
+    }
+}
+
+/// Whether this machine holds sign-ins out of Claude Code's store (a hand-over not settled).
+pub fn holds(state_dir: &Path, profile: &str) -> bool {
+    !load_pending(state_dir, profile).is_empty()
+}
+
+/// Put every sign-in this machine holds back into Claude Code's store, without asking the
+/// fleet server (`pooltime agent mcp adopt --restore`; and by itself when adopting is turned
+/// off or the agent is uninstalled): for a fleet server that is gone, or a move no longer
+/// wanted. Never over a sign-in Claude Code saved meanwhile. A hand-over that got no answer may
+/// have been taken: that copy is then used up, and the server needs a new sign-in in Claude
+/// Code (`/mcp`).
+pub async fn restore(p: &Pass<'_>) -> Report {
+    let mut report = Report::default();
+    if refused_profile(p.profile, p.config_dir) {
+        return report;
+    }
+    let _one = match one_pass(p).await {
+        Ok(l) => l,
+        Err(why) => {
+            report.blocked = Some(why);
+            return report;
+        }
+    };
+    for item in load_pending(p.state_dir, p.profile) {
+        let label = item.record.label();
+        let r = blocking(p, {
+            let item = item.clone();
+            move |h| give_back_all(&h, &h.stores(), &item.held, &item.record)
+        })
+        .await;
+        match r {
+            Ok(()) => report.moved.push((label, "restored".into())),
+            Err(why) => report.failed.push(Note { label, why }),
+        }
+    }
+    report
 }
 
 fn load_pending(state_dir: &Path, profile: &str) -> Vec<Pending> {
@@ -723,7 +791,11 @@ impl Pending {
             .held
             .iter()
             .filter_map(mcp_oauth::Held::cred)
-            .find(|c| c.refresh_token.is_some())?;
+            .find(|c| {
+                c.key == self.sent_key
+                    && c.refresh_token.is_some()
+                    && token_hash(c.refresh_token.as_deref()) == self.sent_hash
+            })?;
         Some(Candidate {
             name: self.record.name.clone(),
             repo: self.record.repo.clone(),
@@ -868,27 +940,10 @@ pub async fn run(p: &Pass<'_>) -> Report {
             .collect();
         return report;
     }
-    // One pass at a time (the agent's tick and a terminal's run): each takes sign-ins out of
-    // the store and keeps them in one file.
-    let _one = match crate::fsutil::create_private_dir(p.state_dir)
-        .map_err(anyhow::Error::from)
-        .and_then(|_| {
-            Ok(crate::fsutil::FileLock::try_acquire(&lock_file(
-                p.state_dir,
-                p.profile,
-            ))?)
-        }) {
-        Ok(Some(l)) => l,
-        Ok(None) => {
-            report.blocked = Some(
-                "another pass is moving sign-ins (the agent's, or another terminal's): nothing \
-                 moved; try again in a minute"
-                    .into(),
-            );
-            return report;
-        }
-        Err(e) => {
-            report.blocked = Some(format!("{e:#}"));
+    let _one = match one_pass(p).await {
+        Ok(l) => l,
+        Err(why) => {
+            report.blocked = Some(why);
             return report;
         }
     };
@@ -924,25 +979,47 @@ pub async fn run(p: &Pass<'_>) -> Report {
     for item in &pending {
         match item.candidate() {
             Some(c) => {
-                // Not reaching the server now says nothing about the earlier send: still held.
-                let handed = match hand_over(&http, p, &c).await {
-                    Handed::Unreached(_) => Handed::Unknown(
-                        "couldn't reach the fleet server to settle an earlier hand-over".into(),
-                    ),
-                    h => h,
+                // This machine may have stopped before the sign-in left the store, or a session
+                // may have written it back: out of the store again (or settled without sending,
+                // if a session saved a newer one) before it is sent again.
+                let settle_for = if (p.sessions)(p.config_dir, p.home).is_empty() {
+                    std::time::Duration::ZERO
+                } else {
+                    p.settle
                 };
-                settle(p, &c, &item.held, handed, &mut report).await;
+                let again = blocking(p, {
+                    let (c, item) = (c.clone(), item.clone());
+                    move |h| Ok(take_out(&h, &h.stores(), &c, &item.held, settle_for))
+                })
+                .await
+                .unwrap_or_else(Hidden::Unwritable);
+                match again {
+                    Hidden::Held(held) => {
+                        // Not reaching the server now says nothing about the earlier send: still
+                        // held.
+                        let handed = match hand_over(&http, p, &c).await {
+                            Handed::Unreached(_) => Handed::Unknown(
+                                "couldn't reach the fleet server to settle an earlier hand-over"
+                                    .into(),
+                            ),
+                            h => h,
+                        };
+                        settle(p, &c, &held, handed, &mut report).await;
+                    }
+                    Hidden::Changed => report.kept.push(Note {
+                        label: c.label(),
+                        why: "Claude Code saved a newer sign-in for it: that one is kept, and moves at a later pass".into(),
+                    }),
+                    Hidden::Unwritable(e) => report.failed.push(Note {
+                        label: c.label(),
+                        why: format!("Claude Code's store couldn't be edited to settle an earlier hand-over ({e}): tried again at the next pass"),
+                    }),
+                }
             }
             None => {
                 let r = blocking(p, {
                     let item = item.clone();
-                    move |h| {
-                        for held in &item.held {
-                            let _ = mcp_oauth::put_back(&h.stores(), held);
-                        }
-                        drop_pending(&h.state_dir, &h.profile, &item.record)
-                            .map_err(|e| format!("{e:#}"))
-                    }
+                    move |h| give_back_all(&h, &h.stores(), &item.held, &item.record)
                 })
                 .await;
                 if let Err(why) = r {
@@ -1119,16 +1196,6 @@ enum Hidden {
     Unwritable(String),
 }
 
-/// The refresh token Claude Code's stores hold for `keys` now (the first store's, as Claude Code
-/// reads it); `None` when none holds one.
-fn current_refresh(stores: &[Box<dyn mcp_oauth::Store>], keys: &[String]) -> Option<String> {
-    let (creds, _) = mcp_oauth::read_all(stores);
-    creds
-        .into_iter()
-        .filter(|c| keys.contains(&c.key))
-        .find_map(|c| c.refresh_token)
-}
-
 /// Take `c` out of Claude Code's store, keeping it as [`Pending`] first. `settle_for`: how long
 /// to wait (sessions run) before checking no session wrote a refreshed one back meanwhile.
 fn hide(h: &Here, c: &Candidate, settle_for: std::time::Duration) -> Hidden {
@@ -1146,45 +1213,115 @@ fn hide(h: &Here, c: &Candidate, settle_for: std::time::Duration) -> Hidden {
     {
         return Hidden::Changed;
     }
-    let record = record_of(c);
     if let Err(e) = put_pending(
         &h.state_dir,
         &h.profile,
         Pending {
-            record: record.clone(),
+            record: record_of(c),
             keys: c.keys.clone(),
             held: held.clone(),
+            sent_key: c.cred.key.clone(),
+            sent_hash: token_hash(sent),
         },
     ) {
         return Hidden::Unwritable(format!("keeping a copy here: {e:#}"));
     }
-    let give_back = |why: Option<String>| {
-        for x in &held {
-            let _ = mcp_oauth::put_back(&stores, x);
-        }
-        let _ = drop_pending(&h.state_dir, &h.profile, &record);
+    take_out(h, &stores, c, &held, settle_for)
+}
+
+/// What the store holds for a held sign-in's keys now.
+enum InStore {
+    /// None of them: out of every session's reach.
+    Clear,
+    /// Only the held entries themselves (a session saving an older copy of the store).
+    Held,
+    /// Another sign-in under one of the keys: a refreshed one, or one Claude Code is starting.
+    Other,
+}
+
+fn in_store(
+    stores: &[Box<dyn mcp_oauth::Store>],
+    keys: &[String],
+    held: &[mcp_oauth::Held],
+) -> InStore {
+    let now = mcp_oauth::present(stores, keys);
+    if now.is_empty() {
+        return InStore::Clear;
+    }
+    let is_held = |k: &str, rt: &Option<String>| {
+        rt.is_some()
+            && held
+                .iter()
+                .any(|h| h.key == k && h.cred().and_then(|c| c.refresh_token) == *rt)
+    };
+    if now.iter().all(|(k, rt)| is_held(k, rt)) {
+        InStore::Held
+    } else {
+        InStore::Other
+    }
+}
+
+/// Take a held sign-in's entries out of the store (only while they are still exactly the held
+/// ones: a newer one a session saves meanwhile is never taken), wait `settle_for`, and look
+/// again. A newer one there: every held entry goes back (never over another) and nothing is
+/// sent.
+fn take_out(
+    h: &Here,
+    stores: &[Box<dyn mcp_oauth::Store>],
+    c: &Candidate,
+    held: &[mcp_oauth::Held],
+    settle_for: std::time::Duration,
+) -> Hidden {
+    let record = record_of(c);
+    let back = |why: Option<String>| {
+        let _ = give_back_all(h, stores, held, &record);
         why.map_or(Hidden::Changed, Hidden::Unwritable)
     };
-    if let Err(e) = mcp_oauth::remove(&stores, &c.keys) {
-        return give_back(Some(format!("{e:#}")));
+    if let Err(e) = mcp_oauth::remove_held(stores, held) {
+        return back(Some(format!("{e:#}")));
     }
     if !settle_for.is_zero() {
         std::thread::sleep(settle_for);
     }
-    match current_refresh(&stores, &c.keys) {
-        None => Hidden::Held(held),
-        // A session refreshed it as it went: its successor is in the store, the held copy is
-        // used up. Nothing was sent.
-        Some(rt) if Some(rt.as_str()) != sent => {
-            let _ = drop_pending(&h.state_dir, &h.profile, &record);
-            Hidden::Changed
-        }
-        // The same one written back (a session saving an older copy of the store): out again,
-        // or left for the next pass.
-        Some(_) => match mcp_oauth::remove(&stores, &c.keys) {
-            Ok(_) if current_refresh(&stores, &c.keys).is_none() => Hidden::Held(held),
-            _ => give_back(None),
+    match in_store(stores, &c.keys, held) {
+        InStore::Clear => Hidden::Held(held.to_vec()),
+        // A session refreshed it as it went (its successor is in the store, the held copy of
+        // that key is used up), or is signing in again. Nothing was sent: every other held
+        // entry goes back too.
+        InStore::Other => back(None),
+        // The same one written back: out again, or left for the next pass.
+        InStore::Held => match mcp_oauth::remove_held(stores, held) {
+            Ok(_) if matches!(in_store(stores, &c.keys, held), InStore::Clear) => {
+                Hidden::Held(held.to_vec())
+            }
+            _ => back(None),
         },
+    }
+}
+
+/// Put every held entry back into Claude Code's store (never over another entry), then drop
+/// the held copy, unless one couldn't go back yet (an error, or a sign-in Claude Code is in the
+/// middle of): then it stays held and the next pass tries again.
+fn give_back_all(
+    h: &Here,
+    stores: &[Box<dyn mcp_oauth::Store>],
+    held: &[mcp_oauth::Held],
+    record: &AdoptedName,
+) -> std::result::Result<(), String> {
+    let mut wait = None;
+    for x in held {
+        match mcp_oauth::put_back(stores, x) {
+            Ok(r) if r.settled() => {}
+            Ok(_) => wait = Some("Claude Code is signing in to it again".to_owned()),
+            Err(e) => wait = Some(format!("{e:#}")),
+        }
+    }
+    match wait {
+        Some(e) => Err(format!(
+            "its sign-in couldn't be put back in Claude Code's store yet ({e}); this machine \
+             keeps it and tries again at the next pass"
+        )),
+        None => drop_pending(&h.state_dir, &h.profile, record).map_err(|e| format!("{e:#}")),
     }
 }
 
@@ -1205,23 +1342,7 @@ async fn settle(
         let stores = h.stores();
         let mut record = record_of(&c2);
         record.at_ms = crate::util::now_ms();
-        let give_back = |h: &Here| -> std::result::Result<(), String> {
-            let mut err = None;
-            for x in &held {
-                if let Err(e) = mcp_oauth::put_back(&stores, x) {
-                    err = Some(format!("{e:#}"));
-                }
-            }
-            match err {
-                // Kept held: the next pass asks again and puts it back then.
-                Some(e) => Err(format!(
-                    "its sign-in couldn't be put back in Claude Code's store yet ({e}); this \
-                     machine keeps it and tries again at the next pass"
-                )),
-                None => drop_pending(&h.state_dir, &h.profile, &record_of(&c2))
-                    .map_err(|e| format!("{e:#}")),
-            }
-        };
+        let give_back = |h: &Here| give_back_all(h, &stores, &held, &record_of(&c2));
         match handed {
             Handed::Outcome(o) if used_up(&o) => {
                 record.handed = token_hash(c2.cred.refresh_token.as_deref());
@@ -1230,8 +1351,7 @@ async fn settle(
                 })?;
                 // Written back meanwhile with another refresh token: a session refreshed it
                 // from a copy it read before. The broker's (proved) sign-in wins.
-                let raced = current_refresh(&stores, &c2.keys)
-                    .is_some_and(|rt| Some(rt.as_str()) != c2.cred.refresh_token.as_deref());
+                let raced = matches!(in_store(&stores, &c2.keys, &held), InStore::Other);
                 let removed = mcp_oauth::remove(&stores, &c2.keys);
                 let _ = drop_pending(&h.state_dir, &h.profile, &record_of(&c2));
                 if let Err(e) = removed {
@@ -1323,8 +1443,9 @@ enum Sent {
     Answer(std::result::Result<String, String>),
     /// Nothing reached the server.
     Unreachable(reqwest::Error),
-    /// Sent, no answer.
-    NoAnswer(reqwest::Error),
+    /// Sent, and no answer to go by: none, a 5xx (the server, or a proxy in front of it, failed
+    /// with the adopt maybe done), or a body that isn't an answer.
+    NoAnswer(String),
 }
 
 async fn send_adopt(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Sent {
@@ -1355,23 +1476,35 @@ async fn send_adopt(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Sent
     let r = match sent {
         Ok(r) => r,
         Err(e) if e.is_connect() => return Sent::Unreachable(e),
-        Err(e) => return Sent::NoAnswer(e),
+        Err(e) => return Sent::NoAnswer(e.to_string()),
     };
     if r.status() == reqwest::StatusCode::NOT_FOUND {
         return Sent::Answer(Err(
             "the fleet server can't adopt sign-ins: update pooltime on it".into(),
         ));
     }
+    if r.status().is_server_error() {
+        let status = r.status();
+        return Sent::NoAnswer(format!(
+            "the fleet server answered {status}: {}",
+            error_of(r).await
+        ));
+    }
     if !r.status().is_success() {
         return Sent::Answer(Err(format!("the fleet server said: {}", error_of(r).await)));
     }
     match r.bytes().await {
-        Ok(b) => Sent::Answer(
-            serde_json::from_slice::<McpAdoptAnswer>(&b)
-                .map(|a| a.outcome)
-                .map_err(|e| e.to_string()),
-        ),
-        Err(e) => Sent::NoAnswer(e),
+        Ok(b) => match serde_json::from_slice::<McpAdoptAnswer>(&b) {
+            Ok(a) if matches!(a.outcome.as_str(), "adopted" | "adopted-before" | "already") => {
+                Sent::Answer(Ok(a.outcome))
+            }
+            Ok(a) => Sent::NoAnswer(format!(
+                "the fleet server's answer isn't one this machine knows ({:?})",
+                a.outcome
+            )),
+            Err(e) => Sent::NoAnswer(format!("the fleet server's answer couldn't be read ({e})")),
+        },
+        Err(e) => Sent::NoAnswer(e.to_string()),
     }
 }
 
@@ -1430,6 +1563,7 @@ pub fn describe(r: &Report) -> Vec<String> {
         out.push(match outcome.as_str() {
             "adopted" => format!("{label}: moved to the broker; this machine uses it through the broker now"),
             "adopted-before" => format!("{label}: moved to the broker earlier (its answer was lost); this machine uses it through the broker now"),
+            "restored" => format!("{label}: its sign-in is back in Claude Code's store (if the broker had taken it, it is used up: sign in again with /mcp)"),
             "already" => format!("{label}: the broker already had a working sign-in; this machine uses it now, and its own sign-in is kept unused (pooltime agent mcp use --skip {} goes back to it)", label.split(' ').next().unwrap_or(label)),
             other => format!("{label}: {other}"),
         });

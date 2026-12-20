@@ -354,28 +354,46 @@ pub fn without(body: &str, keys: &[String]) -> Result<Option<String>> {
 /// How many times a store that changed under us is read again.
 const TRIES: usize = 3;
 
-/// Whether `body` is a JSON object holding none of the `mcpOAuth` entries `keys`.
-fn clean_of(body: &str, keys: &[String]) -> bool {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .filter(Value::is_object)
-        .is_some_and(|v| {
-            let m = v.get(KEY).and_then(Value::as_object);
-            !keys.iter().any(|k| m.is_some_and(|m| m.contains_key(k)))
-        })
-}
-
 /// Take the sign-ins `keys` out of one store. Claude Code writes the same store (rotated tokens,
 /// its own login), so: edit only those entries of the freshest read, read again just before
 /// writing and start over if anything changed, then read back. A store the write left unreadable
 /// or cut short is put back as it was (kept in memory) and the change counts as failed. Whether
 /// there was anything to take out.
 pub fn remove_from(store: &dyn Store, keys: &[String]) -> Result<bool> {
+    remove_from_if(store, keys, &|_, _| true)
+}
+
+/// [`remove_from`] for the entries of `keys` that `matches` (key, entry) only, judged on every
+/// read: an entry someone wrote in between that no longer matches (a session saving a refreshed
+/// sign-in) is never taken out. As close to a compare-and-swap as a file or Keychain item
+/// allows: the store is read again immediately before the write (anything changed: start over)
+/// and read back after it.
+pub fn remove_from_if(
+    store: &dyn Store,
+    keys: &[String],
+    matches: &dyn Fn(&str, &Value) -> bool,
+) -> Result<bool> {
+    let selected = |body: &str| -> Result<Vec<String>> {
+        let v: Value = serde_json::from_str(body).context("the credential store isn't JSON")?;
+        Ok(keys
+            .iter()
+            .filter(|k| {
+                v.get(KEY)
+                    .and_then(|m| m.get(k.as_str()))
+                    .is_some_and(|e| matches(k, e))
+            })
+            .cloned()
+            .collect())
+    };
     for _ in 0..TRIES {
         let Some(before) = store.read()? else {
             return Ok(false);
         };
-        let Some(next) = without(&before, keys)? else {
+        let these = selected(&before)?;
+        if these.is_empty() {
+            return Ok(false);
+        }
+        let Some(next) = without(&before, &these)? else {
             return Ok(false);
         };
         if store.read()?.as_deref() != Some(before.as_str()) {
@@ -384,10 +402,12 @@ pub fn remove_from(store: &dyn Store, keys: &[String]) -> Result<bool> {
         let wrote = store.write(&next);
         let after = store.read();
         match &after {
-            // Ours, or someone's later write that kept the entries out.
-            Ok(Some(a)) if a == &next || clean_of(a, keys) => return wrote.map(|_| true),
+            // Ours, or someone's later write that holds none of the matching entries.
+            Ok(Some(a)) if a == &next || selected(a).is_ok_and(|k| k.is_empty()) => {
+                return wrote.map(|_| true)
+            }
             // Unchanged (the write failed cleanly), or a valid store someone else wrote meanwhile
-            // with the entries still in: never undo that one.
+            // with matching entries still in: never undo that one, judge it again.
             Ok(Some(a)) if a == &before => {
                 wrote?;
                 continue;
@@ -418,6 +438,41 @@ pub fn remove_from(store: &dyn Store, keys: &[String]) -> Result<bool> {
         "{} kept changing while it was edited: try again",
         store.describe()
     )
+}
+
+/// Take out of every store the entries that are still exactly a held sign-in (the same key and
+/// refresh token): a newer one Claude Code saved under the key is left alone. The stores written.
+pub fn remove_held(stores: &[Box<dyn Store>], held: &[Held]) -> Result<Vec<String>> {
+    let keys: Vec<String> = held.iter().map(|h| h.key.clone()).collect();
+    let is_held = |k: &str, e: &Value| {
+        let rt = text(e, "refreshToken");
+        rt.is_some() && held.iter().any(|h| h.key == k && h.refresh_token() == rt)
+    };
+    let mut wrote = Vec::new();
+    for s in stores {
+        if remove_from_if(s.as_ref(), &keys, &is_held)? {
+            wrote.push(s.describe());
+        }
+    }
+    Ok(wrote)
+}
+
+/// The entries of `keys` in every store now: key and refresh token (`None`: an entry without
+/// one, a sign-in Claude Code is in the middle of).
+pub fn present(stores: &[Box<dyn Store>], keys: &[String]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for s in stores {
+        let Ok(Some(body)) = s.read() else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        for k in keys {
+            if let Some(e) = v.get(KEY).and_then(|m| m.get(k)) {
+                out.push((k.clone(), text(e, "refreshToken")));
+            }
+        }
+    }
+    out
 }
 
 /// Take the sign-ins `keys` out of every store holding one ([`remove_from`]). The stores
@@ -500,12 +555,22 @@ pub enum PutBack {
     /// The store has a sign-in with another refresh token now (Claude Code refreshed it, or a
     /// new sign-in): that one is kept, the held one dropped.
     Newer,
+    /// Claude Code is signing in to it again (an entry with no refresh token yet): left alone;
+    /// the held one is kept and tried again later.
+    InProgress,
+}
+
+impl PutBack {
+    /// Whether the held copy is no longer needed.
+    pub fn settled(self) -> bool {
+        !matches!(self, PutBack::InProgress)
+    }
 }
 
 /// Put a held sign-in back into its store, as [`remove_from`] edits it: only that entry of the
-/// freshest read, read again just before writing (anything changed: start over), read back. An
-/// entry with no refresh token in its place (Claude Code starting a sign-in) is replaced; one
-/// with a refresh token is never overwritten.
+/// freshest read, read again immediately before writing (anything changed: start over), read
+/// back. Only into an empty place: an entry already there (a newer sign-in, or one Claude Code is
+/// in the middle of) is never overwritten.
 pub fn put_back(stores: &[Box<dyn Store>], h: &Held) -> Result<PutBack> {
     let Some(store) = stores.iter().find(|s| s.describe() == h.store) else {
         bail!(
@@ -532,11 +597,13 @@ pub fn put_back(stores: &[Box<dyn Store>], h: &Held) -> Result<PutBack> {
         let Some(m) = m.as_object_mut() else {
             bail!("the credential store's {KEY} isn't an object");
         };
-        if let Some(rt) = m.get(&h.key).and_then(|cur| text(cur, "refreshToken")) {
-            return Ok(if Some(rt) == h.refresh_token() {
-                PutBack::There
-            } else {
-                PutBack::Newer
+        if let Some(cur) = m.get(&h.key) {
+            return Ok(match text(cur, "refreshToken") {
+                Some(rt) if Some(&rt) == h.refresh_token().as_ref() => PutBack::There,
+                Some(_) => PutBack::Newer,
+                // A sign-in Claude Code is in the middle of (its client registered, no tokens
+                // yet): never overwritten, nor its client config.
+                None => PutBack::InProgress,
             });
         }
         m.insert(h.key.clone(), h.entry.clone());
@@ -790,10 +857,52 @@ mod tests {
             now["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"],
             "RT-NEWER"
         );
-        // An entry with no refresh token in its place (a sign-in being started) is replaced.
+        // A sign-in Claude Code is in the middle of (no refresh token yet): never overwritten.
         v["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"] = json!({"clientId": "x"});
+        v["mcpOAuthClientConfig"]["plugin:chat:chat|0123456789abcdef"] =
+            json!({"clientSecret": "NEW"});
         std::fs::write(&f, v.to_string()).unwrap();
-        assert_eq!(put_back(&stores, &chat[0]).unwrap(), PutBack::Restored);
+        assert_eq!(put_back(&stores, &chat[0]).unwrap(), PutBack::InProgress);
+        let now: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(
+            now["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"],
+            json!({"clientId": "x"})
+        );
+        assert_eq!(
+            now["mcpOAuthClientConfig"]["plugin:chat:chat|0123456789abcdef"]["clientSecret"],
+            "NEW"
+        );
+    }
+
+    #[test]
+    fn only_the_held_sign_in_is_taken_out_never_a_newer_one_saved_meanwhile() {
+        // Blocker 1: a session saves RT-B under the key right after the read; the removal must
+        // leave it, whichever read sees it.
+        let held_body = sample();
+        let mut newer: Value = serde_json::from_str(&held_body).unwrap();
+        newer["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"] = json!("RT-B");
+        let newer = newer.to_string();
+        let held = {
+            let m = Mem::new(&held_body);
+            let b: Vec<Box<dyn Store>> = vec![Box::new(m)];
+            hold(&b, &["plugin:chat:chat|0123456789abcdef".into()]).unwrap()
+        };
+        for at in 1..=3 {
+            let m = Mem::new(&held_body);
+            *m.meddle.lock().unwrap() = Some((at, newer.clone()));
+            let stores: Vec<Box<dyn Store>> = vec![Box::new(m)];
+            let _ = remove_held(&stores, &held);
+            let now = stores[0].read().unwrap().unwrap();
+            let v: Value = serde_json::from_str(&now).unwrap();
+            assert_eq!(
+                v["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"], "RT-B",
+                "the newer sign-in kept (written at read {at})"
+            );
+        }
+        // Unchanged, it goes.
+        let stores: Vec<Box<dyn Store>> = vec![Box::new(Mem::new(&held_body))];
+        assert_eq!(remove_held(&stores, &held).unwrap().len(), 1);
+        assert!(present(&stores, &["plugin:chat:chat|0123456789abcdef".into()]).is_empty());
     }
 
     #[test]

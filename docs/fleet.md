@@ -2755,14 +2755,15 @@ plugin's server) can move to the broker instead of being signed in again on the 
 
 ```sh
 # On the fleet server, once: this machine may add names to the broker. The machine you sign in
-# on (`pooltime server secret allow-adopt laptop`, as for gh) already may, for every profile;
-# otherwise allow it for one profile:
+# on (`pooltime server secret allow-adopt laptop`, as for gh) already may, for the profiles it
+# serves; otherwise allow it for one profile:
 pooltime server mcp allow-adopt laptop --profile claude-personal
 # On the laptop (Claude Code sessions may keep running):
 pooltime agent mcp adopt --dry-run      # what would move, and what stays and why
 pooltime agent mcp adopt                # move every signed-in server (or name some: adopt slack linear)
 pooltime agent mcp adopt --auto on      # and every new sign-in, each minute (the agent does it)
 pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay moved)
+pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move holds (below)
 ```
 
 - **A transfer, not a copy.** Refresh tokens rotate, so the laptop and the broker can't both hold
@@ -2795,7 +2796,10 @@ pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay
   process of the profile running (a session, a session host, its daemon, one run by Node;
   `claude attach` aside; processes that can't be listed count as one), the store is read again
   3 seconds later: a session that refreshed the sign-in just then has written its successor back,
-  which stays where it is, nothing is sent, and it moves at the next pass. Then:
+  which stays where it is, nothing is sent (every other entry of the same server goes back), and
+  it moves at the next pass. The take-out itself only ever removes the entry while it is still
+  the one read (the same refresh token): a newer one a session saves in between is never taken.
+  Then:
   - **Taken** (`adopted`, `adopted-before`): anything written back meanwhile (a session that
     refreshed from a copy it read before) is taken out again: the broker's sign-in, proved by its
     refresh, wins, and `adopt` says so (if that sign-in stops working, sign it in again through
@@ -2803,10 +2807,19 @@ pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay
     applies settings changes to running interactive sessions), so none of them reaches the
     upstream, or refreshes there, again; each uses the broker's entry from its next connection
     to the server (`/mcp` reconnect, or the next session).
-  - **Refused or failed:** the copy goes back into Claude Code's store as it was (never over a
-    sign-in Claude Code wrote meanwhile).
-  - **No answer:** the copy stays held (the broker may hold its successor, so putting it back
-    could sign both out); the next pass sends it again and puts it back or drops it by the answer.
+  - **Refused or failed** (the server's answer, a 4xx): the copy goes back into Claude Code's
+    store as it was, never over an entry Claude Code wrote meanwhile (a newer sign-in, or one it
+    is in the middle of: then the copy stays held until that one is done).
+  - **No answer** (none, a 5xx from the server or a proxy in front of it, or a body that isn't an
+    answer): the copy stays held (the broker may hold its successor, so putting it back could
+    sign both out). The next pass first takes the server's entries out of the store again (in
+    case this machine stopped before they left it, or a session wrote them back), then sends
+    exactly the sign-in it sent before, and puts it back or drops it by the answer.
+  - **Putting held sign-ins back.** `pooltime agent mcp adopt --restore` puts every held copy
+    back without asking the fleet server (one that is gone, or a move no longer wanted), never
+    over an entry Claude Code wrote meanwhile; so do `adopt --auto off`, the agent (each minute)
+    when adopting is off, and `pooltime agent service uninstall`. A copy the broker had already
+    taken is used up: if that server then asks for a sign-in, sign in again with `/mcp`.
   - The broker took it, but a session later saves an older copy of the store with it (Claude
     Code rewrites the whole store): the agent knows that refresh token by its hash (in
     `mcp-adopted-<profile>.json`, never the token) and takes it out again.
@@ -2846,12 +2859,14 @@ pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay
 - **Two seeds.** A second machine moving its own sign-in of a name the broker already has finds it
   working and switches to it; nothing is replaced.
 - **Who may.** Adding a name to the broker stays the owner's call: an admin token, the machine
-  the owner named as where it signs in (`pooltime server secret allow-adopt MACHINE`, for every
-  profile: a plugin's server signed in to there for the first time moves with no step on the
-  server), or a machine named for one profile with
-  `pooltime server mcp allow-adopt MACHINE --profile ID`. `--off` takes each back (taking back
-  `mcp allow-adopt` leaves what `secret allow-adopt` gives); `pooltime server revoke MACHINE`
-  takes back both. Any machine
+  the owner named as where it signs in (`pooltime server secret allow-adopt MACHINE`), for the
+  profiles that machine reports serving (so a plugin's server signed in to there for the first
+  time moves with no step on the server), or a machine named for one profile with
+  `pooltime server mcp allow-adopt MACHINE --profile ID`. No machine may adopt into the work
+  profile (`claude-work`, another account's), whatever it is allowed. The server logs each name
+  added under the sign-in machine's grant, and `pooltime server mcp list` names them
+  (`added by the sign-in machine`). `--off` takes each back (taking back `mcp allow-adopt`
+  leaves what `secret allow-adopt` gives); `pooltime server revoke MACHINE` takes back both. Any machine
   may hand over a sign-in for a name already brokered at the same URL whose sign-in was refused,
   the same right `pooltime agent mcp login` gives it. No machine may point a name at another URL,
   or have the broker reach a server on the fleet server's own machine or a private address: those

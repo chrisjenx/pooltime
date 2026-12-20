@@ -265,7 +265,8 @@ async fn logout(
 /// owner's call, as for `login`: an admin token, a machine the owner allowed on the server
 /// (`pooltime server mcp allow-adopt MACHINE`), or the machine the owner named as where it
 /// signs in (`pooltime server secret allow-adopt MACHINE`, which publishes its command-line
-/// sign-ins too): so a new plugin's server signed in to there moves with no step on the server.
+/// sign-ins too), for the profiles it reports serving: so a new plugin's server signed in to
+/// there moves with no step on the server. No machine adopts into the work profile.
 /// Any machine may hand over a sign-in for a name
 /// already brokered at the same URL (the same right `login` gives it). Pointing a name at
 /// another URL stays an admin's. The body holds tokens: never logged.
@@ -282,17 +283,35 @@ async fn adopt(
         r#"{"url": "https://…", "client_id": "…", "refresh_token": "…"}"#,
     )?;
     let admin = p.role == Role::Admin;
-    let may_add = admin || {
+    // A work profile's sign-ins belong to another account: never a machine's to hand over.
+    if !admin && profile == mcp::WORK_PROFILE {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("{profile}: a work profile's sign-ins are never adopted from a machine"),
+        ));
+    }
+    // The sign-in machine's grant covers only the profiles it serves itself (as it reports
+    // them), so it never adds names to another account's profile.
+    let serves = state
+        .reported_profiles(&p.name)
+        .iter()
+        .any(|x| x == &profile);
+    let (allowed, sign_in_machine) = if admin {
+        (true, false)
+    } else {
         let (store, n, pr) = (b.store.clone(), p.name.clone(), profile.clone());
         let sync = state.sync.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            Ok(store.may_adopt(&n, &pr)?
-                || sync.is_some_and(|s| s.may_adopt_secrets(&n).unwrap_or(false)))
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
+            let named = store.may_adopt(&n, &pr)?;
+            let signs_in = serves && sync.is_some_and(|s| s.may_adopt_secrets(&n).unwrap_or(false));
+            Ok((named, signs_in))
         })
         .await
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?
     };
+    let may_add = allowed || sign_in_machine;
+    let by_grant = sign_in_machine && !allowed;
     let who = mcp::Adopter {
         name: p.name.clone(),
         may_add,
@@ -301,24 +320,33 @@ async fn adopt(
     };
     // Its own task: a machine that stops waiting must not stop it between the refresh (which
     // used the machine's sign-in up) and the save of the new tokens.
+    let (machine, prof, srv) = (p.name.clone(), profile.clone(), name.clone());
     let b = b.clone();
     let done = tokio::spawn(async move { mcp::adopt(&b, &profile, &name, &req, &who).await }).await;
     let done = done.map_err(|e| internal(anyhow::anyhow!("the adopt task failed: {e}")))?;
     match done {
-        Ok(a) => Ok(Json(McpAdoptAnswer {
-            outcome: match a {
-                mcp::Adopted::Taken => "adopted",
-                mcp::Adopted::TakenBefore => "adopted-before",
-                mcp::Adopted::Already => "already",
+        Ok(a) => {
+            if by_grant && a == mcp::Adopted::Taken {
+                tracing::info!(by = %machine, profile = %prof, server = %srv,
+                    "mcp broker: adopted from the sign-in machine (server secret allow-adopt)");
             }
-            .into(),
-        })),
+            Ok(Json(McpAdoptAnswer {
+                outcome: match a {
+                    mcp::Adopted::Taken => "adopted",
+                    mcp::Adopted::TakenBefore => "adopted-before",
+                    mcp::Adopted::Already => "already",
+                }
+                .into(),
+            }))
+        }
         Err(e) => {
             let status = match &e {
                 mcp::AdoptError::Forbidden(_) => StatusCode::FORBIDDEN,
                 mcp::AdoptError::Invalid(_) => StatusCode::BAD_REQUEST,
                 mcp::AdoptError::Refused(_) => StatusCode::UNPROCESSABLE_ENTITY,
-                mcp::AdoptError::Failed(_) => StatusCode::BAD_GATEWAY,
+                // Not a 5xx: a machine takes any 5xx (a proxy's, a crash's) as no answer and
+                // keeps the sign-in held; this one is an answer, the sign-in wasn't used.
+                mcp::AdoptError::Failed(_) => StatusCode::FAILED_DEPENDENCY,
                 mcp::AdoptError::Lost(_) => StatusCode::CONFLICT,
             };
             Err(ApiError::new(status, e.to_string()))

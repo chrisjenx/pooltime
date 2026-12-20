@@ -1577,6 +1577,10 @@ pub async fn finish_login(
     }
 }
 
+/// The work profile: its sign-ins belong to another account, so no machine hands them over
+/// (the agent never reads them; the server refuses a machine's adopt for it).
+pub const WORK_PROFILE: &str = "claude-work";
+
 /// How long an adopt waits for the name's lock (a refresh or a sign-in holds it).
 const ADOPT_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// How long finding the token endpoint may take in an adopt.

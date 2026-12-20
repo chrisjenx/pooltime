@@ -724,22 +724,268 @@ async fn with_no_answer_the_sign_in_stays_held_and_the_next_pass_settles_it() {
 }
 
 #[tokio::test]
-async fn a_held_sign_in_the_server_turns_down_later_goes_back() {
+async fn a_held_sign_in_the_server_turns_down_later_goes_back_but_a_5xx_keeps_it_held() {
     let silent = silent_fleet().await;
     let mut m = Machine::new(&silent);
     let before = m.store();
     m.pass(false).await;
     assert!(m.held());
+    // Item 5: a 5xx (the server's, or a proxy's in front of it) is no answer: still held.
     let (f, url) = fake_fleet().await;
-    *f.answer.lock().unwrap() = (502, json!({"error": "upstream down"}));
+    *f.answer.lock().unwrap() = (502, json!({"error": "bad gateway"}));
     m.cfg.server = url;
     let r = m.pass(false).await;
-    assert!(
-        r.failed.iter().any(|n| n.why.contains("upstream down")),
-        "{r:?}"
+    assert!(r.failed.iter().any(|n| n.why.contains("502")), "{r:?}");
+    assert!(m.held() && !m.signed_in_here());
+    // A body that isn't an answer: the same.
+    *f.answer.lock().unwrap() = (200, json!({"what": "?"}));
+    m.pass(false).await;
+    assert!(m.held() && !m.signed_in_here());
+    // A refusal is an answer: it goes back.
+    *f.answer.lock().unwrap() = (
+        424,
+        json!({"error": "finding its authorization server took too long; it stays on the machine"}),
     );
+    let r = m.pass(false).await;
+    assert!(r.failed.iter().any(|n| n.why.contains("too long")), "{r:?}");
     assert_eq!(m.store(), before);
     assert!(!m.held());
+}
+
+/// Writes made right after this machine's next write to a store file (a session saving the
+/// store just after the take-out), by path.
+static AFTER_WRITE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+struct SessionSaves(PathBuf);
+
+impl mcp_oauth::Store for SessionSaves {
+    fn describe(&self) -> String {
+        self.0.display().to_string()
+    }
+    fn read(&self) -> anyhow::Result<Option<String>> {
+        Ok(std::fs::read_to_string(&self.0).ok())
+    }
+    fn write(&self, body: &str) -> anyhow::Result<()> {
+        std::fs::write(&self.0, body)?;
+        let mut a = AFTER_WRITE.lock().unwrap();
+        if let Some(i) = a.iter().position(|(p, _)| *p == self.0) {
+            let (_, b) = a.remove(i);
+            std::fs::write(&self.0, b)?;
+        }
+        Ok(())
+    }
+}
+
+fn session_saves(dir: &Path, _: &Path) -> Vec<Box<dyn mcp_oauth::Store>> {
+    vec![Box::new(SessionSaves(dir.join(".credentials.json")))]
+}
+
+impl Machine {
+    async fn pass_with(
+        &self,
+        stores: fn(&Path, &Path) -> Vec<Box<dyn mcp_oauth::Store>>,
+    ) -> Report {
+        run(&Pass {
+            cfg: &self.cfg,
+            state_dir: &self.state,
+            profile: "claude-personal",
+            config_dir: &self.config,
+            claude_json: &self.cj,
+            home: &self.home,
+            only: &[],
+            dry_run: false,
+            stores,
+            client: Some(reqwest::Client::new()),
+            sessions: self.sessions,
+            settle: std::time::Duration::ZERO,
+        })
+        .await
+    }
+
+    /// After this machine's next write to the store, a session saves `v` over it.
+    fn session_saves_after_next_write(&self, v: &Value) {
+        AFTER_WRITE
+            .lock()
+            .unwrap()
+            .push((self.store_path(), v.to_string()));
+    }
+}
+
+#[tokio::test]
+async fn a_newer_sign_in_a_session_saves_right_after_the_take_out_is_never_taken() {
+    // Blocker 1: RT-B saved right after the take-out must stay, and RT-A is never sent.
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    let mut b = m.store();
+    b["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"] = json!("RT-B");
+    m.session_saves_after_next_write(&b);
+    let r = m.pass_with(session_saves).await;
+    assert!(
+        f.adopts.lock().unwrap().is_empty(),
+        "the used-up RT-A was never sent: {r:?}"
+    );
+    assert_eq!(m.refresh_here().as_deref(), Some("RT-B"));
+    assert!(!m.held());
+    // The next pass moves RT-B.
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap()[0].1["refresh_token"], "RT-B");
+}
+
+/// The machine with a plugin's and a user entry's sign-in of one server (two store keys).
+fn two_keys(m: &Machine) {
+    let mut v = m.store();
+    v["mcpOAuth"]["plugin:tracker:tracker|1111111111111111"] = json!({
+        "serverName": "plugin:tracker:tracker",
+        "serverUrl": "https://tracker.example.com/mcp",
+        "clientId": "client-1",
+        "accessToken": "AT-P",
+        "refreshToken": "RT-PLUGIN",
+        "expiresAt": FAR,
+        "issuer": "https://auth.example.com",
+    });
+    std::fs::write(m.store_path(), v.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_session_refreshing_one_of_two_keys_mid_take_out_loses_neither_sign_in() {
+    // Blocker 2: the other key's sign-in goes back too.
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    two_keys(&m);
+    let before = m.store();
+    // Right after the take-out, a session saves a refreshed user-entry sign-in.
+    let mut after = m.store();
+    after["mcpOAuth"]
+        .as_object_mut()
+        .unwrap()
+        .remove("plugin:tracker:tracker|1111111111111111");
+    after["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"] = json!("RT-USER-2");
+    m.session_saves_after_next_write(&after);
+    let r = m.pass_with(session_saves).await;
+    assert!(f.adopts.lock().unwrap().is_empty(), "{r:?}");
+    let now = m.store();
+    assert_eq!(
+        now["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"],
+        "RT-USER-2"
+    );
+    assert_eq!(
+        now["mcpOAuth"]["plugin:tracker:tracker|1111111111111111"],
+        before["mcpOAuth"]["plugin:tracker:tracker|1111111111111111"],
+        "the plugin's sign-in is back as it was"
+    );
+    assert!(!m.held());
+}
+
+/// The held copy as a pass writes it, for the store's current `keys`; `sent` the key sent.
+fn hold_now(m: &Machine, keys: &[&str], sent: &str) -> Pending {
+    let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+    let held = mcp_oauth::hold(&file_store(&m.config, &m.home), &keys).unwrap();
+    let rt = held
+        .iter()
+        .find(|h| h.key == sent)
+        .and_then(|h| h.cred())
+        .and_then(|c| c.refresh_token);
+    Pending {
+        record: AdoptedName {
+            name: "tracker".into(),
+            url: "https://tracker.example.com/mcp".into(),
+            source: "user".into(),
+            ..Default::default()
+        },
+        keys,
+        held,
+        sent_key: sent.into(),
+        sent_hash: token_hash(rt.as_deref()),
+    }
+}
+
+#[tokio::test]
+async fn a_held_copy_left_by_a_crash_before_the_take_out_is_taken_out_before_it_is_sent() {
+    // Item 4: the machine stopped between keeping the copy and taking it out of the store.
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    m.watch(&f);
+    let p = hold_now(
+        &m,
+        &["tracker|0123456789abcdef"],
+        "tracker|0123456789abcdef",
+    );
+    put_pending(&m.state, "claude-personal", p).unwrap();
+    assert!(m.signed_in_here());
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap().len(), 1, "sent once");
+    let during: Value =
+        serde_json::from_str(f.seen.lock().unwrap()[0].as_deref().unwrap()).unwrap();
+    assert!(
+        during["mcpOAuth"].get("tracker|0123456789abcdef").is_none(),
+        "out of the store while the broker had it"
+    );
+    assert!(!m.signed_in_here() && !m.held());
+}
+
+#[tokio::test]
+async fn a_retry_sends_exactly_the_sign_in_sent_first() {
+    // Item 7: of two held sign-ins (plugin and user entry), the one sent first is sent again.
+    let (f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    two_keys(&m);
+    let p = hold_now(
+        &m,
+        &[
+            "plugin:tracker:tracker|1111111111111111",
+            "tracker|0123456789abcdef",
+        ],
+        "tracker|0123456789abcdef",
+    );
+    assert_eq!(p.held[0].key, "plugin:tracker:tracker|1111111111111111");
+    mcp_oauth::remove(&file_store(&m.config, &m.home), &p.keys).unwrap();
+    put_pending(&m.state, "claude-personal", p).unwrap();
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    let sent = f.adopts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["refresh_token"], "RT-SECRET");
+    assert!(!m.held());
+}
+
+#[tokio::test]
+async fn restore_puts_every_held_sign_in_back_without_asking_the_server() {
+    // Item 6: the fleet server is gone, or the move is no longer wanted.
+    let silent = silent_fleet().await;
+    let mut m = Machine::new(&silent);
+    let before = m.store();
+    m.pass(false).await;
+    assert!(m.held() && !m.signed_in_here());
+    assert!(holds(&m.state, "claude-personal"));
+    m.cfg.server = "http://127.0.0.1:9".into();
+    let r = restore(&Pass {
+        cfg: &m.cfg,
+        state_dir: &m.state,
+        profile: "claude-personal",
+        config_dir: &m.config,
+        claude_json: &m.cj,
+        home: &m.home,
+        only: &[],
+        dry_run: false,
+        stores: file_store,
+        client: Some(reqwest::Client::new()),
+        sessions: m.sessions,
+        settle: std::time::Duration::ZERO,
+    })
+    .await;
+    assert_eq!(
+        r.moved,
+        vec![("tracker".into(), "restored".into())],
+        "{r:?}"
+    );
+    assert!(describe(&r)[0].contains("/mcp"));
+    assert_eq!(m.store(), before);
+    assert!(!m.held() && !holds(&m.state, "claude-personal"));
 }
 
 #[tokio::test]

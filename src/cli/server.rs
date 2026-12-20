@@ -233,8 +233,8 @@ pub enum SecretCmd {
     Rm { name: String },
     /// Let MACHINE publish its own command-line sign-ins (gh, and the tools its agent.toml
     /// names) as secrets for every machine (`pooltime agent credentials adopt` there), and hand
-    /// its own MCP sign-ins of any profile to the broker (`pooltime agent mcp adopt` there): the
-    /// machine you sign in on.
+    /// its own MCP sign-ins of the profiles it serves (never the work profile) to the broker
+    /// (`pooltime agent mcp adopt` there): the machine you sign in on.
     AllowAdopt {
         machine: String,
         /// Take the permission back (what it published stays; `secret rm` removes it).
@@ -788,11 +788,31 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
             // profile.
             if let Ok(sync) = crate::fleet::server::sync::SyncStore::open(dir) {
                 for m in sync.secret_adopters().unwrap_or_default() {
-                    list.push(format!("{m} (every profile: secret allow-adopt)"));
+                    list.push(format!("{m} (the profiles it serves: secret allow-adopt)"));
                 }
             }
             if !list.is_empty() {
                 println!("may adopt their own sign-ins: {}", list.join(", "));
+            }
+            // Names added under the sign-in machine's grant alone (no `mcp allow-adopt`).
+            if let Ok(sync) = crate::fleet::server::sync::SyncStore::open(dir) {
+                let signs_in = sync.secret_adopters().unwrap_or_default();
+                let by_grant: Vec<String> = store
+                    .list(None, true)?
+                    .iter()
+                    .filter_map(|r| {
+                        let m = r.adopted_from.as_ref()?;
+                        (signs_in.contains(m)
+                            && !adopters.iter().any(|(am, ap)| am == m && *ap == r.profile))
+                        .then(|| format!("{} ({}, from {m})", r.name, r.profile))
+                    })
+                    .collect();
+                if !by_grant.is_empty() {
+                    println!(
+                        "added by the sign-in machine (secret allow-adopt): {}",
+                        by_grant.join(", ")
+                    );
+                }
             }
             Ok(0)
         }

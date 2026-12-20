@@ -1463,14 +1463,62 @@ async fn only_an_admin_or_an_allowed_machine_adopts_a_new_name() {
         .unwrap());
 }
 
+impl Fx {
+    /// `machine` reports serving `profiles`.
+    fn serves(&self, machine: &str, profiles: &[&str]) {
+        use crate::fleet::proto::{MachineReport, ProfileInfo};
+        self.state.registry().report(
+            machine,
+            MachineReport {
+                profiles: profiles
+                    .iter()
+                    .map(|p| ProfileInfo {
+                        id: (*p).into(),
+                        ..ProfileInfo::default()
+                    })
+                    .collect(),
+                ..MachineReport::default()
+            },
+            std::time::Instant::now(),
+        );
+    }
+
+    async fn adopt_to(&self, token: &str, f: &Fake, profile: &str) -> Response {
+        let base = f.base.lock().unwrap().clone();
+        let body = json!({
+            "url": format!("{base}/mcp"),
+            "client_id": "cid-1",
+            "refresh_token": f.refresh.lock().unwrap().clone(),
+            "issuer": format!("{base}/as"),
+        });
+        self.state
+            .mcp
+            .as_ref()
+            .unwrap()
+            .loopback_for_machines
+            .store(true, Ordering::SeqCst);
+        self.call(
+            "POST",
+            &format!("/fleet/v1/mcp-broker/{profile}/linear/adopt"),
+            Some(token),
+            true,
+            &[],
+            Some(body),
+        )
+        .await
+    }
+}
+
 #[tokio::test]
-async fn the_machine_the_owner_signs_in_on_adds_a_new_name_with_no_mcp_grant() {
+async fn the_machine_the_owner_signs_in_on_adds_a_new_name_of_a_profile_it_serves() {
     // A plugin's server signed in to on the laptop for the first time: the broker lacks the
     // name. The owner named the laptop as where it signs in (`server secret allow-adopt`), so
-    // no `server mcp allow-adopt` is needed; any other machine still is refused.
+    // no `server mcp allow-adopt` is needed for a profile it serves; any other machine, another
+    // profile and the work profile are still refused.
     let f = fake_upstream().await;
     *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
     let fx = fleet_with(true);
+    fx.serves("mini-1", &["claude-personal", "claude-work"]);
     let sync = fx.state.sync.as_ref().unwrap();
     assert!(sync.allow_secret_adopter("phone", true, 1).unwrap());
     let r = fx.adopt(&fx.machine, &f, json!({})).await;
@@ -1479,11 +1527,24 @@ async fn the_machine_the_owner_signs_in_on_adds_a_new_name_with_no_mcp_grant() {
     assert!(msg.contains("secret allow-adopt mini-1"), "{msg}");
     assert_eq!(f.refreshes.load(Ordering::SeqCst), 0);
     assert!(sync.allow_secret_adopter("mini-1", true, 2).unwrap());
+    // Not a profile it serves (another account's, say): refused.
+    assert_eq!(
+        fx.adopt_to(&fx.machine, &f, "claude-other").await.status(),
+        403
+    );
+    // The work profile: refused for any machine, even one allowed for it explicitly.
+    let b = fx.state.mcp.as_ref().unwrap();
+    b.store
+        .allow_adopter("mini-1", Some("claude-work"), true)
+        .unwrap();
+    let r = fx.adopt_to(&fx.machine, &f, "claude-work").await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("work profile"));
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0, "nothing was tried");
     let r = fx.adopt(&fx.machine, &f, json!({})).await;
     assert_eq!(r.status(), 200);
     let a: Value = serde_json::from_slice(&text(r).await).unwrap();
     assert_eq!(a["outcome"], "adopted");
-    let b = fx.state.mcp.as_ref().unwrap();
     assert!(!b.store.may_adopt("mini-1", "claude-personal").unwrap());
     let l = b.store.list(None, true).unwrap();
     assert_eq!(l[0].adopted_from.as_deref(), Some("mini-1"));
