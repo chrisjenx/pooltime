@@ -3745,11 +3745,12 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
 
   ```sh
   dir=$(ssh mini-1 mktemp -d)   # a private folder there, not a shared, guessable /tmp path
+  [ -n "$dir" ] || echo "no folder on mini-1: check ssh mini-1 works, then start again"   # and stop here
   scp app/build/outputs/apk/debug/app-debug.apk "mini-1:$dir/app.apk"
   ssh mini-1 'adb devices'      # an emulator listed? If not, start one (it outlives the ssh):
   ssh mini-1 'nohup emulator -avd Pixel_8 >/dev/null 2>&1 &'
   ssh mini-1 'adb wait-for-device shell "while [ \"\$(getprop sys.boot_completed)\" != 1 ]; do sleep 1; done"'
-  ssh mini-1 "adb install -r $dir/app.apk; rm -rf $dir"
+  ssh mini-1 "adb install -r $dir/app.apk; s=\$?; rm -rf $dir; exit \$s"   # install's status, folder gone either way
   ssh mini-1 'adb shell monkey -p com.example.app -c android.intent.category.LAUNCHER 1'
   ```
 
@@ -3766,13 +3767,14 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
   # A Simulator build: xcodebuild -sdk iphonesimulator. A device build doesn't install.
   plutil -extract DTPlatformName raw App.app/Info.plist        # iphonesimulator
   plutil -extract CFBundleIdentifier raw App.app/Info.plist    # com.example.App
-  dir=$(ssh mini-1 mktemp -d)
-  rsync -a --safe-links build/Build/Products/Debug-iphonesimulator/App.app "mini-1:$dir/"
   udid=$(ssh mini-1 xcrun simctl list -j devices available | jq -r '
     [.devices | to_entries[] | select(.key | contains("SimRuntime.iOS-")) | .value[]
      | select((.deviceTypeIdentifier // "") | contains("SimDeviceType.iPhone"))]
     | (map(select(.state == "Booted")) + reverse) | .[0].udid // empty')
-  [ -n "$udid" ] || { echo "no iPhone simulator on mini-1: add one in Xcode"; exit 1; }
+  [ -n "$udid" ] || echo "no iPhone simulator on mini-1: add one in Xcode, then start again"   # and stop here
+  dir=$(ssh mini-1 mktemp -d)
+  [ -n "$dir" ] || echo "no folder on mini-1: check ssh mini-1 works, then start again"   # and stop here
+  rsync -a --safe-links build/Build/Products/Debug-iphonesimulator/App.app "mini-1:$dir/"
   ssh mini-1 "xcrun simctl bootstatus $udid -b && open -a Simulator"
   ssh mini-1 "xcrun simctl install $udid $dir/App.app && xcrun simctl launch $udid com.example.App"
   ssh mini-1 "rm -rf $dir"
