@@ -3161,6 +3161,17 @@ removing a helper once its pull request is merged.
   It is a plugin skill because Claude Code names MCP prompts `/mcp__<server>__<prompt>` (no
   argument hints or suggestions) and turns MCP skills off behind a custom `ANTHROPIC_BASE_URL`
   such as the pool; plugin skills work there.
+- The plugin's other skills are shortcuts you type for the other tools (Claude doesn't pick
+  them by itself; it calls the tools directly):
+
+  | Skill | Does |
+  |---|---|
+  | `/pooltime:machines` | lists the machines (`fleet_machines`) |
+  | `/pooltime:start [machine \| @remote \| @local] <task>` | starts a session in this project doing the task (`fleet_start`) |
+  | `/pooltime:fetch <machine> <path>` | copies a file from that machine into this session's folder (`fleet_fetch`) |
+  | `/pooltime:show-app [machine]` | builds this project's debug `.apk` if needed and runs it in that machine's emulator (`fleet_show_app`) |
+
+  The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
