@@ -232,7 +232,9 @@ pub enum SecretCmd {
     /// Remove NAME; agents take it out of their settings within a minute.
     Rm { name: String },
     /// Let MACHINE publish its own command-line sign-ins (gh, and the tools its agent.toml
-    /// names) as secrets for every machine (`pooltime agent credentials adopt` there).
+    /// names) as secrets for every machine (`pooltime agent credentials adopt` there), and hand
+    /// its own MCP sign-ins of the profiles it serves (never the work profile) to the broker
+    /// (`pooltime agent mcp adopt` there): the machine you sign in on.
     AllowAdopt {
         machine: String,
         /// Take the permission back (what it published stays; `secret rm` removes it).
@@ -706,7 +708,8 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
             } else {
                 println!(
                     "{machine} may publish its own command-line sign-ins as secrets for every \
-                     machine (pooltime agent credentials adopt there); revoking it takes this away"
+                     machine (pooltime agent credentials adopt there) and hand its MCP sign-ins to \
+                     the broker (pooltime agent mcp adopt there); revoking it takes this away"
                 );
             }
             Ok(0)
@@ -779,10 +782,37 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
         McpCmd::List => {
             print_brokered(&store.list(None, true)?);
             let adopters = store.adopters()?;
-            if !adopters.is_empty() {
-                let list: Vec<String> =
-                    adopters.iter().map(|(m, p)| format!("{m} ({p})")).collect();
+            let mut list: Vec<String> =
+                adopters.iter().map(|(m, p)| format!("{m} ({p})")).collect();
+            // The machine the owner signs in on (`secret allow-adopt`) may add names of every
+            // profile.
+            if let Ok(sync) = crate::fleet::server::sync::SyncStore::open(dir) {
+                for m in sync.secret_adopters().unwrap_or_default() {
+                    list.push(format!("{m} (the profiles it serves: secret allow-adopt)"));
+                }
+            }
+            if !list.is_empty() {
                 println!("may adopt their own sign-ins: {}", list.join(", "));
+            }
+            // Names added under the sign-in machine's grant alone (no `mcp allow-adopt`).
+            if let Ok(sync) = crate::fleet::server::sync::SyncStore::open(dir) {
+                let signs_in = sync.secret_adopters().unwrap_or_default();
+                let by_grant: Vec<String> = store
+                    .list(None, true)?
+                    .iter()
+                    .filter_map(|r| {
+                        let m = r.adopted_from.as_ref()?;
+                        (signs_in.contains(m)
+                            && !adopters.iter().any(|(am, ap)| am == m && *ap == r.profile))
+                        .then(|| format!("{} ({}, from {m})", r.name, r.profile))
+                    })
+                    .collect();
+                if !by_grant.is_empty() {
+                    println!(
+                        "added by the sign-in machine (secret allow-adopt): {}",
+                        by_grant.join(", ")
+                    );
+                }
             }
             Ok(0)
         }
@@ -1306,6 +1336,7 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             push: file.push,
             assistant: file.assistant,
             weights: file.weights,
+            mcp_adopt_refuse: file.mcp_adopt_refuse,
         },
     )?
     .with_config(paths);

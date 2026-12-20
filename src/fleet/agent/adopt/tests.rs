@@ -234,6 +234,28 @@ struct Fleet {
     /// The adopt answer: status and body.
     answer: Mutex<(u16, Value)>,
     adopts: Mutex<Vec<(String, Value)>>,
+    /// The machine's credential store: what it held while each adopt ran (a session's view).
+    store: Mutex<Option<PathBuf>>,
+    seen: Mutex<Vec<Option<String>>>,
+    /// Written over the store while an adopt runs (a session saving a refreshed sign-in).
+    during: Mutex<Option<String>>,
+    /// The adopt-check answer's outcome; `None`: an older server (404).
+    check: Mutex<Option<String>>,
+    /// The token hashes asked about.
+    checks: Mutex<Vec<String>>,
+    /// Answer adopts as a server from before 424 (no answer header).
+    old_server: std::sync::atomic::AtomicBool,
+}
+
+async fn check_route(State(f): State<F>, axum::Json(body): axum::Json<Value>) -> Response {
+    f.checks
+        .lock()
+        .unwrap()
+        .push(body["token_hash"].as_str().unwrap_or("").to_owned());
+    match f.check.lock().unwrap().clone() {
+        Some(o) => axum::Json(json!({ "outcome": o })).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 type F = Arc<Fleet>;
@@ -251,8 +273,25 @@ async fn adopt_route(
         .lock()
         .unwrap()
         .push((format!("{profile}/{name}"), body));
+    let path = f.store.lock().unwrap().clone();
+    if let Some(path) = path {
+        f.seen
+            .lock()
+            .unwrap()
+            .push(std::fs::read_to_string(&path).ok());
+        if let Some(b) = f.during.lock().unwrap().take() {
+            std::fs::write(&path, b).unwrap();
+        }
+    }
     let (status, body) = f.answer.lock().unwrap().clone();
-    (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
+    let mut r = (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response();
+    if !f.old_server.load(std::sync::atomic::Ordering::SeqCst) {
+        r.headers_mut().insert(
+            crate::fleet::proto::ADOPT_ANSWER_HEADER,
+            axum::http::HeaderValue::from_static("424"),
+        );
+    }
+    r
 }
 
 async fn fake_fleet() -> (F, String) {
@@ -263,6 +302,10 @@ async fn fake_fleet() -> (F, String) {
         .route(
             "/fleet/v1/mcp-broker/{profile}/{name}/adopt",
             post(adopt_route),
+        )
+        .route(
+            "/fleet/v1/mcp-broker/{profile}/{name}/adopt-check",
+            post(check_route),
         )
         .with_state(f.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -351,6 +394,7 @@ impl Machine {
             stores: file_store,
             client: Some(reqwest::Client::new()),
             sessions: self.sessions,
+            settle: std::time::Duration::ZERO,
         })
         .await
     }
@@ -480,18 +524,762 @@ async fn a_pinned_fleet_server_moves_nothing() {
     assert!(f.adopts.lock().unwrap().is_empty() && m.signed_in_here());
 }
 
+/// A Claude Code session of the profile is running.
+fn one_session(_: &Path, _: &Path) -> Vec<String> {
+    vec!["4242 (claude)".into()]
+}
+
+impl Machine {
+    fn store_path(&self) -> PathBuf {
+        self.config.join(".credentials.json")
+    }
+
+    fn store(&self) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.store_path()).unwrap()).unwrap()
+    }
+
+    fn refresh_here(&self) -> Option<String> {
+        self.store()["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    fn held(&self) -> bool {
+        pending_file(&self.state, "claude-personal").exists()
+    }
+
+    fn watch(&self, f: &Fleet) {
+        *f.store.lock().unwrap() = Some(self.store_path());
+    }
+}
+
 #[tokio::test]
-async fn nothing_moves_while_a_session_of_the_profile_runs() {
+async fn a_sign_in_moves_while_sessions_run_out_of_their_reach() {
     let (f, url) = fake_fleet().await;
     let mut m = Machine::new(&url);
-    m.sessions = |_, _| vec!["4242 (claude)".into()];
+    m.sessions = one_session;
+    m.watch(&f);
     let r = m.pass(false).await;
-    let why = r.blocked.unwrap();
-    assert!(why.contains("4242") && why.contains("Quit them"), "{why}");
+    assert!(r.blocked.is_none(), "{r:?}");
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    // While the broker refreshed it, no session could: it wasn't in Claude Code's store.
+    let seen = f.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let during: Value = serde_json::from_str(seen[0].as_deref().unwrap()).unwrap();
+    assert!(during["mcpOAuth"].get("tracker|0123456789abcdef").is_none());
+    assert!(during.get("claudeAiOauth").is_some(), "the rest stayed");
+    assert!(!m.signed_in_here() && !m.held());
+    let a = adopted(&m.state, "claude-personal");
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].handed, token_hash(Some("RT-SECRET")));
+    assert!(
+        !std::fs::read_to_string(adopted_file(&m.state, "claude-personal"))
+            .unwrap()
+            .contains("RT-SECRET")
+    );
+    // A dry run with sessions running blocks nothing either.
+    let r = Machine {
+        sessions: one_session,
+        ..Machine::new(&url)
+    }
+    .pass(true)
+    .await;
+    assert!(r.blocked.is_none() && r.moved.len() == 1, "{r:?}");
+}
+
+#[tokio::test]
+async fn one_pass_moves_sign_ins_at_a_time() {
+    let (f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    std::fs::create_dir_all(&m.state).unwrap();
+    let held = crate::fsutil::FileLock::try_acquire(&lock_file(&m.state, "claude-personal"))
+        .unwrap()
+        .unwrap();
+    let r = m.pass(false).await;
+    assert!(r.blocked.unwrap().contains("another pass"));
     assert!(f.adopts.lock().unwrap().is_empty() && m.signed_in_here());
-    // A dry run says so, and would still list what moves.
-    let r = m.pass(true).await;
-    assert!(r.blocked.is_none() && r.kept.iter().any(|n| n.label == "sessions"));
+    drop(held);
+    assert_eq!(m.pass(false).await.moved.len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_hand_over_puts_the_sign_in_back_as_it_was() {
+    let (f, url) = fake_fleet().await;
+    *f.answer.lock().unwrap() = (
+        422,
+        json!({"error": "the authorization server refused the sign-in (invalid_grant)"}),
+    );
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    let before = m.store();
+    let r = m.pass(false).await;
+    assert!(
+        r.moved.is_empty() && r.failed[0].why.contains("invalid_grant"),
+        "{r:?}"
+    );
+    assert_eq!(m.store(), before, "exactly as it was");
+    assert!(!m.held() && adopted(&m.state, "claude-personal").is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_copy_never_goes_over_an_entry_a_session_emptied_meanwhile() {
+    // Item 3: after invalid_grant the copy is dead; a session that emptied the key (signing in
+    // again) keeps what it wrote, and the dead copy is dropped, not held.
+    let (f, url) = fake_fleet().await;
+    *f.answer.lock().unwrap() = (
+        422,
+        json!({"error": "the authorization server refused the sign-in (invalid_grant)"}),
+    );
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    m.watch(&f);
+    let mut emptied = m.store();
+    emptied["mcpOAuth"]["tracker|0123456789abcdef"] = json!({"clientId": "client-1"});
+    *f.during.lock().unwrap() = Some(emptied.to_string());
+    let r = m.pass(false).await;
+    assert!(r.failed[0].why.contains("invalid_grant"), "{r:?}");
+    assert_eq!(
+        m.store()["mcpOAuth"]["tracker|0123456789abcdef"],
+        json!({"clientId": "client-1"})
+    );
+    assert!(!m.held(), "a dead copy isn't kept");
+}
+
+/// A session refreshing the sign-in between the pass's read and the move (its successor is in
+/// the store when the pass looks again).
+fn session_that_refreshes(config: &Path, _: &Path) -> Vec<String> {
+    let f = config.join(".credentials.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    v["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"] = json!("RT-NEWER");
+    std::fs::write(&f, v.to_string()).unwrap();
+    vec!["4242 (claude)".into()]
+}
+
+#[tokio::test]
+async fn a_session_refreshing_before_the_move_keeps_its_sign_in_and_it_moves_next_pass() {
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = session_that_refreshes;
+    let r = m.pass(false).await;
+    assert!(
+        f.adopts.lock().unwrap().is_empty(),
+        "the old one was never sent"
+    );
+    assert!(
+        r.kept
+            .iter()
+            .any(|n| n.why.contains("refreshed it just now")),
+        "{r:?}"
+    );
+    assert_eq!(m.refresh_here().as_deref(), Some("RT-NEWER"));
+    assert!(!m.held());
+    // The next pass sends the new one.
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap()[0].1["refresh_token"], "RT-NEWER");
+    assert!(!m.signed_in_here());
+}
+
+#[tokio::test]
+async fn a_session_refreshing_during_the_move_loses_to_the_broker() {
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    m.watch(&f);
+    // A session that had read the store before it moved refreshes and saves its result while
+    // the broker works.
+    let mut raced = m.store();
+    raced["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"] = json!("RT-RACED");
+    *f.during.lock().unwrap() = Some(raced.to_string());
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    let note = r.kept.iter().find(|n| n.why.contains("while it moved"));
+    assert!(
+        note.is_some_and(|n| n.why.contains("pooltime agent mcp login tracker")),
+        "{r:?}"
+    );
+    // The broker's proved sign-in wins: the session's is taken out, so it can't be refreshed
+    // here again (the deny keeps the session off the upstream; it uses the broker next).
+    assert!(!m.signed_in_here() && !m.held());
+    assert_eq!(adopted(&m.state, "claude-personal").len(), 1);
+    assert!(describe(&r).iter().all(|l| !l.contains("RT-")));
+}
+
+/// A fleet server that takes the adopt and never answers (its connection drops).
+async fn silent_fleet() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if String::from_utf8_lossy(&buf[..n]).starts_with("GET ") {
+                    let body = r#"{"servers": []}"#;
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+                // An adopt: dropped unanswered.
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn with_no_answer_the_sign_in_stays_held_and_the_next_pass_settles_it() {
+    let silent = silent_fleet().await;
+    let mut m = Machine::new(&silent);
+    m.sessions = one_session;
+    let r = m.pass(false).await;
+    assert!(r.failed[0].why.contains("no answer"), "{r:?}");
+    // Not put back (the broker may hold its successor), and not lost: this machine holds it.
+    assert!(!m.signed_in_here() && m.held());
+    assert!(adopted(&m.state, "claude-personal").is_empty());
+    let mode = std::fs::metadata(pending_file(&m.state, "claude-personal"))
+        .unwrap()
+        .permissions();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+        0o600
+    );
+    // The fleet server unreachable next time: that says nothing about the earlier send, so the
+    // copy stays held (never put back while the broker may hold its successor).
+    m.cfg.server = "http://127.0.0.1:9".into();
+    let r = m.pass(false).await;
+    assert!(!r.failed.is_empty(), "{r:?}");
+    assert!(!m.signed_in_here() && m.held());
+    // The server had taken it: asked again, it says so, and the held copy goes.
+    let (f, url) = fake_fleet().await;
+    *f.answer.lock().unwrap() = (200, json!({"outcome": "adopted-before"}));
+    m.cfg.server = url;
+    let r = m.pass(false).await;
+    assert_eq!(
+        r.moved,
+        vec![("tracker".into(), "adopted-before".into())],
+        "{r:?}"
+    );
+    assert_eq!(f.adopts.lock().unwrap()[0].1["refresh_token"], "RT-SECRET");
+    assert!(!m.held() && !m.signed_in_here());
+    assert_eq!(adopted(&m.state, "claude-personal").len(), 1);
+}
+
+#[tokio::test]
+async fn a_held_sign_in_the_server_turns_down_later_goes_back_but_a_5xx_keeps_it_held() {
+    let silent = silent_fleet().await;
+    let mut m = Machine::new(&silent);
+    let before = m.store();
+    m.pass(false).await;
+    assert!(m.held());
+    // Item 5: a 5xx (the server's, or a proxy's in front of it) is no answer: still held.
+    let (f, url) = fake_fleet().await;
+    *f.answer.lock().unwrap() = (502, json!({"error": "bad gateway"}));
+    m.cfg.server = url;
+    let r = m.pass(false).await;
+    assert!(r.failed.iter().any(|n| n.why.contains("502")), "{r:?}");
+    assert!(m.held() && !m.signed_in_here());
+    // A body that isn't an answer: the same.
+    *f.answer.lock().unwrap() = (200, json!({"what": "?"}));
+    m.pass(false).await;
+    assert!(m.held() && !m.signed_in_here());
+    // A refusal is an answer: it goes back.
+    *f.answer.lock().unwrap() = (
+        424,
+        json!({"error": "finding its authorization server took too long; it stays on the machine"}),
+    );
+    let r = m.pass(false).await;
+    assert!(r.failed.iter().any(|n| n.why.contains("too long")), "{r:?}");
+    assert_eq!(m.store(), before);
+    assert!(!m.held());
+}
+
+/// Writes made right after this machine's next write to a store file (a session saving the
+/// store just after the take-out), by path.
+static AFTER_WRITE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+struct SessionSaves(PathBuf);
+
+impl mcp_oauth::Store for SessionSaves {
+    fn describe(&self) -> String {
+        self.0.display().to_string()
+    }
+    fn read(&self) -> anyhow::Result<Option<String>> {
+        Ok(std::fs::read_to_string(&self.0).ok())
+    }
+    fn write(&self, body: &str) -> anyhow::Result<()> {
+        std::fs::write(&self.0, body)?;
+        let mut a = AFTER_WRITE.lock().unwrap();
+        if let Some(i) = a.iter().position(|(p, _)| *p == self.0) {
+            let (_, b) = a.remove(i);
+            std::fs::write(&self.0, b)?;
+        }
+        Ok(())
+    }
+}
+
+fn session_saves(dir: &Path, _: &Path) -> Vec<Box<dyn mcp_oauth::Store>> {
+    vec![Box::new(SessionSaves(dir.join(".credentials.json")))]
+}
+
+impl Machine {
+    async fn pass_with(
+        &self,
+        stores: fn(&Path, &Path) -> Vec<Box<dyn mcp_oauth::Store>>,
+    ) -> Report {
+        run(&Pass {
+            cfg: &self.cfg,
+            state_dir: &self.state,
+            profile: "claude-personal",
+            config_dir: &self.config,
+            claude_json: &self.cj,
+            home: &self.home,
+            only: &[],
+            dry_run: false,
+            stores,
+            client: Some(reqwest::Client::new()),
+            sessions: self.sessions,
+            settle: std::time::Duration::ZERO,
+        })
+        .await
+    }
+
+    /// After this machine's next write to the store, a session saves `v` over it.
+    fn session_saves_after_next_write(&self, v: &Value) {
+        AFTER_WRITE
+            .lock()
+            .unwrap()
+            .push((self.store_path(), v.to_string()));
+    }
+}
+
+#[tokio::test]
+async fn a_newer_sign_in_a_session_saves_right_after_the_take_out_is_never_taken() {
+    // Blocker 1: RT-B saved right after the take-out must stay, and RT-A is never sent.
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    let mut b = m.store();
+    b["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"] = json!("RT-B");
+    m.session_saves_after_next_write(&b);
+    let r = m.pass_with(session_saves).await;
+    assert!(
+        f.adopts.lock().unwrap().is_empty(),
+        "the used-up RT-A was never sent: {r:?}"
+    );
+    assert_eq!(m.refresh_here().as_deref(), Some("RT-B"));
+    assert!(!m.held());
+    // The next pass moves RT-B.
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap()[0].1["refresh_token"], "RT-B");
+}
+
+/// The machine with a plugin's and a user entry's sign-in of one server (two store keys).
+fn two_keys(m: &Machine) {
+    let mut v = m.store();
+    v["mcpOAuth"]["plugin:tracker:tracker|1111111111111111"] = json!({
+        "serverName": "plugin:tracker:tracker",
+        "serverUrl": "https://tracker.example.com/mcp",
+        "clientId": "client-1",
+        "accessToken": "AT-P",
+        "refreshToken": "RT-PLUGIN",
+        "expiresAt": FAR,
+        "issuer": "https://auth.example.com",
+    });
+    std::fs::write(m.store_path(), v.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_session_refreshing_one_of_two_keys_mid_take_out_loses_neither_sign_in() {
+    // Blocker 2: the other key's sign-in goes back too.
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    two_keys(&m);
+    let before = m.store();
+    // Right after the take-out, a session saves a refreshed user-entry sign-in.
+    let mut after = m.store();
+    after["mcpOAuth"]
+        .as_object_mut()
+        .unwrap()
+        .remove("plugin:tracker:tracker|1111111111111111");
+    after["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"] = json!("RT-USER-2");
+    m.session_saves_after_next_write(&after);
+    let r = m.pass_with(session_saves).await;
+    assert!(f.adopts.lock().unwrap().is_empty(), "{r:?}");
+    let now = m.store();
+    assert_eq!(
+        now["mcpOAuth"]["tracker|0123456789abcdef"]["refreshToken"],
+        "RT-USER-2"
+    );
+    assert_eq!(
+        now["mcpOAuth"]["plugin:tracker:tracker|1111111111111111"],
+        before["mcpOAuth"]["plugin:tracker:tracker|1111111111111111"],
+        "the plugin's sign-in is back as it was"
+    );
+    assert!(!m.held());
+}
+
+/// The held copy as a pass writes it, for the store's current `keys`; `sent` the key sent.
+fn hold_now(m: &Machine, keys: &[&str], sent: &str) -> Pending {
+    let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
+    let held = mcp_oauth::hold(&file_store(&m.config, &m.home), &keys).unwrap();
+    let rt = held
+        .iter()
+        .find(|h| h.key == sent)
+        .and_then(|h| h.cred())
+        .and_then(|c| c.refresh_token);
+    Pending {
+        record: AdoptedName {
+            name: "tracker".into(),
+            url: "https://tracker.example.com/mcp".into(),
+            source: "user".into(),
+            ..Default::default()
+        },
+        keys,
+        held,
+        sent_key: sent.into(),
+        sent_hash: token_hash(rt.as_deref()),
+        at_ms: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_held_copy_left_by_a_crash_before_the_take_out_is_taken_out_before_it_is_sent() {
+    // Item 4: the machine stopped between keeping the copy and taking it out of the store.
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    m.watch(&f);
+    let p = hold_now(
+        &m,
+        &["tracker|0123456789abcdef"],
+        "tracker|0123456789abcdef",
+    );
+    put_pending(&m.state, "claude-personal", p).unwrap();
+    assert!(m.signed_in_here());
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap().len(), 1, "sent once");
+    let during: Value =
+        serde_json::from_str(f.seen.lock().unwrap()[0].as_deref().unwrap()).unwrap();
+    assert!(
+        during["mcpOAuth"].get("tracker|0123456789abcdef").is_none(),
+        "out of the store while the broker had it"
+    );
+    assert!(!m.signed_in_here() && !m.held());
+}
+
+#[tokio::test]
+async fn a_retry_sends_exactly_the_sign_in_sent_first() {
+    // Item 7: of two held sign-ins (plugin and user entry), the one sent first is sent again.
+    let (f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    two_keys(&m);
+    let p = hold_now(
+        &m,
+        &[
+            "plugin:tracker:tracker|1111111111111111",
+            "tracker|0123456789abcdef",
+        ],
+        "tracker|0123456789abcdef",
+    );
+    assert_eq!(p.held[0].key, "plugin:tracker:tracker|1111111111111111");
+    mcp_oauth::remove(&file_store(&m.config, &m.home), &p.keys).unwrap();
+    put_pending(&m.state, "claude-personal", p).unwrap();
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    let sent = f.adopts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["refresh_token"], "RT-SECRET");
+    assert!(!m.held());
+}
+
+impl Machine {
+    async fn restore(&self, force: bool) -> Report {
+        restore(
+            &Pass {
+                cfg: &self.cfg,
+                state_dir: &self.state,
+                profile: "claude-personal",
+                config_dir: &self.config,
+                claude_json: &self.cj,
+                home: &self.home,
+                only: &[],
+                dry_run: false,
+                stores: file_store,
+                client: Some(reqwest::Client::new()),
+                sessions: self.sessions,
+                settle: std::time::Duration::ZERO,
+            },
+            force,
+        )
+        .await
+    }
+
+    /// A move that got no answer: the sign-in held out of the store.
+    async fn held_after_no_answer(&mut self) {
+        let server = std::mem::replace(&mut self.cfg.server, silent_fleet().await);
+        self.pass(false).await;
+        assert!(self.held() && !self.signed_in_here());
+        self.cfg.server = server;
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_restore_puts_a_held_sign_in_back_even_with_the_server_gone() {
+    // Item 6: the fleet server is gone, or the move is no longer wanted.
+    let mut m = Machine::new("http://127.0.0.1:9");
+    let before = m.store();
+    m.held_after_no_answer().await;
+    assert!(holds(&m.state, "claude-personal"));
+    // Automatic (adopting off, uninstall): the server can't be asked, so it stays held.
+    let r = m.restore(false).await;
+    assert!(r.failed[0].why.contains("couldn't be asked"), "{r:?}");
+    assert!(m.held() && !m.signed_in_here());
+    // The owner's explicit --restore: back.
+    let r = m.restore(true).await;
+    assert_eq!(
+        r.moved,
+        vec![("tracker".into(), "restored-unasked".into())],
+        "{r:?}"
+    );
+    assert!(describe(&r)[0].contains("/mcp"));
+    assert_eq!(m.store(), before);
+    assert!(!m.held() && !holds(&m.state, "claude-personal"));
+}
+
+#[tokio::test]
+async fn an_automatic_restore_asks_the_server_first_and_never_puts_back_a_used_up_token() {
+    // Item 1: a hand-over got no answer, though the broker took RT-SECRET. Adopting is then
+    // turned off: the copy must not go back (a session would refresh a dead token).
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.held_after_no_answer().await;
+    *f.check.lock().unwrap() = Some("adopted-before".into());
+    let r = m.restore(false).await;
+    assert_eq!(
+        f.checks.lock().unwrap().as_slice(),
+        [token_hash(Some("RT-SECRET")).unwrap()]
+    );
+    assert_eq!(
+        r.moved,
+        vec![("tracker".into(), "adopted-before".into())],
+        "{r:?}"
+    );
+    assert!(!m.signed_in_here() && !m.held(), "not put back");
+    let a = adopted(&m.state, "claude-personal");
+    assert_eq!(a.len(), 1, "recorded as moved instead");
+    assert_eq!(a[0].handed, token_hash(Some("RT-SECRET")));
+    assert!(f.adopts.lock().unwrap().is_empty(), "nothing handed over");
+    // Even the explicit --restore keeps a taken one out.
+    let mut m2 = Machine::new(&url);
+    m2.held_after_no_answer().await;
+    m2.restore(true).await;
+    assert!(!m2.signed_in_here() && !m2.held());
+    // The server never took it: back as it was.
+    let mut m3 = Machine::new(&url);
+    let before = m3.store();
+    m3.held_after_no_answer().await;
+    *f.check.lock().unwrap() = Some("not-taken".into());
+    let r = m3.restore(false).await;
+    assert_eq!(
+        r.moved,
+        vec![("tracker".into(), "restored".into())],
+        "{r:?}"
+    );
+    assert_eq!(m3.store(), before);
+    assert!(!m3.held());
+    // A server too old to be asked: kept held by the automatic path.
+    let mut m4 = Machine::new(&url);
+    m4.held_after_no_answer().await;
+    *f.check.lock().unwrap() = None;
+    let r = m4.restore(false).await;
+    assert!(!r.failed.is_empty() && m4.held(), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_older_servers_502_refusal_puts_the_sign_in_back_but_a_proxys_502_keeps_it_held() {
+    // Item 2: before 424, a server answered an adopt that used nothing with 502 and its
+    // `{"error": …}`, and no answer header.
+    let (f, url) = fake_fleet().await;
+    f.old_server
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *f.answer.lock().unwrap() = (502, json!({"error": "the authorization server is down"}));
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    let before = m.store();
+    let r = m.pass(false).await;
+    assert!(
+        r.failed[0].why.contains("authorization server is down"),
+        "{r:?}"
+    );
+    assert_eq!(m.store(), before, "a refusal: back");
+    assert!(!m.held());
+    // From a current server, a 502 is no answer (a proxy in front of it): held.
+    f.old_server
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    m.pass(false).await;
+    assert!(m.held() && !m.signed_in_here());
+    // A 502 with no error body (a proxy's) from no matter which server: held too.
+    let (f2, url2) = fake_fleet().await;
+    f2.old_server
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *f2.answer.lock().unwrap() = (502, json!("bad gateway"));
+    let m2 = Machine::new(&url2);
+    m2.pass(false).await;
+    assert!(m2.held() && !m2.signed_in_here());
+    // A held sign-in shows, with its age, in the doctor's lines.
+    let l = held_lines(
+        &m2.state,
+        "claude-personal",
+        crate::util::now_ms() + 5 * 60_000,
+    );
+    assert_eq!(l.len(), 1);
+    assert!(
+        l[0].starts_with("tracker: held") && l[0].contains("5 min"),
+        "{l:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_auto_mode_tick_moves_a_new_plugin_sign_in_while_sessions_run() {
+    // As the agent's minute tick runs it: every name, sessions running.
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    assert_eq!(m.pass(false).await.moved.len(), 1);
+    // Nothing new: the next tick sends nothing.
+    let r = m.pass(false).await;
+    assert!(r.moved.is_empty() && r.failed.is_empty(), "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap().len(), 1);
+    // The owner signs in to a plugin's server the broker has never seen.
+    let mut v = m.store();
+    v["mcpOAuth"]["plugin:chat:chat|1111111111111111"] = json!({
+        "serverName": "plugin:chat:chat",
+        "serverUrl": "https://chat.example.com/mcp",
+        "clientId": "client-2",
+        "accessToken": "AT-CHAT",
+        "refreshToken": "RT-CHAT",
+        "expiresAt": FAR,
+        "discoveryState": {"authorizationServerUrl": "https://auth.example.com"},
+    });
+    std::fs::write(m.store_path(), v.to_string()).unwrap();
+    let r = m.pass(false).await;
+    assert_eq!(r.moved, vec![("chat".into(), "adopted".into())], "{r:?}");
+    let sent = f.adopts.lock().unwrap().clone();
+    assert_eq!(sent[1].0, "claude-personal/chat");
+    assert_eq!(sent[1].1["refresh_token"], "RT-CHAT");
+    let a = adopted(&m.state, "claude-personal");
+    assert!(a
+        .iter()
+        .any(|a| a.name == "chat" && a.source == "plugin chat"));
+}
+
+#[tokio::test]
+async fn a_used_up_copy_a_session_writes_back_is_taken_out_again() {
+    let (_f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    let before = std::fs::read_to_string(m.store_path()).unwrap();
+    m.pass(false).await;
+    assert!(!m.signed_in_here());
+    // A session saves the store as it read it before the move.
+    std::fs::write(m.store_path(), &before).unwrap();
+    let r = m.pass(false).await;
+    assert!(!m.signed_in_here(), "{r:?}");
+    assert!(
+        r.kept.iter().any(|n| n.why.contains("used-up copy")),
+        "{r:?}"
+    );
+    // Kept here (`--skip`): a sign-in there is the owner's, never taken.
+    std::fs::write(m.store_path(), &before).unwrap();
+    m.cfg.mcp_broker.skip = vec!["tracker".into()];
+    m.pass(false).await;
+    assert!(m.signed_in_here());
+}
+
+/// Claude Code's store as the agent sees a Keychain item it may not write (macOS would ask).
+struct ReadOnly(PathBuf);
+
+impl mcp_oauth::Store for ReadOnly {
+    fn describe(&self) -> String {
+        "read-only store".into()
+    }
+    fn read(&self) -> anyhow::Result<Option<String>> {
+        Ok(std::fs::read_to_string(&self.0).ok())
+    }
+    fn write(&self, _: &str) -> anyhow::Result<()> {
+        anyhow::bail!("macOS would ask")
+    }
+}
+
+fn read_only(dir: &Path, _: &Path) -> Vec<Box<dyn mcp_oauth::Store>> {
+    vec![Box::new(ReadOnly(dir.join(".credentials.json")))]
+}
+
+#[tokio::test]
+async fn a_store_that_cant_be_edited_moves_only_a_sign_in_no_session_will_refresh_meanwhile() {
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    // Its access token is good for 10 more minutes: a session may refresh it while it moves.
+    let mut v = m.store();
+    v["mcpOAuth"]["tracker|0123456789abcdef"]["expiresAt"] =
+        json!(crate::util::now_ms() + 10 * 60 * 1000);
+    std::fs::write(m.store_path(), v.to_string()).unwrap();
+    let pass = |m: &Machine| {
+        let (cfg, state, config, cj, home, sessions) = (
+            m.cfg.clone(),
+            m.state.clone(),
+            m.config.clone(),
+            m.cj.clone(),
+            m.home.clone(),
+            m.sessions,
+        );
+        async move {
+            run(&Pass {
+                cfg: &cfg,
+                state_dir: &state,
+                profile: "claude-personal",
+                config_dir: &config,
+                claude_json: &cj,
+                home: &home,
+                only: &[],
+                dry_run: false,
+                stores: read_only,
+                client: Some(reqwest::Client::new()),
+                sessions,
+                settle: std::time::Duration::ZERO,
+            })
+            .await
+        }
+    };
+    let r = pass(&m).await;
+    assert!(f.adopts.lock().unwrap().is_empty(), "{r:?}");
+    assert!(
+        r.kept.iter().any(|n| n.why.contains("can't be edited")),
+        "{r:?}"
+    );
+    assert!(m.signed_in_here() && !m.held());
+    // Good for hours: moved, the deny keeps Claude Code here off its copy.
+    v["mcpOAuth"]["tracker|0123456789abcdef"]["expiresAt"] = json!(FAR);
+    std::fs::write(m.store_path(), v.to_string()).unwrap();
+    let r = pass(&m).await;
+    assert_eq!(f.adopts.lock().unwrap().len(), 1);
+    assert!(r.failed[0].why.contains("deny entry"), "{r:?}");
+    assert_eq!(adopted(&m.state, "claude-personal").len(), 1);
 }
 
 #[tokio::test]
@@ -511,6 +1299,7 @@ async fn a_work_profile_is_never_read() {
         stores: |_, _| panic!("never read"),
         client: Some(reqwest::Client::new()),
         sessions: |_, _| panic!("never looked at"),
+        settle: std::time::Duration::ZERO,
     })
     .await;
     assert!(r.blocked.unwrap().contains("never read"));

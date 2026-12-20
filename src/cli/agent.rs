@@ -608,9 +608,10 @@ pub enum AgentMcpCmd {
     /// servers') into the fleet server's broker, so every machine uses them with no sign-in of
     /// its own. A transfer, not a copy (refresh tokens rotate): the broker refreshes each once
     /// to prove it, then this machine drops its copy and uses the broker for that name. On a
-    /// failure nothing changes here. Quit every Claude Code session of the profile first
-    /// (`claude daemon stop` too): it refuses while one runs. Adding a name the broker lacks
-    /// needs `pooltime server mcp allow-adopt MACHINE --profile ID` on the fleet server first.
+    /// failure nothing changes here. Sessions keep running: each sign-in is taken out of
+    /// Claude Code's store while it moves, so none of them refreshes it meanwhile. Adding a name
+    /// the broker lacks needs this machine named on the fleet server once
+    /// (`pooltime server secret allow-adopt MACHINE`, or `server mcp allow-adopt MACHINE --profile ID`).
     Adopt {
         /// The servers to move (as Claude Code names them, a plugin's by its server name);
         /// with none, --all.
@@ -621,10 +622,16 @@ pub enum AgentMcpCmd {
         /// Only show what would move, and what stays and why.
         #[arg(long)]
         dry_run: bool,
-        /// Also move new sign-ins every minute (`on`), or stop (`off`). For the machine you
-        /// sign in on (the seed).
+        /// Also move new sign-ins every minute (`on`), or stop (`off`; a sign-in held out of
+        /// Claude Code's store by an unsettled move goes back). For the machine you sign in on
+        /// (the seed).
         #[arg(long, value_parser = ["on", "off"])]
         auto: Option<String>,
+        /// Put every sign-in held out of Claude Code's store by a move that wasn't settled back
+        /// into it, without asking the fleet server (one that is gone, or a move no longer
+        /// wanted).
+        #[arg(long, conflicts_with_all = ["names", "all", "dry_run", "auto"])]
+        restore: bool,
     },
     /// Claude Code's headersHelper for brokered servers: prints this machine's fleet token as
     /// an Authorization header, only for its own fleet server's proxy URL and never to a
@@ -715,6 +722,44 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
         println!("brokered MCP servers given back: {}", had.join(", "));
     }
     Ok(())
+}
+
+/// Put back every MCP sign-in a move left held out of Claude Code's store (`agent mcp adopt
+/// --restore`, `--auto off`, and `agent service uninstall`): its lines, and whether all went.
+/// `force` (the explicit `--restore`): also put back a sign-in the fleet server can't be asked
+/// about.
+async fn restore_held(
+    dir: &std::path::Path,
+    cfg: &AgentConfig,
+    force: bool,
+) -> anyhow::Result<(Vec<String>, bool)> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    let set = agent::profiles::ProfileSet::new(cfg, &cfg.claude_cli(), &home)?;
+    let profile = set.default();
+    if !agent::adopt::holds(dir, &profile.id) {
+        return Ok((Vec::new(), true));
+    }
+    let cj = crate::claude_code::Profile::from_dir(&profile.dir, &home).claude_json;
+    let r = agent::adopt::restore(
+        &agent::adopt::Pass {
+            cfg,
+            state_dir: dir,
+            profile: &profile.id,
+            config_dir: &profile.dir,
+            claude_json: &cj,
+            home: &home,
+            only: &[],
+            dry_run: false,
+            stores: crate::claude_code::mcp_oauth::stores,
+            client: None,
+            sessions: agent::adopt::claude_processes,
+            settle: agent::adopt::SETTLE,
+        },
+        force,
+    )
+    .await;
+    let ok = r.blocked.is_none() && r.failed.is_empty();
+    Ok((agent::adopt::describe(&r), ok))
 }
 
 /// The doctor's config sync, secrets and MCP lines (local files only).
@@ -1009,6 +1054,9 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     "  {name} (in {path}): not used there, its entry was changed (pooltime agent mcp use takes it back)"
                 );
             }
+            for line in agent::adopt::held_lines(dir, &profile.id, crate::util::now_ms()) {
+                println!("  {line}");
+            }
             for line in agent::adopt::lines(dir, &profile.id) {
                 println!("{line}");
             }
@@ -1040,10 +1088,26 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             all: _,
             dry_run,
             auto,
+            restore,
         } => {
+            if restore {
+                let (lines, ok) = restore_held(dir, &cfg, true).await?;
+                if lines.is_empty() {
+                    println!("no sign-ins held out of Claude Code's store");
+                }
+                for l in lines {
+                    println!("{l}");
+                }
+                return Ok(if ok { 0 } else { 1 });
+            }
             if let Some(a) = &auto {
                 cfg.mcp_broker.adopt = a == "on";
                 cfg.save(dir)?;
+                if !cfg.mcp_broker.adopt {
+                    for l in restore_held(dir, &cfg, false).await?.0 {
+                        println!("{l}");
+                    }
+                }
                 println!(
                     "{}",
                     if cfg.mcp_broker.adopt {
@@ -1077,6 +1141,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 stores: crate::claude_code::mcp_oauth::stores,
                 client: None,
                 sessions: agent::adopt::claude_processes,
+                settle: agent::adopt::SETTLE,
             })
             .await;
             let lines = agent::adopt::describe(&r);
@@ -1656,6 +1721,15 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 yes,
             };
             let (had, pending) = service::uninstall(&job, paths, opts)?;
+            // Nothing settles a move left unsettled once the agent is gone: its sign-ins go back.
+            if !print {
+                if let Ok(cfg) = AgentConfig::load(&dir) {
+                    match restore_held(&dir, &cfg, false).await {
+                        Ok((lines, _)) => lines.iter().for_each(|l| println!("{l}")),
+                        Err(e) => eprintln!("warning: held MCP sign-ins not put back: {e:#}"),
+                    }
+                }
+            }
             // Without the agent nothing keeps the broker's entries working: give them back.
             if let Err(e) = unbroker_all(&dir) {
                 eprintln!("warning: brokered MCP servers not given back: {e:#}");

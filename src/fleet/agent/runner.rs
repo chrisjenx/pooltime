@@ -979,14 +979,16 @@ async fn share_loop(
             adopted_seen = now_adopted;
             next_broker = Instant::now();
         }
-        if link.is_some()
-            && fresh.mcp_broker.adopt
+        // Adopting turned off with a sign-in still held out of Claude Code's store: it goes back.
+        let restore = !fresh.mcp_broker.adopt && super::adopt::holds(&state_dir, &profile);
+        if ((link.is_some() && fresh.mcp_broker.adopt) || restore)
             && adopt_task.is_none()
             && Instant::now() >= next_adopt
         {
             next_adopt = Instant::now() + SECRETS_EVERY;
             adopt_task = Some((
                 tokio::spawn(adopt_pass(AdoptPlace {
+                    restore,
                     cfg: fresh.clone(),
                     state_dir: state_dir.clone(),
                     profile: profile.clone(),
@@ -1361,6 +1363,8 @@ const ADOPT_PASS_SLOW: Duration = Duration::from_secs(10 * 60);
 
 /// What an adopt pass works on, owned (it runs as its own task).
 struct AdoptPlace {
+    /// Only put held sign-ins back ([`super::adopt::restore`]).
+    restore: bool,
     cfg: AgentConfig,
     state_dir: PathBuf,
     profile: String,
@@ -1372,13 +1376,13 @@ struct AdoptPlace {
 /// Move the MCP sign-ins Claude Code made here into the broker (`[mcp_broker] adopt`), so a
 /// server the owner signs in to on this machine reaches every machine. A Keychain write never
 /// asks (nobody would see the dialog): it fails at once, and the name is used through the broker
-/// anyway (the deny keeps Claude Code here off its own copy). What it did, as lines (names and
-/// reasons only).
+/// anyway (the deny keeps Claude Code here off its own copy). With adopting off, only puts back
+/// sign-ins still held out of Claude Code's store. What it did, as lines (names and reasons only).
 async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
-    if super::sync::find_pooltime(&p.home).is_none() {
+    if !p.restore && super::sync::find_pooltime(&p.home).is_none() {
         return Vec::new();
     }
-    let r = super::adopt::run(&super::adopt::Pass {
+    let pass = super::adopt::Pass {
         cfg: &p.cfg,
         state_dir: &p.state_dir,
         profile: &p.profile,
@@ -1390,8 +1394,13 @@ async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
         stores: crate::claude_code::mcp_oauth::unattended_stores,
         client: None,
         sessions: super::adopt::claude_processes,
-    })
-    .await;
+        settle: super::adopt::SETTLE,
+    };
+    let r = if p.restore {
+        super::adopt::restore(&pass, false).await
+    } else {
+        super::adopt::run(&pass).await
+    };
     super::adopt::describe(&r)
 }
 

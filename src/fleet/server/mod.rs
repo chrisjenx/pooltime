@@ -87,6 +87,9 @@ pub struct Settings {
     /// The fleet dir holding `mcp.db` (the MCP sign-in broker). `None`: no broker (its routes
     /// answer 404).
     pub mcp_dir: Option<PathBuf>,
+    /// Profiles no machine may adopt MCP sign-ins into (`[fleet] mcp_adopt_refuse`), besides
+    /// the work profile, always refused.
+    pub adopt_refused_profiles: Vec<String>,
     /// The fleet dir holding the update policy and the machines' versions ([`update`]).
     /// `None`: the default policy, versions kept in memory only.
     pub update_dir: Option<PathBuf>,
@@ -249,6 +252,7 @@ impl Default for Settings {
             join: None,
             sync_dir: None,
             mcp_dir: None,
+            adopt_refused_profiles: Vec::new(),
             update_dir: None,
             update_starter: None,
             moves_dir: None,
@@ -996,6 +1000,7 @@ impl Hosted {
                 inference_url: cfg.inference_url.clone(),
                 push: cfg.push.clone(),
                 assistant: cfg.assistant.clone().bounded(),
+                adopt_refused_profiles: cfg.mcp_adopt_refuse.clone(),
                 assistant_dir: Some(fleet_dir.join("assistant")),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
                     fleet_dir,

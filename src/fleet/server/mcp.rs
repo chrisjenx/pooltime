@@ -1577,6 +1577,10 @@ pub async fn finish_login(
     }
 }
 
+/// The work profile: its sign-ins belong to another account, so no machine hands them over
+/// (the agent never reads them; the server refuses a machine's adopt for it).
+pub const WORK_PROFILE: &str = "claude-work";
+
 /// How long an adopt waits for the name's lock (a refresh or a sign-in holds it).
 const ADOPT_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// How long finding the token endpoint may take in an adopt.
@@ -1595,6 +1599,38 @@ pub const ADOPT_WORST_CASE: Duration = Duration::from_secs(
 
 /// Work on the store, run off the async runtime.
 type StoreJob = Box<dyn FnOnce(&McpStore) -> anyhow::Result<bool> + Send>;
+
+/// Whether the broker took the sign-in whose refresh token hashes to `hash` for
+/// `profile`/`name` (bound to `repo`), as [`adopt`] answers `adopted-before`. Waits for an adopt
+/// of the name still running (it holds the name's lock), so a lost answer's adopt is settled
+/// first. Hands nothing over and changes nothing.
+pub async fn adopted_before(
+    b: &Broker,
+    profile: &str,
+    name: &str,
+    repo: &str,
+    hash: &str,
+) -> Result<bool, AdoptError> {
+    if !valid_name(name) || !crate::fleet::sync::valid_profile(profile) {
+        return Err(AdoptError::Invalid("not a profile and server name".into()));
+    }
+    if !repo.is_empty() && !valid_repo_key(repo) {
+        return Err(AdoptError::Invalid(
+            "not a repo key (git__host__owner__repo)".into(),
+        ));
+    }
+    let k = key(profile, name, repo);
+    let _held = tokio::time::timeout(ADOPT_LOCK_WAIT + ADOPT_WORST_CASE, b.hold_at(&k))
+        .await
+        .map_err(|_| AdoptError::Failed(format!("{name} is busy on the fleet server: try again")))?
+        .map_err(|e| AdoptError::Failed(format!("{e:#}")))?;
+    let s = b.store.clone();
+    let got = tokio::task::spawn_blocking(move || s.adopted_hash(&k))
+        .await
+        .map_err(|e| AdoptError::Failed(e.to_string()))?
+        .map_err(|e| AdoptError::Failed(format!("{e:#}")))?;
+    Ok(got.as_deref() == Some(hash))
+}
 
 /// What an adopt did.
 #[derive(Debug, PartialEq, Eq)]
@@ -1755,9 +1791,10 @@ pub async fn adopt(
         }
         None if !who.may_add => {
             return Err(AdoptError::Forbidden(format!(
-                "{name}{at} isn't brokered yet, and this machine may not add names: allow it on \
-                 the fleet server (pooltime server mcp allow-adopt {}) or add it there \
-                 (pooltime server mcp login {name} --url URL)",
+                "{name}{at} isn't brokered yet, and this machine may not add names: on the fleet \
+                 server, name it where you sign in (pooltime server secret allow-adopt {0}), \
+                 allow it for this profile (pooltime server mcp allow-adopt {0}), or add the name \
+                 there (pooltime server mcp login {name} --url URL)",
                 who.name
             )));
         }

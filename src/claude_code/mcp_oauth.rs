@@ -62,6 +62,12 @@ pub trait Store: Send + Sync {
     /// The store's text; `None` when there is none.
     fn read(&self) -> Result<Option<String>>;
     fn write(&self, body: &str) -> Result<()>;
+    /// Look up what a write needs before the read it follows, so the gap between the last read
+    /// and the write is as short as the store allows (the Keychain item's account takes a
+    /// `security` run).
+    fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// `<config dir>/.credentials.json`.
@@ -95,6 +101,8 @@ impl Store for FileStore {
 pub struct Keychain {
     pub service: String,
     pub unattended: bool,
+    /// The item's account, once looked up ([`Store::prepare`]).
+    pub account: std::sync::Mutex<Option<String>>,
 }
 
 const SECURITY: &str = "/usr/bin/security";
@@ -159,8 +167,22 @@ impl Store for Keychain {
         Ok(Some(text))
     }
 
+    fn prepare(&self) -> Result<()> {
+        let mut a = self.account.lock().unwrap_or_else(|e| e.into_inner());
+        if a.is_none() {
+            *a = Some(self.account()?);
+        }
+        Ok(())
+    }
+
     fn write(&self, body: &str) -> Result<()> {
-        let account = self.account()?;
+        self.prepare()?;
+        let account = self
+            .account
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
         set_keychain(&self.service, &account, body.as_bytes(), self.unattended)
             .with_context(|| format!("{} couldn't be written", self.describe()))
     }
@@ -254,6 +276,7 @@ fn stores_of(dir: &Path, home: &Path, unattended: bool) -> Vec<Box<dyn Store>> {
             out.push(Box::new(Keychain {
                 service,
                 unattended,
+                account: Default::default(),
             }));
         }
     }
@@ -354,28 +377,48 @@ pub fn without(body: &str, keys: &[String]) -> Result<Option<String>> {
 /// How many times a store that changed under us is read again.
 const TRIES: usize = 3;
 
-/// Whether `body` is a JSON object holding none of the `mcpOAuth` entries `keys`.
-fn clean_of(body: &str, keys: &[String]) -> bool {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .filter(Value::is_object)
-        .is_some_and(|v| {
-            let m = v.get(KEY).and_then(Value::as_object);
-            !keys.iter().any(|k| m.is_some_and(|m| m.contains_key(k)))
-        })
-}
-
 /// Take the sign-ins `keys` out of one store. Claude Code writes the same store (rotated tokens,
 /// its own login), so: edit only those entries of the freshest read, read again just before
 /// writing and start over if anything changed, then read back. A store the write left unreadable
 /// or cut short is put back as it was (kept in memory) and the change counts as failed. Whether
 /// there was anything to take out.
 pub fn remove_from(store: &dyn Store, keys: &[String]) -> Result<bool> {
+    remove_from_if(store, keys, &|_, _| true)
+}
+
+/// [`remove_from`] for the entries of `keys` that `matches` (key, entry) only, judged on every
+/// read: an entry someone wrote in between that no longer matches (a session saving a refreshed
+/// sign-in) is never taken out. As close to a compare-and-swap as a file or Keychain item
+/// allows: the store is read again immediately before the write (anything changed: start over)
+/// and read back after it.
+pub fn remove_from_if(
+    store: &dyn Store,
+    keys: &[String],
+    matches: &dyn Fn(&str, &Value) -> bool,
+) -> Result<bool> {
+    let selected = |body: &str| -> Result<Vec<String>> {
+        let v: Value = serde_json::from_str(body).context("the credential store isn't JSON")?;
+        Ok(keys
+            .iter()
+            .filter(|k| {
+                v.get(KEY)
+                    .and_then(|m| m.get(k.as_str()))
+                    .is_some_and(|e| matches(k, e))
+            })
+            .cloned()
+            .collect())
+    };
     for _ in 0..TRIES {
         let Some(before) = store.read()? else {
             return Ok(false);
         };
-        let Some(next) = without(&before, keys)? else {
+        // Before the re-read below, not between it and the write.
+        store.prepare()?;
+        let these = selected(&before)?;
+        if these.is_empty() {
+            return Ok(false);
+        }
+        let Some(next) = without(&before, &these)? else {
             return Ok(false);
         };
         if store.read()?.as_deref() != Some(before.as_str()) {
@@ -384,10 +427,12 @@ pub fn remove_from(store: &dyn Store, keys: &[String]) -> Result<bool> {
         let wrote = store.write(&next);
         let after = store.read();
         match &after {
-            // Ours, or someone's later write that kept the entries out.
-            Ok(Some(a)) if a == &next || clean_of(a, keys) => return wrote.map(|_| true),
+            // Ours, or someone's later write that holds none of the matching entries.
+            Ok(Some(a)) if a == &next || selected(a).is_ok_and(|k| k.is_empty()) => {
+                return wrote.map(|_| true)
+            }
             // Unchanged (the write failed cleanly), or a valid store someone else wrote meanwhile
-            // with the entries still in: never undo that one.
+            // with matching entries still in: never undo that one, judge it again.
             Ok(Some(a)) if a == &before => {
                 wrote?;
                 continue;
@@ -420,6 +465,41 @@ pub fn remove_from(store: &dyn Store, keys: &[String]) -> Result<bool> {
     )
 }
 
+/// Take out of every store the entries that are still exactly a held sign-in (the same key and
+/// refresh token): a newer one Claude Code saved under the key is left alone. The stores written.
+pub fn remove_held(stores: &[Box<dyn Store>], held: &[Held]) -> Result<Vec<String>> {
+    let keys: Vec<String> = held.iter().map(|h| h.key.clone()).collect();
+    let is_held = |k: &str, e: &Value| {
+        let rt = text(e, "refreshToken");
+        rt.is_some() && held.iter().any(|h| h.key == k && h.refresh_token() == rt)
+    };
+    let mut wrote = Vec::new();
+    for s in stores {
+        if remove_from_if(s.as_ref(), &keys, &is_held)? {
+            wrote.push(s.describe());
+        }
+    }
+    Ok(wrote)
+}
+
+/// The entries of `keys` in every store now: key and refresh token (`None`: an entry without
+/// one, a sign-in Claude Code is in the middle of).
+pub fn present(stores: &[Box<dyn Store>], keys: &[String]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for s in stores {
+        let Ok(Some(body)) = s.read() else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        for k in keys {
+            if let Some(e) = v.get(KEY).and_then(|m| m.get(k)) {
+                out.push((k.clone(), text(e, "refreshToken")));
+            }
+        }
+    }
+    out
+}
+
 /// Take the sign-ins `keys` out of every store holding one ([`remove_from`]). The stores
 /// written.
 pub fn remove(stores: &[Box<dyn Store>], keys: &[String]) -> Result<Vec<String>> {
@@ -430,6 +510,183 @@ pub fn remove(stores: &[Box<dyn Store>], keys: &[String]) -> Result<Vec<String>>
         }
     }
     Ok(wrote)
+}
+
+/// One sign-in exactly as one store held it (its `mcpOAuth` entry, and its
+/// `mcpOAuthClientConfig` one when there is one), kept while it is out of the store so it can be
+/// put back as it was. A credential: `Debug` names the store and key only.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Held {
+    /// The store it came from ([`Store::describe`]).
+    pub store: String,
+    pub key: String,
+    pub entry: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<Value>,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Held")
+            .field("store", &self.store)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Held {
+    /// The sign-in it holds.
+    pub fn cred(&self) -> Option<McpCred> {
+        let mut body = serde_json::json!({ KEY: { self.key.clone(): self.entry.clone() } });
+        if let Some(c) = &self.client {
+            body[CLIENT_CONFIG_KEY] = serde_json::json!({ self.key.clone(): c.clone() });
+        }
+        parse(&body.to_string()).ok()?.into_iter().next()
+    }
+
+    fn refresh_token(&self) -> Option<String> {
+        text(&self.entry, "refreshToken")
+    }
+}
+
+/// The entries `keys` as every store holds them now.
+pub fn hold(stores: &[Box<dyn Store>], keys: &[String]) -> Result<Vec<Held>> {
+    let mut out = Vec::new();
+    for s in stores {
+        let Some(body) = s.read()? else { continue };
+        let v: Value =
+            serde_json::from_str(&body).with_context(|| format!("{} isn't JSON", s.describe()))?;
+        for k in keys {
+            if let Some(e) = v.get(KEY).and_then(|m| m.get(k)) {
+                out.push(Held {
+                    store: s.describe(),
+                    key: k.clone(),
+                    entry: e.clone(),
+                    client: v.get(CLIENT_CONFIG_KEY).and_then(|m| m.get(k)).cloned(),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What [`put_back`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutBack {
+    /// Written back as it was.
+    Restored,
+    /// The store has it again already (the same refresh token).
+    There,
+    /// The store has a sign-in with another refresh token now (Claude Code refreshed it, or a
+    /// new sign-in): that one is kept, the held one dropped.
+    Newer,
+    /// Claude Code is signing in to it again (an entry with no refresh token yet): left alone;
+    /// the held one is kept and tried again later.
+    InProgress,
+}
+
+impl PutBack {
+    /// Whether the held copy is no longer needed.
+    pub fn settled(self) -> bool {
+        !matches!(self, PutBack::InProgress)
+    }
+}
+
+/// Put a held sign-in back into its store, as [`remove_from`] edits it: only that entry of the
+/// freshest read, read again immediately before writing (anything changed: start over), read
+/// back. Only into an empty place: an entry already there (a newer sign-in, or one Claude Code is
+/// in the middle of) is never overwritten.
+pub fn put_back(stores: &[Box<dyn Store>], h: &Held) -> Result<PutBack> {
+    let Some(store) = stores.iter().find(|s| s.describe() == h.store) else {
+        bail!(
+            "{} isn't one of Claude Code's stores here any more",
+            h.store
+        );
+    };
+    let store = store.as_ref();
+    for _ in 0..TRIES {
+        let Some(before) = store.read()? else {
+            bail!(
+                "{} is gone: sign Claude Code in to the server again",
+                store.describe()
+            );
+        };
+        // Before the re-read below, not between it and the write.
+        store.prepare()?;
+        let mut v: Value =
+            serde_json::from_str(&before).context("the credential store isn't JSON")?;
+        let Some(obj) = v.as_object_mut() else {
+            bail!("the credential store isn't a JSON object");
+        };
+        let m = obj
+            .entry(KEY)
+            .or_insert_with(|| Value::Object(Default::default()));
+        let Some(m) = m.as_object_mut() else {
+            bail!("the credential store's {KEY} isn't an object");
+        };
+        if let Some(cur) = m.get(&h.key) {
+            return Ok(match text(cur, "refreshToken") {
+                Some(rt) if Some(&rt) == h.refresh_token().as_ref() => PutBack::There,
+                Some(_) => PutBack::Newer,
+                // A sign-in Claude Code is in the middle of (its client registered, no tokens
+                // yet): never overwritten, nor its client config.
+                None => PutBack::InProgress,
+            });
+        }
+        m.insert(h.key.clone(), h.entry.clone());
+        if let Some(c) = &h.client {
+            if let Some(cm) = obj
+                .entry(CLIENT_CONFIG_KEY)
+                .or_insert_with(|| Value::Object(Default::default()))
+                .as_object_mut()
+            {
+                cm.insert(h.key.clone(), c.clone());
+            }
+        }
+        let next = if before.trim_start().starts_with("{\n") {
+            serde_json::to_string_pretty(&v)?
+        } else {
+            serde_json::to_string(&v)?
+        };
+        if store.read()?.as_deref() != Some(before.as_str()) {
+            continue;
+        }
+        let wrote = store.write(&next);
+        let after = store.read().ok().flatten();
+        let holds = |a: &str| {
+            serde_json::from_str::<Value>(a).ok().is_some_and(|v| {
+                v.get(KEY)
+                    .and_then(|m| m.get(&h.key))
+                    .and_then(|e| text(e, "refreshToken"))
+                    == h.refresh_token()
+            })
+        };
+        match after.as_deref() {
+            Some(a) if a == next || holds(a) => return wrote.map(|_| PutBack::Restored),
+            Some(a) if a == before => {
+                wrote?;
+                continue;
+            }
+            Some(a) if serde_json::from_str::<Value>(a).is_ok_and(|v| v.is_object()) => continue,
+            _ => {}
+        }
+        let back = store.write(&before);
+        if back.is_err() || store.read().ok().flatten().as_deref() != Some(before.as_str()) {
+            bail!(
+                "{} was left damaged by a write and couldn't be put back: sign Claude Code in again",
+                store.describe()
+            );
+        }
+        wrote?;
+        bail!(
+            "{} didn't keep the change: put back as it was",
+            store.describe()
+        );
+    }
+    bail!(
+        "{} kept changing while it was edited: try again",
+        store.describe()
+    )
 }
 
 /// Whether a sign-in's key (`<server name>|<hash>`) is for `name`.
@@ -596,6 +853,86 @@ mod tests {
     }
 
     #[test]
+    fn a_held_sign_in_goes_back_exactly_and_never_over_a_newer_one() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(FILE);
+        std::fs::write(&f, sample()).unwrap();
+        let stores: Vec<Box<dyn Store>> = vec![Box::new(FileStore(f.clone()))];
+        let keys = vec!["tracker|fedcba9876543210".to_owned()];
+        let held = hold(&stores, &keys).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(!format!("{held:?}").contains("SECRET"));
+        assert_eq!(
+            held[0].cred().unwrap().client_secret.as_deref(),
+            Some("CS-SECRET")
+        );
+        remove(&stores, &keys).unwrap();
+        assert_eq!(put_back(&stores, &held[0]).unwrap(), PutBack::Restored);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let orig: Value = serde_json::from_str(&sample()).unwrap();
+        assert_eq!(v, orig, "as it was");
+        // Back already (the same refresh token): left alone.
+        let chat = hold(&stores, &["plugin:chat:chat|0123456789abcdef".into()]).unwrap();
+        assert_eq!(put_back(&stores, &chat[0]).unwrap(), PutBack::There);
+        // Claude Code refreshed it meanwhile: its sign-in is kept.
+        let mut v = orig.clone();
+        v["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"] = json!("RT-NEWER");
+        std::fs::write(&f, v.to_string()).unwrap();
+        assert_eq!(put_back(&stores, &chat[0]).unwrap(), PutBack::Newer);
+        let now: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(
+            now["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"],
+            "RT-NEWER"
+        );
+        // A sign-in Claude Code is in the middle of (no refresh token yet): never overwritten.
+        v["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"] = json!({"clientId": "x"});
+        v["mcpOAuthClientConfig"]["plugin:chat:chat|0123456789abcdef"] =
+            json!({"clientSecret": "NEW"});
+        std::fs::write(&f, v.to_string()).unwrap();
+        assert_eq!(put_back(&stores, &chat[0]).unwrap(), PutBack::InProgress);
+        let now: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(
+            now["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"],
+            json!({"clientId": "x"})
+        );
+        assert_eq!(
+            now["mcpOAuthClientConfig"]["plugin:chat:chat|0123456789abcdef"]["clientSecret"],
+            "NEW"
+        );
+    }
+
+    #[test]
+    fn only_the_held_sign_in_is_taken_out_never_a_newer_one_saved_meanwhile() {
+        // Blocker 1: a session saves RT-B under the key right after the read; the removal must
+        // leave it, whichever read sees it.
+        let held_body = sample();
+        let mut newer: Value = serde_json::from_str(&held_body).unwrap();
+        newer["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"] = json!("RT-B");
+        let newer = newer.to_string();
+        let held = {
+            let m = Mem::new(&held_body);
+            let b: Vec<Box<dyn Store>> = vec![Box::new(m)];
+            hold(&b, &["plugin:chat:chat|0123456789abcdef".into()]).unwrap()
+        };
+        for at in 1..=3 {
+            let m = Mem::new(&held_body);
+            *m.meddle.lock().unwrap() = Some((at, newer.clone()));
+            let stores: Vec<Box<dyn Store>> = vec![Box::new(m)];
+            let _ = remove_held(&stores, &held);
+            let now = stores[0].read().unwrap().unwrap();
+            let v: Value = serde_json::from_str(&now).unwrap();
+            assert_eq!(
+                v["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"], "RT-B",
+                "the newer sign-in kept (written at read {at})"
+            );
+        }
+        // Unchanged, it goes.
+        let stores: Vec<Box<dyn Store>> = vec![Box::new(Mem::new(&held_body))];
+        assert_eq!(remove_held(&stores, &held).unwrap().len(), 1);
+        assert!(present(&stores, &["plugin:chat:chat|0123456789abcdef".into()]).is_empty());
+    }
+
+    #[test]
     fn a_write_cut_short_is_put_back_and_fails() {
         let body = big();
         let m = Mem::new(&body);
@@ -641,6 +978,7 @@ mod tests {
         let k = Keychain {
             service: service.clone(),
             unattended: true,
+            account: Default::default(),
         };
         k.write(&body).unwrap();
         let got = kc::get_generic_password(&service, "pooltime-test").unwrap();

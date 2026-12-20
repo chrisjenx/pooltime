@@ -2798,13 +2798,16 @@ The servers you already signed in to with Claude Code on the laptop (`/mcp`, `cl
 plugin's server) can move to the broker instead of being signed in again on the fleet server:
 
 ```sh
-# On the fleet server, once: this machine may add names of this profile to the broker.
+# On the fleet server, once: this machine may add names to the broker. The machine you sign in
+# on (`pooltime server secret allow-adopt laptop`, as for gh) already may, for the profiles it
+# serves; otherwise allow it for one profile:
 pooltime server mcp allow-adopt laptop --profile claude-personal
-# On the laptop, with every Claude Code session of the profile quit (and `claude daemon stop`):
+# On the laptop (Claude Code sessions may keep running):
 pooltime agent mcp adopt --dry-run      # what would move, and what stays and why
 pooltime agent mcp adopt                # move every signed-in server (or name some: adopt slack linear)
 pooltime agent mcp adopt --auto on      # and every new sign-in, each minute (the agent does it)
 pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay moved)
+pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move holds (below)
 ```
 
 - **A transfer, not a copy.** Refresh tokens rotate, so the laptop and the broker can't both hold
@@ -2818,28 +2821,76 @@ pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay
   kept aside), then refreshes once to prove it and updates the stored copy. The server finishes
   an adopt it started even if the laptop stops waiting, and answers within a few minutes (the
   laptop waits longer). If the fleet server stops halfway, its next start puts back what was
-  there. Only after that answer does the laptop stop using its
-  copy: the name is recorded in `~/.pooltime/fleet/mcp-adopted-<profile>.json`, the agent writes
-  the broker's entry and denies the upstream URL (as on the minis), and the entry is taken out of
-  Claude Code's store.
+  there. Once it took the sign-in, the name is recorded in
+  `~/.pooltime/fleet/mcp-adopted-<profile>.json` and the agent writes the broker's entry and
+  denies the upstream URL (as on the minis).
 - **Claude Code's store** is edited only for those entries: read, read again just before writing
   (anything changed: start over), write (the Keychain item updated where it is through the
   Security framework, never a new item made; macOS may ask once whether pooltime may use it),
   read back. A store the write damaged is put back as it was. The agent (`--auto`) never lets
-  macOS ask (nobody would see the dialog): that write fails at once, the name is used through the
-  broker anyway, and running `pooltime agent mcp adopt` in a terminal once lets you allow it. A
+  macOS ask (nobody would see the dialog): that write fails at once (see "When the store can't be
+  edited" below), and running `pooltime agent mcp adopt` in a terminal once lets you allow it. A
   work profile (`claude-work`) is never read.
-- **No session may run meanwhile.** A running session could refresh a sign-in while it moves, and
-  providers that catch a reused refresh token then sign out both copies. While any Claude Code
-  process of the profile runs (a session, a session host, its daemon, one run by Node; `claude
-  attach` aside), `adopt` refuses and names the processes, and `--auto` waits for a pass when none
-  runs. If the processes can't be listed, it counts as one running.
+- **Sessions keep running.** Two refreshers of one refresh token sign each other out (providers
+  that catch a reused refresh token revoke both copies), so no running session may refresh a
+  sign-in while the broker does. Before it is sent, the sign-in is taken out of Claude Code's
+  store and the laptop keeps the copy (`~/.pooltime/fleet/mcp-adopt-held-<profile>.json`, 0600,
+  gone once settled). A session that needs it meanwhile finds no sign-in (that server asks for
+  one in that session until the move ends; it can't reuse the old token). With a Claude Code
+  process of the profile running (a session, a session host, its daemon, one run by Node;
+  `claude attach` aside; processes that can't be listed count as one), the store is read again
+  3 seconds later: a session that refreshed the sign-in just then has written its successor back,
+  which stays where it is, nothing is sent (every other entry of the same server goes back), and
+  it moves at the next pass. The take-out itself only ever removes the entry while it is still
+  the one read (the same refresh token): a newer one a session saves in between is never taken.
+  Then:
+  - **Taken** (`adopted`, `adopted-before`): anything written back meanwhile (a session that
+    refreshed from a copy it read before) is taken out again: the broker's sign-in, proved by its
+    refresh, wins, and `adopt` says so (if that sign-in stops working, sign it in again through
+    the broker, `pooltime agent mcp login NAME`). The deny reaches running sessions (Claude Code
+    applies settings changes to running interactive sessions), so none of them reaches the
+    upstream, or refreshes there, again; each uses the broker's entry from its next connection
+    to the server (`/mcp` reconnect, or the next session).
+  - **Refused or failed** (the server's answer, a 4xx): the copy goes back into Claude Code's
+    store as it was, never over an entry Claude Code wrote meanwhile (a newer sign-in, or one it
+    is in the middle of: then the copy stays held until that one is done).
+  - **No answer** (none, a 5xx from the server or a proxy in front of it, or a body that isn't an
+    answer): the copy stays held (the broker may hold its successor, so putting it back could
+    sign both out). A fleet server answers an adopt that used nothing with 424; one from before
+    this answered it with 502 and an error message, which the laptop still takes as a refusal
+    (the server marks its answers, so a 502 from a current one, or a 502 without its error
+    message, is a proxy's: no answer). `pooltime agent doctor` and `agent mcp list` show each
+    held sign-in and for how long. The next pass first takes the server's entries out of the store again (in
+    case this machine stopped before they left it, or a session wrote them back), then sends
+    exactly the sign-in it sent before, and puts it back or drops it by the answer.
+  - **Refused** (`invalid_grant`): the copy is dead. It goes back only where nobody wrote since;
+    an entry a session changed or emptied meanwhile stays, and the copy is dropped.
+  - **Putting held sign-ins back.** `adopt --auto off`, the agent (each minute) while adopting
+    is off, and `pooltime agent service uninstall` put held copies back, never over an entry
+    Claude Code wrote meanwhile. Each first asks the fleet server, by the refresh token's hash,
+    whether it took the sign-in (`POST /fleet/v1/mcp-broker/<profile>/<name>/adopt-check`,
+    which hands nothing over): one it took is used up, so it is recorded as moved instead of
+    put back (a session refreshing a dead token would be signed out, and a provider that catches
+    the reuse would revoke the broker's too). One it never took goes back. When the server
+    can't be asked (unreachable, or too old), the copy stays held and the output says so.
+    `pooltime agent mcp adopt --restore` asks the same way but, for a fleet server that is gone,
+    puts the copy back anyway: if the broker had taken it, it is used up, and that server then
+    needs a new sign-in with `/mcp`.
+  - The broker took it, but a session later saves an older copy of the store with it (Claude
+    Code rewrites the whole store): the agent knows that refresh token by its hash (in
+    `mcp-adopted-<profile>.json`, never the token) and takes it out again.
+- **When the store can't be edited.** The agent never lets macOS ask about the Keychain (nobody
+  would see the dialog), so after an update macOS may refuse its edit. A sign-in then moves while
+  it stays in Claude Code's store only if no session would refresh it meanwhile: none runs, or
+  its access token is good for more than about 14 minutes (Claude Code refreshes one only near
+  its expiry, or after the server turned it down). Otherwise it waits for its next refresh, and
+  running `pooltime agent mcp adopt` in a terminal once lets macOS ask.
 - **When it fails.** A refused refresh, a server that can't be reached, or any error before the
   refresh changes nothing on the laptop. If the authorization server gave no answer to the refresh,
   or the fleet server couldn't store the result, the sign-in may be used up: the laptop keeps its
   entry and the message says to sign in again if it stops working. If the laptop gets no answer
   from the fleet server, it sends the same hand-over once more (answered from the token's hash,
-  below); with no answer again, the message says the sign-in may have moved and to run again.
+  below); with no answer again, the copy stays held (above) and the next pass (or run) asks again.
 - **On the laptop afterwards** a moved name is used through the broker whatever
   `pooltime agent mcp use` says (`use off` keeps only the names you moved). `--skip NAME` still
   keeps a name off; a sign-in the broker took from here is gone, so it then needs a local sign-in
@@ -2863,9 +2914,16 @@ pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay
   broker lists as adopted from this machine is always asked about this way, never assumed.
 - **Two seeds.** A second machine moving its own sign-in of a name the broker already has finds it
   working and switches to it; nothing is replaced.
-- **Who may.** Adding a name to the broker stays the owner's call: an admin token, or a machine
-  the owner named for that profile with `pooltime server mcp allow-adopt MACHINE --profile ID`
-  (`--off` takes it back; `pooltime server revoke MACHINE` takes back every profile's). Any machine
+- **Who may.** Adding a name to the broker stays the owner's call: an admin token, the machine
+  the owner named as where it signs in (`pooltime server secret allow-adopt MACHINE`), for the
+  profiles that machine reports serving (so a plugin's server signed in to there for the first
+  time moves with no step on the server), or a machine named for one profile with
+  `pooltime server mcp allow-adopt MACHINE --profile ID`. No machine may adopt into the work
+  profile (`claude-work`, another account's), whatever it is allowed, nor into the profile ids
+  listed in the fleet server's `config.toml` as `[fleet] mcp_adopt_refuse = ["claude-client"]`. The server logs each name
+  added under the sign-in machine's grant, and `pooltime server mcp list` names them
+  (`added by the sign-in machine`). `--off` takes each back (taking back `mcp allow-adopt`
+  leaves what `secret allow-adopt` gives); `pooltime server revoke MACHINE` takes back both. Any machine
   may hand over a sign-in for a name already brokered at the same URL whose sign-in was refused,
   the same right `pooltime agent mcp login` gives it. No machine may point a name at another URL,
   or have the broker reach a server on the fleet server's own machine or a private address: those
