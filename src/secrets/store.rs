@@ -61,6 +61,13 @@ impl FileStore {
         self.path.parent().unwrap_or(Path::new("."))
     }
 
+    fn name(&self) -> &str {
+        self.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("creds")
+    }
+
     /// What to do about a file that isn't right: remove it and set up again.
     fn redo(&self) -> String {
         format!(
@@ -73,6 +80,9 @@ impl FileStore {
 impl CredStore for FileStore {
     fn load(&self) -> Result<Option<Creds>> {
         let p = self.path.display();
+        if refuse_links(self.folder()).is_ok() {
+            remove_stale_temps(self.folder(), self.name());
+        }
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -121,14 +131,8 @@ impl CredStore for FileStore {
 
     fn save(&self, c: &Creds) -> Result<()> {
         let dir = self.folder();
-        crate::fsutil::create_private_dir(dir)
-            .with_context(|| format!("create {}", dir.display()))?;
-        if !crate::fsutil::is_private_dir(dir) {
-            bail!(
-                "{} must be a folder only you can use (chmod 700)",
-                dir.display()
-            );
-        }
+        private_folder(dir)?;
+        remove_stale_temps(dir, self.name());
         let json = Secret::new(
             serde_json::json!({
                 "client_id": c.client_id.expose(),
@@ -137,14 +141,94 @@ impl CredStore for FileStore {
             })
             .to_string(),
         );
-        write_private(&self.path, json.expose().as_bytes())
-            .with_context(|| format!("save the Bitwarden login to {}", self.path.display()))
+        let unsynced = write_private(&self.path, json.expose().as_bytes(), sync_dir)
+            .with_context(|| format!("save the Bitwarden login to {}", self.path.display()))?;
+        if let Some(e) = unsynced {
+            // The file was replaced: the save worked, only its folder's sync didn't.
+            eprintln!(
+                "pooltime: warning: saved {}, but couldn't sync its folder ({e}): after a crash \
+                 it may need pooltime secrets setup again",
+                self.path.display()
+            );
+        }
+        Ok(())
     }
 }
 
+/// Creates `dir` (mode 0700) if missing, and refuses one others can use. A symlink at `dir` or
+/// above it (up to `.pooltime`) is refused first, so nothing outside pooltime's folder is ever
+/// created or chmodded.
+pub(crate) fn private_folder(dir: &Path) -> Result<()> {
+    refuse_links(dir)?;
+    crate::fsutil::create_private_dir(dir).with_context(|| format!("create {}", dir.display()))?;
+    if !crate::fsutil::is_private_dir(dir) {
+        bail!(
+            "{} must be a folder only you can use (chmod 700)",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a symlink at `dir` or above it, up to and including the `.pooltime` folder.
+pub(crate) fn refuse_links(dir: &Path) -> Result<()> {
+    for p in dir.ancestors().take(4) {
+        if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!(
+                "{} is a symlink, which pooltime refuses: make it a plain folder",
+                p.display()
+            );
+        }
+        if p.file_name() == Some(std::ffi::OsStr::new(".pooltime")) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the temp files a crashed save of `name` left in `dir` (each a full copy of the
+/// login): `.<name>.tmp-<pid>-…` whose process is gone. One of a save under way is kept.
+fn remove_stale_temps(dir: &Path, name: &str) {
+    let prefix = format!(".{name}.tmp-");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let file = e.file_name();
+        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let pid = rest.split('-').next().and_then(|p| p.parse::<i32>().ok());
+        if pid.is_some_and(|p| p == std::process::id() as i32 || running(p)) {
+            continue;
+        }
+        // remove_file never follows a link.
+        let _ = std::fs::remove_file(e.path());
+    }
+}
+
+/// A process `pid` exists (one of another user's counts).
+fn running(pid: i32) -> bool {
+    // SAFETY: kill(2) with signal 0 only checks.
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// Syncs the folder `dir`, so a rename in it survives a crash.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
 /// Replaces `path` with `bytes`: a new temp file beside it, mode 0600 from the start (never
-/// following a link), written and synced, then renamed over `path`, then the folder synced.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// following a link), written and synced, then renamed over `path`, then the folder synced with
+/// `sync`. Once the rename is done the file is replaced: a failed folder sync is returned as
+/// `Ok(Some(error))`, for a warning, not as a failed save.
+fn write_private(
+    path: &Path,
+    bytes: &[u8],
+    sync: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Option<io::Error>> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("creds");
     let (tmp, mut file) = new_temp(dir, name)?;
@@ -160,7 +244,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    File::open(dir)?.sync_all()
+    Ok(sync(dir).err())
 }
 
 /// A temp file `.<name>.tmp-…` in `dir`, created new (never an existing file or link), mode 0600.
@@ -312,16 +396,83 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_is_a_symlink_is_refused_on_save() {
+    fn a_folder_that_is_a_symlink_is_refused_before_any_chmod() {
+        for link in [".pooltime/secrets", ".pooltime"] {
+            let home = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::create_dir_all(home.path().join(link).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), home.path().join(link)).unwrap();
+            let e = format!("{:#}", store(home.path()).save(&creds()).unwrap_err());
+            assert!(e.contains("symlink"), "{link}: {e}");
+            assert!(!e.contains("FAKE"), "{e}");
+            assert_eq!(
+                mode(elsewhere.path()),
+                0o755,
+                "{link}: chmodded through the link"
+            );
+            assert_eq!(
+                std::fs::read_dir(elsewhere.path()).unwrap().count(),
+                0,
+                "{link}: created something through the link"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crashed_save_leaves_no_copy_behind() {
         let home = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join(".pooltime")).unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), home.path().join(".pooltime/secrets"))
-            .unwrap();
-        let e = format!("{:#}", store(home.path()).save(&creds()).unwrap_err());
-        assert!(e.contains("only you can use"), "{e}");
-        assert!(!e.contains("FAKE"), "{e}");
-        assert!(!elsewhere.path().join("creds").exists());
+        let s = store(home.path());
+        s.save(&creds()).unwrap();
+        let dir = home.path().join(".pooltime/secrets");
+        // A pid that can't exist (a crashed save), and pid 1 (always running: a save under way).
+        let stale = dir.join(".creds.tmp-999999999-00000000000000ab");
+        let live = dir.join(".creds.tmp-1-00000000000000cd");
+        let names = || {
+            let mut v: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        let want = [".creds.tmp-1-00000000000000cd", "creds"];
+        std::fs::write(&stale, "FAKE copy").unwrap();
+        std::fs::write(&live, "FAKE copy").unwrap();
+        s.save(&creds()).unwrap();
+        assert_eq!(names(), want, "on save");
+        std::fs::write(&stale, "FAKE copy").unwrap();
+        assert_eq!(s.load().unwrap(), Some(creds()));
+        assert_eq!(names(), want, "on load");
+    }
+
+    #[test]
+    fn a_failed_folder_sync_after_the_rename_is_only_a_warning() {
+        let home = tempfile::tempdir().unwrap();
+        let s = store(home.path());
+        s.save(&creds()).unwrap();
+        let got = write_private(s.path(), b"{}", |_| Err(io::Error::other("sync-failed"))).unwrap();
+        assert_eq!(got.unwrap().to_string(), "sync-failed");
+        assert_eq!(
+            std::fs::read(s.path()).unwrap(),
+            b"{}",
+            "the file was replaced"
+        );
+        // A failure before the rename is still an error, and leaves the file as it was.
+        std::fs::set_permissions(
+            home.path().join(".pooltime/secrets"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        let r = write_private(s.path(), b"[]", |_| Ok(()));
+        std::fs::set_permissions(
+            home.path().join(".pooltime/secrets"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(s.path()).unwrap(), b"{}");
     }
 
     #[test]

@@ -5,10 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -62,21 +64,85 @@ pub fn find_bw() -> Option<PathBuf> {
     find_bw_in(std::env::var_os("PATH").as_deref(), &extra)
 }
 
-/// Creates the state folder `dir` (mode 0700) if missing, and refuses one others can use.
-fn private_state(dir: &Path) -> Result<()> {
-    crate::fsutil::create_private_dir(dir).with_context(|| format!("create {}", dir.display()))?;
-    if !crate::fsutil::is_private_dir(dir) {
-        bail!(
-            "{} must be a folder only you can use (chmod 700)",
-            dir.display()
-        );
+/// Creates the state folder `dir` (mode 0700) if missing, and refuses one others can use, or a
+/// symlink at it or above it.
+pub fn private_state(dir: &Path) -> Result<()> {
+    super::store::private_folder(dir)
+}
+
+/// How long a `pooltime secrets` command waits for another one to finish with `bw`: longer than
+/// any one `bw` step may take ([`STEP_TIMEOUT`]), so a slow but working sync isn't taken for a
+/// stuck one.
+pub const LOCK_WAIT: Duration = Duration::from_secs(300);
+
+/// Holds the lock on `bw`'s state (`bw.lock` beside the state folder) until dropped.
+pub struct StateLock(#[allow(dead_code)] File);
+
+/// The error when another `pooltime secrets` command kept the lock past the wait. Callers that
+/// shouldn't wait long (the doctor) look for it with `downcast_ref`.
+#[derive(Debug)]
+pub struct Busy(pub Duration);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another pooltime secrets command is using Bitwarden on this machine (waited {}s for \
+             it to finish unlocking, syncing and reading the vault): try again when it has \
+             finished",
+            self.0.as_secs()
+        )
     }
-    Ok(())
+}
+
+impl std::error::Error for Busy {}
+
+/// Takes the lock on `bw`'s state folder `dir`, waiting up to [`LOCK_WAIT`] for another
+/// `pooltime secrets` command (here or in another process) to finish with it. Held for setup's
+/// reset and for the whole unlock, read and lock of every read, so two of them never change
+/// `bw`'s state at once. Not re-entrant: a second take in the same process, while the first is
+/// held, waits for itself and fails with [`Busy`], so never nest it.
+pub fn lock_state(dir: &Path) -> Result<StateLock> {
+    lock_state_within(dir, LOCK_WAIT)
+}
+
+/// [`lock_state`], waiting at most `wait` (`Duration::ZERO`: one try).
+pub fn lock_state_within(dir: &Path, wait: Duration) -> Result<StateLock> {
+    let folder = dir.parent().unwrap_or(Path::new("."));
+    super::store::private_folder(folder)?;
+    let path = folder.join("bw.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(StateLock(file)),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Err(TryLockError::WouldBlock) => return Err(Busy(wait).into()),
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("lock {}", path.display()))
+            }
+        }
+    }
 }
 
 /// Starts `bw` afresh in the state folder `dir`: empties it (keeping it, mode 0700), so the next
 /// read logs in with the login saved now, not whatever `bw` kept from an older one.
 pub fn reset_state(dir: &Path) -> Result<()> {
+    let _lock = lock_state(dir)?;
+    // Above `dir`, a link would make the removal reach outside pooltime's folder.
+    if let Some(parent) = dir.parent() {
+        super::store::refuse_links(parent)?;
+    }
     match std::fs::symlink_metadata(dir) {
         // A link is removed itself, never what it points to.
         Ok(m) if !m.is_dir() => std::fs::remove_file(dir),
@@ -152,6 +218,8 @@ pub struct BwSource {
     bw: PathBuf,
     dir: PathBuf,
     creds: Creds,
+    /// How long a read waits for the state lock ([`LOCK_WAIT`] unless set).
+    lock_wait: Duration,
 }
 
 /// One `bw` run's output.
@@ -215,7 +283,18 @@ impl BwSource {
 
     /// `bw` at `bw`, with its state in `dir`.
     pub fn with_program(bw: PathBuf, dir: PathBuf, creds: Creds) -> Self {
-        BwSource { bw, dir, creds }
+        BwSource {
+            bw,
+            dir,
+            creds,
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    /// Waits at most `wait` for the state lock, then fails with [`Busy`].
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &Secret)]) -> Result<Out> {
@@ -248,12 +327,25 @@ impl BwSource {
         bail!("bw {step} failed ({detail}): {hint}")
     }
 
-    /// Unlocks the vault, gives `f` the session, and locks again whatever `f` returns.
+    /// Unlocks the vault, gives `f` the session, and locks again whatever `f` returns, all under
+    /// [`lock_state`]. A vault found unlocked is locked first.
     fn unlocked<T>(&self, f: impl FnOnce(&Secret) -> Result<T>) -> Result<T> {
+        // Held until this returns, after the lock below.
+        let _lock = lock_state_within(&self.dir, self.lock_wait)?;
         private_state(&self.dir)?;
         let status = self.step(&["status"], &[], "is bw working?")?;
         let status: Status =
             parse_json(&status).context("bw status printed something unexpected")?;
+        if status.status == "unlocked" {
+            // A safety net that rarely applies: real `bw` reports `unlocked` only with BW_SESSION
+            // set, and pooltime removes it, so a pooltime killed before its lock ran usually
+            // leaves a vault `bw status` calls locked.
+            self.step(
+                &["lock"],
+                &[],
+                "couldn't lock the vault a previous run left unlocked",
+            )?;
+        }
         if status.status == "unauthenticated" {
             self.step(
                 &["login", "--apikey"],
@@ -619,6 +711,105 @@ esac
         s.source().keys("Deploy").unwrap();
         assert!(!s.steps().iter().any(|l| l.starts_with("argv: login")));
         assert_eq!(s.steps()[0], "argv: status");
+    }
+
+    #[test]
+    fn a_vault_left_unlocked_is_locked_first() {
+        // A pooltime killed by a signal before its lock ran leaves the vault unlocked.
+        let s = Stub::new();
+        s.put("status.json", r#"{"status":"unlocked"}"#);
+        s.source().collections().unwrap();
+        assert_eq!(
+            s.steps(),
+            [
+                "argv: status",
+                "argv: lock",
+                "argv: unlock --raw --passwordenv POOLTIME_BW_PASSWORD",
+                "argv: sync",
+                "argv: list collections",
+                "argv: lock",
+            ]
+        );
+    }
+
+    #[test]
+    fn two_holders_of_the_state_lock_take_turns() {
+        let s = Stub::new();
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first = lock_state(&s.state()).unwrap();
+        let second = {
+            let (dir, order) = (s.state(), order.clone());
+            std::thread::spawn(move || {
+                let got = lock_state(&dir).unwrap();
+                order.lock().unwrap().push("second holds");
+                drop(got);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        order.lock().unwrap().push("first lets go");
+        drop(first);
+        second.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["first lets go", "second holds"]);
+        let mode = std::fs::metadata(s.state().parent().unwrap().join("bw.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn setups_reset_waits_for_a_read_in_progress() {
+        let s = Stub::new();
+        private_state(&s.state()).unwrap();
+        std::fs::write(s.state().join("data.json"), "{}").unwrap();
+        let held = lock_state(&s.state()).unwrap();
+        let reset = {
+            let dir = s.state();
+            std::thread::spawn(move || reset_state(&dir).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            s.state().join("data.json").exists(),
+            "reset ran while a read held the lock"
+        );
+        drop(held);
+        reset.join().unwrap();
+        assert!(!s.state().join("data.json").exists());
+    }
+
+    #[test]
+    fn a_held_state_lock_makes_reads_wait_then_give_up() {
+        let s = Stub::new();
+        let _held = lock_state(&s.state()).unwrap();
+        let e = format!(
+            "{:#}",
+            lock_state_within(&s.state(), Duration::from_millis(200))
+                .err()
+                .unwrap()
+        );
+        assert!(
+            e.contains("another pooltime secrets command is using Bitwarden")
+                && e.contains("unlocking, syncing and reading"),
+            "{e}"
+        );
+        let busy = lock_state_within(&s.state(), Duration::ZERO).err().unwrap();
+        assert!(busy.downcast_ref::<Busy>().is_some(), "{busy:#}");
+        // A source with a short wait gives up as quickly, with the same typed error.
+        let quick = s.source().with_lock_wait(Duration::from_millis(100));
+        let t = Instant::now();
+        let e = quick.collections().unwrap_err();
+        assert!(e.downcast_ref::<Busy>().is_some(), "{e:#}");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        // A read holds it from before bw's first step to after its last.
+        drop(_held);
+        let src = s.source();
+        src.unlocked(|_| {
+            assert!(lock_state_within(&s.state(), Duration::ZERO).is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert!(lock_state_within(&s.state(), Duration::ZERO).is_ok());
     }
 
     #[test]

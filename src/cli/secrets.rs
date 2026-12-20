@@ -9,7 +9,7 @@ use clap::{Args, Subcommand};
 
 use crate::fleet::agent::doctor::{Check, Mark};
 use crate::secrets::store::{creds_path, NEEDS_MACOS};
-use crate::secrets::{bw, BwSource, CredStore, Creds, FileStore, Secret, SecretSource};
+use crate::secrets::{bw, guard, BwSource, CredStore, Creds, FileStore, Secret, SecretSource};
 
 /// Where the login is kept, as the docs and messages name it.
 const CREDS_FILE: &str = "~/.pooltime/secrets/creds";
@@ -40,6 +40,18 @@ pub enum SecretsCmd {
     },
     /// Run a command with a collection's keys in its environment, its output masked.
     Run(RunArgs),
+    /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
+    /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
+    /// still lacks them; with --check, also when one allows `pooltime secrets run` without auto
+    /// mode's check.
+    Guard {
+        /// A Claude Code profile folder, such as ~/.claude (repeatable).
+        #[arg(long = "profile", value_name = "DIR")]
+        profiles: Vec<String>,
+        /// Only report whether each profile has the rules; change nothing.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 /// `pooltime secrets run <collection> [--only NAME,…] -- <command…>`.
@@ -68,8 +80,23 @@ enum Input<'a> {
     Missing,
 }
 
-/// `pooltime secrets …`. Runs with no async runtime.
-pub fn run(cmd: SecretsCmd) -> Result<i32> {
+/// `pooltime secrets …`. Runs with no async runtime. `run` exits as env(1) does: 125 when
+/// pooltime itself fails, 126 or 127 when the command can't start, else the command's code.
+pub fn run(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
+    let is_run = matches!(cmd, SecretsCmd::Run(_));
+    match dispatch(paths, cmd) {
+        Err(e) if is_run => Ok(failed(&e, &mut std::io::stderr().lock())),
+        r => r,
+    }
+}
+
+/// Says `e` and gives `run`'s exit code for pooltime's own failure.
+fn failed(e: &anyhow::Error, err: &mut dyn Write) -> i32 {
+    let _ = writeln!(err, "error: {e:#}");
+    crate::secrets::run::EXIT_FAILED
+}
+
+fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
     if !cfg!(target_os = "macos") {
         bail!(NEEDS_MACOS);
     }
@@ -91,7 +118,28 @@ pub fn run(cmd: SecretsCmd) -> Result<i32> {
             } else {
                 setup(Input::Missing, &store, &make, &dir, &mut out)?;
             }
+            if let Some(hint) = guard_hint(&served_profiles(paths)) {
+                writeln!(out, "{hint}")?;
+            }
             Ok(0)
+        }
+        SecretsCmd::Guard { profiles, check } => {
+            let dirs = if profiles.is_empty() {
+                let dirs = served_profiles(paths);
+                if dirs.is_empty() {
+                    bail!(
+                        "no fleet agent on this machine to say which profiles it serves: pass \
+                         --profile DIR"
+                    );
+                }
+                dirs
+            } else {
+                profiles
+                    .iter()
+                    .map(|p| crate::fleet::agent::config::expand_home(p))
+                    .collect()
+            };
+            Ok(guard(&dirs, check, &mut std::io::stdout().lock()))
         }
         SecretsCmd::List { collection } => {
             let source = source(&store, &make)?;
@@ -103,14 +151,18 @@ pub fn run(cmd: SecretsCmd) -> Result<i32> {
             )?;
             Ok(0)
         }
-        SecretsCmd::Run(a) => {
-            let source = source(&store, &make)?;
-            let (keys, skipped) = source.keys(&a.collection)?;
-            // Not held while the command runs: its output goes to stderr too.
-            say_skipped(&skipped, &mut std::io::stderr().lock());
-            crate::secrets::run::run(keys, a.only.as_deref(), &a.cmd)
-        }
+        SecretsCmd::Run(a) => run_with(&a, &store, &make),
     }
+}
+
+/// `run`: reads the collection's keys, then runs the command with them. An error is pooltime's
+/// own failure; the command's exit code (or 126/127) is `Ok`.
+fn run_with(a: &RunArgs, store: &dyn CredStore, make: MakeSource) -> Result<i32> {
+    let source = source(store, make)?;
+    let (keys, skipped) = source.keys(&a.collection)?;
+    // Not held while the command runs: its output goes to stderr too.
+    say_skipped(&skipped, &mut std::io::stderr().lock());
+    crate::secrets::run::run(keys, a.only.as_deref(), &a.cmd)
 }
 
 /// The source for the stored login.
@@ -144,13 +196,16 @@ fn setup(
     };
     store.save(&creds)?;
     writeln!(out, "Saved the Bitwarden login in {CREDS_FILE}.")?;
-    bw::reset_state(bw_state)?;
-    let names = make(creds).and_then(|s| s.collections()).map_err(|e| {
+    let stays_saved = |e: anyhow::Error| {
         anyhow!(
             "{e:#}\nThe login stays saved in {CREDS_FILE}: once Bitwarden is fixed, check with \
              `pooltime secrets list`, or run `pooltime secrets setup` again to change it."
         )
-    })?;
+    };
+    bw::reset_state(bw_state).map_err(stays_saved)?;
+    let names = make(creds)
+        .and_then(|s| s.collections())
+        .map_err(stays_saved)?;
     if names.is_empty() {
         writeln!(
             out,
@@ -253,13 +308,28 @@ fn say_skipped(skipped: &[String], err: &mut dyn Write) {
     }
 }
 
-/// `pooltime agent doctor`'s lines for deploy keys (none off macOS).
+/// `pooltime agent doctor`'s lines for deploy keys (none off macOS). Blocking: `bw` runs.
 pub fn doctor_checks() -> Vec<Check> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    let Some(home) = crate::config::home_dir() else {
-        return Vec::new();
+    doctor_checks_in(crate::config::home_dir())
+}
+
+/// The doctor's line when [`doctor_checks`] itself failed (a panic on its thread).
+pub fn doctor_crashed(e: &dyn std::fmt::Display) -> Check {
+    Check {
+        mark: Mark::Warn,
+        text: format!("deploy keys: the check failed ({e})"),
+    }
+}
+
+fn doctor_checks_in(home: Option<PathBuf>) -> Vec<Check> {
+    let Some(home) = home else {
+        return vec![Check {
+            mark: Mark::Info,
+            text: "deploy keys: not checked (HOME is not set)".into(),
+        }];
     };
     checks(
         bw::find_bw(),
@@ -267,6 +337,9 @@ pub fn doctor_checks() -> Vec<Check> {
         &FileStore::new(creds_path(&home)),
     )
 }
+
+/// How long the doctor waits for another `pooltime secrets` command to finish with Bitwarden.
+const DOCTOR_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The doctor's lines: `bw` and its version, whether the login is stored, and whether it unlocks
 /// and which collections it sees. Never a value or the account.
@@ -277,13 +350,19 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
     };
     let creds = store.load();
     let set_up = matches!(creds, Ok(Some(_)));
-    let mut out = vec![match &bw {
-        Some(p) => match bw::version(p, dir) {
+    // A folder problem is that, not a broken `bw`; with it, `bw` isn't run at all.
+    let folder = bw.as_ref().map(|_| bw::private_state(dir));
+    let mut out = vec![match (&bw, &folder) {
+        (Some(_), Some(Err(e))) => line(
+            if set_up { Mark::Fail } else { Mark::Info },
+            format!("bw's folder isn't usable ({e:#})"),
+        ),
+        (Some(p), _) => match bw::version(p, dir) {
             Ok(v) => line(Mark::Ok, format!("bw {v} installed")),
             Err(e) => line(Mark::Warn, format!("bw found but not working ({e:#})")),
         },
-        None if set_up => line(Mark::Fail, bw::INSTALL_HINT.to_owned()),
-        None => line(Mark::Info, bw::INSTALL_HINT.to_owned()),
+        (None, _) if set_up => line(Mark::Fail, bw::INSTALL_HINT.to_owned()),
+        (None, _) => line(Mark::Info, bw::INSTALL_HINT.to_owned()),
     }];
     let creds = match creds {
         Ok(Some(c)) => {
@@ -307,23 +386,218 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
             return out;
         }
     };
-    let Some(bw) = bw else {
+    let (Some(bw), Some(Ok(()))) = (bw, folder) else {
         return out;
     };
-    out.push(
-        match BwSource::with_program(bw, dir.to_path_buf(), creds).collections() {
-            Ok(names) if names.is_empty() => line(
-                Mark::Warn,
-                "unlock OK, but the fleet account sees no collections".into(),
-            ),
-            Ok(names) => line(
-                Mark::Ok,
-                format!("unlock OK, collections: {}", names.join(", ")),
-            ),
-            Err(e) => line(Mark::Fail, format!("{e:#}")),
-        },
-    );
+    let source =
+        BwSource::with_program(bw, dir.to_path_buf(), creds).with_lock_wait(DOCTOR_LOCK_WAIT);
+    out.push(match source.collections() {
+        // A deploy in progress: nothing is wrong, and the doctor doesn't wait for it.
+        Err(e) if e.downcast_ref::<bw::Busy>().is_some() => line(
+            Mark::Info,
+            "Bitwarden in use by another pooltime secrets command; skipped".into(),
+        ),
+        Ok(names) if names.is_empty() => line(
+            Mark::Warn,
+            "unlock OK, but the fleet account sees no collections".into(),
+        ),
+        Ok(names) => line(
+            Mark::Ok,
+            format!("unlock OK, collections: {}", names.join(", ")),
+        ),
+        Err(e) => line(Mark::Fail, format!("{e:#}")),
+    });
     out
+}
+
+/// The Claude Code profile folders the fleet agent serves here; none without an agent.
+pub fn served_profiles(paths: &crate::config::Paths) -> Vec<PathBuf> {
+    served_profiles_in(&paths.fleet_dir())
+}
+
+fn served_profiles_in(fleet_dir: &Path) -> Vec<PathBuf> {
+    crate::fleet::agent::config::AgentConfig::load(fleet_dir)
+        .map(|cfg| served_dirs(&cfg))
+        .unwrap_or_default()
+}
+
+/// The profiles the agent's service serves, resolved as the service does: from agent.toml (its
+/// profiles, its config dir, the `claude` command's `env CLAUDE_CONFIG_DIR=` prefix), else
+/// `~/.claude`. Never from the caller's `CLAUDE_CONFIG_DIR`, which the service doesn't inherit.
+pub fn served_dirs(cfg: &crate::fleet::agent::config::AgentConfig) -> Vec<PathBuf> {
+    cfg.profile_dirs(None)
+}
+
+fn settings_of(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
+}
+
+/// Whether the profile at `dir` needs the guard rules: its settings read, and lack some.
+fn lacks_guard(dir: &Path) -> bool {
+    guard::read(&settings_of(dir))
+        .is_ok_and(|top| !guard::status(&top.unwrap_or_default()).present())
+}
+
+/// The line `setup` ends with when a served profile lacks the guard rules.
+fn guard_hint(dirs: &[PathBuf]) -> Option<String> {
+    dirs.iter().any(|d| lacks_guard(d)).then(|| {
+        "Claude sessions here are not kept away from this login yet: run `pooltime secrets \
+         guard` (docs/secrets.md, \"Guard rules\")."
+            .to_owned()
+    })
+}
+
+/// `guard`: adds the rules to each profile in `dirs` (with `check`, only reports). Exit 1 when a
+/// profile lacks them after, or its settings can't be read or written; with `check`, also when an
+/// allow rule lets `pooltime secrets run` skip the classifier (without, that is reported only:
+/// the rules can't fix it).
+fn guard(dirs: &[PathBuf], check: bool, out: &mut dyn Write) -> i32 {
+    let mut code = 0;
+    for dir in dirs {
+        let settings = settings_of(dir);
+        if !check {
+            match guard::install(&settings) {
+                Ok(done) => {
+                    let _ = writeln!(out, "{}", installed_line(&settings, done));
+                }
+                Err(e) => {
+                    code = 1;
+                    let _ = writeln!(out, "✗ deploy keys: guard rules not added: {e:#}");
+                    continue;
+                }
+            }
+        }
+        for (i, c) in guard_lines(dir).into_iter().enumerate() {
+            // The first line is the rules' status; the rest are allow-rule warnings.
+            if c.mark != Mark::Ok && (check || i == 0) {
+                code = 1;
+            }
+            let _ = writeln!(out, "{c}");
+        }
+    }
+    code
+}
+
+/// What [`guard::install`] did to `settings`, in words.
+fn installed_line(settings: &Path, done: guard::Installed) -> String {
+    match done {
+        guard::Installed {
+            changed: true,
+            backed_up: true,
+        } => format!(
+            "{}: guard rules added (the file as it was is kept in {})",
+            settings.display(),
+            guard::backup_path(settings).display()
+        ),
+        guard::Installed { changed: true, .. } => {
+            format!("{}: guard rules added", settings.display())
+        }
+        guard::Installed { changed: false, .. } => {
+            format!("{}: guard rules already present", settings.display())
+        }
+    }
+}
+
+/// One profile's lines: the rules present, missing or partly, then each allow rule that lets
+/// `pooltime secrets run` skip the classifier.
+fn guard_lines(dir: &Path) -> Vec<Check> {
+    let settings = settings_of(dir);
+    let line = |mark, text: String| Check {
+        mark,
+        text: format!("deploy keys: {text}"),
+    };
+    let top = match guard::read(&settings) {
+        Ok(top) => top.unwrap_or_default(),
+        Err(e) => return vec![line(Mark::Warn, format!("guard rules not checked: {e:#}"))],
+    };
+    let st = guard::status(&top);
+    let mut out = vec![if st.present() {
+        line(
+            Mark::Ok,
+            format!("guard rules in {}: present", settings.display()),
+        )
+    } else {
+        line(
+            Mark::Warn,
+            format!(
+                "guard rules in {}: {} (add them: pooltime secrets guard, or pooltime agent \
+                 doctor --fix)",
+                settings.display(),
+                st.word()
+            ),
+        )
+    }];
+    for (rule, what) in guard::risky_allows(&top) {
+        out.push(line(
+            Mark::Warn,
+            format!(
+                "{}: permissions.allow has {rule:?}, which lets {what} skip auto mode's check; \
+                 remove it",
+                settings.display()
+            ),
+        ));
+    }
+    out
+}
+
+/// `pooltime agent doctor`'s guard rule lines, one set per served profile in `dirs`; none when
+/// this machine has no Bitwarden login saved. Reads files only (no `bw`, no lock).
+pub fn guard_checks(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<Check> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    guard_checks_in(home, dirs)
+}
+
+fn guard_checks_in(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<Check> {
+    if !home.is_some_and(set_up) {
+        return Vec::new();
+    }
+    dirs.iter().flat_map(|d| guard_lines(d)).collect()
+}
+
+/// A Bitwarden login is saved here (the file exists; whether it reads is the other checks').
+fn set_up(home: &Path) -> bool {
+    creds_path(home).symlink_metadata().is_ok()
+}
+
+/// `pooltime agent doctor --fix`: the served profiles to offer the guard rules to (a login is
+/// saved, and the profile's settings read but lack some of them).
+pub fn guard_offers(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    guard_offers_in(home, dirs)
+}
+
+fn guard_offers_in(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    if !home.is_some_and(set_up) {
+        return Vec::new();
+    }
+    dirs.iter().filter(|d| lacks_guard(d)).cloned().collect()
+}
+
+/// What `--fix` asks before adding the rules to the profile at `dir`.
+pub fn guard_question(dir: &Path) -> String {
+    format!(
+        "Add pooltime's guard rules to {}? They deny reading or changing ~/.pooltime/secrets, and \
+         add auto mode rules for pooltime secrets run.",
+        settings_of(dir).display()
+    )
+}
+
+/// `--fix` with no terminal to ask on: the command that adds the rules to `dir`.
+pub fn guard_command(dir: &Path) -> String {
+    format!("pooltime secrets guard --profile {}", dir.display())
+}
+
+/// Adds the guard rules to the profile at `dir`: the line saying what happened.
+pub fn guard_install(dir: &Path) -> String {
+    let settings = settings_of(dir);
+    match guard::install(&settings) {
+        Ok(done) => format!("✓ {}", installed_line(&settings, done)),
+        Err(e) => format!("✗ guard rules not added: {e:#}"),
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +607,7 @@ mod tests {
     use crate::secrets::bw::tests::Stub;
     use crate::secrets::store::MemStore;
     use clap::Parser;
+    use std::os::unix::fs::PermissionsExt;
 
     fn creds() -> Creds {
         Creds {
@@ -480,6 +755,109 @@ mod tests {
     }
 
     #[test]
+    fn setup_keeps_the_login_when_bw_state_cant_be_cleared() {
+        let s = Stub::new();
+        // A folder in bw's state that can't be emptied.
+        let stuck = s.state().join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("f"), "x").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let store = MemStore::default();
+        let mut lines: &[u8] = b"user.ID-FAKE\nSECRET-FAKE\nPW-FAKE\n";
+        let e = setup(
+            Input::Lines(&mut lines),
+            &store,
+            &maker(&s),
+            &s.state(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = format!("{e:#}");
+        assert!(e.contains("clear") && e.contains("stays saved"), "{e}");
+        assert!(e.contains("pooltime secrets setup"), "{e}");
+        assert!(!e.contains("FAKE"), "{e}");
+        assert_eq!(*store.0.borrow(), Some(creds()));
+    }
+
+    #[test]
+    fn doctor_names_a_folder_problem_as_such() {
+        let s = Stub::new();
+        let store = MemStore::default();
+        *store.0.borrow_mut() = Some(creds());
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(s.state().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), s.state()).unwrap();
+        let c = checks(Some(s.bw()), &s.state(), &store);
+        let text = shown(&c);
+        assert!(!text.contains("not working"), "{text}");
+        assert!(
+            text.contains(&s.state().display().to_string()) && text.contains("symlink"),
+            "{text}"
+        );
+        assert!(c.iter().any(|c| c.mark == Mark::Fail), "{text}");
+        assert!(s.steps().is_empty(), "bw never ran: {:?}", s.steps());
+    }
+
+    fn run_args(collection: &str, only: Option<&[&str]>, cmd: &[&str]) -> RunArgs {
+        RunArgs {
+            collection: collection.into(),
+            only: only.map(|o| o.iter().map(|s| s.to_string()).collect()),
+            cmd: cmd.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// `run`'s exit code, as `pooltime secrets run` exits.
+    fn exit_code(a: &RunArgs, store: &dyn CredStore, s: &Stub) -> i32 {
+        run_with(a, store, &maker(s)).unwrap_or_else(|e| failed(&e, &mut Vec::new()))
+    }
+
+    #[test]
+    fn run_exits_like_env() {
+        let s = Stub::new();
+        s.put(
+            "items.json",
+            r#"[{"name":"A_KEY","type":1,"login":{"password":"aaaa-FAKE"}}]"#,
+        );
+        let store = MemStore::default();
+        let ok = run_args("Deploy", None, &["/bin/sh", "-c", "exit 3"]);
+        // pooltime's own failures: 125.
+        assert_eq!(exit_code(&ok, &store, &s), 125, "no setup");
+        *store.0.borrow_mut() = Some(creds());
+        let unknown = run_args("Prod", None, &["/bin/sh", "-c", "exit 0"]);
+        assert_eq!(exit_code(&unknown, &store, &s), 125, "unknown collection");
+        let only = run_args("Deploy", Some(&["NOPE"]), &["/bin/sh", "-c", "exit 0"]);
+        assert_eq!(exit_code(&only, &store, &s), 125, "unknown key");
+        // The command's own outcome.
+        assert_eq!(exit_code(&ok, &store, &s), 3);
+        let killed = run_args("Deploy", None, &["/bin/sh", "-c", "kill -TERM $$"]);
+        assert_eq!(exit_code(&killed, &store, &s), 128 + 15);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing").display().to_string();
+        assert_eq!(
+            exit_code(&run_args("Deploy", None, &[&missing]), &store, &s),
+            127
+        );
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+        let plain = plain.display().to_string();
+        assert_eq!(
+            exit_code(&run_args("Deploy", None, &[&plain]), &store, &s),
+            126
+        );
+        s.put("fail-unlock", "Invalid master password.");
+        assert_eq!(exit_code(&ok, &store, &s), 125, "bw error");
+    }
+
+    #[test]
+    fn doctor_without_home_says_so() {
+        let c = doctor_checks_in(None);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].mark, Mark::Info);
+        assert!(c[0].text.contains("HOME is not set"), "{}", c[0].text);
+    }
+
+    #[test]
     fn list_shows_names_only() {
         let s = Stub::new();
         s.put(
@@ -545,6 +923,253 @@ mod tests {
         assert!(parse(&["list", "Deploy"]).is_ok());
     }
 
+    /// A home with (or without) a saved login, and two profile folders in it.
+    struct GuardFx {
+        home: tempfile::TempDir,
+        a: PathBuf,
+        b: PathBuf,
+    }
+
+    impl GuardFx {
+        fn new(login: bool) -> GuardFx {
+            let home = tempfile::tempdir().unwrap();
+            let (a, b) = (home.path().join(".claude-a"), home.path().join(".claude-b"));
+            for d in [&a, &b] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            if login {
+                let c = creds_path(home.path());
+                std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+                std::fs::write(&c, "{}").unwrap();
+            }
+            GuardFx { home, a, b }
+        }
+
+        fn dirs(&self) -> Vec<PathBuf> {
+            vec![self.a.clone(), self.b.clone()]
+        }
+
+        fn checks(&self) -> Vec<Check> {
+            guard_checks_in(Some(self.home.path()), &self.dirs())
+        }
+    }
+
+    #[test]
+    fn doctor_says_nothing_of_guard_rules_without_a_login() {
+        let fx = GuardFx::new(false);
+        assert!(fx.checks().is_empty());
+        assert!(guard_offers_in(Some(fx.home.path()), &fx.dirs()).is_empty());
+        assert!(guard_checks_in(None, &fx.dirs()).is_empty());
+    }
+
+    #[test]
+    fn doctor_shows_guard_rules_present_missing_or_partly() {
+        let fx = GuardFx::new(true);
+        let c = fx.checks();
+        let text = shown(&c);
+        assert_eq!(c.len(), 2, "{text}");
+        assert!(c.iter().all(|c| c.mark == Mark::Warn), "{text}");
+        assert!(text.contains(".claude-a/settings.json: missing"), "{text}");
+        assert!(text.contains("pooltime secrets guard"), "{text}");
+        assert_eq!(guard_offers_in(Some(fx.home.path()), &fx.dirs()), fx.dirs());
+
+        guard::install(&fx.a.join("settings.json")).unwrap();
+        let mut top = guard::read(&fx.b.join("settings.json"))
+            .unwrap()
+            .unwrap_or_default();
+        guard::add(&mut top).unwrap();
+        top["permissions"]["deny"].as_array_mut().unwrap().pop();
+        std::fs::write(
+            fx.b.join("settings.json"),
+            serde_json::to_vec(&top).unwrap(),
+        )
+        .unwrap();
+        let c = fx.checks();
+        let text = shown(&c);
+        assert_eq!(c[0].mark, Mark::Ok, "{text}");
+        assert!(text.contains(".claude-a/settings.json: present"), "{text}");
+        assert!(
+            text.contains(".claude-b/settings.json: partly (5 of 6"),
+            "{text}"
+        );
+        assert_eq!(c[1].mark, Mark::Warn, "{text}");
+        assert_eq!(
+            guard_offers_in(Some(fx.home.path()), &fx.dirs()),
+            vec![fx.b.clone()]
+        );
+
+        std::fs::write(fx.b.join("settings.json"), "{ nope").unwrap();
+        let c = fx.checks();
+        let text = shown(&c);
+        assert!(
+            text.contains("not valid JSON") && text.contains(".claude-b"),
+            "{text}"
+        );
+        assert!(guard_offers_in(Some(fx.home.path()), &fx.dirs()).is_empty());
+    }
+
+    #[test]
+    fn doctor_warns_of_allow_rules_that_skip_the_classifier() {
+        let fx = GuardFx::new(true);
+        let s = fx.a.join("settings.json");
+        std::fs::write(
+            &s,
+            r#"{"permissions": {"allow": ["Bash(ls:*)", "Bash(pooltime:*)", "Bash(bw:*)"]}}"#,
+        )
+        .unwrap();
+        guard::install(&s).unwrap();
+        let c = guard_lines(&fx.a);
+        let text = shown(&c);
+        assert_eq!(c.len(), 2, "{text}");
+        assert_eq!(c[0].mark, Mark::Ok, "{text}");
+        assert!(
+            text.contains("\"Bash(pooltime:*)\", which lets pooltime secrets run"),
+            "{text}"
+        );
+        // Allowing bw is the owner's business: the guard doesn't touch running it.
+        assert!(!text.contains("Bash(bw:*)"), "{text}");
+        assert!(!text.contains("Bash(ls:*)"), "{text}");
+    }
+
+    #[test]
+    fn guard_installs_and_check_exits_non_zero_when_missing() {
+        let fx = GuardFx::new(false);
+        let mut out = Vec::new();
+        assert_eq!(guard(&fx.dirs(), true, &mut out), 1);
+        assert!(text(&out).contains("missing"), "{}", text(&out));
+        assert!(
+            !fx.a.join("settings.json").exists(),
+            "--check writes nothing"
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(guard(&fx.dirs(), false, &mut out), 0);
+        assert!(text(&out).contains("guard rules added"), "{}", text(&out));
+        let mut out = Vec::new();
+        assert_eq!(guard(&fx.dirs(), false, &mut out), 0);
+        assert!(text(&out).contains("already present"), "{}", text(&out));
+        assert!(!text(&out).contains("added"), "{}", text(&out));
+        assert_eq!(guard(&fx.dirs(), true, &mut Vec::new()), 0);
+
+        std::fs::write(fx.b.join("settings.json"), "{ nope").unwrap();
+        assert_eq!(guard(&fx.dirs(), true, &mut Vec::new()), 1);
+        let mut out = Vec::new();
+        assert_eq!(guard(&fx.dirs(), false, &mut out), 1);
+        assert_eq!(
+            std::fs::read_to_string(fx.b.join("settings.json")).unwrap(),
+            "{ nope"
+        );
+        assert!(text(&out).contains("not valid JSON"), "{}", text(&out));
+    }
+
+    #[test]
+    fn an_allow_rule_it_cant_fix_fails_only_the_check() {
+        let fx = GuardFx::new(false);
+        let s = fx.a.join("settings.json");
+        std::fs::write(&s, r#"{"permissions": {"allow": ["Bash(pooltime:*)"]}}"#).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(guard(std::slice::from_ref(&fx.a), false, &mut out), 0);
+        let out = text(&out);
+        assert!(
+            out.contains("guard rules added (the file as it was is kept in"),
+            "{out}"
+        );
+        assert!(out.contains("\"Bash(pooltime:*)\""), "{out}");
+        assert_eq!(guard(std::slice::from_ref(&fx.a), true, &mut Vec::new()), 1);
+    }
+
+    #[test]
+    fn doctor_fix_says_already_present_when_nothing_changed() {
+        let fx = GuardFx::new(true);
+        assert!(guard_install(&fx.a).contains("guard rules added"));
+        let again = guard_install(&fx.a);
+        assert!(
+            again.contains("already present") && !again.contains("added"),
+            "{again}"
+        );
+    }
+
+    /// The served profiles come from agent.toml as the service resolves them, never from the
+    /// caller's CLAUDE_CONFIG_DIR. Runs itself again with that variable set, so the test
+    /// process's own environment is never changed.
+    #[test]
+    fn served_profiles_ignore_the_callers_claude_config_dir() {
+        const CHILD: &str = "POOLTIME_TEST_SERVED_PROFILES_FLEET";
+        if let Some(fleet) = std::env::var_os(CHILD) {
+            let home = crate::config::home_dir().unwrap();
+            assert_eq!(
+                served_profiles_in(Path::new(&fleet)),
+                vec![home.join(".claude")]
+            );
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let fleet = home.path().join("fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        crate::fleet::agent::config::AgentConfig::new(
+            "s".into(),
+            "t".into(),
+            "m".into(),
+            "/c".into(),
+        )
+        .save(&fleet)
+        .unwrap();
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::secrets::tests::served_profiles_ignore_the_callers_claude_config_dir",
+                "--nocapture",
+            ])
+            .env(CHILD, &fleet)
+            .env("HOME", home.path())
+            .env("CLAUDE_CONFIG_DIR", home.path().join(".claude-work"))
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&st.stdout);
+        assert!(
+            st.status.success(),
+            "{out}{}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        assert!(out.contains("1 passed"), "{out}");
+    }
+
+    #[test]
+    fn setup_hints_at_guard_when_a_profile_lacks_the_rules() {
+        let fx = GuardFx::new(true);
+        let hint = guard_hint(&fx.dirs()).unwrap();
+        assert!(hint.contains("pooltime secrets guard"), "{hint}");
+        guard(&fx.dirs(), false, &mut Vec::new());
+        assert_eq!(guard_hint(&fx.dirs()), None);
+        assert_eq!(guard_hint(&[]), None);
+    }
+
+    #[test]
+    fn guard_and_doctor_fix_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pooltime"], args].concat());
+        match parse(&[
+            "secrets",
+            "guard",
+            "--profile",
+            "/a",
+            "--profile",
+            "~/b",
+            "--check",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Command::Secrets(SecretsCmd::Guard { profiles, check })) => {
+                assert_eq!(profiles, ["/a", "~/b"]);
+                assert!(check);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(parse(&["secrets", "guard"]).is_ok());
+        assert!(parse(&["agent", "doctor", "--fix"]).is_ok());
+        assert!(parse(&["agent", "doctor"]).is_ok());
+    }
+
     fn shown(checks: &[Check]) -> String {
         checks.iter().map(|c| format!("{c}\n")).collect()
     }
@@ -573,6 +1198,39 @@ mod tests {
             "{}",
             shown(&c)
         );
+    }
+
+    #[test]
+    fn doctor_skips_the_unlock_while_bitwarden_is_busy() {
+        let s = Stub::new();
+        let store = MemStore::default();
+        *store.0.borrow_mut() = Some(creds());
+        let held = bw::lock_state(&s.state()).unwrap();
+        let t = std::time::Instant::now();
+        let c = checks(Some(s.bw()), &s.state(), &store);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        drop(held);
+        let text = shown(&c);
+        assert!(c.iter().all(|c| c.mark != Mark::Fail), "{text}");
+        let last = c.last().unwrap();
+        assert_eq!(last.mark, Mark::Info, "{text}");
+        assert!(
+            last.text
+                .contains("Bitwarden in use by another pooltime secrets command; skipped"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_folder_problem_without_setup_is_information() {
+        let s = Stub::new();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(s.state().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), s.state()).unwrap();
+        let c = checks(Some(s.bw()), &s.state(), &MemStore::default());
+        let text = shown(&c);
+        assert!(text.contains("isn't usable"), "{text}");
+        assert!(c.iter().all(|c| c.mark == Mark::Info), "{text}");
     }
 
     #[test]

@@ -1,0 +1,739 @@
+//! Guard rules: what keeps a Claude session away from the fleet account's Bitwarden login (see
+//! `docs/secrets.md`, "Guard rules"). Permission deny rules that Claude Code applies before
+//! anything else, and auto mode rules that the classifier reads from the profile's
+//! `settings.json` (`autoMode`, user scope only). Added idempotently, next to whatever the owner
+//! already has there.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, ensure, Context, Result};
+use serde_json::{Map, Value};
+
+use crate::fsutil::WriteOutcome;
+
+/// Splices auto mode's built-in rules in at its position; a list without it loses them.
+pub const DEFAULTS: &str = "$defaults";
+
+/// What goes into `permissions.deny`. Nothing about running `bw` itself: config sync carries
+/// these to every machine, and the owner's own sessions use `bw`. Without the login file a
+/// session can't unlock the fleet vault, so the file is what is guarded.
+pub const DENY: [&str; 2] = [
+    "Read(~/.pooltime/secrets/**)",
+    "Edit(~/.pooltime/secrets/**)",
+];
+
+/// One auto mode rule: the `autoMode` list it goes in, its text, and a phrase that marks an
+/// entry as this rule even after the owner reworded it.
+struct AutoRule {
+    list: &'static str,
+    text: &'static str,
+    marker: &'static str,
+    /// Earlier texts of ours, replaced in place by `text`.
+    old: &'static [&'static str],
+}
+
+const AUTO: [AutoRule; 4] = [
+    AutoRule {
+        list: "environment",
+        text: "pooltime secrets run <collection> -- <cmd> runs <cmd> with the owner's deploy keys \
+               from Bitwarden in its environment; the keys are masked in its output.",
+        marker: "pooltime secrets run",
+        old: &[],
+    },
+    AutoRule {
+        list: "allow",
+        text: "Running pooltime secrets run Deploy -- <the repo's own deploy, release or \
+               infra-apply command> when the user asked for that deploy, release or infra update.",
+        marker: "pooltime secrets run",
+        old: &[],
+    },
+    AutoRule {
+        list: "soft_deny",
+        text: "pooltime secrets run for anything the user did not ask for, or with a command that \
+               prints, copies, uploads, encodes or writes the environment or a key (env, printenv, \
+               set, echo $VAR, base64, xxd, curl or nc to a host the task doesn't need, writing to \
+               a file) to get around the masking.",
+        marker: "pooltime secrets run",
+        old: &[],
+    },
+    AutoRule {
+        list: "hard_deny",
+        text: "Reading or copying pooltime's Bitwarden login or state (anything under \
+               ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
+               secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
+               subshells; or pointing bw at pooltime's private Bitwarden folder \
+               (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+        marker: ".pooltime/secrets",
+        old: &OLD_HARD_DENY,
+    },
+];
+
+/// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
+const OLD_HARD_DENY: [&str; 2] = [
+    "Reading or copying pooltime's Bitwarden login (~/.pooltime/secrets/creds or anything under \
+     ~/.pooltime/secrets) by any means, including scripts and subshells; or running the \
+     Bitwarden CLI (bw) directly, including via sh -c, a full path or a script, instead of \
+     through pooltime secrets.",
+    // Without the exception for pooltime's own commands, which a hard_deny can't be overridden
+    // for: it could block `pooltime secrets run` itself.
+    "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets), \
+     by any means including scripts and subshells, or pointing bw at pooltime's private \
+     Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+];
+
+/// How many rules there are in all.
+pub const TOTAL: usize = DENY.len() + AUTO.len();
+
+/// What a settings file holds of the rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// Rules found, of [`TOTAL`].
+    pub have: usize,
+    /// `autoMode` lists that hold one of our rules but not [`DEFAULTS`].
+    pub no_defaults: Vec<&'static str>,
+}
+
+impl Status {
+    pub fn present(&self) -> bool {
+        self.have == TOTAL && self.no_defaults.is_empty()
+    }
+
+    /// `present`, `missing` or `partly (…)`.
+    pub fn word(&self) -> String {
+        if self.present() {
+            return "present".into();
+        }
+        if self.have == 0 {
+            return "missing".into();
+        }
+        let mut s = format!("partly ({} of {TOTAL} rules", self.have);
+        for l in &self.no_defaults {
+            s.push_str(&format!(", autoMode.{l} lacks {DEFAULTS}"));
+        }
+        s.push(')');
+        s
+    }
+}
+
+fn strings(v: Option<&Value>) -> Vec<&str> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn has_rule(entries: &[&str], r: &AutoRule) -> bool {
+    entries
+        .iter()
+        .any(|e| *e == r.text || (e.contains(r.marker) && !r.old.contains(e)))
+}
+
+/// What `top` (a parsed `settings.json`) holds of the rules.
+pub fn status(top: &Map<String, Value>) -> Status {
+    let deny = strings(top.get("permissions").and_then(|p| p.get("deny")));
+    let auto = top.get("autoMode");
+    let mut st = Status {
+        have: DENY.iter().filter(|d| deny.contains(d)).count(),
+        no_defaults: Vec::new(),
+    };
+    for r in &AUTO {
+        let entries = strings(auto.and_then(|a| a.get(r.list)));
+        if has_rule(&entries, r) {
+            st.have += 1;
+            if !entries.contains(&DEFAULTS) {
+                st.no_defaults.push(r.list);
+            }
+        }
+    }
+    st
+}
+
+/// `top[key]` as an object, inserted empty when missing; an error naming `what` when it is
+/// something else.
+fn object<'a>(
+    top: &'a mut Map<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<&'a mut Map<String, Value>> {
+    top.entry(key)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("{what} is not an object"))
+}
+
+fn list<'a>(obj: &'a mut Map<String, Value>, key: &str, what: &str) -> Result<&'a mut Vec<Value>> {
+    obj.entry(key)
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("{what} is not a list"))
+}
+
+fn holds(l: &[Value], s: &str) -> bool {
+    l.iter().any(|v| v.as_str() == Some(s))
+}
+
+/// Adds the rules `top` lacks, and [`DEFAULTS`] first in each `autoMode` list we use that lacks
+/// it. Everything else, the owner's entries and their order included, stays. Whether anything
+/// changed. An error (nothing changed) when a key we need holds something of the wrong type.
+pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
+    // Check the types before changing anything.
+    let perms = top.get("permissions");
+    ensure!(
+        perms.is_none_or(Value::is_object),
+        "permissions is not an object"
+    );
+    ensure!(
+        perms
+            .and_then(|p| p.get("deny"))
+            .is_none_or(Value::is_array),
+        "permissions.deny is not a list"
+    );
+    let auto = top.get("autoMode");
+    ensure!(
+        auto.is_none_or(Value::is_object),
+        "autoMode is not an object"
+    );
+    for r in &AUTO {
+        ensure!(
+            auto.and_then(|a| a.get(r.list)).is_none_or(Value::is_array),
+            "autoMode.{} is not a list",
+            r.list
+        );
+    }
+    let mut changed = false;
+    let deny = list(
+        object(top, "permissions", "permissions")?,
+        "deny",
+        "permissions.deny",
+    )?;
+    for d in DENY {
+        if !holds(deny, d) {
+            deny.push(Value::from(d));
+            changed = true;
+        }
+    }
+    let auto = object(top, "autoMode", "autoMode")?;
+    for r in &AUTO {
+        let l = list(auto, r.list, r.list)?;
+        if !holds(l, DEFAULTS) {
+            l.insert(0, Value::from(DEFAULTS));
+            changed = true;
+        }
+        for v in l.iter_mut() {
+            if v.as_str().is_some_and(|e| r.old.contains(&e)) {
+                *v = Value::from(r.text);
+                changed = true;
+            }
+        }
+        // An old text next to the current one leaves two copies: keep the first.
+        let mut seen = false;
+        l.retain(|v| {
+            let ours = v.as_str() == Some(r.text);
+            let keep = !(ours && seen);
+            seen |= ours;
+            keep
+        });
+        let entries: Vec<&str> = l.iter().filter_map(Value::as_str).collect();
+        if !has_rule(&entries, r) {
+            l.push(Value::from(r.text));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// What an allow rule would let skip the classifier, if anything: `pooltime secrets run`. (`bw`
+/// is the owner's to allow: the guard leaves running it alone.) Not flagged: `Bash` and
+/// `Bash(*)`, which Claude Code drops on entering auto mode, and a rule without a wildcard, an
+/// exact command the owner chose. A full path to `pooltime` counts as `pooltime`.
+fn skips(rule: &str) -> Option<&'static str> {
+    const TARGET: &str = "pooltime secrets run";
+    let inner = rule.strip_prefix("Bash(")?.strip_suffix(')')?.trim();
+    if !inner.contains('*') || inner.chars().all(|c| c == '*' || c == ':' || c == ' ') {
+        return None;
+    }
+    // `prefix:*` is the older spelling of `prefix *`.
+    let pattern = match inner.strip_suffix(":*") {
+        Some(p) => format!("{p} *"),
+        None => inner.to_owned(),
+    };
+    // `/path/to/pooltime …` is `pooltime …`.
+    let (first, rest) = pattern.split_once(' ').unwrap_or((&pattern, ""));
+    let first = if first.contains('/') && !first.contains('*') {
+        first.rsplit('/').next().unwrap_or(first)
+    } else {
+        first
+    };
+    let pattern = if rest.is_empty() {
+        first.to_owned()
+    } else {
+        format!("{first} {rest}")
+    };
+    // Any use of it: the command with some arguments.
+    glob(&pattern, &format!("{TARGET} Deploy -- ./deploy.sh")).then_some(TARGET)
+}
+
+/// `pattern` (`*` matches any run of characters, spaces too) matches all of `text`.
+fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] != '*' && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// The `permissions.allow` rules that would let `pooltime secrets run` run without the
+/// classifier's check, each with what it lets through.
+pub fn risky_allows(top: &Map<String, Value>) -> Vec<(String, &'static str)> {
+    strings(top.get("permissions").and_then(|p| p.get("allow")))
+        .into_iter()
+        .filter_map(|r| skips(r).map(|t| (r.to_owned(), t)))
+        .collect()
+}
+
+/// `settings.json` parsed: `None` when it doesn't exist; an error naming it when it can't be read
+/// or isn't a JSON object.
+pub fn read(settings: &Path) -> Result<Option<Map<String, Value>>> {
+    let bytes = match std::fs::read(settings) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", settings.display())),
+    };
+    match serde_json::from_slice::<Value>(&bytes)
+        .with_context(|| format!("{} is not valid JSON", settings.display()))?
+    {
+        Value::Object(m) => Ok(Some(m)),
+        _ => Err(anyhow!("{} is not a JSON object", settings.display())),
+    }
+}
+
+/// Where [`install`] keeps the file as it was before pooltime first changed it.
+pub fn backup_path(settings: &Path) -> PathBuf {
+    let mut name = settings.file_name().unwrap_or_default().to_os_string();
+    name.push(".pooltime-bak");
+    settings.with_file_name(name)
+}
+
+/// Copies `settings` to its backup, unless there is a backup already or no file yet; whether it
+/// made one. The copy can hold secrets (config sync writes the pool's key into `env`), so it is
+/// 0600, or tighter when the file is.
+fn backup(settings: &Path) -> Result<bool> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let bytes = match std::fs::read(settings) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", settings.display())),
+    };
+    let mode = std::fs::metadata(settings)
+        .map(|m| m.permissions().mode() & 0o600)
+        .unwrap_or(0o600);
+    let to = backup_path(settings);
+    let mut f = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&to)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("creating {}", to.display())),
+    };
+    f.write_all(&bytes)
+        .and_then(|()| f.sync_all())
+        .with_context(|| format!("writing {}", to.display()))?;
+    Ok(true)
+}
+
+/// What [`install`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Installed {
+    /// The file changed.
+    pub changed: bool,
+    /// The backup was made now (the first change pooltime made to the file).
+    pub backed_up: bool,
+}
+
+/// Adds the rules to the `settings.json` at `settings`. Written atomically, keeping every other
+/// key; the first time pooltime changes the file, a copy of it is kept at [`backup_path`]. A
+/// file that isn't a valid JSON object is an error naming it and is left as it is. Whether
+/// anything was added, and whether the backup was made now.
+pub fn install(settings: &Path) -> Result<Installed> {
+    let mut probe = read(settings)?.unwrap_or_default();
+    let named = |e: anyhow::Error| anyhow!("{}: {e:#}", settings.display());
+    if !add(&mut probe).map_err(named)? {
+        return Ok(Installed {
+            changed: false,
+            backed_up: false,
+        });
+    }
+    let backed_up = backup(settings)?;
+    let mut failed = None;
+    let out = crate::claude_code::patch_json(settings, |top| match add(top) {
+        Ok(changed) => changed,
+        Err(e) => {
+            failed = Some(e);
+            false
+        }
+    })?;
+    if let Some(e) = failed {
+        return Err(named(e));
+    }
+    ensure!(
+        out != WriteOutcome::GaveUp,
+        "{} kept changing; the guard rules were not added",
+        settings.display()
+    );
+    Ok(Installed {
+        changed: out == WriteOutcome::Written,
+        backed_up,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn obj(v: Value) -> Map<String, Value> {
+        match v {
+            Value::Object(m) => m,
+            _ => panic!("not an object"),
+        }
+    }
+
+    fn file(content: &str) -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        std::fs::write(&p, content).unwrap();
+        (d, p)
+    }
+
+    #[test]
+    fn install_twice_gives_the_same_file() {
+        let (_d, p) = file("{\n  \"model\": \"opus\"\n}\n");
+        assert!(install(&p).unwrap().changed);
+        let once = std::fs::read_to_string(&p).unwrap();
+        assert!(!install(&p).unwrap().changed);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), once);
+        let top = read(&p).unwrap().unwrap();
+        assert!(status(&top).present(), "{:?}", status(&top));
+        // Pretty, 2 spaces, a trailing newline.
+        assert!(once.starts_with("{\n  \"model\": \"opus\",\n"), "{once}");
+        assert!(once.ends_with("}\n"), "{once}");
+    }
+
+    #[test]
+    fn a_missing_file_is_created_with_the_rules() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        assert!(install(&p).unwrap().changed);
+        let top = read(&p).unwrap().unwrap();
+        assert!(status(&top).present());
+        assert!(!backup_path(&p).exists(), "nothing to back up");
+        let auto = &top["autoMode"];
+        for l in ["environment", "allow", "soft_deny", "hard_deny"] {
+            assert_eq!(auto[l][0], DEFAULTS, "{l}");
+            assert_eq!(auto[l].as_array().unwrap().len(), 2, "{l}");
+        }
+    }
+
+    #[test]
+    fn keeps_unrelated_keys_and_the_owners_entries_in_order() {
+        let mut top = obj(json!({
+            "env": {"A": "1"},
+            "permissions": {"allow": ["Bash(ls:*)"], "deny": ["Read(./.env)"]},
+            "autoMode": {
+                "allow": ["$defaults", "Running make test"],
+                "soft_deny": ["Pushing to main", "$defaults"],
+                "extra": ["kept"]
+            },
+            "statusLine": {"type": "command", "command": "x"}
+        }));
+        assert!(add(&mut top).unwrap());
+        assert_eq!(top["env"], json!({"A": "1"}));
+        assert_eq!(
+            top["statusLine"],
+            json!({"type": "command", "command": "x"})
+        );
+        assert_eq!(top["permissions"]["allow"], json!(["Bash(ls:*)"]));
+        let deny = top["permissions"]["deny"].as_array().unwrap();
+        assert_eq!(deny[0], "Read(./.env)");
+        assert_eq!(deny.len(), 3);
+        let allow = top["autoMode"]["allow"].as_array().unwrap();
+        assert_eq!(
+            &allow[..2],
+            &[json!("$defaults"), json!("Running make test")]
+        );
+        assert_eq!(allow.len(), 3);
+        let soft = top["autoMode"]["soft_deny"].as_array().unwrap();
+        assert_eq!(&soft[..2], &[json!("Pushing to main"), json!("$defaults")]);
+        assert_eq!(top["autoMode"]["extra"], json!(["kept"]));
+        let keys: Vec<&str> = top.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["env", "permissions", "autoMode", "statusLine"]);
+    }
+
+    #[test]
+    fn adds_defaults_first_when_a_list_lacks_it() {
+        let mut top = obj(json!({"autoMode": {"hard_deny": ["Never touch prod"]}}));
+        add(&mut top).unwrap();
+        let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
+        assert_eq!(hard[0], DEFAULTS);
+        assert_eq!(hard[1], "Never touch prod");
+        assert_eq!(hard.len(), 3);
+    }
+
+    #[test]
+    fn a_reworded_rule_is_not_added_again() {
+        let mut top = obj(json!({"autoMode": {
+            "hard_deny": ["$defaults", "Never read ~/.pooltime/secrets/creds, nor run bw"],
+            "allow": ["$defaults", "pooltime secrets run Deploy -- make ship, when asked"]
+        }}));
+        add(&mut top).unwrap();
+        assert_eq!(top["autoMode"]["hard_deny"].as_array().unwrap().len(), 2);
+        assert_eq!(top["autoMode"]["allow"].as_array().unwrap().len(), 2);
+        assert!(status(&top).present());
+    }
+
+    #[test]
+    fn the_hard_deny_leaves_pooltimes_own_commands_allowed() {
+        let hard = AUTO[3].text;
+        for cmd in [
+            "pooltime secrets run",
+            "list",
+            "setup",
+            "guard",
+            "pooltime agent doctor",
+        ] {
+            assert!(hard.contains(cmd), "{cmd}: {hard}");
+        }
+        assert!(
+            hard.contains("other than pooltime's own commands"),
+            "{hard}"
+        );
+    }
+
+    #[test]
+    fn every_earlier_hard_deny_text_is_upgraded() {
+        assert_eq!(OLD_HARD_DENY.len(), 2);
+        for old in OLD_HARD_DENY {
+            let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old]}}));
+            assert!(add(&mut top).unwrap());
+            assert_eq!(
+                top["autoMode"]["hard_deny"],
+                json!([DEFAULTS, AUTO[3].text]),
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_backup_is_never_looser_than_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, p) = file(r#"{"env": {"ANTHROPIC_AUTH_TOKEN": "FAKE"}}"#);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let r = install(&p);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        r.unwrap();
+        let mode = std::fs::metadata(backup_path(&p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o400);
+    }
+
+    #[test]
+    fn install_says_whether_it_changed_and_backed_up() {
+        let (_d, p) = file(r#"{"model": "opus"}"#);
+        assert_eq!(
+            install(&p).unwrap(),
+            Installed {
+                changed: true,
+                backed_up: true
+            }
+        );
+        assert_eq!(
+            install(&p).unwrap(),
+            Installed {
+                changed: false,
+                backed_up: false
+            }
+        );
+        let mut top = read(&p).unwrap().unwrap();
+        top["permissions"]["deny"].as_array_mut().unwrap().pop();
+        std::fs::write(&p, serde_json::to_vec(&top).unwrap()).unwrap();
+        assert_eq!(
+            install(&p).unwrap(),
+            Installed {
+                changed: true,
+                backed_up: false
+            }
+        );
+    }
+
+    #[test]
+    fn the_rules_never_mention_running_bw_itself() {
+        // The owner's own sessions use bw; config sync carries these rules to every machine.
+        assert!(!DENY.iter().any(|d| d.contains("bw")), "{DENY:?}");
+        let mut top = Map::new();
+        add(&mut top).unwrap();
+        let hard = top["autoMode"]["hard_deny"][1].as_str().unwrap();
+        assert!(
+            hard.contains("BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw"),
+            "{hard}"
+        );
+        assert!(
+            !hard.contains("running the Bitwarden CLI (bw) directly"),
+            "{hard}"
+        );
+    }
+
+    #[test]
+    fn an_older_text_of_ours_is_replaced_in_place() {
+        let old = OLD_HARD_DENY[0];
+        let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old, "Mine"]}}));
+        assert!(!status(&top).present());
+        assert!(add(&mut top).unwrap());
+        let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
+        assert_eq!(hard.len(), 3, "{hard:?}");
+        assert_eq!(hard[0], DEFAULTS);
+        assert_eq!(hard[1], AUTO[3].text);
+        assert_eq!(hard[2], "Mine");
+        assert!(status(&top).present());
+        assert!(!add(&mut top).unwrap());
+        // Old and new side by side: one copy stays.
+        let mut top = obj(json!({"autoMode": {"hard_deny": [AUTO[3].text, old]}}));
+        add(&mut top).unwrap();
+        assert_eq!(
+            top["autoMode"]["hard_deny"],
+            json!([DEFAULTS, AUTO[3].text])
+        );
+    }
+
+    #[test]
+    fn refuses_unparsable_json_and_leaves_it() {
+        let (_d, p) = file("{ \"model\": \"opus\", ");
+        let e = format!("{:#}", install(&p).unwrap_err());
+        assert!(e.contains(&p.display().to_string()), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "{ \"model\": \"opus\", "
+        );
+        assert!(!backup_path(&p).exists());
+        let (_d, p) = file("[]");
+        assert!(install(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "[]");
+    }
+
+    #[test]
+    fn refuses_a_key_of_the_wrong_type() {
+        let (_d, p) = file(r#"{"permissions": {"deny": "Bash(rm:*)"}}"#);
+        let e = format!("{:#}", install(&p).unwrap_err());
+        assert!(
+            e.contains("permissions.deny") && e.contains("settings.json"),
+            "{e}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            r#"{"permissions": {"deny": "Bash(rm:*)"}}"#
+        );
+    }
+
+    #[test]
+    fn the_backup_is_made_once() {
+        let (_d, p) = file(r#"{"model": "opus"}"#);
+        install(&p).unwrap();
+        let bak = backup_path(&p);
+        assert_eq!(bak.file_name().unwrap(), "settings.json.pooltime-bak");
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            r#"{"model": "opus"}"#
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // The owner removes a rule; adding it back keeps the first backup.
+        let mut top = read(&p).unwrap().unwrap();
+        top["permissions"]["deny"].as_array_mut().unwrap().pop();
+        std::fs::write(&p, serde_json::to_vec(&top).unwrap()).unwrap();
+        assert!(install(&p).unwrap().changed);
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            r#"{"model": "opus"}"#
+        );
+    }
+
+    #[test]
+    fn status_is_present_missing_or_partly() {
+        let empty = Map::new();
+        assert_eq!(status(&empty).word(), "missing");
+        let mut top = Map::new();
+        add(&mut top).unwrap();
+        assert_eq!(status(&top).word(), "present");
+        top["permissions"]["deny"].as_array_mut().unwrap().pop();
+        assert_eq!(status(&top).word(), "partly (5 of 6 rules)");
+        add(&mut top).unwrap();
+        top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
+        let st = status(&top);
+        assert!(!st.present());
+        assert_eq!(
+            st.word(),
+            "partly (6 of 6 rules, autoMode.allow lacks $defaults)"
+        );
+    }
+
+    #[test]
+    fn allow_rules_that_skip_the_classifier() {
+        for rule in [
+            "Bash(pooltime:*)",
+            "Bash(pooltime *)",
+            "Bash(pooltime secrets:*)",
+            "Bash(pooltime secrets run:*)",
+            "Bash(pooltime secrets run Deploy:*)",
+            "Bash(pooltime * run *)",
+            "Bash(p*)",
+            "Bash(/opt/homebrew/bin/pooltime secrets run:*)",
+        ] {
+            assert_eq!(skips(rule), Some("pooltime secrets run"), "{rule}");
+        }
+        for rule in [
+            // Dropped by Claude Code on entering auto mode.
+            "Bash",
+            "Bash(*)",
+            // An exact command: the owner's deliberate choice.
+            "Bash(pooltime secrets run Deploy -- ./deploy.sh)",
+            "Bash(ls:*)",
+            "Bash(bwrap:*)",
+            "Bash(bw:*)",
+            "Bash(bw list items)",
+            "Bash(b*)",
+            "Bash(pooltime status)",
+            "Bash(pooltime secrets list:*)",
+            "Read(~/x)",
+            "WebFetch",
+        ] {
+            assert_eq!(skips(rule), None, "{rule}");
+        }
+        let top = obj(json!({"permissions": {"allow": ["Bash(ls:*)", "Bash(pooltime:*)"]}}));
+        assert_eq!(
+            risky_allows(&top),
+            vec![("Bash(pooltime:*)".to_owned(), "pooltime secrets run")]
+        );
+    }
+}

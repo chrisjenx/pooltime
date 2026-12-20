@@ -249,7 +249,7 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
     }
     // Blocking `bw` and Keychain calls, then the command in the foreground: no runtime.
     if let Command::Secrets(cmd) = command {
-        return secrets::run(cmd);
+        return secrets::run(&paths, cmd);
     }
     if let Command::Serve(ServeFlags {
         reexec_probe: true, ..

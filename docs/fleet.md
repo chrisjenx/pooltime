@@ -3340,7 +3340,8 @@ brought to the front.
 A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
 read-only "fleet" account can see, even with the laptop off:
 `pooltime secrets run Deploy -- ./deploy.sh`. Set it up once per machine with
-`pooltime secrets setup`. See [Deploy keys](secrets.md).
+`pooltime secrets setup`, and keep Claude sessions away from its login with
+`pooltime secrets guard` (or `pooltime agent doctor --fix`). See [Deploy keys](secrets.md).
 
 ### Peers: trust and limits
 
