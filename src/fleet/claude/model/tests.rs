@@ -241,6 +241,15 @@ esac
             .collect()
     }
 
+    /// [`Fake::calls`] once there are `n` (a restart may carry on after the change answers).
+    async fn calls_after(&self, n: usize) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.calls().len() < n && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.calls()
+    }
+
     fn state(&self) -> Value {
         let p = self
             .dir
@@ -293,7 +302,10 @@ async fn an_idle_running_session_is_stopped_patched_and_restarted() {
         .await;
     assert_eq!(got.unwrap(), model_change::APPLIED);
     assert_eq!(f.flags(), ["--name=n", "--effort", "max"]);
-    assert_eq!(f.calls(), ["stop b1b2c3d4", "respawn b1b2c3d4"]);
+    assert_eq!(
+        f.calls_after(2).await,
+        ["stop b1b2c3d4", "respawn b1b2c3d4"]
+    );
 }
 
 #[tokio::test]
@@ -331,7 +343,10 @@ async fn a_change_mid_turn_waits_for_the_turn_to_end() {
     }
     assert_eq!(pending_of(&f.sid), None);
     assert_eq!(f.flags(), ["--name=n", "--model", "opus"]);
-    assert_eq!(f.calls(), ["stop c1b2c3d4", "respawn c1b2c3d4"]);
+    assert_eq!(
+        f.calls_after(2).await,
+        ["stop c1b2c3d4", "respawn c1b2c3d4"]
+    );
 }
 
 #[tokio::test]
