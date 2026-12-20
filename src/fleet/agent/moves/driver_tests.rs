@@ -683,6 +683,39 @@ async fn source_winds_down_then_stops_and_uploads() {
     lock::clear_moving(&w.sid);
 }
 
+/// The answered session's row: blocked, its process `status` as given.
+fn answers_blocked(w: &World, status: &str) {
+    let row = serde_json::json!([{"id": w.job, "sessionId": w.sid, "name": "feat work",
+        "cwd": w.folder, "kind": "background", "state": "blocked", "pid": 4242,
+        "status": status}]);
+    std::fs::write(w.src.fake.join("agents-idle.json"), row.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_handover_labelled_blocked_but_idle_counts_as_wound_down() {
+    // Claude Code labels a session blocked when its handover reads as waiting on the user
+    // ("wait for instructions there"); its process sits idle, not at a prompt.
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    answers_blocked(&w, "idle");
+    w.will_answer("Handover: wait for instructions there");
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_session_at_a_prompt_after_its_handover_is_not_wound_down() {
+    let w = World::new(true, true, Duration::from_millis(400)).await;
+    answers_blocked(&w, "waiting");
+    w.will_answer("Handover: one question first");
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(rec.error.unwrap().contains("did not wind down"));
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));
+}
+
 #[tokio::test]
 async fn wind_down_timeout_fails_and_unlocks() {
     let w = World::new(true, true, Duration::from_millis(400)).await;

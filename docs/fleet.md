@@ -1169,7 +1169,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    loops (`CronCreate`, `/loop`) alone since they move with it, and answer with a short handover:
    what was running and what it needs to start again. The move waits for that answer (a reply
    after the message, not before it) and for the session to be idle, up to 10 minutes (schedules
-   waiting to fire don't count as busy). On a timeout the move fails and the session is left
+   waiting to fire don't count as busy; nor does Claude Code calling it blocked when its handover
+   reads as waiting on you, as long as it sits idle, not at a question or permission prompt). On a
+   timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
 3. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
