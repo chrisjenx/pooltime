@@ -63,6 +63,11 @@ pub fn build(
         peers: Vec::new(),
         peers_rev: None,
         ssh_host_key,
+        ssh_allow_from: if cfg.shell.enabled {
+            cfg.shell.allow_from.clone()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -221,6 +226,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         peers,
         peers_rev,
         ssh_host_key,
+        ssh_allow_from,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -243,6 +249,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *peers == b.peers
         && *peers_rev == b.peers_rev
         && *ssh_host_key == b.ssh_host_key
+        && *ssh_allow_from == b.ssh_allow_from
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 

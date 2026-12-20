@@ -373,6 +373,76 @@ async fn ssh_scp_and_rsync_through_the_fleet_server() {
     .await;
 }
 
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The pid a remote command wrote into `file` (in the mini's home), once it has.
+async fn pid_in(file: &Path) -> i32 {
+    let read = || {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|t| t.trim().parse::<i32>().ok())
+    };
+    crate::support::eventually("the remote command started", || async { read().is_some() }).await;
+    read().unwrap()
+}
+
+async fn ends(what: &str, pid: i32) {
+    crate::support::eventually(what, || async { !alive(pid) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_client_or_a_revoked_token_ends_the_remote_command() {
+    if !have("ssh") {
+        eprintln!("no OpenSSH client here: skipping");
+        return;
+    }
+    let r = rig().await;
+    let out = run({
+        let mut c = r.pooltime();
+        c.args(["ssh", "config"]);
+        c
+    })
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    // A command that never reads its stdin, fed without end; then ssh is killed. The agent
+    // still sees the connection go, and hangs the command up.
+    let pidfile = r.mini_home.path().join("pid1");
+    let mut ssh = r.ssh();
+    ssh.args(["mini", "echo $$ > pid1; exec sleep 1000"])
+        .stdin(std::fs::File::open("/dev/zero").unwrap())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = procs::spawn(&mut ssh);
+    let pid = pid_in(&pidfile).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(alive(pid));
+    child.kill().unwrap();
+    let _ = child.wait();
+    ends("the remote command ends with its client", pid).await;
+
+    // Revoking the asking machine's token closes its open shell, on both sides.
+    let pidfile = r.mini_home.path().join("pid2");
+    let mut ssh = r.ssh();
+    ssh.args(["mini", "echo $$ > pid2; exec sleep 1000"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = procs::spawn(&mut ssh);
+    let pid = pid_in(&pidfile).await;
+    assert!(alive(pid));
+    r.f.auth.auth.revoke("laptop").unwrap();
+    assert_eq!(r.f.auth.close_revoked_pairings(), 1);
+    ends("the remote command ends once its asker is revoked", pid).await;
+    let exited = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(exited.code(), Some(0), "ssh saw its connection close");
+}
+
 async fn ask(f: &Fleet, token: &str, machine: &str) -> (u16, String) {
     let r = f
         .req(
@@ -398,15 +468,26 @@ async fn who_may_ask_and_for_what() {
     let old = f.join(Role::Machine, "old").await;
     let phone = f.join(Role::View, "phone").await;
     let admin = f.join(Role::Admin, "owner").await;
+    let evil = f.join(Role::Machine, "evil").await;
+    let locked = f.join(Role::Machine, "locked").await;
+    let key = pooltime::fleet::ssh::hostkey::public_from_bytes([1; 32]);
     let with_ssh = |name: &str| {
         let mut m = machine(name, &[], 0);
         m.capabilities.push("ssh".into());
-        m.ssh_host_key = Some("ssh-ed25519 AAAAC3NzaFakeKey".into());
+        m.ssh_host_key = Some(key.clone());
         m
     };
     f.report(&laptop, &with_ssh("laptop")).await;
     f.report(&mini, &with_ssh("mini")).await;
     f.report(&old, &machine("old", &[], 0)).await;
+    // A host key with more in it (a second known_hosts line, a marker) is no key at all.
+    let mut injected = with_ssh("evil");
+    injected.ssh_host_key = Some(format!("{key}\n@cert-authority * {key}"));
+    f.report(&evil, &injected).await;
+    // A machine that takes shells only from mini and the admin's view.
+    let mut only = with_ssh("locked");
+    only.ssh_allow_from = vec!["mini".into(), "view:owner".into()];
+    f.report(&locked, &only).await;
 
     // A machine asks for another: granted.
     assert_eq!(ask(&f, &laptop, "mini").await.0, 200);
@@ -422,6 +503,14 @@ async fn who_may_ask_and_for_what() {
     let (status, error) = ask(&f, &laptop, "old").await;
     assert_eq!(status, 409);
     assert!(error.contains("does not take shells"), "{error}");
+    let (status, error) = ask(&f, &laptop, "evil").await;
+    assert_eq!(status, 409, "{error}");
+    // `[shell] allow_from`: refused early by the server (the agent checks it too).
+    let (status, error) = ask(&f, &laptop, "locked").await;
+    assert_eq!(status, 403, "{error}");
+    assert!(error.contains("allow_from"), "{error}");
+    assert_eq!(ask(&f, &mini, "locked").await.0, 200);
+    assert_eq!(ask(&f, &admin, "locked").await.0, 200);
     // Nor from a machine that doesn't list ssh itself.
     let (status, error) = ask(&f, &old, "mini").await;
     assert_eq!(status, 409);
@@ -461,7 +550,14 @@ async fn who_may_ask_and_for_what() {
         .iter()
         .map(|h| h["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["mini"]);
+    assert_eq!(names, ["locked", "mini"]);
+    let keys: Vec<&str> = v["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["host_key"].as_str().unwrap())
+        .collect();
+    assert!(keys.iter().all(|k| *k == key), "{keys:?}");
     assert_eq!(
         f.req("GET", "/fleet/v1/ssh/hosts", Some(&phone), None)
             .await

@@ -195,6 +195,8 @@ pub enum TunnelRefusal {
     NoShell(String),
     /// The machine asking for a shell doesn't list `ssh` itself.
     AskerNoShell(String),
+    /// The machine's `[shell] allow_from` doesn't name the asker.
+    ShellNotAllowed(String, String),
 }
 
 impl std::fmt::Display for TunnelRefusal {
@@ -220,6 +222,11 @@ impl std::fmt::Display for TunnelRefusal {
                 f,
                 "this machine ({m}) does not list ssh (its agent is older or not running, or \
                  [shell] enabled = false here)"
+            ),
+            TunnelRefusal::ShellNotAllowed(m, from) => write!(
+                f,
+                "machine {m} takes shells only from the machines in its [shell] allow_from, \
+                 and {from} is not one"
             ),
         }
     }
@@ -431,6 +438,11 @@ impl Registry {
     /// Record a report; the machine's name is the authenticated one, not the body's.
     pub fn report(&mut self, name: &str, mut report: MachineReport, now: Instant) {
         report.machine = name.to_string();
+        // A host key goes into clients' known_hosts: exactly one Ed25519 key, or none.
+        report.ssh_host_key = report
+            .ssh_host_key
+            .as_deref()
+            .and_then(crate::fleet::ssh::hostkey::valid_public);
         self.version = self.version.wrapping_add(1);
         // `FleetSession` sets `machine` beside the flattened info; a duplicate key breaks views.
         for s in &mut report.sessions {
@@ -851,12 +863,13 @@ impl Registry {
     }
 
     /// Whether a shell may be opened on `machine` (online, its agent lists `ssh` and reports a
-    /// host key), asked by machine `asker` (which must list `ssh` too) or by the admin's view
-    /// (`None`).
+    /// host key, its `allow_from` names `from`), asked by machine `asker` (which must list `ssh`
+    /// too) or by the admin's view (`None`). `from` is the asker's label (`machine NAME`).
     pub fn ssh_allowed(
         &self,
         machine: &str,
         asker: Option<&str>,
+        from: &str,
         now: Instant,
     ) -> Result<(), TunnelRefusal> {
         let e = self
@@ -872,6 +885,9 @@ impl Registry {
         };
         if !takes(e) {
             return Err(TunnelRefusal::NoShell(machine.into()));
+        }
+        if !crate::fleet::ssh::allows(&e.report.ssh_allow_from, from) {
+            return Err(TunnelRefusal::ShellNotAllowed(machine.into(), from.into()));
         }
         if let Some(a) = asker {
             if !self.machines.get(a).is_some_and(takes) {
@@ -894,7 +910,11 @@ impl Registry {
             .filter_map(|(name, e)| {
                 Some(crate::fleet::proto::SshHost {
                     name: name.clone(),
-                    host_key: e.report.ssh_host_key.clone()?,
+                    host_key: e
+                        .report
+                        .ssh_host_key
+                        .as_deref()
+                        .and_then(crate::fleet::ssh::hostkey::valid_public)?,
                     online: self.online(e, now),
                 })
             })

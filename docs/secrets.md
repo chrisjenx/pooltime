@@ -201,14 +201,18 @@ against them:
 
 **SSH rules.** The same lists also get four rules for shells on other fleet machines
 ([SSH to any fleet machine](fleet.md#ssh-to-any-fleet-machine)), so a command run there over
-`ssh` is judged like one run here. The `hard_deny` one treats reading, printing or copying
+`ssh` is judged like one run here. The `environment` one names the fleet machines (every one,
+written in by `pooltime ssh setup` and kept up to date there) and any `*.pooltime` host, and calls
+a command whose content can't be seen here (`bash -s < file`, a heredoc, `"$(cat file)"`)
+unknown; the `soft_deny` one holds those back, with writes to `authorized_keys`, shell startup
+files, cron, launchd and systemd there. The `hard_deny` one treats reading, printing or copying
 secrets on or from another machine (over `ssh`, `scp`, `sftp` or `rsync`), or copying this
 machine's to one, as exfiltration: anything under `~/.pooltime` (`agent.toml` and `view.toml`
 included), `~/.ssh`, keychains, `.env` files, cloud and tool credentials, and Claude Code
-profiles' credentials. A deny rule can't reach a remote file, so this rule is what covers
-`ssh mini-1 cat ~/.pooltime/secrets/creds`. `pooltime ssh setup` adds all the guard rules too.
-Secrets reach other machines only through `pooltime secrets` and the Deploy collection, never
-over SSH.
+profiles' credentials; so is starting Claude Code there without its permission checks. A deny
+rule can't reach a remote file, so this rule is what covers `ssh mini-1 cat
+~/.pooltime/secrets/creds`. `pooltime ssh setup` adds all the guard rules too. Secrets reach other
+machines only through `pooltime secrets` and the Deploy collection, never over SSH.
 
 How they are added:
 

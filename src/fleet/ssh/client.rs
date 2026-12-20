@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -10,6 +11,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
@@ -158,9 +160,18 @@ pub struct PipeStats {
     pub reason: Option<String>,
 }
 
+/// Bytes from the websocket that may wait for a slow local side. More than an SSH channel's
+/// window (2 MiB), so with SSH on top the websocket is always read: its close is seen even when
+/// the local side has stopped reading.
+pub const DOWN_QUEUE: usize = 8 << 20;
+/// How long what is queued still goes to the local side once the websocket has closed.
+const DOWN_DRAIN: Duration = Duration::from_secs(5);
+
 /// Pipe `local` and `ws` both ways until either ends: the local side's EOF sends a close; a
-/// close frame or the websocket going silent for `silent` shuts the local side down. Each
-/// write is awaited (no timeout: a slow reader slows the other side), so memory stays bounded.
+/// close frame or the websocket going silent for `silent` shuts the local side down. Writes
+/// to the websocket are awaited (a slow server slows the local side); what comes from it waits
+/// in a queue of at most [`DOWN_QUEUE`] bytes for a slow local side, so memory stays bounded and
+/// a close is still seen.
 pub async fn pipe_ws<T, S>(local: T, ws: WebSocketStream<S>, silent: Duration) -> PipeStats
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -191,24 +202,52 @@ where
         std::future::pending::<Option<String>>().await
     };
     let down = async {
-        let mut reason = None;
-        while let Ok(Some(Ok(msg))) = tokio::time::timeout(silent, ws_rx.next()).await {
-            let data = match msg {
-                Message::Binary(b) => b,
-                Message::Text(t) => Bytes::copy_from_slice(t.as_bytes()),
-                Message::Close(frame) => {
-                    reason = frame
-                        .map(|f| f.reason.as_str().to_owned())
-                        .filter(|r| !r.is_empty());
+        let budget = Arc::new(Semaphore::new(DOWN_QUEUE));
+        let (queue, mut queued) =
+            tokio::sync::mpsc::unbounded_channel::<(Bytes, OwnedSemaphorePermit)>();
+        let reader = async move {
+            let mut reason = None;
+            while let Ok(Some(Ok(msg))) = tokio::time::timeout(silent, ws_rx.next()).await {
+                let data = match msg {
+                    Message::Binary(b) => b,
+                    Message::Text(t) => Bytes::copy_from_slice(t.as_bytes()),
+                    Message::Close(frame) => {
+                        reason = frame
+                            .map(|f| f.reason.as_str().to_owned())
+                            .filter(|r| !r.is_empty());
+                        break;
+                    }
+                    _ => continue,
+                };
+                let n = data.len().clamp(1, DOWN_QUEUE) as u32;
+                let Ok(permit) = budget.clone().acquire_many_owned(n).await else {
+                    break;
+                };
+                if queue.send((data, permit)).is_err() {
                     break;
                 }
-                _ => continue,
-            };
-            if tx.write_all(&data).await.is_err() || tx.flush().await.is_err() {
-                break;
             }
-            n_down.fetch_add(data.len() as u64, Ordering::Relaxed);
-        }
+            reason
+        };
+        let reason = {
+            let writer = async {
+                while let Some((data, _permit)) = queued.recv().await {
+                    if tx.write_all(&data).await.is_err() || tx.flush().await.is_err() {
+                        return;
+                    }
+                    n_down.fetch_add(data.len() as u64, Ordering::Relaxed);
+                }
+            };
+            tokio::pin!(writer);
+            tokio::select! {
+                reason = reader => {
+                    // The websocket ended: what is queued still goes out, for a little while.
+                    let _ = tokio::time::timeout(DOWN_DRAIN, &mut writer).await;
+                    reason
+                }
+                () = &mut writer => None,
+            }
+        };
         let _ = tx.shutdown().await;
         reason
     };

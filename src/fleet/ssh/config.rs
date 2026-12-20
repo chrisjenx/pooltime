@@ -203,17 +203,33 @@ pub fn render(hosts: &[SshHost], o: &RenderOpts<'_>) -> Rendered {
         "# Written by pooltime (pooltime ssh config): shells on fleet machines through the fleet\n\
          # server. Rewritten on every pooltime ssh run, so changes here are lost.\n",
     );
-    let mut sorted: Vec<&SshHost> = hosts
+    // Only plain names and exactly one Ed25519 key each: a key line goes into known_hosts as
+    // it is, so a server (or an agent) can't slip in a second line or a marker there.
+    let mut sorted: Vec<(&SshHost, String)> = hosts
         .iter()
-        .filter(|h| o.me != Some(h.name.as_str()))
-        .filter(|h| crate::fleet::server::auth::valid_name(&h.name) && !h.host_key.is_empty())
+        .filter(|h| crate::fleet::server::auth::valid_name(&h.name) && !super::alias_like(&h.name))
+        .filter_map(|h| crate::fleet::ssh::hostkey::valid_public(&h.host_key).map(|k| (h, k)))
         .collect();
-    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    sorted.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    // Every fleet machine, this one too: the same list on every machine, for the classifier
+    // rules ([`fleet_machines`]).
+    let mut all: Vec<&str> = sorted.iter().map(|(h, _)| h.name.as_str()).collect();
+    if let Some(me) = o.me.filter(|m| crate::fleet::server::auth::valid_name(m)) {
+        all.push(me);
+    }
+    all.sort_unstable();
+    all.dedup();
+    r.config
+        .push_str(&format!("{MACHINES_LINE}{}\n", all.join(" ")));
+    let sorted: Vec<(&SshHost, String)> = sorted
+        .into_iter()
+        .filter(|(h, _)| o.me != Some(h.name.as_str()))
+        .collect();
     let env = o
         .pooltime_home
         .map(|h| format!("env POOLTIME_HOME={} ", sh_quote(&h.to_string_lossy())))
         .unwrap_or_default();
-    for h in sorted {
+    for (h, key) in sorted {
         let a = alias(&h.name);
         let mut names = Vec::new();
         if o.taken.contains(&h.name.to_ascii_lowercase()) {
@@ -247,13 +263,30 @@ pub fn render(hosts: &[SshHost], o: &RenderOpts<'_>) -> Rendered {
             name = h.name,
             kh = config_path(o.known_hosts),
         ));
-        r.known_hosts
-            .push_str(&format!("{a} {}\n", h.host_key.trim()));
+        r.known_hosts.push_str(&format!("{a} {key}\n"));
         r.machines.push((h.name.clone(), names));
     }
     // So nothing after the `Include` line in ~/.ssh/config reads as part of our last block.
     r.config.push_str("\nMatch all\n");
     r
+}
+
+/// The header line of the generated config that lists every fleet machine taking shells.
+const MACHINES_LINE: &str = "# pooltime fleet machines: ";
+
+/// The fleet machines a generated config lists (this one included), sorted; none when `text`
+/// isn't one.
+pub fn fleet_machines(text: &str) -> Vec<String> {
+    text.lines()
+        .take(10)
+        .find_map(|l| l.strip_prefix(MACHINES_LINE))
+        .map(|rest| {
+            rest.split_whitespace()
+                .filter(|n| crate::fleet::server::auth::valid_name(n))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Write `rendered` into `files` (0600, the folder 0700, atomically).
@@ -310,57 +343,70 @@ pub enum Included {
 }
 
 /// Put an `Include` line for `config` at the top of `<ssh_dir>/config`, once. The rest of the
-/// file stays as it is; the first time, a copy of it is kept (`config.pooltime-bak`).
+/// file stays as it is; the file as it was before the change is kept as `config.pooltime-bak`
+/// (refreshed each time this changes it). The write is guarded: if something else changes the
+/// file meanwhile, it is read again.
 pub fn add_include(ssh_dir: &Path, home: &Path, config: &Path) -> anyhow::Result<Included> {
+    use crate::fsutil::{guarded_patch, Patch, WriteOutcome};
     use std::os::unix::fs::PermissionsExt;
     let main = ssh_dir.join("config");
-    let (text, mode) = match std::fs::read_to_string(&main) {
-        Ok(t) => {
-            let mode = std::fs::metadata(&main)
-                .map(|m| m.permissions().mode() & 0o777)
-                .unwrap_or(0o600);
-            (Some(t), mode)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, 0o600),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", main.display())),
-    };
-    if text
-        .as_deref()
-        .is_some_and(|t| has_include(t, config, ssh_dir, home))
-    {
-        return Ok(Included::Already);
-    }
     if !ssh_dir.exists() {
         crate::fsutil::create_private_dir(ssh_dir)
             .with_context(|| format!("creating {}", ssh_dir.display()))?;
     }
+    let b = ssh_dir.join("config.pooltime-bak");
     let mut backup = None;
-    if let Some(t) = &text {
-        let b = ssh_dir.join("config.pooltime-bak");
-        if !b.exists() {
+    let line = include_line(config, home);
+    let out = guarded_patch(&main, 0o600, 3, |current| {
+        let text = current.map(|c| String::from_utf8_lossy(c).into_owned());
+        if text
+            .as_deref()
+            .is_some_and(|t| has_include(t, config, ssh_dir, home))
+        {
+            return Ok(Patch::Unchanged);
+        }
+        backup = None;
+        if let Some(t) = &text {
+            let mode = std::fs::metadata(&main)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o600);
             crate::fsutil::atomic_write(&b, t.as_bytes(), mode)
                 .with_context(|| format!("writing {}", b.display()))?;
+            backup = Some(b.clone());
         }
-        backup = Some(b);
+        let mut out = format!(
+            "# Added by pooltime ssh setup: fleet machines through the fleet server.\n{line}\n\n"
+        );
+        out.push_str(text.as_deref().unwrap_or(""));
+        Ok(Patch::Write(out.into_bytes()))
+    })
+    .with_context(|| format!("writing {}", main.display()))?;
+    match out {
+        WriteOutcome::Unchanged => Ok(Included::Already),
+        WriteOutcome::Written => Ok(Included::Added { backup }),
+        WriteOutcome::GaveUp => anyhow::bail!(
+            "{} kept changing; the Include line was not added",
+            main.display()
+        ),
     }
-    let mut out = format!(
-        "# Added by pooltime ssh setup: fleet machines through the fleet server.\n{}\n\n",
-        include_line(config, home)
-    );
-    out.push_str(text.as_deref().unwrap_or(""));
-    crate::fsutil::atomic_write(&main, out.as_bytes(), mode)
-        .with_context(|| format!("writing {}", main.display()))?;
-    Ok(Included::Added { backup })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn key(name: &str) -> String {
+        let mut k = [0u8; 32];
+        for (i, b) in name.bytes().enumerate().take(32) {
+            k[i] = b;
+        }
+        crate::fleet::ssh::hostkey::public_from_bytes(k)
+    }
+
     fn host(name: &str) -> SshHost {
         SshHost {
             name: name.into(),
-            host_key: format!("ssh-ed25519 AAAAkey{name}"),
+            host_key: key(name),
             online: true,
         }
     }
@@ -411,12 +457,18 @@ mod tests {
             .contains("ProxyCommand '/opt/pooltime bin/pooltime' ssh --proxy mini-2\n"));
         assert!(r.config.contains("HostKeyAlias mini-2.pooltime\n"));
         assert!(r.config.contains("StrictHostKeyChecking yes\n"));
-        assert!(!r.config.contains("laptop"));
+        assert!(!r.config.contains("Host laptop"));
         assert!(r.config.ends_with("\nMatch all\n"));
         assert_eq!(
             r.known_hosts,
-            "mini-1.pooltime ssh-ed25519 AAAAkeymini-1\nmini-2.pooltime ssh-ed25519 AAAAkeymini-2\n"
+            format!(
+                "mini-1.pooltime {}\nmini-2.pooltime {}\n",
+                key("mini-1"),
+                key("mini-2")
+            )
         );
+        // Every machine, this one too, for the classifier rules.
+        assert_eq!(fleet_machines(&r.config), ["laptop", "mini-1", "mini-2"]);
     }
 
     #[test]
@@ -451,8 +503,23 @@ mod tests {
         let kh = PathBuf::from("/k");
         let mut nokey = host("a");
         nokey.host_key.clear();
+        // A key with a second line, or a marker, would put more into known_hosts.
+        let mut injected = host("inj");
+        injected.host_key = format!("{}\n* ssh-ed25519 AAAAevil", key("inj"));
+        let mut revoked = host("rev");
+        revoked.host_key = format!("@revoked * {}", key("rev"));
+        let mut ca = host("ca");
+        ca.host_key = format!("@cert-authority * {}", key("ca"));
         let r = render(
-            &[nokey, host("b c"), host("ok")],
+            &[
+                nokey,
+                host("b c"),
+                host("x.pooltime"),
+                injected,
+                revoked,
+                ca,
+                host("ok"),
+            ],
             &RenderOpts {
                 exe: Path::new("/p"),
                 pooltime_home: None,
@@ -463,6 +530,9 @@ mod tests {
         );
         assert_eq!(r.machines.len(), 1);
         assert_eq!(r.machines[0].0, "ok");
+        assert_eq!(r.known_hosts, format!("ok.pooltime {}\n", key("ok")));
+        assert_eq!(r.known_hosts.lines().count(), 1);
+        assert!(!r.known_hosts.contains('@'));
     }
 
     #[test]
@@ -522,6 +592,17 @@ mod tests {
         // Spelled another way by hand, it is still there.
         std::fs::write(&main, format!("include {}\n", ours.display())).unwrap();
         assert_eq!(add_include(&ssh, home, &ours).unwrap(), Included::Already);
+        // Taken out by hand and added again: the backup is the file as it was just before.
+        let edited = "Host mini-3\n";
+        std::fs::write(&main, edited).unwrap();
+        assert!(matches!(
+            add_include(&ssh, home, &ours).unwrap(),
+            Included::Added { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(ssh.join("config.pooltime-bak")).unwrap(),
+            edited
+        );
     }
 
     #[test]

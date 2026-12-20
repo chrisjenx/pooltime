@@ -409,6 +409,10 @@ pub struct ShellConfig {
     /// The shell to run instead of the user's login shell (its absolute path).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_shell: Option<String>,
+    /// Who may open a shell here: machine names, and `view:NAME` for the admin's view NAME.
+    /// Empty: every fleet machine and the admin's view. Checked here, not only by the server.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_from: Vec<String>,
 }
 
 impl Default for ShellConfig {
@@ -418,6 +422,7 @@ impl Default for ShellConfig {
             max_sessions: 8,
             idle_minutes: 60,
             login_shell: None,
+            allow_from: Vec::new(),
         }
     }
 }

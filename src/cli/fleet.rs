@@ -244,11 +244,12 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
                 Outcome::Done => {
                     if !plan.dry_run {
                         println!("\n{} is onboarded.", plan.name);
-                        // ssh to it (and the rest of the fleet) from here, as the setup did there.
-                        println!("\nssh from here:");
-                        if let Err(e) = super::ssh::setup(paths, false).await {
-                            println!("  ! {e:#}: pooltime ssh setup sets it up later");
-                        }
+                        // This machine's ~/.ssh/config and profiles are left alone: only an
+                        // explicit `pooltime ssh setup` here changes them.
+                        println!(
+                            "To ssh to it from here: pooltime ssh setup (adds an Include line to \
+                             ~/.ssh/config and the classifier rules to the profiles served here)"
+                        );
                     }
                     0
                 }

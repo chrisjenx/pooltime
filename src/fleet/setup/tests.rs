@@ -1246,7 +1246,8 @@ fn ssh_is_set_up_when_this_pooltime_has_it() {
     assert_eq!(status, 0, "{out}");
     assert!(sb.log().contains("pooltime ssh setup\n"), "{}", sb.log());
     assert!(
-        out.contains("ssh to the other fleet machines through the fleet server"),
+        out.contains("to the other fleet machines through the fleet server")
+            && out.contains("on this machine only"),
         "{out}"
     );
     sb.flag("ssh-fails");

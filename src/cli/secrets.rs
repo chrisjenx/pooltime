@@ -139,7 +139,13 @@ fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
                     .map(|p| crate::fleet::agent::config::expand_home(p))
                     .collect()
             };
-            Ok(guard(&dirs, check, &mut std::io::stdout().lock()))
+            let machines = crate::cli::ssh::known_machines(paths);
+            Ok(guard(
+                &dirs,
+                check,
+                &machines,
+                &mut std::io::stdout().lock(),
+            ))
         }
         SecretsCmd::List { collection } => {
             let source = source(&store, &make)?;
@@ -451,12 +457,12 @@ fn guard_hint(dirs: &[PathBuf]) -> Option<String> {
 /// profile lacks them after, or its settings can't be read or written; with `check`, also when an
 /// allow rule lets `pooltime secrets run` skip the classifier (without, that is reported only:
 /// the rules can't fix it).
-fn guard(dirs: &[PathBuf], check: bool, out: &mut dyn Write) -> i32 {
+fn guard(dirs: &[PathBuf], check: bool, machines: &[String], out: &mut dyn Write) -> i32 {
     let mut code = 0;
     for dir in dirs {
         let settings = settings_of(dir);
         if !check {
-            match guard::install(&settings) {
+            match guard::install_with(&settings, machines) {
                 Ok(done) => {
                     let _ = writeln!(out, "{}", installed_line(&settings, done));
                 }
@@ -591,10 +597,39 @@ pub fn guard_command(dir: &Path) -> String {
     format!("pooltime secrets guard --profile {}", dir.display())
 }
 
-/// Adds the guard rules to the profile at `dir`: the line saying what happened.
-pub fn guard_install(dir: &Path) -> String {
+/// `pooltime agent doctor`'s shell lines: with shells on (`[shell] enabled`), a warning for
+/// each served profile in `dirs` that lacks the SSH classifier rules, with the command that adds
+/// them. Doctor never adds them itself. Reads files only.
+pub fn shell_guard_checks(
+    cfg: &crate::fleet::agent::config::AgentConfig,
+    dirs: &[PathBuf],
+) -> Vec<Check> {
+    if !cfg.shell.enabled {
+        return Vec::new();
+    }
+    dirs.iter()
+        .filter_map(|dir| {
+            let settings = settings_of(dir);
+            let top = guard::read(&settings).ok()?.unwrap_or_default();
+            (!guard::ssh_present(&top)).then(|| Check {
+                mark: Mark::Warn,
+                text: format!(
+                    "shells: [shell] is on (any fleet machine can open a shell here, and sessions \
+                     here can open shells elsewhere), but {} lacks the SSH classifier rules: run \
+                     pooltime ssh setup (or pooltime secrets guard --profile {})",
+                    settings.display(),
+                    dir.display()
+                ),
+            })
+        })
+        .collect()
+}
+
+/// Adds the guard rules to the profile at `dir`, the SSH rules naming `machines`: the line
+/// saying what happened.
+pub fn guard_install(dir: &Path, machines: &[String]) -> String {
     let settings = settings_of(dir);
-    match guard::install(&settings) {
+    match guard::install_with(&settings, machines) {
         Ok(done) => format!("✓ {}", installed_line(&settings, done)),
         Err(e) => format!("✗ guard rules not added: {e:#}"),
     }
@@ -1035,7 +1070,7 @@ mod tests {
     fn guard_installs_and_check_exits_non_zero_when_missing() {
         let fx = GuardFx::new(false);
         let mut out = Vec::new();
-        assert_eq!(guard(&fx.dirs(), true, &mut out), 1);
+        assert_eq!(guard(&fx.dirs(), true, &[], &mut out), 1);
         assert!(text(&out).contains("missing"), "{}", text(&out));
         assert!(
             !fx.a.join("settings.json").exists(),
@@ -1043,18 +1078,18 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        assert_eq!(guard(&fx.dirs(), false, &mut out), 0);
+        assert_eq!(guard(&fx.dirs(), false, &[], &mut out), 0);
         assert!(text(&out).contains("guard rules added"), "{}", text(&out));
         let mut out = Vec::new();
-        assert_eq!(guard(&fx.dirs(), false, &mut out), 0);
+        assert_eq!(guard(&fx.dirs(), false, &[], &mut out), 0);
         assert!(text(&out).contains("already present"), "{}", text(&out));
         assert!(!text(&out).contains("added"), "{}", text(&out));
-        assert_eq!(guard(&fx.dirs(), true, &mut Vec::new()), 0);
+        assert_eq!(guard(&fx.dirs(), true, &[], &mut Vec::new()), 0);
 
         std::fs::write(fx.b.join("settings.json"), "{ nope").unwrap();
-        assert_eq!(guard(&fx.dirs(), true, &mut Vec::new()), 1);
+        assert_eq!(guard(&fx.dirs(), true, &[], &mut Vec::new()), 1);
         let mut out = Vec::new();
-        assert_eq!(guard(&fx.dirs(), false, &mut out), 1);
+        assert_eq!(guard(&fx.dirs(), false, &[], &mut out), 1);
         assert_eq!(
             std::fs::read_to_string(fx.b.join("settings.json")).unwrap(),
             "{ nope"
@@ -1068,21 +1103,24 @@ mod tests {
         let s = fx.a.join("settings.json");
         std::fs::write(&s, r#"{"permissions": {"allow": ["Bash(pooltime:*)"]}}"#).unwrap();
         let mut out = Vec::new();
-        assert_eq!(guard(std::slice::from_ref(&fx.a), false, &mut out), 0);
+        assert_eq!(guard(std::slice::from_ref(&fx.a), false, &[], &mut out), 0);
         let out = text(&out);
         assert!(
             out.contains("guard rules added (the file as it was is kept in"),
             "{out}"
         );
         assert!(out.contains("\"Bash(pooltime:*)\""), "{out}");
-        assert_eq!(guard(std::slice::from_ref(&fx.a), true, &mut Vec::new()), 1);
+        assert_eq!(
+            guard(std::slice::from_ref(&fx.a), true, &[], &mut Vec::new()),
+            1
+        );
     }
 
     #[test]
     fn doctor_fix_says_already_present_when_nothing_changed() {
         let fx = GuardFx::new(true);
-        assert!(guard_install(&fx.a).contains("guard rules added"));
-        let again = guard_install(&fx.a);
+        assert!(guard_install(&fx.a, &[]).contains("guard rules added"));
+        let again = guard_install(&fx.a, &[]);
         assert!(
             again.contains("already present") && !again.contains("added"),
             "{again}"
@@ -1139,7 +1177,7 @@ mod tests {
         let fx = GuardFx::new(true);
         let hint = guard_hint(&fx.dirs()).unwrap();
         assert!(hint.contains("pooltime secrets guard"), "{hint}");
-        guard(&fx.dirs(), false, &mut Vec::new());
+        guard(&fx.dirs(), false, &[], &mut Vec::new());
         assert_eq!(guard_hint(&fx.dirs()), None);
         assert_eq!(guard_hint(&[]), None);
     }
@@ -1250,5 +1288,30 @@ mod tests {
             "{:?}",
             s.steps()
         );
+    }
+
+    #[test]
+    fn doctor_warns_when_shells_are_on_without_the_ssh_rules() {
+        let d = tempfile::tempdir().unwrap();
+        let prof = d.path().join(".claude-a");
+        std::fs::create_dir(&prof).unwrap();
+        let mut cfg = crate::fleet::agent::config::AgentConfig::new(
+            "https://127.0.0.1:1".into(),
+            "t".into(),
+            "m".into(),
+            d.path().join("server.pem"),
+        );
+        let dirs = vec![prof.clone()];
+        let c = shell_guard_checks(&cfg, &dirs);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].mark, Mark::Warn);
+        assert!(c[0].text.contains("pooltime ssh setup"), "{}", c[0].text);
+        // Doctor only says so: nothing was written.
+        assert!(!prof.join("settings.json").exists());
+        guard::install(&prof.join("settings.json")).unwrap();
+        assert!(shell_guard_checks(&cfg, &dirs).is_empty());
+        std::fs::remove_file(prof.join("settings.json")).unwrap();
+        cfg.shell.enabled = false;
+        assert!(shell_guard_checks(&cfg, &dirs).is_empty());
     }
 }

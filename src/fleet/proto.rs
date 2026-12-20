@@ -728,6 +728,10 @@ pub struct MachineReport {
     /// with [`capability::SSH`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_host_key: Option<String>,
+    /// Who may open a shell here (`[shell] allow_from`): empty, every fleet machine and the
+    /// admin's view. The agent enforces it; the server refuses early with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ssh_allow_from: Vec<String>,
 }
 
 /// One live session a machine exports as a peer (its socket path never leaves the machine).
@@ -2607,6 +2611,7 @@ mod tests {
             peers: Vec::new(),
             peers_rev: None,
             ssh_host_key: Some("ssh-ed25519 AAAAC3NzaFake".into()),
+            ssh_allow_from: vec!["laptop".into()],
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),

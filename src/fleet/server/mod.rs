@@ -622,6 +622,31 @@ impl FleetState {
         gone
     }
 
+    /// Close port tunnels, attach streams and SSH connections whose machine or asker lost its
+    /// token (`pooltime server revoke`), on both sides. How many.
+    pub fn close_revoked_pairings(&self) -> usize {
+        let names = |role| self.auth.active_names(role);
+        let (Ok(machines), Ok(admins), Ok(views)) =
+            (names(Role::Machine), names(Role::Admin), names(Role::View))
+        else {
+            tracing::warn!("listing live tokens failed; pairings left open");
+            return 0;
+        };
+        let mut any = views;
+        any.extend(admins.iter().cloned());
+        any.extend(machines.iter().cloned());
+        let live = tunnel::LiveNames {
+            machines,
+            admins,
+            any,
+        };
+        let n = self.tunnels().close_revoked(&live);
+        if n > 0 {
+            tracing::info!(closed = n, "closed connections of revoked tokens");
+        }
+        n
+    }
+
     /// Check for revoked machines now and then. Needs a tokio runtime.
     pub fn start_revoked_sweeps(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
@@ -630,6 +655,7 @@ impl FleetState {
                 tokio::time::sleep(REVOKED_SWEEP).await;
                 let Some(state) = weak.upgrade() else { return };
                 state.forget_revoked();
+                state.close_revoked_pairings();
             }
         });
     }

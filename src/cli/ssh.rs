@@ -49,6 +49,15 @@ fn home() -> Result<PathBuf> {
     crate::config::home_dir().context("HOME is not set")
 }
 
+/// Every fleet machine taking shells (this one too), from the last generated config; none
+/// before `pooltime ssh config` or `setup` has run.
+pub fn known_machines(paths: &Paths) -> Vec<String> {
+    let files = Files::in_home(&paths.home);
+    std::fs::read_to_string(&files.config)
+        .map(|t| config::fleet_machines(&t))
+        .unwrap_or_default()
+}
+
 /// Fetch the machines and write the files; what was written.
 pub async fn refresh(paths: &Paths) -> Result<(Files, Rendered)> {
     let creds = Creds::load(&paths.fleet_dir())?;
@@ -132,7 +141,7 @@ pub async fn run(paths: &Paths, args: SshArgs) -> Result<i32> {
 }
 
 /// `pooltime ssh setup`: the machine list, the `Include` and the classifier rules.
-pub async fn setup(paths: &Paths, no_guard: bool) -> Result<i32> {
+async fn setup(paths: &Paths, no_guard: bool) -> Result<i32> {
     let (files, r) = refresh(paths).await?;
     let home = home()?;
     let mut out = format!("✓ wrote {}\n", files.config.display());
@@ -149,13 +158,14 @@ pub async fn setup(paths: &Paths, no_guard: bool) -> Result<i32> {
         }
     }
     let mut code = 0;
+    let machines = config::fleet_machines(&r.config);
     if !no_guard {
         let fleet = paths.fleet_dir();
         let agent = crate::fleet::agent::config::AgentConfig::path(&fleet);
         if agent.exists() {
             let cfg = crate::fleet::agent::config::AgentConfig::load(&fleet)?;
             for dir in crate::cli::secrets::served_dirs(&cfg) {
-                let line = crate::cli::secrets::guard_install(&dir);
+                let line = crate::cli::secrets::guard_install(&dir, &machines);
                 if line.starts_with('✗') {
                     code = 1;
                 }
@@ -175,6 +185,9 @@ pub async fn setup(paths: &Paths, no_guard: bool) -> Result<i32> {
 
 /// `pooltime ssh <machine> [-- command]`: OpenSSH with the generated config.
 async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
+    if !crate::fleet::server::auth::valid_name(machine) {
+        bail!("{machine:?} is not a fleet machine name");
+    }
     let files = match refresh(paths).await {
         Ok((files, r)) => {
             if !r.machines.iter().any(|(m, _)| m == machine) {
@@ -193,8 +206,14 @@ async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
         // The server is out of reach now: what was written last still names the machines.
         Err(e) => {
             let files = Files::in_home(&paths.home);
-            if !files.config.exists() {
+            let Ok(text) = std::fs::read_to_string(&files.config) else {
                 return Err(e);
+            };
+            if !config::host_names(&text).contains(&config::alias(machine)) {
+                bail!(
+                    "no machine {machine} in the last machine list, and the fleet server is out \
+                     of reach ({e:#})"
+                );
             }
             eprintln!("pooltime ssh: using the last machine list ({e:#})");
             files
@@ -203,15 +222,12 @@ async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
     Ok(exec_ssh(&files.config, &config::alias(machine), command))
 }
 
-/// Run `ssh -F <config> <host> [command]` in place of this process; its exit code when it
-/// can't be run.
+/// Run `ssh -F <config> -- <host> [command]` in place of this process (`--`: nothing after it
+/// is read as an ssh option); its exit code when it can't be run.
 fn exec_ssh(config: &Path, host: &str, command: &[String]) -> i32 {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new("ssh");
-    cmd.arg("-F").arg(config).arg(host);
-    if !command.is_empty() {
-        cmd.arg("--").args(command);
-    }
+    cmd.arg("-F").arg(config).arg("--").arg(host).args(command);
     let e = cmd.exec();
     eprintln!("pooltime ssh: running ssh: {e} (is OpenSSH installed?)");
     255

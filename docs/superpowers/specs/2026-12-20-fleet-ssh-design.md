@@ -56,21 +56,33 @@ What it serves, per channel:
 - **exec** (`ssh M cmd`, what scp `-O` and rsync use): `<shell> -l -c <cmd>`, with or without a PTY. stdout is
   channel data, stderr is extended data, the exit code (or 128+signal) is sent as `exit-status`.
 - **subsystem `sftp`** (modern `scp`, `sftp`): the system's `sftp-server` (`/usr/libexec/sftp-server` on macOS,
-  which is there with Remote Login off; the usual Linux paths), run through the shell's `-c` as OpenSSH does. A
-  machine without one refuses the subsystem with a message saying to use `scp -O` or `rsync`.
+  which is there with Remote Login off; the usual Linux paths), started directly, not through the login shell
+  (unlike OpenSSH, which runs it with the shell's `-c`), so startup files can't corrupt its protocol. A machine
+  without one refuses the subsystem with a message saying to use `scp -O` or `rsync`.
 - **env**: only `LANG`, `LC_*`, `TERM` and `COLORTERM` are taken from the client, as OpenSSH's default `AcceptEnv`.
 - **window-change** and **signal** are passed to the PTY and the child's process group.
 - Port forwarding, agent forwarding and X11 are refused (optional per the brief; not needed for anything the typed
   tools did, and each is a way out of the classifier's view).
 
 The child runs in the agent user's home with `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH` (the agent's, which the
-login shell then extends), `TERM` (PTY only) and `POOLTIME_SSH_FROM=<asker>`. Its process group is hung up when the
+login shell then extends), `TERM` and `SSH_TTY` (PTY only), placeholder `SSH_CONNECTION`/`SSH_CLIENT` (there is
+no client address) and `POOLTIME_SSH_FROM=<asker>`.
+
+Login shells are a trade-off: exec runs `<shell> -l -c`, so commands find what a terminal finds (Homebrew,
+`adb`, `xcrun`), but startup files run before every command; one that prints breaks `scp -O` and `rsync`. On
+macOS the child has the agent's context, not a terminal's: no Aqua session for a headless daemon (no GUI apps),
+TCC grants belong to the agent's process, and the login keychain is locked outside a logged-in session. Its process group is hung up when the
 channel or connection goes, and before the agent re-executes itself for an update (like attach's children).
 
 ### Limits
 
-- **Sessions per machine:** `[shell] max_sessions` (default 8) SSH connections at once on the agent; the server's
-  pairing table also caps grants at 16 per asker and 16 per machine.
+- **Sessions per machine:** `[shell] max_sessions` (default 8, read on every open) SSH connections at once on the
+  agent; the server's pairing table also caps grants at 16 per asker and 16 per machine. Each connection has at
+  most 10 channels, counted from open until the channel's relay ends (running ones included).
+- **Stdin never blocks teardown:** input waits in a small queue for the child; while the child doesn't take it,
+  the channel isn't read (backpressure), but the child's exit and the transport's end still are. The agent's
+  websocket pipe keeps reading the websocket while the SSH side is slow (a queue of at most 8 MiB, more than an
+  SSH window), so a close is always seen and the child is hung up.
 - **Idle timeout:** `[shell] idle_minutes` (default 60; 0 = none). Idle means no channel data either way; SSH
   keepalives don't count, so a forgotten interactive shell is closed, and a long silent `sleep` is too.
 - **Backpressure:** SSH channel windows (2 MiB) bound what is in flight per channel; the agent's pipe between the
@@ -88,7 +100,9 @@ channel or connection goes, and before the agent re-executes itself for an updat
   (`GET /fleet/v1/ssh/hosts`), and prints the path.
 - `pooltime ssh setup`: `config`, plus an `Include ~/.pooltime/ssh/config` line at the top of `~/.ssh/config`
   (added once, the file backed up first, nothing else changed), so plain `ssh M`, `scp`, `rsync -e ssh` and IDEs
-  work. Only this command touches `~/.ssh/config`; the setup script and `pooltime fleet onboard` run it.
+  work. Only this command touches `~/.ssh/config` (guarded against concurrent edits, backup refreshed on each change);
+the setup script runs it on the new machine only, and `pooltime fleet onboard` prints it for the machine you
+onboard from instead of running it.
 
 The generated config has one `Host` block per machine that lists `ssh` (except the asker itself): its fleet name,
 plus the alias `<name>.pooltime`. A fleet name that the user's own `~/.ssh/config` already names as a `Host` keeps
@@ -103,6 +117,10 @@ must be the admin's.
 
 ### Host keys
 
+A reported key must be exactly `ssh-ed25519 <base64>` decoding to a 51-byte Ed25519 blob; the server drops
+anything else at report time and the client checks again before writing `known_hosts` (no second line, no
+`@cert-authority`/`@revoked`). Machine names ending in `.pooltime` are refused at join.
+
 Each agent makes an Ed25519 host key once (`~/.pooltime/fleet/ssh_host_ed25519_key`, 0600) and reports its public
 half in every report (`MachineReport::ssh_host_key`). The server hands the keys out in `/fleet/v1/ssh/hosts`, and
 the client writes them into its own `known_hosts`, pinned per machine. No TOFU prompt: an unknown or changed key
@@ -111,6 +129,11 @@ from the server.
 
 ## Auth
 
+- **Trust model:** shells are on by default, so any machine token (or a compromised server) is a shell on every
+  machine with shells on, and a compromised server can sit in the middle (it hands out the host keys).
+  `[shell] allow_from` (machine names, `view:NAME`), checked by the server and again by the agent, and
+  `[shell] enabled = false` narrow it; `pooltime agent doctor` warns when shells are on and a served profile lacks
+  the SSH classifier rules. Revoking a token closes its pairings (tunnels and attach too) on the next sweep (15 s).
 - **Who may ask:** a joined machine (machine token) or the owner's admin view (admin token). Plain view tokens
   (a phone, say) and the server's internal tokens may not: a shell is more than a view's role allows.
 - **Not to itself:** a machine token naming its own machine is refused (403). A shell on the same machine needs no
@@ -133,8 +156,9 @@ from the server.
 ## Audit and the view
 
 The target agent logs each connection (target `pooltime::ssh`): open with the asker, then per channel the kind
-(shell, exec, sftp) and an exec's command line cut to 200 characters, then the close with its duration and byte
-counts. Never stdin, output or environment values. The server logs open and close with the asker, machine and byte
+(shell, exec, sftp) and, for an exec, its program (first word, at most 64 characters, Debug-escaped), the command
+line's length and a 48-bit SHA-256 prefix, then the close with its duration and byte counts. Never arguments,
+stdin, output or environment values. The agent makes its log file 0600 (folder 0700) at start and at install. The server logs open and close with the asker, machine and byte
 counts (as for tunnels). Open connections are in the snapshot (`Snapshot::ssh_sessions`: machine, asker, since),
 and the view's machines screen shows them under each machine.
 
@@ -143,14 +167,20 @@ and the view's machines screen shows them under each machine.
 `src/secrets/guard.rs` writes auto mode rules into each served profile's `settings.json`. New entries, installed by
 `pooltime secrets guard` and by `pooltime ssh setup` (for the profiles the agent serves):
 
-- `environment`: what the hosts are, and that a command run there is judged as if it ran here.
-- `allow`: running there what would be allowed here, and copying the task's own files with scp/rsync/sftp.
-- `soft_deny`: shells or commands there the user didn't ask for; changing another machine's pooltime, Claude Code
-  profiles, services or system settings; starting Claude Code in another profile there; port forwarding.
+- `environment`: the fleet machines by name (every one, from the generated config's header, so the text is the
+  same on each machine and config sync carries one; `pooltime ssh setup` updates it in place), any `*.pooltime`
+  host; a command there is judged as if it ran here; one whose content can't be seen (`bash -s < file`, heredocs,
+  `"$(cat x)"`) is unknown.
+- `allow`: running there what would be allowed here and is visible in full, and copying the task's own files with
+  scp/rsync/sftp.
+- `soft_deny`: shells or commands there the user didn't ask for; commands whose content can't be seen; changing
+  another machine's pooltime, Claude Code profiles, services or system settings; writes to `authorized_keys`,
+  shell rc files, cron, launchd or systemd there; starting Claude Code in another profile there; port forwarding.
 - `hard_deny`: reading, printing or copying secrets on or from another machine, or copying local ones to it:
   `~/.pooltime`, `~/.ssh`, keychains and `security` secrets commands, `.env` files, cloud and tool credential files,
-  Claude Code profiles' credentials. The same as the local rule for `~/.pooltime/secrets`, widened, since there is
-  no deny rule (`Read(...)`) that can reach a remote file.
+  Claude Code profiles' credentials; and starting an agent there without its permission checks
+  (`--dangerously-skip-permissions`, `--permission-mode bypassPermissions`), in any profile. The same as the local
+  rule for `~/.pooltime/secrets`, widened, since there is no deny rule (`Read(...)`) that can reach a remote file.
 
 ## Doing fetch and show-app over SSH
 

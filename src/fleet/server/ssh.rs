@@ -70,6 +70,7 @@ impl Asker {
 fn status_of(e: &TunnelRefusal) -> StatusCode {
     match e {
         TunnelRefusal::UnknownMachine(_) => StatusCode::NOT_FOUND,
+        TunnelRefusal::ShellNotAllowed(..) => StatusCode::FORBIDDEN,
         _ => StatusCode::CONFLICT,
     }
 }
@@ -90,7 +91,7 @@ pub async fn create(
     let now = Instant::now();
     state
         .registry()
-        .ssh_allowed(&req.machine, a.machine(), now)
+        .ssh_allowed(&req.machine, a.machine(), &a.label(), now)
         .map_err(|e| ApiError::new(status_of(&e), e.to_string()))?;
     let id = state
         .tunnels()

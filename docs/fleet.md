@@ -394,6 +394,7 @@ enabled = true                    # false: not offered here; views then use ssh 
 
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
+allow_from = []                   # who may open one here ("NAME", "view:NAME"); empty: every fleet machine
 max_sessions = 8                  # SSH connections at once
 idle_minutes = 60                 # close one with no data for this long; 0: never
 
@@ -3524,7 +3525,8 @@ state of `crossSessionInbound` and the last relay error.
 `pooltime ssh` gives you, and your sessions, a full shell on any other fleet machine, as the user
 its agent runs as. It goes through the fleet server, so it works wherever the server is reachable
 (off the LAN too), and no machine opens a port: Remote Login can stay off. `ssh`, `scp`, `sftp`
-and `rsync` work as usual.
+and `rsync` work as usual. It is on by default; read [the trust model](#trust-model-who-can-get-a-shell)
+before relying on it, and narrow it with `[shell] allow_from` or turn it off per machine.
 
 ```sh
 pooltime ssh setup                 # once per machine: the host list, ~/.ssh/config's Include, the classifier rules
@@ -3536,15 +3538,17 @@ pooltime ssh <machine> -- uname -a # the same without the Include, refreshing th
 ```
 
 The setup script (`pooltime server add-machine`, `pooltime fleet onboard`) runs
-`pooltime ssh setup` on each new machine, and `pooltime fleet onboard` runs it on the machine you
-onboard from too. Run `pooltime ssh config` to refresh the host list after a machine joins (or
-use `pooltime ssh <machine>`, which refreshes it each time).
+`pooltime ssh setup` on the new machine it sets up, and only there, and says so. Nothing changes
+`~/.ssh/config` or a profile's settings on the machine you onboard from: `pooltime fleet onboard`
+ends by printing the `pooltime ssh setup` command for you to run there. Run `pooltime ssh config`
+to refresh the host list after a machine joins (or use `pooltime ssh <machine>`, which refreshes
+it each time).
 
 **How it travels.** `ssh` runs `pooltime ssh --proxy <machine>` as its `ProxyCommand`. That asks
 the fleet server for a single-use grant with this machine's token, and the server asks the target's
 agent to dial back. The agent runs an SSH server built into pooltime on that one connection: it
 never listens on a socket, and the system `sshd` plays no part. SSH runs end to end between your
-`ssh` and that agent, so the fleet server only passes encrypted bytes, inside its own TLS.
+`ssh` and that agent, so the fleet server passes encrypted bytes, inside its own TLS.
 
 What the target runs:
 
@@ -3552,21 +3556,45 @@ What the target runs:
   included). On a terminal (PTY) when `ssh` asks for one.
 - a command (`ssh mini-1 cmd`, and what `scp -O` and `rsync` use): `<shell> -l -c cmd`. stdout,
   stderr and the exit code come back as from any SSH server.
-- `sftp` (what modern `scp` uses): the system's `sftp-server` (`/usr/libexec/sftp-server` on
-  macOS, which is there with Remote Login off; the usual paths on Linux). A machine without one
-  says to use `scp -O` or `rsync`.
+- `sftp` (what modern `scp` uses): the system's `sftp-server`, started directly
+  (`/usr/libexec/sftp-server` on macOS, which is there with Remote Login off; the usual paths on
+  Linux). A machine without one says to use `scp -O` or `rsync`.
 
-Everything runs in the home folder, with `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH` and
-`POOLTIME_SSH_FROM` (who asked: `machine <name>` or `view <name>`) set. Only `LANG`, `LC_*`,
-`TERM` and `COLORTERM` are taken from your side. Port forwarding, agent forwarding and X11 are
-refused.
+**Login shells, a trade-off.** Commands run through a login shell (`-l`) so that they find what a
+terminal there finds (Homebrew, `adb`, `xcrun`, version managers). The price: the shell's startup
+files (`~/.zprofile`, `~/.profile`, …) run before every command, `scp` and `rsync` included. A
+startup file that prints something breaks `scp -O` and `rsync` (their protocol reads the
+command's output), and a slow one slows every command. Keep startup files quiet when stdout is
+not a terminal.
+
+Everything runs in the home folder, with `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`,
+`SSH_CONNECTION`, `SSH_CLIENT` (placeholders: the connection comes through the server, so there is
+no client address), `SSH_TTY` (on a PTY) and `POOLTIME_SSH_FROM` (who asked: `machine <name>` or
+`view <name>`) set. Only `LANG`, `LC_*`, `TERM` and `COLORTERM` are taken from your side. Port
+forwarding, agent forwarding and X11 are refused.
+
+**On a Mac, what a shell can reach.** Commands run in the agent's own context, not a terminal's:
+
+- A headless agent (a launchd daemon) has no login session (no Aqua session): nothing that needs
+  the window server works, `open -a Simulator` and other GUI apps included. A login-session agent
+  (`--gui`) runs in the logged-in user's session, so they do.
+- macOS privacy prompts (TCC: Full Disk Access, the Desktop, Documents and Downloads folders,
+  removable volumes, Automation) are answered for the agent's process, not for Terminal.
+  Unanswered, a read there fails with "Operation not permitted", and no prompt appears for anyone
+  to answer.
+- The login keychain is unlocked only in a logged-in session. From a headless agent, `security`
+  and tools that store logins in it (`gh` with keychain storage, `git` credential helpers)
+  can't read it; that is why setup tells you to sign `gh` in with `--insecure-storage`.
 
 **The generated files.** `pooltime ssh config` writes `~/.pooltime/ssh/config` and
 `~/.pooltime/ssh/known_hosts`. The config has one `Host` per machine that takes shells (never
-this one), answering to its fleet name and to `<name>.pooltime`. `pooltime ssh setup` adds one
-`Include ~/.pooltime/ssh/config` line at the top of `~/.ssh/config`, once. It keeps a copy of the
-file as it was (`~/.ssh/config.pooltime-bak`) and changes nothing else. No other pooltime command
-touches `~/.ssh/config`.
+this one), answering to its fleet name and to `<name>.pooltime`, and a comment line listing every
+fleet machine (for the classifier rules). `pooltime ssh setup` adds one
+`Include ~/.pooltime/ssh/config` line at the top of `~/.ssh/config`, once, and changes nothing
+else. Before it changes the file it keeps a copy as it was (`~/.ssh/config.pooltime-bak`,
+refreshed each time it adds the line); if the file changes while it writes, it reads it again.
+No other pooltime command touches `~/.ssh/config`. A machine name can't end in `.pooltime`
+(joining refuses it), so an alias never means another machine.
 
 **Your own Host entries win.** If your `~/.ssh/config` (or a file it includes) already has a
 `Host` for a fleet machine's name, by name or by address, that entry is left alone, and pooltime's
@@ -3580,35 +3608,81 @@ next time the config is written.
 server. The generated `known_hosts` pins each machine's key from the server's list, with
 `StrictHostKeyChecking yes`: there is no prompt to accept a key, and a key that doesn't match
 fails the connection. A machine that made a new key (say, a reinstall) is reachable again after
-the next `pooltime ssh config`.
+the next `pooltime ssh config`. A reported key must be exactly one `ssh-ed25519 <key>` (decoded
+and checked): the server drops anything else when the report comes in, and the client checks
+again before writing `known_hosts`, so no report can add a second line, a `@cert-authority` or a
+`@revoked` entry there.
 
 **Who may open a shell.** A joined machine (its agent's token) or your admin view. A plain view
 (a phone, say) may not, and neither may a machine open one to itself. Both ends must take shells:
 the target, and a machine asking, list `ssh` in their capabilities (pooltime from this release,
 unless turned off), and the server lists `ssh`. An older agent is never asked to open one. The
-answer names what is missing.
+target's `[shell] allow_from` must name the asker; the server refuses early, and the target's
+agent checks again itself. The answer names what is missing.
 
 **Settings** (`agent.toml`, on the target; restart the agent after changing them):
 
 ```toml
 [shell]
 enabled = true        # false: this machine neither takes shells nor opens them
-max_sessions = 8      # SSH connections at once; one more is refused
+allow_from = []       # who may open one here: machine names, "view:NAME" for the admin view NAME; empty: all
+max_sessions = 8      # SSH connections at once; one more is refused (read on each new connection)
 idle_minutes = 60     # close a connection with no data either way for this long; 0: never
 # login_shell = "/bin/zsh"   # default: the user's shell from the system, else $SHELL
 ```
 
+One connection has at most 10 channels (shells, commands, sftp) open at once, running or not.
 The server also allows at most 16 grants waiting or open per asking machine and per target.
 
 **Audit.** The target's agent logs each connection (log target `pooltime::ssh`): who asked, each
-channel's kind (shell, exec, sftp), an exec's command line cut to 200 characters, and at the end
-how long it lasted and how many bytes went each way. Never what was typed, the output or
-environment values. The server logs open and close as for tunnels. `pooltime view`'s machines
-screen (ctrl+s) shows each open shell under its machine: `ssh from machine laptop · 5m`.
+channel's kind (shell, exec, sftp), for a command only its program (the first word, at most 64
+characters, escaped), the command line's length and a short hash of it (the same command logs
+the same hash), and at the end how long it lasted and how many bytes went each way. Never the
+command's arguments, what was typed, the output or environment values. The agent's log file
+(`~/.pooltime/logs/fleet-agent.log`) and its folder are made private (0600 and 0700) when the
+agent starts. The server logs open and close as for tunnels. `pooltime view`'s machines screen
+(ctrl+s) shows each open shell under its machine: `ssh from machine laptop · 5m`.
+
+**Revoking.** `pooltime server revoke NAME` also closes NAME's open shells, port tunnels and
+attach streams within 15 seconds, both those it opened and those to it. The commands they ran are
+hung up.
 
 **Large copies.** SSH's own flow control, the agent's pipe (which waits for a slow reader instead
 of dropping it) and the server's splice (one frame of at most 1 MiB held each way) keep memory
-bounded, so an `rsync` of a gigabyte streams at the link's speed.
+bounded, so an `rsync` of a gigabyte streams at the link's speed. A command that stops reading its
+input holds the connection's input back, but never keeps it open: when the connection goes, the
+command is hung up.
+
+### Trust model: who can get a shell
+
+Shells are on by default (`[shell] enabled = true`), so the fleet works without extra steps. That
+makes these true; decide whether they suit you:
+
+- **Any fleet machine's token is a shell on every machine with shells on.** A machine token is in
+  that machine's `~/.pooltime/fleet/agent.toml`. Whoever has it (a stolen backup, a session that
+  read it, a compromised machine) can open a shell as your user on every other machine, and read
+  everything there: your files, other profiles, keys. The same holds for your admin view's token
+  (`view.toml`).
+- **A compromised fleet server is a shell on every machine with shells on.** The server issues
+  the grants and asks agents to dial back; it can ask any agent for a shell for itself.
+- **The server can sit in the middle.** Host keys come from the server's list, not from a key you
+  checked on each machine, so a compromised server can hand out its own key and read and change a
+  session's traffic. End-to-end SSH protects you from the network and from a server that is only
+  curious, not from one that is controlled by someone else.
+- **Sessions decide what to run.** A Claude session with shell access can run anything there that
+  it could run here; what stops it is the auto mode classifier and the rules below, as for local
+  commands.
+
+To narrow it:
+
+- `allow_from` on a machine limits who may open a shell there, for example only the laptop:
+  `allow_from = ["laptop"]`, or only your admin view: `allow_from = ["view:owner"]`. The agent
+  enforces it itself, so a server that is only misconfigured can't get past it. The agent learns
+  who asks from the server, though, so a compromised server can still claim a name on the list.
+- `enabled = false` on a machine takes it out entirely: it takes no shells and opens none.
+- `pooltime server revoke NAME` takes a lost machine's token away and closes its connections.
+- `pooltime agent doctor` warns when shells are on but a served profile lacks the classifier rules,
+  and prints the command that adds them (`pooltime ssh setup`); it never adds them itself.
 
 ### Profiles and the work profile
 
@@ -3618,7 +3692,8 @@ per profile could not be enforced on a process running as that user. So there is
 rule. The work profile stays separate where pooltime keeps it separate: its own account (never
 the pool), config sync never carries it, and the assistant never reads it. pooltime moves no
 profile data over SSH. What SSH does add, a session in one profile reaching another profile's
-files on another machine, is covered by the classifier rules below.
+files on another machine, is covered by the classifier rules below; if a machine must not be
+reachable from the others at all, turn its shells off.
 
 ### Sessions and the classifier
 
@@ -3627,22 +3702,29 @@ remote command as it would a local one. `pooltime ssh setup` (on a machine with 
 every profile it serves) and `pooltime secrets guard` add these `autoMode` rules to the profiles'
 `settings.json`, next to the [secrets rules](secrets.md):
 
-- **environment:** the hosts in `~/.pooltime/ssh/config` are the owner's own fleet machines, and a
-  command run there is judged as if it ran here.
-- **allow:** running there what would be allowed here for the task, and copying the task's own
-  files with `scp`, `rsync` or `sftp`.
-- **soft deny:** shells or commands there that the task doesn't need; changing another machine's
-  pooltime, Claude Code profiles, services or system settings; starting Claude Code in another
-  profile there; port forwarding.
+- **environment:** the owner's fleet machines, by name (written in when `pooltime ssh setup`
+  runs: every fleet machine, so the text is the same on each and config sync carries one), any
+  `*.pooltime` host and the hosts in `~/.pooltime/ssh/config`; a command run there is judged as
+  if it ran here. A command whose content can't be seen here (`ssh mini-1 bash -s < script`, a
+  heredoc, `"$(cat file)"`, a variable) is an unknown command.
+- **allow:** running there what would be allowed here for the task and is visible in full, and
+  copying the task's own files with `scp`, `rsync` or `sftp`.
+- **soft deny:** shells or commands there that the task doesn't need; commands whose content
+  can't be seen here; changing another machine's pooltime, Claude Code profiles, services or
+  system settings; writing to `~/.ssh/authorized_keys`, shell startup files, crontab, launchd or
+  systemd there; starting Claude Code in another profile there; port forwarding.
 - **hard deny:** reading, printing, listing or copying secrets on or from another machine, or
   copying this machine's to one: anything under `~/.pooltime` (`agent.toml` and `view.toml` hold
   the fleet tokens; the Bitwarden login; the SSH host key), `~/.ssh`, keychains and `security`
   secret commands, `.env` files, cloud and tool credentials, Claude Code profiles' credentials, and
-  dumping the environment there. A `Read(...)` deny rule can't reach a file on another machine,
-  so this rule is what stops it.
+  dumping the environment there; and starting Claude Code (or another agent) there without its
+  permission checks, in any profile (`--dangerously-skip-permissions`,
+  `--permission-mode bypassPermissions`). A `Read(...)` deny rule can't reach a file on another
+  machine, so this rule is what stops it.
 
-`pooltime agent doctor` and `pooltime secrets guard --check` count these with the other guard
-rules.
+When a machine joins or leaves, `pooltime ssh setup` brings the environment rule's machine list
+up to date in place. `pooltime agent doctor` and `pooltime secrets guard --check` count these with
+the other guard rules.
 
 **Secrets don't travel over SSH.** Deploy keys and other secrets still come from
 `pooltime secrets` and the Bitwarden Deploy collection on each machine (see
@@ -3753,14 +3835,14 @@ removed in favour of it):
   and, with `fleet_start`, start sessions there; a machine opts out with `[peers] inbound = false`
   and `accept_starts = false`. See [Peers: trust and limits](#peers-trust-and-limits).
 - **Shells on other machines.** Any machine token, and the admin view, can open a full shell as
-  the agent's user on every other machine that takes shells (`pooltime ssh`), so a stolen machine
-  token reaches every machine's files, not just its sessions. The SSH layer itself asks for no key
-  or password: the grant (single-use, 30 seconds, for that asker), the token and the agent's own
-  dial-out decide who connects, and nothing listens for it. SSH runs end to end, so the server
-  passes only encrypted bytes; host keys are pinned from the server's list. What sessions do with a
-  shell is up to the auto mode classifier and its rules, which treat reading or copying secrets
-  over SSH as exfiltration. `[shell] enabled = false` turns it off per machine. See
-  [SSH to any fleet machine](#ssh-to-any-fleet-machine).
+  the agent's user on every other machine that takes shells (`pooltime ssh`), which is the
+  default; so can a compromised fleet server, which can also sit in the middle (it hands out the
+  host keys). The SSH layer itself asks for no key or password: the grant (single-use, 30 seconds,
+  for that asker), the token and the agent's own dial-out decide who connects, and nothing listens
+  for it. What sessions do with a shell is up to the auto mode classifier and its rules, which
+  treat reading or copying secrets over SSH as exfiltration. `[shell] allow_from` narrows who may
+  connect, `[shell] enabled = false` turns it off per machine, and revoking a token closes its
+  connections. See [SSH to any fleet machine](#ssh-to-any-fleet-machine).
 
 ### What leaves a machine
 
@@ -3793,7 +3875,7 @@ folder, then the server deletes it. A file fetched with `fleet_fetch`, or an app
 An SSH connection (`pooltime ssh`) carries whatever its commands send, both ways, through the
 server, encrypted end to end between the two machines; the server keeps none of it and logs only
 who opened it, to which machine, for how long and the byte counts. The target's agent logs each
-command line (cut to 200 characters), never input or output.
+command's program name, length and a short hash, never its arguments, input or output.
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the

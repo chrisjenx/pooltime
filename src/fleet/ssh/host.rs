@@ -3,15 +3,16 @@
 //! runs on that websocket ([`russh`]). It serves the user's login shell, commands (with or
 //! without a PTY) and the `sftp` subsystem, as the agent's own user; nothing else (no port,
 //! agent or X11 forwarding). Each connection is logged (who asked, each channel's kind and an
-//! exec's command line, cut short), never what goes through.
+//! exec's program name with its command line's length and a short hash), never what goes
+//! through.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -20,7 +21,7 @@ use russh::keys::PrivateKey;
 use russh::server::{Auth, ChannelOpenHandle, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelWriteHalf, MethodKind, MethodSet, Sig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::fleet::agent::config::AgentConfig;
 use crate::fleet::attach::host::{exit_code, signal_group, ChildGuard};
@@ -29,10 +30,14 @@ use crate::fleet::tunnel::client::Dialer;
 
 /// The `tracing` target every audit line uses.
 pub const AUDIT: &str = "pooltime::ssh";
-/// An exec's command line is cut to this many characters in the log.
-pub const LOGGED_COMMAND: usize = 200;
-/// Channels one connection may have open at once.
-const MAX_CHANNELS: usize = 10;
+/// An exec's program name is cut to this many characters in the log.
+pub const LOGGED_PROGRAM: usize = 64;
+/// Channels one connection may have open at once (pending or running).
+pub const MAX_CHANNELS: usize = 10;
+/// Fake addresses for `SSH_CONNECTION` and `SSH_CLIENT`: scripts test them to know they run
+/// over SSH, and there is no client address here (the connection came through the server).
+const SSH_CONNECTION: &str = "127.0.0.1 0 127.0.0.1 0";
+const SSH_CLIENT: &str = "127.0.0.1 0 0";
 /// How long output still coming after a child has ended is waited for.
 const DRAIN: Duration = Duration::from_secs(2);
 /// Bytes read from a child per write.
@@ -54,20 +59,68 @@ const SFTP_SERVERS: [&str; 5] = [
     "/usr/lib/sftp-server",
 ];
 
-/// The SSH connections this agent serves: at most `[shell] max_sessions` at once.
+/// One of a counted number of places, given back when dropped.
+pub struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    /// A place in `count` when fewer than `max` are taken.
+    pub fn take(count: &Arc<AtomicUsize>, max: usize) -> Option<Slot> {
+        count
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Slot(count.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The SSH connections this agent serves: at most `[shell] max_sessions` at once, read on
+/// every open.
 #[derive(Clone, Default)]
-pub struct Shells(Arc<OnceLock<Arc<Semaphore>>>);
+pub struct Shells(Arc<AtomicUsize>);
 
 impl Shells {
-    fn places(&self, max: u32) -> Arc<Semaphore> {
-        self.0
-            .get_or_init(|| Arc::new(Semaphore::new(max.max(1) as usize)))
-            .clone()
+    /// Connections open now.
+    pub fn open_count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
     }
 
-    /// Open connection `id` for `from`: refuse when shells are off or all places are taken,
-    /// dial the server's agent half, then serve it in a task of its own. Returns once the
-    /// websocket is open.
+    /// Whether `cfg` takes connection `id` from `from`, and a place for it.
+    pub fn admit(&self, cfg: &AgentConfig, id: &str, from: &str) -> anyhow::Result<Slot> {
+        if !cfg.shell.enabled {
+            bail!(
+                "shells through the server are off on {} ([shell] enabled = false)",
+                cfg.machine
+            );
+        }
+        if !super::valid_grant_id(id) || !super::valid_from(from) {
+            bail!("not a shell request this agent takes (a malformed id or asker)");
+        }
+        if !super::allows(&cfg.shell.allow_from, from) {
+            tracing::warn!(target: AUDIT, ?from, "ssh refused: not in [shell] allow_from");
+            bail!(
+                "{} takes shells only from the machines in its [shell] allow_from",
+                cfg.machine
+            );
+        }
+        let max = cfg.shell.max_sessions.max(1);
+        Slot::take(&self.0, max as usize).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} already has {max} shells open through the server; close one and try again",
+                cfg.machine
+            )
+        })
+    }
+
+    /// Open connection `id` for `from`: refuse when shells are off, `from` isn't allowed or
+    /// all places are taken, dial the server's agent half, then serve it in a task of its
+    /// own. Returns once the websocket is open.
     pub async fn open(
         &self,
         cfg: &AgentConfig,
@@ -75,33 +128,27 @@ impl Shells {
         id: &str,
         from: &str,
     ) -> anyhow::Result<()> {
-        if !cfg.shell.enabled {
-            bail!(
-                "shells through the server are off on {} ([shell] enabled = false)",
-                cfg.machine
-            );
-        }
-        let max = cfg.shell.max_sessions.max(1);
-        let place = self.places(max).try_acquire_owned().map_err(|_| {
-            anyhow::anyhow!(
-                "{} already has {max} shells open through the server; close one and try again",
-                cfg.machine
-            )
-        })?;
-        let key = super::hostkey::load_or_create(&super::hostkey::path_for(cfg))?;
+        let place = self.admit(cfg, id, from)?;
+        let (key, _) = super::hostkey::load(cfg)?;
         let opts = Options::for_agent(cfg);
         let ws = match dialer.dial(&format!("/fleet/v1/ssh/{id}/agent")).await {
             Ok(ws) => ws,
             Err(e) => {
-                tracing::warn!(target: AUDIT, from, "ssh connection not joined: {e:#}");
+                tracing::warn!(target: AUDIT, ?from, "ssh connection not joined: {e:#}");
                 bail!(crate::fleet::server::tunnel::NO_ANSWER);
             }
         };
         let from = from.to_owned();
         tokio::spawn(async move {
             let (ours, theirs) = tokio::io::duplex(DUPLEX);
-            let pump = tokio::spawn(super::client::pipe_ws(theirs, ws, SERVER_SILENT));
-            serve(ours, key, opts, &from, place).await;
+            // `gone` ends with the websocket: whatever a channel waits on, its child is hung up.
+            let (gone_tx, gone) = watch::channel(());
+            let pump = tokio::spawn(async move {
+                let stats = super::client::pipe_ws(theirs, ws, SERVER_SILENT).await;
+                drop(gone_tx);
+                stats
+            });
+            serve(ours, key, opts, &from, place, gone).await;
             pump.abort();
         });
         Ok(())
@@ -231,14 +278,15 @@ impl Activity {
     }
 }
 
-/// Serve one SSH connection on `stream` until it ends or is idle for too long, holding `place`
-/// meanwhile. Logs its open and close.
+/// Serve one SSH connection on `stream` until it ends, `gone` does (the transport under it
+/// closed) or it is idle for too long, holding `place` meanwhile. Logs its open and close.
 pub async fn serve<S>(
     stream: S,
     key: PrivateKey,
     opts: Options,
     from: &str,
-    place: OwnedSemaphorePermit,
+    place: Slot,
+    gone: watch::Receiver<()>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -262,10 +310,13 @@ pub async fn serve<S>(
         opts: Arc::new(opts),
         from: from.to_owned(),
         channels: HashMap::new(),
+        live: Arc::new(AtomicUsize::new(0)),
         activity: activity.clone(),
+        gone: gone.clone(),
         next: 0,
     };
-    tracing::info!(target: AUDIT, from, "ssh connection open");
+    let mut gone = gone;
+    tracing::info!(target: AUDIT, ?from, "ssh connection open");
     let t0 = Instant::now();
     let ended = match russh::server::run_stream(config, stream, handler).await {
         Err(e) => format!("failed: {e:#}"),
@@ -287,6 +338,7 @@ pub async fn serve<S>(
                     Ok(()) => "closed".to_owned(),
                     Err(e) => format!("ended: {e:#}"),
                 },
+                _ = gone.changed() => "the connection to the server closed".to_owned(),
                 () = watch => {
                     let mins = idle.map_or(0, |d| d.as_secs() / 60);
                     let _ = handle
@@ -303,7 +355,7 @@ pub async fn serve<S>(
     };
     tracing::info!(
         target: AUDIT,
-        from,
+        ?from,
         secs = t0.elapsed().as_secs(),
         bytes_in = activity.up.load(Ordering::Relaxed),
         bytes_out = activity.down.load(Ordering::Relaxed),
@@ -313,9 +365,10 @@ pub async fn serve<S>(
 }
 
 /// What a channel has been asked for before it runs something.
-#[derive(Default)]
 struct Pending {
     channel: Option<Channel<Msg>>,
+    /// Its place among the connection's [`MAX_CHANNELS`], held until it ends.
+    slot: Slot,
     pty: Option<PtyAsk>,
     env: Vec<(String, String)>,
     /// A number for the log, per connection.
@@ -332,8 +385,12 @@ struct PtyAsk {
 struct Handler {
     opts: Arc<Options>,
     from: String,
+    /// Channels opened and not yet running anything.
     channels: HashMap<ChannelId, Pending>,
+    /// Channels open, pending or running: running ones count until their relay ends.
+    live: Arc<AtomicUsize>,
     activity: Arc<Activity>,
+    gone: watch::Receiver<()>,
     next: u32,
 }
 
@@ -353,12 +410,26 @@ pub fn accepted_env(name: &str) -> bool {
     name == "LANG" || name.starts_with("LC_") || name == "TERM" || name == "COLORTERM"
 }
 
-/// `s` cut to [`LOGGED_COMMAND`] characters, with `…` when it was longer.
-pub fn cut(s: &str) -> String {
-    match s.char_indices().nth(LOGGED_COMMAND) {
+/// `s` cut to `max` characters, with `…` when it was longer.
+pub fn cut(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_owned(),
     }
+}
+
+/// What the log keeps of an exec's command line: its program (the first word, cut short), its
+/// length and a short hash, so the same command can be matched without the log holding its
+/// arguments (which may carry secrets).
+pub fn command_summary(command: &str) -> (String, usize, String) {
+    use sha2::Digest;
+    let program = command.split_whitespace().next().unwrap_or("");
+    let hash = sha2::Sha256::digest(command.as_bytes());
+    (
+        cut(program, LOGGED_PROGRAM),
+        command.len(),
+        hex::encode(&hash[..6]),
+    )
 }
 
 impl Handler {
@@ -375,7 +446,7 @@ impl Handler {
         let from = self.from.clone();
         let n = p.n;
         if run == Run::Sftp && self.opts.sftp_server.is_none() {
-            tracing::info!(target: AUDIT, %from, n, "ssh sftp refused: no sftp-server here");
+            tracing::info!(target: AUDIT, ?from, n, "ssh sftp refused: no sftp-server here");
             session.channel_failure(id)?;
             tokio::spawn(async move {
                 let mut w = channel.make_writer_ext(Some(1));
@@ -390,11 +461,12 @@ impl Handler {
         }
         let pty = p.pty.is_some();
         match &run {
-            Run::Shell => tracing::info!(target: AUDIT, %from, n, pty, "ssh shell"),
+            Run::Shell => tracing::info!(target: AUDIT, ?from, n, pty, "ssh shell"),
             Run::Exec(c) => {
-                tracing::info!(target: AUDIT, %from, n, pty, command = %cut(c), "ssh exec")
+                let (program, len, hash) = command_summary(c);
+                tracing::info!(target: AUDIT, ?from, n, pty, ?program, len, %hash, "ssh exec")
             }
-            Run::Sftp => tracing::info!(target: AUDIT, %from, n, "ssh sftp"),
+            Run::Sftp => tracing::info!(target: AUDIT, ?from, n, "ssh sftp"),
         }
         let job = Job {
             opts: self.opts.clone(),
@@ -404,16 +476,20 @@ impl Handler {
             env: std::mem::take(&mut p.env),
             activity: self.activity.clone(),
         };
+        let slot = p.slot;
+        let gone = self.gone.clone();
         match job.spawn() {
             Ok(child) => {
                 session.channel_success(id)?;
                 tokio::spawn(async move {
-                    let code = child.relay(channel).await;
-                    tracing::info!(target: AUDIT, %from, n, code, "ssh channel ended");
+                    let code = child.relay(channel, gone).await;
+                    drop(slot);
+                    tracing::info!(target: AUDIT, ?from, n, code, "ssh channel ended");
                 });
             }
             Err(e) => {
-                tracing::warn!(target: AUDIT, %from, n, "ssh channel not started: {e:#}");
+                drop(slot);
+                tracing::warn!(target: AUDIT, ?from, n, "ssh channel not started: {e:#}");
                 session.channel_failure(id)?;
                 tokio::spawn(async move {
                     let _ = channel.close().await;
@@ -439,19 +515,21 @@ impl russh::server::Handler for Handler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.channels.len() >= MAX_CHANNELS {
+        let Some(slot) = Slot::take(&self.live, MAX_CHANNELS) else {
             reply
                 .reject(russh::ChannelOpenFailure::ResourceShortage)
                 .await;
             return Ok(());
-        }
+        };
         self.next += 1;
         self.channels.insert(
             channel.id(),
             Pending {
                 channel: Some(channel),
+                slot,
+                pty: None,
+                env: Vec::new(),
                 n: self.next,
-                ..Default::default()
             },
         );
         reply.accept().await;
@@ -528,7 +606,7 @@ impl russh::server::Handler for Handler {
         if name == "sftp" {
             return self.start(id, Run::Sftp, session);
         }
-        tracing::info!(target: AUDIT, from = %self.from, subsystem = %cut(name), "ssh subsystem refused");
+        tracing::info!(target: AUDIT, from = ?self.from, subsystem = ?cut(name, LOGGED_PROGRAM), "ssh subsystem refused");
         self.channels.remove(&id);
         session.channel_failure(id)?;
         Ok(())
@@ -591,12 +669,14 @@ struct Job {
     activity: Arc<Activity>,
 }
 
-/// The command a channel runs, with its environment and folder; no stdio yet.
+/// The command a channel runs, with its environment and folder; no stdio yet. `tty` is the
+/// PTY's device (`SSH_TTY`), when it has one.
 pub fn command_for(
     opts: &Options,
     run: &Run,
     env: &[(String, String)],
     term: Option<&str>,
+    tty: Option<&Path>,
     from: &str,
 ) -> Command {
     let mut cmd = match run {
@@ -623,7 +703,12 @@ pub fn command_for(
         .env("SHELL", &opts.shell)
         .env("PATH", &opts.path)
         .env("POOLTIME_SSH_FROM", from)
+        .env("SSH_CONNECTION", SSH_CONNECTION)
+        .env("SSH_CLIENT", SSH_CLIENT)
         .current_dir(&opts.home);
+    if let Some(t) = tty {
+        cmd.env("SSH_TTY", t);
+    }
     for (k, v) in &opts.keep {
         cmd.env(k, v);
     }
@@ -664,11 +749,19 @@ enum Io {
 impl Job {
     fn spawn(self) -> anyhow::Result<Started> {
         let term = self.pty.as_ref().map(|p| p.term.as_str());
-        let mut cmd = command_for(&self.opts, &self.run, &self.env, term, &self.from);
         let (child, io) = match &self.pty {
             Some(p) => {
                 let (master, slave) =
                     pty::open_pty(Some(pty::winsize(p.cols, p.rows))).context("opening a PTY")?;
+                let tty = tty_name(&slave);
+                let mut cmd = command_for(
+                    &self.opts,
+                    &self.run,
+                    &self.env,
+                    term,
+                    tty.as_deref(),
+                    &self.from,
+                );
                 let (reader, writer) = (master.try_clone()?, master.try_clone()?);
                 let child = pty::spawn_in_pty(&mut cmd, slave).context("starting the shell")?;
                 // `cmd` holds the slave as stdio: release it so the master sees the child's end.
@@ -704,6 +797,7 @@ impl Job {
             }
             None => {
                 use std::os::unix::process::CommandExt;
+                let mut cmd = command_for(&self.opts, &self.run, &self.env, None, None, &self.from);
                 cmd.stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -734,6 +828,20 @@ impl Job {
             activity: self.activity,
         })
     }
+}
+
+/// The terminal device `fd` is (`/dev/ttys003`), if any.
+fn tty_name(fd: &OwnedFd) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0 as libc::c_char; 128];
+    // SAFETY: `buf` is valid for its length; ttyname_r writes a NUL-terminated name into it.
+    let rc = unsafe { libc::ttyname_r(fd.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: on success the name is NUL-terminated within `buf`.
+    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
 }
 
 /// Copy `from` (a child's output) to `to` (the channel) until it ends; bytes count as activity.
@@ -777,9 +885,13 @@ fn signal_number(sig: &Sig) -> Option<libc::c_int> {
 
 impl Started {
     /// Move bytes between the child and `channel` until the child ends (then what it still
-    /// wrote, its exit status, EOF and close) or the channel does (then the child is hung up).
-    /// The exit code sent, if any.
-    async fn relay(self, channel: Channel<Msg>) -> Option<i32> {
+    /// wrote, its exit status, EOF and close), or the channel or `gone` does (then the child is
+    /// hung up). The exit code sent, if any.
+    ///
+    /// Input is handed to the child's stdin (or PTY) through a small queue. While the child
+    /// doesn't take it, the channel isn't read (that is the backpressure), but the child's
+    /// end and `gone` still are: a dropped connection always ends the child.
+    async fn relay(self, channel: Channel<Msg>, mut gone: watch::Receiver<()>) -> Option<i32> {
         let Started {
             guard,
             mut exited,
@@ -787,7 +899,9 @@ impl Started {
             activity,
         } = self;
         let (mut rx, tx) = channel.split();
-        let (mut outputs, mut stdin, master, mut input) = match io {
+        // `input` feeds the child; `eof_closes`: the client's EOF closes it (pipes, not a PTY,
+        // whose shell reads ^D, as sshd).
+        let (mut outputs, mut input, master, eof_closes, feeder) = match io {
             Io::Pipes {
                 stdin,
                 stdout,
@@ -809,8 +923,18 @@ impl Started {
                         activity.clone(),
                     )));
                 }
+                let (feed, mut queue) = mpsc::channel::<Bytes>(4);
                 let stdin = stdin.and_then(|s| tokio::process::ChildStdin::from_std(s).ok());
-                (outs, stdin, None, None)
+                let feeder = tokio::spawn(async move {
+                    let Some(mut s) = stdin else { return };
+                    while let Some(b) = queue.recv().await {
+                        if s.write_all(&b).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Dropping `s` closes the child's stdin.
+                });
+                (outs, Some(feed), None, true, Some(feeder))
             }
             Io::Pty {
                 master,
@@ -829,26 +953,39 @@ impl Started {
                     }
                     let _ = w.flush().await;
                 });
-                (vec![out], None, Some(master), Some(input))
+                (vec![out], Some(input), Some(master), false, None)
             }
         };
+        // Input read from the channel that the child hasn't taken yet.
+        let mut held: Option<Bytes> = None;
         let status = loop {
+            let feed = input.clone().filter(|_| held.is_some());
             tokio::select! {
                 status = &mut exited => break Some(status),
-                msg = rx.wait() => match msg {
+                _ = gone.changed() => break None,
+                permit = async move {
+                    match feed {
+                        Some(f) => f.reserve_owned().await,
+                        None => std::future::pending().await,
+                    }
+                } => match (permit, held.take()) {
+                    (Ok(p), Some(data)) => {
+                        p.send(data);
+                    }
+                    // The child's input is gone: what comes is dropped.
+                    _ => input = None,
+                },
+                msg = rx.wait(), if held.is_none() => match msg {
                     Some(ChannelMsg::Data { data }) => {
-                        if let Some(s) = stdin.as_mut() {
-                            if s.write_all(&data).await.is_err() {
-                                stdin = None;
-                            }
-                        } else if let Some(i) = input.as_ref() {
-                            if i.send(data).await.is_err() {
-                                input = None;
-                            }
+                        if input.is_some() {
+                            held = Some(data);
                         }
                     }
-                    // Closes the command's stdin; a PTY gets none (its shell reads ^D), as sshd.
-                    Some(ChannelMsg::Eof) => stdin = None,
+                    Some(ChannelMsg::Eof) => {
+                        if eof_closes {
+                            input = None;
+                        }
+                    }
                     Some(ChannelMsg::WindowChange { col_width, row_height, .. }) => {
                         if let Some(m) = master.as_ref() {
                             pty::set_size(
@@ -868,13 +1005,15 @@ impl Started {
                 },
             }
         };
-        drop(stdin);
         drop(input);
         let Some(status) = status else {
             // The channel or the connection is gone: hang up, as sshd does.
             guard.hang_up(exited).await;
             for o in outputs {
                 o.abort();
+            }
+            if let Some(f) = feeder {
+                f.abort();
             }
             return None;
         };
@@ -891,6 +1030,9 @@ impl Started {
             for o in &outputs {
                 o.abort();
             }
+        }
+        if let Some(f) = feeder {
+            f.abort();
         }
         let code = match status {
             Ok(Ok(st)) => exit_code(st),
@@ -930,12 +1072,27 @@ mod tests {
     }
 
     #[test]
-    fn long_commands_are_cut_for_the_log() {
-        assert_eq!(cut("ls -la"), "ls -la");
+    fn the_log_keeps_a_commands_program_length_and_hash_only() {
+        assert_eq!(cut("ls -la", 64), "ls -la");
         let long = "é".repeat(300);
-        let c = cut(&long);
-        assert_eq!(c.chars().count(), LOGGED_COMMAND + 1);
+        let c = cut(&long, LOGGED_PROGRAM);
+        assert_eq!(c.chars().count(), LOGGED_PROGRAM + 1);
         assert!(c.ends_with('…'));
+        let (program, len, hash) = command_summary("curl -H 'Authorization: Bearer SECRET' x");
+        assert_eq!(program, "curl");
+        assert_eq!(len, 40);
+        assert_eq!(hash.len(), 12);
+        assert_eq!(
+            command_summary("curl -H 'Authorization: Bearer SECRET' x").2,
+            hash
+        );
+        assert_ne!(
+            command_summary("curl -H 'Authorization: Bearer OTHER' x").2,
+            hash
+        );
+        // A program with control characters is logged with Debug escaping.
+        let (p, _, _) = command_summary("evil\u{1b}[2J rest");
+        assert_eq!(format!("{p:?}"), "\"evil\\u{1b}[2J\"");
     }
 
     #[test]
@@ -972,6 +1129,7 @@ mod tests {
             &Run::Exec("echo hi".into()),
             &env,
             Some("xterm"),
+            Some(Path::new("/dev/ttys009")),
             "machine mini",
         );
         let args: Vec<_> = c
@@ -995,9 +1153,182 @@ mod tests {
         assert_eq!(envs["TMPDIR"].as_deref(), Some("/tmp/x"));
         assert_eq!(envs["POOLTIME_SSH_FROM"].as_deref(), Some("machine mini"));
         assert!(!envs.contains_key("LD_PRELOAD"));
+        assert_eq!(envs["SSH_TTY"].as_deref(), Some("/dev/ttys009"));
+        assert!(envs["SSH_CONNECTION"].is_some() && envs["SSH_CLIENT"].is_some());
         assert_eq!(c.get_current_dir(), Some(d.path()));
-        let shell = command_for(&o, &Run::Shell, &[], None, "view laptop");
+        let shell = command_for(&o, &Run::Shell, &[], None, None, "view laptop");
+        assert!(!shell.get_envs().any(|(k, _)| k == "SSH_TTY"));
         let args: Vec<_> = shell.get_args().collect();
         assert_eq!(args, ["-l"]);
+    }
+
+    /// A connection to [`serve`] over an in-memory pipe, as OpenSSH would make it, and the
+    /// sender whose drop says the transport under it is gone.
+    struct Client;
+
+    impl russh::client::Handler for Client {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    async fn connected(
+        home: &Path,
+    ) -> (
+        russh::client::Handle<Client>,
+        watch::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        let (theirs, ours) = tokio::io::duplex(DUPLEX);
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+        let (gone_tx, gone) = watch::channel(());
+        let place = Slot::take(&Arc::new(AtomicUsize::new(0)), 1).unwrap();
+        let o = opts(home);
+        let server = tokio::spawn(async move {
+            serve(ours, key, o, "machine laptop", place, gone).await;
+        });
+        let config = Arc::new(russh::client::Config::default());
+        let mut h = russh::client::connect_stream(config, theirs, Client)
+            .await
+            .unwrap();
+        assert!(h.authenticate_none("me").await.unwrap().success());
+        (h, gone_tx, server)
+    }
+
+    /// The first line `channel` sends.
+    async fn first_line(channel: &mut Channel<russh::client::Msg>) -> String {
+        let mut out = Vec::new();
+        while !out.contains(&b'\n') {
+            match channel.wait().await {
+                Some(ChannelMsg::Data { data }) => out.extend_from_slice(&data),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        String::from_utf8_lossy(&out)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    fn alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn the_agent_checks_who_asks_and_reads_its_limit_on_every_open() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = AgentConfig::new(
+            "https://127.0.0.1:1".into(),
+            "t".into(),
+            "mini".into(),
+            d.path().join("server.pem"),
+        );
+        let id = "0123456789abcdef0123456789abcdef";
+        let shells = Shells::default();
+        // Malformed ids and askers never get a place.
+        assert!(shells.admit(&cfg, "../x", "machine laptop").is_err());
+        assert!(shells.admit(&cfg, id, "laptop").is_err());
+        assert!(shells.admit(&cfg, id, "machine a\nb").is_err());
+        // allow_from is the agent's own check, whatever the server said.
+        cfg.shell.allow_from = vec!["laptop".into(), "view:owner".into()];
+        let e = shells.admit(&cfg, id, "machine mini-2").err().unwrap();
+        assert!(e.to_string().contains("allow_from"), "{e}");
+        let a = shells.admit(&cfg, id, "machine laptop").unwrap();
+        let b = shells.admit(&cfg, id, "view owner").unwrap();
+        assert_eq!(shells.open_count(), 2);
+        // The limit is read on each open: lowered, the next is refused; raised, taken.
+        cfg.shell.max_sessions = 2;
+        assert!(shells.admit(&cfg, id, "machine laptop").is_err());
+        cfg.shell.max_sessions = 3;
+        let c = shells.admit(&cfg, id, "machine laptop").unwrap();
+        drop((a, b, c));
+        assert_eq!(shells.open_count(), 0);
+        cfg.shell.enabled = false;
+        assert!(shells.admit(&cfg, id, "machine laptop").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn running_channels_count_toward_the_cap_until_they_end() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, _gone, _server) = connected(d.path()).await;
+        let mut sleepers = Vec::new();
+        for _ in 0..MAX_CHANNELS - 1 {
+            let c = h.channel_open_session().await.unwrap();
+            c.exec(true, "exec sleep 30").await.unwrap();
+            sleepers.push(c);
+        }
+        let mut quick = h.channel_open_session().await.unwrap();
+        quick.exec(true, "exit 4").await.unwrap();
+        let mut code = None;
+        while let Some(m) = quick.wait().await {
+            if let ChannelMsg::ExitStatus { exit_status } = m {
+                code = Some(exit_status);
+            }
+        }
+        assert_eq!(code, Some(4));
+        // The ended one gave its place back; the running ones still hold theirs.
+        let again = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(c) = h.channel_open_session().await {
+                    return c;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a place came back");
+        assert!(h.channel_open_session().await.is_err(), "over the cap");
+        drop(again);
+        drop(sleepers);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_connection_ends_a_child_that_never_reads_stdin() {
+        let d = tempfile::tempdir().unwrap();
+        let (h, gone, server) = connected(d.path()).await;
+        let mut c = h.channel_open_session().await.unwrap();
+        c.exec(true, "echo $$; exec sleep 1000").await.unwrap();
+        let pid: libc::pid_t = first_line(&mut c).await.trim().parse().unwrap();
+        assert!(alive(pid));
+        // Far more input than the pipe, the queue and the SSH window hold: the sender stalls.
+        let (_rx, tx) = c.split();
+        let feeding = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 << 10];
+            for _ in 0..256 {
+                if tx.data(&chunk[..]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(
+            !feeding.is_finished(),
+            "the child should have stopped taking input"
+        );
+        assert!(alive(pid));
+        // The transport goes: the child is hung up even though its stdin is full.
+        drop(gone);
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while alive(pid) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "pid {pid} still runs");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the connection ends")
+            .unwrap();
+        feeding.abort();
+        drop(h);
     }
 }
