@@ -215,7 +215,55 @@ data class FleetSession(
     @SerialName("folder_bytes") val folderBytes: Long? = null,
     /** What the agent's cleanup did to its folder after it finished (`worktree removed (PR #42 merged)`). */
     val cleaned: String? = null,
+    /** Its model and effort, and a change waiting or failed (agents with [Capability.SESSION_MODEL]); null from older agents. */
+    @SerialName("model_info") val modelInfo: ModelInfo? = null,
 )
+
+/**
+ * A session's model and effort (`proto::ModelInfo`). Every field is optional: [model] and [effort]
+ * are the last answer's, [modelFlag] and [effortFlag] what the session (re)starts with (Claude
+ * Code's `respawnFlags`, where a pick made anywhere lands).
+ */
+@Serializable
+data class ModelInfo(
+    /** The last answer's model id (`claude-opus-5-5`, or a pool route such as `gpt-6-sol`). */
+    val model: String? = null,
+    /** The last answer's effort (`high`). */
+    val effort: String? = null,
+    /** `--model` it (re)starts with (`opus`, or a full id). */
+    @SerialName("model_flag") val modelFlag: String? = null,
+    /** `--effort` it (re)starts with; null when the profile's settings or the model decide. */
+    @SerialName("effort_flag") val effortFlag: String? = null,
+    /** Set (`CLAUDE_CODE_EFFORT_LEVEL`) when the environment fixes the effort, so a pick does nothing. */
+    @SerialName("effort_fixed_by") val effortFixedBy: String? = null,
+    /** A change waiting for the current turn to end, or (with [PendingModel.error]) the last one that failed. */
+    val pending: PendingModel? = null,
+)
+
+/** A model or effort change the agent holds until the session's turn ends (`proto::PendingModel`). */
+@Serializable
+data class PendingModel(
+    /** The asked-for model (`sonnet`, `default`); null keeps it. */
+    val model: String? = null,
+    /** The asked-for effort (`low`, `default`); null keeps it. */
+    val effort: String? = null,
+    /** Unix ms it was asked for. */
+    val since: Long = 0,
+    /** Why applying it failed; null while it waits. */
+    val error: String? = null,
+)
+
+/** What [CommandResult.modelChange] says about a model change. */
+object ModelChange {
+    /** The session restarted on it now. */
+    const val APPLIED = "applied"
+
+    /** It was stopped: it starts on it with the next message. */
+    const val NEXT_START = "next_start"
+
+    /** It was mid-turn: it switches when the turn ends ([ModelInfo.pending] until then). */
+    const val AFTER_TURN = "after_turn"
+}
 
 /** Where a move of a session between machines is (`proto::MoveStep`). */
 @Serializable(with = MoveStepSerializer::class)
@@ -356,6 +404,8 @@ data class ProfileInfo(
     val missing: Boolean = false,
     @SerialName("claude_version") val claudeVersion: String? = null,
     val commands: List<CommandInfo> = emptyList(),
+    /** Its settings' `model` (`opus`), when set; null otherwise and from older agents. */
+    @SerialName("default_model") val defaultModel: String? = null,
 )
 
 /** A TCP port a session's processes listen on, reachable on its machine's loopback. */
@@ -443,6 +493,9 @@ object ServerCapability {
 
     /** Starts sessions with no project (a dispatch's `folder`); an older server fails to place them. */
     const val HOME_FOLDER = "home_folder"
+
+    /** Changes a session's model and effort (`/fleet/v1/sessions/{id}/model`) and forwards a dispatch's `effort`. */
+    const val SESSION_MODEL = "session_model"
 }
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
@@ -457,6 +510,8 @@ data class CommandResult(
     @SerialName("session_id") val sessionId: String? = null,
     /** A rewind's answer ([RewindOutcome]). */
     val rewind: RewindOutcome? = null,
+    /** A model change's answer: `applied`, `next_start` or `after_turn` ([ModelChange]). */
+    @SerialName("model_change") val modelChange: String? = null,
 )
 
 @Serializable
@@ -505,6 +560,12 @@ object Capability {
      * session finishes): a dispatch with `folder`.
      */
     const val HOME_FOLDER = "home_folder"
+
+    /**
+     * Reports a session's model and effort ([FleetSession.modelInfo]), changes them, and takes a
+     * dispatch's `effort`. A view offers the control only when the server lists it too.
+     */
+    const val SESSION_MODEL = "session_model"
 }
 
 /** Where an upload stands on the server (`/fleet/v1/uploads/{id}`). */

@@ -25,6 +25,7 @@ import dev.pooltime.core.sessions.Targets
 import dev.pooltime.core.sessions.locationChoices
 import dev.pooltime.core.sessions.locationTarget
 import dev.pooltime.core.sessions.repoChoices
+import dev.pooltime.core.model.newSessionModelSupported
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,6 +73,12 @@ data class NewSessionUi(
     val profiles: List<ProfileOption> = emptyList(),
     /** The profile it will start in (the pick, else the filter's, else the machine's default). */
     val profile: String? = null,
+    /** The model picked (`sonnet`), or null for the profile's default. Not remembered between starts. */
+    val model: String? = null,
+    /** The effort picked (`low`), or null for the profile's default. */
+    val effort: String? = null,
+    /** The server and a machine it may start on take a model and effort: the pickers show. */
+    val canPickModel: Boolean = false,
     val sending: Boolean = false,
     val error: String? = null,
 ) {
@@ -115,6 +122,7 @@ class NewSessionViewModel(
             profiles = options,
             // Nothing named: the agent starts it in its default.
             profile = target?.profile ?: options.firstOrNull { it.default }?.id ?: options.firstOrNull()?.id,
+            canPickModel = newSessionModelSupported(snap, l.machine),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, NewSessionUi())
 
@@ -128,6 +136,12 @@ class NewSessionViewModel(
     fun setMachine(m: String?) = local.update { it.copy(machine = m, error = null) }
     fun setName(t: String) = local.update { it.copy(name = t) }
     fun setProfile(id: String?) = local.update { it.copy(pickedProfile = id, error = null) }
+
+    /** A model alias to start on, or null for the profile's default. */
+    fun setModel(model: String?) = local.update { it.copy(model = model, error = null) }
+
+    /** An effort level to start with, or null for the profile's default. */
+    fun setEffort(effort: String?) = local.update { it.copy(effort = effort, error = null) }
 
     fun addImage(ext: String, base64: String) {
         local.update {
@@ -160,7 +174,12 @@ class NewSessionViewModel(
         if (req.prompt.isBlank()) return Result.failure(IllegalStateException("write a prompt"))
         val name = l.name.trim().ifEmpty { req.name() }
         val target = dispatchTarget(snap, machine, profileFilter.current(), l.pickedProfile)
-        return Result.success(Resolved(repoName, subdir, target.machine, name, req.prompt, target.profile, folder))
+        // A pick only where it can be taken (the pickers hide otherwise; `@machine` in the prompt may name an older one).
+        val picked = l.model != null || l.effort != null
+        if (picked && !newSessionModelSupported(snap, target.machine)) {
+            return Result.failure(IllegalStateException("${target.machine ?: "no online machine"} can't start on a chosen model or effort (update its pooltime)"))
+        }
+        return Result.success(Resolved(repoName, subdir, target.machine, name, req.prompt, target.profile, folder, l.model, l.effort))
     }
 
     data class Resolved(
@@ -173,6 +192,9 @@ class NewSessionViewModel(
         val profile: String? = null,
         /** No project: [repo] is empty and [subdir] null. */
         val folder: Boolean = false,
+        /** The model and effort to start on; null for the profile's. */
+        val model: String? = null,
+        val effort: String? = null,
     )
 
     fun start() {
@@ -184,7 +206,7 @@ class NewSessionViewModel(
         local.update { it.copy(sending = true, error = null) }
         viewModelScope.launch {
             try {
-                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile, r.folder)
+                val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.images, r.profile, r.folder, r.model, r.effort)
                 local.value = NewSessionUi()
                 drafts.clear(DraftKeys.NEW_SESSION)
                 _started.tryEmit(Started(out.machine, out.result.sessionId, out.placement))

@@ -1,5 +1,11 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.core.model.DEFAULT_CHOICE
+import dev.pooltime.core.model.EFFORT_LEVELS
+import dev.pooltime.core.model.MODEL_OPTIONS
+import dev.pooltime.core.model.effortLabel
+import dev.pooltime.core.model.modelLabel
+
 import dev.pooltime.ui.components.scaffoldTopAndSides
 import dev.pooltime.ui.theme.Spacing
 import androidx.compose.foundation.layout.heightIn
@@ -131,6 +137,24 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
                     onPick = vm::setProfile,
                 )
             }
+            // Only where the server and a machine it may start on take them; not remembered between starts.
+            if (ui.canPickModel) {
+                Gap(12)
+                Picker(
+                    label = "Model",
+                    value = ui.model?.let(::modelLabel) ?: PROFILE_DEFAULT,
+                    options = listOf(PickerOption<String?>(PROFILE_DEFAULT, null)) +
+                        MODEL_OPTIONS.filter { it.id != DEFAULT_CHOICE }.map { PickerOption<String?>(it.label, it.id) },
+                    onPick = vm::setModel,
+                )
+                Gap(12)
+                Picker(
+                    label = "Effort",
+                    value = ui.effort?.let(::effortLabel) ?: PROFILE_DEFAULT,
+                    options = listOf(PickerOption<String?>(PROFILE_DEFAULT, null)) + EFFORT_LEVELS.map { PickerOption<String?>(effortLabel(it), it) },
+                    onPick = vm::setEffort,
+                )
+            }
             Gap(12)
             OutlinedTextField(
                 value = ui.name,
@@ -166,6 +190,7 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
 }
 
 private const val NO_PROJECT_LABEL = "No project"
+private const val PROFILE_DEFAULT = "Profile default"
 
 /** A picker entry: what it shows (with an optional line under it) and what picking it sets. */
 private data class PickerOption<T>(val text: String, val value: T, val secondary: String? = null)

@@ -7,9 +7,9 @@
 use std::path::PathBuf;
 
 use pooltime::fleet::proto::{
-    capability, Activity, ActivityKind, CommandInfo, CommandResult, FleetSession, Load,
-    MachineInfo, MachineRole, Placement, PrBadge, PrInfo, ProfileInfo, Repo, Resources,
-    SessionInfo, SessionState, SessionStatus, Snapshot, WorktreeInfo,
+    capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FleetSession,
+    Load, MachineInfo, MachineRole, ModelInfo, PendingModel, Placement, PrBadge, PrInfo,
+    ProfileInfo, Repo, Resources, SessionInfo, SessionState, SessionStatus, Snapshot, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -140,6 +140,7 @@ fn snapshot() -> Snapshot {
             capability::IMAGES,
             capability::PROFILES,
             capability::HOME_FOLDER,
+            capability::SESSION_MODEL,
         ]
         .map(String::from)
         .to_vec(),
@@ -178,6 +179,7 @@ fn snapshot() -> Snapshot {
                 missing: false,
                 claude_version: Some("2.1.0".into()),
                 commands: vec![command("standup", "command", "Summarize yesterday", None)],
+                default_model: Some("opus".into()),
             },
             ProfileInfo {
                 id: "claude-work".into(),
@@ -187,6 +189,7 @@ fn snapshot() -> Snapshot {
                 missing: false,
                 claude_version: Some("2.1.0".into()),
                 commands: Vec::new(),
+                default_model: None,
             },
         ],
         capacity: Some(6),
@@ -229,6 +232,14 @@ fn snapshot() -> Snapshot {
     working.info.attach_cmd =
         Some("env CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude --resume".into());
     working.placement = Some(placement());
+    // Picked for this session: Sonnet at high (the profile's default is Opus).
+    working.info.model_info = Some(ModelInfo {
+        model: Some("claude-sonnet-5-5".into()),
+        effort: Some("high".into()),
+        model_flag: Some("sonnet".into()),
+        effort_flag: Some("high".into()),
+        ..ModelInfo::default()
+    });
 
     let mut blocked = session(
         "mini-1",
@@ -242,6 +253,19 @@ fn snapshot() -> Snapshot {
     blocked.info.needs = Some("Drop the legacy users table? (y/n)".into());
     blocked.info.profile = Some("claude-work".into());
     blocked.info.profile_label = Some("Work".into());
+    // A change asked for mid-turn, applied when the turn ends.
+    blocked.info.model_info = Some(ModelInfo {
+        model: Some("claude-opus-5-5".into()),
+        effort: Some("medium".into()),
+        model_flag: Some("opus".into()),
+        pending: Some(PendingModel {
+            model: Some("haiku".into()),
+            effort: Some("low".into()),
+            since: T - MIN,
+            error: None,
+        }),
+        ..ModelInfo::default()
+    });
 
     let mut done = session("mini-1", 3, "add dark mode", app, SessionState::Done);
     done.info.status = Some(SessionStatus::Idle);
@@ -274,6 +298,14 @@ fn snapshot() -> Snapshot {
         },
     ];
     done.info.cleaned = Some("worktree removed (PR #42 merged)".into());
+    // On the profile's default, with the effort fixed by the environment.
+    done.info.model_info = Some(ModelInfo {
+        model: Some("claude-opus-5-5".into()),
+        effort: Some("low".into()),
+        model_flag: Some("opus".into()),
+        effort_fixed_by: Some("CLAUDE_CODE_EFFORT_LEVEL".into()),
+        ..ModelInfo::default()
+    });
 
     let mut failed = session("mini-1", 4, "flaky test hunt", app, SessionState::Failed);
     failed.info.finished_at = Some(T - 12 * MIN);
@@ -457,6 +489,17 @@ fn command_fixtures() {
         },
     });
     check("command_outcome.json", &pretty(&ok));
+    // A model change asked for mid-turn.
+    let model = json!({
+        "machine": "mini-1",
+        "result": CommandResult {
+            ok: true,
+            session_id: Some("a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c".into()),
+            model_change: Some(model_change::AFTER_TURN.into()),
+            ..CommandResult::default()
+        },
+    });
+    check("model_outcome.json", &pretty(&model));
     // A dispatch's answer: where the session went, and why (here over capacity, with a warning).
     let placed = json!({
         "machine": "mini-1",

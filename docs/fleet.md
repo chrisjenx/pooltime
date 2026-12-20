@@ -998,6 +998,30 @@ Limits keep a busy machine responsive: an agent's live post is at most about 512
 refuses more than 1 MiB), paging back reads at most the last 16 MiB of a transcript, and an agent
 runs at most four page or file-list reads at a time.
 
+## Model and effort
+
+Each session row carries `model_info`: the model and effort of its last answer (read from the end of
+its transcript), the `--model`/`--effort` it restarts with (its job's `respawnFlags`, where Claude
+Code also keeps a `/model` or `/effort` picked in a terminal), an effort fixed by
+`CLAUDE_CODE_EFFORT_LEVEL`, and a change still waiting for its turn to end. Agents and servers with
+the `session_model` capability serve:
+
+- `POST /fleet/v1/sessions/{id}/model` `{"model": "sonnet", "effort": "low"}` (either may be left
+  out; `"default"` goes back to the profile's): the agent sets the job's restart flags and restarts
+  an idle session on them (`model_change: "applied"`), only sets them on a stopped one, which starts
+  on them with its next message (`"next_start"`), and keeps the change for a busy session (a turn
+  running or just starting, or subagents, background shells or MCP tasks it started still
+  running) until that ends (`"after_turn"`; a failure, or a day of waiting, then shows in
+  `model_info.pending.error`). A session whose only pending work is a scheduled wake-up (`/loop`,
+  a session cron) is refused: a restart would lose the cron. It never writes the profile's
+  `settings.json`.
+- `effort` on `POST /fleet/v1/dispatch` (`claude --bg --effort=`), placed only on agents that list
+  `session_model`.
+
+It does not send `/model` through the reply path: with a warm prompt cache that opens Claude Code's
+"Switch model?" dialog, which nothing outside a terminal can answer, and it saves the profile's
+default. A restart costs the session's MCP connections and monitors, like a rewind's.
+
 ## Rewinding a session
 
 A session can be rewound to one of its earlier prompts, as Claude Code's own rewind (Esc Esc or

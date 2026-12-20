@@ -259,6 +259,28 @@ the app is killed stops: its tag turns red and you pick the file again.
 |---|---|---|---|
 | ![](img/mobile/android-composer-slash.png) | ![](img/mobile/android-composer-mention.png) | ![](img/mobile/android-composer-typing.png) | ![](img/mobile/android-composer-expanded.png) |
 
+## Model and effort
+
+The composer's row shows what the session runs on, beside `+`: `Opus 5.5 · high ▾` (the effort only
+when it was set for this session). Tap it for **Model and effort**: pick an effort (Low to Max, or
+**Use the profile's default effort**) and a model (Opus, Sonnet, Haiku, Fable or Default), then
+**Switch**. It changes this session only, never the profile's defaults.
+
+- An idle session is restarted on the new choice at once (`Now on Sonnet · low`); its next request
+  rereads the conversation without its cache.
+- Mid-turn, or while subagents or background shells it started still run, the change waits for
+  them to end (`Switches when this turn ends`); the button shows a spinner until then. A session
+  running a `/loop` or another scheduled wake-up refuses the change (a restart would lose it).
+- A stopped session starts on it with your next message.
+- A failed change puts an error icon on the button and says why once; open the sheet to see the
+  agent's message and **Try again**.
+
+The Details sheet lists the model and effort of the last answer and what the session restarts with,
+the session list shows a model pill when it differs from the profile's default, and **New session**
+has **Model** and **Effort** pickers. All of it needs the `session_model` capability on both the
+server and the session's machine; otherwise the button is not shown. How the agent does it:
+[fleet.md](fleet.md#model-and-effort).
+
 ## Rewinding a session
 
 As Claude Code's Esc Esc (`/rewind`): put the conversation, the code or both back to just before one

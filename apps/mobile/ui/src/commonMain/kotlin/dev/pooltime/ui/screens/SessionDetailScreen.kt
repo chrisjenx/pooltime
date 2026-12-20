@@ -91,6 +91,11 @@ import dev.pooltime.core.sessions.offlineMessage
 import androidx.compose.ui.platform.testTag
 import dev.pooltime.ui.components.Pill
 import dev.pooltime.ui.components.SectionLabel
+import dev.pooltime.core.model.ModelControl
+import dev.pooltime.core.model.readout
+import dev.pooltime.ui.screens.transcript.ModelButton
+import dev.pooltime.ui.screens.transcript.ModelDetailLines
+import dev.pooltime.ui.screens.transcript.ModelSheetContent
 import dev.pooltime.ui.components.StateGlyph
 import dev.pooltime.ui.components.prColor
 import dev.pooltime.ui.components.rememberHaptics
@@ -144,6 +149,7 @@ fun SessionDetailScreen(
     var info by remember { mutableStateOf(false) }
     var background by remember { mutableStateOf(false) }
     var pickMove by remember { mutableStateOf(false) }
+    var modelSheet by remember { mutableStateOf(false) }
     val rewind by vm.rewind.ui.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
@@ -307,6 +313,11 @@ fun SessionDetailScreen(
                     modifier = mod,
                     top = top,
                     showField = showField,
+                    extra = {
+                        (ui.model as? ModelControl.Shown)?.let { c ->
+                            ModelButton(c, onClick = { modelSheet = true })
+                        }
+                    },
                 )
             }
         }
@@ -463,6 +474,17 @@ fun SessionDetailScreen(
             }
         }
     }
+    val modelControl = ui.model as? ModelControl.Shown
+    if (modelSheet && modelControl != null) {
+        ModalBottomSheet(onDismissRequest = { modelSheet = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            ModelSheetContent(modelControl) { model, effort ->
+                // Closes at once; the button shows the change going.
+                modelSheet = false
+                haptics.confirm()
+                vm.changeModel(model, effort)
+            }
+        }
+    }
     if (background) {
         ModalBottomSheet(onDismissRequest = { background = false }) {
             BackgroundSheetContent(transcript.background, transcript.live, links)
@@ -587,6 +609,12 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
                 }
             }
         }
+    }
+    s.modelInfo?.let { info ->
+        Gap(20)
+        SectionLabel("Model")
+        Gap(6)
+        ModelDetailLines(readout(s, info)) { label, value -> Detail(label, value) }
     }
     Gap(20)
     SectionLabel("Details")

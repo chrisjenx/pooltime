@@ -296,7 +296,7 @@ impl Source for LocalSource {
         let d = self
             .setup
             .cli
-            .dispatch_with_model(&dir, &name, &p.prompt, p.model.as_deref())
+            .dispatch_with_model(&dir, &name, &p.prompt, p.model.as_deref(), None)
             .await?;
         Ok(StartResult {
             machine: self.setup.machine.clone(),

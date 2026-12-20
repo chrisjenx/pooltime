@@ -595,6 +595,15 @@ async fn report_loop(
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
                 updates.listed(&sessions);
+                // Model changes asked for mid-turn, for the sessions whose turn has ended.
+                for p in profiles.all() {
+                    let default = profiles.default().id.as_str();
+                    p.cli.apply_pending(
+                        sessions
+                            .iter()
+                            .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
+                    );
+                }
                 refs.apply(&mut sessions);
                 if cfg.tunnel.enabled {
                     ports.fill(&mut sessions, &home).await;
@@ -2174,6 +2183,7 @@ async fn execute(
         queued.command,
         Command::Dispatch { .. }
             | Command::Reply { .. }
+            | Command::SetModel { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
     );
@@ -3110,6 +3120,7 @@ async fn handle(
             profile,
             clone,
             folder,
+            effort,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -3196,7 +3207,7 @@ async fn handle(
             };
             let d = p
                 .cli
-                .dispatch_with_model(&dir, name, &prompt, model.as_deref())
+                .dispatch_with_model(&dir, name, &prompt, model.as_deref(), effort.as_deref())
                 .await?;
             if *folder {
                 if let Err(e) = super::cleanup::folders::set_session(&dir, &d.session_id) {
@@ -3254,6 +3265,19 @@ async fn handle(
             let text = super::images::attach(&super::images::dir(), text, images)?;
             cli.reply_session(session_id, &text).await?;
             Ok(done(session_id))
+        }
+        Command::SetModel {
+            session_id,
+            model,
+            effort,
+        } => {
+            let change = cli
+                .set_model(session_id, model.as_deref(), effort.as_deref())
+                .await?;
+            Ok(CommandResult {
+                model_change: Some(change.to_owned()),
+                ..done(session_id)
+            })
         }
         Command::MovePin { session_id, to } => {
             cli.move_pin(session_id, *to).await?;
@@ -3531,6 +3555,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::SetModel { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -3571,6 +3596,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::SetModel { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -3637,6 +3663,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Rename { .. } => "rename",
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
+        Command::SetModel { .. } => "set_model",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
         Command::Peek { .. } => "peek",
@@ -3701,6 +3728,7 @@ fn target_of(command: &Command) -> &str {
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::SetModel { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -4498,6 +4526,7 @@ esac
                 profile: profile.map(Into::into),
                 clone: None,
                 folder: false,
+                effort: None,
             }
         }
 

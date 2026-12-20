@@ -247,6 +247,11 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         started_ms: started_at,
         now_ms: now_ms(),
     });
+    let model_info = Some(super::model::info(
+        &session_id,
+        job.as_ref(),
+        transcript.as_deref(),
+    ));
     let info = SessionInfo {
         session_id,
         pinned: pin_order.is_some(),
@@ -284,6 +289,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         turn_origin: None,
         folder_bytes: None,
         cleaned: None,
+        model_info,
         // A pooltime peer stand-in for the session (moved to another machine, its job not yet
         // removed here) shares its ids, so Claude Code may list the stand-in's pid on the job:
         // that is not the session running here.

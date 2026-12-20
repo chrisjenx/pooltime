@@ -859,6 +859,9 @@ pub(crate) struct StartRequest {
     /// ignored); only machines listing [`capability::HOME_FOLDER`] take it.
     #[serde(default)]
     pub(crate) folder: bool,
+    /// `claude --bg --effort`; only machines listing [`capability::SESSION_MODEL`] take it.
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -900,6 +903,13 @@ pub(crate) async fn start_session(
             return Err(bad(format!("invalid model name {m:?}")));
         }
     }
+    if let Some(e) = req.effort.as_deref().filter(|e| !e.trim().is_empty()) {
+        if !crate::fleet::proto::valid_effort(e) {
+            return Err(bad(format!(
+                "invalid effort {e:?}: low, medium, high, xhigh, max or default"
+            )));
+        }
+    }
     if let Some(r) = req.client_ref.as_deref() {
         if !crate::fleet::proto::valid_client_ref(r) {
             return Err(bad(format!("invalid client_ref {r:?}")));
@@ -907,20 +917,28 @@ pub(crate) async fn start_session(
     }
     state.refresh_weights();
     let profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
-    let needs = if req.folder {
-        // Newer than every other dispatch capability; an older agent would look for a repo.
-        capability::HOME_FOLDER
-    } else if profile {
-        // An older agent would quietly start it in its default profile.
-        capability::PROFILES
-    } else if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-        // An older agent would quietly start it on its default model.
-        capability::MODEL
-    } else if req.images.is_empty() {
-        capability::DISPATCH
-    } else {
-        capability::IMAGES
-    };
+    // Every capability the start needs: an agent without one would refuse it, or quietly
+    // start it otherwise (in its default profile, on its default model or effort).
+    let mut needs = vec![capability::DISPATCH];
+    if req.folder {
+        needs.push(capability::HOME_FOLDER);
+    }
+    if profile {
+        needs.push(capability::PROFILES);
+    }
+    if req.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        needs.push(capability::MODEL);
+    }
+    if req
+        .effort
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty() && e != "default")
+    {
+        needs.push(capability::SESSION_MODEL);
+    }
+    if !req.images.is_empty() {
+        needs.push(capability::IMAGES);
+    }
     let wanted_profile = req.profile.clone().unwrap_or_default();
     let allowed = |r: &crate::fleet::proto::MachineReport| match origin {
         StartOrigin::View => true,
@@ -941,7 +959,7 @@ pub(crate) async fn start_session(
         let placed = reg.place_among(
             target,
             super::placement::parse_target(req.machine.as_deref()),
-            needs,
+            &needs,
             now,
             &allowed,
         )?;
@@ -967,6 +985,9 @@ pub(crate) async fn start_session(
             profile: req.profile.filter(|p| !p.trim().is_empty()),
             clone,
             folder: req.folder,
+            effort: req
+                .effort
+                .filter(|e| !e.trim().is_empty() && e != "default"),
         };
         let (id, rx) = reg
             .enqueue_placed(&placed, command, now)
@@ -1035,6 +1056,14 @@ struct PinOrderRequest {
 struct PeekRequest {
     #[serde(default)]
     tools: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ModelRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1117,6 +1146,18 @@ async fn session_action(
             Command::Peek {
                 session_id: session_id.clone(),
                 tools: req.tools.map(|t| t.min(50)),
+            }
+        }
+        "model" => {
+            let req: ModelRequest = json_body(&body, r#"{"model": "sonnet", "effort": "low"}"#)?;
+            let blank = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+            let (model, effort) = (blank(req.model), blank(req.effort));
+            crate::fleet::claude::model::check(model.as_deref(), effort.as_deref())
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+            Command::SetModel {
+                session_id: session_id.clone(),
+                model,
+                effort,
             }
         }
         "reply" => {

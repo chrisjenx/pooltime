@@ -1,5 +1,7 @@
 package dev.pooltime.core.vm
 
+import dev.pooltime.core.model.modelPill
+
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.FleetSession
@@ -68,6 +70,8 @@ data class SessionsUi(
     val tagRows: Boolean = false,
     /** The offline rows' marks (machine, since when, or reconnecting), by session id. */
     val offline: Map<String, OfflineMark> = emptyMap(),
+    /** Model pills of rows whose model is off their profile's default ([modelPill]), by session id. */
+    val modelPills: Map<String, String> = emptyMap(),
 )
 
 private data class ListPrefs(
@@ -124,6 +128,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             showSwitcher = showsSwitcher(profiles),
             tagRows = filter == ProfileFilter.All && showsSwitcher(profiles),
             offline = offlineMarks(snap),
+            modelPills = snap?.let { sn -> secs.flatMap { it.sessions }.mapNotNull { s -> modelPill(s, sn)?.let { s.sessionId to it } }.toMap() }.orEmpty(),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
 

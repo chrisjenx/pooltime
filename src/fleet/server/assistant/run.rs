@@ -3978,6 +3978,7 @@ mod tests {
                 "weights",
                 "attach",
                 "home_folder",
+                "session_model",
                 "move"
             ]
         );
