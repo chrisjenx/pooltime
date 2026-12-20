@@ -48,6 +48,29 @@ interface PushProvider {
 
     /** The device's push token, initialising Firebase from [config] if the build has no config; null when push cannot work here. */
     suspend fun token(config: PushConfig): String?
+
+    /** What the app does with pushes, sent with its settings ([PushCaps]). */
+    val caps: PushCaps get() = PushCaps(draws = platform == "android", clears = true)
+}
+
+/**
+ * What this app does with pushes, told to the server with its notification settings (`prefs`):
+ * [draws] its own notifications from data-only messages (Android: grouped, replaced, removed in the
+ * background), and [clears] them on a `clear` message. Older apps send neither and get today's
+ * messages.
+ */
+data class PushCaps(val draws: Boolean, val clears: Boolean)
+
+/** The `prefs` object of `push/register` and `push/prefs`: the settings, with [caps] if given. */
+fun pushPrefsJson(prefs: NotificationPrefs, caps: PushCaps?): kotlinx.serialization.json.JsonObject {
+    val base = FleetJson.encodeToJsonElement(NotificationPrefs.serializer(), prefs) as kotlinx.serialization.json.JsonObject
+    if (caps == null) return base
+    return kotlinx.serialization.json.JsonObject(
+        base + mapOf(
+            "draws" to kotlinx.serialization.json.JsonPrimitive(caps.draws),
+            "clears" to kotlinx.serialization.json.JsonPrimitive(caps.clears),
+        ),
+    )
 }
 
 /** No push on this build (and in tests by default). */
@@ -143,26 +166,28 @@ class PushRegistrar(
             }
             tokens.value = token
             val notify = settings.settings.value.notify
-            val sent = FleetJson.encodeToString(NotificationPrefs.serializer(), notify)
+            val caps = provider.caps
+            // With the capabilities: an app upgraded to draw its own sends them once.
+            val sent = pushPrefsJson(notify, caps).toString()
             // The server knows no device of this view (it lost or dropped the token, say): register
             // again even if this device remembers doing so.
             if (registered() != server to token || config.registered == 0) {
                 // A token registered elsewhere (another server, or before a rotation) is replaced.
                 registered()?.let { (srv, old) -> if (srv == server && old != token) runCatching { api.pushUnregister(old) } }
-                val kept = api.pushRegister(token, provider.platform, notify)
+                val kept = api.pushRegister(token, provider.platform, notify, caps)
                 prefs.set(KEY, "$server\n$token")
                 prefs.set(SENT, if (kept) sent else null)
             } else if (prefs.get(SENT) != sent) {
                 // Settings changed (or were never kept: an app upgraded from before them, or a
                 // server from before them, which may have been upgraded since).
                 val kept = try {
-                    api.pushPrefs(token, notify)
+                    api.pushPrefs(token, notify, caps)
                     true
                 } catch (e: ApiError.Server) {
                     if (e.status != 404) throw e
                     // The server does not know this device after all (or has no `push/prefs`):
                     // register it afresh.
-                    api.pushRegister(token, provider.platform, notify)
+                    api.pushRegister(token, provider.platform, notify, caps)
                 }
                 prefs.set(SENT, if (kept) sent else null)
             }

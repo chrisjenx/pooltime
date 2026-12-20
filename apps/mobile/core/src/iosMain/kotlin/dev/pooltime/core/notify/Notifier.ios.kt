@@ -11,7 +11,7 @@ import platform.UserNotifications.UNNotificationSound
 import platform.UserNotifications.UNUserNotificationCenter
 
 /**
- * Local notifications on iOS, threaded per [NotifyCategory] like the server's pushes (whose
+ * Local notifications on iOS, threaded per group (profile label or `pooltime`) like the server's pushes (whose
  * interruption level the server sets: Finished is passive). Permission is asked the first time one is needed. The Swift shell
  * sets the notification-centre delegate that shows banners while the app is in the foreground and
  * opens `pooltime://session/<id>` on tap.
@@ -33,6 +33,7 @@ class IosNotifier : Notifier {
                 ),
             ),
         )
+        shared = this
     }
 
     override fun waiting(alert: WaitingAlert) {
@@ -41,8 +42,9 @@ class IosNotifier : Notifier {
                 setTitle(alert.title)
                 setBody(alert.body)
                 setSound(UNNotificationSound.defaultSound)
-                // Stacks with the server's Needs you pushes (their APNs thread-id is the category).
-                setThreadIdentifier(NotifyCategory.NeedsInput.key)
+                // Stacks with the server's pushes for the same profile (their APNs thread-id).
+                setThreadIdentifier(alert.group)
+                alert.profile?.let { setSubtitle(it) }
                 setCategoryIdentifier(CATEGORY)
                 setUserInfo(mapOf<Any?, Any?>("session" to alert.sessionId))
             }
@@ -72,9 +74,35 @@ class IosNotifier : Notifier {
         }
     }
 
+    override fun clearFinished() {
+        center.getDeliveredNotificationsWithCompletionHandler { delivered ->
+            val gone = delivered.orEmpty().mapNotNull { it as? UNNotification }
+                .filter {
+                    // A push carries its category in its data; older servers threaded by category.
+                    it.request.content.userInfo["category"] == NotifyCategory.Finished.key ||
+                        it.request.content.threadIdentifier == NotifyCategory.Finished.key
+                }
+                .map { it.request.identifier }
+            if (gone.isNotEmpty()) center.removeDeliveredNotificationsWithIdentifiers(gone)
+        }
+    }
+
     private fun id(sessionId: String) = "session-$sessionId"
 
-    private companion object {
-        const val CATEGORY = "waiting"
+    companion object {
+        private const val CATEGORY = "waiting"
+
+        /** The app's notifier once Koin made it; a push that woke the app first gets one of its own. */
+        private var shared: IosNotifier? = null
+
+        /**
+         * A background push (`content-available`) the app delegate hands over: a `clear` removes
+         * that session's notifications, or every Finished one. True when it was one.
+         */
+        fun handleRemote(userInfo: Map<Any?, *>): Boolean {
+            val data = userInfo.entries.mapNotNull { (k, v) -> (k as? String)?.let { key -> (v as? String)?.let { key to it } } }.toMap()
+            if (data["event"] != "clear") return false
+            return applyClear(shared ?: IosNotifier(), data)
+        }
     }
 }

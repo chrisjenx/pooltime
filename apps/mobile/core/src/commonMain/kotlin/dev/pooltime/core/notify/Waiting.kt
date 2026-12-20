@@ -18,8 +18,41 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
-/** A session that has just started waiting for an answer. */
-data class WaitingAlert(val sessionId: String, val title: String, val body: String)
+/**
+ * A session that has just started waiting for an answer. [group] stacks it with the server's pushes
+ * for the same profile ([groupOf]); [profile] is the label shown beside it, if any.
+ */
+data class WaitingAlert(
+    val sessionId: String,
+    val title: String,
+    val body: String,
+    val group: String = DEFAULT_GROUP,
+    val profile: String? = null,
+)
+
+/** The group (Android) / thread (iOS) of notifications not tied to a profile, as the server names it. */
+const val DEFAULT_GROUP = "pooltime"
+
+/**
+ * The notification group of [s], as the fleet server keys its pushes: the session's profile label
+ * when the fleet spans two or more profiles, else [DEFAULT_GROUP].
+ */
+fun groupOf(s: FleetSession, snap: Snapshot): String {
+    val label = s.profileLabel?.takeIf { it.isNotBlank() } ?: return DEFAULT_GROUP
+    val labels = snap.sessions.mapNotNullTo(HashSet()) { it.profileLabel?.takeIf(String::isNotBlank) }
+    return if (labels.size >= 2) label else DEFAULT_GROUP
+}
+
+/**
+ * Applies a `clear` data push (docs/push.md) to [notifier]: `session` removes that session's
+ * notifications, `scope: finished` every Finished one. False when [data] is no clear.
+ */
+fun applyClear(notifier: Notifier, data: Map<String, String?>): Boolean {
+    if (data["event"] != "clear") return false
+    data["session"]?.takeIf { it.isNotBlank() }?.let(notifier::clear)
+    if (data["scope"] == "finished") notifier.clearFinished()
+    return true
+}
 
 /** Shows a local notification; the platform decides how (and asks for permission once). */
 interface Notifier {
@@ -30,6 +63,9 @@ interface Notifier {
 
     /** Clears every notification of the app except those of the sessions in [waiting]. */
     fun clearAllBut(waiting: Set<String>)
+
+    /** Clears every Finished notification (the owner is at a view, which shows them). */
+    fun clearFinished()
 }
 
 /**
@@ -49,7 +85,7 @@ class WaitingWatcher {
         if (before == null) return emptyList<WaitingAlert>() to emptyList()
         val started = snap.sessions.filter { it.state == SessionState.Blocked && before[it.sessionId] != SessionState.Blocked }
         val ended = before.filter { (id, st) -> st == SessionState.Blocked && now[id] != SessionState.Blocked }.keys.toList()
-        return started.map(::alertOf) to ended
+        return started.map { alertOf(it, snap) } to ended
     }
 
     /** Forget the baseline (the stream reconnected; its first snapshot is the new baseline). */
@@ -58,7 +94,7 @@ class WaitingWatcher {
     }
 }
 
-fun alertOf(s: FleetSession): WaitingAlert {
+fun alertOf(s: FleetSession, snap: Snapshot? = null): WaitingAlert {
     val name = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
     // `needs` is the question itself; `waiting_for` only says what kind of answer.
     val what = s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
@@ -68,7 +104,14 @@ fun alertOf(s: FleetSession): WaitingAlert {
     }
     val line = what.lineSequence().firstOrNull() ?: what
     // Short: notifications can show on screens others see.
-    return WaitingAlert(s.sessionId, name, if (line.length > 100) line.take(99).trimEnd() + "…" else line)
+    val group = snap?.let { groupOf(s, it) } ?: DEFAULT_GROUP
+    return WaitingAlert(
+        s.sessionId,
+        name,
+        if (line.length > 100) line.take(99).trimEnd() + "…" else line,
+        group = group,
+        profile = s.profileLabel.takeIf { group != DEFAULT_GROUP },
+    )
 }
 
 /**
@@ -94,6 +137,9 @@ object AppForeground {
  *   list already shows it, and [inApp] carries a quiet in-app cue instead. Coming back to the
  *   foreground clears the notifications of sessions that no longer wait (local ones and remote
  *   pushes alike), once the stream's first fresh snapshot says which still do.
+ *
+ * - While the owner is at a pooltime view ([Snapshot.ownerActive]): no system notification either;
+ *   the fleet server holds its pushes then too, so the phone stays quiet whichever path would ping.
  *
  * It sees what the stream sees, which runs while the app is open; remote push covers the rest.
  */
@@ -151,7 +197,10 @@ class WaitingNotifications(
                         }
                         if (!notificationsOn()) return@collect
                         val fresh = started.filter { it.sessionId != viewing }
-                        if (shown) fresh.forEach { cues.tryEmit(it) } else fresh.forEach(notifier::waiting)
+                        when {
+                            shown -> fresh.forEach { cues.tryEmit(it) }
+                            !snap.ownerActive -> fresh.forEach(notifier::waiting)
+                        }
                     }
                 }
             }
