@@ -262,8 +262,11 @@ async fn logout(
 
 /// `POST /fleet/v1/mcp-broker/{profile}/{name}/adopt`: take a sign-in Claude Code made on a
 /// machine (`pooltime agent mcp adopt`), refresh it once and broker it. Adding a name is the
-/// owner's call, as for `login`: an admin token, or a machine the owner allowed on the server
-/// (`pooltime server mcp allow-adopt MACHINE`). Any machine may hand over a sign-in for a name
+/// owner's call, as for `login`: an admin token, a machine the owner allowed on the server
+/// (`pooltime server mcp allow-adopt MACHINE`), or the machine the owner named as where it
+/// signs in (`pooltime server secret allow-adopt MACHINE`, which publishes its command-line
+/// sign-ins too): so a new plugin's server signed in to there moves with no step on the server.
+/// Any machine may hand over a sign-in for a name
 /// already brokered at the same URL (the same right `login` gives it). Pointing a name at
 /// another URL stays an admin's. The body holds tokens: never logged.
 async fn adopt(
@@ -281,10 +284,14 @@ async fn adopt(
     let admin = p.role == Role::Admin;
     let may_add = admin || {
         let (store, n, pr) = (b.store.clone(), p.name.clone(), profile.clone());
-        tokio::task::spawn_blocking(move || store.may_adopt(&n, &pr))
-            .await
-            .map_err(|e| internal(e.into()))?
-            .map_err(internal)?
+        let sync = state.sync.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            Ok(store.may_adopt(&n, &pr)?
+                || sync.is_some_and(|s| s.may_adopt_secrets(&n).unwrap_or(false)))
+        })
+        .await
+        .map_err(|e| internal(e.into()))?
+        .map_err(internal)?
     };
     let who = mcp::Adopter {
         name: p.name.clone(),

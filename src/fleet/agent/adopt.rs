@@ -8,14 +8,25 @@
 //! 1. Each signed-in HTTP server of the default profile is found in its config: a plugin's
 //!    (`plugin:<plugin>:<server>`, brokered as `<server>`), the user scope's, or a repo's (local
 //!    scope or `.mcp.json`, brokered bound to that repo, as `server mcp login --repo`).
-//! 2. Its client id (and secret) and refresh token go to the fleet server over this machine's
+//! 2. It is taken out of Claude Code's store, a copy kept by this machine
+//!    (`<fleet dir>/mcp-adopt-held-<profile>.json`, 0600), so no running session can refresh it
+//!    while the broker does (two refreshers of one rotating refresh token sign each other out).
+//!    With sessions running, the store is looked at again a moment later: a session that
+//!    refreshed it just then wrote its successor back, which stays (moved at a later pass).
+//! 3. Its client id (and secret) and refresh token go to the fleet server over this machine's
 //!    own authenticated channel (`POST /fleet/v1/mcp-broker/{profile}/{name}/adopt`), which
 //!    refreshes once to prove them and stores them as `server mcp login` would.
-//! 3. Only once the server answered does this machine stop using its copy: the name is recorded
-//!    as adopted (`<fleet dir>/mcp-adopted-<profile>.json`), so this machine uses the broker for
-//!    it whatever `[mcp_broker] use` says (the broker's entry replaces the server's and the
-//!    upstream URL is denied, so Claude Code here never reaches it, nor refreshes, again), and the
-//!    entry is taken out of Claude Code's credential store. A failure changes nothing here.
+//! 4. Once the server took it, the name is recorded as adopted
+//!    (`<fleet dir>/mcp-adopted-<profile>.json`), so this machine uses the broker for it whatever
+//!    `[mcp_broker] use` says (the broker's entry replaces the server's and the upstream URL is
+//!    denied, so Claude Code here never reaches it, nor refreshes, again; a running session's
+//!    next connection goes through the broker). Anything a session wrote back meanwhile goes too:
+//!    the broker's proved sign-in wins. Refused or failed: the copy goes back into the store as
+//!    it was. No answer: the copy stays held and the next pass asks again.
+//!
+//! When the store can't be edited (the agent never lets macOS ask about the Keychain), a
+//! sign-in moves while it stays in the store only if no session would refresh it meanwhile: no
+//! session runs, or its access token is good for longer than a move takes.
 //!
 //! The server answers `adopted-before` for this very sign-in handed over earlier (its answer
 //! lost; the server finishes an adopt even when this machine stops waiting): this machine's copy
@@ -52,6 +63,10 @@ pub struct AdoptedName {
     /// Where it was configured: `plugin <name>`, `user`, `local`, `project`.
     pub source: String,
     pub at_ms: u64,
+    /// The hash of the refresh token the broker took from here (never the token): a copy of it
+    /// a session writes back into Claude Code's store is used up, and taken out again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handed: Option<String>,
 }
 
 impl AdoptedName {
@@ -82,7 +97,7 @@ pub fn adopted(state_dir: &Path, profile: &str) -> Vec<AdoptedName> {
         .unwrap_or_default()
 }
 
-fn record(state_dir: &Path, profile: &str, a: AdoptedName) -> Result<()> {
+fn record_name(state_dir: &Path, profile: &str, a: AdoptedName) -> Result<()> {
     let mut list = adopted(state_dir, profile);
     list.retain(|x| !(x.name == a.name && x.repo == a.repo));
     list.push(a);
@@ -441,7 +456,11 @@ pub struct Pass<'a> {
     /// The HTTP client to the fleet server (default: the agent's own, as it trusts it).
     pub client: Option<reqwest::Client>,
     /// The Claude Code processes using the profile ([`claude_processes`]; tests give none).
+    /// They don't stop a pass: with any running, a sign-in taken out of the store is left
+    /// [`SETTLE`]-long before it is handed over.
     pub sessions: fn(&Path, &Path) -> Vec<String>,
+    /// [`SETTLE`] (tests: none).
+    pub settle: std::time::Duration,
 }
 
 /// Profiles whose sign-ins are never read or moved: a work profile's belong to another account.
@@ -518,8 +537,7 @@ pub fn process_of_profile(line: &str, dir: &Path, home: &Path) -> bool {
 }
 
 /// The Claude Code processes of this user using the profile in `config_dir` (`pid: program`):
-/// a running session may refresh a sign-in while it moves. `ps` failing counts as one running
-/// (nothing is known, so nothing moves).
+/// a running session may refresh a sign-in while it moves. `ps` failing counts as one running.
 pub fn claude_processes(config_dir: &Path, home: &Path) -> Vec<String> {
     let me = std::process::id().to_string();
     // macOS: `-E` adds each process's environment after its arguments.
@@ -601,7 +619,165 @@ fn req(
     .timeout(std::time::Duration::from_secs(90))
 }
 
+/// A copy of Claude Code's sign-ins this machine holds while one is out of Claude Code's store
+/// (handed to the broker, its answer not settled yet): put back as it was unless the broker took
+/// it. A credential file (0600 in the fleet dir, like Claude Code's own `.credentials.json`),
+/// gone once the hand-over is settled.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Pending {
+    /// What is recorded once the broker took it.
+    record: AdoptedName,
+    keys: Vec<String>,
+    held: Vec<mcp_oauth::Held>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PendingFile {
+    pending: Vec<Pending>,
+}
+
+fn pending_file(state_dir: &Path, profile: &str) -> PathBuf {
+    state_dir.join(format!("mcp-adopt-held-{profile}.json"))
+}
+
+fn lock_file(state_dir: &Path, profile: &str) -> PathBuf {
+    state_dir.join(format!("mcp-adopt-{profile}.lock"))
+}
+
+fn load_pending(state_dir: &Path, profile: &str) -> Vec<Pending> {
+    std::fs::read(pending_file(state_dir, profile))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PendingFile>(&b).ok())
+        .map(|f| f.pending)
+        .unwrap_or_default()
+}
+
+fn save_pending(state_dir: &Path, profile: &str, list: Vec<Pending>) -> Result<()> {
+    let f = pending_file(state_dir, profile);
+    if list.is_empty() {
+        return match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    crate::fsutil::create_private_dir(state_dir)?;
+    crate::fsutil::atomic_write(
+        &f,
+        &serde_json::to_vec(&PendingFile { pending: list })?,
+        0o600,
+    )?;
+    Ok(())
+}
+
+fn same_place(a: &AdoptedName, b: &AdoptedName) -> bool {
+    a.name == b.name && a.repo == b.repo
+}
+
+fn put_pending(state_dir: &Path, profile: &str, p: Pending) -> Result<()> {
+    let mut list = load_pending(state_dir, profile);
+    list.retain(|x| !same_place(&x.record, &p.record));
+    list.push(p);
+    save_pending(state_dir, profile, list)
+}
+
+fn drop_pending(state_dir: &Path, profile: &str, record: &AdoptedName) -> Result<()> {
+    let mut list = load_pending(state_dir, profile);
+    list.retain(|x| !same_place(&x.record, record));
+    save_pending(state_dir, profile, list)
+}
+
+/// The hash a hand-over is known by (as the fleet server keeps it): never the token.
+fn token_hash(refresh_token: Option<&str>) -> Option<String> {
+    refresh_token.map(|t| crate::fleet::sync::sha256_hex(t.as_bytes()))
+}
+
+fn record_of(c: &Candidate) -> AdoptedName {
+    AdoptedName {
+        name: c.name.clone(),
+        repo: c.repo.clone(),
+        url: c.url.clone(),
+        path: c.source.path().map(|p| p.to_string_lossy().into_owned()),
+        source: c.source.describe(),
+        at_ms: 0,
+        handed: None,
+    }
+}
+
+fn source_of(a: &AdoptedName) -> Source {
+    let path = || PathBuf::from(a.path.clone().unwrap_or_default());
+    match a.source.as_str() {
+        "local" => Source::Local(path()),
+        "project" => Source::Project(path()),
+        s => match s.strip_prefix("plugin ") {
+            Some(p) => Source::Plugin(p.to_owned()),
+            None => Source::User,
+        },
+    }
+}
+
+impl Pending {
+    fn candidate(&self) -> Option<Candidate> {
+        let cred = self
+            .held
+            .iter()
+            .filter_map(mcp_oauth::Held::cred)
+            .find(|c| c.refresh_token.is_some())?;
+        Some(Candidate {
+            name: self.record.name.clone(),
+            repo: self.record.repo.clone(),
+            url: self.record.url.clone(),
+            source: source_of(&self.record),
+            cred,
+            keys: self.keys.clone(),
+        })
+    }
+}
+
+/// The sign-ins in Claude Code's store that the broker took from here before (the same
+/// refresh token, by its hash), written back by a session that held an older copy of the store:
+/// used up, so they go. Never one of a name kept here (`--skip`).
+pub fn stale_copies(creds: &[McpCred], adopted: &[AdoptedName], skip: &[String]) -> Vec<String> {
+    creds
+        .iter()
+        .filter(|c| {
+            let h = token_hash(c.refresh_token.as_deref());
+            h.is_some()
+                && adopted.iter().any(|a| {
+                    a.handed.is_some()
+                        && a.handed == h
+                        && !skip.contains(&a.name)
+                        && same_url(&a.url, &c.server_url)
+                })
+        })
+        .map(|c| c.key.clone())
+        .collect()
+}
+
+/// How long a sign-in's access token must still be good for it to be moved while it stays in
+/// Claude Code's store (when the store can't be edited): Claude Code refreshes one only near its
+/// expiry (or after the server turned it down), so no session refreshes it while it moves.
+const COPY_MARGIN_MS: u64 =
+    REFRESH_WINDOW_MS + ADOPT_ANSWER_WAIT.as_millis() as u64 + 5 * 60 * 1000;
+
+/// Whether no session will refresh `c` for longer than a move takes.
+fn lasts_the_move(c: &McpCred, now_ms: u64) -> bool {
+    c.expires_ms == 0 || c.expires_ms > now_ms + COPY_MARGIN_MS
+}
+
+/// How long a sign-in taken out of the store is left before it is handed over, while sessions
+/// run: a session refreshing it at that moment writes its successor back meanwhile.
+pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// One pass: plan, then hand each sign-in over and switch this machine to the broker for it.
+///
+/// Claude Code sessions may keep running. Each sign-in is first taken out of Claude Code's
+/// store (a copy kept by this machine, [`Pending`]) so no session can refresh it while the
+/// broker does; a session that wrote a newer one back meanwhile keeps it (moved at a later
+/// pass). It is put back as it was unless the broker took it; once the broker took it, the
+/// name's upstream is denied here (the agent's next pass), so a running session never reaches
+/// it again and uses the broker at its next connection.
 pub async fn run(p: &Pass<'_>) -> Report {
     let mut report = Report::default();
     if refused_profile(p.profile, p.config_dir) {
@@ -653,10 +829,11 @@ pub async fn run(p: &Pass<'_>) -> Report {
                 why: "a claude.ai connector: signed in on claude.ai, not by Claude Code here; out of scope".into(),
             });
         }
-        Ok((c, notes, errors))
+        let stale = stale_copies(&creds, &adopted, &skip);
+        Ok((c, notes, errors, stale))
     })
     .await;
-    let (cands, notes, errors) = match planned {
+    let (cands, notes, errors, stale) = match planned {
         Ok(Ok(x)) => x,
         Ok(Err(why)) => {
             report.blocked = Some(why);
@@ -684,33 +861,55 @@ pub async fn run(p: &Pass<'_>) -> Report {
         .into_iter()
         .filter(|c| wanted(&c.label(), &c.name))
         .collect();
-    // A session still running may refresh a sign-in while it moves; providers that catch a
-    // reused refresh token then sign out both copies. Wait until none runs.
-    if !cands.is_empty() {
-        let running = (p.sessions)(p.config_dir, p.home);
-        if !running.is_empty() {
-            let why = format!(
-                "{} Claude Code process(es) use this profile ({}): one may refresh a sign-in while \
-                 it moves. Quit them (and `claude daemon stop`), then run this again{}",
-                running.len(),
-                running.join(", "),
-                if p.dry_run { "" } else { "; nothing moved" }
-            );
-            if !p.dry_run {
-                report.blocked = Some(why);
-                return report;
-            }
-            report.kept.push(Note {
-                label: "sessions".into(),
-                why,
-            });
-        }
-    }
-    if p.dry_run || cands.is_empty() {
+    if p.dry_run {
         report.moved = cands
             .iter()
             .map(|c| (c.label(), "would be moved".to_owned()))
             .collect();
+        return report;
+    }
+    // One pass at a time (the agent's tick and a terminal's run): each takes sign-ins out of
+    // the store and keeps them in one file.
+    let _one = match crate::fsutil::create_private_dir(p.state_dir)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| {
+            Ok(crate::fsutil::FileLock::try_acquire(&lock_file(
+                p.state_dir,
+                p.profile,
+            ))?)
+        }) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            report.blocked = Some(
+                "another pass is moving sign-ins (the agent's, or another terminal's): nothing \
+                 moved; try again in a minute"
+                    .into(),
+            );
+            return report;
+        }
+        Err(e) => {
+            report.blocked = Some(format!("{e:#}"));
+            return report;
+        }
+    };
+    if !stale.is_empty() {
+        let (stores_of, config_dir, home) =
+            (p.stores, p.config_dir.to_path_buf(), p.home.to_path_buf());
+        let gone = tokio::task::spawn_blocking(move || {
+            mcp_oauth::remove(&stores_of(&config_dir, &home), &stale)
+        })
+        .await;
+        if let Ok(Ok(w)) = gone {
+            if !w.is_empty() {
+                report.kept.push(Note {
+                    label: "credential store".into(),
+                    why: "a used-up copy of a sign-in the broker took from here came back (a session wrote an older store): taken out again".into(),
+                });
+            }
+        }
+    }
+    let pending = load_pending(p.state_dir, p.profile);
+    if cands.is_empty() && pending.is_empty() {
         return report;
     }
     let http = match p.client.clone().map_or_else(|| http(p.cfg), Ok) {
@@ -720,6 +919,44 @@ pub async fn run(p: &Pass<'_>) -> Report {
             return report;
         }
     };
+    // Hand-overs a pass before left unsettled (no answer, or this machine stopped): asked
+    // about again with the same sign-in, which the server knows by its hash.
+    for item in &pending {
+        match item.candidate() {
+            Some(c) => {
+                // Not reaching the server now says nothing about the earlier send: still held.
+                let handed = match hand_over(&http, p, &c).await {
+                    Handed::Unreached(_) => Handed::Unknown(
+                        "couldn't reach the fleet server to settle an earlier hand-over".into(),
+                    ),
+                    h => h,
+                };
+                settle(p, &c, &item.held, handed, &mut report).await;
+            }
+            None => {
+                let r = blocking(p, {
+                    let item = item.clone();
+                    move |h| {
+                        for held in &item.held {
+                            let _ = mcp_oauth::put_back(&h.stores(), held);
+                        }
+                        drop_pending(&h.state_dir, &h.profile, &item.record)
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                })
+                .await;
+                if let Err(why) = r {
+                    report.failed.push(Note {
+                        label: item.record.label(),
+                        why,
+                    });
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return report;
+    }
     let list: Vec<McpBrokered> = match req(
         &http,
         p.cfg,
@@ -748,11 +985,18 @@ pub async fn run(p: &Pass<'_>) -> Report {
             return report;
         }
     };
+    let running = (p.sessions)(p.config_dir, p.home);
     for c in cands {
+        if pending
+            .iter()
+            .any(|x| same_place(&x.record, &record_of(&c)))
+        {
+            continue;
+        }
         let brokered = list
             .iter()
             .find(|b| b.profile == p.profile && b.name == c.name && b.repo == c.repo);
-        let outcome = match brokered {
+        match brokered {
             Some(b) if !same_url(&b.url, &c.url) => {
                 report.kept.push(Note {
                     label: c.label(),
@@ -765,32 +1009,271 @@ pub async fn run(p: &Pass<'_>) -> Report {
             }
             // Brokered and working, and not from here: no need to send anything. One this
             // machine handed over (an answer lost) is asked about, so its used-up copy goes.
+            // This machine's sign-in stays where it is, unused once the broker's entry and the
+            // deny are in.
             Some(b) if b.status == "ok" && b.adopted_from.as_deref() != Some(&p.cfg.machine) => {
-                "already".to_owned()
-            }
-            _ => match hand_over(&http, p, &c).await {
-                Ok(o) => o,
-                Err(why) => {
-                    report.failed.push(Note {
+                match switch(p, &c, false).await {
+                    Ok(()) => report.moved.push((c.label(), "already".into())),
+                    Err(why) => report.failed.push(Note {
                         label: c.label(),
                         why,
-                    });
-                    continue;
+                    }),
                 }
-            },
+                continue;
+            }
+            _ => {}
+        }
+        // Out of Claude Code's store first, so no session refreshes it while the broker does.
+        let settle_for = if running.is_empty() {
+            std::time::Duration::ZERO
+        } else {
+            p.settle
         };
-        // Only a sign-in the broker took from here is used up: anything else (the broker's own,
-        // another machine's) leaves this machine's sign-in where it is, unused once the broker's
-        // entry and the deny are in.
-        match switch(p, &c, used_up(&outcome)).await {
-            Ok(()) => report.moved.push((c.label(), outcome)),
-            Err(why) => report.failed.push(Note {
+        let hidden = blocking(p, {
+            let c = c.clone();
+            move |h| Ok(hide(&h, &c, settle_for))
+        })
+        .await
+        .unwrap_or_else(Hidden::Unwritable);
+        match hidden {
+            Hidden::Held(held) => {
+                let handed = hand_over(&http, p, &c).await;
+                settle(p, &c, &held, handed, &mut report).await;
+            }
+            Hidden::Changed => report.kept.push(Note {
                 label: c.label(),
-                why,
+                why: "Claude Code refreshed it just now: moved at the next pass".into(),
+            }),
+            // The store can't be edited here (the agent never lets macOS ask about the
+            // Keychain): moved while it stays in the store only when no session would refresh
+            // it meanwhile. The deny keeps Claude Code off it afterwards.
+            Hidden::Unwritable(_)
+                if running.is_empty() || lasts_the_move(&c.cred, crate::util::now_ms()) =>
+            {
+                match hand_over(&http, p, &c).await {
+                    Handed::Outcome(o) => match switch(p, &c, used_up(&o)).await {
+                        Ok(()) => report.moved.push((c.label(), o)),
+                        Err(why) => report.failed.push(Note {
+                            label: c.label(),
+                            why,
+                        }),
+                    },
+                    Handed::Failed(why) | Handed::Unreached(why) | Handed::Unknown(why) => report.failed.push(Note {
+                        label: c.label(),
+                        why,
+                    }),
+                }
+            }
+            Hidden::Unwritable(e) => report.kept.push(Note {
+                label: c.label(),
+                why: format!(
+                    "Claude Code's store can't be edited here ({e}) and a running session may \
+                     refresh this sign-in soon: kept until its next refresh (it moves then), or run \
+                     pooltime agent mcp adopt in a terminal once (macOS asks to let pooltime edit \
+                     Claude Code's Keychain item)"
+                ),
             }),
         }
     }
     report
+}
+
+/// Where a pass works, owned for blocking jobs.
+struct Here {
+    state_dir: PathBuf,
+    profile: String,
+    config_dir: PathBuf,
+    home: PathBuf,
+    stores_of: fn(&Path, &Path) -> Vec<Box<dyn mcp_oauth::Store>>,
+}
+
+impl Here {
+    fn stores(&self) -> Vec<Box<dyn mcp_oauth::Store>> {
+        (self.stores_of)(&self.config_dir, &self.home)
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    p: &Pass<'_>,
+    f: impl FnOnce(Here) -> std::result::Result<T, String> + Send + 'static,
+) -> std::result::Result<T, String> {
+    let h = Here {
+        state_dir: p.state_dir.to_path_buf(),
+        profile: p.profile.to_owned(),
+        config_dir: p.config_dir.to_path_buf(),
+        home: p.home.to_path_buf(),
+        stores_of: p.stores,
+    };
+    tokio::task::spawn_blocking(move || f(h))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// What taking a sign-in out of Claude Code's store came to.
+enum Hidden {
+    /// Out of the store; this machine holds it ([`Pending`]).
+    Held(Vec<mcp_oauth::Held>),
+    /// Claude Code wrote another sign-in (it refreshed): nothing to do this pass.
+    Changed,
+    /// The store couldn't be edited (or the copy kept): nothing changed.
+    Unwritable(String),
+}
+
+/// The refresh token Claude Code's stores hold for `keys` now (the first store's, as Claude Code
+/// reads it); `None` when none holds one.
+fn current_refresh(stores: &[Box<dyn mcp_oauth::Store>], keys: &[String]) -> Option<String> {
+    let (creds, _) = mcp_oauth::read_all(stores);
+    creds
+        .into_iter()
+        .filter(|c| keys.contains(&c.key))
+        .find_map(|c| c.refresh_token)
+}
+
+/// Take `c` out of Claude Code's store, keeping it as [`Pending`] first. `settle_for`: how long
+/// to wait (sessions run) before checking no session wrote a refreshed one back meanwhile.
+fn hide(h: &Here, c: &Candidate, settle_for: std::time::Duration) -> Hidden {
+    let stores = h.stores();
+    let held = match mcp_oauth::hold(&stores, &c.keys) {
+        Ok(x) => x,
+        Err(e) => return Hidden::Unwritable(format!("{e:#}")),
+    };
+    // Planned from an earlier read: Claude Code may have refreshed it since.
+    let sent = c.cred.refresh_token.as_deref();
+    if held.is_empty()
+        || held.iter().any(|x| {
+            x.key == c.cred.key && x.cred().and_then(|k| k.refresh_token).as_deref() != sent
+        })
+    {
+        return Hidden::Changed;
+    }
+    let record = record_of(c);
+    if let Err(e) = put_pending(
+        &h.state_dir,
+        &h.profile,
+        Pending {
+            record: record.clone(),
+            keys: c.keys.clone(),
+            held: held.clone(),
+        },
+    ) {
+        return Hidden::Unwritable(format!("keeping a copy here: {e:#}"));
+    }
+    let give_back = |why: Option<String>| {
+        for x in &held {
+            let _ = mcp_oauth::put_back(&stores, x);
+        }
+        let _ = drop_pending(&h.state_dir, &h.profile, &record);
+        why.map_or(Hidden::Changed, Hidden::Unwritable)
+    };
+    if let Err(e) = mcp_oauth::remove(&stores, &c.keys) {
+        return give_back(Some(format!("{e:#}")));
+    }
+    if !settle_for.is_zero() {
+        std::thread::sleep(settle_for);
+    }
+    match current_refresh(&stores, &c.keys) {
+        None => Hidden::Held(held),
+        // A session refreshed it as it went: its successor is in the store, the held copy is
+        // used up. Nothing was sent.
+        Some(rt) if Some(rt.as_str()) != sent => {
+            let _ = drop_pending(&h.state_dir, &h.profile, &record);
+            Hidden::Changed
+        }
+        // The same one written back (a session saving an older copy of the store): out again,
+        // or left for the next pass.
+        Some(_) => match mcp_oauth::remove(&stores, &c.keys) {
+            Ok(_) if current_refresh(&stores, &c.keys).is_none() => Hidden::Held(held),
+            _ => give_back(None),
+        },
+    }
+}
+
+/// Settle a hand-over of a sign-in taken out of the store: the broker took it (recorded, and
+/// anything written back taken out: the broker's sign-in wins), it has its own (put back,
+/// unused), it refused or failed (put back as it was), or no answer (kept held for the next
+/// pass to ask again).
+async fn settle(
+    p: &Pass<'_>,
+    c: &Candidate,
+    held: &[mcp_oauth::Held],
+    handed: Handed,
+    report: &mut Report,
+) {
+    let label = c.label();
+    let (c2, held) = (c.clone(), held.to_vec());
+    let done = blocking(p, move |h| {
+        let stores = h.stores();
+        let mut record = record_of(&c2);
+        record.at_ms = crate::util::now_ms();
+        let give_back = |h: &Here| -> std::result::Result<(), String> {
+            let mut err = None;
+            for x in &held {
+                if let Err(e) = mcp_oauth::put_back(&stores, x) {
+                    err = Some(format!("{e:#}"));
+                }
+            }
+            match err {
+                // Kept held: the next pass asks again and puts it back then.
+                Some(e) => Err(format!(
+                    "its sign-in couldn't be put back in Claude Code's store yet ({e}); this \
+                     machine keeps it and tries again at the next pass"
+                )),
+                None => drop_pending(&h.state_dir, &h.profile, &record_of(&c2))
+                    .map_err(|e| format!("{e:#}")),
+            }
+        };
+        match handed {
+            Handed::Outcome(o) if used_up(&o) => {
+                record.handed = token_hash(c2.cred.refresh_token.as_deref());
+                record_name(&h.state_dir, &h.profile, record).map_err(|e| {
+                    format!("the broker has it, but recording that here failed ({e:#}); run this again")
+                })?;
+                // Written back meanwhile with another refresh token: a session refreshed it
+                // from a copy it read before. The broker's (proved) sign-in wins.
+                let raced = current_refresh(&stores, &c2.keys)
+                    .is_some_and(|rt| Some(rt.as_str()) != c2.cred.refresh_token.as_deref());
+                let removed = mcp_oauth::remove(&stores, &c2.keys);
+                let _ = drop_pending(&h.state_dir, &h.profile, &record_of(&c2));
+                if let Err(e) = removed {
+                    return Err(format!("the broker has it and this machine uses the broker for it, but a copy written back couldn't be taken out of Claude Code's store ({e:#}); the deny entry keeps Claude Code from using it"));
+                }
+                Ok((o, raced))
+            }
+            Handed::Outcome(o) => {
+                record_name(&h.state_dir, &h.profile, record).map_err(|e| {
+                    format!("the broker has it, but recording that here failed ({e:#}); run this again")
+                })?;
+                give_back(&h)?;
+                Ok((o, false))
+            }
+            Handed::Failed(why) | Handed::Unreached(why) => {
+                give_back(&h).map_err(|e| format!("{why}; {e}"))?;
+                Err(why)
+            }
+            Handed::Unknown(why) => Err(format!(
+                "{why}; until it is settled this machine keeps the sign-in (out of Claude Code's \
+                 store) and asks again at the next pass"
+            )),
+        }
+    })
+    .await;
+    match done {
+        Ok((o, raced)) => {
+            if raced {
+                report.kept.push(Note {
+                    label: label.clone(),
+                    why: format!(
+                        "a session refreshed it while it moved: the broker's sign-in is used \
+                         here now; if it stops working, sign it in again through the broker \
+                         (pooltime agent mcp login {})",
+                        c.name
+                    ),
+                });
+            }
+            report.moved.push((label, o));
+        }
+        Err(why) => report.failed.push(Note { label, why }),
+    }
 }
 
 /// Whether the server's answer means it used this machine's sign-in up (it holds its successor).
@@ -802,24 +1285,35 @@ fn used_up(outcome: &str) -> bool {
 const ADOPT_ANSWER_WAIT: std::time::Duration =
     std::time::Duration::from_secs(crate::fleet::server::mcp::ADOPT_WORST_CASE.as_secs() + 60);
 
-async fn hand_over(
-    http: &reqwest::Client,
-    p: &Pass<'_>,
-    c: &Candidate,
-) -> std::result::Result<String, String> {
+/// What handing a sign-in over came to.
+enum Handed {
+    /// The server's answer (`adopted`, `adopted-before`, `already`).
+    Outcome(String),
+    /// Refused (the server answered): this machine's sign-in wasn't used.
+    Failed(String),
+    /// This send never reached the server.
+    Unreached(String),
+    /// Sent twice with no answer: the server may have taken it.
+    Unknown(String),
+}
+
+async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Handed {
+    let answer = |r: std::result::Result<String, String>| match r {
+        Ok(o) => Handed::Outcome(o),
+        Err(e) => Handed::Failed(e),
+    };
     match send_adopt(http, p, c).await {
-        Sent::Answer(r) => r,
-        Sent::Unreachable(e) => Err(format!(
+        Sent::Answer(r) => answer(r),
+        Sent::Unreachable(e) => Handed::Unreached(format!(
             "couldn't reach the fleet server ({e}); nothing changed here"
         )),
         // Sent, but no answer: the server may have taken it (it finishes an adopt whatever the
         // machine does). The same hand-over again is answered from the token's hash:
         // `adopted-before` if it took this sign-in, else as if it were new.
         Sent::NoAnswer(e) => match send_adopt(http, p, c).await {
-            Sent::Answer(r) => r,
-            Sent::Unreachable(_) | Sent::NoAnswer(_) => Err(format!(
-                "no answer from the fleet server ({e}): it may have moved the sign-in; run this \
-                 again (nothing was changed here)"
+            Sent::Answer(r) => answer(r),
+            Sent::Unreachable(_) | Sent::NoAnswer(_) => Handed::Unknown(format!(
+                "no answer from the fleet server ({e}): it may have moved the sign-in"
             )),
         },
     }
@@ -893,18 +1387,12 @@ async fn switch(p: &Pass<'_>, c: &Candidate, used_up: bool) -> std::result::Resu
     );
     let (c, stores_of) = (c.clone(), p.stores);
     tokio::task::spawn_blocking(move || {
-        record(
-            &state_dir,
-            &profile,
-            AdoptedName {
-                name: c.name.clone(),
-                repo: c.repo.clone(),
-                url: c.url.clone(),
-                path: c.source.path().map(|p| p.to_string_lossy().into_owned()),
-                source: c.source.describe(),
-                at_ms: crate::util::now_ms(),
-            },
-        )
+        let mut a = record_of(&c);
+        a.at_ms = crate::util::now_ms();
+        if used_up {
+            a.handed = token_hash(c.cred.refresh_token.as_deref());
+        }
+        record_name(&state_dir, &profile, a)
         .map_err(|e| format!("the broker has it, but recording that here failed ({e:#}); run this again"))?;
         if !used_up {
             return Ok(());

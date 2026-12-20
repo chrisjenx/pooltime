@@ -1755,9 +1755,10 @@ pub async fn adopt(
         }
         None if !who.may_add => {
             return Err(AdoptError::Forbidden(format!(
-                "{name}{at} isn't brokered yet, and this machine may not add names: allow it on \
-                 the fleet server (pooltime server mcp allow-adopt {}) or add it there \
-                 (pooltime server mcp login {name} --url URL)",
+                "{name}{at} isn't brokered yet, and this machine may not add names: on the fleet \
+                 server, name it where you sign in (pooltime server secret allow-adopt {0}), \
+                 allow it for this profile (pooltime server mcp allow-adopt {0}), or add the name \
+                 there (pooltime server mcp login {name} --url URL)",
                 who.name
             )));
         }

@@ -358,6 +358,10 @@ they keep working with the laptop off.
    pooltime server secret list                    # on the server: adopted from laptop (gh)
    ```
 
+   The same grant lets the laptop move its MCP sign-ins (Slack, Linear, a repo's Sentry…) to the
+   broker, with sessions running: `pooltime agent mcp adopt --auto on` on the laptop
+   ([Moving this machine's sign-ins to the broker](fleet.md#moving-this-machines-sign-ins-to-the-broker)).
+
    A `GITHUB_PERSONAL_ACCESS_TOKEN` set by hand earlier stays as it is (an admin's value wins):
    `pooltime server secret rm GITHUB_PERSONAL_ACCESS_TOKEN` first to have the laptop's take over.
 

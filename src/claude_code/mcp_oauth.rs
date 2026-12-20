@@ -432,6 +432,169 @@ pub fn remove(stores: &[Box<dyn Store>], keys: &[String]) -> Result<Vec<String>>
     Ok(wrote)
 }
 
+/// One sign-in exactly as one store held it (its `mcpOAuth` entry, and its
+/// `mcpOAuthClientConfig` one when there is one), kept while it is out of the store so it can be
+/// put back as it was. A credential: `Debug` names the store and key only.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Held {
+    /// The store it came from ([`Store::describe`]).
+    pub store: String,
+    pub key: String,
+    pub entry: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<Value>,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Held")
+            .field("store", &self.store)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Held {
+    /// The sign-in it holds.
+    pub fn cred(&self) -> Option<McpCred> {
+        let mut body = serde_json::json!({ KEY: { self.key.clone(): self.entry.clone() } });
+        if let Some(c) = &self.client {
+            body[CLIENT_CONFIG_KEY] = serde_json::json!({ self.key.clone(): c.clone() });
+        }
+        parse(&body.to_string()).ok()?.into_iter().next()
+    }
+
+    fn refresh_token(&self) -> Option<String> {
+        text(&self.entry, "refreshToken")
+    }
+}
+
+/// The entries `keys` as every store holds them now.
+pub fn hold(stores: &[Box<dyn Store>], keys: &[String]) -> Result<Vec<Held>> {
+    let mut out = Vec::new();
+    for s in stores {
+        let Some(body) = s.read()? else { continue };
+        let v: Value =
+            serde_json::from_str(&body).with_context(|| format!("{} isn't JSON", s.describe()))?;
+        for k in keys {
+            if let Some(e) = v.get(KEY).and_then(|m| m.get(k)) {
+                out.push(Held {
+                    store: s.describe(),
+                    key: k.clone(),
+                    entry: e.clone(),
+                    client: v.get(CLIENT_CONFIG_KEY).and_then(|m| m.get(k)).cloned(),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What [`put_back`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutBack {
+    /// Written back as it was.
+    Restored,
+    /// The store has it again already (the same refresh token).
+    There,
+    /// The store has a sign-in with another refresh token now (Claude Code refreshed it, or a
+    /// new sign-in): that one is kept, the held one dropped.
+    Newer,
+}
+
+/// Put a held sign-in back into its store, as [`remove_from`] edits it: only that entry of the
+/// freshest read, read again just before writing (anything changed: start over), read back. An
+/// entry with no refresh token in its place (Claude Code starting a sign-in) is replaced; one
+/// with a refresh token is never overwritten.
+pub fn put_back(stores: &[Box<dyn Store>], h: &Held) -> Result<PutBack> {
+    let Some(store) = stores.iter().find(|s| s.describe() == h.store) else {
+        bail!(
+            "{} isn't one of Claude Code's stores here any more",
+            h.store
+        );
+    };
+    let store = store.as_ref();
+    for _ in 0..TRIES {
+        let Some(before) = store.read()? else {
+            bail!(
+                "{} is gone: sign Claude Code in to the server again",
+                store.describe()
+            );
+        };
+        let mut v: Value =
+            serde_json::from_str(&before).context("the credential store isn't JSON")?;
+        let Some(obj) = v.as_object_mut() else {
+            bail!("the credential store isn't a JSON object");
+        };
+        let m = obj
+            .entry(KEY)
+            .or_insert_with(|| Value::Object(Default::default()));
+        let Some(m) = m.as_object_mut() else {
+            bail!("the credential store's {KEY} isn't an object");
+        };
+        if let Some(rt) = m.get(&h.key).and_then(|cur| text(cur, "refreshToken")) {
+            return Ok(if Some(rt) == h.refresh_token() {
+                PutBack::There
+            } else {
+                PutBack::Newer
+            });
+        }
+        m.insert(h.key.clone(), h.entry.clone());
+        if let Some(c) = &h.client {
+            if let Some(cm) = obj
+                .entry(CLIENT_CONFIG_KEY)
+                .or_insert_with(|| Value::Object(Default::default()))
+                .as_object_mut()
+            {
+                cm.insert(h.key.clone(), c.clone());
+            }
+        }
+        let next = if before.trim_start().starts_with("{\n") {
+            serde_json::to_string_pretty(&v)?
+        } else {
+            serde_json::to_string(&v)?
+        };
+        if store.read()?.as_deref() != Some(before.as_str()) {
+            continue;
+        }
+        let wrote = store.write(&next);
+        let after = store.read().ok().flatten();
+        let holds = |a: &str| {
+            serde_json::from_str::<Value>(a).ok().is_some_and(|v| {
+                v.get(KEY)
+                    .and_then(|m| m.get(&h.key))
+                    .and_then(|e| text(e, "refreshToken"))
+                    == h.refresh_token()
+            })
+        };
+        match after.as_deref() {
+            Some(a) if a == next || holds(a) => return wrote.map(|_| PutBack::Restored),
+            Some(a) if a == before => {
+                wrote?;
+                continue;
+            }
+            Some(a) if serde_json::from_str::<Value>(a).is_ok_and(|v| v.is_object()) => continue,
+            _ => {}
+        }
+        let back = store.write(&before);
+        if back.is_err() || store.read().ok().flatten().as_deref() != Some(before.as_str()) {
+            bail!(
+                "{} was left damaged by a write and couldn't be put back: sign Claude Code in again",
+                store.describe()
+            );
+        }
+        wrote?;
+        bail!(
+            "{} didn't keep the change: put back as it was",
+            store.describe()
+        );
+    }
+    bail!(
+        "{} kept changing while it was edited: try again",
+        store.describe()
+    )
+}
+
 /// Whether a sign-in's key (`<server name>|<hash>`) is for `name`.
 pub fn key_is_for(key: &str, name: &str) -> bool {
     key.split_once('|').is_some_and(|(n, _)| n == name)
@@ -593,6 +756,44 @@ mod tests {
         let s = v.to_string();
         assert!(s.len() > 4096);
         s
+    }
+
+    #[test]
+    fn a_held_sign_in_goes_back_exactly_and_never_over_a_newer_one() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(FILE);
+        std::fs::write(&f, sample()).unwrap();
+        let stores: Vec<Box<dyn Store>> = vec![Box::new(FileStore(f.clone()))];
+        let keys = vec!["tracker|fedcba9876543210".to_owned()];
+        let held = hold(&stores, &keys).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(!format!("{held:?}").contains("SECRET"));
+        assert_eq!(
+            held[0].cred().unwrap().client_secret.as_deref(),
+            Some("CS-SECRET")
+        );
+        remove(&stores, &keys).unwrap();
+        assert_eq!(put_back(&stores, &held[0]).unwrap(), PutBack::Restored);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let orig: Value = serde_json::from_str(&sample()).unwrap();
+        assert_eq!(v, orig, "as it was");
+        // Back already (the same refresh token): left alone.
+        let chat = hold(&stores, &["plugin:chat:chat|0123456789abcdef".into()]).unwrap();
+        assert_eq!(put_back(&stores, &chat[0]).unwrap(), PutBack::There);
+        // Claude Code refreshed it meanwhile: its sign-in is kept.
+        let mut v = orig.clone();
+        v["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"] = json!("RT-NEWER");
+        std::fs::write(&f, v.to_string()).unwrap();
+        assert_eq!(put_back(&stores, &chat[0]).unwrap(), PutBack::Newer);
+        let now: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(
+            now["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"]["refreshToken"],
+            "RT-NEWER"
+        );
+        // An entry with no refresh token in its place (a sign-in being started) is replaced.
+        v["mcpOAuth"]["plugin:chat:chat|0123456789abcdef"] = json!({"clientId": "x"});
+        std::fs::write(&f, v.to_string()).unwrap();
+        assert_eq!(put_back(&stores, &chat[0]).unwrap(), PutBack::Restored);
     }
 
     #[test]

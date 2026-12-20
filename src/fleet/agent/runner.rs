@@ -1378,6 +1378,7 @@ async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
         stores: crate::claude_code::mcp_oauth::unattended_stores,
         client: None,
         sessions: super::adopt::claude_processes,
+        settle: super::adopt::SETTLE,
     })
     .await;
     super::adopt::describe(&r)

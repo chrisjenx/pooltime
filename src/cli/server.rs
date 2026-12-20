@@ -232,7 +232,9 @@ pub enum SecretCmd {
     /// Remove NAME; agents take it out of their settings within a minute.
     Rm { name: String },
     /// Let MACHINE publish its own command-line sign-ins (gh, and the tools its agent.toml
-    /// names) as secrets for every machine (`pooltime agent credentials adopt` there).
+    /// names) as secrets for every machine (`pooltime agent credentials adopt` there), and hand
+    /// its own MCP sign-ins of any profile to the broker (`pooltime agent mcp adopt` there): the
+    /// machine you sign in on.
     AllowAdopt {
         machine: String,
         /// Take the permission back (what it published stays; `secret rm` removes it).
@@ -706,7 +708,8 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
             } else {
                 println!(
                     "{machine} may publish its own command-line sign-ins as secrets for every \
-                     machine (pooltime agent credentials adopt there); revoking it takes this away"
+                     machine (pooltime agent credentials adopt there) and hand its MCP sign-ins to \
+                     the broker (pooltime agent mcp adopt there); revoking it takes this away"
                 );
             }
             Ok(0)
@@ -779,9 +782,16 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
         McpCmd::List => {
             print_brokered(&store.list(None, true)?);
             let adopters = store.adopters()?;
-            if !adopters.is_empty() {
-                let list: Vec<String> =
-                    adopters.iter().map(|(m, p)| format!("{m} ({p})")).collect();
+            let mut list: Vec<String> =
+                adopters.iter().map(|(m, p)| format!("{m} ({p})")).collect();
+            // The machine the owner signs in on (`secret allow-adopt`) may add names of every
+            // profile.
+            if let Ok(sync) = crate::fleet::server::sync::SyncStore::open(dir) {
+                for m in sync.secret_adopters().unwrap_or_default() {
+                    list.push(format!("{m} (every profile: secret allow-adopt)"));
+                }
+            }
+            if !list.is_empty() {
                 println!("may adopt their own sign-ins: {}", list.join(", "));
             }
             Ok(0)

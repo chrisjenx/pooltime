@@ -261,6 +261,11 @@ fn token_for(auth: &FleetAuth, role: Role, name: &str) -> String {
 }
 
 fn fleet() -> Fx {
+    fleet_with(false)
+}
+
+/// `sync`: with config sync's store too (secret adopters live there).
+fn fleet_with(sync: bool) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
     let machine = token_for(&auth, Role::Machine, "mini-1");
@@ -270,6 +275,7 @@ fn fleet() -> Fx {
         auth,
         Settings {
             mcp_dir: Some(dir.path().to_path_buf()),
+            sync_dir: sync.then(|| dir.path().to_path_buf()),
             join: Some(JoinTarget {
                 url: PUBLIC.into(),
                 system: true,
@@ -1455,6 +1461,40 @@ async fn only_an_admin_or_an_allowed_machine_adopts_a_new_name() {
         .store
         .may_adopt("mini-1", "claude-personal")
         .unwrap());
+}
+
+#[tokio::test]
+async fn the_machine_the_owner_signs_in_on_adds_a_new_name_with_no_mcp_grant() {
+    // A plugin's server signed in to on the laptop for the first time: the broker lacks the
+    // name. The owner named the laptop as where it signs in (`server secret allow-adopt`), so
+    // no `server mcp allow-adopt` is needed; any other machine still is refused.
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet_with(true);
+    let sync = fx.state.sync.as_ref().unwrap();
+    assert!(sync.allow_secret_adopter("phone", true, 1).unwrap());
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 403, "mini-1 isn't the sign-in machine");
+    let msg = String::from_utf8_lossy(&text(r).await).into_owned();
+    assert!(msg.contains("secret allow-adopt mini-1"), "{msg}");
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0);
+    assert!(sync.allow_secret_adopter("mini-1", true, 2).unwrap());
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "adopted");
+    let b = fx.state.mcp.as_ref().unwrap();
+    assert!(!b.store.may_adopt("mini-1", "claude-personal").unwrap());
+    let l = b.store.list(None, true).unwrap();
+    assert_eq!(l[0].adopted_from.as_deref(), Some("mini-1"));
+    // Taken back: a new name is refused again.
+    assert!(sync.allow_secret_adopter("mini-1", false, 3).unwrap());
+    assert!(b.store.remove("claude-personal", "linear").unwrap());
+    *f.refresh.lock().unwrap() = "RT-LAPTOP-2".into();
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-LAPTOP-2"}))
+        .await;
+    assert_eq!(r.status(), 403);
 }
 
 #[tokio::test]
