@@ -3674,7 +3674,9 @@ idle_minutes = 60     # close a connection with no data either way for this long
 ```
 
 One connection has at most 10 channels (shells, commands, sftp) open at once, running or not.
-The server also allows at most 16 grants waiting or open per asking machine and per target.
+A connection must sign in within 15 seconds of opening (its SSH id, the key exchange, the
+sign-in); one that doesn't is closed and gives its place back. The server also allows at most 16
+grants waiting or open per asking machine and per target.
 
 **Audit.** The target's agent logs each connection (log target `pooltime::ssh`): who asked, each
 channel's kind (shell, exec, sftp), for a command only its program (the first word, at most 64
@@ -3696,6 +3698,12 @@ input pauses its whole connection (every channel on it, output included) until i
 ends; the generated config shares no connections (`ControlMaster no`), so each `ssh` command has
 its own. It never keeps the connection open: when the connection goes, or is idle for
 `idle_minutes`, the command is hung up.
+
+**Memory.** What a connection can make the target's agent hold is bounded: at worst about 55 MiB
+(its 10 channels' input buffers, about 32 MiB, and the 21 MiB queue that keeps the websocket
+read), up to about 75 MiB counting the smaller buffers on the way, and that only while its
+commands don't read their input. Only an asker allowed to open a shell there (`allow_from`) can
+reach it, and `max_sessions` caps how many connections do.
 
 ### Trust model: who can get a shell
 
@@ -3795,11 +3803,13 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
 - **Show an Android app** on a machine with an emulator:
 
   ```sh
-  scp app/build/outputs/apk/debug/app-debug.apk mini-1:/tmp/app.apk
+  dir=$(ssh mini-1 mktemp -d)   # a private folder there, not a shared, guessable /tmp path
+  [ -n "$dir" ] || echo "no folder on mini-1: check ssh mini-1 works, then start again"   # and stop here
+  scp app/build/outputs/apk/debug/app-debug.apk "mini-1:$dir/app.apk"
   ssh mini-1 'adb devices'      # an emulator listed? If not, start one (it outlives the ssh):
   ssh mini-1 'nohup emulator -avd Pixel_8 >/dev/null 2>&1 &'
   ssh mini-1 'adb wait-for-device shell "while [ \"\$(getprop sys.boot_completed)\" != 1 ]; do sleep 1; done"'
-  ssh mini-1 'adb install -r /tmp/app.apk && rm /tmp/app.apk'
+  ssh mini-1 "adb install -r $dir/app.apk; s=\$?; rm -rf $dir; exit \$s"   # install's status, folder gone either way
   ssh mini-1 'adb shell monkey -p com.example.app -c android.intent.category.LAUNCHER 1'
   ```
 
@@ -3816,18 +3826,23 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
   # A Simulator build: xcodebuild -sdk iphonesimulator. A device build doesn't install.
   plutil -extract DTPlatformName raw App.app/Info.plist        # iphonesimulator
   plutil -extract CFBundleIdentifier raw App.app/Info.plist    # com.example.App
-  rsync -a --safe-links build/Build/Products/Debug-iphonesimulator/App.app mini-1:/tmp/
   udid=$(ssh mini-1 xcrun simctl list -j devices available | jq -r '
     [.devices | to_entries[] | select(.key | contains("SimRuntime.iOS-")) | .value[]
-     | select(.deviceTypeIdentifier | contains("SimDeviceType.iPhone"))]
+     | select((.deviceTypeIdentifier // "") | contains("SimDeviceType.iPhone"))]
     | (map(select(.state == "Booted")) + reverse) | .[0].udid // empty')
+  [ -n "$udid" ] || echo "no iPhone simulator on mini-1: add one in Xcode, then start again"   # and stop here
+  dir=$(ssh mini-1 mktemp -d)
+  [ -n "$dir" ] || echo "no folder on mini-1: check ssh mini-1 works, then start again"   # and stop here
+  rsync -a --safe-links build/Build/Products/Debug-iphonesimulator/App.app "mini-1:$dir/"
   ssh mini-1 "xcrun simctl bootstatus $udid -b && open -a Simulator"
-  ssh mini-1 "xcrun simctl install $udid /tmp/App.app && xcrun simctl launch $udid com.example.App"
+  ssh mini-1 "xcrun simctl install $udid $dir/App.app && xcrun simctl launch $udid com.example.App"
+  ssh mini-1 "rm -rf $dir"
   ```
 
   - **Which simulator.** The `jq` line picks a booted iPhone, else the last iPhone listed
     (usually the newest runtime). It matches on `deviceTypeIdentifier`, so an iPhone you renamed
-    still counts. `xcrun simctl list -j devices available` maps each runtime to its devices; some
+    still counts; a device without one is skipped. An empty `$udid` means no iPhone simulator is
+    set up there: stop rather than run `simctl` with no device. `xcrun simctl list -j devices available` maps each runtime to its devices; some
     runtimes have none.
   - **Booting.** `simctl bootstatus <udid> -b` boots the simulator if it isn't running and waits
     until it is ready. `simctl boot` instead fails on one that is already booted.

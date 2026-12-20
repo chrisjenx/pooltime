@@ -44,6 +44,10 @@ const DRAIN: Duration = Duration::from_secs(2);
 const CHUNK: usize = 32 << 10;
 /// SSH keepalives to the client this often; four unanswered end the connection.
 const KEEPALIVE: Duration = Duration::from_secs(30);
+/// How long a client has from the connection to being signed in: its SSH id, the key exchange
+/// and the (`none`) sign-in. One that stalls before that would otherwise hold a place among
+/// `[shell] max_sessions` for as long as the transport lasts.
+pub const HANDSHAKE: Duration = Duration::from_secs(15);
 /// How often the idle timeout is checked.
 const IDLE_TICK: Duration = Duration::from_secs(15);
 /// The buffer between the websocket and the SSH server.
@@ -181,6 +185,8 @@ pub struct Options {
     pub idle: Option<Duration>,
     /// The `sftp-server` to run for the `sftp` subsystem.
     pub sftp_server: Option<PathBuf>,
+    /// How long a client has from the connection to being signed in ([`HANDSHAKE`]).
+    pub handshake: Duration,
 }
 
 impl Options {
@@ -221,6 +227,7 @@ impl Options {
             idle: (cfg.shell.idle_minutes > 0)
                 .then(|| Duration::from_secs(cfg.shell.idle_minutes.saturating_mul(60))),
             sftp_server: SFTP_SERVERS.iter().map(PathBuf::from).find(|p| p.is_file()),
+            handshake: HANDSHAKE,
         }
     }
 }
@@ -322,6 +329,8 @@ pub async fn serve<S>(
         ..Default::default()
     });
     let idle = opts.idle;
+    let deadline = tokio::time::Instant::now() + opts.handshake;
+    let signed_in = Arc::new(AtomicBool::new(false));
     // Dropped when this returns, however the connection ended: every channel's child is hung up
     // then, even one whose stdin is full and so no longer reads its channel.
     let (_ending, ending) = watch::channel(());
@@ -332,6 +341,7 @@ pub async fn serve<S>(
         live: Arc::new(AtomicUsize::new(0)),
         activity: activity.clone(),
         gone: ending,
+        signed_in: signed_in.clone(),
         next: 0,
     };
     let mut gone = gone;
@@ -339,10 +349,21 @@ pub async fn serve<S>(
     let t0 = Instant::now();
     // The session is polled here, not spawned: when this returns, it and the stream are dropped,
     // so a session stuck delivering to a channel that isn't read can't outlive its place.
-    let ended = match russh::server::start_stream(config, stream, handler).await {
-        Err(e) => format!("failed: {e:#}"),
-        Ok((handle, session)) => {
+    let started = tokio::time::timeout_at(
+        deadline,
+        russh::server::start_stream(config, stream, handler),
+    );
+    let ended = match started.await {
+        Err(_) => "no SSH id from the client in time".to_owned(),
+        Ok(Err(e)) => format!("failed: {e:#}"),
+        Ok(Ok((handle, session))) => {
             tokio::pin!(session);
+            let handshake = async {
+                tokio::time::sleep_until(deadline).await;
+                if signed_in.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+            };
             let watch = async {
                 let Some(idle) = idle else {
                     return std::future::pending::<()>().await;
@@ -360,6 +381,7 @@ pub async fn serve<S>(
                     Err(e) => format!("ended: {e:#}"),
                 },
                 _ = gone.changed() => "the connection to the server closed".to_owned(),
+                () = handshake => "not signed in in time".to_owned(),
                 () = watch => {
                     let mins = idle.map_or(0, |d| d.as_secs() / 60);
                     // Say why, then let the session send it and end, for a moment at most: a
@@ -425,6 +447,8 @@ struct Handler {
     activity: Arc<Activity>,
     /// Changes when [`serve`] returns: the connection has ended, its children are hung up.
     gone: watch::Receiver<()>,
+    /// Set once the client has signed in, within [`Options::handshake`].
+    signed_in: Arc<AtomicBool>,
     next: u32,
 }
 
@@ -540,6 +564,7 @@ impl russh::server::Handler for Handler {
     // Who may connect was decided before a byte reached this server: the grant, the asker's
     // token and the agent's own dial-out (see the design doc).
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        self.signed_in.store(true, Ordering::SeqCst);
         Ok(Auth::Accept)
     }
 
@@ -1146,6 +1171,7 @@ mod tests {
             keep: vec![("TMPDIR".into(), "/tmp/x".into())],
             idle: None,
             sftp_server: None,
+            handshake: HANDSHAKE,
         }
     }
 
@@ -1411,6 +1437,51 @@ mod tests {
             "pid {pid} still runs after its connection ended"
         );
         feeding.abort();
+        drop(h);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_signs_in_gives_its_place_back() {
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        use tokio::io::AsyncWriteExt;
+        let d = tempfile::tempdir().unwrap();
+        let places = Arc::new(AtomicUsize::new(0));
+        // Silent from the start, and silent after its SSH id (in the key exchange).
+        for hello in [&b""[..], b"SSH-2.0-OpenSSH_9.9\r\n"] {
+            let (mut theirs, ours) = tokio::io::duplex(DUPLEX);
+            theirs.write_all(hello).await.unwrap();
+            let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+            let o = Options {
+                handshake: Duration::from_millis(300),
+                ..opts(d.path())
+            };
+            let place = Slot::take(&places, 1).unwrap();
+            let (_gone_tx, gone) = watch::channel(());
+            let server = tokio::spawn(async move {
+                serve(ours, key, o, "machine laptop", place, gone).await;
+            });
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("the connection ends though the transport stays open")
+                .unwrap();
+            assert_eq!(places.load(Ordering::SeqCst), 0, "its place is free");
+            drop(theirs);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_signed_in_client_outlasts_the_handshake_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let o = Options {
+            handshake: Duration::from_millis(300),
+            ..opts(d.path())
+        };
+        let (h, _gone, server) = connected_with(o).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!server.is_finished());
+        let mut c = h.channel_open_session().await.unwrap();
+        c.exec(true, "echo still").await.unwrap();
+        assert_eq!(first_line(&mut c).await.trim(), "still");
         drop(h);
     }
 }
