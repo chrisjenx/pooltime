@@ -21,7 +21,7 @@ const CHUNK: u64 = 1024;
 
 /// A fake `claude`: logs `cwd|args`, lists the session as `agents.json` says (without a process
 /// once stopped), answers a reply's restart with `answer` (then lists it idle), refuses `rm` once
-/// when `refuse-rm` exists, and resumes as `$FAKE_JOB` (else the session's own job).
+/// when `refuse-rm` exists, keeps a dirty worktree named in `rm-worktree` as Claude Code does, and resumes as `$FAKE_JOB` (else the session's own job).
 const SCRIPT: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
 case "$1" in
   --version) echo "2.1.353 (Claude Code)" ;;
@@ -44,6 +44,15 @@ case "$1" in
            exit 1
          fi ;;
     esac
+    # As Claude Code does: a worktree with uncommitted changes (untracked files too) is kept.
+    if [ -f "$FAKE_DIR/rm-worktree" ]; then
+      wt="$(cat "$FAKE_DIR/rm-worktree")"
+      if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+        echo "kept $2 — its worktree is still at \"$wt\""
+        echo "  The worktree has uncommitted changes. Deleting it would lose them."
+        exit 1
+      fi
+    fi
     [ -n "$FAKE_REPO" ] && git -C "$FAKE_REPO" for-each-ref --format='%(refname)' refs/pooltime/moved/ > "$FAKE_DIR/refs-at-rm"
     rm -rf "$FAKE_CFG/jobs/$2"
     echo "removed $2" ;;
@@ -1032,6 +1041,15 @@ async fn finish_keeps_owner_checkout_and_removes_claude_worktree() {
     for in_worktree in [true, false] {
         let w = World::new(in_worktree, false, Duration::from_secs(20)).await;
         w.uploaded().await;
+        if in_worktree {
+            // Its moved work is uncommitted there: `claude rm` alone would keep it.
+            assert_ne!(git(&w.folder, &["status", "--porcelain"]), "");
+            std::fs::write(
+                w.src.fake.join("rm-worktree"),
+                w.folder.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+        }
         let id = w.move_id();
         source::finish(&w.src.ctx, &id).unwrap();
         let rec = w.src.settle(&id).await;

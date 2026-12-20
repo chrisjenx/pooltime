@@ -1167,6 +1167,30 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                     )
                     .await;
             }
+            // `claude rm` keeps a worktree with uncommitted changes (an untracked file counts),
+            // and the session's moved work is just that. The moved ref holds all of it (checked
+            // above, and again here, as time has passed): the worktree is put back to its HEAD
+            // first, its ignored files staying.
+            if let (Some(_), Some(top), Some(code)) = (&worktree, &top, &rec.code) {
+                let (t, c) = (top.clone(), code.clone());
+                let cleaned = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                    if let Removable::Changed(why) = removable_worktree(&t, &c) {
+                        return Ok(Some(why));
+                    }
+                    if c.wip.is_some() {
+                        super::git_out(&t, &["reset", "-q", "--hard", "HEAD"])?;
+                        super::git_out(&t, &["clean", "-fdq"])?;
+                    }
+                    Ok(None)
+                })
+                .await?
+                .context("putting the session's worktree back to its commit")?;
+                if let Some(why) = cleaned {
+                    return Ok(Cleaned::Kept(format!(
+                        "the session's worktree changed after the move ({why}); remove it by hand"
+                    )));
+                }
+            }
             prof.cli
                 .remove_discarding(&job)
                 .await
@@ -1305,7 +1329,8 @@ enum Removable {
 }
 
 /// Whether the folder `top` may go with the session's job: a worktree Claude Code made (under
-/// `<main>/.claude/worktrees/`) whose HEAD and work tree are as packed.
+/// `<main>/.claude/worktrees/`) whose HEAD and work tree are as packed (or its work tree clean,
+/// as the cleanup leaves it before `claude rm`).
 fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
     let Ok(common) = super::git_out(
         top,
@@ -1338,7 +1363,9 @@ fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
                 &format!("{}^{{tree}}", code.wip.as_deref().unwrap_or(&code.head)),
             ],
         )?;
-        if work_tree(top)? != want {
+        // As packed, or put back to its commit by an earlier try (the moved ref holds the rest).
+        let now = work_tree(top)?;
+        if now != want && now != super::git_out(top, &["rev-parse", "HEAD^{tree}"])? {
             return Ok(Err("its files changed".into()));
         }
         Ok(Ok(()))
