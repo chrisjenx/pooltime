@@ -74,6 +74,12 @@ pub mod capability {
     /// Deploy collection, never packed). A source is asked to carry them
     /// ([`super::Command::MoveStart`]'s `deps`) only when both ends list it.
     pub const MOVE_DEPS: &str = "move_deps";
+    /// A moved session's files go straight from the source to the target with `rsync` over
+    /// fleet SSH (through the server's relay, [`SSH`]), only the manifest through the server as
+    /// a pack; the whole pack stays the fallback. Listed when `[shell]` is on and `rsync` and
+    /// `ssh` are installed. A source is asked to ([`super::Command::MoveStart`]'s `rsync`) only
+    /// when both ends list it and the target takes shells from the source.
+    pub const MOVE_RSYNC: &str = "move_rsync";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -1908,6 +1914,11 @@ pub enum Command {
         /// [`capability::MOVE_DEPS`].
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         deps: bool,
+        /// Copy the files to the target with `rsync` over fleet SSH, the pack only the
+        /// fallback: both ends list [`capability::MOVE_RSYNC`] and the target takes shells from
+        /// the source.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rsync: bool,
     },
     /// Target: fetch `pack` (from machine `from`), unpack it for `session_id` and get the
     /// session ready to resume, without starting it.
@@ -2188,6 +2199,7 @@ mod tests {
                 to: "mini-1".into(),
                 force: true,
                 deps: true,
+                rsync: true,
             },
             Command::MoveUnpack {
                 move_id: "m0123456789abcdef".into(),
@@ -2233,14 +2245,16 @@ mod tests {
         for key in ["model", "profile", "repo", "clone"] {
             assert!(v.get(key).is_none(), "{key}");
         }
-        let Command::MoveStart { force, deps, .. } = serde_json::from_value(
+        let Command::MoveStart {
+            force, deps, rsync, ..
+        } = serde_json::from_value(
             json!({"kind": "move_start", "move_id": "m0123456789abcdef", "session_id": "s1", "to": "mini-1"}),
         )
         .unwrap() else {
             panic!("not a move_start");
         };
         assert!(
-            !force && !deps,
+            !force && !deps && !rsync,
             "an older server's start carries nothing more"
         );
     }

@@ -629,6 +629,7 @@ impl World {
                 to: "mini-1".into(),
                 force,
                 deps: false,
+                rsync: false,
             },
         )
         .unwrap();
@@ -773,6 +774,7 @@ async fn wind_down_timeout_fails_and_unlocks() {
             to: "mini-1".into(),
             force: false,
             deps: false,
+            rsync: false,
         },
     )
     .is_err());
@@ -2375,6 +2377,7 @@ async fn a_move_carries_what_the_session_uses_outside_its_checkout() {
             to: "mini-1".into(),
             force: true,
             deps: true,
+            rsync: false,
         },
     )
     .unwrap();
@@ -2524,6 +2527,7 @@ async fn an_abort_undoes_restored_dependencies() {
             to: "mini-1".into(),
             force: true,
             deps: true,
+            rsync: false,
         },
     )
     .unwrap();
@@ -2558,5 +2562,309 @@ async fn an_abort_undoes_restored_dependencies() {
         !home2.join(".app-state").exists(),
         "the folders the move made go too"
     );
+    lock::clear_moving(&w.sid);
+}
+
+/// An `ssh` for tests that runs the command here, as the target's SSH server would there (its
+/// options and the host name are skipped).
+const FAKE_SSH: &str = r#"#!/bin/sh
+echo "$*" >> "$SSH_LOG"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -F|-o|-l|-p) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+exec sh -c "$*"
+"#;
+
+/// `pooltime agent move-inbox ID` on the fake target: its inbox in `$TGT_STATE`.
+const FAKE_POOLTIME: &str = r#"#!/bin/sh
+[ "$1 $2" = "agent move-inbox" ] || exit 2
+d="$TGT_STATE/moves/$3.in"
+mkdir -p "$d" && chmod 700 "$d" && echo "$d"
+"#;
+
+/// Whether rsync is installed here (the tests that run it say so and pass without it).
+fn have_rsync() -> bool {
+    std::process::Command::new("rsync")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A [`ship::Ship`] reaching `tgt` through `ssh_script` (an `ssh` stand-in) with the real rsync.
+fn local_ship(w: &World, tgt: &Machine, ssh_script: &str) -> ship::Ship {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = w.root.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, body) in [("ssh", ssh_script), ("pooltime", FAKE_POOLTIME)] {
+        std::fs::write(bin.join(name), body).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ship::Ship {
+        hosts: ship::Hosts::Fixed(
+            vec![crate::fleet::proto::SshHost {
+                name: "mini-1".into(),
+                host_key: crate::fleet::ssh::hostkey::public_from_bytes([7; 32]),
+                online: true,
+            }],
+            "laptop".into(),
+        ),
+        exe: bin.join("pooltime"),
+        pooltime_home: w.root.join("pooltime-home"),
+        ssh: bin.join("ssh"),
+        rsync: "rsync".into(),
+        env: vec![
+            (
+                "POOLTIME_BIN".into(),
+                bin.join("pooltime").display().to_string(),
+            ),
+            ("TGT_STATE".into(), tgt.ctx.state_dir.display().to_string()),
+            ("SSH_LOG".into(), bin.join("ssh.log").display().to_string()),
+        ],
+        pause: Duration::from_millis(10),
+    }
+}
+
+/// The source's context with `ship` set.
+fn shipping(m: &Machine, ship: Option<ship::Ship>) -> Arc<MoveCtx> {
+    Arc::new(MoveCtx {
+        ship: ship.map(Arc::new),
+        ..clone_ctx(&m.ctx)
+    })
+}
+
+/// Start the move from `src` asking for rsync (`deps` too when asked).
+fn start_rsync(w: &World, src: &Arc<MoveCtx>, deps: bool) {
+    source::start(
+        src,
+        "default",
+        StartCmd {
+            move_id: w.move_id(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            force: true,
+            deps,
+            rsync: true,
+        },
+    )
+    .unwrap();
+}
+
+/// What the server holds of the pack `up` uploaded, read into a folder of its own.
+fn uploaded_pack(w: &World, up: &AgentMove, name: &str) -> (pack::Manifest, PathBuf) {
+    let pack = up.pack.clone().unwrap();
+    let bytes = w.store.lock().unwrap().uploads[&pack.upload_id].bytes();
+    let pf = w.root.join(format!("{name}.zst"));
+    std::fs::write(&pf, bytes).unwrap();
+    let into = w.root.join(name);
+    (pack::read(&pf, &into).unwrap(), into)
+}
+
+#[tokio::test]
+async fn files_go_with_rsync_over_ssh_and_only_the_manifest_through_the_server() {
+    if !have_rsync() {
+        eprintln!("rsync is not installed: skipped");
+        return;
+    }
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, FAKE_SSH)));
+    start_rsync(&w, &src, false);
+    let id = w.move_id();
+    let up = settle_ctx(&src, &id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    assert!(up.rsync_done, "{:?}", up.rsync_skipped);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(said.contains("files copied with rsync over ssh"), "{said}");
+    // Through the server, only the manifest.
+    let (m, into) = uploaded_pack(&w, &up, "rsync-pack");
+    let sent = m
+        .extra
+        .sent
+        .clone()
+        .expect("the manifest says the files were sent");
+    assert!(sent.files >= 3, "{sent:?}");
+    assert!(!into.join("code.bundle").exists() && !into.join("ignored").exists());
+    // The files wait in the target's inbox, in the pack's layout; nothing is left here.
+    let inbox = w.tgt.ctx.file(&id, "in");
+    assert!(inbox.join("code.bundle").is_file());
+    assert_eq!(
+        std::fs::read_to_string(inbox.join("ignored/notes/plan.md")).unwrap(),
+        "the plan\n"
+    );
+    assert!(inbox
+        .join(format!("conversation/projects/{}.jsonl", w.sid))
+        .is_file());
+    assert!(!src.file(&id, "out").exists() && !src.file(&id, "ssh").exists());
+    let log = std::fs::read_to_string(w.root.join("fake-bin/ssh.log")).unwrap();
+    assert!(log.contains("BatchMode=yes"), "{log}");
+    assert!(log.contains("mini-1.pooltime"), "{log}");
+    // The target takes them as if they came in the pack.
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    let wt = rec.workdir.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(wt.join("notes/plan.md")).unwrap(),
+        "the plan\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("notes/written.md")).unwrap(),
+        "the session wrote this\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert!(!inbox.exists(), "the inbox became the unpack folder");
+    assert!(!w.tgt.ctx.file(&id, "d").exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_failed_rsync_sends_the_whole_pack_instead() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let refused = "#!/bin/sh\necho \"pooltime ssh: mini-1: mini-1 takes shells only from the \
+                   machines in its [shell] allow_from\" >&2\nexit 255\n";
+    let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, refused)));
+    start_rsync(&w, &src, false);
+    let id = w.move_id();
+    let up = settle_ctx(&src, &id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    assert!(!up.rsync_done);
+    let why = up.rsync_skipped.clone().unwrap_or_default();
+    assert!(why.contains("allow_from"), "{why}");
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(said.contains("sent as a pack:"), "{said}");
+    // The whole pack, as before.
+    let (m, into) = uploaded_pack(&w, &up, "fallback-pack");
+    assert!(m.extra.sent.is_none());
+    assert!(into.join("ignored/notes/plan.md").is_file());
+    assert!(!src.file(&id, "out").exists());
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert!(rec.workdir.unwrap().join("notes/plan.md").is_file());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_source_that_cannot_rsync_sends_the_pack_and_says_why() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let src = shipping(&w.src, None);
+    start_rsync(&w, &src, false);
+    let id = w.move_id();
+    let up = settle_ctx(&src, &id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("sent as a pack: rsync or ssh is missing here"),
+        "{said}"
+    );
+    let (m, into) = uploaded_pack(&w, &up, "no-ship-pack");
+    assert!(m.extra.sent.is_none() && into.join("code.bundle").is_file());
+    lock::clear_moving(&w.sid);
+}
+
+/// With rsync, what the session uses outside its checkout goes too (a home folder, memory and
+/// rules), its key still only from Deploy, never copied.
+#[tokio::test]
+async fn rsync_carries_home_folders_but_never_a_secret() {
+    use crate::secrets::{Entries, Keys, Secret};
+    if !have_rsync() {
+        eprintln!("rsync is not installed: skipped");
+        return;
+    }
+    let mut w = World::new(false, false, Duration::from_secs(20)).await;
+    let home = w.root.join("home");
+    let st = home.join(".app-state");
+    write(&st.join("results/r1.json"), "{\"ok\":true}");
+    write(&st.join("signing"), "K".repeat(64).as_str());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(st.join("signing"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let main = w.repo.canonicalize().unwrap();
+    write(
+        &crate::fleet::agent::sync::memory_dir(&w.src.cfg, &main).join("MEMORY.md"),
+        "- the deploy needs the signing key\n",
+    );
+    write(&w.src.cfg.join("rules/house.md"), "a rule\n");
+    w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "t10", "name": "Read", "input": {"file_path": st.join("results/r1.json")}}
+    ]}})]);
+    let deploy: DeployRead = Arc::new(|| {
+        use base64::Engine as _;
+        Ok(Entries {
+            keys: Keys::from(BTreeMap::new()),
+            files: BTreeMap::from([(
+                "file:~/.app-state/signing".to_owned(),
+                Secret::new(base64::engine::general_purpose::STANDARD.encode("K".repeat(64))),
+            )]),
+        })
+    });
+    let home2 = w.root.join("home2");
+    w.tgt = machine_in(
+        &w.root,
+        "mini-1",
+        &w.link,
+        &w.transcript(),
+        &w.tgt_repo,
+        BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
+        Duration::from_secs(20),
+        &home2,
+        Some(deploy),
+    );
+    std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+    let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, FAKE_SSH)));
+    start_rsync(&w, &src, true);
+    let id = w.move_id();
+    let up = settle_ctx(&src, &id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    assert!(up.rsync_done, "{:?}", up.rsync_skipped);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(said.contains("carrying ~/.app-state/"), "{said}");
+    let inbox = w.tgt.ctx.file(&id, "in");
+    assert!(inbox.join("home/.app-state/results/r1.json").is_file());
+    assert!(inbox.join("memory/0/MEMORY.md").is_file());
+    assert!(inbox.join("rules/house.md").is_file());
+    assert!(
+        !inbox.join("home/.app-state/signing").exists(),
+        "a key never travels"
+    );
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert!(home2.join(".app-state/results/r1.json").is_file());
+    assert!(home2.join(".app-state/signing").is_file(), "from Deploy");
+    // An abort undoes it all, as with a pack.
+    target::abort(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
+    assert!(!home2.join(".app-state").exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn files_sent_for_a_move_the_target_gives_up_go_and_no_more_come() {
+    if !have_rsync() {
+        eprintln!("rsync is not installed: skipped");
+        return;
+    }
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, FAKE_SSH)));
+    start_rsync(&w, &src, false);
+    let id = w.move_id();
+    assert_eq!(settle_ctx(&src, &id).await.step, MoveStep::Uploaded);
+    let inbox = w.tgt.ctx.file(&id, "in");
+    assert!(inbox.is_dir());
+    // Aborted before the target heard of it: the inbox goes, and a late one is refused.
+    super::abort(&w.tgt.ctx, &id).unwrap();
+    assert!(!inbox.exists());
+    assert!(inbox::open(&w.tgt.ctx.state_dir, &id).is_err());
     lock::clear_moving(&w.sid);
 }

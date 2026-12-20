@@ -117,6 +117,11 @@ pub struct MoveRecord {
     /// ([`crate::fleet::proto::capability::MOVE_DEPS`]): the source is asked to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deps: bool,
+    /// Both machines copy a move's files with `rsync` over fleet SSH, and the target takes
+    /// shells from the source ([`crate::fleet::proto::capability::MOVE_RSYNC`]): the source is
+    /// asked to (it falls back to the whole pack by itself).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rsync: bool,
     /// The session's name, passed on resume.
     #[serde(default)]
     pub name: String,
@@ -219,6 +224,7 @@ impl MoveRecord {
             target_done: false,
             force,
             deps: false,
+            rsync: false,
             name,
             model: None,
             repo,
@@ -266,6 +272,7 @@ impl MoveRecord {
             to: self.to.clone(),
             force: self.force,
             deps: self.deps,
+            rsync: self.rsync,
         }
     }
 

@@ -16,9 +16,11 @@ pub mod deps;
 pub mod git;
 pub mod home;
 pub mod ignored;
+pub mod inbox;
 pub mod pack;
 pub mod record;
 pub mod restore;
+pub mod ship;
 pub mod source;
 pub mod target;
 pub mod transfer;
@@ -192,6 +194,10 @@ impl Moves {
             held.remove(&id);
             record::remove(&self.dir, &id);
         }
+        // Files a source sent with rsync for a move this agent never heard of.
+        if let Some(state) = self.dir.parent() {
+            inbox::prune(state, &|id| held.contains_key(id), now);
+        }
     }
 }
 
@@ -295,6 +301,9 @@ pub struct MoveCtx {
     /// Deploy read by a source to compare the session's env keys with: never waits for another
     /// `bw` user.
     pub deploy_compare: DeployRead,
+    /// How a source sends a move's files with rsync over fleet SSH; `None` (no shells here,
+    /// rsync or ssh missing): always the pack.
+    pub ship: Option<Arc<ship::Ship>>,
 }
 
 impl MoveCtx {
@@ -326,6 +335,7 @@ impl MoveCtx {
             restores: Mutex::default(),
             deploy: deploy_reader(&home),
             deploy_compare: deploy_reader_with(&home, Duration::ZERO),
+            ship: None,
             home,
         }
     }
@@ -480,6 +490,8 @@ pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
         None => {
             let mut rec = AgentMove::new(id, "", MoveSide::Unknown, "");
             rec.step = MoveStep::Aborted;
+            // Files a source sent with rsync before the move was given up.
+            let _ = std::fs::remove_dir_all(ctx.file(id, inbox::EXT));
             ctx.save(&mut rec)
         }
     }

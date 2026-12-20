@@ -27,7 +27,8 @@ pub fn build(
     let ssh_host_key = crate::fleet::ssh::hostkey::public_for(cfg);
     let mut capabilities = capabilities(cfg, cc_version.as_deref());
     if ssh_host_key.is_none() {
-        capabilities.retain(|c| c != capability::SSH);
+        // No shells here: a move's files can't come over SSH either.
+        capabilities.retain(|c| c != capability::SSH && c != capability::MOVE_RSYNC);
     }
     MachineReport {
         protocol: PROTOCOL_VERSION,
@@ -128,6 +129,9 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     if crate::fleet::claude::rewind::supported(cc_version, &move_gate).is_ok() {
         caps.push(capability::MOVE.into());
         caps.push(capability::MOVE_DEPS.into());
+        if cfg.shell.enabled && super::moves::ship::tools_found() {
+            caps.push(capability::MOVE_RSYNC.into());
+        }
     }
     caps
 }
@@ -343,6 +347,24 @@ mod tests {
         cfg.rewind.any_claude_version = false;
         assert!(has_move(&cfg, Some(&tested)));
         assert!(!has_move(&cfg, Some("99.0.0")));
+    }
+
+    #[test]
+    fn move_rsync_is_listed_only_with_shells_on_and_rsync_and_ssh_here() {
+        let caps = |c: &AgentConfig| {
+            let (a, b, v) = crate::fleet::claude::rewind::TESTED_FROM;
+            capabilities(c, Some(&format!("{a}.{b}.{v}")))
+        };
+        let mut c = cfg();
+        let listed = caps(&c).iter().any(|x| x == "move_rsync");
+        assert_eq!(listed, super::super::moves::ship::tools_found());
+        c.shell.enabled = false;
+        assert!(!caps(&c).iter().any(|x| x == "move_rsync"));
+        // Never without moves (an untested Claude Code).
+        c.shell.enabled = true;
+        assert!(!capabilities(&c, Some("99.0.0"))
+            .iter()
+            .any(|x| x == "move_rsync"));
     }
 
     #[test]

@@ -192,6 +192,10 @@ async fn unpack_steps(
         }
         rec.step = MoveStep::Unpacking;
         ctx.save(rec)?;
+        // Files the source sent with rsync, taken already by a try a restart cut off: back to
+        // the inbox, to be taken again.
+        let inbox = ctx.file(&id, super::inbox::EXT);
+        super::inbox::put_back(&dir, &inbox);
         let _ = std::fs::remove_dir_all(&dir);
         let (p, d) = (pack_file.clone(), dir.clone());
         let read = tokio::task::spawn_blocking(move || pack::read(&p, &d)).await?;
@@ -205,6 +209,20 @@ async fn unpack_steps(
         };
         if m.move_id != id || m.session_id != sid {
             bail!("the pack is another move's");
+        }
+        if let Some(sent) = m.extra.sent.clone() {
+            // The files came with rsync over fleet SSH: the inbox, checked, is the unpack
+            // folder.
+            rec.detail = Some("taking the files sent over ssh".into());
+            ctx.save(rec)?;
+            let (i, d) = (inbox.clone(), dir.clone());
+            let taken =
+                tokio::task::spawn_blocking(move || super::inbox::take(&i, &d, &sent)).await?;
+            if let Err(e) = taken {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e.context("taking the files sent over ssh"));
+            }
+            rec.detail = None;
         }
         if !cmd.name.trim().is_empty() {
             m.name = cmd.name.clone();
@@ -927,6 +945,7 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
         }
     }
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "d"));
+    let _ = std::fs::remove_dir_all(ctx.file(&rec.id, super::inbox::EXT));
     for ext in ["pack", "part", "manifest.json", "unpack.json"] {
         let _ = std::fs::remove_file(ctx.file(&rec.id, ext));
     }

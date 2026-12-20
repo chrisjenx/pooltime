@@ -36,6 +36,28 @@ use crate::secrets::envfile;
 pub const HOME_MAX: u64 = 1 << 30;
 /// The most a move carries of project memory and rules, each.
 const PROFILE_MAX: u64 = 20 << 20;
+
+/// How much of the session's home folders, project memory and rules a move carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// Home folders, in all.
+    pub home: u64,
+    /// Project memory, and rules, each.
+    pub profile: u64,
+}
+
+impl Caps {
+    /// In a pack through the server ([`HOME_MAX`]; the pack's own limit applies besides).
+    pub const PACK: Caps = Caps {
+        home: HOME_MAX,
+        profile: PROFILE_MAX,
+    };
+    /// With rsync over fleet SSH: only the move's overall limit.
+    pub const RSYNC: Caps = Caps {
+        home: super::ship::RSYNC_MAX,
+        profile: super::ship::RSYNC_MAX,
+    };
+}
 /// Files read for the names of env keys: each at most this big…
 const SCAN_FILE_MAX: u64 = 256 << 10;
 /// …and this much in all.
@@ -1030,6 +1052,11 @@ fn shown(rel: &Path) -> String {
 /// checkout. Home folders over [`HOME_MAX`] in all are left out, the biggest first, and said in
 /// `not_carried` (as is everything else not carried).
 pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
+    detect_with(transcript, p, Caps::PACK)
+}
+
+/// [`detect`] within `caps`.
+pub fn detect_with(transcript: &Path, p: &Places<'_>, caps: Caps) -> Result<Found> {
     let homes = with_canon(p.home);
     let tops = with_canon(p.top);
     let uses = uses_in(transcript, p.home, p.cwd);
@@ -1235,7 +1262,7 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
 
     // Project memory and rules.
     let mem = memory_files(p, &mut not_carried);
-    let mem = capped(mem, PROFILE_MAX, "project memory", &mut not_carried);
+    let mem = capped(mem, caps.profile, "project memory", &mut not_carried);
     for (abs, rel) in mem {
         entries.push((abs, Path::new("memory").join(&rel)));
         deps.memory.push(rel);
@@ -1247,7 +1274,7 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
         .filter(|(rel, _)| !sensitive(rel))
         .map(|(rel, _)| (rules_dir.join(&rel), rel))
         .collect();
-    for (abs, rel) in capped(rules, PROFILE_MAX, "rules", &mut not_carried) {
+    for (abs, rel) in capped(rules, caps.profile, "rules", &mut not_carried) {
         entries.push((abs, Path::new("rules").join(&rel)));
         deps.rules.push(rel);
     }
@@ -1255,11 +1282,11 @@ pub fn detect(transcript: &Path, p: &Places<'_>) -> Result<Found> {
     deps.not_carried = not_carried;
     let mut found = Found { deps, entries };
     // The biggest folders go first until the rest is within the cap.
-    while total > HOME_MAX {
+    while total > caps.home {
         let Some(big) = found.biggest_folder(|f| f.bytes) else {
             break;
         };
-        let why = format!("over the {} a move carries of home folders", mib(HOME_MAX));
+        let why = format!("over the {} a move carries of home folders", mib(caps.home));
         total -= found.drop_folder(&big, &why);
     }
     Ok(found)
@@ -1367,14 +1394,20 @@ impl Found {
     /// Leave out the carried folder biggest before compression (the pack came out over its
     /// limit); `false` when none is left.
     pub fn drop_biggest(&mut self) -> bool {
-        let Some(big) = self.biggest_folder(|f| f.bytes) else {
-            return false;
-        };
         let why = format!(
             "it would make the move's pack over its {} limit",
             mib(super::pack::PACK_MAX)
         );
-        self.drop_folder(&big, &why);
+        self.drop_biggest_for(&why)
+    }
+
+    /// Leave out the carried folder biggest before compression, saying `why`; `false` when
+    /// none is left.
+    pub fn drop_biggest_for(&mut self, why: &str) -> bool {
+        let Some(big) = self.biggest_folder(|f| f.bytes) else {
+            return false;
+        };
+        self.drop_folder(&big, why);
         true
     }
 }

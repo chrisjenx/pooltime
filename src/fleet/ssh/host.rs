@@ -202,10 +202,15 @@ impl Options {
         let user = pw_user
             .or_else(|| std::env::var("USER").ok())
             .unwrap_or_default();
-        let keep = ["TMPDIR", "POOLTIME_HOME"]
+        let mut keep: Vec<(String, String)> = ["TMPDIR", "POOLTIME_HOME"]
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
             .collect();
+        // This agent's binary, for a moving session's source to make its inbox here
+        // (`"$POOLTIME_BIN" agent move-inbox`) whatever the login shell's `PATH`.
+        if let Ok(exe) = crate::fsutil::current_bin() {
+            keep.push(("POOLTIME_BIN".into(), exe.to_string_lossy().into_owned()));
+        }
         Options {
             shell,
             home,
