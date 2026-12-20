@@ -16,7 +16,7 @@ use serde::Deserialize;
 use super::app::{Action, App};
 use super::input::Input;
 use super::model::{age, counts_for, pad, truncate, ProfileFilter, ViewMode};
-use super::ui::{AMBER, DARK_GREY, GREY, LAVENDER};
+use super::ui::{AMBER, DARK_GREY, GREEN, GREY, LAVENDER};
 use crate::config::{Care, Level};
 use crate::fleet::proto::{server_capability, FleetSession, Snapshot};
 
@@ -33,9 +33,11 @@ const RETRY_QUIET: Duration = Duration::from_secs(30);
 /// at once ignore this long (unless the cursor is moved), so a key meant for the old row never
 /// lands on the new one.
 const DISPLACED_FOR: Duration = Duration::from_millis(1500);
-/// How many of the session's latest activity lines the card shows, and how many it asks for.
+/// How many of the session's latest lines the card shows, and how many activity lines and
+/// transcript entries it asks for (tool calls take entries, so it asks for more of those).
 const CARD_RECENT: usize = 5;
 pub const CARD_RECENT_FETCH: usize = 8;
+pub const CARD_TRANSCRIPT_FETCH: u32 = 40;
 /// What stands in the card for text the profile does not keep.
 const NOT_KEPT: &str = "(text isn't kept for this profile)";
 const LEVEL_WIDTH: usize = 9;
@@ -107,14 +109,71 @@ pub struct Act {
     pub by_owner: bool,
 }
 
+/// Who said a line of the card's Recent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    You,
+    Session,
+}
+
+/// A line of the session's own conversation, for the card's Recent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    /// Unix milliseconds, when the transcript says.
+    pub at: Option<u64>,
+    pub who: Who,
+    pub text: String,
+}
+
+/// The lines of a transcript page the card shows, oldest first: the owner's messages and the
+/// session's text. Tool calls and results, thinking, subagents, compactions and rows the user
+/// did not type are left out.
+pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> {
+    use crate::fleet::transcript::Block;
+    use time::format_description::well_known::Rfc3339;
+    page.entries
+        .iter()
+        .filter(|e| e.agent_id.is_none() && !e.meta && !e.compact_summary && e.compact.is_none())
+        .filter_map(|e| {
+            let who = match e.role.as_str() {
+                "user" => Who::You,
+                "assistant" => Who::Session,
+                _ => return None,
+            };
+            let text = e
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = one_line(&text);
+            if text.is_empty() {
+                return None;
+            }
+            let at =
+                e.at.as_deref()
+                    .and_then(|t| time::OffsetDateTime::parse(t, &Rfc3339).ok())
+                    .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as u64);
+            Some(Said { at, who, text })
+        })
+        .collect()
+}
+
 /// What the card's own fetch brought back: the item as `GET items/{id}` has it now (a live
-/// question for an item whose text isn't kept) and the session's latest activity.
+/// question for an item whose text isn't kept), the session's latest activity, and the tail of
+/// its conversation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardFetched {
     pub id: i64,
     pub item: Option<AItem>,
     /// Newest first, as the route gives it.
     pub recent: Vec<Act>,
+    /// The session's latest messages, oldest first; `None` when its transcript couldn't be read
+    /// (offline, or an older agent), and the card falls back to the assistant's activity.
+    pub transcript: Option<Vec<Said>>,
 }
 
 /// What the event loop is asked to fetch for an open card ([`App::assistant_card_wanted`]).
@@ -301,6 +360,8 @@ struct Card {
     fetched: Option<AItem>,
     /// The session's latest activity, newest first.
     recent: Vec<Act>,
+    /// The tail of the session's conversation, oldest first (see [`CardFetched::transcript`]).
+    transcript: Option<Vec<Said>>,
     /// Whether the card's fetch was handed out.
     requested: bool,
     /// Writing: every key is text for the reply line (`space`, a number or `r` starts it, `esc`
@@ -317,6 +378,7 @@ impl Card {
             id,
             fetched: None,
             recent: Vec::new(),
+            transcript: None,
             requested: false,
             typing,
             scroll: 0,
@@ -640,13 +702,29 @@ fn one_line(text: &str) -> String {
 
 /// What an item says it needs, in one line, as the lists show it.
 pub fn item_text(i: &AItem) -> String {
+    let (main, tail) = item_parts(i);
+    format!("{main}{}", tail.unwrap_or_default())
+}
+
+/// [`item_text`] in two parts: what is asked (or was answered), and for a shadow item what the
+/// assistant would say (` · I'd say "…"`), which a narrow row cuts first.
+fn item_parts(i: &AItem) -> (String, Option<String>) {
     let said = |text: &Option<String>| text.as_deref().map(one_line).filter(|t| !t.is_empty());
     let asked = || said(&i.question).unwrap_or_else(|| stall_label(&i.stall).into());
     match i.kind.as_str() {
-        "would_reply" => match said(&i.reply) {
-            Some(r) => format!("I would have said \"{r}\""),
-            None => asked(),
-        },
+        "would_reply" | "would_hold" => (
+            asked(),
+            said(&i.reply).map(|r| format!(" · I'd say \"{r}\"")),
+        ),
+        _ => (answered_text(i), None),
+    }
+}
+
+/// A sent item as "answered …", any other as what it asks.
+fn answered_text(i: &AItem) -> String {
+    let said = |text: &Option<String>| text.as_deref().map(one_line).filter(|t| !t.is_empty());
+    let asked = || said(&i.question).unwrap_or_else(|| stall_label(&i.stall).into());
+    match i.kind.as_str() {
         "guessed" => match said(&i.reply) {
             Some(r) => format!("answered \"{r}\" (a guess)"),
             None => asked(),
@@ -831,6 +909,7 @@ impl App {
         if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == f.id) {
             card.fetched = f.item;
             card.recent = f.recent;
+            card.transcript = f.transcript;
         }
     }
 
@@ -1762,9 +1841,11 @@ impl App {
             .assistant_project(&i.profile, &i.project)
             .map_or(i.care, |p| p.care);
         let how_long = age(now_ms, Some(i.created_at));
+        let sent = SENT_KINDS.contains(&i.kind.as_str());
         let when = match i.kind.as_str() {
             "held" | "would_hold" => format!("held {how_long}"),
-            _ => format!("{how_long} ago"),
+            "would_reply" => format!("waiting {how_long}"),
+            _ => format!("answered {how_long} ago"),
         };
         let right = format!(
             "{} · {} · {when}",
@@ -1788,7 +1869,7 @@ impl App {
             Style::new().fg(DARK_GREY),
         ));
 
-        // The question, and the answers it can be given.
+        // The question, and the answers it can be given (none once it was answered).
         match i
             .question
             .as_deref()
@@ -1803,7 +1884,7 @@ impl App {
             None if !i.text_stored => out.push(Line::styled(format!(" {NOT_KEPT}"), grey)),
             None => out.push(Line::styled(format!(" {}", stall_label(&i.stall)), grey)),
         }
-        if !i.suggested_answers.is_empty() {
+        if !sent && !i.suggested_answers.is_empty() {
             out.push(Line::raw(""));
             // The answer a number put on the reply line stands out; the others step back.
             let draft = self.assistant.draft.text.trim();
@@ -1814,48 +1895,147 @@ impl App {
             out.extend(answer_lines(&i.suggested_answers, width, picked));
         }
 
-        // What it means to leave it, why it came here, what the assistant did or would have.
-        let mut notes: Vec<String> = Vec::new();
-        let open = matches!(i.kind.as_str(), "held" | "would_hold" | "would_reply");
-        if open {
-            notes.push(format!("If you don't answer: {}.", consequence(&i.stall)));
-        }
-        if !i.reason.trim().is_empty() {
-            notes.push(format!("Why it came to you: {}", one_line(&i.reason)));
-        }
         let reply = i.reply.as_deref().map(one_line).filter(|r| !r.is_empty());
-        if let Some(r) = reply {
-            match i.kind.as_str() {
-                "would_reply" | "would_hold" => notes.push(format!("I would have said: {r}")),
-                "handled" => notes.push(format!("I answered: {r}")),
-                "guessed" => notes.push(format!("I answered (a guess): {r}")),
-                _ => {}
+        let reason = Some(one_line(&i.reason))
+            .filter(|r| !r.is_empty())
+            .map(|r| sentence(&r));
+        out.push(Line::raw(""));
+        if sent {
+            // What it answered, then why.
+            let head = if i.kind == "guessed" {
+                "I answered (a guess):"
+            } else {
+                "I answered:"
+            };
+            let said = reply.unwrap_or_else(|| "(not kept)".into());
+            let mut first = true;
+            for l in wrap(&format!("{head} {said}"), room.saturating_sub(2)) {
+                if first {
+                    let rest = l.strip_prefix(head).unwrap_or(&l).to_owned();
+                    out.push(Line::from(vec![
+                        Span::styled(" ✓ ", Style::new().fg(GREEN)),
+                        Span::styled(head, bold),
+                        Span::raw(rest),
+                    ]));
+                    first = false;
+                } else {
+                    out.push(Line::raw(format!("   {l}")));
+                }
             }
-        }
-        if !notes.is_empty() {
-            out.push(Line::raw(""));
-        }
-        for note in notes {
-            for (n, l) in wrap(&note, room.saturating_sub(2)).into_iter().enumerate() {
-                let indent = if n == 0 { " " } else { "   " };
-                out.push(Line::styled(format!("{indent}{l}"), grey));
+            if let Some(r) = reason {
+                push_note(&mut out, &format!("Why I answered: {r}"), room, grey);
+            }
+        } else {
+            // What it means to leave it, why it is here, what the assistant would say.
+            push_note(
+                &mut out,
+                &format!("If you don't answer: {}.", consequence(&i.stall)),
+                room,
+                grey,
+            );
+            if let Some(r) = reason {
+                let why = match i.kind.as_str() {
+                    "would_reply" => "Why I'd say that",
+                    _ => "Why it came to you",
+                };
+                push_note(&mut out, &format!("{why}: {r}"), room, grey);
+            }
+            if let Some(r) = reply.filter(|_| i.kind != "held") {
+                let number = i
+                    .suggested_answers
+                    .iter()
+                    .position(|a| one_line(a) == r)
+                    .map(|n| format!("{}, ", n + 1))
+                    .unwrap_or_default();
+                push_note(&mut out, &format!("I'd say: {number}{r}"), room, grey);
             }
         }
 
-        // The session's latest activity, oldest first, the ask marked.
-        if !card.recent.is_empty() {
-            out.push(Line::raw(""));
-            out.push(Line::styled(" Recent", bold));
-            for a in card.recent.iter().take(CARD_RECENT).rev() {
-                let ask = a.item_id == Some(i.id);
-                let who = if a.by_owner { "you" } else { "assistant" };
-                let text = format!(" {}  {}  {}", clock(a.at), pad(who, 9), one_line(&a.text));
-                let style = if ask { Style::new() } else { grey };
-                out.push(Line::from(vec![
-                    Span::styled(if ask { "▸" } else { " " }, Style::new().fg(LAVENDER)),
-                    Span::styled(truncate(&text, width.saturating_sub(1)), style),
-                ]));
+        out.extend(self.card_recent(card, &i, width));
+        out
+    }
+
+    /// The card's Recent: the tail of the session's conversation (`you`, `session`, and
+    /// `assistant` for what the assistant sent), the line the item is about marked in amber.
+    /// Without a transcript, the assistant's own activity for the session, less this item's.
+    fn card_recent(&self, card: &Card, i: &AItem, width: usize) -> Vec<Line<'static>> {
+        let grey = Style::new().fg(GREY);
+        let mut rows: Vec<(Option<u64>, &'static str, String, bool)> = Vec::new();
+        let title;
+        match card.transcript.as_deref().filter(|t| !t.is_empty()) {
+            Some(said) => {
+                title = "Recent";
+                // What the assistant sent this session: those lines are its, not the owner's.
+                let sent: HashSet<String> = self
+                    .assistant
+                    .overview
+                    .iter()
+                    .flat_map(|ov| ov.handled.iter().chain(&ov.needs_you).chain(&ov.to_check))
+                    .chain(std::iter::once(i))
+                    .filter(|h| {
+                        h.session_id == i.session_id && SENT_KINDS.contains(&h.kind.as_str())
+                    })
+                    .filter_map(|h| h.reply.as_deref().map(one_line))
+                    .collect();
+                for l in said {
+                    let who = match l.who {
+                        Who::You if sent.contains(&l.text) => "assistant",
+                        Who::You => "you",
+                        Who::Session => "session",
+                    };
+                    rows.push((l.at, who, l.text.clone(), false));
+                }
+                let ask = if SENT_KINDS.contains(&i.kind.as_str()) {
+                    let reply = i.reply.as_deref().map(one_line);
+                    rows.iter()
+                        .rposition(|r| r.1 == "assistant" && Some(&r.2) == reply.as_ref())
+                } else {
+                    rows.iter().rposition(|r| {
+                        r.1 == "session" && r.0.is_none_or(|at| at <= i.created_at + 1000)
+                    })
+                };
+                if let Some(n) = ask {
+                    rows[n].3 = true;
+                }
+                let skip = rows.len().saturating_sub(CARD_RECENT);
+                rows.drain(..skip);
             }
+            None => {
+                title = "Assistant activity";
+                let acts: Vec<&Act> = card
+                    .recent
+                    .iter()
+                    .filter(|a| a.item_id != Some(i.id))
+                    .take(CARD_RECENT)
+                    .collect();
+                for a in acts.into_iter().rev() {
+                    let who = if a.by_owner { "you" } else { "assistant" };
+                    rows.push((Some(a.at), who, one_line(&a.text), false));
+                }
+            }
+        }
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![
+            Line::raw(""),
+            Line::styled(
+                format!(" {title}"),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+        ];
+        for (at, who, text, ask) in rows {
+            let lead = format!(
+                " {}  {}  ",
+                at.map_or_else(|| " ".repeat(5), clock),
+                pad(who, 9)
+            );
+            let room = width.saturating_sub(1 + lead.chars().count());
+            out.push(Line::from(vec![
+                Span::styled(if ask { "▸" } else { " " }, Style::new().fg(AMBER)),
+                Span::styled(lead, grey),
+                Span::raw(truncate(&text, room)),
+            ]));
         }
         out
     }
@@ -1942,21 +2122,24 @@ impl App {
             } else {
                 Style::new()
             };
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(cursor_mark, Style::new().fg(LAVENDER)),
                 Span::styled(
                     pad(&truncate(&item_label(i), label_w), label_w),
                     label_style,
                 ),
                 Span::raw("  "),
-                Span::styled(pad(&truncate(&item_text(i), text_w), text_w), grey),
+            ];
+            spans.extend(text_spans(i, text_w, grey));
+            spans.extend([
                 Span::raw("  "),
                 Span::styled(pad(level.as_str(), LEVEL_WIDTH), grey),
                 Span::styled(
                     format!("{:>w$}", age(now_ms, Some(i.created_at)), w = AGE_WIDTH + 2),
                     grey,
                 ),
-            ])
+            ]);
+            Line::from(spans)
         };
 
         out.push(Line::styled(" Needs you", bold));
@@ -2089,6 +2272,40 @@ enum Resolve {
     Dismiss,
     Undo,
     Confirm,
+}
+
+/// `text` with a closing full stop, unless it already ends a sentence.
+fn sentence(text: &str) -> String {
+    let t = text.trim_end();
+    if t.ends_with(['.', '!', '?', '…']) {
+        t.to_owned()
+    } else {
+        format!("{t}.")
+    }
+}
+
+/// An item's text in a row `width` wide, padded: what it asks in `style`, then what the
+/// assistant would say in grey, which is cut first when the row is narrow.
+fn text_spans(i: &AItem, width: usize, style: Style) -> Vec<Span<'static>> {
+    let (main, tail) = item_parts(i);
+    let main = truncate(&main, width);
+    let mut used = main.chars().count();
+    let mut out = vec![Span::styled(main, style)];
+    if let Some(t) = tail.filter(|_| width.saturating_sub(used) >= 6) {
+        let t = truncate(&t, width - used);
+        used += t.chars().count();
+        out.push(Span::styled(t, Style::new().fg(GREY)));
+    }
+    out.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    out
+}
+
+/// A grey note of the card, wrapped under itself.
+fn push_note(out: &mut Vec<Line<'static>>, note: &str, room: usize, style: Style) {
+    for (n, l) in wrap(note, room.saturating_sub(2)).into_iter().enumerate() {
+        let indent = if n == 0 { " " } else { "   " };
+        out.push(Line::styled(format!("{indent}{l}"), style));
+    }
 }
 
 /// The suggested answers as `1  text`, as many to a row as fit `width`; one too long for a row
@@ -2369,7 +2586,7 @@ mod tests {
         assert_eq!(item.kind, "would_reply");
         assert_eq!(item.level, Level::Safe);
         assert_eq!(item.resolution.as_deref(), Some("undone"));
-        assert_eq!(item_text(&item), "I would have said \"yes\"");
+        assert_eq!(item_text(&item), "Deploy now? Really? · I'd say \"yes\"");
         let budget = BudgetView {
             profile: "default".into(),
             used_share: Some(0.04),
@@ -2566,7 +2783,7 @@ mod tests {
             text.contains("shop-app · checkout-v2  Deploy now?  shadow  12m"),
             "{text}"
         );
-        assert!(text.contains("I would have said \"fix it\""), "{text}");
+        assert!(text.contains(" · I'd say \"fix it\""), "{text}");
         assert!(text.contains("Handled: 1"), "{text}");
         assert!(
             text.contains("homelab  safe       normal   11 sent · 11 kept · move to autopilot?"),

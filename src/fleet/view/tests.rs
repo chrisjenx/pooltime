@@ -1617,6 +1617,45 @@ mod assistant {
     }
 
     #[test]
+    fn a_shadow_row_leads_with_the_question_and_its_reply_is_cut_first() {
+        let mut would = item(
+            2,
+            "laptop-api refactor",
+            "shop-site",
+            "seo-fixes",
+            "would_reply",
+            "Fix the typos on the pricing page?",
+        );
+        would["reply"] = json!("Yes, fix all three of them now");
+        let mut sent = item(3, "laptop-SSE:RVRoutes", "shop-app", "x", "handled", "q");
+        sent["reply"] = json!("go");
+        let mut a = on_app();
+        load(&mut a, overview(vec![would], vec![], vec![sent]), vec![]);
+        for _ in 0..3 {
+            ctrl_s(&mut a);
+        }
+        let lines = lines_of(&a, 120, 30);
+        let row = &lines[row_with(&lines, "shop-site · seo-fixes")];
+        assert!(
+            row.contains(
+                "Fix the typos on the pricing page? · I'd say \"Yes, fix all three of them now\""
+            ),
+            "{row}"
+        );
+        let buf = rendered(&a, 120, 30);
+        assert_eq!(fg_at(&buf, "I'd say").0, Color::Rgb(0x99, 0x99, 0x99));
+        // Narrow: the ask stays whole, the reply goes.
+        let lines = lines_of(&a, 80, 30);
+        let row = &lines[row_with(&lines, "shop-site · seo-fixes")];
+        assert!(row.contains("Fix the typos on the pricing page?"), "{row}");
+        assert!(!row.contains("all three of them now"), "{row}");
+        // An answered row says what it answered.
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        assert!(screen(&a, 120, 30).contains("answered \"go\""));
+    }
+
+    #[test]
     fn projects_show_level_care_figures_and_suggestion() {
         let a = mode_app();
         let lines = lines_of(&a, 120, 30);
@@ -2805,7 +2844,7 @@ mod assistant {
     }
 
     #[test]
-    fn card_shows_would_have_said_only_with_a_would_reply() {
+    fn card_shows_what_it_would_say_only_in_shadow_numbered_when_it_is_an_answer() {
         let open = |kind: &str, reply: Value| {
             let item = card_item(1, kind, |v| v["reply"] = reply);
             let mut a = card_app_with(vec![item], vec![], vec![]);
@@ -2813,12 +2852,56 @@ mod assistant {
             screen(&a, 120, 34)
         };
         assert!(open("would_reply", json!("Deploy without the purge"))
-            .contains("I would have said: Deploy without the purge"));
+            .contains("I'd say: 3, Deploy without the purge"));
         assert!(open("would_hold", json!("Hold until Monday"))
-            .contains("I would have said: Hold until Monday"));
+            .contains("I'd say: 2, Hold until Monday"));
+        assert!(
+            open("would_reply", json!("Ask the DBA first")).contains("I'd say: Ask the DBA first")
+        );
         // A shadow item with no reply, and an item that only waits for you, say nothing of it.
-        assert!(!open("would_hold", Value::Null).contains("I would have said"));
-        assert!(!open("held", json!("never shown")).contains("I would have said"));
+        assert!(!open("would_hold", Value::Null).contains("I'd say"));
+        assert!(!open("held", json!("never shown")).contains("I'd say"));
+    }
+
+    #[test]
+    fn the_why_line_and_header_follow_the_kind() {
+        let card = |kind: &str, level: &str, reply: Value| {
+            let item = card_item(5, kind, |v| {
+                v["level"] = json!(level);
+                v["reply"] = reply;
+            });
+            let sent = matches!(kind, "handled" | "guessed");
+            let mut a = if sent {
+                card_app_with(vec![], vec![], vec![item])
+            } else {
+                card_app_with(vec![item], vec![], vec![])
+            };
+            if sent {
+                press(&mut a, KeyCode::Enter);
+                press(&mut a, KeyCode::Down);
+            }
+            press(&mut a, KeyCode::Enter);
+            lines_of(&a, 120, 34)
+        };
+        let held = card("held", "shadow", Value::Null);
+        assert!(held[row_with(&held, "shop-app · checkout-v2")].contains("held 12m"));
+        row_with(&held, "Why it came to you: deletes data (always asked).");
+        let would = card("would_reply", "shadow", json!("Run it now"));
+        assert!(would[row_with(&would, "shop-app · checkout-v2")].contains("waiting 12m"));
+        row_with(&would, "Why I'd say that: deletes data (always asked).");
+        // An answered item: what it answered and why; no answers to pick, no "if you don't".
+        let sent = card("handled", "safe", json!("Run it now"));
+        assert!(sent[row_with(&sent, "shop-app · checkout-v2")].contains("answered 12m ago"));
+        assert_eq!(
+            sent[row_with(&sent, "I answered:")].trim(),
+            "✓ I answered: Run it now"
+        );
+        row_with(&sent, "Why I answered: deletes data (always asked).");
+        let text = sent.join("\n");
+        assert!(
+            !text.contains("1  Run it now") && !text.contains("If you don't answer"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3012,6 +3095,7 @@ mod assistant {
             id: 1,
             item: Some(fetched_item(live)),
             recent: vec![],
+            transcript: None,
         });
         let text = screen(&a, 120, 34);
         assert!(
@@ -3033,6 +3117,7 @@ mod assistant {
             id: 1,
             item: None,
             recent: vec![],
+            transcript: None,
         });
         assert!(screen(&a, 120, 34).contains("(text isn't kept for this profile)"));
     }
@@ -3052,7 +3137,60 @@ mod assistant {
     }
 
     #[test]
-    fn recent_shows_the_last_lines_with_the_ask_marked() {
+    fn recent_is_the_sessions_conversation_with_the_ask_marked() {
+        use crate::fleet::view::assistant::{Said, Who};
+        let mut a = card_app();
+        let said = |min: u64, who: Who, text: &str| Said {
+            at: Some(NOW - min * 60_000),
+            who,
+            text: text.into(),
+        };
+        // Oldest first, as the transcript is; the ask came 12 minutes ago, a later line after.
+        let transcript = vec![
+            said(40, Who::Session, "line one (cut)"),
+            said(30, Who::You, "ship the retention work tonight"),
+            said(20, Who::Session, "Merged #218 after green CI"),
+            said(15, Who::You, "Run it now"),
+            said(13, Who::Session, "Ready to deploy. Run it?"),
+            said(11, Who::Session, "Waiting for you."),
+        ];
+        // "Run it now" is what the assistant sent this session earlier.
+        let earlier = card_item(9, "handled", |v| {
+            v["level"] = json!("safe");
+            v["reply"] = json!("Run it now");
+            v["created_at"] = json!(NOW - 15 * 60_000);
+        });
+        let ov = overview(vec![card_item(1, "held", |_| {})], vec![], vec![earlier]);
+        load(&mut a, ov, vec![]);
+        a.assistant_card_loaded(CardFetched {
+            id: 1,
+            item: None,
+            recent: vec![],
+            transcript: Some(transcript),
+        });
+        let lines = lines_of(&a, 120, 34);
+        let recent_at = row_with(&lines, "Recent");
+        let text = lines.join("\n");
+        assert!(!text.contains("cut"), "only the last five: {text}");
+        assert!(lines[row_with(&lines, "ship the retention")].contains("you "));
+        assert!(lines[row_with(&lines, "Merged #218")].contains("session"));
+        let sent = lines[recent_at..]
+            .iter()
+            .find(|l| l.contains("Run it now"))
+            .unwrap();
+        assert!(sent.contains("assistant"), "{sent}");
+        let ask = row_with(&lines, "▸");
+        assert!(
+            ask > recent_at && lines[ask].contains("Ready to deploy"),
+            "{text}"
+        );
+        assert_eq!(text.matches('▸').count(), 1, "one ask is marked");
+        let buf = rendered(&a, 120, 34);
+        assert_eq!(fg_at(&buf, "▸").0, Color::Rgb(0xff, 0xc1, 0x07), "amber");
+    }
+
+    #[test]
+    fn without_a_transcript_recent_is_the_assistants_activity_less_this_item() {
         use crate::fleet::view::assistant::Act;
         let mut a = card_app();
         let act = |at_min: u64, text: &str, item_id: Option<i64>, by_owner: bool| Act {
@@ -3061,41 +3199,93 @@ mod assistant {
             item_id,
             by_owner,
         };
-        // Newest first, as the route gives them; seven of them, five are shown.
-        let recent = vec![
-            act(
-                12,
-                "Held for you: Deploy runs migration 0042",
-                Some(1),
-                false,
-            ),
-            act(20, "You took this session over", None, true),
-            act(30, "Answered \"yes\"", Some(9), false),
-            act(40, "line four", None, false),
-            act(50, "line five", None, false),
-            act(60, "line six (cut)", None, false),
-            act(70, "line seven (cut)", None, false),
-        ];
         a.assistant_card_loaded(CardFetched {
             id: 1,
             item: None,
-            recent,
+            recent: vec![
+                act(
+                    12,
+                    "Held for you: Deploy runs migration 0042",
+                    Some(1),
+                    false,
+                ),
+                act(20, "You took this session over", None, true),
+                act(30, "Answered \"yes\"", Some(9), false),
+            ],
+            transcript: None,
         });
         let lines = lines_of(&a, 120, 34);
-        let recent_at = row_with(&lines, "Recent");
-        let ask = row_with(&lines, "▸");
-        assert!(ask > recent_at);
-        assert!(lines[ask].contains("Held for you: Deploy runs migration 0042"));
+        row_with(&lines, "Assistant activity");
         let text = lines.join("\n");
-        assert!(!text.contains("cut"), "only the last five: {text}");
-        let owner = &lines[row_with(&lines, "You took this session over")];
-        assert!(owner.contains("you"), "{owner}");
-        let session = &lines[row_with(&lines, "line five")];
-        assert!(session.contains("assistant"), "{session}");
-        // Oldest first, so the ask (the newest) is the last of them.
-        assert!(row_with(&lines, "line five") < row_with(&lines, "line four"));
-        assert!(row_with(&lines, "line four") < ask);
-        assert_eq!(text.matches('▸').count(), 1, "one ask is marked");
+        assert!(
+            !text.contains("Held for you"),
+            "this card's own entry: {text}"
+        );
+        assert!(lines[row_with(&lines, "You took this session over")].contains("you"));
+        assert!(lines[row_with(&lines, "Answered")].contains("assistant"));
+        assert!(!text.contains('▸'));
+    }
+
+    #[test]
+    fn a_transcript_page_becomes_the_owners_and_the_sessions_lines() {
+        use crate::fleet::transcript::{Block, TranscriptEntry, TranscriptPage};
+        use crate::fleet::view::assistant::{said_lines, Who};
+        let entry = |role: &str, blocks: Vec<Block>| TranscriptEntry {
+            role: role.into(),
+            at: Some("2026-12-19T09:14:00Z".into()),
+            blocks,
+            ..Default::default()
+        };
+        let text = |t: &str| Block::Text {
+            text: t.into(),
+            truncated: false,
+        };
+        let page = TranscriptPage {
+            entries: vec![
+                entry("user", vec![text("move to @remote")]),
+                entry(
+                    "assistant",
+                    vec![Block::ToolUse {
+                        id: "t".into(),
+                        name: "Bash".into(),
+                        input: json!({}),
+                        truncated: false,
+                    }],
+                ),
+                entry(
+                    "user",
+                    vec![Block::ToolResult {
+                        tool_use_id: "t".into(),
+                        text: "ok".into(),
+                        is_error: false,
+                        images: 0,
+                        agent_id: None,
+                        truncated: false,
+                    }],
+                ),
+                TranscriptEntry {
+                    meta: true,
+                    ..entry("user", vec![text("<task-notification>")])
+                },
+                TranscriptEntry {
+                    agent_id: Some("sub".into()),
+                    ..entry("assistant", vec![text("a subagent's words")])
+                },
+                entry("assistant", vec![text("Moved.\nRe-arm it?")]),
+            ],
+            ..Default::default()
+        };
+        let lines = said_lines(&page);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            (lines[0].who, lines[0].text.as_str()),
+            (Who::You, "move to @remote")
+        );
+        assert_eq!(
+            (lines[1].who, lines[1].text.as_str()),
+            (Who::Session, "Moved. Re-arm it?")
+        );
+        assert_eq!(lines[1].at, Some(1_797_671_640_000));
     }
 
     #[test]
@@ -3407,6 +3597,7 @@ mod assistant {
             id: 1,
             item: None,
             recent: vec![],
+            transcript: None,
         });
         press(&mut a, KeyCode::Enter);
         assert!(
@@ -3591,20 +3782,21 @@ mod assistant {
 
     /// The card opened on a short terminal, with a long history under it.
     fn tall_card() -> App {
-        use crate::fleet::view::assistant::Act;
+        use crate::fleet::view::assistant::{Said, Who};
         let mut a = card_app();
-        let recent = (0..5)
-            .map(|n| Act {
-                at: NOW - (n + 1) * 60_000,
+        let said = (0..5)
+            .rev()
+            .map(|n| Said {
+                at: Some(NOW - (n + 13) * 60_000),
+                who: Who::Session,
                 text: format!("history line {n}"),
-                item_id: (n == 0).then_some(1),
-                by_owner: false,
             })
             .collect();
         a.assistant_card_loaded(CardFetched {
             id: 1,
             item: None,
-            recent,
+            recent: vec![],
+            transcript: Some(said),
         });
         a.width = 60;
         a.page = crate::fleet::view::ui::hit(

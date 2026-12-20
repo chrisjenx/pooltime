@@ -902,16 +902,18 @@ async fn fetch_assistant(
     })
 }
 
-/// What the item card shows beyond the lists: the item as the server has it now and its
-/// session's latest activity. Either failing leaves the card with what the lists gave it.
+/// What the item card shows beyond the lists: the item as the server has it now, its session's
+/// latest activity and the tail of its conversation (the transcript route the session screen
+/// reads). Any failing leaves the card with what the lists gave it.
 async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardFetched {
-    let (item, recent) = tokio::join!(
+    let (item, recent, transcript) = tokio::join!(
         c.assistant_item(req.id),
         c.assistant_activity(
             Some(assistant::CARD_RECENT_FETCH),
             Some(&req.session_id),
             req.profile.as_deref()
-        )
+        ),
+        c.transcript_tail(&req.session_id, assistant::CARD_TRANSCRIPT_FETCH)
     );
     assistant::CardFetched {
         id: req.id,
@@ -920,6 +922,7 @@ async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardF
             .ok()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default(),
+        transcript: transcript.ok().map(|p| assistant::said_lines(&p)),
     }
 }
 
