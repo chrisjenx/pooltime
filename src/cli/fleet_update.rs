@@ -235,6 +235,17 @@ mod tests {
             st(&m("a", "1.23.0", UpdateState::Behind)),
             Machine::Waiting(_)
         ));
+        // An install in progress says which step runs.
+        let mut installing = m("a", "1.23.0", UpdateState::Behind);
+        installing.update.as_mut().unwrap().detail =
+            Some("running `brew upgrade` (up to 30 min)".into());
+        match st(&installing) {
+            Machine::Waiting(line) => assert_eq!(
+                line,
+                "a: 1.23.0 → 1.24.0: running `brew upgrade` (up to 30 min)"
+            ),
+            _ => panic!("an install in progress is waited for"),
+        }
         let mut off = m("a", "1.23.0", UpdateState::Off);
         assert!(matches!(st(&off), Machine::Skipped(_)));
         off.update.as_mut().unwrap().state = UpdateState::Current;
