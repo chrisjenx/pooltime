@@ -4516,6 +4516,19 @@ mod assistant {
         );
         assert!(!a.assistant.writing());
         assert!(on(&a, "img-sizes"), "the next one that needs you");
+        // A send-anyway question brings the cursor back to its item; `y` moves on again.
+        a.assistant_conflict(
+            1,
+            "go".into(),
+            "the session has moved on".into(),
+            Instant::now(),
+        );
+        assert!(on(&a, "checkout-v2"), "the question's item");
+        assert!(matches!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer { id: 1, .. }
+        ));
+        assert!(on(&a, "img-sizes"));
         // From the last one it goes round to the first.
         ch(&mut a, ' ');
         type_text(&mut a, "yes");

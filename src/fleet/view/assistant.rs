@@ -1195,6 +1195,11 @@ impl App {
             text,
             reason,
         });
+        // The cursor moved on when the reply went: back on the item the question is about.
+        if self.assistant.card.is_none() {
+            self.assistant.sel = Some(Sel::Item(id));
+            self.assistant_fix();
+        }
     }
 
     /// The server refused the answer `text` to item `id` for good: put it back where it was
@@ -1353,6 +1358,7 @@ impl App {
             return match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     self.assistant.confirm = None;
+                    self.assistant_next_after(c.id);
                     Action::AssistantAnswer {
                         id: c.id,
                         text: c.text,
