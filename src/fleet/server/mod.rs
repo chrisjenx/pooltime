@@ -273,13 +273,15 @@ pub struct FleetState {
     pub transcripts: transcripts::Hubs,
     /// Push notifications ([`FleetState::start_push`]).
     pub push: push::Push,
+    /// Whether the owner is at a view ([`push::presence`]): pushes wait while they are.
+    pub presence: push::presence::Presence,
     /// Port tunnels being paired or open.
     tunnels: Mutex<tunnel::Tunnels>,
     /// Files views upload for sessions' machines; `None` when this server takes none.
     pub uploads: Option<uploads::Uploads>,
     /// The supervising assistant; `None` when it is off.
     pub assistant: Option<Arc<Assistant>>,
-    /// [`FleetState::snapshot_json`] with the assistant's brief.
+    /// [`FleetState::snapshot_json`] with the assistant's brief or `owner_active`.
     assistant_json: Mutex<Option<BriefedJson>>,
     /// `[fleet.weights]`, re-read when `config.toml` changes.
     weights_file: Mutex<weights::WeightsFile>,
@@ -315,9 +317,9 @@ pub struct FleetState {
 pub const JOIN_CODE_LIMIT: usize = 10;
 pub const JOIN_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// A snapshot's JSON with the assistant's brief: the registry's JSON it was made from, the
-/// brief's version, and the result.
-type BriefedJson = (Arc<str>, u64, Arc<str>);
+/// A snapshot's JSON with the assistant's brief and `owner_active`: the registry's JSON it was
+/// made from, the brief's version, `owner_active`, and the result.
+type BriefedJson = (Arc<str>, u64, bool, Arc<str>);
 
 /// Why [`FleetState::call`] got no answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -435,6 +437,7 @@ impl FleetState {
             pool,
             uploads,
             push: push::Push::from_cfg(&settings.push),
+            presence: Default::default(),
             registry: Mutex::new(registry),
             assistant: Assistant::from_settings(&settings).map(Arc::new),
             assistant_json: Mutex::new(None),
@@ -545,7 +548,42 @@ impl FleetState {
     /// Start sending push notifications for session changes, when `[fleet.push]` is on and its
     /// service account loaded. Needs a tokio runtime.
     pub fn start_push(self: &Arc<Self>) {
+        self.start_presence_watch();
         push::spawn(self);
+    }
+
+    /// Whether the owner is at a view now ([`push::presence::Presence::active`]).
+    pub fn owner_active(&self) -> bool {
+        self.presence
+            .active(Instant::now(), self.settings.push.idle_after)
+    }
+
+    /// A view reported presence: wake the snapshot's subscribers (and the push loop) when that
+    /// makes the owner active, or no longer.
+    pub fn presence_report(&self, principal: &str, r: push::presence::Report) {
+        let now = Instant::now();
+        self.presence
+            .report(principal, &r, now, self.settings.push.idle_after);
+        self.check_presence(now);
+    }
+
+    fn check_presence(&self, now: Instant) {
+        let (_, flipped) = self.presence.flipped(now, self.settings.push.idle_after);
+        if flipped {
+            self.bump();
+        }
+    }
+
+    /// The owner goes idle without any report (the cool-off ran out): notice it now and then.
+    fn start_presence_watch(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PRESENCE_TICK).await;
+                let Some(state) = weak.upgrade() else { return };
+                state.check_presence(Instant::now());
+            }
+        });
     }
 
     /// Delete expired uploads and move packs now and then (each upload call sweeps too), so a
@@ -824,29 +862,31 @@ impl FleetState {
         if let Some(a) = &self.assistant {
             a.annotate(&mut snap);
         }
+        snap.owner_active = self.owner_active();
         snap
     }
 
     /// [`FleetState::snapshot`] as JSON, serialized once per change for all subscribers.
     pub fn snapshot_json(&self) -> Arc<str> {
         let base = self.registry().snapshot_json(Instant::now());
-        let Some(a) = &self.assistant else {
+        let active = self.owner_active();
+        if self.assistant.is_none() && !active {
             return base;
-        };
-        let version = a.version();
+        }
+        let version = self.assistant.as_ref().map_or(0, |a| a.version());
         let mut cached = self
             .assistant_json
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((from, v, json)) = &*cached {
-            if Arc::ptr_eq(from, &base) && *v == version {
+        if let Some((from, v, was_active, json)) = &*cached {
+            if Arc::ptr_eq(from, &base) && *v == version && *was_active == active {
                 return json.clone();
             }
         }
-        let json: Arc<str> = serde_json::to_string(&self.snapshot())
-            .unwrap_or_default()
-            .into();
-        *cached = Some((base, version, json.clone()));
+        let mut snap = self.snapshot();
+        snap.owner_active = active;
+        let json: Arc<str> = serde_json::to_string(&snap).unwrap_or_default().into();
+        *cached = Some((base, version, active, json.clone()));
         json
     }
 }
@@ -868,6 +908,8 @@ pub struct Pool {
 const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
 const REVOKED_SWEEP: Duration = Duration::from_secs(15);
+/// How often a running server checks whether the owner's cool-off at the views ran out.
+const PRESENCE_TICK: Duration = Duration::from_secs(1);
 /// How often a running server deletes expired uploads and move packs.
 const UPLOAD_SWEEP: Duration = Duration::from_secs(60);
 

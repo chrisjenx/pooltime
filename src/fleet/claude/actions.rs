@@ -203,10 +203,14 @@ impl ClaudeCli {
                 .run(&["rm", job_id, "--discard-unpushed", &v], None)
                 .await
                 .map(drop),
+            // Its refusal may be on stdout (`kept <id> — …`): the first line said, either way.
             None => bail!(
                 "claude rm failed ({}): {}",
                 first.status,
-                first.stderr.lines().next().unwrap_or("").trim()
+                said.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("")
             ),
         }
     }

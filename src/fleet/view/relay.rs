@@ -1443,6 +1443,10 @@ fn pump(
                 Typed::Leave(end) => return Ok((end, false)),
                 Typed::Nothing => continue,
                 Typed::Keys { data, left_key } => {
+                    // Only when it was typed: the bytes go on unchanged.
+                    if gated != Gated::Replies {
+                        super::presence::touch();
+                    }
                     if let Some(path) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
                         debug_log("pasted a clipboard image on the session's machine");
                         write_all_fd(m, &pasted_path(&path))?;

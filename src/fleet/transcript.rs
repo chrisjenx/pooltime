@@ -50,6 +50,10 @@ pub struct TranscriptEntry {
     /// the conversation was compacted. Its summary follows as a [`Self::compact_summary`] entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact: Option<Compaction>,
+    /// A user message the assistant sent (one of its replies), not the owner: the server tags it
+    /// on pages it serves, from the assistant's own records of what it sent.
+    #[serde(skip_serializing_if = "is_false")]
+    pub by_assistant: bool,
 }
 
 /// What Claude Code recorded about a compaction.

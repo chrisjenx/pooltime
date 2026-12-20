@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.34.0](https://github.com/chrisjenx/pooltime/compare/v1.33.0...v1.34.0) (2026-12-20)
+
+
+### Features
+
+* **app:** quiet push: hold phone pushes while you're at pooltime view ([#216](https://github.com/chrisjenx/pooltime/issues/216)) ([50bd901](https://github.com/chrisjenx/pooltime/commit/50bd901f4537af21d7d85eb28ec220fd1a58e8ff))
+
 ## [1.33.0](https://github.com/chrisjenx/pooltime/compare/v1.32.2...v1.33.0) (2026-12-20)
 
 

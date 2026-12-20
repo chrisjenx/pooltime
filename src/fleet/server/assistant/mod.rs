@@ -8,6 +8,7 @@ pub mod claims;
 pub mod levels;
 pub mod rules;
 pub mod run;
+pub mod sent;
 pub mod stall;
 pub mod store;
 
@@ -379,6 +380,15 @@ impl Assistant {
     pub fn defers_push(&self, session_id: &str, clear_ms: Option<u64>) -> bool {
         let sh = self.shared();
         self.defers(&sh, session_id, now_ms(), clear_ms)
+    }
+
+    /// Whether session `session_id` has an open item (not yet resolved): its held push still
+    /// matters, even when the session no longer waits for input (a finished session's stall).
+    /// True when the store cannot be read, so a push is kept rather than dropped.
+    pub fn has_open_item(&self, session_id: &str) -> bool {
+        self.store
+            .open_items_for_session(session_id)
+            .map_or(true, |items| !items.is_empty())
     }
 
     fn defers(&self, sh: &Shared, session_id: &str, now: u64, clear_ms: Option<u64>) -> bool {

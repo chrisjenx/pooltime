@@ -977,7 +977,9 @@ last view closes, the lease runs out and the agent stops reading. Pass `?after=`
 the last page or batch) to resume after a reconnect without gaps.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
-(`?agent=ID` reads a subagent's transcript), and `GET /fleet/v1/sessions/{id}/files?q=` lists
+(`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine
+while a move shows it on two; with the assistant on, a user message that is one of its replies
+carries `"by_assistant": true`), and `GET /fleet/v1/sessions/{id}/files?q=` lists
 files in the session's folder for `@` mentions (git's files, 200 at most; outside a git repo a
 walk at most 12 folders deep that skips hidden, build and dependency folders; credentials files
 are left out and a credentials folder is refused).
@@ -1208,7 +1210,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    to go back to, a session on a branch goes into the target's main checkout the same way when
    that is on the same branch (or one with its upstream), clean, with nothing staged or in
    progress, and at or behind the session's commit; so a session on `main` stays on `main`
-   instead of getting `main-moved-1`. An abort before the start puts it back as it was found. The transcript goes into the target
+   instead of getting `main-moved-1`. When the checkout is ahead of the session's commit (it
+   pulled since), it stays at its newer commit and the session's uncommitted changes are merged
+   onto it, unstaged; if they don't merge cleanly the session gets a worktree instead. An abort
+   before the start puts it back as it was found. The transcript goes into the target
    profile, the ignored files into the new worktree with their own modes, less group/other write
    (back home, an ignored file the session took along that nobody changed since is replaced by its
    newer copy; any other file already there stays), and the folder is trusted for the profile.
@@ -1385,6 +1390,7 @@ service_account = "~/.pooltime/firebase-service-account.json"   # path only, mod
 events = ["needs_input", "finished"]
 include_names = false
 min_interval = "60s"
+idle_after = "5m"
 
 # Optional: the Firebase app's public client identifiers, so a prebuilt app can start Firebase
 # without its own google-services.json.
@@ -1400,8 +1406,9 @@ sender_id = "123456789012"
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
 | `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
-| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name instead of "A session" (at most 60 characters), after the session's profile label ("Work · …") when the fleet's sessions span more than one profile. Never transcript or question text |
+| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). Never transcript or question text |
 | `min_interval` | `60s` | at most one push per device, session and event this often |
+| `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
 
 The daemon's fleet server (`pooltime serve` with `[fleet]`), `pooltime server run` and
@@ -1426,15 +1433,23 @@ and outcomes, never device tokens.
 (Android) or interruption level (iOS), so priority and sound can be changed per kind in the
 system settings:
 
-| Category | `data.event` | Android channel, FCM priority | iOS | Group / thread |
-|---|---|---|---|---|
-| Needs you | `needs_input`, `held` | `waiting`, high | `active`, sound | `needs_input` |
-| Reminders | `reminder` | `reminders`, high | `active`, sound | `reminder` |
-| Finished | `finished` | `finished` (low, silent), normal | `passive`, silent | `finished` |
-| System | `test` | `system`, normal | `active`, sound | `system` |
+| Category | `data.event` | Android channel, FCM priority | iOS |
+|---|---|---|---|
+| Needs you | `needs_input`, `held` | `waiting`, high | `active`, sound |
+| Reminders | `reminder` | `reminders`, high | `active`, sound |
+| Finished | `finished` | `finished` (low, silent), normal | `passive`, silent |
+| System | `test` | `system`, normal | `active`, sound |
 
-Notifications stack per category (`data.group` for the app, APNs `thread-id`); a session still
-replaces its own (collapse key, tag and `apns-collapse-id` are the session id). A device whose
+One notification per session: whatever its category, a push replaces the session's previous one
+(collapse key, tag and `apns-collapse-id` are the session id). Session pushes stack together
+(`data.group` and APNs `thread-id`: the profile label with `include_names` in a fleet of more
+than one profile, else `pooltime`); tests and errors stack under `system`. An app that registers
+`draws` (Android) gets data-only messages (`data`: `event`, `session`, `url`, `title`, `body`,
+`profile`, `category`, `channel`, `group`, `silent`) and draws them itself; one that registers
+`clears` gets silent `{event: "clear", session}` messages when a session stops needing input or
+is gone, and `{event: "clear", scope: "finished"}` when you come to a view (outside the rate
+limits). Pushes wait while you are at a pooltime view and catch up once you are away
+`idle_after`: [push.md](push.md#while-you-are-at-a-view-quiet). A device whose
 app registered without notification settings (one from before categories) keeps the old
 behaviour: everything on the `waiting` channel at high priority, threaded by session, and no
 reminders.
@@ -1552,7 +1567,7 @@ A level is how much the assistant may do. Order: `off < watch < shadow < safe < 
 |---|---|---|---|---|
 | `off` | no (fleet state only; no transcript text read or stored) | no | no | other people's or work profiles |
 | `watch` | yes, lists them with the session's own question | no | no | the default: free, no model runs |
-| `shadow` | yes | yes, and shows "I would have said ..." beside each item | no | gathering data before trusting it |
+| `shadow` | yes | yes, and shows "I'd say ..." beside each item | no | gathering data before trusting it |
 | `safe` | yes | yes | only low-risk steps; the rest is held with its suggested answer ready | first real use |
 | `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
 
@@ -1617,7 +1632,7 @@ Each project's track record is counted per profile, over the last 14 days but on
 project's level was last set (figures from another level never argue for this one; changing only
 the care keeps them):
 
-- **Shadow**: whether each "I would have said ..." matched what you then said. It is compared
+- **Shadow**: whether each "I'd say ..." matched what you then said. It is compared
   when you answer from the item (`enter`/`r` in the view) and also when you reply to the
   session any other way through the fleet (the session view's reply, the phone app) while the
   session still stands at that stall: the same compare, on the session's own machine and
@@ -1668,42 +1683,71 @@ line, stored on the fleet server and logged in the activity feed (`GET /fleet/v1
 
 ### In `pooltime view`
 
-With the assistant on, the session list gains three quiet touches: the header's counts end with
-"· 3 need you · 7 handled since 23:40" (each part only when there is something), a session the assistant
-is judging says "answering…" (and "answered 2m ago" for ten minutes after it replied), and a session at
-`shadow` or above shows its level at the right edge. With it off, the view looks and behaves as before.
+With the assistant on, the session list gains a few quiet touches: the header's counts end with
+"· 3 need you · 7 handled since 23:40 · ctrl+s" (each part only when there is something; the count in
+amber, "· paused" in amber while paused), a session the assistant is judging says "answering…" ("answered
+2m ago · …" before its summary for ten minutes after it replied), a session with an item waiting on you
+that the list doesn't show under Needs input says "needs you: …" in amber, and a session at `shadow` or
+above shows its level at the right edge (left out for the frame when it would cut what a session needing
+input asks). With it off, the view looks and behaves as before.
 
 `ctrl+s` also cycles to the **Assistant** mode (after Machines, only when the server runs the assistant):
-Needs you, To check, the collapsed Handled and Working counts, then each project's level, care and track
-record (with "move to autopilot?" when the figures argue for it). Projects are grouped by profile when more
-than one is shown, and `p` still switches the profile. Bare letters are commands there, not a prompt:
+Needs you (in amber; a shadow item reads `question · I'd say "…"`), To check, the collapsed Handled and
+Working counts, then each project's level, care and track record since its level was set (with "move to
+autopilot?" when the figures argue for it, and "capped at off by the profile (set: safe)" when the
+profile's `max_level` holds a stored level down). An item you always decide is tagged in red, in plain words, with the
+hard limit it was held for ("deletes data", "spends money", "goes public", "contacts someone",
+"physical step", "secrets", "risky deploy", "your call"); a permission prompt, or a kind the server
+doesn't name, reads "always asked" in bold. Projects are grouped by profile when more than one is shown, and `p` still
+switches the profile. Letters are commands there, as ctrl-keys are in the session list, and `space`
+starts a reply, as it does there:
 
 | Key | Does |
 |---|---|
-| `r` | reply in your own words (type in the input line, `enter` sends). If the session has moved on, or could not be checked, the view says so and asks: `y` sends anyway, `n` or `esc` cancels (Enter never does) |
+| `space` | reply to the item under the cursor: its card opens with the reply line already being written (`r` does the same) |
+| `enter` on an item | open its card for reading (below) |
 | `o` | open the session |
 | `t` | take the session over, or hand it back |
-| `l` / `L` | step the level of the project (of the item's project), or with `L` of the item's own session: off, watch, shadow, safe, autopilot, then off again. It steps from the level you stored (a level above the profile's cap is shown capped, "autopilot (capped at safe)") and wraps at the cap |
-| `c` | step the care of the project: strict, normal, relaxed |
-| `x` / `u` / `w` | dismiss an item (on a project: its level suggestion) / undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
+| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked |
+| `c` | set the care of the project the same way: strict, normal, relaxed |
+| `x` | dismiss an item (on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
+| `u` / `w` | undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
 | `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
 | `enter` on the Handled line | open or close the handled items |
-| `enter` on an item | open its card (below) |
-| `P` | pause or resume the assistant (nothing is sent while paused) |
+| `P` | pause or resume the assistant (nothing is sent while paused, and everything runs at `shadow`) |
 | `ctrl+c` | clear the reply or note being typed (a second one ends it); with nothing typed, press twice to quit |
 | `?` | the keys |
 | `esc` | close the help, else leave the mode |
 
-The **item card** shows one item in full: project, session, level, care and how long it was held; the
-question with its numbered suggested answers; "If you don't answer" and "Why it came to you" in grey; "I
-would have said" for a shadow reply; and the session's last few activity lines with the ask marked `▸`. The
-bottom input is its reply line. `1`-`9` fill the line with that answer without sending it, `enter` sends
-what is on it (a 409 asks `y`/`n`/`esc` as in the list), `o` opens the session, `t` takes it over or hands it
-back, `k` / `u` / `w` appear for a reply the assistant sent at `safe` or `autopilot`, and `k` / `w`
-for a shadow reply. `r` starts a reply that
-begins with a command key. `esc` clears a typed reply first, and the next `esc` goes back to the list with
-the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal (the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that keeps no text shows "(text isn't kept for this profile)" in place of
-what it doesn't have (the live question, when the session still shows it).
+The footer shows the keys of the row under the cursor, and the input line says what `space` and `enter`
+do there.
+
+The **item card** shows one item in full: project, session, level, care and how long it has waited (or
+was held, or since it was answered); the question with its numbered suggested answers; "If you don't
+answer" and why it is here in grey ("Why it came to you", "Why I'd say that" for a shadow reply);
+"I'd say: 3, …" for a shadow reply (with the answer's number when it is one); and **Recent**, the last
+lines of the session's conversation (`you`, `session`, and `assistant` for what the assistant sent), the
+line it is about marked with an amber `▸`. When the session's transcript can't be read (its machine is
+offline, or an older agent), Recent is the assistant's activity for the session instead, titled
+"Assistant activity". A card for a reply the assistant sent shows "✓ I answered: …" and "Why I
+answered: …", and its keys are review keys.
+
+The card opens for **reading**: nothing you type goes to the session. Letters are commands (`o` opens the
+session, `t` takes it over or hands it back, `k` / `u` / `w` for a reply the assistant sent at `safe` or
+`autopilot`, `k` / `w` for a shadow reply), and any other letter only says "press space to write". `space`
+starts **writing**, and `1`-`9` fill the reply line with that answer (it stands out in the list) and start
+writing too; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
+an answer picked and left as it was is. While writing, every key is text and the footer names who it goes
+to (`writing to shop-app · checkout-v2 · enter send · esc stop writing`); `enter` sends what is on the
+line and closes the card, the cursor on the next item that needs you (if the session has moved on, or
+could not be checked, the footer asks `shop-app · checkout-v2: the session has moved on. Send anyway? y
+send · n cancel`, with the reply on the input line; Enter never sends it, and `n` puts the reply back on
+the line), and `esc` stops writing and keeps the line: `enter` then goes back to writing it (the footer
+says "enter to keep writing"), a `w` note leaves it alone, and a second `esc` goes back to the list with
+the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal
+(the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that
+keeps no text shows "(text isn't kept for this profile)" in place of what it doesn't have (the live
+question, when the session still shows it).
 
 The same from the command line, for a script or a quick change:
 
@@ -1739,7 +1783,7 @@ pooltime view assistant level SESSION-ID off              # leave this one sessi
 A level above the profile's `max_level` is stored but has no effect beyond the cap. `pooltime view
 assistant pause` (or `P` in the view) is the global Pause: everything is capped at `shadow`, so the
 assistant still judges and shows what it would have said but sends nothing, until `pooltime view
-assistant resume`. The Pause survives a server restart. Taking a session over (`t`) keeps the
+assistant resume` (the view shows a project above `shadow` as "shadow (paused)"). The Pause survives a server restart. Taking a session over (`t`) keeps the
 assistant out of that one session until you hand it back.
 
 ### Automating a work profile
@@ -3148,6 +3192,10 @@ also start new fleet sessions with the `fleet_start` tool, and stop or remove th
   peer list, and a message to it can't be delivered: stopped sessions can't be reached, and
   there is no wake of a stopped session. A session that is restarting gets 20 seconds to come
   back before the sender is told it isn't running.
+- **Moves.** While a session moves, its stand-ins are held off. The machine it left stops the
+  stand-in it starts there for the session before removing the session's old job (the stand-in
+  would hold that job), and the stand-in comes back at once when the move ends, without the
+  backoff a stand-in that keeps failing gets.
 - **Not shown elsewhere.** `claude agents` doesn't list stand-ins, and neither do `pooltime
   view`, the phone app or the assistant: they show real sessions only.
 

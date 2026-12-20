@@ -161,6 +161,7 @@ pub fn clause(
     }
     let mut parts = Vec::new();
     match cache.needs_you.get(profile) {
+        Some(&1) => parts.push(format!("{AMBER}✻ 1 needs you{RESET}")),
         Some(&n) if n > 0 => parts.push(format!("{AMBER}✻ {n} need you{RESET}")),
         _ => {}
     }
@@ -179,7 +180,8 @@ pub fn clause(
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-const AMBER: &str = "\x1b[33m";
+/// The view's amber (`#ffc107`) in truecolor, so it doesn't depend on the terminal's palette.
+const AMBER: &str = "\x1b[38;2;255;193;7m";
 const RESET: &str = "\x1b[0m";
 
 #[cfg(test)]
@@ -236,8 +238,8 @@ mod tests {
         assert!(c.contains("3 need you"), "{c}");
         assert!(c.contains("shadow · strict"), "{c}");
         assert_eq!(plain(&c), "✻ 3 need you · shadow · strict");
-        // The count is amber.
-        assert!(c.starts_with("\u{1b}["), "{c:?}");
+        // The count is amber, as the view draws it (truecolor, not the palette's yellow).
+        assert!(c.starts_with("\u{1b}[38;2;255;193;7m"), "{c:?}");
         // Another session (or none) gets the count but no level.
         for s in [Some("s2"), None] {
             let c = plain(&clause(dir.path(), "default", s, t0()).unwrap());
@@ -252,7 +254,7 @@ mod tests {
         write(dir.path(), Some(&a), t0()).unwrap();
         let work = clause(dir.path(), "claude-work", None, t0()).unwrap();
         assert!(
-            work.contains("1 need you") && !work.contains("2 need you"),
+            work.contains("1 needs you") && !work.contains("2 need you"),
             "{work}"
         );
         let default = clause(dir.path(), "default", None, t0()).unwrap();
@@ -293,7 +295,7 @@ mod tests {
         a.paused = true;
         write(dir.path(), Some(&a), t0()).unwrap();
         let c = clause(dir.path(), "default", Some("s1"), t0()).unwrap();
-        assert_eq!(plain(&c), "✻ 1 need you · shadow · paused");
+        assert_eq!(plain(&c), "✻ 1 needs you · shadow · paused");
         a.needs_you.clear();
         write(dir.path(), Some(&a), t0()).unwrap();
         assert_eq!(clause(dir.path(), "default", None, t0()).unwrap(), "paused");

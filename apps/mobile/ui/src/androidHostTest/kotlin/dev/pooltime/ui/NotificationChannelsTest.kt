@@ -47,12 +47,12 @@ class NotificationChannelsTest {
         val first = manager.activeNotifications.single()
         assertEquals("s1", first.tag)
         assertEquals(NotifyCategory.NeedsInput.channel, first.notification.channelId)
-        assertEquals(NotifyCategory.NeedsInput.key, first.notification.group)
+        assertEquals("pooltime", first.notification.group)
 
         n.waiting(WaitingAlert("s2", "docs", "Approve?"))
         val summary = manager.activeNotifications.single { it.tag == AndroidNotifier.SUMMARY_TAG }
         assertTrue(summary.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY != 0)
-        assertEquals("needs_input", summary.notification.group)
+        assertEquals("pooltime", summary.notification.group)
         assertEquals("2 sessions need you", summary.notification.extras.getString("android.title"))
 
         // One answered: no summary over a single notification. The rest cleared: nothing left.
@@ -83,5 +83,69 @@ class NotificationChannelsTest {
         assertEquals("2 sessions need you", again.extras.getString("android.title"))
         assertEquals(android.app.Notification.GROUP_ALERT_CHILDREN, again.groupAlertBehavior)
         assertTrue(again.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE != 0)
+    }
+
+    private fun push(session: String, event: String, title: String, vararg extra: Pair<String, String>): Map<String, String> {
+        val category = when (event) {
+            "reminder" -> "reminder"
+            "finished" -> "finished"
+            else -> "needs_input"
+        }
+        val channel = NotifyCategory.ofKey(category).channel
+        return mapOf(
+            "event" to event,
+            "session" to session,
+            "url" to "pooltime://session/$session",
+            "title" to title,
+            "body" to "Needs your input",
+            "category" to category,
+            "channel" to channel,
+            "group" to "pooltime",
+            "silent" to "false",
+        ) + extra
+    }
+
+    @Test
+    fun remote_data_draws_one_per_session_and_clears() {
+        val n = AndroidNotifier(app)
+        n.remote(push("s1", "needs_input", "fix-login", "profile" to "Work", "group" to "Work"))
+        n.remote(push("s2", "needs_input", "docs", "profile" to "Work", "group" to "Work"))
+        // A later push for s1 replaces its entry, whatever its kind.
+        n.remote(push("s1", "finished", "fix-login", "profile" to "Work", "group" to "Work", "silent" to "true"))
+        val children = manager.activeNotifications.filter { it.tag != AndroidNotifier.SUMMARY_TAG }
+        assertEquals(listOf("s1", "s2"), children.map { it.tag }.sorted())
+        val s1 = children.single { it.tag == "s1" }.notification
+        assertEquals("finished", s1.channelId)
+        assertEquals("Work", s1.group)
+        assertEquals("Work", s1.extras.getString("android.subText"))
+        assertEquals(android.app.Notification.VISIBILITY_PRIVATE, s1.visibility)
+        assertEquals("A session finished", s1.publicVersion.extras.getString("android.title"))
+        // Silent: it never alerts by itself.
+        assertEquals(android.app.Notification.GROUP_ALERT_SUMMARY, s1.groupAlertBehavior)
+        val s2 = children.single { it.tag == "s2" }.notification
+        assertEquals(android.app.Notification.GROUP_ALERT_CHILDREN, s2.groupAlertBehavior)
+        val summary = manager.activeNotifications.single { it.tag == AndroidNotifier.SUMMARY_TAG }.notification
+        assertEquals("Work", summary.group)
+        assertEquals("2 updates", summary.extras.getString("android.title"))
+
+        // Every finished one cleared (the owner is at a view): s1 goes, the summary with it.
+        n.remote(mapOf("event" to "clear", "scope" to "finished"))
+        assertEquals(listOf("s2"), manager.activeNotifications.map { it.tag })
+        // s2 answered: gone.
+        n.remote(mapOf("event" to "clear", "session" to "s2"))
+        assertTrue(manager.activeNotifications.isEmpty())
+    }
+
+    @Test
+    fun local_and_remote_share_one_entry_per_session_and_one_group() {
+        val n = AndroidNotifier(app)
+        n.waiting(WaitingAlert("s1", "fix-login", "Which database?"))
+        n.remote(push("s1", "reminder", "fix-login"))
+        n.remote(push("s2", "needs_input", "docs"))
+        val children = manager.activeNotifications.filter { it.tag != AndroidNotifier.SUMMARY_TAG }
+        assertEquals(2, children.size)
+        assertEquals("reminders", children.single { it.tag == "s1" }.notification.channelId)
+        val summary = manager.activeNotifications.single { it.tag == AndroidNotifier.SUMMARY_TAG }.notification
+        assertEquals("2 sessions need you", summary.extras.getString("android.title"))
     }
 }

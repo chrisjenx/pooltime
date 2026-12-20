@@ -358,6 +358,24 @@ impl Client {
         Self::decode(resp).await
     }
 
+    /// `POST /presence`: whether the owner is here (see [`super::presence`]). `false` when the
+    /// server is older than the route (404): it is not asked again.
+    pub async fn presence(&self, r: &super::presence::Report) -> anyhow::Result<bool> {
+        let resp = self
+            .request(reqwest::Method::POST, "/presence")
+            .timeout(Duration::from_secs(10))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(r)?)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        Self::check(resp).await?;
+        Ok(true)
+    }
+
     async fn command(&self, path: &str, body: Option<Value>) -> anyhow::Result<Outcome> {
         self.command_within(path, body, COMMAND_TIMEOUT).await
     }
@@ -749,6 +767,32 @@ impl Client {
         self.assistant_get(&with_query("/assistant", &query)).await
     }
 
+    /// The newest `limit` entries of a session's transcript (`GET /sessions/{id}/transcript_page`,
+    /// read on its machine).
+    pub async fn transcript_tail(
+        &self,
+        session_id: &str,
+        machine: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<crate::fleet::transcript::TranscriptPage> {
+        let on = machine.map_or_else(String::new, |m| {
+            format!("&machine={}", crate::cli::client::seg(m))
+        });
+        let resp = self
+            .request(
+                reqwest::Method::GET,
+                &format!(
+                    "/sessions/{}/transcript_page?limit={limit}{on}",
+                    crate::cli::client::seg(session_id)
+                ),
+            )
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
     /// `GET /assistant/items/{id}`.
     pub async fn assistant_item(&self, id: i64) -> anyhow::Result<Value> {
         self.assistant_get(&format!("/assistant/items/{id}")).await
@@ -884,6 +928,16 @@ impl Client {
         .await
     }
 
+    /// `POST /assistant/items/{id}/restore`: open a dismissed item again.
+    pub async fn assistant_restore(&self, id: i64) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/restore"),
+            None,
+        )
+        .await
+    }
+
     pub async fn assistant_dismiss(&self, id: i64) -> anyhow::Result<Value> {
         self.assistant_write(
             reqwest::Method::POST,
@@ -1015,7 +1069,7 @@ fn percent_decoded(s: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 
     #[test]
     fn a_home_start_sends_folder_and_no_repo() {
@@ -1132,7 +1186,7 @@ mod tests {
 
     /// A server on loopback answering every request with `status` and `body`, remembering the
     /// last request's method, path and body.
-    async fn echo(
+    pub(crate) async fn echo(
         status: u16,
         body: Value,
     ) -> (Client, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {

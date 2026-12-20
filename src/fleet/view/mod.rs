@@ -11,6 +11,7 @@ pub mod input;
 pub mod links;
 pub mod model;
 pub mod pool;
+pub mod presence;
 pub mod relay;
 pub mod ui;
 
@@ -22,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
@@ -89,6 +90,11 @@ enum Msg {
     },
     /// What an open item card asked for.
     AssistantCard(assistant::CardFetched),
+    /// The tail of an open card's conversation (`None`: it couldn't be read).
+    AssistantTranscript {
+        id: i64,
+        said: Option<Vec<assistant::Said>>,
+    },
     /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
     AssistantLevelFailed(assistant::Scope),
     /// The server wants the owner's say before sending this answer anyway.
@@ -141,7 +147,12 @@ impl Screen {
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
         enhance_keys(true);
-        execute!(out, EnableBracketedPaste, EnableMouseCapture)?;
+        execute!(
+            out,
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            EnableFocusChange
+        )?;
         let term = Terminal::new(CrosstermBackend::new(out))?;
         Ok((Screen, term))
     }
@@ -150,7 +161,12 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         enhance_keys(false);
-        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            DisableFocusChange
+        );
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
     }
@@ -165,6 +181,7 @@ pub async fn run(
     profile: Profile,
 ) -> anyhow::Result<()> {
     let client = Client::new(&cfg)?;
+    let heartbeat = presence::spawn_heartbeat(client.clone());
     let (tx, rx) = channel::<Msg>();
     let pool_task = pool::enabled(fleet_dir).then(|| {
         let fleet = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)
@@ -223,6 +240,7 @@ pub async fn run(
     relay::drop_spares();
     let res = res?;
     follower.abort();
+    heartbeat.abort();
     if let Some(t) = pool_task {
         t.abort();
     }
@@ -323,6 +341,16 @@ fn local_cc_version(dir: Option<&Path>) -> Option<String> {
     crate::fleet::agent::runner::parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Whether event `ev` is the owner at the keyboard (presence): keys, pastes, clicks, drags and
+/// scrolls; a pointer only passing over the window is not.
+fn is_input(ev: &Event) -> bool {
+    match ev {
+        Event::Key(_) | Event::Paste(_) => true,
+        Event::Mouse(m) => m.kind != event::MouseEventKind::Moved,
+        _ => false,
+    }
+}
+
 fn ui_loop(
     mut app: App,
     client: Client,
@@ -333,6 +361,9 @@ fn ui_loop(
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
     let mut places = coalesce::Coalescer::default();
+    // The dismiss in flight, finished when its sender drops: a `u` right after waits for it, so
+    // the restore never reaches the server first (and gets a 409).
+    let mut dismissing: Option<(i64, tokio::sync::oneshot::Receiver<()>)> = None;
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
@@ -350,7 +381,11 @@ fn ui_loop(
         while action == Action::None && event::poll(wait)? {
             wait = Duration::ZERO;
             let now = Instant::now();
-            action = match event::read()? {
+            let ev = event::read()?;
+            if is_input(&ev) {
+                presence::touch();
+            }
+            action = match ev {
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     moved = true;
                     app.handle_key(k, now)
@@ -366,6 +401,14 @@ fn ui_loop(
                     // Hovering only shades a row; anything else may scroll the list.
                     moved = m.kind != event::MouseEventKind::Moved;
                     app.handle_mouse(m.kind, hit.at(m.column, m.row), now)
+                }
+                Event::FocusGained => {
+                    presence::set_focus(Some(true));
+                    Action::None
+                }
+                Event::FocusLost => {
+                    presence::set_focus(Some(false));
+                    Action::None
                 }
                 _ => Action::None,
             };
@@ -398,6 +441,21 @@ fn ui_loop(
         }
 
         if let Some(req) = app.assistant_card_wanted() {
+            // The transcript comes from the session's machine, maybe slowly: on its own.
+            let (c, tx2) = (client.clone(), tx.clone());
+            let (id, session_id, machine) = (req.id, req.session_id.clone(), req.machine.clone());
+            rt.spawn(async move {
+                let said = c
+                    .transcript_tail(
+                        &session_id,
+                        machine.as_deref(),
+                        assistant::CARD_TRANSCRIPT_FETCH,
+                    )
+                    .await
+                    .ok()
+                    .map(|p| assistant::said_lines(&p));
+                let _ = tx2.send(Msg::AssistantTranscript { id, said });
+            });
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
@@ -621,9 +679,24 @@ fn ui_loop(
             }
             Action::AssistantDismiss(id) => {
                 let c = client.clone();
+                let (done, wait) = tokio::sync::oneshot::channel::<()>();
+                dismissing = Some((id, wait));
                 spawn_assistant(&rt, &tx, "dismiss", move || async move {
-                    c.assistant_dismiss(id).await?;
-                    Ok("dismissed".to_owned())
+                    let sent = c.assistant_dismiss(id).await;
+                    drop(done);
+                    sent?;
+                    Ok("dismissed · u to bring it back".to_owned())
+                });
+            }
+            Action::AssistantBringBack(id) => {
+                let c = client.clone();
+                let wait = dismissing.take().filter(|(d, _)| *d == id).map(|(_, w)| w);
+                spawn_assistant(&rt, &tx, "bring it back", move || async move {
+                    if let Some(w) = wait {
+                        let _ = w.await;
+                    }
+                    c.assistant_restore(id).await?;
+                    Ok("brought back".to_owned())
                 });
             }
             Action::AssistantConfirm(id) => {
@@ -903,7 +976,8 @@ async fn fetch_assistant(
 }
 
 /// What the item card shows beyond the lists: the item as the server has it now and its
-/// session's latest activity. Either failing leaves the card with what the lists gave it.
+/// session's latest activity (the tail of its conversation is fetched on its own). Any failing
+/// leaves the card with what the lists gave it.
 async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardFetched {
     let (item, recent) = tokio::join!(
         c.assistant_item(req.id),
@@ -1081,6 +1155,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
+            Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
             Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {
@@ -1322,10 +1397,12 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         ui::render(f, app, Instant::now(), now_ms());
     })?;
     app.opening = None;
-    // The session sets its own keyboard modes. Mouse reporting goes off first: reports sent
-    // while the terminal is not raw would be echoed onto the screen.
+    // The session sets its own keyboard modes. Mouse and focus reporting go off first: reports
+    // sent while the terminal is not raw would be echoed onto the screen. Focus mode is the
+    // session's own while attached, so the view's focus is unknown until it is back.
     enhance_keys(false);
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
+    presence::set_focus(None);
     disable_raw_mode()?;
     // The list, then the opening screen, stays up until the session has drawn; the relay
     // shows it in one synchronized frame.
@@ -1376,7 +1453,12 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     enable_raw_mode()?;
     enhance_keys(true);
     // The session turned bracketed paste and mouse reporting off on its way out.
-    execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    execute!(
+        io::stdout(),
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        EnableFocusChange
+    )?;
     // A fresh terminal forces a full redraw; `Terminal::clear` would ask the terminal for the
     // cursor position, which times out when keys typed during the attach are still queued.
     *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;

@@ -502,3 +502,66 @@ async fn push_test_sends_to_every_device_of_a_view() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no registered devices"), "{stderr}");
 }
+
+#[tokio::test]
+async fn presence_route_needs_a_view_token_and_flips_owner_active() {
+    let f = start(Settings {
+        push: PushCfg {
+            idle_after: Duration::from_secs(2),
+            ..PushCfg::default()
+        },
+        ..Settings::default()
+    })
+    .await;
+    f.auth.start_push();
+    let m = f.join(Role::Machine, "mini-1").await;
+    let v = f.join(Role::View, "laptop").await;
+    let active = async || {
+        let s: Value = f
+            .req("GET", "/fleet/v1/sessions", Some(&v), None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        s.get("owner_active").cloned()
+    };
+    assert_eq!(active().await, None, "left out while nobody is active");
+
+    let typing = json!({"focused": true, "idle_ms": 0});
+    let r = f
+        .req("POST", "/fleet/v1/presence", None, Some(typing.clone()))
+        .await;
+    assert_eq!(r.status(), 401);
+    let r = f
+        .req("POST", "/fleet/v1/presence", Some(&m), Some(typing.clone()))
+        .await;
+    assert_eq!(r.status(), 403);
+    for bad in [json!({}), json!({"focused": "yes", "idle_ms": 0})] {
+        let r = f
+            .req("POST", "/fleet/v1/presence", Some(&v), Some(bad))
+            .await;
+        assert_eq!(r.status(), 400);
+    }
+    assert_eq!(active().await, None);
+
+    let r = f
+        .req("POST", "/fleet/v1/presence", Some(&v), Some(typing.clone()))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap(), json!({"ok": true}));
+    assert_eq!(active().await, Some(json!(true)));
+
+    // Away for longer than idle_after: no longer active.
+    let away = json!({"focused": null, "idle_ms": 600_000});
+    let r = f
+        .req("POST", "/fleet/v1/presence", Some(&v), Some(away))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(active().await, None);
+
+    // And with no reports at all, the cool-off runs out on its own.
+    f.req("POST", "/fleet/v1/presence", Some(&v), Some(typing))
+        .await;
+    assert_eq!(active().await, Some(json!(true)));
+    eventually("the cool-off ran out", async || active().await.is_none()).await;
+}

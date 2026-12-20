@@ -16,7 +16,7 @@ use serde::Deserialize;
 use super::app::{Action, App};
 use super::input::Input;
 use super::model::{age, counts_for, pad, truncate, ProfileFilter, ViewMode};
-use super::ui::{AMBER, DARK_GREY, GREY, LAVENDER};
+use super::ui::{AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
 use crate::fleet::proto::{server_capability, FleetSession, Snapshot};
 
@@ -33,9 +33,11 @@ const RETRY_QUIET: Duration = Duration::from_secs(30);
 /// at once ignore this long (unless the cursor is moved), so a key meant for the old row never
 /// lands on the new one.
 const DISPLACED_FOR: Duration = Duration::from_millis(1500);
-/// How many of the session's latest activity lines the card shows, and how many it asks for.
+/// How many of the session's latest lines the card shows, and how many activity lines and
+/// transcript entries it asks for (tool calls take entries, so it asks for more of those).
 const CARD_RECENT: usize = 5;
 pub const CARD_RECENT_FETCH: usize = 8;
+pub const CARD_TRANSCRIPT_FETCH: u32 = 40;
 /// What stands in the card for text the profile does not keep.
 const NOT_KEPT: &str = "(text isn't kept for this profile)";
 const LEVEL_WIDTH: usize = 9;
@@ -89,6 +91,9 @@ pub struct AItem {
     /// Why it came to the owner (or was handled as it was).
     #[serde(default)]
     pub reason: String,
+    /// A decision that is always the owner's (a hard limit or a permission prompt).
+    #[serde(default)]
+    pub always_ask: bool,
 }
 
 fn yes() -> bool {
@@ -107,8 +112,66 @@ pub struct Act {
     pub by_owner: bool,
 }
 
+/// Who said a line of the card's Recent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    You,
+    Session,
+    /// A reply the assistant sent (the server tags it: `by_assistant`).
+    Assistant,
+}
+
+/// A line of the session's own conversation, for the card's Recent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    /// Unix milliseconds, when the transcript says.
+    pub at: Option<u64>,
+    pub who: Who,
+    pub text: String,
+}
+
+/// The lines of a transcript page the card shows, oldest first: the owner's messages and the
+/// session's text. Tool calls and results, thinking, subagents, compactions and rows the user
+/// did not type are left out.
+pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> {
+    use crate::fleet::transcript::Block;
+    use time::format_description::well_known::Rfc3339;
+    page.entries
+        .iter()
+        .filter(|e| e.agent_id.is_none() && !e.meta && !e.compact_summary && e.compact.is_none())
+        .filter_map(|e| {
+            let who = match e.role.as_str() {
+                "user" if e.by_assistant => Who::Assistant,
+                "user" => Who::You,
+                "assistant" => Who::Session,
+                _ => return None,
+            };
+            let text = e
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = one_line(&text);
+            if text.is_empty() {
+                return None;
+            }
+            let at =
+                e.at.as_deref()
+                    .and_then(|t| time::OffsetDateTime::parse(t, &Rfc3339).ok())
+                    .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as u64);
+            Some(Said { at, who, text })
+        })
+        .collect()
+}
+
 /// What the card's own fetch brought back: the item as `GET items/{id}` has it now (a live
-/// question for an item whose text isn't kept) and the session's latest activity.
+/// question for an item whose text isn't kept) and the session's latest activity. The tail of
+/// its conversation comes on its own ([`App::assistant_card_transcript`]), so a slow machine
+/// doesn't hold the rest up.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardFetched {
     pub id: i64,
@@ -123,6 +186,8 @@ pub struct CardRequest {
     pub id: i64,
     pub session_id: String,
     pub profile: Option<String>,
+    /// The machine the session shows on, for its transcript.
+    pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -244,11 +309,54 @@ enum Sel {
     Handled,
 }
 
-/// What the bottom input line is being used for in the mode.
+/// What the bottom input line is being used for in the mode, apart from an open card's reply
+/// line: a "that was wrong" note.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Compose {
-    Reply { id: i64, label: String },
-    Wrong { id: i64, label: String },
+struct Compose {
+    id: i64,
+    label: String,
+    /// The card's reply line as it was when the note started: back on the line when the note
+    /// ends, sent or not.
+    kept: String,
+}
+
+/// The footer's picker for a level or a care: nothing is sent until `enter`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Picker {
+    scope: Scope,
+    /// What the footer names: the project, or "project · session".
+    label: String,
+    /// `Some(cap)` for a level (values above the cap can't be picked), `None` for a care.
+    cap: Option<Level>,
+    /// Where it stands, in [`LEVELS`] or [`CARES`].
+    at: usize,
+}
+
+impl Picker {
+    fn len(&self) -> usize {
+        if self.cap.is_some() {
+            LEVELS.len()
+        } else {
+            CARES.len()
+        }
+    }
+
+    fn allowed(&self, at: usize) -> bool {
+        self.cap.is_none_or(|cap| LEVELS[at] <= cap)
+    }
+
+    /// One step left or right, past the values above the cap, wrapping.
+    fn step(&mut self, delta: isize) {
+        let n = self.len() as isize;
+        let mut at = self.at as isize;
+        for _ in 0..n {
+            at = (at + delta).rem_euclid(n);
+            if self.allowed(at as usize) {
+                break;
+            }
+        }
+        self.at = at as usize;
+    }
 }
 
 /// An answer the server wanted a second thought about (a 409 that `force` overrides).
@@ -290,6 +398,10 @@ pub struct State {
     /// The level last sent for a scope, at the brief's version then: the next `l` or `L` on it
     /// steps from there until a later fetch says where it stands.
     pending: Option<(Scope, Level, u64)>,
+    /// The level or care picker open in the footer.
+    picker: Option<Picker>,
+    /// The item `x` just dismissed: `u` as the next key brings it back.
+    dismissed: Option<i64>,
 }
 
 /// An open item card: which item, and what its own fetch brought.
@@ -300,22 +412,27 @@ struct Card {
     fetched: Option<AItem>,
     /// The session's latest activity, newest first.
     recent: Vec<Act>,
+    /// The tail of the session's conversation, oldest first (see [`CardFetched::transcript`]).
+    transcript: Option<Vec<Said>>,
     /// Whether the card's fetch was handed out.
     requested: bool,
-    /// The owner said `r`: every key is text until the reply line is cleared.
+    /// Writing: every key is text for the reply line (`space`, a number or `r` starts it, `esc`
+    /// ends it and keeps what is typed). Reading otherwise: letters are commands, and nothing
+    /// typed goes to the session.
     typing: bool,
     /// How many lines of the body are scrolled off the top (short terminals).
     scroll: usize,
 }
 
 impl Card {
-    fn new(id: i64) -> Card {
+    fn new(id: i64, typing: bool) -> Card {
         Card {
             id,
             fetched: None,
             recent: Vec::new(),
+            transcript: None,
             requested: false,
-            typing: false,
+            typing,
             scroll: 0,
         }
     }
@@ -333,6 +450,7 @@ impl State {
 
     /// Leaving the mode: nothing typed or asked carries over.
     pub fn leave(&mut self) {
+        self.picker = None;
         self.card = None;
         self.compose = None;
         self.confirm = None;
@@ -345,51 +463,112 @@ impl State {
         self.confirm.is_some()
     }
 
-    /// What the footer says in the mode while something is being asked, if anything.
-    pub fn prompt(&self, width: usize) -> Option<String> {
+    /// What the footer says in the mode while something is being asked or written, if anything:
+    /// each names the item it is for.
+    fn prompt(&self) -> Option<String> {
         if let Some(c) = &self.confirm {
-            // The keys first, so a narrow line cuts the answer it would send, not them.
-            let base = format!(
-                "{}: {} — y to send anyway, n or esc to cancel",
+            return Some(format!(
+                "{}: {}. Send anyway? y send · n cancel",
                 c.label, c.reason
-            );
-            let room = width.saturating_sub(2 + base.chars().count() + 5);
-            let said = one_line(&c.text);
-            return Some(if room >= 6 {
-                format!("{base} · \"{}\"", truncate(&said, room))
-            } else {
-                base
-            });
+            ));
         }
-        match &self.compose {
-            Some(Compose::Reply { .. }) => Some("enter to send · esc to cancel".into()),
-            Some(Compose::Wrong { .. }) => Some("enter to mark it wrong · esc to cancel".into()),
-            None => None,
+        if let Some(c) = &self.compose {
+            return Some(format!(
+                "{}: enter to mark it wrong · esc to cancel",
+                c.label
+            ));
         }
+        if self.writing() {
+            let label = self
+                .card_item()
+                .map_or_else(|| "that item".into(), |i| item_label(&i));
+            return Some(format!(
+                "writing to {label} · enter send · esc stop writing"
+            ));
+        }
+        None
     }
 
-    /// The input line's hint in the mode.
-    pub fn placeholder(&self) -> String {
-        match &self.compose {
-            Some(Compose::Reply { label, .. }) => format!("reply to {label}"),
-            Some(Compose::Wrong { label, .. }) => {
-                format!("what was wrong with {label}? (optional)")
-            }
-            None if self.card.is_some() => match self
-                .card_item()
-                .map_or(0, |i| i.suggested_answers.len().min(9))
-            {
-                0 => "your answer".into(),
-                1 => "your answer, or 1".into(),
-                n => format!("your answer, or 1-{n}"),
-            },
-            None => "r to reply to the selected item · ? for keys".into(),
+    /// The input line's hint while a question, a note or a card is open, if any.
+    fn hint(&self) -> Option<String> {
+        if let Some(c) = &self.confirm {
+            // The reply that is waiting for `y`, so it is plain what would be sent.
+            return Some(one_line(&c.text));
         }
+        if let Some(c) = &self.compose {
+            return Some(format!("what was wrong with {}? (optional)", c.label));
+        }
+        self.card.as_ref()?;
+        let item = self.card_item();
+        if self.writing() {
+            let label = item.as_ref().map_or_else(|| "that item".into(), item_label);
+            return Some(format!("reply to {label}"));
+        }
+        let Some(i) = item else {
+            return Some("esc to go back".into());
+        };
+        if sent_and_open(&i) {
+            return Some("k keep · u undo · w that was wrong · space to write a follow-up".into());
+        }
+        Some(match pick_count(&i) {
+            0 => "space to write".into(),
+            1 => "space to write · 1 to pick the answer".into(),
+            n => format!("space to write · 1-{n} to pick an answer"),
+        })
+    }
+
+    /// What the card's footer says while reading: its keys, with the review keys only for a
+    /// reply that was sent or would have been.
+    fn card_hint(&self) -> Option<String> {
+        self.card.as_ref()?;
+        let item = self.card_item();
+        let driving = item
+            .as_ref()
+            .is_some_and(|i| self.driving.contains(&i.session_id));
+        let take = if driving {
+            "t hand back"
+        } else {
+            "t take over"
+        };
+        let mut keys: Vec<String> = Vec::new();
+        match &item {
+            Some(i) if sent_and_open(i) => {
+                keys.extend(
+                    ["k keep", "u undo", "w wrong", "space write", "o open", take]
+                        .map(String::from),
+                );
+            }
+            Some(i) => {
+                keys.push("space write".into());
+                match pick_count(i) {
+                    0 => {}
+                    1 => keys.push("1 pick".into()),
+                    n => keys.push(format!("1-{n} pick")),
+                }
+                keys.push("o open".into());
+                keys.push(take.into());
+                if reviewable(i) {
+                    keys.push("k would've been right".into());
+                    keys.push("w wrong".into());
+                }
+            }
+            None => {}
+        }
+        if !self.draft.is_empty() {
+            keys.insert(0, "enter to keep writing".into());
+        }
+        keys.push("esc back".into());
+        Some(keys.join(" · "))
+    }
+
+    /// Whether a reply is being written: on the card, or a "wrong" note.
+    pub fn writing(&self) -> bool {
+        self.compose.is_some() || self.card.as_ref().is_some_and(|c| c.typing)
     }
 
     /// Whether the input line is in use for a reply or a "wrong" note.
     pub fn composing(&self) -> bool {
-        self.compose.is_some()
+        self.writing()
     }
 
     /// Whether the input line takes text: a reply or note from the list, or the card's reply
@@ -444,48 +623,6 @@ impl State {
         }
         Some(item)
     }
-
-    /// What the card's footer says: its keys, with `u`/`w` only for a reply that was sent.
-    pub fn card_hint(&self) -> Option<String> {
-        self.card.as_ref()?;
-        let item = self.card_item();
-        if !self.draft.is_empty() || self.card.as_ref().is_some_and(|c| c.typing) {
-            return Some("enter to send · esc to clear the reply".into());
-        }
-        let mut keys = Vec::new();
-        if let Some(i) = &item {
-            match i.suggested_answers.len().min(9) {
-                0 => {}
-                1 => keys.push("1 fill".to_owned()),
-                n => keys.push(format!("1-{n} fill")),
-            }
-        }
-        keys.push("enter send".into());
-        keys.push("r write".into());
-        keys.push("o open".into());
-        let driving = item
-            .as_ref()
-            .is_some_and(|i| self.driving.contains(&i.session_id));
-        keys.push(
-            if driving {
-                "t hand back"
-            } else {
-                "t take over"
-            }
-            .into(),
-        );
-        if let Some(i) = item.as_ref().filter(|i| reviewable(i)) {
-            if sent_and_open(i) {
-                keys.push("k keep".into());
-                keys.push("u undo".into());
-            } else {
-                keys.push("k would've been right".into());
-            }
-            keys.push("w wrong".into());
-        }
-        keys.push("esc back".into());
-        Some(keys.join(" · "))
-    }
 }
 
 /// A reply the assistant sent, at a level that sends, that has not been undone: the card
@@ -500,6 +637,15 @@ fn sent_and_open(i: &AItem) -> bool {
 /// (kept, or "would have been right") and `w` calls it wrong.
 fn reviewable(i: &AItem) -> bool {
     sent_and_open(i) || (i.kind == "would_reply" && i.resolution.is_none())
+}
+
+/// How many suggested answers a number picks on the card: none for a reply already sent.
+fn pick_count(i: &AItem) -> usize {
+    if SENT_KINDS.contains(&i.kind.as_str()) {
+        0
+    } else {
+        i.suggested_answers.len().min(9)
+    }
 }
 
 /// What happens if the owner leaves the item alone, by the kind of stall (fixed words: the
@@ -560,23 +706,6 @@ pub fn force_reason(message: &str) -> Option<String> {
     Some(why.to_owned())
 }
 
-/// The next level in the cycle `l` steps through (off, watch, shadow, safe, autopilot, then off).
-pub fn next_level(level: Level) -> Level {
-    let at = LEVELS.iter().position(|l| *l == level).unwrap_or(0);
-    LEVELS[(at + 1) % LEVELS.len()]
-}
-
-/// The next level after `level` within off up to `cap`, wrapping to off; a level above the cap
-/// (stored before the cap was lowered) wraps to off too.
-pub fn next_level_within(level: Level, cap: Level) -> Level {
-    let next = next_level(level);
-    if level >= cap || next > cap {
-        Level::Off
-    } else {
-        next
-    }
-}
-
 /// The status line for a setting the server stored: `{name}: level …, care …`, the level as it
 /// stands ("autopilot (capped at safe)", "default (watch)") when the server says what is in
 /// effect.
@@ -590,12 +719,6 @@ pub fn setting_words(name: &str, v: &serde_json::Value) -> String {
     };
     let care = word("care").unwrap_or_else(|| "default".to_owned());
     format!("{name}: level {level}, care {care}")
-}
-
-/// The next care in the cycle `c` steps through (strict, normal, relaxed, then strict).
-pub fn next_care(care: Care) -> Care {
-    let at = CARES.iter().position(|c| *c == care).unwrap_or(0);
-    CARES[(at + 1) % CARES.len()]
 }
 
 /// `HH:MM` on this machine's clock.
@@ -612,13 +735,29 @@ fn one_line(text: &str) -> String {
 
 /// What an item says it needs, in one line, as the lists show it.
 pub fn item_text(i: &AItem) -> String {
+    let (main, tail) = item_parts(i);
+    format!("{main}{}", tail.unwrap_or_default())
+}
+
+/// [`item_text`] in two parts: what is asked (or was answered), and for a shadow item what the
+/// assistant would say (` · I'd say "…"`), which a narrow row cuts first.
+fn item_parts(i: &AItem) -> (String, Option<String>) {
     let said = |text: &Option<String>| text.as_deref().map(one_line).filter(|t| !t.is_empty());
     let asked = || said(&i.question).unwrap_or_else(|| stall_label(&i.stall).into());
     match i.kind.as_str() {
-        "would_reply" => match said(&i.reply) {
-            Some(r) => format!("I would have said \"{r}\""),
-            None => asked(),
-        },
+        "would_reply" | "would_hold" => (
+            asked(),
+            said(&i.reply).map(|r| format!(" · I'd say \"{r}\"")),
+        ),
+        _ => (answered_text(i), None),
+    }
+}
+
+/// A sent item as "answered …", any other as what it asks.
+fn answered_text(i: &AItem) -> String {
+    let said = |text: &Option<String>| text.as_deref().map(one_line).filter(|t| !t.is_empty());
+    let asked = || said(&i.question).unwrap_or_else(|| stall_label(&i.stall).into());
+    match i.kind.as_str() {
         "guessed" => match said(&i.reply) {
             Some(r) => format!("answered \"{r}\" (a guess)"),
             None => asked(),
@@ -647,6 +786,22 @@ fn stall_label(stall: &str) -> &'static str {
 /// The track record in one line: how shadow decisions matched, what was sent and kept, and the
 /// level the figures argue for.
 pub fn figures_text(p: &ProjectRow) -> String {
+    let mut parts = vec![figures_only(p)];
+    parts.extend(suggestion_text(p));
+    parts.retain(|t| !t.is_empty());
+    parts.join(" · ")
+}
+
+/// The level the figures argue for, as a question.
+fn suggestion_text(p: &ProjectRow) -> Option<String> {
+    match p.suggestion {
+        Some(Suggest::Raise(to) | Suggest::Lower(to)) => Some(format!("move to {}?", to.as_str())),
+        None => None,
+    }
+}
+
+/// The figures alone, without the suggestion.
+fn figures_only(p: &ProjectRow) -> String {
     let f = &p.figures;
     let mut parts = Vec::new();
     let shadow = f.shadow_matched + f.shadow_differed;
@@ -669,10 +824,23 @@ pub fn figures_text(p: &ProjectRow) -> String {
     if f.wrong > 0 {
         parts.push(format!("{} wrong", f.wrong));
     }
-    if let Some(Suggest::Raise(to) | Suggest::Lower(to)) = p.suggestion {
-        parts.push(format!("move to {}?", to.as_str()));
-    }
     parts.join(" · ")
+}
+
+/// `pieces` one after another in at most `room` columns, the last that fits cut with `…`.
+fn fit_spans(pieces: Vec<(String, Style)>, room: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut used = 0;
+    for (text, style) in pieces {
+        let left = room.saturating_sub(used);
+        if left == 0 {
+            break;
+        }
+        let t = truncate(&text, left);
+        used += t.chars().count();
+        out.push(Span::styled(t, style));
+    }
+    out
 }
 
 fn budget_text(b: &Budget) -> String {
@@ -791,10 +959,17 @@ impl App {
         self.assistant.card.as_ref().filter(|c| !c.requested)?;
         let item = self.assistant.card_item()?;
         self.assistant.card.as_mut()?.requested = true;
+        let machine = self
+            .snap
+            .sessions
+            .iter()
+            .find(|s| s.info.session_id == item.session_id)
+            .map(|s| s.machine.clone());
         Some(CardRequest {
             id: item.id,
             session_id: item.session_id,
             profile: Some(item.profile).filter(|p| !p.is_empty()),
+            machine,
         })
     }
 
@@ -803,6 +978,14 @@ impl App {
         if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == f.id) {
             card.fetched = f.item;
             card.recent = f.recent;
+        }
+    }
+
+    /// The tail of the open card's conversation landed (`None`: it couldn't be read, and the
+    /// card shows the assistant's activity instead); one for a card since closed is dropped.
+    pub fn assistant_card_transcript(&mut self, id: i64, said: Option<Vec<Said>>) {
+        if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == id) {
+            card.transcript = said;
         }
     }
 
@@ -868,7 +1051,8 @@ impl App {
     /// The level shown for a session: the one the server gave for it, else the one the brief
     /// gives (sessions at shadow or above), else its project's, else what the item was made at.
     fn assistant_level_of(&self, i: &AItem) -> Level {
-        self.assistant_session_levels(&i.session_id)
+        let level = self
+            .assistant_session_levels(&i.session_id)
             .map(|l| l.level)
             .or_else(|| {
                 self.snap
@@ -880,7 +1064,13 @@ impl App {
                 self.assistant_project(&i.profile, &i.project)
                     .map(|p| p.level)
             })
-            .unwrap_or(i.level)
+            .unwrap_or(i.level);
+        // The server caps a session's level while paused; a project's it does not.
+        if self.assistant_paused() {
+            level.min(Level::Shadow)
+        } else {
+            level
+        }
     }
 
     /// What `l` steps a project from, and the cap it wraps at: its stored level (else the one
@@ -1005,13 +1195,17 @@ impl App {
             text,
             reason,
         });
+        // The cursor moved on when the reply went: back on the item the question is about.
+        if self.assistant.card.is_none() {
+            self.assistant.sel = Some(Sel::Item(id));
+            self.assistant_fix();
+        }
     }
 
     /// The server refused the answer `text` to item `id` for good: put it back where it was
     /// typed (the card's reply line, or a reply from the list) when that is empty and still
     /// there, so a refusal doesn't cost the owner their words.
     pub fn assistant_restore(&mut self, id: i64, text: String) {
-        let label = self.assistant_label(id);
         let st = &mut self.assistant;
         if self.mode != ViewMode::Assistant
             || st.confirming()
@@ -1020,11 +1214,14 @@ impl App {
         {
             return;
         }
-        match &st.card {
-            Some(card) if card.id == id => st.draft.set(&text),
+        match &mut st.card {
+            Some(card) if card.id == id => {
+                card.typing = true;
+                st.draft.set(&text);
+            }
             Some(_) => {}
             None => {
-                st.compose = Some(Compose::Reply { id, label });
+                st.card = Some(Card::new(id, true));
                 st.draft.set(&text);
             }
         }
@@ -1052,21 +1249,33 @@ impl App {
     // -- the list's additions --
 
     /// The clause at the end of the list header's counts: `· 3 need you · 7 handled since
-    /// 23:40`, each part only when there is something; empty when the assistant is off.
-    pub fn assistant_clause(&self) -> String {
-        if !self.assistant_on() {
-            return String::new();
+    /// 23:40 · paused · ctrl+s`, each part only when there is something (the count and "paused"
+    /// in amber); empty when the assistant is off, and in the Assistant mode, whose own header
+    /// says it.
+    pub fn assistant_clause(&self) -> Vec<Span<'static>> {
+        if !self.assistant_on() || self.mode == ViewMode::Assistant {
+            return Vec::new();
         }
+        let grey = Style::new().fg(GREY);
+        let amber = Style::new().fg(AMBER);
         let (needs, handled) = self.assistant_counts();
-        let mut out = String::new();
+        let mut out = Vec::new();
         if needs > 0 {
-            out.push_str(&format!(" · {needs} need you"));
+            out.push(Span::styled(" · ", grey));
+            out.push(Span::styled(need_you(needs), amber));
         }
         if handled > 0 {
-            out.push_str(&format!(
-                " · {handled} handled since {}",
-                clock(self.assistant.since)
+            out.push(Span::styled(
+                format!(" · {handled} handled since {}", clock(self.assistant.since)),
+                grey,
             ));
+        }
+        if self.assistant_paused() {
+            out.push(Span::styled(" · ", grey));
+            out.push(Span::styled("paused", amber));
+        }
+        if needs > 0 {
+            out.push(Span::styled(" · ctrl+s", grey));
         }
         out
     }
@@ -1085,9 +1294,11 @@ impl App {
         (needs, handled)
     }
 
-    /// What replaces a session's detail text in the list while the assistant is on it:
-    /// "answering…" while it judges, "answered 2m ago" for ten minutes after it replied.
-    pub fn assistant_note(&self, s: &FleetSession, now_ms: u64) -> Option<String> {
+    /// What the assistant puts in a session's detail text in the list, and whether it is in
+    /// amber: "answering…" while it judges; "needs you: …" (amber) for a session with an item
+    /// waiting on the owner that the list does not show under Needs input; "answered 2m ago ·
+    /// {summary}" for ten minutes after it replied.
+    pub fn assistant_note(&self, s: &FleetSession, now_ms: u64) -> Option<(String, bool)> {
         let brief = self
             .snap
             .assistant
@@ -1095,9 +1306,14 @@ impl App {
             .filter(|_| self.assistant_on())?;
         let id = &s.info.session_id;
         if brief.judging.contains(id) {
-            return Some("answering…".into());
+            return Some(("answering…".into(), false));
         }
         let ov = self.assistant.overview.as_ref()?;
+        if super::model::group_of(&s.info) != super::model::Group::NeedsInput {
+            if let Some(i) = ov.needs_you.iter().find(|i| i.session_id == *id) {
+                return Some((format!("needs you: {}", item_parts(i).0), true));
+            }
+        }
         let window = ANSWERED_FOR.as_millis() as u64;
         ov.handled
             .iter()
@@ -1105,7 +1321,16 @@ impl App {
             .map(|i| i.created_at)
             .filter(|at| now_ms.saturating_sub(*at) < window)
             .max()
-            .map(|at| format!("answered {} ago", age(now_ms, Some(at))))
+            .map(|at| {
+                let when = format!("answered {} ago", age(now_ms, Some(at)));
+                let said = super::model::summary(s);
+                let text = if said.is_empty() {
+                    when
+                } else {
+                    format!("{when} · {said}")
+                };
+                (text, false)
+            })
     }
 
     /// The level shown at a list row's right edge: only for sessions at shadow or above.
@@ -1124,13 +1349,16 @@ impl App {
     // -- keys --
 
     /// Keys in the Assistant mode. Bare letters are commands here (there is no new-session
-    /// prompt); the input line only takes text while a reply or a "wrong" note is typed.
+    /// prompt), and `space` starts a reply as in the session list; the input line only takes
+    /// text while a card's reply or a "wrong" note is written.
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let dismissed = self.assistant.dismissed.take();
         if let Some(c) = self.assistant.confirm.clone() {
             // Only `y` sends: an Enter meant for something else never does.
             return match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     self.assistant.confirm = None;
+                    self.assistant_next_after(c.id);
                     Action::AssistantAnswer {
                         id: c.id,
                         text: c.text,
@@ -1143,15 +1371,20 @@ impl App {
                     Action::None
                 }
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                    // Not sent: the reply is back on its card's line.
                     self.assistant.confirm = None;
                     self.set_status("not sent", false, now);
+                    self.assistant_restore(c.id, c.text);
                     Action::None
                 }
                 _ => Action::None,
             };
         }
+        if self.assistant.picker.is_some() {
+            return self.picker_key(key);
+        }
         if self.assistant.compose.is_some() {
-            return self.compose_key(key, now);
+            return self.compose_key(key);
         }
         if self.assistant.card.is_some() {
             return self.card_key(key, now);
@@ -1159,6 +1392,12 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        // `u` right after `x` brings the item back (whatever row is under the cursor now).
+        if let Some(id) = dismissed {
+            if key.code == KeyCode::Char('u') && !ctrl && !alt {
+                return Action::AssistantBringBack(id);
+            }
+        }
         if ctrl || alt {
             return match key.code {
                 KeyCode::Char('s') if ctrl => {
@@ -1191,11 +1430,7 @@ impl App {
                     };
                     self.assistant_fix();
                 }
-                Some(Sel::Item(id)) if key.code == KeyCode::Enter => {
-                    self.assistant.draft.clear();
-                    self.assistant.card = Some(Card::new(id));
-                    self.help = false;
-                }
+                Some(Sel::Item(id)) if key.code == KeyCode::Enter => self.open_card(id, false),
                 _ => {}
             },
             KeyCode::Char('p') if !shift => self.cycle_profile(),
@@ -1203,8 +1438,8 @@ impl App {
                 return Action::AssistantPause(!self.assistant_paused());
             }
             KeyCode::Char('o') => return self.assistant_open(now),
-            KeyCode::Char('r') => self.assistant_start(true, now),
-            KeyCode::Char('w') => self.assistant_start(false, now),
+            KeyCode::Char(' ' | 'r') => self.assistant_reply(now),
+            KeyCode::Char('w') => self.assistant_wrong(now),
             KeyCode::Char('t' | 'l' | 'L' | 'c' | 'x' | 'u' | 'k')
                 if self.assistant_guarded(now) => {}
             KeyCode::Char('t') => return self.assistant_drive(now),
@@ -1220,7 +1455,7 @@ impl App {
     }
 
     /// ctrl+c in the mode: cancel a "send anyway?" question, else clear a typed reply or note,
-    /// else end the reply, note or card writing begun. False when there is none of that.
+    /// else end the note or the card's writing. False when there is none of that.
     pub(super) fn assistant_interrupt(&mut self, now: Instant) -> bool {
         let st = &mut self.assistant;
         if st.confirm.take().is_some() {
@@ -1241,9 +1476,17 @@ impl App {
         false
     }
 
-    /// Keys on the item card. With the reply line empty, `1`-`9` (an answer that exists), `r`,
-    /// `o`, `t` and, for a sent reply, `u` and `w` are commands; anything else starts the reply.
-    /// Once the line has text (or after `r`) every key is text, so a reply can be anything.
+    /// Open the card of item `id`: for reading, or (`space`) already writing.
+    fn open_card(&mut self, id: i64, writing: bool) {
+        self.assistant.draft.clear();
+        self.assistant.card = Some(Card::new(id, writing));
+        self.help = false;
+    }
+
+    /// Keys on the item card. Reading (as it opens with `enter`): letters are commands and any
+    /// other is ignored, so nothing typed reaches the session; `space` (or `r`) starts writing,
+    /// and a number fills that answer and starts writing. Writing: every key is text, `enter`
+    /// sends, and `esc` stops writing and keeps what is typed (the next `esc` closes the card).
     fn card_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1251,24 +1494,26 @@ impl App {
             self.switch_view();
             return Action::None;
         }
-        if let Some(a) = self.newline_or_paste(key) {
-            return a;
-        }
-        if self.arrow_in_text(key) {
+        if self.assistant.writing() {
+            if let Some(a) = self.newline_or_paste(key) {
+                return a;
+            }
+            if self.arrow_in_text(key) {
+                return Action::None;
+            }
+            match key.code {
+                KeyCode::Esc => self.card_typing(false),
+                KeyCode::Enter => return self.card_send(now),
+                KeyCode::PageUp => self.card_scroll(-(self.page as isize)),
+                KeyCode::PageDown => self.card_scroll(self.page as isize),
+                KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
+                KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
+                _ => return self.edit_key(key).unwrap_or(Action::None),
+            }
             return Action::None;
         }
         match key.code {
             KeyCode::Esc if self.help => self.help = false,
-            // A typed reply is not lost by one key: the first esc clears it, the next leaves.
-            KeyCode::Esc if !self.assistant.draft.is_empty() => {
-                self.assistant.draft.clear();
-                self.card_typing(false);
-            }
-            // After `r` with the line emptied again, esc ends the writing first: commands work
-            // again.
-            KeyCode::Esc if self.assistant.card.as_ref().is_some_and(|c| c.typing) => {
-                self.card_typing(false);
-            }
             KeyCode::Esc => {
                 self.assistant.card = None;
                 self.assistant.draft.clear();
@@ -1277,15 +1522,17 @@ impl App {
             KeyCode::PageDown => self.card_scroll(self.page as isize),
             KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
             KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
-            KeyCode::Enter => return self.card_send(now),
-            KeyCode::Char('?') if self.card_fresh() => self.help = !self.help,
+            // Back to writing, with what was left on the line; the next enter sends it.
+            KeyCode::Enter => self.card_typing(true),
+            KeyCode::Char(' ') if !ctrl && !alt => self.card_typing(true),
+            KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
             KeyCode::Char(c) if !ctrl && !alt => {
                 if let Some(a) = self.card_command(c, now) {
                     return a;
                 }
-                return self.edit_key(key).unwrap_or(Action::None);
+                self.set_status("press space to write", false, now);
             }
-            _ => return self.edit_key(key).unwrap_or(Action::None),
+            _ => {}
         }
         Action::None
     }
@@ -1296,9 +1543,9 @@ impl App {
         }
     }
 
-    /// Whether the reply line is empty and not being written: letters are commands.
-    fn card_fresh(&self) -> bool {
-        self.assistant.draft.is_empty() && self.assistant.card.as_ref().is_some_and(|c| !c.typing)
+    /// Writing starts on the card (a paste does it too).
+    pub(super) fn card_start_writing(&mut self) {
+        self.card_typing(true);
     }
 
     /// `enter` on the card: send the reply line.
@@ -1324,7 +1571,9 @@ impl App {
             Some(_) => {}
         }
         self.assistant.draft.clear();
-        self.card_typing(false);
+        // Done with this one: back to the list, on the next item that needs you.
+        self.assistant.card = None;
+        self.assistant_next_after(id);
         Action::AssistantAnswer {
             id,
             text,
@@ -1332,26 +1581,43 @@ impl App {
         }
     }
 
-    /// A command key on the card; `None` when `c` is text for the reply line.
+    /// Put the cursor on the item that needs you after item `id` (round to the first), where
+    /// there is another; else leave it where it is.
+    fn assistant_next_after(&mut self, id: i64) {
+        let ids: Vec<i64> = match &self.assistant.overview {
+            Some(ov) => self.assistant_items(&ov.needs_you).map(|i| i.id).collect(),
+            None => return,
+        };
+        let next = match ids.iter().position(|&i| i == id) {
+            Some(p) => ids[p + 1..].iter().chain(&ids[..p]).next().copied(),
+            None => ids.first().copied(),
+        };
+        if let Some(n) = next {
+            self.assistant.sel = Some(Sel::Item(n));
+            self.assistant_fix();
+        }
+    }
+
+    /// A command key on the card while reading; `None` when `c` is no command here.
     fn card_command(&mut self, c: char, now: Instant) -> Option<Action> {
-        let item = self.assistant.card_item();
-        let typing = self.assistant.card.as_ref().is_none_or(|card| card.typing);
-        let fresh = self.card_fresh();
-        let digit = c.to_digit(10).filter(|d| (1..=9).contains(d));
-        if let (Some(d), Some(i)) = (digit, &item) {
-            // A number fills the line with that answer (it isn't sent), and swaps one filled
-            // earlier and left as it was.
-            let unedited = !typing && i.suggested_answers.contains(&self.assistant.draft.text);
-            if fresh || unedited {
-                let answer = i.suggested_answers.get(d as usize - 1)?;
-                self.assistant.draft.set(answer);
+        let i = self.assistant.card_item()?;
+        if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
+            // A number fills the line with that answer (it isn't sent) and starts writing.
+            if d as usize > pick_count(&i) {
+                return None;
+            }
+            // A reply of the owner's own is never swapped for an answer; one picked and left
+            // as it was is.
+            let draft = &self.assistant.draft.text;
+            if !draft.is_empty() && !i.suggested_answers.contains(draft) {
+                self.set_status("esc again to clear first", false, now);
                 return Some(Action::None);
             }
+            let answer = i.suggested_answers.get(d as usize - 1)?.clone();
+            self.assistant.draft.set(&answer);
+            self.card_typing(true);
+            return Some(Action::None);
         }
-        if !fresh {
-            return None;
-        }
-        let i = item?;
         match c {
             'r' => {
                 self.card_typing(true);
@@ -1362,9 +1628,12 @@ impl App {
             'u' if sent_and_open(&i) => Some(Action::AssistantUndo(i.id)),
             'k' if reviewable(&i) => Some(Action::AssistantConfirm(i.id)),
             'w' if reviewable(&i) => {
-                self.assistant.compose = Some(Compose::Wrong {
+                let kept = std::mem::take(&mut self.assistant.draft.text);
+                self.assistant.draft.clear();
+                self.assistant.compose = Some(Compose {
                     id: i.id,
                     label: item_label(&i),
+                    kept,
                 });
                 Some(Action::None)
             }
@@ -1381,7 +1650,8 @@ impl App {
         guarded
     }
 
-    fn compose_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+    /// Keys while a "that was wrong" note is typed.
+    fn compose_key(&mut self, key: KeyEvent) -> Action {
         if let Some(a) = self.newline_or_paste(key) {
             return a;
         }
@@ -1390,59 +1660,53 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => {
-                self.assistant.compose = None;
-                self.assistant.draft.clear();
+                if let Some(c) = self.assistant.compose.take() {
+                    self.assistant.draft.set(&c.kept);
+                }
                 Action::None
             }
             KeyCode::Enter => {
                 let text = self.assistant.draft.text.trim().to_owned();
-                let Some(compose) = self.assistant.compose.clone() else {
+                let Some(Compose { id, kept, .. }) = self.assistant.compose.take() else {
                     return Action::None;
                 };
-                match compose {
-                    Compose::Reply { .. } if text.is_empty() => {
-                        self.set_status("write the answer first", true, now);
-                        Action::None
-                    }
-                    Compose::Reply { id, .. } => {
-                        self.assistant.compose = None;
-                        self.assistant.draft.clear();
-                        Action::AssistantAnswer {
-                            id,
-                            text,
-                            force: false,
-                        }
-                    }
-                    Compose::Wrong { id, .. } => {
-                        self.assistant.compose = None;
-                        self.assistant.draft.clear();
-                        Action::AssistantWrong {
-                            id,
-                            text: Some(text).filter(|t| !t.is_empty()),
-                        }
-                    }
+                self.assistant.draft.set(&kept);
+                Action::AssistantWrong {
+                    id,
+                    text: Some(text).filter(|t| !t.is_empty()),
                 }
             }
             _ => self.edit_key(key).unwrap_or(Action::None),
         }
     }
 
-    /// `r` (a reply) or `w` ("that was wrong") on the item under the cursor.
-    fn assistant_start(&mut self, reply: bool, now: Instant) {
+    /// `space` (or `r`) on the list: the card of the item under the cursor, already writing.
+    fn assistant_reply(&mut self, now: Instant) {
+        match self.assistant_item_at_cursor() {
+            Some(i) => {
+                let id = i.id;
+                self.open_card(id, true);
+            }
+            None => self.set_status("pick an item first", true, now),
+        }
+    }
+
+    /// `w` ("that was wrong") on the item under the cursor.
+    fn assistant_wrong(&mut self, now: Instant) {
         let Some(i) = self.assistant_item_at_cursor() else {
             self.set_status("pick an item first", true, now);
             return;
         };
-        let (id, label) = (i.id, format!("{} · {}", i.project, i.name));
-        if !reply && !SENT_KINDS.contains(&i.kind.as_str()) && i.kind != "would_reply" {
+        let (id, label) = (i.id, item_label(i));
+        if !SENT_KINDS.contains(&i.kind.as_str()) && i.kind != "would_reply" {
             self.set_status("nothing was sent for this item", true, now);
             return;
         }
         self.assistant.draft.clear();
-        self.assistant.compose = Some(if reply {
-            Compose::Reply { id, label }
-        } else {
-            Compose::Wrong { id, label }
+        self.assistant.compose = Some(Compose {
+            id,
+            label,
+            kept: String::new(),
         });
     }
 
@@ -1489,12 +1753,12 @@ impl App {
     }
 
     /// `l`: the level of the project under the cursor (of an item's project too); `L`: the
-    /// override of an item's own session. Each steps from the stored level (the one in effect
-    /// when none is stored, or the one just sent until a fetch says otherwise) and wraps within
-    /// off up to the profile's cap.
+    /// override of an item's own session. Opens the footer's picker on the stored level (the
+    /// one in effect when none is stored, or the one just sent until a fetch says otherwise),
+    /// with the values above the profile's cap shown but not pickable.
     fn assistant_level(&mut self, session: bool, now: Instant) -> Action {
         let rows = self.assistant_rows();
-        let (scope, current, cap) = match rows.into_iter().nth(self.assistant.idx) {
+        let (scope, label, profile, current, cap) = match rows.into_iter().nth(self.assistant.idx) {
             Some(Row::Item(_)) if session && self.assistant_paused() => {
                 self.set_status(
                     "paused: levels are capped at shadow, so a session's level can't be set; resume first",
@@ -1511,7 +1775,13 @@ impl App {
                     ),
                     None => (self.assistant_level_of(i), Level::Autopilot),
                 };
-                (Scope::Session(i.session_id.clone()), base, cap)
+                (
+                    Scope::Session(i.session_id.clone()),
+                    item_label(i),
+                    i.profile.clone(),
+                    base,
+                    cap,
+                )
             }
             Some(Row::Item(i)) if i.project.is_empty() => {
                 self.set_status(
@@ -1528,6 +1798,8 @@ impl App {
                         profile: i.profile.clone(),
                         project: i.project.clone(),
                     },
+                    i.project.clone(),
+                    i.profile.clone(),
                     base,
                     cap,
                 )
@@ -1539,6 +1811,8 @@ impl App {
                         profile: p.profile.clone(),
                         project: p.project.clone(),
                     },
+                    p.project.clone(),
+                    p.profile.clone(),
                     base,
                     cap,
                 )
@@ -1554,9 +1828,15 @@ impl App {
             }
         };
         if cap == Level::Off {
+            // Not an error: the profile's owner chose it.
+            let who = if profile.is_empty() {
+                "This profile".to_owned()
+            } else {
+                self.profile_label(&profile)
+            };
             self.set_status(
-                "this profile is capped at off: raise its max_level in the server's config",
-                true,
+                format!("{who} is capped at off (max_level in the server's config)"),
+                false,
                 now,
             );
             return Action::None;
@@ -1565,24 +1845,24 @@ impl App {
             Some((s, l, _)) if *s == scope => *l,
             _ => current,
         };
-        let next = next_level_within(current, cap);
-        let version = self.snap.assistant.as_ref().map_or(0, |b| b.version);
-        self.assistant.pending = Some((scope.clone(), next, version));
-        Action::AssistantSetting {
+        self.assistant.picker = Some(Picker {
             scope,
-            level: Some(next),
-            care: None,
-        }
+            label,
+            cap: Some(cap),
+            at: LEVELS.iter().position(|l| *l == current).unwrap_or(0),
+        });
+        Action::None
     }
 
     fn assistant_care(&mut self, now: Instant) -> Action {
         let rows = self.assistant_rows();
-        let (scope, current) = match rows.into_iter().nth(self.assistant.idx) {
+        let (scope, label, current) = match rows.into_iter().nth(self.assistant.idx) {
             Some(Row::Item(i)) if !i.project.is_empty() => (
                 Scope::Project {
                     profile: i.profile.clone(),
                     project: i.project.clone(),
                 },
+                i.project.clone(),
                 self.assistant_project(&i.profile, &i.project)
                     .map_or(i.care, |p| p.care),
             ),
@@ -1591,6 +1871,7 @@ impl App {
                     profile: p.profile.clone(),
                     project: p.project.clone(),
                 },
+                p.project.clone(),
                 p.care,
             ),
             _ => {
@@ -1598,11 +1879,90 @@ impl App {
                 return Action::None;
             }
         };
-        Action::AssistantSetting {
+        self.assistant.picker = Some(Picker {
             scope,
-            level: None,
-            care: Some(next_care(current)),
+            label,
+            cap: None,
+            at: CARES.iter().position(|c| *c == current).unwrap_or(0),
+        });
+        Action::None
+    }
+
+    /// Keys while the footer's picker is open: ←/→ (or the key that opened it) choose,
+    /// `enter` sets it, `esc` cancels.
+    fn picker_key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(picker) = self.assistant.picker.as_mut() else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Char('s') if ctrl => {
+                self.switch_view();
+            }
+            KeyCode::Left | KeyCode::Up => picker.step(-1),
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => picker.step(1),
+            KeyCode::Char('l' | 'L') if picker.cap.is_some() => picker.step(1),
+            KeyCode::Char('c') if picker.cap.is_none() => picker.step(1),
+            KeyCode::Esc => self.assistant.picker = None,
+            KeyCode::Enter => {
+                let Some(picker) = self.assistant.picker.take() else {
+                    return Action::None;
+                };
+                if picker.cap.is_none() {
+                    return Action::AssistantSetting {
+                        scope: picker.scope,
+                        level: None,
+                        care: Some(CARES[picker.at]),
+                    };
+                }
+                if !picker.allowed(picker.at) {
+                    // Opened on a level above the cap and left there: nothing to set.
+                    return Action::None;
+                }
+                let level = LEVELS[picker.at];
+                let version = self.snap.assistant.as_ref().map_or(0, |b| b.version);
+                self.assistant.pending = Some((picker.scope.clone(), level, version));
+                return Action::AssistantSetting {
+                    scope: picker.scope,
+                    level: Some(level),
+                    care: None,
+                };
+            }
+            _ => {}
         }
+        Action::None
+    }
+
+    /// The footer while the level or care picker is open: the values, the one chosen in
+    /// brackets, those above the cap dim.
+    pub fn assistant_picker_line(&self) -> Option<Line<'static>> {
+        let p = self.assistant.picker.as_ref()?;
+        let grey = Style::new().fg(GREY);
+        let (what, names): (&str, Vec<&str>) = match p.cap {
+            Some(_) => ("level", LEVELS.iter().map(|l| l.as_str()).collect()),
+            None => ("care", CARES.iter().map(|c| c.as_str()).collect()),
+        };
+        let mut spans = vec![Span::styled(format!("  {} {what}: ", p.label), grey)];
+        for (n, name) in names.iter().enumerate() {
+            if n > 0 {
+                spans.push(Span::styled(" · ", grey));
+            }
+            if n == p.at {
+                spans.push(Span::styled(
+                    format!("[{name}]"),
+                    Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD),
+                ));
+            } else if p.allowed(n) {
+                spans.push(Span::raw(name.to_string()));
+            } else {
+                spans.push(Span::styled(
+                    format!("{name} (capped)"),
+                    grey.add_modifier(Modifier::DIM),
+                ));
+            }
+        }
+        spans.push(Span::styled("  ←/→ choose · enter set · esc cancel", grey));
+        Some(Line::from(spans))
     }
 
     fn assistant_resolve(&mut self, what: Resolve, now: Instant) -> Action {
@@ -1623,7 +1983,10 @@ impl App {
         };
         let id = i.id;
         match what {
-            Resolve::Dismiss => Action::AssistantDismiss(id),
+            Resolve::Dismiss => {
+                self.assistant.dismissed = Some(id);
+                Action::AssistantDismiss(id)
+            }
             Resolve::Undo if SENT_KINDS.contains(&i.kind.as_str()) => Action::AssistantUndo(id),
             Resolve::Undo => {
                 self.set_status("nothing was sent for this item", true, now);
@@ -1638,6 +2001,83 @@ impl App {
     }
 
     // -- the screen --
+
+    /// The input line's hint in the mode: what is being asked or written, else what `space`
+    /// and `enter` do on the row under the cursor.
+    pub fn assistant_placeholder(&self) -> String {
+        if let Some(h) = self.assistant.hint() {
+            return h;
+        }
+        match self.assistant_rows().into_iter().nth(self.assistant.idx) {
+            Some(Row::Item(i)) if SENT_KINDS.contains(&i.kind.as_str()) => {
+                format!("enter for the card of {}", item_label(i))
+            }
+            Some(Row::Item(i)) => {
+                format!("space to reply to {} · enter for the card", item_label(i))
+            }
+            Some(Row::Handled) => "enter to show or hide what was handled".into(),
+            Some(Row::Project(p)) => format!("l to change the level of {}, c its care", p.project),
+            None => "? for keys".into(),
+        }
+    }
+
+    /// The footer in the mode: the question or writing in hand, the card's keys, else the keys
+    /// of the row under the cursor.
+    pub fn assistant_footer(&self) -> String {
+        if let Some(p) = self.assistant.prompt() {
+            return p;
+        }
+        if let Some(h) = self.assistant.card_hint() {
+            return h;
+        }
+        let mut keys: Vec<&str> = match self.assistant_rows().into_iter().nth(self.assistant.idx) {
+            Some(Row::Item(i)) if sent_and_open(i) => {
+                vec![
+                    "enter card",
+                    "k keep",
+                    "u undo",
+                    "w wrong",
+                    "o open",
+                    "t take over",
+                ]
+            }
+            Some(Row::Item(i)) if SENT_KINDS.contains(&i.kind.as_str()) => {
+                vec!["enter card", "o open", "t take over"]
+            }
+            Some(Row::Item(i)) if reviewable(i) => vec![
+                "space reply",
+                "enter card",
+                "k would've been right",
+                "w wrong",
+                "o open",
+                "x dismiss",
+            ],
+            Some(Row::Item(_)) => vec![
+                "space reply",
+                "enter card",
+                "o open",
+                "t take over",
+                "x dismiss",
+            ],
+            Some(Row::Handled) => vec!["enter show / hide"],
+            Some(Row::Project(p)) if p.suggestion.is_some() => {
+                vec![
+                    "l level",
+                    "c care",
+                    "x dismiss the suggestion",
+                    "P pause all",
+                ]
+            }
+            Some(Row::Project(_)) => vec!["l level", "c care", "P pause all"],
+            None => vec![],
+        };
+        if self.assistant_paused() {
+            keys.retain(|k| *k != "P pause all");
+            keys.push("P resume");
+        }
+        keys.push("? help");
+        keys.join(" · ")
+    }
 
     /// The item card's lines: header, the question and its numbered answers, the grey lines,
     /// and the session's latest activity with the ask marked. The reply line is the bottom
@@ -1667,9 +2107,11 @@ impl App {
             .assistant_project(&i.profile, &i.project)
             .map_or(i.care, |p| p.care);
         let how_long = age(now_ms, Some(i.created_at));
+        let sent = SENT_KINDS.contains(&i.kind.as_str());
         let when = match i.kind.as_str() {
             "held" | "would_hold" => format!("held {how_long}"),
-            _ => format!("{how_long} ago"),
+            "would_reply" => format!("waiting {how_long}"),
+            _ => format!("answered {how_long} ago"),
         };
         let right = format!(
             "{} · {} · {when}",
@@ -1693,7 +2135,7 @@ impl App {
             Style::new().fg(DARK_GREY),
         ));
 
-        // The question, and the answers it can be given.
+        // The question, and the answers it can be given (none once it was answered).
         match i
             .question
             .as_deref()
@@ -1708,53 +2150,153 @@ impl App {
             None if !i.text_stored => out.push(Line::styled(format!(" {NOT_KEPT}"), grey)),
             None => out.push(Line::styled(format!(" {}", stall_label(&i.stall)), grey)),
         }
-        if !i.suggested_answers.is_empty() {
+        if !sent && !i.suggested_answers.is_empty() {
             out.push(Line::raw(""));
-            out.extend(answer_lines(&i.suggested_answers, width));
+            // The answer a number put on the reply line stands out; the others step back.
+            let draft = self.assistant.draft.text.trim();
+            let picked = i
+                .suggested_answers
+                .iter()
+                .position(|a| !draft.is_empty() && a.trim() == draft);
+            out.extend(answer_lines(&i.suggested_answers, width, picked));
         }
 
-        // What it means to leave it, why it came here, what the assistant did or would have.
-        let mut notes: Vec<String> = Vec::new();
-        let open = matches!(i.kind.as_str(), "held" | "would_hold" | "would_reply");
-        if open {
-            notes.push(format!("If you don't answer: {}.", consequence(&i.stall)));
-        }
-        if !i.reason.trim().is_empty() {
-            notes.push(format!("Why it came to you: {}", one_line(&i.reason)));
-        }
         let reply = i.reply.as_deref().map(one_line).filter(|r| !r.is_empty());
-        if let Some(r) = reply {
-            match i.kind.as_str() {
-                "would_reply" | "would_hold" => notes.push(format!("I would have said: {r}")),
-                "handled" => notes.push(format!("I answered: {r}")),
-                "guessed" => notes.push(format!("I answered (a guess): {r}")),
-                _ => {}
+        let reason = Some(one_line(&i.reason))
+            .filter(|r| !r.is_empty())
+            .map(|r| sentence(&r));
+        out.push(Line::raw(""));
+        if sent {
+            // What it answered, then why.
+            let head = if i.kind == "guessed" {
+                "I answered (a guess):"
+            } else {
+                "I answered:"
+            };
+            let said = reply.unwrap_or_else(|| "(not kept)".into());
+            let mut first = true;
+            for l in wrap(&format!("{head} {said}"), room.saturating_sub(2)) {
+                if first {
+                    let rest = l.strip_prefix(head).unwrap_or(&l).to_owned();
+                    out.push(Line::from(vec![
+                        Span::styled(" ✓ ", Style::new().fg(GREEN)),
+                        Span::styled(head, bold),
+                        Span::raw(rest),
+                    ]));
+                    first = false;
+                } else {
+                    out.push(Line::raw(format!("   {l}")));
+                }
             }
-        }
-        if !notes.is_empty() {
-            out.push(Line::raw(""));
-        }
-        for note in notes {
-            for (n, l) in wrap(&note, room.saturating_sub(2)).into_iter().enumerate() {
-                let indent = if n == 0 { " " } else { "   " };
-                out.push(Line::styled(format!("{indent}{l}"), grey));
+            if let Some(r) = reason {
+                push_note(&mut out, &format!("Why I answered: {r}"), room, grey);
+            }
+        } else {
+            // What it means to leave it, why it is here, what the assistant would say.
+            push_note(
+                &mut out,
+                &format!("If you don't answer: {}.", consequence(&i.stall)),
+                room,
+                grey,
+            );
+            if let Some(r) = reason {
+                let why = match i.kind.as_str() {
+                    "would_reply" => "Why I'd say that",
+                    _ => "Why it came to you",
+                };
+                push_note(&mut out, &format!("{why}: {r}"), room, grey);
+            }
+            if let Some(r) = reply.filter(|_| i.kind != "held") {
+                let number = i
+                    .suggested_answers
+                    .iter()
+                    .position(|a| one_line(a) == r)
+                    .map(|n| format!("{}, ", n + 1))
+                    .unwrap_or_default();
+                push_note(&mut out, &format!("I'd say: {number}{r}"), room, grey);
             }
         }
 
-        // The session's latest activity, oldest first, the ask marked.
-        if !card.recent.is_empty() {
-            out.push(Line::raw(""));
-            out.push(Line::styled(" Recent", bold));
-            for a in card.recent.iter().take(CARD_RECENT).rev() {
-                let ask = a.item_id == Some(i.id);
-                let who = if a.by_owner { "you" } else { "assistant" };
-                let text = format!(" {}  {}  {}", clock(a.at), pad(who, 9), one_line(&a.text));
-                let style = if ask { Style::new() } else { grey };
-                out.push(Line::from(vec![
-                    Span::styled(if ask { "▸" } else { " " }, Style::new().fg(LAVENDER)),
-                    Span::styled(truncate(&text, width.saturating_sub(1)), style),
-                ]));
+        out.extend(self.card_recent(card, &i, width));
+        out
+    }
+
+    /// The card's Recent: the tail of the session's conversation (`you`, `session`, and
+    /// `assistant` for what the assistant sent), the line the item is about marked in amber.
+    /// Without a transcript, the assistant's own activity for the session, less this item's.
+    fn card_recent(&self, card: &Card, i: &AItem, width: usize) -> Vec<Line<'static>> {
+        let grey = Style::new().fg(GREY);
+        let mut rows: Vec<(Option<u64>, &'static str, String, bool)> = Vec::new();
+        let title;
+        match card.transcript.as_deref().filter(|t| !t.is_empty()) {
+            Some(said) => {
+                title = "Recent";
+                for l in said {
+                    let who = match l.who {
+                        Who::You => "you",
+                        Who::Session => "session",
+                        Who::Assistant => "assistant",
+                    };
+                    rows.push((l.at, who, l.text.clone(), false));
+                }
+                // The ask is the session's last line before the item was made; for a reply it
+                // sent, the session's last line before that reply.
+                let until = if SENT_KINDS.contains(&i.kind.as_str()) {
+                    let reply = i.reply.as_deref().map(one_line);
+                    rows.iter()
+                        .rposition(|r| r.1 == "assistant" && Some(&r.2) == reply.as_ref())
+                        .or_else(|| rows.iter().rposition(|r| r.1 == "assistant"))
+                } else {
+                    None
+                };
+                let ask = match until {
+                    Some(n) => rows[..n].iter().rposition(|r| r.1 == "session"),
+                    None => rows.iter().rposition(|r| {
+                        r.1 == "session" && r.0.is_none_or(|at| at <= i.created_at + 1000)
+                    }),
+                };
+                if let Some(n) = ask {
+                    rows[n].3 = true;
+                }
+                let skip = rows.len().saturating_sub(CARD_RECENT);
+                rows.drain(..skip);
             }
+            None => {
+                title = "Assistant activity";
+                let acts: Vec<&Act> = card
+                    .recent
+                    .iter()
+                    .filter(|a| a.item_id != Some(i.id))
+                    .take(CARD_RECENT)
+                    .collect();
+                for a in acts.into_iter().rev() {
+                    let who = if a.by_owner { "you" } else { "assistant" };
+                    rows.push((Some(a.at), who, one_line(&a.text), false));
+                }
+            }
+        }
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![
+            Line::raw(""),
+            Line::styled(
+                format!(" {title}"),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+        ];
+        for (at, who, text, ask) in rows {
+            let lead = format!(
+                " {}  {}  ",
+                at.map_or_else(|| " ".repeat(5), clock),
+                pad(who, 9)
+            );
+            let room = width.saturating_sub(1 + lead.chars().count());
+            out.push(Line::from(vec![
+                Span::styled(if ask { "▸" } else { " " }, Style::new().fg(AMBER)),
+                Span::styled(lead, grey),
+                Span::raw(truncate(&text, room)),
+            ]));
         }
         out
     }
@@ -1767,11 +2309,10 @@ impl App {
         let mut cursor_line = 0;
         let cursor = self.assistant.idx;
         let mut at = 0usize;
-        let focus = !self.assistant.composing() && !self.assistant.confirming();
 
         let (needs, handled) = self.assistant_counts();
         let working = counts_for(&self.snap, &self.profile).working;
-        let mut head = format!(" Assistant · {needs} need you");
+        let mut head = format!(" Assistant · {}", need_you(needs));
         if handled > 0 {
             head.push_str(&format!(
                 " · {handled} handled since {}",
@@ -1788,7 +2329,16 @@ impl App {
             .flat_map(|ov| &ov.budgets)
             .filter(|b| self.profile.id().is_none_or(|id| id == b.profile))
             .collect();
-        let mut spans = vec![Span::styled(head.clone(), bold)];
+        // The count in amber when something needs the owner.
+        let lead = " Assistant · ";
+        let count = need_you(needs);
+        let rest = head[lead.len() + count.len()..].to_owned();
+        let count_style = if needs > 0 { bold.fg(AMBER) } else { bold };
+        let mut spans = vec![
+            Span::styled(lead, bold),
+            Span::styled(count, count_style),
+            Span::styled(rest, bold),
+        ];
         if let [one] = budgets.as_slice() {
             let text = budget_text(one);
             let room = width.saturating_sub(head.chars().count() + text.chars().count() + 1);
@@ -1807,7 +2357,7 @@ impl App {
         }
         if self.snap.assistant.as_ref().is_some_and(|b| b.paused) {
             out.push(Line::styled(
-                " Paused: nothing is sent",
+                " Paused: nothing is sent, everything runs at shadow · P to resume",
                 Style::new().fg(AMBER),
             ));
         }
@@ -1832,34 +2382,39 @@ impl App {
             .max()
             .unwrap_or(0)
             .min(width / 3);
-        let item_line = |i: &AItem, selected: bool| -> Line<'static> {
-            let cursor_mark = if selected && focus { "❯ " } else { "  " };
+        // A row: what needs the owner in the text colour, the rest (to check, handled) grey.
+        let item_line = |i: &AItem, selected: bool, needs: bool| -> Line<'static> {
+            let cursor_mark = if selected { "❯ " } else { "  " };
             let level = self.assistant_level_of(i);
             let fixed = 2 + label_w + 2 + 2 + LEVEL_WIDTH + 2 + AGE_WIDTH;
             let text_w = width.saturating_sub(fixed + 1);
+            let text_style = if needs { Style::new() } else { grey };
             let label_style = if selected {
                 Style::new().fg(LAVENDER)
             } else {
-                Style::new()
+                text_style
             };
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(cursor_mark, Style::new().fg(LAVENDER)),
                 Span::styled(
                     pad(&truncate(&item_label(i), label_w), label_w),
                     label_style,
                 ),
                 Span::raw("  "),
-                Span::styled(pad(&truncate(&item_text(i), text_w), text_w), grey),
+            ];
+            spans.extend(text_spans(i, text_w, text_style));
+            spans.extend([
                 Span::raw("  "),
-                Span::styled(pad(level.as_str(), LEVEL_WIDTH), grey),
+                Span::styled(format!("{:>w$}", level.as_str(), w = LEVEL_WIDTH), grey),
                 Span::styled(
                     format!("{:>w$}", age(now_ms, Some(i.created_at)), w = AGE_WIDTH + 2),
                     grey,
                 ),
-            ])
+            ]);
+            Line::from(spans)
         };
 
-        out.push(Line::styled(" Needs you", bold));
+        out.push(Line::styled(" Needs you", bold.fg(AMBER)));
         if needs_list.is_empty() {
             out.push(Line::styled("   nothing needs you", grey));
         }
@@ -1867,7 +2422,7 @@ impl App {
             if at == cursor {
                 cursor_line = out.len();
             }
-            out.push(item_line(i, at == cursor));
+            out.push(item_line(i, at == cursor, true));
             at += 1;
         }
         if !check_list.is_empty() {
@@ -1878,7 +2433,7 @@ impl App {
             if at == cursor {
                 cursor_line = out.len();
             }
-            out.push(item_line(i, at == cursor));
+            out.push(item_line(i, at == cursor, false));
             at += 1;
         }
         out.push(Line::raw(""));
@@ -1886,19 +2441,20 @@ impl App {
         if at == cursor {
             cursor_line = out.len();
         }
-        let mark = if at == cursor && focus { "❯ " } else { "  " };
-        let open = if self.assistant.handled_open {
-            "▾"
-        } else {
-            "▸"
+        let mark = if at == cursor { "❯ " } else { "  " };
+        // Nothing handled: nothing to open, so no ▸ (the same width, so Working stays put).
+        let handled_n = self.assistant_handled().count();
+        let open = match (handled_n, self.assistant.handled_open) {
+            (0, _) => " ",
+            (_, true) => "▾",
+            (_, false) => "▸",
         };
         out.push(Line::from(vec![
             Span::styled(mark, Style::new().fg(LAVENDER)),
             Span::styled(
                 format!(
-                    "Handled since {}  {} {open}",
+                    "Handled since {}  {handled_n} {open}",
                     clock(self.assistant.since),
-                    self.assistant_handled().count()
                 ),
                 grey,
             ),
@@ -1909,7 +2465,7 @@ impl App {
             if at == cursor {
                 cursor_line = out.len();
             }
-            out.push(item_line(i, at == cursor));
+            out.push(item_line(i, at == cursor, false));
             at += 1;
         }
 
@@ -1921,13 +2477,28 @@ impl App {
             .max()
             .unwrap_or(0)
             .clamp(8, (width / 3).max(8));
+        // Paused: a level above shadow runs at shadow, and says so.
+        let paused = self.assistant_paused();
+        let level_word = |p: &ProjectRow| -> String {
+            if paused && p.level > Level::Shadow {
+                "shadow (paused)".into()
+            } else {
+                p.level.as_str().into()
+            }
+        };
+        let level_w = projects
+            .iter()
+            .map(|p| level_word(p).chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(LEVEL_WIDTH);
         out.push(Line::from(vec![
             Span::styled(" Projects", bold),
             Span::styled(
                 format!(
-                    "{}{}{}last 2 weeks",
-                    " ".repeat((name_w + 3).saturating_sub(9)),
-                    pad("level", LEVEL_WIDTH + 2),
+                    "{}{}{}since level set (max 2 weeks)",
+                    " ".repeat((name_w + 4).saturating_sub(9)),
+                    pad("level", level_w + 2),
                     pad("care", CARE_WIDTH + 2)
                 ),
                 grey,
@@ -1952,19 +2523,42 @@ impl App {
                 cursor_line = out.len();
             }
             let selected = at == cursor;
-            let mark = if selected && focus { "❯ " } else { "  " };
+            let mark = if selected { "❯ " } else { "  " };
             let name_style = if selected {
                 Style::new().fg(LAVENDER)
             } else {
                 Style::new()
             };
-            let used = 2 + name_w + 2 + LEVEL_WIDTH + 2 + CARE_WIDTH + 2;
-            out.push(Line::from(vec![
+            let used = 2 + name_w + 2 + level_w + 2 + CARE_WIDTH + 2;
+            // The figures column: a cap that holds the stored level down, the figures, then
+            // the suggestion (in the text colour: it asks something of the owner).
+            let mut said: Vec<String> = Vec::new();
+            if let (Some(stored), Some(max)) = (p.stored_level, p.max_level) {
+                if stored > max {
+                    said.push(format!(
+                        "capped at {} by the profile (set: {})",
+                        max.as_str(),
+                        stored.as_str()
+                    ));
+                }
+            }
+            said.push(figures_only(p));
+            said.retain(|t| !t.is_empty());
+            let mut pieces = vec![(said.join(" · "), grey)];
+            if let Some(sugg) = suggestion_text(p) {
+                let sep = if pieces[0].0.is_empty() { "" } else { " · " };
+                pieces.push((sep.to_owned(), grey));
+                pieces.push((sugg, Style::new()));
+                if selected {
+                    pieces.push((" · l to change · x to dismiss".to_owned(), grey));
+                }
+            }
+            let mut spans = vec![
                 Span::styled(mark, Style::new().fg(LAVENDER)),
                 Span::styled(pad(&truncate(&p.project, name_w), name_w), name_style),
                 Span::raw("  "),
                 Span::styled(
-                    pad(p.level.as_str(), LEVEL_WIDTH),
+                    pad(&level_word(p), level_w),
                     Style::new().fg(if p.level == Level::Off {
                         DARK_GREY
                     } else {
@@ -1974,8 +2568,9 @@ impl App {
                 Span::raw("  "),
                 Span::styled(pad(p.care.as_str(), CARE_WIDTH), grey),
                 Span::raw("  "),
-                Span::styled(truncate(&figures_text(p), width.saturating_sub(used)), grey),
-            ]));
+            ];
+            spans.extend(fit_spans(pieces, width.saturating_sub(used)));
+            out.push(Line::from(spans));
             at += 1;
         }
         if projects.is_empty() {
@@ -1991,12 +2586,91 @@ enum Resolve {
     Confirm,
 }
 
+/// `text` with a closing full stop, unless it already ends a sentence.
+fn sentence(text: &str) -> String {
+    let t = text.trim_end();
+    if t.ends_with(['.', '!', '?', '…']) {
+        t.to_owned()
+    } else {
+        format!("{t}.")
+    }
+}
+
+/// What marks an item the owner always decides, and whether it is red: every hard limit the
+/// server names (from its reason) is red, in plain words ("deletes data"); a permission prompt,
+/// or a kind the server doesn't name, is a neutral bold "always asked".
+fn risk_tag(i: &AItem) -> Option<(String, bool)> {
+    if !i.always_ask || SENT_KINDS.contains(&i.kind.as_str()) {
+        return None;
+    }
+    let kind = i.reason.trim().strip_prefix("hard limit: ").unwrap_or("");
+    let named = [
+        ("destructive", "deletes data"),
+        ("money", "spends money"),
+        ("going public", "goes public"),
+        ("contacting people", "contacts someone"),
+        ("physical step", "physical step"),
+        ("secrets", "secrets"),
+        ("risky deploy", "risky deploy"),
+        ("direction", "your call"),
+    ]
+    .into_iter()
+    .find(|(k, _)| kind.starts_with(k));
+    Some(match named {
+        Some((_, word)) => (word.to_owned(), true),
+        None => ("always asked".to_owned(), false),
+    })
+}
+
+/// An item's text in a row `width` wide, padded: what it asks in `style`, then what the
+/// assistant would say in grey, which is cut first when the row is narrow.
+fn text_spans(i: &AItem, width: usize, style: Style) -> Vec<Span<'static>> {
+    let (main, tail) = item_parts(i);
+    let main = truncate(&main, width);
+    let mut used = main.chars().count();
+    let mut out = vec![Span::styled(main, style)];
+    if let Some((tag, red)) = risk_tag(i).filter(|_| width.saturating_sub(used) >= 6) {
+        let tag = truncate(&format!("  {tag}"), width - used);
+        used += tag.chars().count();
+        let tag_style = if red {
+            Style::new().fg(RED)
+        } else {
+            Style::new().add_modifier(Modifier::BOLD)
+        };
+        out.push(Span::styled(tag, tag_style));
+    }
+    if let Some(t) = tail.filter(|_| width.saturating_sub(used) >= 6) {
+        let t = truncate(&t, width - used);
+        used += t.chars().count();
+        out.push(Span::styled(t, Style::new().fg(GREY)));
+    }
+    out.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    out
+}
+
+/// A grey note of the card, wrapped under itself.
+fn push_note(out: &mut Vec<Line<'static>>, note: &str, room: usize, style: Style) {
+    for (n, l) in wrap(note, room.saturating_sub(2)).into_iter().enumerate() {
+        let indent = if n == 0 { " " } else { "   " };
+        out.push(Line::styled(format!("{indent}{l}"), style));
+    }
+}
+
 /// The suggested answers as `1  text`, as many to a row as fit `width`; one too long for a row
-/// wraps under itself.
-fn answer_lines(answers: &[String], width: usize) -> Vec<Line<'static>> {
+/// wraps under itself. A `picked` answer is bold lavender and the others grey.
+fn answer_lines(answers: &[String], width: usize, picked: Option<usize>) -> Vec<Line<'static>> {
     const INDENT: usize = 3;
     const GAP: usize = 6;
-    let number = Style::new().fg(LAVENDER);
+    let styles = |n: usize| -> (Style, Style) {
+        match picked {
+            None => (Style::new().fg(LAVENDER), Style::new()),
+            Some(p) if p == n => {
+                let s = Style::new().fg(LAVENDER).add_modifier(Modifier::BOLD);
+                (s, s)
+            }
+            Some(_) => (Style::new().fg(GREY), Style::new().fg(GREY)),
+        }
+    };
     let mut out = Vec::new();
     let mut row: Vec<Span<'static>> = Vec::new();
     let mut used = 0;
@@ -2010,6 +2684,7 @@ fn answer_lines(answers: &[String], width: usize) -> Vec<Line<'static>> {
     };
     for (n, answer) in answers.iter().take(9).enumerate() {
         let text = one_line(answer);
+        let (number, words) = styles(n);
         let size = 3 + text.chars().count();
         if INDENT + size > width {
             flush(&mut row, &mut used, &mut out);
@@ -2025,7 +2700,7 @@ fn answer_lines(answers: &[String], width: usize) -> Vec<Line<'static>> {
                 out.push(Line::from(vec![
                     Span::raw(" ".repeat(INDENT)),
                     head,
-                    Span::raw(l),
+                    Span::styled(l, words),
                 ]));
             }
             continue;
@@ -2038,11 +2713,20 @@ fn answer_lines(answers: &[String], width: usize) -> Vec<Line<'static>> {
             used += GAP;
         }
         row.push(Span::styled(format!("{}  ", n + 1), number));
-        row.push(Span::raw(text));
+        row.push(Span::styled(text, words));
         used += size;
     }
     flush(&mut row, &mut used, &mut out);
     out
+}
+
+/// "1 needs you", "3 need you".
+pub fn need_you(n: usize) -> String {
+    if n == 1 {
+        "1 needs you".into()
+    } else {
+        format!("{n} need you")
+    }
 }
 
 fn item_label(i: &AItem) -> String {
@@ -2056,7 +2740,7 @@ fn item_label(i: &AItem) -> String {
 /// The shortcuts the help grid shows in the mode (4 rows of 4).
 pub fn help_cells() -> [&'static str; 16] {
     [
-        "r to reply",
+        "space to reply",
         "t to take over / hand back",
         "o to open the session",
         "x to dismiss (or a suggestion)",
@@ -2067,7 +2751,7 @@ pub fn help_cells() -> [&'static str; 16] {
         "k / w: right or wrong",
         "P to pause / resume all",
         "p to switch profiles",
-        "enter to open an item",
+        "enter for the card",
         "ctrl+s to switch views",
         "esc to go back",
         "↑/↓ to move",
@@ -2251,15 +2935,15 @@ mod tests {
     #[test]
     fn the_servers_own_shapes_decode_into_the_views() {
         // A shape drifting on the server side breaks here, not on the owner's screen.
-        let item: AItem = serde_json::from_value(
-            serde_json::to_value(server_item(ItemKind::WouldReply)).unwrap(),
-        )
-        .unwrap();
+        let mut sent = server_item(ItemKind::WouldReply);
+        sent.always_ask = true;
+        let item: AItem = serde_json::from_value(serde_json::to_value(sent).unwrap()).unwrap();
         assert_eq!(item.id, 7);
+        assert!(item.always_ask);
         assert_eq!(item.kind, "would_reply");
         assert_eq!(item.level, Level::Safe);
         assert_eq!(item.resolution.as_deref(), Some("undone"));
-        assert_eq!(item_text(&item), "I would have said \"yes\"");
+        assert_eq!(item_text(&item), "Deploy now? Really? · I'd say \"yes\"");
         let budget = BudgetView {
             profile: "default".into(),
             used_share: Some(0.04),
@@ -2307,26 +2991,29 @@ mod tests {
     }
 
     #[test]
-    fn levels_and_cares_cycle_and_wrap() {
-        let mut level = Level::Off;
+    fn the_picker_steps_past_capped_levels_and_wraps() {
+        let mut p = Picker {
+            scope: Scope::Session("s".into()),
+            label: "x".into(),
+            cap: Some(Level::Safe),
+            at: 2,
+        };
         let mut seen = vec![];
-        for _ in 0..6 {
-            level = next_level(level);
-            seen.push(level);
+        for _ in 0..4 {
+            p.step(1);
+            seen.push(LEVELS[p.at]);
         }
-        assert_eq!(
-            seen,
-            [
-                Level::Watch,
-                Level::Shadow,
-                Level::Safe,
-                Level::Autopilot,
-                Level::Off,
-                Level::Watch
-            ]
-        );
-        assert_eq!(next_care(Care::Strict), Care::Normal);
-        assert_eq!(next_care(Care::Relaxed), Care::Strict);
+        assert_eq!(seen, [Level::Safe, Level::Off, Level::Watch, Level::Shadow]);
+        p.at = 0;
+        p.step(-1);
+        assert_eq!(LEVELS[p.at], Level::Safe, "left from off wraps to the cap");
+        let mut care = Picker {
+            cap: None,
+            at: 2,
+            ..p
+        };
+        care.step(1);
+        assert_eq!(CARES[care.at], Care::Strict);
     }
 
     #[test]
@@ -2456,7 +3143,7 @@ mod tests {
             text.contains("shop-app · checkout-v2  Deploy now?  shadow  12m"),
             "{text}"
         );
-        assert!(text.contains("I would have said \"fix it\""), "{text}");
+        assert!(text.contains(" · I'd say \"fix it\""), "{text}");
         assert!(text.contains("Handled: 1"), "{text}");
         assert!(
             text.contains("homelab  safe       normal   11 sent · 11 kept · move to autopilot?"),

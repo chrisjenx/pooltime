@@ -832,6 +832,10 @@ pub struct PushCfg {
     /// At most one push per device, session and event this often.
     #[serde(with = "humantime_serde")]
     pub min_interval: Duration,
+    /// Pushes are held while the owner used a pooltime view less than this long ago, and sent
+    /// (what still matters) once they have been away this long. `"0s"`: never held.
+    #[serde(with = "humantime_serde")]
+    pub idle_after: Duration,
     /// Public Firebase client identifiers for Android, served to views.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub android: Option<AndroidPushCfg>,
@@ -848,6 +852,7 @@ impl Default for PushCfg {
             events: vec![PushEvent::NeedsInput, PushEvent::Finished],
             include_names: false,
             min_interval: SECS(60),
+            idle_after: SECS(300),
             android: None,
             endpoint: FCM_ENDPOINT.into(),
         }
@@ -1315,6 +1320,7 @@ mod tests {
             events = ["needs_input"]
             include_names = true
             min_interval = "5m"
+            idle_after = "2m"
             [fleet.push.android]
             app_id = "1:123:android:abc"
             api_key = "AIza-example"
@@ -1331,6 +1337,7 @@ mod tests {
         );
         assert_eq!(p.events, [PushEvent::NeedsInput]);
         assert_eq!(p.min_interval, SECS(300));
+        assert_eq!(p.idle_after, SECS(120));
         assert_eq!(p.android.as_ref().unwrap().sender_id, "123");
         assert_eq!(p.endpoint, FCM_ENDPOINT);
         let d = PushCfg::default();
@@ -1344,6 +1351,9 @@ mod tests {
         let held: Config = toml::from_str("[fleet.push]\nevents = [\"held\"]\n").unwrap();
         assert_eq!(held.fleet.push.events, [PushEvent::Held]);
         assert_eq!(d.min_interval, SECS(60));
+        assert_eq!(d.idle_after, SECS(300));
+        let off: Config = toml::from_str("[fleet.push]\nidle_after = \"0s\"\n").unwrap();
+        assert!(off.fleet.push.idle_after.is_zero());
         let saved = toml::to_string(&Config::default()).unwrap();
         assert!(!saved.contains("push"), "{saved}");
     }
