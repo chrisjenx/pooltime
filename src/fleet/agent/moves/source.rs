@@ -141,7 +141,7 @@ async fn drive(ctx: &Arc<MoveCtx>, id: &str) {
 }
 
 /// The session's folder per its row.
-fn folder_of(row: &SessionInfo) -> Option<PathBuf> {
+pub(super) fn folder_of(row: &SessionInfo) -> Option<PathBuf> {
     let f = if row.cwd.is_empty() {
         &row.project_dir
     } else {
@@ -461,7 +461,7 @@ async fn send_files(ctx: &MoveCtx, rec: &mut AgentMove, farm: &Path) -> Result<(
 
 /// Leave out the biggest home folders `found` carries until they fit the pack, with the
 /// session's conversation (in the profile at `cfg`), before the pack is made.
-fn fit_pack(found: &mut deps::Found, cfg: &Path, sid: &str) {
+pub(super) fn fit_pack(found: &mut deps::Found, cfg: &Path, sid: &str) {
     let conv = conversation::files(cfg, sid);
     let rest = deps::compressed_size(conv.iter().map(|(p, _)| p.as_path()));
     found.fit(pack::PACK_MAX.saturating_sub(rest + PACK_MARGIN));
@@ -469,7 +469,7 @@ fn fit_pack(found: &mut deps::Found, cfg: &Path, sid: &str) {
 
 /// Refuse a session folder whose checkout can't move: not in one, or in the middle of a
 /// rebase, merge and the like ([`git::refuse_reason`]).
-fn checkout_refusal(cwd: &Path) -> Result<PathBuf> {
+pub(super) fn checkout_refusal(cwd: &Path) -> Result<PathBuf> {
     let top = checkout_top(cwd)?.context(
         "the session's folder is not in a git checkout; moving such a session is not supported",
     )?;
@@ -891,7 +891,7 @@ struct Packed {
 const PACK_MARGIN: u64 = 16 << 20;
 
 /// What the session (in the profile at `cfg`) depends on outside its checkout `top`.
-fn deps_of(
+pub(super) fn deps_of(
     cfg: &Path,
     sid: &str,
     home: &Path,

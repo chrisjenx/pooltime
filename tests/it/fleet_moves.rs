@@ -2,8 +2,9 @@
 //! server's side, with the test playing both agents.
 
 use pooltime::fleet::proto::{
-    Command as FleetCommand, MachineReport, MoveProgress, MoveSide, MoveStep, PackRef,
-    QueuedCommand, Snapshot, PROTOCOL_VERSION, VERSION_HEADER,
+    CheckFinding, CheckKind, Command as FleetCommand, CommandResult, MachineReport, MoveEstimate,
+    MoveProgress, MoveSide, MoveStep, MoveSurvey, PackRef, QueuedCommand, Snapshot,
+    PROTOCOL_VERSION, VERSION_HEADER,
 };
 use pooltime::fleet::server::auth::Role;
 use pooltime::fleet::server::uploads::UploadSettings;
@@ -646,4 +647,194 @@ async fn a_second_pack_is_refused_once_one_is_in() {
     let (code, out) = post(&f, &laptop, &path, Some(body)).await;
     assert_eq!(code, 409, "{out}");
     assert_eq!(out["error"], "the move's pack is already uploaded");
+}
+
+/// `name` as [`mover`] with the `move_check` capability.
+fn checker(name: &str) -> MachineReport {
+    let mut r = mover(name, true);
+    r.capabilities.push("move_check".into());
+    r
+}
+
+/// The commands queued for a machine now, with their ids.
+async fn queued(f: &Fleet, token: &str) -> Vec<QueuedCommand> {
+    f.req("GET", "/fleet/v1/commands?wait=0", Some(token), None)
+        .await
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn answer(f: &Fleet, token: &str, id: &str, result: &CommandResult) {
+    let path = format!("/fleet/v1/commands/{id}/result");
+    let r = f.req("POST", &path, Some(token), Some(json!(result))).await;
+    assert!(r.status().is_success(), "{}", r.status());
+}
+
+/// The one command queued for a machine, once it is there.
+async fn next_command(f: &Fleet, token: &str) -> QueuedCommand {
+    for _ in 0..100 {
+        if let [one] = queued(f, token).await.as_slice() {
+            return one.clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no command came");
+}
+
+async fn record_until(f: &Fleet, view: &str, id: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..100 {
+        let (_, rec) = get(f, view, &format!("/fleet/v1/moves/{id}")).await;
+        if ok(&rec) {
+            return rec;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the move never got there");
+}
+
+fn surveyed(findings: Vec<CheckFinding>) -> CommandResult {
+    CommandResult {
+        ok: true,
+        move_survey: Some(MoveSurvey {
+            findings,
+            branch: Some("fix".into()),
+            worktree: Some("fix".into()),
+            estimate: Some(MoveEstimate::default()),
+            ..MoveSurvey::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn checked(findings: Vec<CheckFinding>) -> CommandResult {
+    CommandResult {
+        ok: true,
+        move_check: Some(findings),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_target_that_checks_is_asked_before_the_source_is_told() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &checker("laptop")).await;
+    f.report(&mini, &checker("mini-1")).await;
+    let (code, out) = ask_move(&f, &view, "mini-1").await;
+    assert_eq!(code, 202, "{out}");
+    let id = out["move_id"].as_str().unwrap().to_owned();
+    let (_, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
+    assert_eq!(rec["state"], "checking", "{rec}");
+
+    // The source checks its side first; nothing else is said to it.
+    let q = next_command(&f, &laptop).await;
+    assert!(
+        matches!(&q.command, FleetCommand::MoveSurvey { move_id, .. } if *move_id == id),
+        "{:?}",
+        q.command
+    );
+    answer(&f, &laptop, &q.id, &surveyed(vec![])).await;
+    // Then the target, with what the source found.
+    let q = next_command(&f, &mini).await;
+    let FleetCommand::MoveCheck { survey, repo, .. } = &q.command else {
+        panic!("{:?}", q.command)
+    };
+    assert_eq!(survey.as_ref().unwrap().worktree.as_deref(), Some("fix"));
+    assert_eq!(repo.as_deref(), Some("app"));
+    let note = CheckFinding::note(
+        CheckKind::Destination,
+        "a new worktree .claude/worktrees/fix",
+    );
+    answer(&f, &mini, &q.id, &checked(vec![note])).await;
+    // Passed: the source is told to start.
+    let q = next_command(&f, &laptop).await;
+    assert!(
+        matches!(q.command, FleetCommand::MoveStart { .. }),
+        "{:?}",
+        q.command
+    );
+    let rec = record_until(&f, &view, &id, |r| r["state"] == "requested").await;
+    assert_eq!(rec["findings"][0]["kind"], "destination", "{rec}");
+}
+
+#[tokio::test]
+async fn a_blocking_finding_ends_the_move_and_the_source_is_never_told() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &checker("laptop")).await;
+    f.report(&mini, &checker("mini-1")).await;
+    let (_, out) = ask_move(&f, &view, "mini-1").await;
+    let id = out["move_id"].as_str().unwrap().to_owned();
+    let q = next_command(&f, &laptop).await;
+    answer(&f, &laptop, &q.id, &surveyed(vec![])).await;
+    let q = next_command(&f, &mini).await;
+    let full = CheckFinding::block(CheckKind::Disk, "mini-1 has 1.0 GiB free");
+    answer(&f, &mini, &q.id, &checked(vec![full])).await;
+    let rec = record_until(&f, &view, &id, |r| r["state"] == "failed").await;
+    assert_eq!(
+        rec["error"], "the move can't go ahead: mini-1 has 1.0 GiB free",
+        "{rec}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(queued(&f, &laptop).await.is_empty(), "no start, no abort");
+    assert!(queued(&f, &mini).await.is_empty());
+    // The session is free to move again.
+    let (code, out) = ask_move(&f, &view, "mini-1").await;
+    assert_eq!(code, 202, "{out}");
+}
+
+#[tokio::test]
+async fn a_dry_run_answers_the_findings_and_needs_a_target_that_checks() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    let ask_check = || async {
+        let r = f
+            .req(
+                "POST",
+                &format!("/fleet/v1/sessions/{SID}/move"),
+                Some(&view),
+                Some(json!({"to": "mini-1", "check": true})),
+            )
+            .await;
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    // An older target: said, and nothing is started.
+    let (code, out) = ask_check().await;
+    assert_eq!(code, 409, "{out}");
+    assert_eq!(
+        out["error"],
+        "checking a move needs a newer pooltime on mini-1"
+    );
+    assert!(queued(&f, &laptop).await.is_empty());
+
+    // A target that checks, the source older: only the target is asked, and the record says
+    // the source's side wasn't checked.
+    f.report(&mini, &checker("mini-1")).await;
+    let agent = async {
+        let q = next_command(&f, &mini).await;
+        let FleetCommand::MoveCheck { survey, .. } = &q.command else {
+            panic!("{:?}", q.command)
+        };
+        assert_eq!(*survey, None);
+        answer(&f, &mini, &q.id, &checked(vec![])).await;
+    };
+    let ((code, rec), ()) = tokio::join!(ask_check(), agent);
+    assert_eq!(code, 200, "{rec}");
+    assert_eq!(rec["state"], "done", "{rec}");
+    assert_eq!(rec["check_only"], true);
+    assert!(
+        rec["findings"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needs a newer pooltime on laptop"),
+        "{rec}"
+    );
+    // Nothing went to the source, and the session's row never showed it.
+    assert!(queued(&f, &laptop).await.is_empty());
+    let snap = snapshot(&f, &view).await;
+    let row = snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == SID)
+        .unwrap();
+    assert!(row.info.moving.is_none());
+    assert!(snap.server_capabilities.iter().any(|c| c == "move_check"));
 }

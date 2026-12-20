@@ -166,7 +166,9 @@ pub fn refuse_reason(top: &Path) -> Option<String> {
     }
 }
 
-fn refuse(top: &Path) -> Result<Option<String>> {
+/// [`refuse_reason`], with an error when the checkout could not be checked (its text may name
+/// paths: for the agent's log).
+pub fn refuse(top: &Path) -> Result<Option<String>> {
     let has = |name: &str| -> Result<bool> {
         let p = run(
             top,
@@ -247,6 +249,45 @@ fn refuse(top: &Path) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// Where the checkout at `top` comes from, read without changing anything: its branch (`None`
+/// when HEAD is detached), its remote's URL without credentials, and `owner/repo` when that is
+/// on GitHub.
+pub fn identity(top: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let branch = out(top, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let remote = remote_of(top, branch.as_deref());
+    let remote_url = out(top, &["remote", "get-url", &remote]).map(|u| without_credentials(&u));
+    let github = remote_url
+        .as_deref()
+        .and_then(parse_remote)
+        .filter(|g| valid_github_project(g));
+    (branch, remote_url, github)
+}
+
+/// The bytes of the files changed in the checkout's work tree or index, untracked ones
+/// included (what its WIP commit would hold, about).
+pub fn changed_bytes(top: &Path) -> u64 {
+    changed_paths(top)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| std::fs::symlink_metadata(top.join(p)).ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// About how much the repo's git objects take (`git count-objects -v`): what a clone would.
+pub fn objects_bytes(top: &Path) -> u64 {
+    let Some(o) = out(top, &["count-objects", "-v"]) else {
+        return 0;
+    };
+    o.lines()
+        .filter_map(|l| l.split_once(": "))
+        .filter(|(k, _)| matches!(*k, "size" | "size-pack"))
+        .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
+        .sum::<u64>()
+        * 1024
 }
 
 /// The moving ref of a session's move.

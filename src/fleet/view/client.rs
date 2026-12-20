@@ -982,6 +982,30 @@ impl Client {
         .await
     }
 
+    /// `POST /sessions/{id}/move` with `"check": true`: only check whether the session can
+    /// move to `to`; the check's record once it has ended (`done`: it could go ahead; its
+    /// `findings`). Only for a server listing
+    /// [`crate::fleet::proto::server_capability::MOVE_CHECK`] (an older one would move it).
+    pub async fn check_move(
+        &self,
+        session_id: &str,
+        to: &str,
+        force: bool,
+    ) -> anyhow::Result<MoveRecord> {
+        let body = serde_json::to_vec(&json!({ "to": to, "force": force, "check": true }))?;
+        let path = format!("/sessions/{}/move", crate::cli::client::seg(session_id));
+        let resp = self
+            .request(reqwest::Method::POST, &path)
+            // The server waits for each machine's answer, a minute at most.
+            .timeout(2 * crate::fleet::server::moves::CHECK_TIMEOUT + Duration::from_secs(30))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
     /// `GET /moves/{id}`: where the move is.
     pub async fn get_move(&self, move_id: &str) -> anyhow::Result<MoveRecord> {
         let resp = self

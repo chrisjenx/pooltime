@@ -10,6 +10,7 @@
 //! The drivers ([`source`], [`target`]) run each move's steps in the background, started by the
 //! server's commands ([`MoveCtx`]); progress goes out in the agent's report.
 
+pub mod check;
 pub mod conversation;
 pub mod crons;
 pub mod deps;
@@ -327,6 +328,8 @@ pub struct MoveCtx {
     /// How a source sends a move's files with rsync over fleet SSH; `None` (no shells here,
     /// rsync or ssh missing): always the pack.
     pub ship: Option<Arc<ship::Ship>>,
+    /// The move checks running here ([`check::Running`]).
+    pub checks: check::Running,
 }
 
 impl MoveCtx {
@@ -359,6 +362,7 @@ impl MoveCtx {
             deploy: deploy_reader(&home),
             deploy_compare: deploy_reader_with(&home, Duration::ZERO),
             ship: None,
+            checks: check::Running::default(),
             home,
         }
     }

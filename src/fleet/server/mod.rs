@@ -407,6 +407,7 @@ impl FleetState {
         let moves = moves::MoveStore::open(settings.moves_dir.as_deref());
         registry.set_moves(moves.overlay(std::time::SystemTime::now()));
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
+        registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
         Arc::new(FleetState {
             remote_update,
             moves: Mutex::new(moves),
