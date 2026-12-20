@@ -1,7 +1,9 @@
 //! The pack: one `tar` archive, zstd-compressed (level 3), carrying a moved session from the
 //! source to the target. Entries: `manifest.json` ([`Manifest`]), `code.bundle` (see
-//! [`super::git::bundle`]), `ignored/<path in the checkout>` (see [`super::ignored`]) and
-//! `conversation/<name>` (see [`super::conversation::files`]). Every file is 0600, the pack too.
+//! [`super::git::bundle`]), `ignored/<path in the checkout>` (see [`super::ignored`]),
+//! `conversation/<name>` (see [`super::conversation::files`]) and, for a target that takes them,
+//! `home/<path in the home folder>`, `memory/<file>` and `rules/<file>` (see [`super::deps`];
+//! never a secret). The pack is 0600.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -92,6 +94,10 @@ pub struct Extra {
     /// Its place in its group (`stateOrder`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u64>,
+    /// What it depends on outside its checkout (only for a target that takes it: see
+    /// [`super::deps`]); its files are under `home/`, `memory/` and `rules/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<super::deps::Deps>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -215,7 +221,20 @@ pub fn write(
     conv: &[(PathBuf, PathBuf)],
     out: &Path,
 ) -> Result<u64> {
-    write_capped(manifest, bundle, top, conv, out, PACK_MAX)
+    write_capped(manifest, bundle, top, conv, &[], out, PACK_MAX)
+}
+
+/// [`write`] with the session's dependencies' files `deps` too (where they are, their name in
+/// the pack: under `home/`, `memory/` or `rules/`).
+pub fn write_with(
+    manifest: &Manifest,
+    bundle: Option<&Path>,
+    top: Option<&Path>,
+    conv: &[(PathBuf, PathBuf)],
+    deps: &[(PathBuf, PathBuf)],
+    out: &Path,
+) -> Result<u64> {
+    write_capped(manifest, bundle, top, conv, deps, out, PACK_MAX)
 }
 
 fn write_capped(
@@ -223,6 +242,7 @@ fn write_capped(
     bundle: Option<&Path>,
     top: Option<&Path>,
     conv: &[(PathBuf, PathBuf)],
+    deps: &[(PathBuf, PathBuf)],
     out: &Path,
     cap: u64,
 ) -> Result<u64> {
@@ -274,6 +294,15 @@ fn write_capped(
             let n = add_file(&mut tar, from, &Path::new("conversation").join(name), false)?;
             *parts.entry(conversation_part(name)).or_default() += n.unwrap_or(0);
         }
+        for (from, name) in deps {
+            if !allowed(name) || dep_part(name).is_none() {
+                bail!("a dependency's file has a bad name");
+            }
+            let n = add_file(&mut tar, from, name, true)?;
+            *parts
+                .entry(dep_part(name).unwrap_or("home folders"))
+                .or_default() += n.unwrap_or(0);
+        }
 
         let enc = tar.into_inner().context("finishing the pack")?;
         let mut file = enc.finish().context("finishing the pack")?;
@@ -303,7 +332,18 @@ fn write_capped(
     res
 }
 
-/// An entry's place: `manifest.json`, `code.bundle`, or under `ignored/` / `conversation/`.
+/// The part of the pack a dependency's file (`home/…`, `memory/…`, `rules/…`) is in.
+fn dep_part(name: &Path) -> Option<&'static str> {
+    match name.components().next()?.as_os_str().to_str()? {
+        "home" => Some("home folders"),
+        "memory" | "rules" => Some("memory and rules"),
+        _ => None,
+    }
+}
+
+/// An entry's place: `manifest.json`, `code.bundle`, or under `ignored/` / `conversation/` /
+/// `home/` / `memory/` / `rules/`. Nothing [`crate::fleet::agent::files::sensitive`] is ever
+/// under `home/` (secrets come from Bitwarden, never in a pack).
 fn allowed(p: &Path) -> bool {
     if !clean_rel(p) {
         return false;
@@ -311,7 +351,11 @@ fn allowed(p: &Path) -> bool {
     let mut c = p.components();
     match (c.next().and_then(|c| c.as_os_str().to_str()), c.next()) {
         (Some("manifest.json" | "code.bundle"), None) | (Some("conversation"), Some(_)) => true,
-        (Some("ignored"), Some(_)) => !has_git_dir(p),
+        (Some("ignored" | "memory" | "rules"), Some(_)) => !has_git_dir(p),
+        (Some("home"), Some(_)) => {
+            !has_git_dir(p)
+                && !crate::fleet::agent::files::sensitive(p.strip_prefix("home").unwrap_or(p))
+        }
         _ => false,
     }
 }
@@ -321,8 +365,9 @@ fn has_git_dir(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == ".git")
 }
 
-/// The most bytes a pack may unpack to.
-pub const UNPACKED_MAX: u64 = 4 * PACK_MAX;
+/// The most bytes a pack may unpack to (its home folders may be up to
+/// [`super::deps::HOME_MAX`] on their own).
+pub const UNPACKED_MAX: u64 = 4 * PACK_MAX + super::deps::HOME_MAX;
 
 /// Unpack `pack` into the folder `into` (files 0600) and return its manifest. An entry that is
 /// not a plain file at one of the pack's places (an absolute path, `..`, a link) is refused, as
@@ -365,6 +410,10 @@ fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
         let n = io::copy(&mut (&mut entry).take(left + 1), &mut f).context("unpacking")?;
         if n > left {
             bail!("the pack unpacks to more than {}", mib(max));
+        }
+        // The source's time, so a merge can tell which copy is newer.
+        if let Ok(t) = entry.header().mtime() {
+            let _ = f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t));
         }
         // An older pack says 0600 or 0700; a newer one the file's own mode.
         let mode = carried_mode(entry.header().mode().unwrap_or(0o600));
@@ -552,6 +601,49 @@ mod tests {
         assert_eq!(old.extra, Extra::default());
     }
 
+    #[test]
+    fn dependencies_round_trip_and_secrets_never_enter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = tmp.path().join("home/.st");
+        put(&st.join("results/r.json"), b"{}");
+        put(&tmp.path().join("mem/MEMORY.md"), b"- note");
+        let mut m = manifest();
+        m.ignored.clear();
+        m.extra.deps = Some(super::super::deps::Deps {
+            home_files: vec![".st/results/r.json".into()],
+            memory: vec!["MEMORY.md".into()],
+            ..Default::default()
+        });
+        let deps = vec![
+            (
+                st.join("results/r.json"),
+                PathBuf::from("home/.st/results/r.json"),
+            ),
+            (
+                tmp.path().join("mem/MEMORY.md"),
+                PathBuf::from("memory/MEMORY.md"),
+            ),
+        ];
+        let out = tmp.path().join("p.tar.zst");
+        write_with(&m, None, None, &[], &deps, &out).unwrap();
+        let into = tmp.path().join("in");
+        assert_eq!(read(&out, &into).unwrap(), m);
+        assert_eq!(
+            std::fs::read(into.join("home/.st/results/r.json")).unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            std::fs::read(into.join("memory/MEMORY.md")).unwrap(),
+            b"- note"
+        );
+        // A key under `home/` is refused both ways.
+        put(&st.join("id_ed25519"), b"KEY");
+        let bad = vec![(st.join("id_ed25519"), PathBuf::from("home/.st/id_ed25519"))];
+        assert!(write_with(&m, None, None, &[], &bad, &out).is_err());
+        raw_pack(&out, b"home/.st/server.pem", tar::EntryType::Regular);
+        assert!(read(&out, &tmp.path().join("in2")).is_err());
+    }
+
     /// A pack with one entry named `name` (written raw, past tar's own checks).
     fn raw_pack(out: &Path, name: &[u8], kind: tar::EntryType) {
         let enc = zstd::Encoder::new(File::create(out).unwrap(), 3).unwrap();
@@ -659,7 +751,7 @@ mod tests {
         let mut m = manifest();
         m.ignored = vec!["data.bin".into()];
         let out = tmp.path().join("p.tar.zst");
-        let err = write_capped(&m, Some(&bundle), Some(&top), &conv, &out, 400_000)
+        let err = write_capped(&m, Some(&bundle), Some(&top), &conv, &[], &out, 400_000)
             .unwrap_err()
             .to_string();
         assert!(err.contains("over the"), "{err}");
@@ -669,6 +761,6 @@ mod tests {
         assert!(!err.contains("transcript"), "only three: {err}");
         assert!(!err.contains("data.bin"), "no file names: {err}");
         assert!(!out.exists(), "an over-cap pack is deleted");
-        assert!(write_capped(&m, Some(&bundle), Some(&top), &conv, &out, 1 << 30).is_ok());
+        assert!(write_capped(&m, Some(&bundle), Some(&top), &conv, &[], &out, 1 << 30).is_ok());
     }
 }

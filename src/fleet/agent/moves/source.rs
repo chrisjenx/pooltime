@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::record::{HeldCron, Snapshot};
 use super::{
-    conversation, crons, git, home, ignored, pack, transfer, AgentMove, MoveCtx, MoveProfile,
+    conversation, crons, deps, git, home, ignored, pack, transfer, AgentMove, MoveCtx, MoveProfile,
 };
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
@@ -68,6 +68,8 @@ pub struct StartCmd {
     pub session_id: String,
     pub to: String,
     pub force: bool,
+    /// Carry the session's dependencies outside its checkout ([`super::deps`]).
+    pub deps: bool,
 }
 
 /// The source's steps up to the upload.
@@ -105,6 +107,7 @@ pub fn start(ctx: &Arc<MoveCtx>, profile: &str, cmd: StartCmd) -> Result<()> {
             let mut rec = AgentMove::new(&cmd.move_id, &cmd.session_id, MoveSide::Source, &cmd.to);
             rec.profile = Some(profile.to_owned());
             rec.force = cmd.force;
+            rec.carry_deps = cmd.deps;
             ctx.save(&mut rec)?;
             carry_on(ctx, &cmd.move_id)
         }
@@ -161,6 +164,18 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 // move fails the move with the session untouched (packing checks again).
                 let c = cwd.clone();
                 let top = tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
+                if rec.carry_deps && rec.step == MoveStep::Requested {
+                    // Home folders over the cap fail the move before the session is told.
+                    let (cfg, s, home, t, c) = (
+                        prof.dir.clone(),
+                        sid.clone(),
+                        ctx.home.clone(),
+                        top.clone(),
+                        cwd.clone(),
+                    );
+                    tokio::task::spawn_blocking(move || deps_of(&cfg, &s, &home, &t, &c).map(drop))
+                        .await??;
+                }
                 rec.step = MoveStep::WindingDown;
                 rec.detail = None;
                 if rec.snapshot.is_none() {
@@ -224,7 +239,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 ctx.save(rec)?;
             }
             MoveStep::Packing => {
-                let (cfg, r) = (prof.dir.clone(), rec.clone());
+                let (cfg, r, home) = (prof.dir.clone(), rec.clone(), ctx.home.clone());
                 let (machine, out, bundle, carried) = (
                     ctx.machine.clone(),
                     ctx.file(&rec.id, "pack"),
@@ -234,9 +249,10 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 let held = ctx.packing.clone().lock_owned().await;
                 let packed = tokio::task::spawn_blocking(move || {
                     let _held = held;
-                    make_pack(&cfg, &r, &machine, &out, &bundle, &carried)
+                    make_pack(&cfg, &home, &r, &machine, &out, &bundle, &carried)
                 })
                 .await??;
+                rec.deps_summary = packed.deps_summary;
                 rec.ref_name = packed.code.wip_ref.clone();
                 rec.warning = unpushed_warning(&packed.code.other_unpushed);
                 rec.code = Some(packed.code);
@@ -275,7 +291,10 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 }
                 rec.pack = Some(pack);
                 rec.step = MoveStep::Uploaded;
-                rec.detail = rec.warning.clone();
+                rec.detail = [rec.deps_summary.clone(), rec.warning.clone()]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|a, b| format!("{a}; {b}"));
                 ctx.save(rec)?;
                 let _ = std::fs::remove_file(&file);
                 return Ok(());
@@ -698,12 +717,30 @@ struct Packed {
     code: git::CodeState,
     cron_ids: Vec<String>,
     skipped: Vec<crate::fleet::proto::Skipped>,
+    /// What goes with the session from outside its checkout, for the owner.
+    deps_summary: Option<String>,
+}
+
+/// What the session (in the profile at `cfg`) depends on outside its checkout `top`.
+fn deps_of(cfg: &Path, sid: &str, home: &Path, top: &Path, cwd: &Path) -> Result<deps::Found> {
+    let transcript =
+        conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
+    deps::detect(
+        &transcript,
+        &deps::Places {
+            home,
+            top,
+            cwd,
+            cfg,
+        },
+    )
 }
 
 /// Pack the stopped session: refuse a checkout that can't move, keep its work tree in the WIP
 /// ref, bundle its commits, and write the pack (conversation, ignored files, crons, hints).
 fn make_pack(
     cfg: &Path,
+    home: &Path,
     rec: &AgentMove,
     machine: &str,
     out: &Path,
@@ -793,6 +830,12 @@ fn make_pack(
         .as_deref()
         .map(|j| launch_flags(cfg, j))
         .unwrap_or_default();
+    let found = if rec.carry_deps {
+        Some(deps_of(cfg, sid, home, &top, &cwd)?)
+    } else {
+        None
+    };
+    let deps_summary = found.as_ref().and_then(|f| f.deps.summary());
     git::bundle(&code, bundle)?;
     let manifest = pack::Manifest {
         version: pack::VERSION,
@@ -826,9 +869,11 @@ fn make_pack(
             pinned,
             color,
             order,
+            deps: found.as_ref().map(|f| f.deps.clone()),
         },
     };
-    let written = pack::write(&manifest, Some(bundle), Some(&top), &conv, out);
+    let entries = found.map(|f| f.entries).unwrap_or_default();
+    let written = pack::write_with(&manifest, Some(bundle), Some(&top), &conv, &entries, out);
     let _ = std::fs::remove_file(bundle);
     written?;
     let mut skipped = sel.skipped;
@@ -837,6 +882,7 @@ fn make_pack(
         code,
         cron_ids: durable.into_iter().map(|(_, t)| t.id).collect(),
         skipped,
+        deps_summary,
     })
 }
 

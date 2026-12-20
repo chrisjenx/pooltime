@@ -4,7 +4,9 @@
 //! [`FileStore`]). [`run::run`] gives them to a command, its output passed through a
 //! [`mask::Masker`].
 
+pub mod add;
 pub mod bw;
+pub mod envfile;
 pub mod guard;
 pub mod mask;
 pub mod run;
@@ -89,6 +91,38 @@ pub trait SecretSource {
     fn collections(&self) -> anyhow::Result<Vec<String>>;
     /// The keys in `collection`, and the names skipped because they are not valid variables.
     fn keys(&self, collection: &str) -> anyhow::Result<(Keys, Vec<String>)>;
+    /// The keys and the files in `collection`, read at once.
+    fn entries(&self, collection: &str) -> anyhow::Result<Entries> {
+        let (keys, _) = self.keys(collection)?;
+        Ok(Entries {
+            keys,
+            files: BTreeMap::new(),
+        })
+    }
+}
+
+/// The collection the fleet's deploy keys (and a moved session's secrets) are in.
+pub const DEPLOY: &str = "Deploy";
+
+/// How a file's item in a collection is named: `file:~/<path in the home folder>` (a Secure
+/// Note whose notes are the file's bytes in base64). Never a variable name, so
+/// `pooltime secrets run` never gives it to a command.
+pub const FILE_PREFIX: &str = "file:";
+
+/// The largest file kept as an item (Bitwarden caps an encrypted note at 10,000 characters;
+/// base64 and encryption grow a file by about 80 %).
+pub const FILE_ITEM_MAX: u64 = 4096;
+
+/// The item name of the file at `rel` in the home folder.
+pub fn file_item_name(rel: &std::path::Path) -> String {
+    format!("{FILE_PREFIX}~/{}", rel.display())
+}
+
+/// What a collection holds: keys by variable name, files by item name (their bytes in base64).
+#[derive(Debug, Clone, Default)]
+pub struct Entries {
+    pub keys: Keys,
+    pub files: BTreeMap<String, Secret>,
 }
 
 /// `name` is a valid environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.

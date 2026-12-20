@@ -12,11 +12,13 @@
 
 pub mod conversation;
 pub mod crons;
+pub mod deps;
 pub mod git;
 pub mod home;
 pub mod ignored;
 pub mod pack;
 pub mod record;
+pub mod restore;
 pub mod source;
 pub mod target;
 pub mod transfer;
@@ -229,6 +231,21 @@ impl Default for Timing {
 /// The configured repos (name to folder), read when a target needs one.
 pub type RepoList = Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
 
+/// Reads Bitwarden's Deploy collection here (a blocking call), for a moved session's secrets.
+pub type DeployRead = Arc<dyn Fn() -> Result<crate::secrets::Entries> + Send + Sync>;
+
+/// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`).
+pub fn deploy_reader(home: &Path) -> DeployRead {
+    let home = home.to_path_buf();
+    Arc::new(move || {
+        use crate::secrets::{bw, store::creds_path, BwSource, CredStore, FileStore, SecretSource};
+        let creds = FileStore::new(creds_path(&home)).load()?.with_context(|| {
+            "this machine has no Bitwarden login for the fleet: run pooltime secrets setup here"
+        })?;
+        BwSource::new(bw::state_dir(&home), creds)?.entries(crate::secrets::DEPLOY)
+    })
+}
+
 /// What the move drivers work with.
 pub struct MoveCtx {
     pub moves: Arc<Moves>,
@@ -255,6 +272,8 @@ pub struct MoveCtx {
     /// Held while a pack is made (in a blocking task an abort can't stop): an abort cleans up
     /// after it.
     pub(crate) packing: Arc<tokio::sync::Mutex<()>>,
+    /// Where a moved session's secrets come from here.
+    pub deploy: DeployRead,
 }
 
 impl MoveCtx {
@@ -275,7 +294,6 @@ impl MoveCtx {
             link,
             machine,
             state_dir,
-            home,
             clone_root,
             repos,
             profiles,
@@ -284,6 +302,8 @@ impl MoveCtx {
             peers: None,
             active: Mutex::new(HashMap::new()),
             packing: Arc::default(),
+            deploy: deploy_reader(&home),
+            home,
         }
     }
 

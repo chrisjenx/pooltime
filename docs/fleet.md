@@ -1099,6 +1099,7 @@ works too, and so does mini to mini. Design:
 `docs/superpowers/specs/2026-12-19-session-move-design.md`.
 
 ```sh
+pooltime fleet move fix-login             # the machine the fleet picks by load
 pooltime fleet move fix-login mini-1      # a machine by name
 pooltime fleet move fix-login @remote     # the server picks among the machines tagged remote
 pooltime fleet move fix-login @local      # ... or tagged local
@@ -1109,9 +1110,10 @@ pooltime fleet move --abort m0123456789abcdef   # ... by the move's id (its sour
 
 The session is its id, the start of its id, or its name. `--abort` also takes the move's id (`m`
 and 16 hex digits, printed when the move starts): a session's row is gone while its machine is
-offline. `@remote` / `@local` pick a machine by
-the placement rules ([Targeting and grouping](#targeting-and-grouping)) among the online machines
-at that location, never the session's own. Tag a machine with `pooltime agent set --location
+offline. With no target, the server picks the machine by the placement rules
+([Targeting and grouping](#targeting-and-grouping)) among all online machines that can move
+sessions and serve its profile, never the session's own, as it does for a new session. `@remote` /
+`@local` pick a machine by the same rules among the online machines at that location. Tag a machine with `pooltime agent set --location
 local|remote` (see [New sessions](#new-sessions)): the laptop is `local` once you say so, a
 headless install is `remote`. In `pooltime view`, `Ctrl+G` on a session opens a picker with
 `@remote`, `@local` and each machine that can take it, with its load; `Enter` moves. While the
@@ -1310,6 +1312,62 @@ its file at the stop, so no other session there runs them meanwhile, and go back
 fails or is aborted. A self-paced loop's pending wake-up (`ScheduleWakeup`) is not carried: the
 session is told to schedule it again.
 
+**What it uses outside its checkout.** A session often depends on more than its repo: a state
+folder in the home folder, a key file a tool of the repo reads, keys of a shared env file it
+sources, its project memory. When both machines' agents can (the `move_deps` capability; an older
+agent on either end moves as before), all of it goes with the session, with nothing for the
+session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-dependencies.md`.
+
+- **Home folders.** The source reads the session's transcript: the paths of its Read, Write,
+  Edit, Glob and Grep calls and the path words of its Bash commands (following `cd` and
+  `source`). Each path in the home folder is rolled up to its folder directly in it
+  (`~/.foo/results/x` → `~/.foo/`; under `~/.config/`, `~/.local/share/` and `~/.local/state/`
+  one level deeper, `~/.config/<app>/`). Only hidden folders are carried; never other repos,
+  Claude Code's folders (`~/.claude*`), `~/.pooltime`, credential folders (`~/.ssh`, `~/.aws`,
+  `~/.gnupg`, …), `~/Library`, caches, package managers and toolchains (`~/.cache`, `~/.cargo`,
+  `~/.gradle`, `~/.npm`, `~/.m2`, …), nor logins under `~/.config` (`gh`, `gcloud`, …). Inside a
+  carried folder, `node_modules`, `.venv`, `__pycache__` and nested checkouts stay. The files keep
+  their modes (less group/other write). At most 1 GiB in all, else the move is refused before the
+  session is told anything (and the pack's own 200 MiB limit still applies after compression).
+  On the target they are merged in at the same paths: a file missing there is written, one older
+  there replaced (the old copy is kept in `<agent folder>/moves/<move id>.replaced/` until the
+  record goes, a week), one newer there kept. The source's folders are not touched.
+- **Project memory and rules.** The session's `projects/<slug>/memory/` and the profile's
+  `rules/` go too and are merged the same way, the memory into the folder Claude Code uses for
+  the repo's path on the target. Config sync carries rules, and memory of the repos it knows, only
+  when `[share]` is on; carrying them here as well changes nothing when they are already equal.
+- **Secrets never travel over the fleet.** A file in a carried folder that is private (no group
+  or other access; not empty, not a `.lock` or `.pid`) or that pooltime treats as sensitive (a
+  key, `.env`, credentials, …) is not packed. Neither is an env file the session sources or reads
+  (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
+  `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file
+  at the same path, mode 0600, from the item `file:~/<path>`; an env file at the same path with
+  only the keys the session uses (named in its commands, its repo's tracked files or the carried
+  folders' scripts) that the target's copy lacks, added in one marked block, the file's other
+  lines untouched, 0600. A target that already has the file, or the keys, keeps its own. Values
+  never enter a transcript, a log, argv or the pack.
+- **Missing from Deploy.** Before it unpacks anything, the target checks Deploy. When something
+  is missing, the move fails before its commit (the session carries on at the source) and says
+  what by name, never by value, with the one command that adds exactly those from the files on
+  the source machine with your own Bitwarden, for example:
+
+  ```
+  export BW_SESSION="$(bw unlock --raw)"
+  pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app-state/signing.key'
+  ```
+
+  Then move the session again. A target without a `pooltime secrets` login fails the same way,
+  saying to run `pooltime secrets setup` there.
+- **Build output and toolchains** are not carried. The resume note lists the build output in the
+  checkout the session ran (`build/install/app/bin/app`) that is not on the target, to rebuild,
+  and the toolchains its commands need (JDK, python3, rsync, node) that the target lacks.
+- **What it says.** The source's upload step says what goes (`carrying ~/.app-state/ (41.0 MiB),
+  project memory, rules, 4 secrets from Deploy`). The resume note tells the session what came
+  with it, what was restored from Deploy (names only), what stayed on the source (a non-hidden
+  folder, a private file over 4 KiB, links) and what is missing on the new machine.
+- An abort before the commit takes out what the target wrote: the files it made, the copies it
+  replaced put back, and the keys it added to an env file.
+
 **Abort.** `pooltime fleet move --abort SESSION`, `Ctrl+G` in the view, or **Abort move** in the
 app, until the move is committed. The target stops and deletes what it made, the source respawns
 the session, and the pack is deleted. A move older than 15 minutes since its upload without the
@@ -1326,7 +1384,7 @@ the CLI; the app doesn't offer it.
 **Routes** (view or admin token, unless noted):
 
 - `POST /fleet/v1/sessions/{id}/move` `{"to": "mini-1" | "@remote" | "@local", "force": false}`:
-  `202 {"move_id", "to"}`.
+  `202 {"move_id", "to"}`. `to` left out (or empty): the machine placement picks.
 - `GET /fleet/v1/moves/{id}`: the move's record: step, detail, error, the files skipped, whether
   the target runs it.
 - `POST /fleet/v1/moves/{id}/abort`: the record, or `409` once it is committed or over.
@@ -3329,7 +3387,8 @@ removing a helper once its pull request is merged.
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 
 - `fleet_move { to, session }`: moves a session in the same profile to `to` (a machine,
-  `@remote` or `@local`), exactly as `pooltime fleet move` without `--force`
+  `@remote` or `@local`; left out, the machine the fleet picks by load), exactly as
+  `pooltime fleet move` without `--force`
   ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
   moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
   it is left out). It answers at once; the session winds down when its turn ends.
