@@ -1559,6 +1559,84 @@ async fn the_machine_the_owner_signs_in_on_adds_a_new_name_of_a_profile_it_serve
 }
 
 #[tokio::test]
+async fn a_machine_can_ask_whether_the_broker_took_its_sign_in_without_handing_it_over() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    let check = |hash: String| {
+        fx.call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/adopt-check",
+            Some(&fx.machine),
+            true,
+            &[],
+            Some(json!({ "token_hash": hash })),
+        )
+    };
+    let hash = crate::fleet::sync::sha256_hex(b"RT-LAPTOP");
+    let r = check(hash.clone()).await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "not-taken");
+    let r = fx.adopt(&fx.machine, &f, json!({})).await;
+    assert_eq!(r.status(), 200);
+    assert!(r
+        .headers()
+        .contains_key(crate::fleet::proto::ADOPT_ANSWER_HEADER));
+    let a: Value = serde_json::from_slice(&text(check(hash).await).await).unwrap();
+    assert_eq!(a["outcome"], "adopted-before");
+    let other = crate::fleet::sync::sha256_hex(b"RT-OTHER");
+    let a: Value = serde_json::from_slice(&text(check(other).await).await).unwrap();
+    assert_eq!(a["outcome"], "not-taken");
+    assert_eq!(
+        f.refreshes.load(Ordering::SeqCst),
+        1,
+        "asking refreshes nothing"
+    );
+    // A refusal carries the header too (so a machine knows it isn't a proxy's 5xx).
+    let r = fx.adopt(&fx.view, &f, json!({})).await;
+    assert!(r
+        .headers()
+        .contains_key(crate::fleet::proto::ADOPT_ANSWER_HEADER));
+}
+
+#[tokio::test]
+async fn profiles_the_owner_lists_as_refused_are_never_adopted_into() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let dir = tempfile::tempdir().unwrap();
+    let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+    let machine = token_for(&auth, Role::Machine, "mini-1");
+    let state = FleetState::new(
+        auth,
+        Settings {
+            mcp_dir: Some(dir.path().to_path_buf()),
+            adopt_refused_profiles: vec!["claude-client".into()],
+            ..Settings::default()
+        },
+    );
+    let fx = Fx {
+        _dir: dir,
+        router: crate::fleet::server::router(state.clone()),
+        state,
+        machine: machine.clone(),
+        view: String::new(),
+        admin: String::new(),
+    };
+    fx.state
+        .mcp
+        .as_ref()
+        .unwrap()
+        .store
+        .allow_adopter("mini-1", Some("claude-client"), true)
+        .unwrap();
+    let r = fx.adopt_to(&machine, &f, "claude-client").await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_refused_or_mismatched_adoption_stores_nothing() {
     let f = fake_upstream().await;
     *f.refresh.lock().unwrap() = "RT-CURRENT".into();

@@ -726,9 +726,12 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
 
 /// Put back every MCP sign-in a move left held out of Claude Code's store (`agent mcp adopt
 /// --restore`, `--auto off`, and `agent service uninstall`): its lines, and whether all went.
+/// `force` (the explicit `--restore`): also put back a sign-in the fleet server can't be asked
+/// about.
 async fn restore_held(
     dir: &std::path::Path,
     cfg: &AgentConfig,
+    force: bool,
 ) -> anyhow::Result<(Vec<String>, bool)> {
     let home = crate::config::home_dir().unwrap_or_default();
     let set = agent::profiles::ProfileSet::new(cfg, &cfg.claude_cli(), &home)?;
@@ -737,20 +740,23 @@ async fn restore_held(
         return Ok((Vec::new(), true));
     }
     let cj = crate::claude_code::Profile::from_dir(&profile.dir, &home).claude_json;
-    let r = agent::adopt::restore(&agent::adopt::Pass {
-        cfg,
-        state_dir: dir,
-        profile: &profile.id,
-        config_dir: &profile.dir,
-        claude_json: &cj,
-        home: &home,
-        only: &[],
-        dry_run: false,
-        stores: crate::claude_code::mcp_oauth::stores,
-        client: None,
-        sessions: agent::adopt::claude_processes,
-        settle: agent::adopt::SETTLE,
-    })
+    let r = agent::adopt::restore(
+        &agent::adopt::Pass {
+            cfg,
+            state_dir: dir,
+            profile: &profile.id,
+            config_dir: &profile.dir,
+            claude_json: &cj,
+            home: &home,
+            only: &[],
+            dry_run: false,
+            stores: crate::claude_code::mcp_oauth::stores,
+            client: None,
+            sessions: agent::adopt::claude_processes,
+            settle: agent::adopt::SETTLE,
+        },
+        force,
+    )
     .await;
     let ok = r.blocked.is_none() && r.failed.is_empty();
     Ok((agent::adopt::describe(&r), ok))
@@ -1048,6 +1054,9 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     "  {name} (in {path}): not used there, its entry was changed (pooltime agent mcp use takes it back)"
                 );
             }
+            for line in agent::adopt::held_lines(dir, &profile.id, crate::util::now_ms()) {
+                println!("  {line}");
+            }
             for line in agent::adopt::lines(dir, &profile.id) {
                 println!("{line}");
             }
@@ -1082,7 +1091,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             restore,
         } => {
             if restore {
-                let (lines, ok) = restore_held(dir, &cfg).await?;
+                let (lines, ok) = restore_held(dir, &cfg, true).await?;
                 if lines.is_empty() {
                     println!("no sign-ins held out of Claude Code's store");
                 }
@@ -1095,7 +1104,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 cfg.mcp_broker.adopt = a == "on";
                 cfg.save(dir)?;
                 if !cfg.mcp_broker.adopt {
-                    for l in restore_held(dir, &cfg).await?.0 {
+                    for l in restore_held(dir, &cfg, false).await?.0 {
                         println!("{l}");
                     }
                 }
@@ -1715,7 +1724,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             // Nothing settles a move left unsettled once the agent is gone: its sign-ins go back.
             if !print {
                 if let Ok(cfg) = AgentConfig::load(&dir) {
-                    match restore_held(&dir, &cfg).await {
+                    match restore_held(&dir, &cfg, false).await {
                         Ok((lines, _)) => lines.iter().for_each(|l| println!("{l}")),
                         Err(e) => eprintln!("warning: held MCP sign-ins not put back: {e:#}"),
                     }

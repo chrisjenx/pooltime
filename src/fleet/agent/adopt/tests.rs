@@ -239,6 +239,23 @@ struct Fleet {
     seen: Mutex<Vec<Option<String>>>,
     /// Written over the store while an adopt runs (a session saving a refreshed sign-in).
     during: Mutex<Option<String>>,
+    /// The adopt-check answer's outcome; `None`: an older server (404).
+    check: Mutex<Option<String>>,
+    /// The token hashes asked about.
+    checks: Mutex<Vec<String>>,
+    /// Answer adopts as a server from before 424 (no answer header).
+    old_server: std::sync::atomic::AtomicBool,
+}
+
+async fn check_route(State(f): State<F>, axum::Json(body): axum::Json<Value>) -> Response {
+    f.checks
+        .lock()
+        .unwrap()
+        .push(body["token_hash"].as_str().unwrap_or("").to_owned());
+    match f.check.lock().unwrap().clone() {
+        Some(o) => axum::Json(json!({ "outcome": o })).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 type F = Arc<Fleet>;
@@ -267,7 +284,14 @@ async fn adopt_route(
         }
     }
     let (status, body) = f.answer.lock().unwrap().clone();
-    (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
+    let mut r = (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response();
+    if !f.old_server.load(std::sync::atomic::Ordering::SeqCst) {
+        r.headers_mut().insert(
+            crate::fleet::proto::ADOPT_ANSWER_HEADER,
+            axum::http::HeaderValue::from_static("424"),
+        );
+    }
+    r
 }
 
 async fn fake_fleet() -> (F, String) {
@@ -278,6 +302,10 @@ async fn fake_fleet() -> (F, String) {
         .route(
             "/fleet/v1/mcp-broker/{profile}/{name}/adopt",
             post(adopt_route),
+        )
+        .route(
+            "/fleet/v1/mcp-broker/{profile}/{name}/adopt-check",
+            post(check_route),
         )
         .with_state(f.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -593,6 +621,30 @@ async fn a_refused_hand_over_puts_the_sign_in_back_as_it_was() {
     assert!(!m.held() && adopted(&m.state, "claude-personal").is_empty());
 }
 
+#[tokio::test]
+async fn a_refused_copy_never_goes_over_an_entry_a_session_emptied_meanwhile() {
+    // Item 3: after invalid_grant the copy is dead; a session that emptied the key (signing in
+    // again) keeps what it wrote, and the dead copy is dropped, not held.
+    let (f, url) = fake_fleet().await;
+    *f.answer.lock().unwrap() = (
+        422,
+        json!({"error": "the authorization server refused the sign-in (invalid_grant)"}),
+    );
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    m.watch(&f);
+    let mut emptied = m.store();
+    emptied["mcpOAuth"]["tracker|0123456789abcdef"] = json!({"clientId": "client-1"});
+    *f.during.lock().unwrap() = Some(emptied.to_string());
+    let r = m.pass(false).await;
+    assert!(r.failed[0].why.contains("invalid_grant"), "{r:?}");
+    assert_eq!(
+        m.store()["mcpOAuth"]["tracker|0123456789abcdef"],
+        json!({"clientId": "client-1"})
+    );
+    assert!(!m.held(), "a dead copy isn't kept");
+}
+
 /// A session refreshing the sign-in between the pass's read and the move (its successor is in
 /// the store when the pass looks again).
 fn session_that_refreshes(config: &Path, _: &Path) -> Vec<String> {
@@ -899,6 +951,7 @@ fn hold_now(m: &Machine, keys: &[&str], sent: &str) -> Pending {
         held,
         sent_key: sent.into(),
         sent_hash: token_hash(rt.as_deref()),
+        at_ms: 0,
     }
 }
 
@@ -953,39 +1006,151 @@ async fn a_retry_sends_exactly_the_sign_in_sent_first() {
     assert!(!m.held());
 }
 
+impl Machine {
+    async fn restore(&self, force: bool) -> Report {
+        restore(
+            &Pass {
+                cfg: &self.cfg,
+                state_dir: &self.state,
+                profile: "claude-personal",
+                config_dir: &self.config,
+                claude_json: &self.cj,
+                home: &self.home,
+                only: &[],
+                dry_run: false,
+                stores: file_store,
+                client: Some(reqwest::Client::new()),
+                sessions: self.sessions,
+                settle: std::time::Duration::ZERO,
+            },
+            force,
+        )
+        .await
+    }
+
+    /// A move that got no answer: the sign-in held out of the store.
+    async fn held_after_no_answer(&mut self) {
+        let server = std::mem::replace(&mut self.cfg.server, silent_fleet().await);
+        self.pass(false).await;
+        assert!(self.held() && !self.signed_in_here());
+        self.cfg.server = server;
+    }
+}
+
 #[tokio::test]
-async fn restore_puts_every_held_sign_in_back_without_asking_the_server() {
+async fn an_explicit_restore_puts_a_held_sign_in_back_even_with_the_server_gone() {
     // Item 6: the fleet server is gone, or the move is no longer wanted.
-    let silent = silent_fleet().await;
-    let mut m = Machine::new(&silent);
+    let mut m = Machine::new("http://127.0.0.1:9");
     let before = m.store();
-    m.pass(false).await;
-    assert!(m.held() && !m.signed_in_here());
+    m.held_after_no_answer().await;
     assert!(holds(&m.state, "claude-personal"));
-    m.cfg.server = "http://127.0.0.1:9".into();
-    let r = restore(&Pass {
-        cfg: &m.cfg,
-        state_dir: &m.state,
-        profile: "claude-personal",
-        config_dir: &m.config,
-        claude_json: &m.cj,
-        home: &m.home,
-        only: &[],
-        dry_run: false,
-        stores: file_store,
-        client: Some(reqwest::Client::new()),
-        sessions: m.sessions,
-        settle: std::time::Duration::ZERO,
-    })
-    .await;
+    // Automatic (adopting off, uninstall): the server can't be asked, so it stays held.
+    let r = m.restore(false).await;
+    assert!(r.failed[0].why.contains("couldn't be asked"), "{r:?}");
+    assert!(m.held() && !m.signed_in_here());
+    // The owner's explicit --restore: back.
+    let r = m.restore(true).await;
     assert_eq!(
         r.moved,
-        vec![("tracker".into(), "restored".into())],
+        vec![("tracker".into(), "restored-unasked".into())],
         "{r:?}"
     );
     assert!(describe(&r)[0].contains("/mcp"));
     assert_eq!(m.store(), before);
     assert!(!m.held() && !holds(&m.state, "claude-personal"));
+}
+
+#[tokio::test]
+async fn an_automatic_restore_asks_the_server_first_and_never_puts_back_a_used_up_token() {
+    // Item 1: a hand-over got no answer, though the broker took RT-SECRET. Adopting is then
+    // turned off: the copy must not go back (a session would refresh a dead token).
+    let (f, url) = fake_fleet().await;
+    let mut m = Machine::new(&url);
+    m.held_after_no_answer().await;
+    *f.check.lock().unwrap() = Some("adopted-before".into());
+    let r = m.restore(false).await;
+    assert_eq!(
+        f.checks.lock().unwrap().as_slice(),
+        [token_hash(Some("RT-SECRET")).unwrap()]
+    );
+    assert_eq!(
+        r.moved,
+        vec![("tracker".into(), "adopted-before".into())],
+        "{r:?}"
+    );
+    assert!(!m.signed_in_here() && !m.held(), "not put back");
+    let a = adopted(&m.state, "claude-personal");
+    assert_eq!(a.len(), 1, "recorded as moved instead");
+    assert_eq!(a[0].handed, token_hash(Some("RT-SECRET")));
+    assert!(f.adopts.lock().unwrap().is_empty(), "nothing handed over");
+    // Even the explicit --restore keeps a taken one out.
+    let mut m2 = Machine::new(&url);
+    m2.held_after_no_answer().await;
+    m2.restore(true).await;
+    assert!(!m2.signed_in_here() && !m2.held());
+    // The server never took it: back as it was.
+    let mut m3 = Machine::new(&url);
+    let before = m3.store();
+    m3.held_after_no_answer().await;
+    *f.check.lock().unwrap() = Some("not-taken".into());
+    let r = m3.restore(false).await;
+    assert_eq!(
+        r.moved,
+        vec![("tracker".into(), "restored".into())],
+        "{r:?}"
+    );
+    assert_eq!(m3.store(), before);
+    assert!(!m3.held());
+    // A server too old to be asked: kept held by the automatic path.
+    let mut m4 = Machine::new(&url);
+    m4.held_after_no_answer().await;
+    *f.check.lock().unwrap() = None;
+    let r = m4.restore(false).await;
+    assert!(!r.failed.is_empty() && m4.held(), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_older_servers_502_refusal_puts_the_sign_in_back_but_a_proxys_502_keeps_it_held() {
+    // Item 2: before 424, a server answered an adopt that used nothing with 502 and its
+    // `{"error": …}`, and no answer header.
+    let (f, url) = fake_fleet().await;
+    f.old_server
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *f.answer.lock().unwrap() = (502, json!({"error": "the authorization server is down"}));
+    let mut m = Machine::new(&url);
+    m.sessions = one_session;
+    let before = m.store();
+    let r = m.pass(false).await;
+    assert!(
+        r.failed[0].why.contains("authorization server is down"),
+        "{r:?}"
+    );
+    assert_eq!(m.store(), before, "a refusal: back");
+    assert!(!m.held());
+    // From a current server, a 502 is no answer (a proxy in front of it): held.
+    f.old_server
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    m.pass(false).await;
+    assert!(m.held() && !m.signed_in_here());
+    // A 502 with no error body (a proxy's) from no matter which server: held too.
+    let (f2, url2) = fake_fleet().await;
+    f2.old_server
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *f2.answer.lock().unwrap() = (502, json!("bad gateway"));
+    let m2 = Machine::new(&url2);
+    m2.pass(false).await;
+    assert!(m2.held() && !m2.signed_in_here());
+    // A held sign-in shows, with its age, in the doctor's lines.
+    let l = held_lines(
+        &m2.state,
+        "claude-personal",
+        crate::util::now_ms() + 5 * 60_000,
+    );
+    assert_eq!(l.len(), 1);
+    assert!(
+        l[0].starts_with("tracker: held") && l[0].contains("5 min"),
+        "{l:?}"
+    );
 }
 
 #[tokio::test]

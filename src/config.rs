@@ -479,6 +479,10 @@ pub struct FleetCfg {
     /// is medium.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub weights: BTreeMap<String, ProjectWeight>,
+    /// Profile ids no machine may hand MCP sign-ins of to the broker (other accounts'
+    /// profiles), besides `claude-work`, which is always refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_adopt_refuse: Vec<String>,
 }
 
 /// A project's weight in `[fleet.weights]`: `heavy`, `medium`, `light`, or a number of weight
@@ -570,6 +574,7 @@ impl Default for FleetCfg {
             push: PushCfg::default(),
             assistant: AssistantCfg::default(),
             weights: BTreeMap::new(),
+            mcp_adopt_refuse: Vec::new(),
         }
     }
 }

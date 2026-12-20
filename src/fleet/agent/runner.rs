@@ -1385,7 +1385,7 @@ async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
         settle: super::adopt::SETTLE,
     };
     let r = if p.restore {
-        super::adopt::restore(&pass).await
+        super::adopt::restore(&pass, false).await
     } else {
         super::adopt::run(&pass).await
     };

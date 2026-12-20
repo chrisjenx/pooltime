@@ -1336,6 +1336,7 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             push: file.push,
             assistant: file.assistant,
             weights: file.weights,
+            mcp_adopt_refuse: file.mcp_adopt_refuse,
         },
     )?
     .with_config(paths);

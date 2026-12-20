@@ -72,6 +72,9 @@ pub fn doctor_checks(
             format!("MCP sign-ins moved from here to the broker (used here through it): {names}"),
         ));
     }
+    for l in super::adopt::held_lines(fleet_dir, profile, crate::util::now_ms()) {
+        out.push(line(Mark::Warn, format!("MCP sign-in {l}")));
+    }
     if cfg.mcp_broker.adopt {
         out.push(line(
             Mark::Ok,

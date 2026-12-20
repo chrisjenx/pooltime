@@ -1136,6 +1136,22 @@ pub struct McpAdoptAnswer {
     pub outcome: String,
 }
 
+/// On every adopt answer of a fleet server that answers an adopt which used nothing with 424
+/// (an older one used 502): a machine takes any 5xx from such a server as no answer, and a 502
+/// with an error body from one without it as a refusal.
+pub const ADOPT_ANSWER_HEADER: &str = "x-pooltime-adopt";
+
+/// `POST /fleet/v1/mcp-broker/{profile}/{name}/adopt-check`: whether the broker took the
+/// sign-in whose refresh token hashes to `token_hash` (SHA-256 hex) from a machine, without
+/// handing anything over. Answered with an [`McpAdoptAnswer`]: `adopted-before` or `not-taken`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpAdoptCheck {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub token_hash: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpBrokerList {

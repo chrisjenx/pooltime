@@ -2812,14 +2812,26 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
     is in the middle of: then the copy stays held until that one is done).
   - **No answer** (none, a 5xx from the server or a proxy in front of it, or a body that isn't an
     answer): the copy stays held (the broker may hold its successor, so putting it back could
-    sign both out). The next pass first takes the server's entries out of the store again (in
+    sign both out). A fleet server answers an adopt that used nothing with 424; one from before
+    this answered it with 502 and an error message, which the laptop still takes as a refusal
+    (the server marks its answers, so a 502 from a current one, or a 502 without its error
+    message, is a proxy's: no answer). `pooltime agent doctor` and `agent mcp list` show each
+    held sign-in and for how long. The next pass first takes the server's entries out of the store again (in
     case this machine stopped before they left it, or a session wrote them back), then sends
     exactly the sign-in it sent before, and puts it back or drops it by the answer.
-  - **Putting held sign-ins back.** `pooltime agent mcp adopt --restore` puts every held copy
-    back without asking the fleet server (one that is gone, or a move no longer wanted), never
-    over an entry Claude Code wrote meanwhile; so do `adopt --auto off`, the agent (each minute)
-    when adopting is off, and `pooltime agent service uninstall`. A copy the broker had already
-    taken is used up: if that server then asks for a sign-in, sign in again with `/mcp`.
+  - **Refused** (`invalid_grant`): the copy is dead. It goes back only where nobody wrote since;
+    an entry a session changed or emptied meanwhile stays, and the copy is dropped.
+  - **Putting held sign-ins back.** `adopt --auto off`, the agent (each minute) while adopting
+    is off, and `pooltime agent service uninstall` put held copies back, never over an entry
+    Claude Code wrote meanwhile. Each first asks the fleet server, by the refresh token's hash,
+    whether it took the sign-in (`POST /fleet/v1/mcp-broker/<profile>/<name>/adopt-check`,
+    which hands nothing over): one it took is used up, so it is recorded as moved instead of
+    put back (a session refreshing a dead token would be signed out, and a provider that catches
+    the reuse would revoke the broker's too). One it never took goes back. When the server
+    can't be asked (unreachable, or too old), the copy stays held and the output says so.
+    `pooltime agent mcp adopt --restore` asks the same way but, for a fleet server that is gone,
+    puts the copy back anyway: if the broker had taken it, it is used up, and that server then
+    needs a new sign-in with `/mcp`.
   - The broker took it, but a session later saves an older copy of the store with it (Claude
     Code rewrites the whole store): the agent knows that refresh token by its hash (in
     `mcp-adopted-<profile>.json`, never the token) and takes it out again.
@@ -2863,7 +2875,8 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   profiles that machine reports serving (so a plugin's server signed in to there for the first
   time moves with no step on the server), or a machine named for one profile with
   `pooltime server mcp allow-adopt MACHINE --profile ID`. No machine may adopt into the work
-  profile (`claude-work`, another account's), whatever it is allowed. The server logs each name
+  profile (`claude-work`, another account's), whatever it is allowed, nor into the profile ids
+  listed in the fleet server's `config.toml` as `[fleet] mcp_adopt_refuse = ["claude-client"]`. The server logs each name
   added under the sign-in machine's grant, and `pooltime server mcp list` names them
   (`added by the sign-in machine`). `--off` takes each back (taking back `mcp allow-adopt`
   leaves what `secret allow-adopt` gives); `pooltime server revoke MACHINE` takes back both. Any machine

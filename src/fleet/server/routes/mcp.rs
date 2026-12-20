@@ -66,6 +66,10 @@ pub(super) fn routes() -> Router<Shared> {
         )
         .route("/fleet/v1/mcp-broker/{profile}/{name}/login", post(login))
         .route("/fleet/v1/mcp-broker/{profile}/{name}/adopt", post(adopt))
+        .route(
+            "/fleet/v1/mcp-broker/{profile}/{name}/adopt-check",
+            post(adopt_check),
+        )
 }
 
 /// Routes reached without the protocol header: Claude Code's MCP client and a browser.
@@ -271,6 +275,48 @@ async fn logout(
 /// already brokered at the same URL (the same right `login` gives it). Pointing a name at
 /// another URL stays an admin's. The body holds tokens: never logged.
 async fn adopt(
+    state: State<Shared>,
+    headers: HeaderMap,
+    path: Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let mut r = adopt_inner(state, headers, path, body)
+        .await
+        .into_response();
+    r.headers_mut().insert(
+        crate::fleet::proto::ADOPT_ANSWER_HEADER,
+        HeaderValue::from_static("424"),
+    );
+    r
+}
+
+/// `POST /fleet/v1/mcp-broker/{profile}/{name}/adopt-check`: whether the broker took a sign-in
+/// from a machine, by its refresh token's hash: so a machine holding a copy whose hand-over got
+/// no answer knows, before it puts the copy back, whether it is used up. Hands nothing over.
+async fn adopt_check(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((profile, name)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<McpAdoptAnswer>, ApiError> {
+    machine_or_admin(&state, &headers)?;
+    let b = broker(&state)?;
+    let req: crate::fleet::proto::McpAdoptCheck =
+        json_body(&body, r#"{"token_hash": "<sha-256 hex>"}"#)?;
+    let repo = req.repo.unwrap_or_default();
+    match mcp::adopted_before(b, &profile, &name, &repo, &req.token_hash).await {
+        Ok(taken) => Ok(Json(McpAdoptAnswer {
+            outcome: if taken { "adopted-before" } else { "not-taken" }.into(),
+        })),
+        Err(mcp::AdoptError::Invalid(e)) => Err(ApiError::new(StatusCode::BAD_REQUEST, e)),
+        Err(e) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            e.to_string(),
+        )),
+    }
+}
+
+async fn adopt_inner(
     State(state): State<Shared>,
     headers: HeaderMap,
     Path((profile, name)): Path<(String, String)>,
@@ -284,7 +330,10 @@ async fn adopt(
     )?;
     let admin = p.role == Role::Admin;
     // A work profile's sign-ins belong to another account: never a machine's to hand over.
-    if !admin && profile == mcp::WORK_PROFILE {
+    if !admin
+        && (profile == mcp::WORK_PROFILE
+            || state.settings.adopt_refused_profiles.contains(&profile))
+    {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!("{profile}: a work profile's sign-ins are never adopted from a machine"),

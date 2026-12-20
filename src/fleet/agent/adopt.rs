@@ -634,6 +634,8 @@ struct Pending {
     /// exactly that one, whatever else is held.
     sent_key: String,
     sent_hash: Option<String>,
+    /// When it left Claude Code's store (ms since the epoch).
+    at_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -676,18 +678,42 @@ async fn one_pass(p: &Pass<'_>) -> std::result::Result<crate::fsutil::FileLock, 
     }
 }
 
+/// The sign-ins this machine holds out of Claude Code's store, with how long (names only), for
+/// `pooltime agent doctor` and `agent mcp list`.
+pub fn held_lines(state_dir: &Path, profile: &str, now_ms: u64) -> Vec<String> {
+    load_pending(state_dir, profile)
+        .iter()
+        .map(|p| {
+            let mins = now_ms.saturating_sub(p.at_ms) / 60_000;
+            let age = match mins {
+                0 => "under a minute".to_owned(),
+                m if m < 120 => format!("{m} min"),
+                m => format!("{} h", m / 60),
+            };
+            format!(
+                "{}: held out of Claude Code's store for {age} by a move the fleet server hasn't \
+                 settled (asked again each pass; pooltime agent mcp adopt --restore puts it back)",
+                p.record.label()
+            )
+        })
+        .collect()
+}
+
 /// Whether this machine holds sign-ins out of Claude Code's store (a hand-over not settled).
 pub fn holds(state_dir: &Path, profile: &str) -> bool {
     !load_pending(state_dir, profile).is_empty()
 }
 
-/// Put every sign-in this machine holds back into Claude Code's store, without asking the
-/// fleet server (`pooltime agent mcp adopt --restore`; and by itself when adopting is turned
-/// off or the agent is uninstalled): for a fleet server that is gone, or a move no longer
-/// wanted. Never over a sign-in Claude Code saved meanwhile. A hand-over that got no answer may
-/// have been taken: that copy is then used up, and the server needs a new sign-in in Claude
-/// Code (`/mcp`).
-pub async fn restore(p: &Pass<'_>) -> Report {
+/// Put the sign-ins this machine holds out of Claude Code's store back into it: for a fleet
+/// server that is gone, or a move no longer wanted (`pooltime agent mcp adopt --restore`; and by
+/// itself when adopting is turned off or the agent is uninstalled). The fleet server is asked
+/// first, by the refresh token's hash, whether it took each one: one it took is used up, so it
+/// is recorded as moved instead (putting it back would have a session refresh a dead token, and
+/// a provider that catches reuse would revoke the broker's too). Put back when the server says
+/// it never took it; when the server can't say (unreachable, or too old to be asked), only with
+/// `force` (the owner's explicit `--restore`), else kept held. Never over a sign-in Claude Code
+/// saved meanwhile.
+pub async fn restore(p: &Pass<'_>, force: bool) -> Report {
     let mut report = Report::default();
     if refused_profile(p.profile, p.config_dir) {
         return report;
@@ -699,19 +725,87 @@ pub async fn restore(p: &Pass<'_>) -> Report {
             return report;
         }
     };
-    for item in load_pending(p.state_dir, p.profile) {
+    let pending = load_pending(p.state_dir, p.profile);
+    if pending.is_empty() {
+        return report;
+    }
+    let http = p.client.clone().map_or_else(|| http(p.cfg), Ok).ok();
+    for item in pending {
         let label = item.record.label();
-        let r = blocking(p, {
-            let item = item.clone();
-            move |h| give_back_all(&h, &h.stores(), &item.held, &item.record)
-        })
-        .await;
-        match r {
-            Ok(()) => report.moved.push((label, "restored".into())),
-            Err(why) => report.failed.push(Note { label, why }),
+        let c = item.candidate();
+        let taken = match (&c, &http) {
+            (Some(c), Some(http)) => check_taken(http, p, c).await,
+            _ => None,
+        };
+        match (taken, c) {
+            (Some(true), Some(c)) => {
+                settle(
+                    p,
+                    &c,
+                    &item.held,
+                    Handed::Outcome("adopted-before".into()),
+                    &mut report,
+                )
+                .await
+            }
+            (Some(false), _) | (None, _) if taken.is_some() || force => {
+                let r = blocking(p, {
+                    let item = item.clone();
+                    move |h| give_back_all(&h, &h.stores(), &item.held, &item.record, false)
+                })
+                .await;
+                match r {
+                    Ok(()) => report.moved.push((
+                        label,
+                        if taken.is_some() {
+                            "restored"
+                        } else {
+                            "restored-unasked"
+                        }
+                        .into(),
+                    )),
+                    Err(why) => report.failed.push(Note { label, why }),
+                }
+            }
+            _ => report.failed.push(Note {
+                label,
+                why: "kept out of Claude Code's store: the fleet server couldn't be asked whether \
+                      it took this sign-in (if it did, putting it back would sign a session out); \
+                      pooltime agent mcp adopt --restore puts it back anyway"
+                    .into(),
+            }),
         }
     }
     report
+}
+
+/// Whether the fleet server took `c`'s sign-in from here (by its refresh token's hash); `None`
+/// when it can't say (unreachable, no answer, or a server too old to be asked).
+async fn check_taken(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Option<bool> {
+    let body = crate::fleet::proto::McpAdoptCheck {
+        repo: c.repo.clone(),
+        token_hash: token_hash(c.cred.refresh_token.as_deref())?,
+    };
+    let path = format!(
+        "/fleet/v1/mcp-broker/{}/{}/adopt-check",
+        crate::fleet::server::mcp::form_value(p.profile),
+        crate::fleet::server::mcp::form_value(&c.name)
+    );
+    let r = req(http, p.cfg, reqwest::Method::POST, &path)
+        .timeout(ADOPT_ANSWER_WAIT)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&body).ok()?)
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    match json_of::<McpAdoptAnswer>(r).await.ok()?.outcome.as_str() {
+        "adopted-before" => Some(true),
+        "not-taken" => Some(false),
+        _ => None,
+    }
 }
 
 fn load_pending(state_dir: &Path, profile: &str) -> Vec<Pending> {
@@ -743,7 +837,10 @@ fn same_place(a: &AdoptedName, b: &AdoptedName) -> bool {
     a.name == b.name && a.repo == b.repo
 }
 
-fn put_pending(state_dir: &Path, profile: &str, p: Pending) -> Result<()> {
+fn put_pending(state_dir: &Path, profile: &str, mut p: Pending) -> Result<()> {
+    if p.at_ms == 0 {
+        p.at_ms = crate::util::now_ms();
+    }
     let mut list = load_pending(state_dir, profile);
     list.retain(|x| !same_place(&x.record, &p.record));
     list.push(p);
@@ -1019,7 +1116,7 @@ pub async fn run(p: &Pass<'_>) -> Report {
             None => {
                 let r = blocking(p, {
                     let item = item.clone();
-                    move |h| give_back_all(&h, &h.stores(), &item.held, &item.record)
+                    move |h| give_back_all(&h, &h.stores(), &item.held, &item.record, false)
                 })
                 .await;
                 if let Err(why) = r {
@@ -1135,7 +1232,10 @@ pub async fn run(p: &Pass<'_>) -> Report {
                             why,
                         }),
                     },
-                    Handed::Failed(why) | Handed::Unreached(why) | Handed::Unknown(why) => report.failed.push(Note {
+                    Handed::Failed(why)
+                    | Handed::Refused(why)
+                    | Handed::Unreached(why)
+                    | Handed::Unknown(why) => report.failed.push(Note {
                         label: c.label(),
                         why,
                     }),
@@ -1222,6 +1322,7 @@ fn hide(h: &Here, c: &Candidate, settle_for: std::time::Duration) -> Hidden {
             held: held.clone(),
             sent_key: c.cred.key.clone(),
             sent_hash: token_hash(sent),
+            at_ms: 0,
         },
     ) {
         return Hidden::Unwritable(format!("keeping a copy here: {e:#}"));
@@ -1274,7 +1375,7 @@ fn take_out(
 ) -> Hidden {
     let record = record_of(c);
     let back = |why: Option<String>| {
-        let _ = give_back_all(h, stores, held, &record);
+        let _ = give_back_all(h, stores, held, &record, false);
         why.map_or(Hidden::Changed, Hidden::Unwritable)
     };
     if let Err(e) = mcp_oauth::remove_held(stores, held) {
@@ -1307,11 +1408,12 @@ fn give_back_all(
     stores: &[Box<dyn mcp_oauth::Store>],
     held: &[mcp_oauth::Held],
     record: &AdoptedName,
+    dead: bool,
 ) -> std::result::Result<(), String> {
     let mut wait = None;
     for x in held {
         match mcp_oauth::put_back(stores, x) {
-            Ok(r) if r.settled() => {}
+            Ok(r) if r.settled() || dead => {}
             Ok(_) => wait = Some("Claude Code is signing in to it again".to_owned()),
             Err(e) => wait = Some(format!("{e:#}")),
         }
@@ -1342,7 +1444,8 @@ async fn settle(
         let stores = h.stores();
         let mut record = record_of(&c2);
         record.at_ms = crate::util::now_ms();
-        let give_back = |h: &Here| give_back_all(h, &stores, &held, &record_of(&c2));
+        let give_back =
+            |h: &Here, dead: bool| give_back_all(h, &stores, &held, &record_of(&c2), dead);
         match handed {
             Handed::Outcome(o) if used_up(&o) => {
                 record.handed = token_hash(c2.cred.refresh_token.as_deref());
@@ -1363,11 +1466,17 @@ async fn settle(
                 record_name(&h.state_dir, &h.profile, record).map_err(|e| {
                     format!("the broker has it, but recording that here failed ({e:#}); run this again")
                 })?;
-                give_back(&h)?;
+                give_back(&h, false)?;
                 Ok((o, false))
             }
             Handed::Failed(why) | Handed::Unreached(why) => {
-                give_back(&h).map_err(|e| format!("{why}; {e}"))?;
+                give_back(&h, false).map_err(|e| format!("{why}; {e}"))?;
+                Err(why)
+            }
+            // Dead: back only where nobody wrote since (an entry a session emptied or changed
+            // stays as it is, and the copy is dropped).
+            Handed::Refused(why) => {
+                give_back(&h, true).map_err(|e| format!("{why}; {e}"))?;
                 Err(why)
             }
             Handed::Unknown(why) => Err(format!(
@@ -1411,6 +1520,9 @@ enum Handed {
     Outcome(String),
     /// Refused (the server answered): this machine's sign-in wasn't used.
     Failed(String),
+    /// The authorization server refused the refresh token: the copy is dead (put back only into
+    /// a place nobody has touched since).
+    Refused(String),
     /// This send never reached the server.
     Unreached(String),
     /// Sent twice with no answer: the server may have taken it.
@@ -1424,6 +1536,7 @@ async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Hande
     };
     match send_adopt(http, p, c).await {
         Sent::Answer(r) => answer(r),
+        Sent::Refused(e) => Handed::Refused(e),
         Sent::Unreachable(e) => Handed::Unreached(format!(
             "couldn't reach the fleet server ({e}); nothing changed here"
         )),
@@ -1432,6 +1545,7 @@ async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Hande
         // `adopted-before` if it took this sign-in, else as if it were new.
         Sent::NoAnswer(e) => match send_adopt(http, p, c).await {
             Sent::Answer(r) => answer(r),
+            Sent::Refused(e) => Handed::Refused(e),
             Sent::Unreachable(_) | Sent::NoAnswer(_) => Handed::Unknown(format!(
                 "no answer from the fleet server ({e}): it may have moved the sign-in"
             )),
@@ -1441,6 +1555,8 @@ async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Hande
 
 enum Sent {
     Answer(std::result::Result<String, String>),
+    /// The authorization server refused the refresh token: the sign-in is dead.
+    Refused(String),
     /// Nothing reached the server.
     Unreachable(reqwest::Error),
     /// Sent, and no answer to go by: none, a 5xx (the server, or a proxy in front of it, failed
@@ -1485,10 +1601,28 @@ async fn send_adopt(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Sent
     }
     if r.status().is_server_error() {
         let status = r.status();
-        return Sent::NoAnswer(format!(
-            "the fleet server answered {status}: {}",
-            error_of(r).await
-        ));
+        // A server that answers an adopt which used nothing with 424 says so on every answer;
+        // an older one answered it with 502 and its `{"error": …}`, which is a refusal. Any other
+        // 5xx (a proxy's, a crash's) is no answer.
+        let current = r
+            .headers()
+            .contains_key(crate::fleet::proto::ADOPT_ANSWER_HEADER);
+        let b = r.bytes().await.unwrap_or_default();
+        let error = serde_json::from_slice::<Value>(&b)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
+        return match error {
+            Some(e) if !current && status == reqwest::StatusCode::BAD_GATEWAY => {
+                Sent::Answer(Err(format!("the fleet server said: {e}")))
+            }
+            e => Sent::NoAnswer(format!(
+                "the fleet server answered {status}{}",
+                e.map(|e| format!(": {e}")).unwrap_or_default()
+            )),
+        };
+    }
+    if r.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        return Sent::Refused(format!("the fleet server said: {}", error_of(r).await));
     }
     if !r.status().is_success() {
         return Sent::Answer(Err(format!("the fleet server said: {}", error_of(r).await)));
@@ -1563,7 +1697,8 @@ pub fn describe(r: &Report) -> Vec<String> {
         out.push(match outcome.as_str() {
             "adopted" => format!("{label}: moved to the broker; this machine uses it through the broker now"),
             "adopted-before" => format!("{label}: moved to the broker earlier (its answer was lost); this machine uses it through the broker now"),
-            "restored" => format!("{label}: its sign-in is back in Claude Code's store (if the broker had taken it, it is used up: sign in again with /mcp)"),
+            "restored" => format!("{label}: the fleet server never took it: its sign-in is back in Claude Code's store"),
+            "restored-unasked" => format!("{label}: its sign-in is back in Claude Code's store without asking the fleet server (if the broker had taken it, it is used up: sign in again with /mcp)"),
             "already" => format!("{label}: the broker already had a working sign-in; this machine uses it now, and its own sign-in is kept unused (pooltime agent mcp use --skip {} goes back to it)", label.split(' ').next().unwrap_or(label)),
             other => format!("{label}: {other}"),
         });

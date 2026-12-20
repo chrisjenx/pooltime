@@ -62,6 +62,12 @@ pub trait Store: Send + Sync {
     /// The store's text; `None` when there is none.
     fn read(&self) -> Result<Option<String>>;
     fn write(&self, body: &str) -> Result<()>;
+    /// Look up what a write needs before the read it follows, so the gap between the last read
+    /// and the write is as short as the store allows (the Keychain item's account takes a
+    /// `security` run).
+    fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// `<config dir>/.credentials.json`.
@@ -95,6 +101,8 @@ impl Store for FileStore {
 pub struct Keychain {
     pub service: String,
     pub unattended: bool,
+    /// The item's account, once looked up ([`Store::prepare`]).
+    pub account: std::sync::Mutex<Option<String>>,
 }
 
 const SECURITY: &str = "/usr/bin/security";
@@ -159,8 +167,22 @@ impl Store for Keychain {
         Ok(Some(text))
     }
 
+    fn prepare(&self) -> Result<()> {
+        let mut a = self.account.lock().unwrap_or_else(|e| e.into_inner());
+        if a.is_none() {
+            *a = Some(self.account()?);
+        }
+        Ok(())
+    }
+
     fn write(&self, body: &str) -> Result<()> {
-        let account = self.account()?;
+        self.prepare()?;
+        let account = self
+            .account
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
         set_keychain(&self.service, &account, body.as_bytes(), self.unattended)
             .with_context(|| format!("{} couldn't be written", self.describe()))
     }
@@ -254,6 +276,7 @@ fn stores_of(dir: &Path, home: &Path, unattended: bool) -> Vec<Box<dyn Store>> {
             out.push(Box::new(Keychain {
                 service,
                 unattended,
+                account: Default::default(),
             }));
         }
     }
@@ -389,6 +412,8 @@ pub fn remove_from_if(
         let Some(before) = store.read()? else {
             return Ok(false);
         };
+        // Before the re-read below, not between it and the write.
+        store.prepare()?;
         let these = selected(&before)?;
         if these.is_empty() {
             return Ok(false);
@@ -586,6 +611,8 @@ pub fn put_back(stores: &[Box<dyn Store>], h: &Held) -> Result<PutBack> {
                 store.describe()
             );
         };
+        // Before the re-read below, not between it and the write.
+        store.prepare()?;
         let mut v: Value =
             serde_json::from_str(&before).context("the credential store isn't JSON")?;
         let Some(obj) = v.as_object_mut() else {
@@ -951,6 +978,7 @@ mod tests {
         let k = Keychain {
             service: service.clone(),
             unattended: true,
+            account: Default::default(),
         };
         k.write(&body).unwrap();
         let got = kc::get_generic_password(&service, "pooltime-test").unwrap();
