@@ -29,6 +29,12 @@ pub const CHECK_WAIT: Duration = Duration::from_secs(2 * CHECK_TIMEOUT.as_secs()
 /// A check's question not answered is asked again this often (within [`CHECK_TIMEOUT`]).
 pub const CHECK_RESEND: Duration = Duration::from_secs(20);
 
+/// How often moves still checking are ticked: every second at most, so a check's resends
+/// ([`CHECK_RESEND`]) and deadlines ([`CHECK_TIMEOUT`]) hold without anyone waiting on it.
+fn check_tick(tick: Duration) -> Duration {
+    tick.min(Duration::from_secs(1))
+}
+
 /// How long the target has to report `prepared` after the pack is uploaded.
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Progress the target reported this recently (downloading, cloning, unpacking) holds the
@@ -222,6 +228,10 @@ pub enum MoveEvent {
     Surveyed(Result<MoveSurvey, CheckMiss>),
     /// The target answered the check's [`Command::MoveCheck`].
     Checked(Result<Vec<CheckFinding>, CheckMiss>),
+    /// The one waiting for the check went away or gave up: a move still checking is aborted,
+    /// any other is left as it is (a passed check's move goes on). Decided under the store
+    /// lock, so it can't race a tick that ends the check.
+    CallerGone,
     Tick,
 }
 
@@ -488,13 +498,16 @@ pub fn advance_every(
         MoveEvent::SourceReport(p) => from_source(&mut r, p, (now, resend), &mut out),
         MoveEvent::TargetReport(p) => from_target(&mut r, p, (now, resend), &mut out),
         // Only checked so far: nothing to undo anywhere.
-        MoveEvent::AbortRequested | MoveEvent::AbortSourceAway if r.state == MoveStep::Checking => {
+        MoveEvent::AbortRequested | MoveEvent::AbortSourceAway | MoveEvent::CallerGone
+            if r.state == MoveStep::Checking =>
+        {
             r.state = MoveStep::Aborted;
             r.detail = None;
             (r.source_done, r.target_done) = (true, true);
         }
         MoveEvent::Surveyed(res) => surveyed(&mut r, res, now, &mut out),
         MoveEvent::Checked(res) => checked(&mut r, res, now, &mut out),
+        MoveEvent::CallerGone => {}
         MoveEvent::AbortRequested => {
             if abort_refusal(&r).is_none() && r.state != MoveStep::Aborting {
                 begin_abort(&mut r, None, (true, true), now, &mut out);
@@ -1190,23 +1203,33 @@ fn keep(r: &MoveRecord, now: SystemTime) -> bool {
     !r.ended() || age < KEEP_ENDED || (!r.source_done && age < KEEP_UNCONFIRMED)
 }
 
-/// Aborts its move, when it is still checking, as it is dropped.
-struct AbortWhileChecking {
+/// Held by the one waiting for a move's check (see [`FleetState::wait_check`]) until its answer
+/// is out: dropped while the move is still checking, it aborts it.
+pub(crate) struct CheckGuard {
     state: Arc<FleetState>,
     id: String,
 }
 
-impl Drop for AbortWhileChecking {
-    fn drop(&mut self) {
-        let checking = self
-            .state
-            .moves()
-            .get(&self.id)
-            .is_some_and(|r| r.state == MoveStep::Checking);
-        if checking {
-            tracing::info!(move_id = %self.id, "fleet move: its caller went away while checking; aborted");
-            self.state.move_event(&self.id, MoveEvent::AbortRequested);
+impl CheckGuard {
+    /// Tell the move its caller is gone (one [`MoveEvent::CallerGone`], retried once when it
+    /// could not be recorded): the record as it then is.
+    fn caller_gone(&self) -> Option<MoveRecord> {
+        let mut rec = self.state.move_event(&self.id, MoveEvent::CallerGone)?;
+        if rec.state == MoveStep::Checking {
+            // Held back (the store could not write it): once more.
+            rec = self.state.move_event(&self.id, MoveEvent::CallerGone)?;
+            if rec.state == MoveStep::Checking {
+                tracing::error!(move_id = %self.id, "fleet move: its caller went away while checking, and its abort could not be recorded; the move may start later without its caller hearing of it");
+            }
         }
+        Some(rec)
+    }
+}
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        // A move still checking is aborted (its step change is logged); any other goes on.
+        self.caller_gone();
     }
 }
 
@@ -1294,7 +1317,15 @@ impl FleetState {
     /// The one waiting is the one the check answers (a session moving itself, a dry run): when
     /// this wait is dropped (its caller went away) or gives up, a move still checking is
     /// aborted, so it never goes on without its caller hearing of it.
-    pub(super) async fn wait_check(self: &Arc<Self>, id: &str) -> Result<MoveRecord, String> {
+    ///
+    /// The guard comes back with the record: hold it until the answer is out, so a caller gone
+    /// before then still aborts a move that is checking. Once the check passed and the source
+    /// was told to start, it is too late: the answer (or the session's wind-down message) says
+    /// the move is on.
+    pub(super) async fn wait_check(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<(MoveRecord, CheckGuard), String> {
         self.wait_check_within(id, CHECK_WAIT).await
     }
 
@@ -1303,8 +1334,8 @@ impl FleetState {
         self: &Arc<Self>,
         id: &str,
         within: Duration,
-    ) -> Result<MoveRecord, String> {
-        let _abort_unless_over = AbortWhileChecking {
+    ) -> Result<(MoveRecord, CheckGuard), String> {
+        let guard = CheckGuard {
             state: self.clone(),
             id: id.to_owned(),
         };
@@ -1317,9 +1348,15 @@ impl FleetState {
                 .cloned()
                 .ok_or_else(|| "the move is gone".to_owned())?;
             if rec.state != MoveStep::Checking {
-                return Ok(rec);
+                return Ok((rec, guard));
             }
             if Instant::now() >= deadline {
+                // Decided under the store lock: a check that ended meanwhile is its answer.
+                if let Some(rec) = guard.caller_gone() {
+                    if !matches!(rec.state, MoveStep::Checking | MoveStep::Aborted) {
+                        return Ok((rec, guard));
+                    }
+                }
                 return Err(format!(
                     "the move's check did not end within {} s (the fleet server could not record \
                      it)",
@@ -1513,6 +1550,25 @@ impl FleetState {
     /// Tick every active move now and then (deadlines, commands sent again). Needs a tokio
     /// runtime.
     pub fn start_move_ticks(self: &Arc<Self>) {
+        // Checks are short: their resends and deadlines count to the second, whoever waits.
+        let weak = Arc::downgrade(self);
+        let every = check_tick(self.settings.move_timing.tick);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(state) = weak.upgrade() else { return };
+                let ids: Vec<String> = state
+                    .moves()
+                    .active()
+                    .iter()
+                    .filter(|r| r.state == MoveStep::Checking)
+                    .map(|r| r.id.clone())
+                    .collect();
+                for id in ids {
+                    state.move_event(&id, MoveEvent::Tick);
+                }
+            }
+        });
         let weak = Arc::downgrade(self);
         let every = self.settings.move_timing.tick;
         tokio::spawn(async move {
@@ -2576,6 +2632,38 @@ mod tests {
         assert_eq!(r.state, MoveStep::Aborted);
         assert!(a.is_empty(), "nothing to undo anywhere: {a:?}");
         assert!(r.source_done && r.target_done);
+    }
+
+    #[test]
+    fn a_caller_gone_aborts_only_a_move_still_checking() {
+        let (r, a) = advance(&checking(true), MoveEvent::CallerGone, t0());
+        assert_eq!(r.state, MoveStep::Aborted);
+        assert!(a.is_empty(), "nothing to undo anywhere: {a:?}");
+        assert!(r.source_done && r.target_done);
+        // Past its check (the start sent): too late, the move goes on.
+        let (passed, _) = advance(&checking(false), MoveEvent::Checked(Ok(vec![])), t0());
+        assert_eq!(passed.state, MoveStep::Requested);
+        let (r, a) = advance(&passed, MoveEvent::CallerGone, t0() + MIN);
+        assert_eq!(r, passed);
+        assert!(a.is_empty(), "{a:?}");
+        // Ended: left as it is.
+        let (failed, _) = advance(
+            &checking(false),
+            MoveEvent::Checked(Ok(vec![block("no room")])),
+            t0(),
+        );
+        let (r, _) = advance(&failed, MoveEvent::CallerGone, t0() + MIN);
+        assert_eq!(r, failed);
+    }
+
+    #[test]
+    fn checks_are_ticked_every_second_at_most() {
+        assert_eq!(check_tick(TICK_EVERY), Duration::from_secs(1));
+        assert_eq!(
+            check_tick(Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        assert!(check_tick(TICK_EVERY) < CHECK_RESEND / 10);
     }
 
     #[test]

@@ -91,7 +91,8 @@ pub(super) async fn request(
     let req: MoveRequest = json_body(&body, r#"{"to": "mini-1" | "@remote" | "@local" | ""}"#)?;
     let (id, to) = start_move(&state, &session_id, &req.to, req.force, req.check)?;
     if req.check {
-        let rec = state
+        // Held until the answer is built: a caller gone before then aborts it.
+        let (rec, _guard) = state
             .wait_check(&id)
             .await
             .map_err(|e| ApiError::new(StatusCode::GATEWAY_TIMEOUT, e))?;

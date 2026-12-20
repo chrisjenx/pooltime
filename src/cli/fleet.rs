@@ -587,12 +587,19 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
         match client.get_move(&accepted.move_id).await {
             Ok(r) if r.state == MoveStep::Checking => {
                 if Instant::now() >= check_until {
-                    println!(
-                        "the move of {name} is still checking after {} s; abort it with \
-                         pooltime fleet move --abort {}",
-                        crate::fleet::server::moves::CHECK_WAIT.as_secs(),
-                        accepted.move_id
-                    );
+                    // Given up: it must not go on unchecked behind our back.
+                    let waited = crate::fleet::server::moves::CHECK_WAIT.as_secs();
+                    match client.abort_move(&accepted.move_id).await {
+                        Ok(_) => println!(
+                            "the move of {name} was still checking after {waited} s; aborted it"
+                        ),
+                        Err(e) => println!(
+                            "the move of {name} is still checking after {waited} s and could \
+                             not be aborted ({}); abort it with pooltime fleet move --abort {}",
+                            refusal(&e),
+                            accepted.move_id
+                        ),
+                    }
                     return Ok(1);
                 }
             }

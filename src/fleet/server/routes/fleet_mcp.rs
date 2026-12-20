@@ -213,7 +213,7 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
     if args.get("check").and_then(Value::as_bool) == Some(true) {
         return match super::moves::start_move(state, &row.info.session_id, to, false, true) {
             Ok((id, _)) => match state.wait_check(&id).await {
-                Ok(rec) => text(check_text(&shown, &rec), false),
+                Ok((rec, _guard)) => text(check_text(&shown, &rec), false),
                 Err(e) => tool_error(format!("can't check moving {shown}: {e}")),
             },
             Err(e) => tool_error(format!("can't check moving {shown}: {}", e.1)),
@@ -224,8 +224,11 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
         Err(e) => return tool_error(format!("can't move {shown}: {}", e.1)),
     };
     // The check first: a session moving itself must hear when it can't, before it stops.
-    let rec = match state.wait_check(&id).await {
-        Ok(rec) => rec,
+    // The guard is held until the reply is built: a caller gone before then aborts a move
+    // still checking. After the check passed the start is sent and the move is on; the reply
+    // (or the session's wind-down message) says so.
+    let (rec, _guard) = match state.wait_check(&id).await {
+        Ok(found) => found,
         // Given up: the wait aborted the move.
         Err(e) => return tool_error(format!("can't move {shown}: {e}")),
     };
@@ -1636,6 +1639,7 @@ mod tests {
     #[tokio::test]
     async fn a_check_whose_caller_goes_away_or_gives_up_is_aborted() {
         use crate::fleet::proto::MoveStep;
+        use crate::fleet::server::moves::MoveEvent;
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
         let _laptop = with_sessions(&state);
@@ -1675,12 +1679,84 @@ mod tests {
         // A wait that gives up says so, and aborts it too.
         let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
             .unwrap_or_else(|e| panic!("{}", e.1));
-        let e = state
+        let Err(e) = state
             .wait_check_within(&id, std::time::Duration::from_millis(200))
             .await
-            .unwrap_err();
+        else {
+            panic!("given up")
+        };
         assert!(e.contains("did not end within"), "{e}");
         assert_eq!(state.moves().get(&id).unwrap().state, MoveStep::Aborted);
+
+        // A check that passed: dropping its guard is too late, the move goes on.
+        let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
+            .unwrap_or_else(|e| panic!("{}", e.1));
+        let ev = |state: &Arc<FleetState>, ev| {
+            state.move_event(&id, ev).unwrap();
+        };
+        ev(
+            &state,
+            MoveEvent::Surveyed(Ok(crate::fleet::proto::MoveSurvey::default())),
+        );
+        ev(&state, MoveEvent::Checked(Ok(vec![])));
+        let Ok((rec, guard)) = state.wait_check(&id).await else {
+            panic!("passed")
+        };
+        assert_eq!(rec.state, MoveStep::Requested);
+        drop(guard);
+        assert_eq!(state.moves().get(&id).unwrap().state, MoveStep::Requested);
+        state.move_event(&id, MoveEvent::AbortRequested);
+    }
+
+    #[tokio::test]
+    async fn a_silent_check_ends_by_its_deadline_without_anyone_waiting() {
+        use crate::fleet::proto::MoveStep;
+        use crate::fleet::server::moves::{MoveEvent, CHECK_TIMEOUT};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let _laptop = with_sessions(&state);
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let version = format!("{a}.{b}.{c}");
+        let caps = [STARTS, &[capability::MOVE, capability::MOVE_CHECK]].concat();
+        let mut m1 = machine(&caps, true);
+        let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
+        s.cwd = "/Users/me/git/app".into();
+        m1.sessions = vec![s];
+        m1.cc_version = Some(version.clone());
+        let mut m2 = machine(&caps, true);
+        m2.cc_version = Some(version);
+        {
+            let mut reg = state.registry();
+            reg.report("mini-1", m1, Instant::now());
+            reg.report("mini-2", m2, Instant::now());
+        }
+        // The usual 30 s tick: only the checks' own tick can end it in time.
+        assert!(state.settings.move_timing.tick >= std::time::Duration::from_secs(30));
+        state.start_move_ticks();
+        let (id, _) = super::super::moves::start_move(&state, "s-1111", "mini-2", false, false)
+            .unwrap_or_else(|e| panic!("{}", e.1));
+        // The source went unanswered long ago, the target asked past its deadline.
+        {
+            let mut store = state.moves();
+            let mut r = store.get(&id).cloned().unwrap();
+            let long_ago = std::time::SystemTime::now() - CHECK_TIMEOUT * 2;
+            r.created_at = long_ago;
+            r.survey_source = false;
+            r.check_asked_at = Some(long_ago);
+            store.put(r).unwrap();
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let rec = state.moves().get(&id).cloned().unwrap();
+            if rec.state != MoveStep::Checking {
+                assert_eq!(rec.not_checked, ["mini-2"], "{rec:?}");
+                assert_eq!(rec.state, MoveStep::Requested, "a real move goes on");
+                break;
+            }
+            assert!(Instant::now() < deadline, "still checking: {rec:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        state.move_event(&id, MoveEvent::AbortRequested);
     }
 
     #[test]

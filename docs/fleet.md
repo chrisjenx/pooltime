@@ -1195,8 +1195,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    record's `not_checked` names the machines). An agent that refuses the check (it can't find
    the session's profile, say) blocks the move like a finding; its words go to the fleet
    server's log, not the record. An older target means no check (the move starts at wind-down, as before); an
-   older source only skips the source's part. `pooltime fleet move` prints the findings before
-   it says the move started, and stops there when the check blocks it.
+   older source only skips the source's part. The fleet server ticks a move that is checking
+   every second, so these deadlines hold whether or not anyone waits on it. `pooltime fleet
+   move` prints the findings before it says the move started, and stops there when the check
+   blocks it; if it gives up waiting (after 95 seconds), it aborts the move.
 
    `pooltime fleet move <session> <to> --check` (or `fleet_move` with `check: true`) runs only
    this step and prints the findings, one per line (`ok` or `blocks`), then whether the move
@@ -3535,7 +3537,9 @@ removing a helper once its pull request is merged.
   ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
   moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
   it is left out). It answers once the machines have checked the move (45 seconds for each at
-  most; when the call is cancelled meanwhile, the move is aborted): when the check blocks it, as an error saying why, and the session never winds down;
+  most; when the call is cancelled before its answer is out and the move is still checking, the
+  move is aborted; once the check passed the move is on, and the session hears so from the
+  answer or from the wind-down message): when the check blocks it, as an error saying why, and the session never winds down;
   otherwise that the move started, with the check's notes, and the session winds down when its
   turn ends. With `check: true` it only checks the move (as `pooltime fleet move --check`) and
   says what was found; nothing moves.
