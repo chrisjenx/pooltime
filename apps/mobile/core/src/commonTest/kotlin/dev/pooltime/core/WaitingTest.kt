@@ -34,6 +34,24 @@ class WaitingTest {
     }
 }
 
+class WaitingGroupTest {
+    private fun s(id: String, label: String?) =
+        FleetSession(machine = "mini-1", sessionId = id, name = "fix $id", state = SessionState.Blocked, profileLabel = label)
+
+    @Test
+    fun alerts_group_by_profile_only_when_the_fleet_spans_two() {
+        val one = Snapshot(sessions = listOf(s("a", "Work"), s("b", "Work")))
+        val a = dev.pooltime.core.notify.alertOf(one.sessions[0], one)
+        assertEquals("pooltime", a.group)
+        assertEquals(null, a.profile)
+        val two = Snapshot(sessions = listOf(s("a", "Work"), s("b", "Home"), s("c", null)))
+        val b = dev.pooltime.core.notify.alertOf(two.sessions[1], two)
+        assertEquals("Home", b.group)
+        assertEquals("Home", b.profile)
+        assertEquals("pooltime", dev.pooltime.core.notify.alertOf(two.sessions[2], two).group)
+    }
+}
+
 class SessionLinkTest {
     @Test
     fun session_links_parse() {
@@ -65,6 +83,10 @@ class WaitingNotificationsTest {
         }
         override fun clearAllBut(waiting: Set<String>) {
             kept += waiting
+        }
+        var finishedCleared = 0
+        override fun clearFinished() {
+            finishedCleared++
         }
     }
 
@@ -139,6 +161,32 @@ class WaitingNotificationsTest {
         states.value = live(s("c", SessionState.Blocked)).copy(cached = true)
         testScheduler.runCurrent()
         assertEquals(2, rec.kept.size)
+    }
+
+    @Test
+    fun no_local_notification_while_owner_active() = kotlinx.coroutines.test.runTest {
+        val (states, _, rw) = setup(foreground = false)
+        val (rec, _) = rw
+        states.value = live(s("a", SessionState.Working), s("b", SessionState.Working))
+        testScheduler.runCurrent()
+        // The owner is at a view: a new wait posts nothing (the server holds its push too).
+        states.value = dev.pooltime.core.repo.SessionsState(snapshot = Snapshot(sessions = listOf(s("a", SessionState.Blocked), s("b", SessionState.Working)), ownerActive = true))
+        testScheduler.runCurrent()
+        assertEquals(emptyList(), rec.posted)
+        // Away again: the next new wait posts as before.
+        states.value = live(s("a", SessionState.Blocked), s("b", SessionState.Blocked))
+        testScheduler.runCurrent()
+        assertEquals(listOf("b"), rec.posted)
+    }
+
+    @Test
+    fun a_clear_push_clears_the_session_or_every_finished() {
+        val rec = Recorder()
+        assertEquals(true, dev.pooltime.core.notify.applyClear(rec, mapOf("event" to "clear", "session" to "a")))
+        assertEquals(true, dev.pooltime.core.notify.applyClear(rec, mapOf("event" to "clear", "scope" to "finished")))
+        assertEquals(false, dev.pooltime.core.notify.applyClear(rec, mapOf("event" to "needs_input", "session" to "b")))
+        assertEquals(listOf("a"), rec.cleared)
+        assertEquals(1, rec.finishedCleared)
     }
 
     @Test

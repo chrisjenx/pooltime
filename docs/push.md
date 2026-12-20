@@ -91,8 +91,9 @@ In the fleet server's `config.toml` (`~/.pooltime/config.toml`, or `$POOLTIME_HO
 enabled = true
 service_account = "~/.pooltime/firebase-service-account.json"
 events = ["needs_input", "finished"]   # or just ["needs_input"]
-include_names = false                  # true: "fix-login needs your input" instead of "A session ..."
+include_names = false                  # true: the session's name as the title instead of "pooltime"
 min_interval = "60s"
+idle_after = "5m"                      # hold pushes while you are at a pooltime view; "0s": never
 
 # Only for the "one APK for any server" option in step 2:
 [fleet.push.android]
@@ -141,13 +142,51 @@ Troubleshooting:
 | The server log says FCM answered 404 | `project_id` in the service account does not match the Firebase project; no tokens are dropped |
 | A burst of sessions waited but fewer pushes came | while FCM asks the server to back off (429/5xx) pushes are dropped, not queued |
 
-What a push contains: the title "pooltime", the body "A session needs your input" / "A session
-finished" / "A session still needs your input" (or the session name with `include_names`), and
-data `{session, event, url, group}`; `group` is the category (see [fleet.md, Push
-notifications](fleet.md#push-notifications)). With
-`include_names`, when the fleet's sessions span more than one Claude Code profile
-([fleet.md](fleet.md#profiles)), the body starts with the session's profile ("Work · fix-login
-needs your input"); generic wording never names it. Never transcript, question or file text.
+## While you are at a view: quiet
+
+The phone is where you hear from your sessions when you are away, so pushes wait while you use
+`pooltime view`. Each view tells the fleet server (`POST /fleet/v1/presence`, every 30 seconds and
+on changes) whether its terminal has focus and how long since your last key or mouse input,
+there or in a session you attached to, with a random id of that view process (so two views on
+one token are told apart); nothing else (no keystrokes, no window titles). A pointer only
+passing over the window is not input; clicks, drags and scrolls are. You count
+as active while some view saw input less than `idle_after` ago (default 5 minutes); leaving the
+window starts that cool-off at once, and a view that stops reporting (lid closed, view quit) ages
+out on it too.
+
+- While active, nothing is pushed and reminders wait. Once you have been away `idle_after`, the
+  server catches up: one push for each session that still needs input (never dropped, only
+  delayed; one past a device's limit goes on a later tick; one whose machine is offline waits
+  for it to come back, for up to an hour), each assistant item still open (even for a session
+  that finished), and each finish or "Moved to" you did
+  not see at a view (no input there since). A session you answered meanwhile gets nothing. Only
+  the first push of a catch-up sounds. A wait's reminders count from the catch-up.
+- `pooltime server push-test` is never held. Views older than this feature report nothing: pushes
+  go at once, as before (as they do right after a server restart, which forgets presence).
+- `idle_after = "0s"` turns this off.
+
+## One notification per session
+
+Every push for a session replaces the one before it (needs input, reminder and finished share one
+entry), and the shade groups them in one stack (one per profile when the title names sessions).
+When a session no longer needs input (answered anywhere) or is gone, the server sends the phone a
+silent message that removes its notification (an assistant item's "Needs you" goes when the item
+is closed or the session is gone); when you come to a view it removes the "finished" ones, which
+the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. The Android app from this change draws these notifications itself
+(it registers `draws` and `clears`): grouped with a summary, the profile under the title. On
+iOS the removal is a background push, which iOS may delay or drop when the phone is low on power
+or the app has not run lately: best effort. Older apps get the notifications as before and no
+removals.
+
+What a push contains: the title "pooltime" and the body "A session needs your input" / "A
+session finished" / "A session still needs your input"; with `include_names` the title is the
+session's name (at most 60 characters) and the body what happened ("Needs your input", "Still
+needs your input", "Finished", "Needs you"). On the phone it also carries data `{session, event,
+url, group}`. With `include_names`, when the fleet's sessions span more than one Claude Code
+profile ([fleet.md](fleet.md#profiles)), each notification shows the session's profile label (an
+iOS subtitle, the Android app's sub-text; older Android apps show "Work · fix-login needs your
+input") and the profile is the group; generic wording never names it, and the group is then
+`pooltime`. Never transcript, question or file text.
 
 What else talks to Firebase: only messaging. The Android app turns off Firebase Analytics, FCM
 auto-init (no token is created until the app is joined with notifications on) and the BigQuery

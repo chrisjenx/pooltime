@@ -11,6 +11,7 @@ pub mod input;
 pub mod links;
 pub mod model;
 pub mod pool;
+pub mod presence;
 pub mod relay;
 pub mod ui;
 
@@ -22,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
@@ -146,7 +147,12 @@ impl Screen {
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
         enhance_keys(true);
-        execute!(out, EnableBracketedPaste, EnableMouseCapture)?;
+        execute!(
+            out,
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            EnableFocusChange
+        )?;
         let term = Terminal::new(CrosstermBackend::new(out))?;
         Ok((Screen, term))
     }
@@ -155,7 +161,12 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         enhance_keys(false);
-        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            DisableFocusChange
+        );
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
     }
@@ -170,6 +181,7 @@ pub async fn run(
     profile: Profile,
 ) -> anyhow::Result<()> {
     let client = Client::new(&cfg)?;
+    let heartbeat = presence::spawn_heartbeat(client.clone());
     let (tx, rx) = channel::<Msg>();
     let pool_task = pool::enabled(fleet_dir).then(|| {
         let fleet = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)
@@ -228,6 +240,7 @@ pub async fn run(
     relay::drop_spares();
     let res = res?;
     follower.abort();
+    heartbeat.abort();
     if let Some(t) = pool_task {
         t.abort();
     }
@@ -328,6 +341,16 @@ fn local_cc_version(dir: Option<&Path>) -> Option<String> {
     crate::fleet::agent::runner::parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Whether event `ev` is the owner at the keyboard (presence): keys, pastes, clicks, drags and
+/// scrolls; a pointer only passing over the window is not.
+fn is_input(ev: &Event) -> bool {
+    match ev {
+        Event::Key(_) | Event::Paste(_) => true,
+        Event::Mouse(m) => m.kind != event::MouseEventKind::Moved,
+        _ => false,
+    }
+}
+
 fn ui_loop(
     mut app: App,
     client: Client,
@@ -358,7 +381,11 @@ fn ui_loop(
         while action == Action::None && event::poll(wait)? {
             wait = Duration::ZERO;
             let now = Instant::now();
-            action = match event::read()? {
+            let ev = event::read()?;
+            if is_input(&ev) {
+                presence::touch();
+            }
+            action = match ev {
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     moved = true;
                     app.handle_key(k, now)
@@ -374,6 +401,14 @@ fn ui_loop(
                     // Hovering only shades a row; anything else may scroll the list.
                     moved = m.kind != event::MouseEventKind::Moved;
                     app.handle_mouse(m.kind, hit.at(m.column, m.row), now)
+                }
+                Event::FocusGained => {
+                    presence::set_focus(Some(true));
+                    Action::None
+                }
+                Event::FocusLost => {
+                    presence::set_focus(Some(false));
+                    Action::None
                 }
                 _ => Action::None,
             };
@@ -1362,10 +1397,12 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         ui::render(f, app, Instant::now(), now_ms());
     })?;
     app.opening = None;
-    // The session sets its own keyboard modes. Mouse reporting goes off first: reports sent
-    // while the terminal is not raw would be echoed onto the screen.
+    // The session sets its own keyboard modes. Mouse and focus reporting go off first: reports
+    // sent while the terminal is not raw would be echoed onto the screen. Focus mode is the
+    // session's own while attached, so the view's focus is unknown until it is back.
     enhance_keys(false);
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
+    presence::set_focus(None);
     disable_raw_mode()?;
     // The list, then the opening screen, stays up until the session has drawn; the relay
     // shows it in one synchronized frame.
@@ -1416,7 +1453,12 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     enable_raw_mode()?;
     enhance_keys(true);
     // The session turned bracketed paste and mouse reporting off on its way out.
-    execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    execute!(
+        io::stdout(),
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        EnableFocusChange
+    )?;
     // A fresh terminal forces a full redraw; `Terminal::clear` would ask the terminal for the
     // cursor position, which times out when keys typed during the attach are still queued.
     *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
