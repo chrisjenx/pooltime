@@ -86,6 +86,10 @@ pub mod capability {
     /// Changes a session's model and effort ([`super::Command::SetModel`]), reports
     /// [`super::SessionInfo::model_info`] and takes a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
+    /// Runs an SSH server for shells another fleet machine or the admin view opens through the
+    /// fleet server ([`super::Command::OpenShell`], `pooltime ssh`); listed unless the owner set
+    /// `[ssh] enabled = false`. A machine asking for a shell must list it too.
+    pub const SSH: &str = "ssh";
 }
 
 /// A TCP port a session's processes listen on, reachable on the machine's loopback.
@@ -720,6 +724,10 @@ pub struct MachineReport {
     /// older agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peers_rev: Option<String>,
+    /// Its SSH host key (OpenSSH public key format) for shells through the fleet server (agents
+    /// with [`capability::SSH`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_host_key: Option<String>,
 }
 
 /// One live session a machine exports as a peer (its socket path never leaves the machine).
@@ -893,6 +901,9 @@ pub struct Snapshot {
     /// posts no local notification while it is. False (left out) from older servers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_active: bool,
+    /// SSH connections the server relays now (`pooltime ssh`). Empty from older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_sessions: Vec<SshSessionInfo>,
 }
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
@@ -925,6 +936,48 @@ pub mod server_capability {
     /// Changes a session's model and effort (`POST /fleet/v1/sessions/{id}/model`) and forwards
     /// a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
+    /// Relays SSH connections to machines (`/fleet/v1/ssh`, `pooltime ssh`).
+    pub const SSH: &str = "ssh";
+}
+
+/// `POST /fleet/v1/ssh`: a machine or the admin view asks for one SSH connection to `machine`.
+/// The answer is a [`TunnelGrant`]: connect `/fleet/v1/ssh/{id}/client` within `expires_in`
+/// seconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshRequest {
+    pub machine: String,
+}
+
+/// One machine a shell can be opened on, as `GET /fleet/v1/ssh/hosts` lists it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshHost {
+    pub name: String,
+    /// Its SSH host key, OpenSSH public key format (`ssh-ed25519 AAAA...`).
+    pub host_key: String,
+    pub online: bool,
+}
+
+/// The answer to `GET /fleet/v1/ssh/hosts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshHosts {
+    /// The asker's own machine name, when a machine asks (it is left out of `hosts`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub me: Option<String>,
+    pub hosts: Vec<SshHost>,
+}
+
+/// An SSH connection the fleet server relays now ([`Snapshot::ssh_sessions`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshSessionInfo {
+    /// The machine the shell runs on.
+    pub machine: String,
+    /// Who opened it: `machine <name>` or `view <name>`.
+    pub from: String,
+    /// When it opened (Unix ms).
+    pub since_ms: u64,
 }
 
 /// One file of a profile's config bundle as the server holds it (`GET /fleet/v1/sync/{profile}`).
@@ -1825,6 +1878,12 @@ pub enum Command {
     OpenAttach {
         id: String,
     },
+    /// Dial `/fleet/v1/ssh/{id}/agent` and run the agent's SSH server on it for one connection
+    /// from `from` (`machine <name>` or `view <name>`, as the server authenticated it).
+    OpenShell {
+        id: String,
+        from: String,
+    },
     /// Fetch the upload `upload_id` (`GET /fleet/v1/uploads/{id}/content`) into the session's
     /// folder, under `.pooltime-uploads/`, checking `size` and `sha256`; answer the path
     /// relative to that folder in the result's `path`.
@@ -1972,6 +2031,7 @@ impl Command {
             Command::Judge { .. } | Command::Compare { .. } => Some(capability::JUDGE),
             Command::OpenTunnel { .. } => Some(capability::TUNNEL),
             Command::OpenAttach { .. } => Some(capability::ATTACH),
+            Command::OpenShell { .. } => Some(capability::SSH),
             Command::FetchUpload { .. } => Some(capability::UPLOADS),
             Command::ActionFetch { .. } => Some(capability::ACTIONS_FETCH),
             Command::ActionReceive { .. } => Some(capability::ACTIONS_RECEIVE),
@@ -2546,6 +2606,7 @@ mod tests {
             moves: vec![],
             peers: Vec::new(),
             peers_rev: None,
+            ssh_host_key: Some("ssh-ed25519 AAAAC3NzaFake".into()),
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),

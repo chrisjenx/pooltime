@@ -52,6 +52,11 @@ pub const ATTACH_PER_MACHINE: usize = 32;
 pub const ATTACH_PING: Duration = Duration::from_secs(5);
 /// An attach half heard nothing from for this long is closed.
 pub const ATTACH_DEAD_AFTER: Duration = Duration::from_secs(15);
+/// Concurrent SSH connections (granted or open) one asker (a machine or the admin's view) may
+/// have.
+pub const SSH_PER_ASKER: usize = 16;
+/// Concurrent SSH connections (granted or open) to one machine.
+pub const SSH_PER_MACHINE: usize = 16;
 /// What the view hears when the agent never connects.
 pub const NO_ANSWER: &str = "the machine didn't answer";
 
@@ -71,6 +76,8 @@ pub enum Kind {
     Port { port: u16, any_port: bool },
     /// A terminal into one of the machine's sessions.
     Attach,
+    /// An SSH connection to the machine's agent (`pooltime ssh`).
+    Ssh,
 }
 
 impl Kind {
@@ -79,6 +86,7 @@ impl Kind {
         match self {
             Kind::Port { .. } => "the machine refused the tunnel",
             Kind::Attach => "the machine refused to open the session",
+            Kind::Ssh => "the machine refused the shell",
         }
     }
 
@@ -91,6 +99,7 @@ impl Kind {
         match self {
             Kind::Port { .. } => (PER_VIEW, PER_MACHINE),
             Kind::Attach => (ATTACH_PER_VIEW, ATTACH_PER_MACHINE),
+            Kind::Ssh => (SSH_PER_ASKER, SSH_PER_MACHINE),
         }
     }
 }
@@ -286,7 +295,7 @@ pub async fn await_agent(
     }
 }
 
-fn refused(r: Refused) -> ApiError {
+pub(super) fn refused(r: Refused) -> ApiError {
     match r {
         Refused::Unknown => ApiError::new(
             StatusCode::NOT_FOUND,
@@ -319,7 +328,9 @@ pub async fn create(
                 TunnelRefusal::UnknownMachine(_) => StatusCode::NOT_FOUND,
                 TunnelRefusal::Offline(_)
                 | TunnelRefusal::NoTunnels(_)
-                | TunnelRefusal::NoAttach(_) => StatusCode::CONFLICT,
+                | TunnelRefusal::NoAttach(_)
+                | TunnelRefusal::NoShell(_)
+                | TunnelRefusal::AskerNoShell(_) => StatusCode::CONFLICT,
                 TunnelRefusal::NoAnyPort(_) | TunnelRefusal::NotOwned(..) => StatusCode::FORBIDDEN,
             };
             ApiError::new(status, e.to_string())
@@ -429,7 +440,7 @@ pub async fn view(
     id: Path<String>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    view_for(state, headers, id, ws, false).await
+    view_for(state, headers, id, ws, Route::Tunnel).await
 }
 
 /// `GET /fleet/v1/attach/{id}/view` (view, websocket).
@@ -439,7 +450,25 @@ pub async fn attach_view(
     id: Path<String>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    view_for(state, headers, id, ws, true).await
+    view_for(state, headers, id, ws, Route::Attach).await
+}
+
+/// Which `/view` route a grant is connected on: a grant of one kind is only for its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Tunnel,
+    Attach,
+    Ssh,
+}
+
+impl Route {
+    fn of(kind: Kind) -> Route {
+        match kind {
+            Kind::Port { .. } => Route::Tunnel,
+            Kind::Attach => Route::Attach,
+            Kind::Ssh => Route::Ssh,
+        }
+    }
 }
 
 async fn view_for(
@@ -447,15 +476,26 @@ async fn view_for(
     headers: HeaderMap,
     Path(id): Path<String>,
     ws: WebSocketUpgrade,
-    attach: bool,
+    route: Route,
 ) -> Result<Response, ApiError> {
     let p = authorize(&state, &headers, Role::View)?;
+    upgrade_claimed(state, &p.name, id, ws, route)
+}
+
+/// Claim grant `id` for `asker` (as it was granted to) on `route`, and pair it once upgraded.
+pub fn upgrade_claimed(
+    state: Arc<FleetState>,
+    asker: &str,
+    id: String,
+    ws: WebSocketUpgrade,
+    route: Route,
+) -> Result<Response, ApiError> {
     let claimed = state
         .tunnels()
-        .claim_view(&id, &p.name, Instant::now())
+        .claim_view(&id, asker, Instant::now())
         .map_err(refused)?;
-    // A grant of one kind is not for the other's route; it is spent either way.
-    if matches!(claimed.kind, Kind::Attach) != attach {
+    // A grant of one kind is not for another's route; it is spent either way.
+    if Route::of(claimed.kind) != route {
         state.tunnels().remove(&id);
         return Err(refused(Refused::Unknown));
     }
@@ -492,6 +532,16 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
             ATTACH_PING,
             ATTACH_DEAD_AFTER,
         ),
+        Kind::Ssh => (
+            Command::OpenShell {
+                id: id.clone(),
+                from: view.clone(),
+            },
+            "ssh",
+            None,
+            PING,
+            DEAD_AFTER,
+        ),
     };
     let mut cleanup = Cleanup {
         state: state.clone(),
@@ -518,6 +568,7 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
         }
     };
     tracing::info!(%view, %machine, port, "{label} open");
+    let _shown = (kind == Kind::Ssh).then(|| super::ssh::Shown::new(&state, &id, &machine, &view));
     let stats = splice(socket, agent, ping, dead).await;
     let end = match stats.end {
         End::AClosed(_) => "view closed",

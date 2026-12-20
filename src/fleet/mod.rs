@@ -15,6 +15,7 @@ pub mod selfupdate;
 pub mod server;
 pub mod service;
 pub mod setup;
+pub mod ssh;
 pub mod sync;
 pub mod tls;
 pub mod transcript;

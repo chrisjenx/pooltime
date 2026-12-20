@@ -191,6 +191,10 @@ pub enum TunnelRefusal {
     NoAnyPort(String),
     /// No session on the machine lists the port.
     NotOwned(String, u16),
+    /// The machine's agent doesn't take shells (older, or `[shell] enabled = false`).
+    NoShell(String),
+    /// The machine asking for a shell doesn't list `ssh` itself.
+    AskerNoShell(String),
 }
 
 impl std::fmt::Display for TunnelRefusal {
@@ -207,6 +211,16 @@ impl std::fmt::Display for TunnelRefusal {
             TunnelRefusal::NotOwned(m, p) => {
                 write!(f, "no session on {m} listens on port {p}")
             }
+            TunnelRefusal::NoShell(m) => write!(
+                f,
+                "machine {m} does not take shells through the fleet server (its pooltime is \
+                 older, or [shell] enabled = false there)"
+            ),
+            TunnelRefusal::AskerNoShell(m) => write!(
+                f,
+                "this machine ({m}) does not list ssh (its agent is older or not running, or \
+                 [shell] enabled = false here)"
+            ),
         }
     }
 }
@@ -261,6 +275,8 @@ pub struct Registry {
     moves: HashMap<String, MoveOverlay>,
     /// Sessions seen lately in machines' `peers`.
     recent: Recent,
+    /// SSH connections relayed now, by pairing id.
+    ssh_sessions: std::collections::BTreeMap<String, crate::fleet::proto::SshSessionInfo>,
     /// The online peers-capable machines at the last peers sync, to notice one going offline.
     peers_online: Vec<String>,
 }
@@ -305,6 +321,7 @@ impl Registry {
                 server_capability::ATTACH,
                 server_capability::HOME_FOLDER,
                 server_capability::SESSION_MODEL,
+                server_capability::SSH,
             ]
             .map(String::from)
             .to_vec(),
@@ -313,6 +330,7 @@ impl Registry {
             moves: HashMap::new(),
             recent: Recent::default(),
             peers_online: Vec::new(),
+            ssh_sessions: std::collections::BTreeMap::new(),
         }
     }
 
@@ -538,6 +556,7 @@ impl Registry {
             assistant: None,
             offline_sessions: self.offline_sessions(now),
             owner_active: false,
+            ssh_sessions: self.ssh_sessions.values().cloned().collect(),
         }
     }
 
@@ -817,6 +836,69 @@ impl Registry {
         self.sessions(now)
             .into_iter()
             .find(|s| s.info.session_id == session_id)
+    }
+
+    /// An SSH connection `id` is open (shown in snapshots until [`Registry::ssh_closed`]).
+    pub fn ssh_opened(&mut self, id: &str, info: crate::fleet::proto::SshSessionInfo) {
+        self.ssh_sessions.insert(id.to_owned(), info);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn ssh_closed(&mut self, id: &str) {
+        if self.ssh_sessions.remove(id).is_some() {
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Whether a shell may be opened on `machine` (online, its agent lists `ssh` and reports a
+    /// host key), asked by machine `asker` (which must list `ssh` too) or by the admin's view
+    /// (`None`).
+    pub fn ssh_allowed(
+        &self,
+        machine: &str,
+        asker: Option<&str>,
+        now: Instant,
+    ) -> Result<(), TunnelRefusal> {
+        let e = self
+            .machines
+            .get(machine)
+            .ok_or_else(|| TunnelRefusal::UnknownMachine(machine.into()))?;
+        if !self.online(e, now) {
+            return Err(TunnelRefusal::Offline(machine.into()));
+        }
+        let takes = |e: &Entry| {
+            e.report.capabilities.iter().any(|c| c == capability::SSH)
+                && e.report.ssh_host_key.is_some()
+        };
+        if !takes(e) {
+            return Err(TunnelRefusal::NoShell(machine.into()));
+        }
+        if let Some(a) = asker {
+            if !self.machines.get(a).is_some_and(takes) {
+                return Err(TunnelRefusal::AskerNoShell(a.into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every machine that takes shells, with its host key, but `except` (the asker).
+    pub fn ssh_hosts(
+        &self,
+        except: Option<&str>,
+        now: Instant,
+    ) -> Vec<crate::fleet::proto::SshHost> {
+        self.machines
+            .iter()
+            .filter(|(name, _)| except != Some(name.as_str()))
+            .filter(|(_, e)| e.report.capabilities.iter().any(|c| c == capability::SSH))
+            .filter_map(|(name, e)| {
+                Some(crate::fleet::proto::SshHost {
+                    name: name.clone(),
+                    host_key: e.report.ssh_host_key.clone()?,
+                    online: self.online(e, now),
+                })
+            })
+            .collect()
     }
 
     /// Whether a view may open an attach stream to `machine`: it is online and its agent opens
@@ -1526,7 +1608,8 @@ mod tests {
                 "weights",
                 "attach",
                 "home_folder",
-                "session_model"
+                "session_model",
+                "ssh"
             ]
         );
         let v = serde_json::to_value(&snap).unwrap();
@@ -1538,7 +1621,8 @@ mod tests {
                 "weights",
                 "attach",
                 "home_folder",
-                "session_model"
+                "session_model",
+                "ssh"
             ])
         );
         // An older server's snapshot has none: views offer no profile choice through it.

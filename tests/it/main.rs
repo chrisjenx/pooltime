@@ -30,6 +30,7 @@ mod fleet_peer;
 mod fleet_push;
 mod fleet_rig;
 mod fleet_server;
+mod fleet_ssh;
 mod fleet_sync;
 mod fleet_uploads;
 mod fleet_view;

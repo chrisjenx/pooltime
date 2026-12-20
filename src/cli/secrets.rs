@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(c[0].mark, Mark::Ok, "{text}");
         assert!(text.contains(".claude-a/settings.json: present"), "{text}");
         assert!(
-            text.contains(".claude-b/settings.json: partly (5 of 6"),
+            text.contains(".claude-b/settings.json: partly (9 of 10"),
             "{text}"
         );
         assert_eq!(c[1].mark, Mark::Warn, "{text}");

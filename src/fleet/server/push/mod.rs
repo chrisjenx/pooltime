@@ -1762,6 +1762,7 @@ mod tests {
         Snapshot {
             offline_sessions: Vec::new(),
             owner_active: false,
+            ssh_sessions: Vec::new(),
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,
@@ -2186,6 +2187,7 @@ mod tests {
         Snapshot {
             offline_sessions: Vec::new(),
             owner_active: false,
+            ssh_sessions: Vec::new(),
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,

@@ -797,6 +797,7 @@ fn profiled_fleet() -> Snapshot {
     Snapshot {
         offline_sessions: Vec::new(),
         owner_active: false,
+        ssh_sessions: Vec::new(),
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
         assistant: None,
@@ -5166,4 +5167,27 @@ fn a_passing_pointer_is_not_input() {
         KeyModifiers::NONE
     ))));
     assert!(!super::is_input(&Event::FocusGained));
+}
+
+#[test]
+fn the_machines_screen_shows_open_shells() {
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.ssh_sessions = vec![crate::fleet::proto::SshSessionInfo {
+        machine: "mini-1".into(),
+        from: "machine laptop".into(),
+        since_ms: NOW - 5 * 60_000,
+    }];
+    a.set_snapshot(snap);
+    a.mode = super::model::ViewMode::Machines;
+    let s = screen(&a, 120, 30);
+    let lines: Vec<&str> = s.lines().collect();
+    let mini = lines.iter().position(|l| l.contains("mini-1")).unwrap();
+    let shell = lines
+        .iter()
+        .position(|l| l.contains("ssh from machine laptop · 5m"))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(shell > mini, "{s}");
+    // Only under the machine the shell is on.
+    assert_eq!(s.matches("ssh from").count(), 1, "{s}");
 }

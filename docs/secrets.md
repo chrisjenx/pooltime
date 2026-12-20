@@ -199,6 +199,17 @@ against them:
   `allow` rule or what you say, overrides a `hard_deny`, so without it the classifier could
   block `pooltime secrets run` itself.
 
+**SSH rules.** The same lists also get four rules for shells on other fleet machines
+([SSH to any fleet machine](fleet.md#ssh-to-any-fleet-machine)), so a command run there over
+`ssh` is judged like one run here. The `hard_deny` one treats reading, printing or copying
+secrets on or from another machine (over `ssh`, `scp`, `sftp` or `rsync`), or copying this
+machine's to one, as exfiltration: anything under `~/.pooltime` (`agent.toml` and `view.toml`
+included), `~/.ssh`, keychains, `.env` files, cloud and tool credentials, and Claude Code
+profiles' credentials. A deny rule can't reach a remote file, so this rule is what covers
+`ssh mini-1 cat ~/.pooltime/secrets/creds`. `pooltime ssh setup` adds all the guard rules too.
+Secrets reach other machines only through `pooltime secrets` and the Deploy collection, never
+over SSH.
+
 How they are added:
 
 - **Next to yours.** Your own entries, their order and every other key stay. Each `autoMode` list
@@ -207,7 +218,8 @@ How they are added:
   keeps your version.
 - **Once.** A rule already there is not added again. An auto mode rule you reworded still counts
   as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the `hard_deny`
-  one), so a re-run doesn't add a second copy. Earlier texts of pooltime's own `hard_deny` are
+  one; each SSH rule has its own phrase, such as `over ssh, scp, sftp or rsync`), so a re-run
+  doesn't add a second copy. Earlier texts of pooltime's own `hard_deny` are
   replaced in place by the current one.
 - **Safely.** The file is written atomically, 2-space indented as Claude Code writes it. The
   first time pooltime changes it, the file as it was is kept as `settings.json.pooltime-bak`

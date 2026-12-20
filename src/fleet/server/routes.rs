@@ -184,6 +184,10 @@ pub fn router(state: Shared) -> Router {
             "/fleet/v1/attach/{id}/agent",
             get(super::tunnel::attach_agent),
         )
+        .route("/fleet/v1/ssh", post(super::ssh::create))
+        .route("/fleet/v1/ssh/hosts", get(super::ssh::hosts))
+        .route("/fleet/v1/ssh/{id}/client", get(super::ssh::client))
+        .route("/fleet/v1/ssh/{id}/agent", get(super::ssh::agent))
         .route("/fleet/v1/weights", get(weights_get).post(weights_set))
         .route("/fleet/v1/push", get(push_get))
         .route("/fleet/v1/push/register", post(push_register))

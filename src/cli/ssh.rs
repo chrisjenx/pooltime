@@ -1,0 +1,218 @@
+//! `pooltime ssh`: a shell on another fleet machine through the fleet server (see
+//! `docs/fleet.md`, "SSH to any fleet machine"). `--proxy` is OpenSSH's `ProxyCommand`;
+//! `config` writes `~/.pooltime/ssh/config`; `setup` also includes it from `~/.ssh/config`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Subcommand};
+
+use crate::config::Paths;
+use crate::fleet::ssh::client::{self, Creds};
+use crate::fleet::ssh::config::{self, Files, Included, RenderOpts, Rendered};
+
+/// `pooltime ssh`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct SshArgs {
+    #[command(subcommand)]
+    pub cmd: Option<SshCmd>,
+    /// The fleet machine to open a shell on.
+    #[arg(value_name = "MACHINE")]
+    pub machine: Option<String>,
+    /// Be OpenSSH's ProxyCommand for MACHINE: move the connection's bytes over stdin and
+    /// stdout, nothing else.
+    #[arg(long, value_name = "MACHINE", conflicts_with = "machine")]
+    pub proxy: Option<String>,
+    /// A command to run there instead of a shell, after `--`.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SshCmd {
+    /// Write ~/.pooltime/ssh/config and known_hosts from the fleet server's list of machines
+    /// (one Host per machine, its host key pinned).
+    Config,
+    /// `config`, plus an `Include` line for it at the top of ~/.ssh/config (once), so plain
+    /// ssh, scp and rsync reach fleet machines; and the classifier rules for remote commands
+    /// in the profiles this machine's agent serves.
+    Setup {
+        /// Leave the Claude Code profiles alone (no classifier rules).
+        #[arg(long)]
+        no_guard: bool,
+    },
+}
+
+/// The user's home (`HOME`).
+fn home() -> Result<PathBuf> {
+    crate::config::home_dir().context("HOME is not set")
+}
+
+/// Fetch the machines and write the files; what was written.
+pub async fn refresh(paths: &Paths) -> Result<(Files, Rendered)> {
+    let creds = Creds::load(&paths.fleet_dir())?;
+    let hosts = creds.hosts().await?;
+    let files = Files::in_home(&paths.home);
+    let home = home()?;
+    let taken = config::user_host_names(&home.join(".ssh"), &home, &files.config);
+    let exe = std::env::current_exe().context("finding this pooltime binary")?;
+    let pooltime_home = std::env::var_os("POOLTIME_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let me = hosts.me.clone().or(creds.machine.clone());
+    let rendered = config::render(
+        &hosts.hosts,
+        &RenderOpts {
+            exe: &exe,
+            pooltime_home: pooltime_home.as_deref(),
+            known_hosts: &files.known_hosts,
+            me: me.as_deref(),
+            taken: &taken,
+        },
+    );
+    config::write(&files, &rendered)?;
+    Ok((files, rendered))
+}
+
+/// One line per machine: the names it answers to.
+fn describe(r: &Rendered, out: &mut String) {
+    if r.machines.is_empty() {
+        out.push_str("no other fleet machine takes shells yet (each needs a pooltime with ssh)\n");
+    }
+    for (m, names) in &r.machines {
+        out.push_str(&format!("  {m}: ssh {}\n", names.join(" or ssh ")));
+    }
+    for m in &r.clashing {
+        out.push_str(&format!(
+            "  note: your ~/.ssh/config has its own Host {m}; that entry is left alone, and this \
+             one is {}\n",
+            config::alias(m)
+        ));
+    }
+}
+
+pub async fn run(paths: &Paths, args: SshArgs) -> Result<i32> {
+    if let Some(machine) = args.proxy {
+        // OpenSSH shows our stderr; stdout carries only the connection.
+        let creds = match Creds::load(&paths.fleet_dir()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("pooltime ssh: {e:#}");
+                return Ok(255);
+            }
+        };
+        let code = match client::proxy(&creds, &machine).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("pooltime ssh: {machine}: {e:#}");
+                255
+            }
+        };
+        // A read of stdin may still be waiting in a blocking thread, which would hold the
+        // runtime's shutdown until ssh closes our stdin: end here instead.
+        std::process::exit(code);
+    }
+    match args.cmd {
+        Some(SshCmd::Config) => {
+            let (files, r) = refresh(paths).await?;
+            let mut out = format!("wrote {}\n", files.config.display());
+            describe(&r, &mut out);
+            print!("{out}");
+            Ok(0)
+        }
+        Some(SshCmd::Setup { no_guard }) => setup(paths, no_guard).await,
+        None => {
+            let Some(machine) = args.machine else {
+                bail!("name a machine: pooltime ssh <machine> [-- command]");
+            };
+            open(paths, &machine, &args.command).await
+        }
+    }
+}
+
+/// `pooltime ssh setup`: the machine list, the `Include` and the classifier rules.
+pub async fn setup(paths: &Paths, no_guard: bool) -> Result<i32> {
+    let (files, r) = refresh(paths).await?;
+    let home = home()?;
+    let mut out = format!("✓ wrote {}\n", files.config.display());
+    describe(&r, &mut out);
+    let ssh_dir = home.join(".ssh");
+    match config::add_include(&ssh_dir, &home, &files.config)? {
+        Included::Already => out.push_str("✓ ~/.ssh/config includes it already\n"),
+        Included::Added { backup } => {
+            out.push_str("✓ ~/.ssh/config includes it now (at the top; nothing else changed)");
+            if let Some(b) = backup {
+                out.push_str(&format!(", the file as it was is kept in {}", b.display()));
+            }
+            out.push('\n');
+        }
+    }
+    let mut code = 0;
+    if !no_guard {
+        let fleet = paths.fleet_dir();
+        let agent = crate::fleet::agent::config::AgentConfig::path(&fleet);
+        if agent.exists() {
+            let cfg = crate::fleet::agent::config::AgentConfig::load(&fleet)?;
+            for dir in crate::cli::secrets::served_dirs(&cfg) {
+                let line = crate::cli::secrets::guard_install(&dir);
+                if line.starts_with('✗') {
+                    code = 1;
+                }
+                out.push_str(&line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(
+                "  no fleet agent here: add the classifier rules to a profile with pooltime \
+                 secrets guard --profile DIR\n",
+            );
+        }
+    }
+    print!("{out}");
+    Ok(code)
+}
+
+/// `pooltime ssh <machine> [-- command]`: OpenSSH with the generated config.
+async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
+    let files = match refresh(paths).await {
+        Ok((files, r)) => {
+            if !r.machines.iter().any(|(m, _)| m == machine) {
+                let known: Vec<&str> = r.machines.iter().map(|(m, _)| m.as_str()).collect();
+                bail!(
+                    "no machine {machine} that takes shells through the fleet server (there {})",
+                    if known.is_empty() {
+                        "are none".to_owned()
+                    } else {
+                        format!("are: {}", known.join(", "))
+                    }
+                );
+            }
+            files
+        }
+        // The server is out of reach now: what was written last still names the machines.
+        Err(e) => {
+            let files = Files::in_home(&paths.home);
+            if !files.config.exists() {
+                return Err(e);
+            }
+            eprintln!("pooltime ssh: using the last machine list ({e:#})");
+            files
+        }
+    };
+    Ok(exec_ssh(&files.config, &config::alias(machine), command))
+}
+
+/// Run `ssh -F <config> <host> [command]` in place of this process; its exit code when it
+/// can't be run.
+fn exec_ssh(config: &Path, host: &str, command: &[String]) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.arg("-F").arg(config).arg(host);
+    if !command.is_empty() {
+        cmd.arg("--").args(command);
+    }
+    let e = cmd.exec();
+    eprintln!("pooltime ssh: running ssh: {e} (is OpenSSH installed?)");
+    255
+}

@@ -12,6 +12,7 @@ pub mod push;
 pub mod registry;
 pub mod remote_update;
 pub mod routes;
+pub mod ssh;
 pub mod sync;
 pub mod transcripts;
 pub mod tunnel;

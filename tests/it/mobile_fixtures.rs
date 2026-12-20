@@ -425,6 +425,8 @@ fn snapshot() -> Snapshot {
         offline_sessions: vec![offline],
         // Left out while false, as servers send it.
         owner_active: false,
+        // Left out while empty.
+        ssh_sessions: vec![],
     }
 }
 

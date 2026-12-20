@@ -24,6 +24,11 @@ pub fn build(
     resources: Resources,
 ) -> MachineReport {
     let capacity = cfg.capacity_for(load_cores(), resources.mem_total_bytes);
+    let ssh_host_key = crate::fleet::ssh::hostkey::public_for(cfg);
+    let mut capabilities = capabilities(cfg, cc_version.as_deref());
+    if ssh_host_key.is_none() {
+        capabilities.retain(|c| c != capability::SSH);
+    }
     MachineReport {
         protocol: PROTOCOL_VERSION,
         machine: cfg.machine.clone(),
@@ -32,7 +37,7 @@ pub fn build(
         cc_version: cc_version.clone(),
         ssh: cfg.ssh.clone(),
         claude_cmd: Some(cfg.attach_cmd()),
-        capabilities: capabilities(cfg, cc_version.as_deref()),
+        capabilities,
         repos: cfg
             .all_repos()
             .iter()
@@ -57,6 +62,7 @@ pub fn build(
         moves: Vec::new(),
         peers: Vec::new(),
         peers_rev: None,
+        ssh_host_key,
     }
 }
 
@@ -115,6 +121,9 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
     caps.push(capability::ACTIONS_SEND.into());
     if cfg.actions.show_apps {
         caps.push(capability::ACTIONS_SHOW_APP.into());
+    }
+    if cfg.shell.enabled {
+        caps.push(capability::SSH.into());
     }
     let move_gate = crate::fleet::claude::rewind::Gate {
         enabled: true,
@@ -211,6 +220,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         moves,
         peers,
         peers_rev,
+        ssh_host_key,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -232,6 +242,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *moves == b.moves
         && *peers == b.peers
         && *peers_rev == b.peers_rev
+        && *ssh_host_key == b.ssh_host_key
         && same_worktrees_and_cleanups(resources, &b.resources)
 }
 

@@ -37,7 +37,7 @@ subtle = "2"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["macros", "serde-well-known"] }
-tokio = { version = "1.54.1", features = ["sync", "rt", "rt-multi-thread", "macros", "time", "net", "signal", "process", "io-util"] }
+tokio = { version = "1.54.1", features = ["sync", "rt", "rt-multi-thread", "macros", "time", "net", "signal", "process", "io-util", "io-std"] }
 toml = "1.2.1"
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tracing = "0.1.44"
@@ -69,6 +69,9 @@ pooltime-plugin = { path = "crates/pooltime-plugin" }
 pooltime-plugin-slack = { path = "crates/pooltime-plugin-slack" }
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 toml_edit = "0.25.22"
+# The SSH server embedded in fleet agents (`pooltime ssh`, reached only through the fleet
+# server's relay) and the in-process client used by its tests.
+russh = { version = "0.66.2", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr"] }
 
 # Writing Claude Code's Keychain item (`agent mcp adopt`): the Security framework, never argv.
 [target.'cfg(target_os = "macos")'.dependencies]

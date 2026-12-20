@@ -27,6 +27,12 @@ printf 'pooltime %s\n' "$*" >> "$FAKE_LOG"
 F="$HOME/.fake"
 cfg="$HOME/.pooltime/fleet/agent.toml"
 case "$1" in --version) echo "pooltime 9.9.9"; exit 0 ;; esac
+if [ "$1" = ssh ]; then
+    [ -f "$F/ssh" ] || exit 2
+    [ "${3:-}" = --help ] && exit 0
+    [ -f "$F/ssh-fails" ] && exit 1
+    exit 0
+fi
 [ "$1" = agent ] || exit 0
 sub=$2
 shift 2
@@ -1223,6 +1229,31 @@ fn role_capacity_trust_inference_and_doctor_when_the_agent_has_them() {
     assert!(!out.contains("inference not configured"), "{out}");
     assert!(!out.contains("trust ~/git/app once"), "{out}");
     assert!(sb.has_flag("role"));
+}
+
+#[test]
+fn ssh_is_set_up_when_this_pooltime_has_it() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    // An older pooltime: nothing said, nothing run.
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(!sb.log().contains("pooltime ssh setup\n"), "{}", sb.log());
+    assert!(!out.contains("other fleet machines"), "{out}");
+    sb.flag("ssh");
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(sb.log().contains("pooltime ssh setup\n"), "{}", sb.log());
+    assert!(
+        out.contains("ssh to the other fleet machines through the fleet server"),
+        "{out}"
+    );
+    sb.flag("ssh-fails");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(out.contains("pooltime ssh setup"), "{out}");
+    assert!(out.contains("failed (above)"), "{out}");
 }
 
 #[test]

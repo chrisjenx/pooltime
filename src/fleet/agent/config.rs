@@ -94,6 +94,10 @@ pub struct AgentConfig {
     /// Opening this machine's sessions in a view through the server (no ssh).
     #[serde(default, skip_serializing_if = "AttachConfig::is_default")]
     pub attach: AttachConfig,
+    /// `[shell]`: shells other fleet machines and the admin view open here through the server
+    /// (`pooltime ssh`).
+    #[serde(default, skip_serializing_if = "ShellConfig::is_default")]
+    pub shell: ShellConfig,
     /// `[colors]`: folder (`~` allowed) → the colour a new session in it, or anywhere under it,
     /// gets (`/color`'s names); the deepest folder wins. See [`super::colors`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -391,6 +395,39 @@ impl AttachConfig {
     }
 }
 
+/// `[shell]`: the SSH server inside the agent, reached only through the fleet server
+/// (`pooltime ssh`, `docs/fleet.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellConfig {
+    /// Lists the `ssh` capability: this machine takes shells and may open them elsewhere.
+    pub enabled: bool,
+    /// SSH connections open here at once.
+    pub max_sessions: u32,
+    /// Minutes without any channel data either way before a connection is closed; 0: never.
+    pub idle_minutes: u64,
+    /// The shell to run instead of the user's login shell (its absolute path).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_shell: Option<String>,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        ShellConfig {
+            enabled: true,
+            max_sessions: 8,
+            idle_minutes: 60,
+            login_shell: None,
+        }
+    }
+}
+
+impl ShellConfig {
+    fn is_default(&self) -> bool {
+        *self == ShellConfig::default()
+    }
+}
+
 /// `[uploads]`: files a view uploads into a session's folder (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -498,6 +535,7 @@ impl AgentConfig {
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),
             attach: AttachConfig::default(),
+            shell: ShellConfig::default(),
             colors: BTreeMap::new(),
             mcp_broker: Default::default(),
             credentials: Default::default(),

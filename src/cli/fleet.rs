@@ -244,6 +244,11 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
                 Outcome::Done => {
                     if !plan.dry_run {
                         println!("\n{} is onboarded.", plan.name);
+                        // ssh to it (and the rest of the fleet) from here, as the setup did there.
+                        println!("\nssh from here:");
+                        if let Err(e) = super::ssh::setup(paths, false).await {
+                            println!("  ! {e:#}: pooltime ssh setup sets it up later");
+                        }
                     }
                     0
                 }
