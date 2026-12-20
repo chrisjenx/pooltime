@@ -1369,6 +1369,7 @@ service_account = "~/.pooltime/firebase-service-account.json"   # path only, mod
 events = ["needs_input", "finished"]
 include_names = false
 min_interval = "60s"
+idle_after = "5m"
 
 # Optional: the Firebase app's public client identifiers, so a prebuilt app can start Firebase
 # without its own google-services.json.
@@ -1386,6 +1387,7 @@ sender_id = "123456789012"
 | `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
 | `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name instead of "A session" (at most 60 characters), after the session's profile label ("Work · …") when the fleet's sessions span more than one profile. Never transcript or question text |
 | `min_interval` | `60s` | at most one push per device, session and event this often |
+| `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
 
 The daemon's fleet server (`pooltime serve` with `[fleet]`), `pooltime server run` and

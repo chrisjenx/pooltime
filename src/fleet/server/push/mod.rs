@@ -4,6 +4,7 @@
 //! only: never device tokens, access tokens or the service account.
 
 pub mod fcm;
+pub mod presence;
 pub mod remind;
 pub mod watch;
 
@@ -1060,6 +1061,7 @@ mod tests {
         use crate::fleet::proto::{FleetSession, SessionInfo};
         Snapshot {
             offline_sessions: Vec::new(),
+            owner_active: false,
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,
@@ -1446,6 +1448,7 @@ mod tests {
         use crate::fleet::proto::FleetSession;
         Snapshot {
             offline_sessions: Vec::new(),
+            owner_active: false,
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,

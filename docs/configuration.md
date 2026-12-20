@@ -118,6 +118,7 @@ Push notifications to the phone app through your own Firebase project. See
 | `events` | `["needs_input", "finished"]` | which transitions to announce |
 | `include_names` | `false` | put the session name in the notification instead of generic wording |
 | `min_interval` | `60s` | at most one push per device, session and event this often |
+| `idle_after` | `5m` | hold pushes while you used a pooltime view less than this long ago; `"0s"` never holds ([push.md](push.md)) |
 | `android` | (none) | table with the Firebase Android app's `app_id`, `api_key`, `project_id`, `sender_id`, served to views |
 
 ## `[plugins]`

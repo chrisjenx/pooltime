@@ -189,6 +189,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push/register", post(push_register))
         .route("/fleet/v1/push/unregister", post(push_unregister))
         .route("/fleet/v1/push/prefs", post(push_prefs))
+        .route("/fleet/v1/presence", post(presence))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .merge(assistant::routes())
@@ -1506,6 +1507,21 @@ async fn push_unregister(
         .auth
         .push_unregister(&p, &req.token)
         .map_err(internal)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `POST /fleet/v1/presence`: a view says whether its terminal has focus and how long since its
+/// last input, every 30 s and on changes, so pushes wait while the owner is at it. Kept in memory
+/// by view; nothing is logged per report.
+async fn presence(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let p = authorize(&state, &headers, Role::View)?;
+    let report: super::push::presence::Report =
+        json_body(&body, r#"{"focused": true, "idle_ms": 0}"#)?;
+    state.presence_report(&p.name, report);
     Ok(Json(json!({ "ok": true })))
 }
 
