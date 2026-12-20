@@ -70,21 +70,44 @@ pub fn private_state(dir: &Path) -> Result<()> {
     super::store::private_folder(dir)
 }
 
-/// How long a `pooltime secrets` command waits for another one to finish with `bw`.
-pub const LOCK_WAIT: Duration = Duration::from_secs(60);
+/// How long a `pooltime secrets` command waits for another one to finish with `bw`: longer than
+/// any one `bw` step may take ([`STEP_TIMEOUT`]), so a slow but working sync isn't taken for a
+/// stuck one.
+pub const LOCK_WAIT: Duration = Duration::from_secs(300);
 
 /// Holds the lock on `bw`'s state (`bw.lock` beside the state folder) until dropped.
 pub struct StateLock(#[allow(dead_code)] File);
 
+/// The error when another `pooltime secrets` command kept the lock past the wait. Callers that
+/// shouldn't wait long (the doctor) look for it with `downcast_ref`.
+#[derive(Debug)]
+pub struct Busy(pub Duration);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another pooltime secrets command is using Bitwarden on this machine (waited {}s for \
+             it to finish unlocking, syncing and reading the vault): try again when it has \
+             finished",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for Busy {}
+
 /// Takes the lock on `bw`'s state folder `dir`, waiting up to [`LOCK_WAIT`] for another
 /// `pooltime secrets` command (here or in another process) to finish with it. Held for setup's
 /// reset and for the whole unlock, read and lock of every read, so two of them never change
-/// `bw`'s state at once.
+/// `bw`'s state at once. Not re-entrant: a second take in the same process, while the first is
+/// held, waits for itself and fails with [`Busy`], so never nest it.
 pub fn lock_state(dir: &Path) -> Result<StateLock> {
     lock_state_within(dir, LOCK_WAIT)
 }
 
-fn lock_state_within(dir: &Path, wait: Duration) -> Result<StateLock> {
+/// [`lock_state`], waiting at most `wait` (`Duration::ZERO`: one try).
+pub fn lock_state_within(dir: &Path, wait: Duration) -> Result<StateLock> {
     let folder = dir.parent().unwrap_or(Path::new("."));
     super::store::private_folder(folder)?;
     let path = folder.join("bw.lock");
@@ -104,11 +127,7 @@ fn lock_state_within(dir: &Path, wait: Duration) -> Result<StateLock> {
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50))
             }
-            Err(TryLockError::WouldBlock) => bail!(
-                "another pooltime secrets command is using Bitwarden on this machine (waited {}s \
-                 for it): try again when it has finished",
-                wait.as_secs()
-            ),
+            Err(TryLockError::WouldBlock) => return Err(Busy(wait).into()),
             Err(TryLockError::Error(e)) => {
                 return Err(e).with_context(|| format!("lock {}", path.display()))
             }
@@ -199,6 +218,8 @@ pub struct BwSource {
     bw: PathBuf,
     dir: PathBuf,
     creds: Creds,
+    /// How long a read waits for the state lock ([`LOCK_WAIT`] unless set).
+    lock_wait: Duration,
 }
 
 /// One `bw` run's output.
@@ -262,7 +283,18 @@ impl BwSource {
 
     /// `bw` at `bw`, with its state in `dir`.
     pub fn with_program(bw: PathBuf, dir: PathBuf, creds: Creds) -> Self {
-        BwSource { bw, dir, creds }
+        BwSource {
+            bw,
+            dir,
+            creds,
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    /// Waits at most `wait` for the state lock, then fails with [`Busy`].
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &Secret)]) -> Result<Out> {
@@ -299,13 +331,15 @@ impl BwSource {
     /// [`lock_state`]. A vault found unlocked is locked first.
     fn unlocked<T>(&self, f: impl FnOnce(&Secret) -> Result<T>) -> Result<T> {
         // Held until this returns, after the lock below.
-        let _lock = lock_state(&self.dir)?;
+        let _lock = lock_state_within(&self.dir, self.lock_wait)?;
         private_state(&self.dir)?;
         let status = self.step(&["status"], &[], "is bw working?")?;
         let status: Status =
             parse_json(&status).context("bw status printed something unexpected")?;
         if status.status == "unlocked" {
-            // Left so by a pooltime that was killed before its lock ran.
+            // A safety net that rarely applies: real `bw` reports `unlocked` only with BW_SESSION
+            // set, and pooltime removes it, so a pooltime killed before its lock ran usually
+            // leaves a vault `bw status` calls locked.
             self.step(
                 &["lock"],
                 &[],
@@ -755,9 +789,18 @@ esac
                 .unwrap()
         );
         assert!(
-            e.contains("another pooltime secrets command is using Bitwarden"),
+            e.contains("another pooltime secrets command is using Bitwarden")
+                && e.contains("unlocking, syncing and reading"),
             "{e}"
         );
+        let busy = lock_state_within(&s.state(), Duration::ZERO).err().unwrap();
+        assert!(busy.downcast_ref::<Busy>().is_some(), "{busy:#}");
+        // A source with a short wait gives up as quickly, with the same typed error.
+        let quick = s.source().with_lock_wait(Duration::from_millis(100));
+        let t = Instant::now();
+        let e = quick.collections().unwrap_err();
+        assert!(e.downcast_ref::<Busy>().is_some(), "{e:#}");
+        assert!(t.elapsed() < Duration::from_secs(2));
         // A read holds it from before bw's first step to after its last.
         drop(_held);
         let src = s.source();

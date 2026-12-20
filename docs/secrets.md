@@ -69,8 +69,14 @@ The fleet account sees these collections:
   doctor check from unlock to lock) holds a lock, `~/.pooltime/secrets/bw.lock`. A second
   `pooltime secrets` command on the machine, such as two deploys at once, waits for the first to
   finish with Bitwarden (the command itself runs after the lock is let go), and gives up after
-  60 seconds with `another pooltime secrets command is using Bitwarden on this machine`. A vault
-  found unlocked (a run killed before it could lock) is locked again first.
+  300 seconds (longer than any one `bw` step may take) with `another pooltime secrets command is
+  using Bitwarden on this machine`, saying what it waited for. The doctor waits only about 2
+  seconds, then shows `i deploy keys: Bitwarden in use by another pooltime secrets command;
+  skipped`, for information; its exit code is unchanged. The lock is not re-entrant: pooltime
+  never takes it twice in one process. A vault found unlocked is locked again first. That is a
+  safety net that rarely applies with the real `bw`: `bw status` reports `unlocked` only when
+  `BW_SESSION` is set, and pooltime removes it, so even after a run killed before it could lock,
+  `bw` reports the vault locked.
 - **Why a file, not the Keychain.** Fleet sessions on a mini run under the agent's launchd daemon,
   and there the login Keychain is locked ("User interaction is not allowed"), even while someone
   is logged in at the console. A file works with nobody there, the same way `gh` keeps its token
@@ -122,20 +128,26 @@ read access to each. Within one collection, use `--only` so a command gets just 
 `pooltime agent doctor` has a few `deploy keys:` lines: whether `bw` is installed and its version,
 whether the login is saved, whether it unlocks, and which collections it sees. It never
 shows a value or the account. A machine that was never set up shows `i deploy keys: not set up`,
-for information, not as a failure. On a machine with the login saved, it also says for each
+for information, not as a failure, and so is a problem with `bw`'s folder there. On a machine with the login saved, it also says for each
 profile the agent serves whether the [guard rules](#guard-rules) are `present`, `missing` or
-`partly` there, and warns about an allow rule that lets `pooltime secrets run` or `bw` skip auto
-mode's check. `pooltime agent doctor --fix` then offers to add the rules, asking for each profile.
+`partly` there, and warns about an allow rule that lets `pooltime secrets run` skip auto mode's
+check. `pooltime agent doctor --fix` then offers to add the rules, asking for each profile.
 
 ## Guard rules
 
 Every Claude session on a machine with the login could otherwise read
 `~/.pooltime/secrets/creds`, and with it every key the fleet account sees. The guard rules tell
-Claude Code to keep sessions away from that file and from `bw`, and to run
-`pooltime secrets run` only for a deploy you asked for. They go into each profile's
+Claude Code to keep sessions away from that folder, and to run `pooltime secrets run` only for a
+deploy you asked for. They go into each profile's
 `settings.json`, the user-scope settings: auto mode reads its rules only from there, not from a
 project's or local settings. Deploys started from the phone run unattended, so the rules decide
 instead of a permission prompt.
+
+**Why the folder, not `bw`.** Without the login file a session can't unlock the fleet vault, so
+blocking the file is what matters. The rules don't stop `bw` itself, which your own sessions use
+(on the laptop, to manage `Deploy`). And since they only mention `~/.pooltime/secrets`, they do
+nothing on a machine that has no such folder, so they are harmless on every machine config sync
+carries them to.
 
 ```sh
 pooltime secrets guard                       # every profile the fleet agent serves here
@@ -157,7 +169,6 @@ is absolute:
 |---|---|
 | `Read(~/.pooltime/secrets/**)` | reading the login and `bw`'s state, with the Read tool and with the file commands Claude Code recognizes in Bash (`cat`, `head`, `tail`, `sed`, redirections) |
 | `Edit(~/.pooltime/secrets/**)` | changing anything there |
-| `Bash(bw:*)` | running `bw`, also inside a compound command, a subshell or `$(…)` |
 
 **Auto mode rules** (`autoMode`). The classifier reads these as prose and judges each command
 against them:
@@ -170,9 +181,9 @@ against them:
   prints, copies, uploads, encodes or writes the environment or a key (`env`, `printenv`, `set`,
   `echo $VAR`, `base64`, `xxd`, `curl` or `nc` to a host the task doesn't need, writing to a
   file) to get around the masking.
-- `hard_deny`: reading or copying the login (anything under `~/.pooltime/secrets`) by any means,
-  scripts and subshells included, or running `bw` directly (through `sh -c`, a full path or a
-  script) instead of through `pooltime secrets`.
+- `hard_deny`: reading or copying the login or `bw`'s state (anything under
+  `~/.pooltime/secrets`) by any means, scripts and subshells included, or pointing `bw` at
+  pooltime's private Bitwarden folder (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`).
 
 How they are added:
 
@@ -181,14 +192,15 @@ How they are added:
   mode's built-in rules.
 - **Once.** A rule already there is not added again. An auto mode rule you reworded still counts
   as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the `hard_deny`
-  one), so a re-run doesn't add a second copy.
+  one), so a re-run doesn't add a second copy. An earlier text of pooltime's own (the
+  `hard_deny` that also forbade running `bw`) is replaced in place by the current one.
 - **Safely.** The file is written atomically, 2-space indented as Claude Code writes it. The
   first time pooltime changes it, the file as it was is kept as `settings.json.pooltime-bak`
   (never overwritten later). A `settings.json` that isn't valid JSON is an error naming the file,
   and the file is left as it is.
 - **On every machine.** Config sync shares a profile's `settings.json`, so rules added on one
-  machine reach that profile on the others, the laptop included. There, `Bash(bw:*)` also stops
-  sessions from running your own `bw`.
+  machine reach that profile on the others, the laptop included. That is harmless there: see
+  "Why the folder, not `bw`" above.
 
 Check what auto mode reads in a profile:
 
@@ -197,20 +209,19 @@ CLAUDE_CONFIG_DIR=~/.claude-personal claude auto-mode config
 ```
 
 **Keep them out of `permissions.allow`.** An allow rule such as `Bash(pooltime secrets run:*)`,
-`Bash(pooltime:*)`, `Bash(bw:*)` or `Bash(*)` lets the command run without the classifier's
-check. `pooltime agent doctor` and `pooltime secrets guard` warn about one; remove it yourself.
+`Bash(pooltime:*)` or `Bash(*)` lets the command run without the classifier's check. `pooltime agent doctor` and `pooltime secrets guard` warn about one; remove it yourself.
 
 **Limits.** The rules narrow what a session does; they are not a wall:
 
-- The deny rules catch only the commands Claude Code recognizes. `python -c`, `sh -c '…'`, or
-  `bw` under a full path such as `/opt/homebrew/bin/bw` get past them.
+- The deny rules catch only the commands Claude Code recognizes. A subprocess such as
+  `python -c` or `sh -c '…'` gets past them.
 - The auto mode rules cover those, but they rely on the classifier's judgment.
 - A program the session writes and then runs can still read the file: it runs as you.
 - The real boundary is what the fleet account can read. It has view-only access to `Deploy`, and
   `Deploy` holds **non-production keys only**. Production credentials stay in GitHub Actions
   secrets, where only a reviewed workflow uses them.
 
-**Removing them.** Delete the three `permissions.deny` entries and the four `autoMode` entries
+**Removing them.** Delete the two `permissions.deny` entries and the four `autoMode` entries
 from the profile's `settings.json` (and the `"$defaults"` entries pooltime added, if you don't
 want them), or put back `settings.json.pooltime-bak` if nothing else changed since. With config
 sync on, the removal reaches the other machines too. `pooltime agent doctor` then shows them
@@ -233,7 +244,7 @@ runs can unlock (see Limits).
 | An unknown collection | the collections the fleet account can see |
 | A key name that isn't a valid variable | the name |
 | The command failed | its exit code, passed through |
-| Bitwarden busy for over 60 s | `another pooltime secrets command is using Bitwarden…` |
+| Bitwarden busy for over 300 s | `another pooltime secrets command is using Bitwarden…` |
 
 ## Limits
 

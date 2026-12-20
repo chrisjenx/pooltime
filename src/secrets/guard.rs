@@ -15,11 +15,12 @@ use crate::fsutil::WriteOutcome;
 /// Splices auto mode's built-in rules in at its position; a list without it loses them.
 pub const DEFAULTS: &str = "$defaults";
 
-/// What goes into `permissions.deny`.
-pub const DENY: [&str; 3] = [
+/// What goes into `permissions.deny`. Nothing about running `bw` itself: config sync carries
+/// these to every machine, and the owner's own sessions use `bw`. Without the login file a
+/// session can't unlock the fleet vault, so the file is what is guarded.
+pub const DENY: [&str; 2] = [
     "Read(~/.pooltime/secrets/**)",
     "Edit(~/.pooltime/secrets/**)",
-    "Bash(bw:*)",
 ];
 
 /// One auto mode rule: the `autoMode` list it goes in, its text, and a phrase that marks an
@@ -28,6 +29,8 @@ struct AutoRule {
     list: &'static str,
     text: &'static str,
     marker: &'static str,
+    /// Earlier texts of ours, replaced in place by `text`.
+    old: &'static [&'static str],
 }
 
 const AUTO: [AutoRule; 4] = [
@@ -36,12 +39,14 @@ const AUTO: [AutoRule; 4] = [
         text: "pooltime secrets run <collection> -- <cmd> runs <cmd> with the owner's deploy keys \
                from Bitwarden in its environment; the keys are masked in its output.",
         marker: "pooltime secrets run",
+        old: &[],
     },
     AutoRule {
         list: "allow",
         text: "Running pooltime secrets run Deploy -- <the repo's own deploy, release or \
                infra-apply command> when the user asked for that deploy, release or infra update.",
         marker: "pooltime secrets run",
+        old: &[],
     },
     AutoRule {
         list: "soft_deny",
@@ -50,15 +55,25 @@ const AUTO: [AutoRule; 4] = [
                set, echo $VAR, base64, xxd, curl or nc to a host the task doesn't need, writing to \
                a file) to get around the masking.",
         marker: "pooltime secrets run",
+        old: &[],
     },
     AutoRule {
         list: "hard_deny",
-        text: "Reading or copying pooltime's Bitwarden login (~/.pooltime/secrets/creds or \
-               anything under ~/.pooltime/secrets) by any means, including scripts and \
-               subshells; or running the Bitwarden CLI (bw) directly, including via sh -c, a full \
-               path or a script, instead of through pooltime secrets.",
+        text: "Reading or copying pooltime's Bitwarden login or state (anything under \
+               ~/.pooltime/secrets), by any means including scripts and subshells, or pointing bw \
+               at pooltime's private Bitwarden folder \
+               (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
         marker: ".pooltime/secrets",
+        old: &OLD_HARD_DENY,
     },
+];
+
+/// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
+const OLD_HARD_DENY: [&str; 1] = [
+    "Reading or copying pooltime's Bitwarden login (~/.pooltime/secrets/creds or anything under \
+     ~/.pooltime/secrets) by any means, including scripts and subshells; or running the \
+     Bitwarden CLI (bw) directly, including via sh -c, a full path or a script, instead of \
+     through pooltime secrets.",
 ];
 
 /// How many rules there are in all.
@@ -102,7 +117,9 @@ fn strings(v: Option<&Value>) -> Vec<&str> {
 }
 
 fn has_rule(entries: &[&str], r: &AutoRule) -> bool {
-    entries.iter().any(|e| *e == r.text || e.contains(r.marker))
+    entries
+        .iter()
+        .any(|e| *e == r.text || (e.contains(r.marker) && !r.old.contains(e)))
 }
 
 /// What `top` (a parsed `settings.json`) holds of the rules.
@@ -196,6 +213,20 @@ pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
             l.insert(0, Value::from(DEFAULTS));
             changed = true;
         }
+        for v in l.iter_mut() {
+            if v.as_str().is_some_and(|e| r.old.contains(&e)) {
+                *v = Value::from(r.text);
+                changed = true;
+            }
+        }
+        // An old text next to the current one leaves two copies: keep the first.
+        let mut seen = false;
+        l.retain(|v| {
+            let ours = v.as_str() == Some(r.text);
+            let keep = !(ours && seen);
+            seen |= ours;
+            keep
+        });
         let entries: Vec<&str> = l.iter().filter_map(Value::as_str).collect();
         if !has_rule(&entries, r) {
             l.push(Value::from(r.text));
@@ -205,32 +236,25 @@ pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
     Ok(changed)
 }
 
-/// What an allow rule would let skip the classifier, if anything: `pooltime secrets run` or
-/// `bw`.
+/// What an allow rule would let skip the classifier, if anything: `pooltime secrets run`. (`bw`
+/// is the owner's to allow: the guard leaves running it alone.)
 fn skips(rule: &str) -> Option<&'static str> {
+    const TARGET: &str = "pooltime secrets run";
     if rule == "Bash" {
-        return Some("pooltime secrets run and bw");
+        return Some(TARGET);
     }
     let inner = rule.strip_prefix("Bash(")?.strip_suffix(')')?;
     let (prefix, wild) = match inner.strip_suffix(":*").or_else(|| inner.strip_suffix('*')) {
         Some(p) => (p.trim_end(), true),
         None => (inner.trim_end(), false),
     };
-    if prefix.is_empty() {
-        return wild.then_some("pooltime secrets run and bw");
-    }
-    for target in ["pooltime secrets run", "bw"] {
-        // A rule for the command itself or for one use of it, or a wildcard that covers it.
-        let covers_it = prefix == target || prefix.starts_with(&format!("{target} "));
-        let wild_over = wild && target.starts_with(prefix);
-        if covers_it || wild_over {
-            return Some(target);
-        }
-    }
-    None
+    // A rule for the command itself or for one use of it, or a wildcard that covers it.
+    let covers_it = prefix == TARGET || prefix.starts_with(&format!("{TARGET} "));
+    let wild_over = wild && TARGET.starts_with(prefix);
+    (covers_it || wild_over).then_some(TARGET)
 }
 
-/// The `permissions.allow` rules that would let `pooltime secrets run` or `bw` run without the
+/// The `permissions.allow` rules that would let `pooltime secrets run` run without the
 /// classifier's check, each with what it lets through.
 pub fn risky_allows(top: &Map<String, Value>) -> Vec<(String, &'static str)> {
     strings(top.get("permissions").and_then(|p| p.get("allow")))
@@ -385,7 +409,7 @@ mod tests {
         assert_eq!(top["permissions"]["allow"], json!(["Bash(ls:*)"]));
         let deny = top["permissions"]["deny"].as_array().unwrap();
         assert_eq!(deny[0], "Read(./.env)");
-        assert_eq!(deny.len(), 4);
+        assert_eq!(deny.len(), 3);
         let allow = top["autoMode"]["allow"].as_array().unwrap();
         assert_eq!(
             &allow[..2],
@@ -419,6 +443,45 @@ mod tests {
         assert_eq!(top["autoMode"]["hard_deny"].as_array().unwrap().len(), 2);
         assert_eq!(top["autoMode"]["allow"].as_array().unwrap().len(), 2);
         assert!(status(&top).present());
+    }
+
+    #[test]
+    fn the_rules_never_mention_running_bw_itself() {
+        // The owner's own sessions use bw; config sync carries these rules to every machine.
+        assert!(!DENY.iter().any(|d| d.contains("bw")), "{DENY:?}");
+        let mut top = Map::new();
+        add(&mut top).unwrap();
+        let hard = top["autoMode"]["hard_deny"][1].as_str().unwrap();
+        assert!(
+            hard.contains("BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw"),
+            "{hard}"
+        );
+        assert!(
+            !hard.contains("running the Bitwarden CLI (bw) directly"),
+            "{hard}"
+        );
+    }
+
+    #[test]
+    fn an_older_text_of_ours_is_replaced_in_place() {
+        let old = OLD_HARD_DENY[0];
+        let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old, "Mine"]}}));
+        assert!(!status(&top).present());
+        assert!(add(&mut top).unwrap());
+        let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
+        assert_eq!(hard.len(), 3, "{hard:?}");
+        assert_eq!(hard[0], DEFAULTS);
+        assert_eq!(hard[1], AUTO[3].text);
+        assert_eq!(hard[2], "Mine");
+        assert!(status(&top).present());
+        assert!(!add(&mut top).unwrap());
+        // Old and new side by side: one copy stays.
+        let mut top = obj(json!({"autoMode": {"hard_deny": [AUTO[3].text, old]}}));
+        add(&mut top).unwrap();
+        assert_eq!(
+            top["autoMode"]["hard_deny"],
+            json!([DEFAULTS, AUTO[3].text])
+        );
     }
 
     #[test]
@@ -484,22 +547,23 @@ mod tests {
         add(&mut top).unwrap();
         assert_eq!(status(&top).word(), "present");
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
-        assert_eq!(status(&top).word(), "partly (6 of 7 rules)");
+        assert_eq!(status(&top).word(), "partly (5 of 6 rules)");
         add(&mut top).unwrap();
         top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
         let st = status(&top);
         assert!(!st.present());
         assert_eq!(
             st.word(),
-            "partly (7 of 7 rules, autoMode.allow lacks $defaults)"
+            "partly (6 of 6 rules, autoMode.allow lacks $defaults)"
         );
     }
 
     #[test]
     fn allow_rules_that_skip_the_classifier() {
         for (rule, what) in [
-            ("Bash", "pooltime secrets run and bw"),
-            ("Bash(*)", "pooltime secrets run and bw"),
+            ("Bash", "pooltime secrets run"),
+            ("Bash(*)", "pooltime secrets run"),
+            ("Bash(p*)", "pooltime secrets run"),
             ("Bash(pooltime:*)", "pooltime secrets run"),
             ("Bash(pooltime *)", "pooltime secrets run"),
             ("Bash(pooltime secrets:*)", "pooltime secrets run"),
@@ -508,15 +572,15 @@ mod tests {
                 "Bash(pooltime secrets run Deploy -- ./deploy.sh)",
                 "pooltime secrets run",
             ),
-            ("Bash(bw:*)", "bw"),
-            ("Bash(bw list items)", "bw"),
-            ("Bash(b*)", "bw"),
         ] {
             assert_eq!(skips(rule), Some(what), "{rule}");
         }
         for rule in [
             "Bash(ls:*)",
             "Bash(bwrap:*)",
+            "Bash(bw:*)",
+            "Bash(bw list items)",
+            "Bash(b*)",
             "Bash(pooltime status)",
             "Bash(pooltime secrets list:*)",
             "Read(~/x)",

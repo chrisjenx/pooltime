@@ -42,7 +42,7 @@ pub enum SecretsCmd {
     Run(RunArgs),
     /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
     /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
-    /// lacks them after, or allows `pooltime secrets run` or `bw` without auto mode's check.
+    /// lacks them after, or allows `pooltime secrets run` without auto mode's check.
     Guard {
         /// A Claude Code profile folder, such as ~/.claude (repeatable).
         #[arg(long = "profile", value_name = "DIR")]
@@ -337,6 +337,9 @@ fn doctor_checks_in(home: Option<PathBuf>) -> Vec<Check> {
     )
 }
 
+/// How long the doctor waits for another `pooltime secrets` command to finish with Bitwarden.
+const DOCTOR_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The doctor's lines: `bw` and its version, whether the login is stored, and whether it unlocks
 /// and which collections it sees. Never a value or the account.
 fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> {
@@ -350,7 +353,7 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
     let folder = bw.as_ref().map(|_| bw::private_state(dir));
     let mut out = vec![match (&bw, &folder) {
         (Some(_), Some(Err(e))) => line(
-            if set_up { Mark::Fail } else { Mark::Warn },
+            if set_up { Mark::Fail } else { Mark::Info },
             format!("bw's folder isn't usable ({e:#})"),
         ),
         (Some(p), _) => match bw::version(p, dir) {
@@ -385,19 +388,24 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
     let (Some(bw), Some(Ok(()))) = (bw, folder) else {
         return out;
     };
-    out.push(
-        match BwSource::with_program(bw, dir.to_path_buf(), creds).collections() {
-            Ok(names) if names.is_empty() => line(
-                Mark::Warn,
-                "unlock OK, but the fleet account sees no collections".into(),
-            ),
-            Ok(names) => line(
-                Mark::Ok,
-                format!("unlock OK, collections: {}", names.join(", ")),
-            ),
-            Err(e) => line(Mark::Fail, format!("{e:#}")),
-        },
-    );
+    let source =
+        BwSource::with_program(bw, dir.to_path_buf(), creds).with_lock_wait(DOCTOR_LOCK_WAIT);
+    out.push(match source.collections() {
+        // A deploy in progress: nothing is wrong, and the doctor doesn't wait for it.
+        Err(e) if e.downcast_ref::<bw::Busy>().is_some() => line(
+            Mark::Info,
+            "Bitwarden in use by another pooltime secrets command; skipped".into(),
+        ),
+        Ok(names) if names.is_empty() => line(
+            Mark::Warn,
+            "unlock OK, but the fleet account sees no collections".into(),
+        ),
+        Ok(names) => line(
+            Mark::Ok,
+            format!("unlock OK, collections: {}", names.join(", ")),
+        ),
+        Err(e) => line(Mark::Fail, format!("{e:#}")),
+    });
     out
 }
 
@@ -429,7 +437,7 @@ fn guard_hint(dirs: &[PathBuf]) -> Option<String> {
 
 /// `guard`: adds the rules to each profile in `dirs` (with `check`, only reports). Exit 1 when a
 /// profile lacks them after, its settings can't be read or written, or an allow rule lets
-/// `pooltime secrets run` or `bw` skip the classifier.
+/// `pooltime secrets run` skip the classifier.
 fn guard(dirs: &[PathBuf], check: bool, out: &mut dyn Write) -> i32 {
     let mut code = 0;
     for dir in dirs {
@@ -475,7 +483,7 @@ fn guard(dirs: &[PathBuf], check: bool, out: &mut dyn Write) -> i32 {
 }
 
 /// One profile's lines: the rules present, missing or partly, then each allow rule that lets
-/// `pooltime secrets run` or `bw` skip the classifier.
+/// `pooltime secrets run` skip the classifier.
 fn guard_lines(dir: &Path) -> Vec<Check> {
     let settings = settings_of(dir);
     let line = |mark, text: String| Check {
@@ -556,8 +564,8 @@ fn guard_offers_in(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// What `--fix` asks before adding the rules to the profile at `dir`.
 pub fn guard_question(dir: &Path) -> String {
     format!(
-        "Add pooltime's guard rules to {}? They deny reading ~/.pooltime/secrets and running bw, \
-         and add auto mode rules for pooltime secrets run.",
+        "Add pooltime's guard rules to {}? They deny reading or changing ~/.pooltime/secrets, and \
+         add auto mode rules for pooltime secrets run.",
         settings_of(dir).display()
     )
 }
@@ -965,7 +973,7 @@ mod tests {
         assert_eq!(c[0].mark, Mark::Ok, "{text}");
         assert!(text.contains(".claude-a/settings.json: present"), "{text}");
         assert!(
-            text.contains(".claude-b/settings.json: partly (6 of 7"),
+            text.contains(".claude-b/settings.json: partly (5 of 6"),
             "{text}"
         );
         assert_eq!(c[1].mark, Mark::Warn, "{text}");
@@ -996,13 +1004,14 @@ mod tests {
         guard::install(&s).unwrap();
         let c = guard_lines(&fx.a);
         let text = shown(&c);
-        assert_eq!(c.len(), 3, "{text}");
+        assert_eq!(c.len(), 2, "{text}");
         assert_eq!(c[0].mark, Mark::Ok, "{text}");
         assert!(
             text.contains("\"Bash(pooltime:*)\", which lets pooltime secrets run"),
             "{text}"
         );
-        assert!(text.contains("\"Bash(bw:*)\", which lets bw"), "{text}");
+        // Allowing bw is the owner's business: the guard doesn't touch running it.
+        assert!(!text.contains("Bash(bw:*)"), "{text}");
         assert!(!text.contains("Bash(ls:*)"), "{text}");
     }
 
@@ -1116,6 +1125,39 @@ mod tests {
             "{}",
             shown(&c)
         );
+    }
+
+    #[test]
+    fn doctor_skips_the_unlock_while_bitwarden_is_busy() {
+        let s = Stub::new();
+        let store = MemStore::default();
+        *store.0.borrow_mut() = Some(creds());
+        let held = bw::lock_state(&s.state()).unwrap();
+        let t = std::time::Instant::now();
+        let c = checks(Some(s.bw()), &s.state(), &store);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10));
+        drop(held);
+        let text = shown(&c);
+        assert!(c.iter().all(|c| c.mark != Mark::Fail), "{text}");
+        let last = c.last().unwrap();
+        assert_eq!(last.mark, Mark::Info, "{text}");
+        assert!(
+            last.text
+                .contains("Bitwarden in use by another pooltime secrets command; skipped"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_folder_problem_without_setup_is_information() {
+        let s = Stub::new();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(s.state().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), s.state()).unwrap();
+        let c = checks(Some(s.bw()), &s.state(), &MemStore::default());
+        let text = shown(&c);
+        assert!(text.contains("isn't usable"), "{text}");
+        assert!(c.iter().all(|c| c.mark == Mark::Info), "{text}");
     }
 
     #[test]

@@ -98,7 +98,10 @@ Bitwarden product with its own logins to manage.
   6. exits with the command's code, or as `env` does when it can't: 125 for pooltime's own
      failure, 126 for a command that can't be run, 127 for one not found.
   - Steps 1–4 (and setup's reset of `bw`'s state) hold `~/.pooltime/secrets/bw.lock`, waiting up
-    to 60 s for another `pooltime secrets` command; a vault found unlocked is locked first.
+    to 300 s (longer than one `bw` step's 120 s) for another `pooltime secrets` command; the
+    doctor waits about 2 s and shows an Info line when Bitwarden is busy. A vault found unlocked
+    is locked first, a safety net that rarely applies with the real `bw` (it reports `unlocked`
+    only with `BW_SESSION` set, and pooltime removes it). The lock is not re-entrant.
   - No deploy key is written to disk by pooltime.
   - `bw`'s own `data.json` in the private folder holds the vault encrypted, as `bw` always does.
 - **The source seam.** Values come from a `SecretSource` (`bw` collection now, `bws` project as the
@@ -115,18 +118,24 @@ Bitwarden product with its own logins to manage.
 - **Built (phase 2):** `src/secrets/guard.rs` adds these to each served profile's
   `settings.json` (user scope: the classifier reads `autoMode` only from there, with
   `CLAUDE_CONFIG_DIR` naming the profile; project and local settings are not read for it):
-  - `permissions.deny`: `Read(~/.pooltime/secrets/**)`, `Edit(~/.pooltime/secrets/**)`,
-    `Bash(bw:*)`. These resolve before the classifier and are absolute. The Read deny also stops
-    the Bash file commands Claude Code recognizes (`cat`, `head`, `sed`, redirections) but not
-    subprocesses (`python`, `sh -c`); `Bash(bw:*)` matches `bw` in compound commands, subshells
-    and `$(…)`, but not inside `sh -c '…'` or under a full path. The prose rules cover those.
+  - `permissions.deny`: `Read(~/.pooltime/secrets/**)`, `Edit(~/.pooltime/secrets/**)`. These
+    resolve before the classifier and are absolute. The Read deny also stops the Bash file
+    commands Claude Code recognizes (`cat`, `head`, `sed`, redirections) but not subprocesses
+    (`python`, `sh -c`); the prose rules cover those.
+  - No rule about running `bw` itself (an earlier draft denied `Bash(bw:*)`): without the creds
+    file a session can't unlock the fleet vault, so blocking the file is what matters, and rules
+    that only mention `~/.pooltime/secrets` do nothing on a machine with no such folder. Config
+    sync carries the rules to every machine, the laptop included, whose sessions use `bw` to
+    manage Deploy.
   - `autoMode.environment`: what `pooltime secrets run <collection> -- <cmd>` does.
   - `autoMode.allow`: `pooltime secrets run Deploy -- <the repo's own deploy, release or
     infra-apply command>` when the user asked for that deploy, release or infra update.
   - `autoMode.soft_deny`: `pooltime secrets run` for anything not asked for, or with a command
     that prints, copies, uploads, encodes or writes the environment or a key.
   - `autoMode.hard_deny`: reading or copying anything under `~/.pooltime/secrets` by any means,
-    or running `bw` directly (via `sh -c`, a full path or a script).
+    or pointing `bw` at pooltime's private folder
+    (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`). The earlier draft's text, which also
+    forbade running `bw`, is replaced in place.
   - Each `autoMode` list gets `"$defaults"` first when it lacks it (a list without it loses the
     built-ins). The owner's entries and order stay. A deny rule is recognized by its exact text;
     an auto mode rule by its exact text or a marker phrase (`pooltime secrets run`, or
@@ -138,7 +147,7 @@ Bitwarden product with its own logins to manage.
     agent serves; `--check` exits 1 when one lacks them), for the fleet's provisioning step;
     `pooltime agent doctor` reports `present / missing / partly` per served profile when the
     login file exists, and warns about a `permissions.allow` rule that lets
-    `pooltime secrets run` or `bw` skip the classifier; `pooltime agent doctor --fix` asks per
+    `pooltime secrets run` skip the classifier; `pooltime agent doctor --fix` asks per
     profile (with no terminal it prints the `guard --profile` command); `pooltime secrets setup`
     ends with a one-line hint when a served profile lacks them.
   - Config sync shares `settings.json`, so the rules reach the profile on every machine.
