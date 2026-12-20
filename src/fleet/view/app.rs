@@ -1386,6 +1386,10 @@ impl App {
         if in_assistant && !(self.assistant.replying() && self.renaming.is_none()) {
             return Action::None;
         }
+        if in_assistant && self.assistant.card_open() {
+            // A paste on a card that is being read starts the writing.
+            self.card_start_writing();
+        }
         if self.renaming.is_none() && !self.finding && !in_assistant {
             if let Some(path) = image_file(text) {
                 self.add_image(path, now);

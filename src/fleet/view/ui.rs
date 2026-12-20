@@ -517,14 +517,7 @@ fn rule(width: u16) -> Line<'static> {
 /// The hint line under the input, as Claude Code words it for each state.
 fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> String {
     if app.mode == ViewMode::Assistant {
-        return app
-            .assistant
-            .prompt(width)
-            .or_else(|| app.assistant.card_hint())
-            .unwrap_or_else(|| {
-                "enter card · r reply · t take over · o open · l level · c care · x dismiss · k keep · u undo · P pause all · ? help"
-                    .into()
-            });
+        return truncate(&app.assistant_footer(), width.saturating_sub(2));
     }
     if !app.armed(now).is_empty() {
         return "ctrl+x to confirm".into();
@@ -835,7 +828,7 @@ fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
         ]);
         return (vec![line], (0, 2));
     }
-    wrapped("❯ ", &app.reply, width)
+    wrapped("❯ ", grey(), &app.reply, width)
 }
 
 /// The bottom input's lines (ctrl+j adds lines, long ones wrap at `width`) and where its cursor
@@ -848,28 +841,35 @@ fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     } else {
         ("❯ ", &app.input)
     };
+    // A reply being written in the Assistant mode: the ❯ says so.
+    let lead = if app.mode == ViewMode::Assistant && app.assistant.writing() && !app.finding {
+        Style::new().fg(LAVENDER)
+    } else {
+        grey()
+    };
     if input.is_empty() {
         let assistant_hint;
         let hint = if app.finding {
             "name or summary · s:state · n:name"
         } else if app.mode == ViewMode::Assistant {
-            assistant_hint = app.assistant.placeholder();
+            assistant_hint = truncate(&app.assistant_placeholder(), input_room(width));
             assistant_hint.as_str()
         } else {
             PLACEHOLDER
         };
         let line = Line::from(vec![
-            Span::styled(prefix, grey()),
+            Span::styled(prefix, lead),
             Span::styled(hint.to_owned(), grey()),
         ]);
         return (vec![line], (0, 2));
     }
-    wrapped(prefix, input, width)
+    wrapped(prefix, lead, input, width)
 }
 
 /// `input` after `prefix`, its lines wrapped at `width`, and where its cursor is: (line, column).
 fn wrapped(
     prefix: &'static str,
+    lead_style: Style,
     input: &super::input::Input,
     width: u16,
 ) -> (Vec<Line<'static>>, (usize, usize)) {
@@ -885,7 +885,7 @@ fn wrapped(
         .enumerate()
         .map(|(n, (a, b))| {
             let lead = if n == 0 {
-                Span::styled(prefix, grey())
+                Span::styled(prefix, lead_style)
             } else {
                 Span::raw("  ")
             };

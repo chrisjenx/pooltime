@@ -2062,13 +2062,15 @@ mod assistant {
         .expect("this 409 can be forced");
         assert_eq!(why, "the session has moved on");
         a.assistant_conflict(id, text.clone(), why, now);
-        let foot = screen(&a, 140, 30);
-        assert!(
-            foot.contains(
-                "shop-app · checkout-v2: the session has moved on — y to send anyway, n or esc to cancel"
-            ),
-            "{foot}"
+        let lines = lines_of(&a, 140, 30);
+        let foot = lines.last().unwrap();
+        assert_eq!(
+            foot.trim(),
+            "shop-app · checkout-v2: the session has moved on. Send anyway? y send · n cancel"
         );
+        // The input line shows the reply that is waiting, grey.
+        let input = &lines[row_with(&lines, "❯")];
+        assert_eq!(input.trim(), "❯ go ahead");
         // Only `y` sends. Enter (meant for something else) and other keys do not.
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(ch(&mut a, 'P'), Action::None);
@@ -2826,7 +2828,12 @@ mod assistant {
         assert_eq!(a.assistant.draft.text, "Hold until Monday");
         assert!(a.input.is_empty(), "the list prompt is not the reply line");
         assert!(screen(&a, 120, 34).contains("❯ Hold until Monday"));
-        // Another number swaps an unedited suggestion; a number with no answer is not a command.
+        // The number started the writing: the next key is text.
+        assert!(a.assistant.writing());
+        ch(&mut a, '!');
+        assert_eq!(a.assistant.draft.text, "Hold until Monday!");
+        // Back to reading, another number swaps the line for its answer.
+        press(&mut a, KeyCode::Esc);
         assert_eq!(ch(&mut a, '3'), Action::None);
         assert_eq!(a.assistant.draft.text, "Deploy without the purge");
         // Only enter sends.
@@ -2842,14 +2849,20 @@ mod assistant {
     }
 
     #[test]
-    fn a_number_with_no_such_answer_is_typed_and_r_starts_a_reply_with_a_command_key() {
+    fn reading_the_card_types_nothing_and_space_starts_writing() {
         let mut a = card_app();
-        type_text(&mut a, "7 days");
-        assert_eq!(a.assistant.draft.text, "7 days");
-        press(&mut a, KeyCode::Esc);
-        assert!(a.assistant.draft.is_empty());
-        // `o`, `t`, a digit with an answer: commands, unless `r` says "I'm writing".
-        assert_eq!(ch(&mut a, 'r'), Action::None);
+        // Reading: a letter that is no command, or a number with no answer, does nothing.
+        type_text(&mut a, "7zq");
+        assert!(a.assistant.draft.is_empty(), "nothing typed goes anywhere");
+        let st = a.status_now(Instant::now()).expect("a hint");
+        assert!(
+            !st.error && st.text == "press space to write",
+            "{}",
+            st.text
+        );
+        // `space` writes: now every key is text, `o`, `t` and the numbers too.
+        assert_eq!(ch(&mut a, ' '), Action::None);
+        assert!(a.assistant.writing());
         type_text(&mut a, "ok, 2 it is");
         assert_eq!(a.assistant.draft.text, "ok, 2 it is");
         assert_eq!(
@@ -2921,16 +2934,21 @@ mod assistant {
     #[test]
     fn a_typed_reply_survives_one_esc() {
         let mut a = card_app();
+        ch(&mut a, ' ');
         type_text(&mut a, "hold it");
         assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
-        assert!(
-            a.assistant.draft.is_empty(),
-            "the first esc clears the line"
+        assert_eq!(
+            a.assistant.draft.text, "hold it",
+            "the first esc stops writing and keeps the line"
         );
+        assert!(!a.assistant.writing());
         assert!(
             screen(&a, 120, 34).contains("OK to run it?"),
             "and the card stays open"
         );
+        // Reading again: letters are commands, and the kept line is not touched.
+        ch(&mut a, 'z');
+        assert_eq!(a.assistant.draft.text, "hold it");
         press(&mut a, KeyCode::Esc);
         let text = screen(&a, 120, 34);
         assert!(text.contains("Projects"), "the second esc leaves: {text}");
@@ -3102,7 +3120,8 @@ mod assistant {
                 on: false
             }
         );
-        // Typing a reply, o and t are text.
+        // Writing a reply, o and t are text.
+        ch(&mut a, ' ');
         type_text(&mut a, "so");
         assert_eq!(ch(&mut a, 't'), Action::None);
         assert_eq!(a.assistant.draft.text, "sot");
@@ -3150,7 +3169,8 @@ mod assistant {
             assert_eq!(ch(a, 'u'), Action::None);
             assert_eq!(ch(a, 'w'), Action::None);
             assert_eq!(ch(a, 'k'), Action::None);
-            assert_eq!(a.assistant.draft.text, "uwk", "typed, not run");
+            assert!(a.assistant.draft.is_empty(), "neither run nor typed");
+            assert!(!a.assistant.writing());
         }
     }
 
@@ -3241,7 +3261,7 @@ mod assistant {
         assert!(a.assistant.confirming());
         let screen_text = screen(&a, 140, 34);
         assert!(
-            screen_text.contains("y to send anyway")
+            screen_text.contains("y send · n cancel")
                 && screen_text.contains("the session has moved on"),
             "{screen_text}"
         );
@@ -3273,6 +3293,7 @@ mod assistant {
             assert!(screen(&a, 140, 34).contains("OK to run it?"), "{key:?}");
         }
         // A reply being typed on the card is never taken over by a late question.
+        ch(&mut a, ' ');
         type_text(&mut a, "something else");
         a.assistant_conflict(
             1,
@@ -3292,15 +3313,12 @@ mod assistant {
         let a = card_app();
         let lines = lines_of(&a, 140, 34);
         let foot = lines.last().unwrap();
-        assert!(
-            foot.contains("enter send")
-                && foot.contains("o open")
-                && foot.contains("t take over")
-                && foot.contains("esc back"),
-            "{foot}"
+        assert_eq!(
+            foot.trim(),
+            "space write · 1-3 pick · o open · t take over · esc back"
         );
         let hint = &lines[row_with(&lines, "❯")];
-        assert!(hint.contains("your answer, or 1-3"), "{hint}");
+        assert_eq!(hint.trim(), "❯ space to write · 1-3 to pick an answer");
     }
 
     #[test]
@@ -3310,7 +3328,7 @@ mod assistant {
         let mut list = mode_app();
         ch(&mut list, 'r');
         let mut card = card_app();
-        type_text(&mut card, "one");
+        ch(&mut card, ' ');
         for a in [&mut list, &mut card] {
             a.assistant.draft.set("one\ntwo");
             assert_eq!(a.assistant.draft.cursor, 7);
@@ -3330,7 +3348,11 @@ mod assistant {
                 ch(&mut a, 'r');
                 a
             },
-            card_app(),
+            {
+                let mut a = card_app();
+                ch(&mut a, ' ');
+                a
+            },
         ] {
             type_text(&mut a, "see");
             let (draft, input) = (a.assistant.draft.clone(), a.input.clone());
@@ -3353,6 +3375,7 @@ mod assistant {
     #[test]
     fn leaving_the_mode_closes_the_card_and_drops_its_reply() {
         let mut a = card_app();
+        ch(&mut a, ' ');
         type_text(&mut a, "half a reply");
         ctrl_s(&mut a);
         assert_eq!(a.mode, ViewMode::State);
@@ -3425,6 +3448,7 @@ mod assistant {
     fn enter_on_a_resolved_item_keeps_the_reply_and_sends_nothing() {
         let mut a = resolved_card();
         assert!(screen(&a, 120, 34).contains("OK to run it?"), "on the card");
+        ch(&mut a, ' ');
         type_text(&mut a, "hello there");
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(
@@ -3444,6 +3468,7 @@ mod assistant {
         let now = Instant::now();
         // Resolved elsewhere and now listed as handled with its resolution.
         let mut a = card_app();
+        ch(&mut a, ' ');
         type_text(&mut a, "use region B");
         let done = card_item(1, "handled", |v| {
             v["level"] = json!("safe");
@@ -3455,6 +3480,7 @@ mod assistant {
         assert!(a.status_now(now).is_some_and(|s| s.error));
         // Or gone from the lists altogether.
         let mut a = card_app();
+        ch(&mut a, ' ');
         type_text(&mut a, "use region B");
         load(&mut a, overview(vec![], vec![], vec![]), vec![]);
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
@@ -3548,21 +3574,19 @@ mod assistant {
             now,
         );
         assert!(a.assistant.confirming());
-        let foot = lines_of(&a, 160, 34).pop().unwrap();
-        assert!(
-            foot.contains("\"Run it now\"") && foot.contains("y to send anyway"),
-            "{foot}"
-        );
-        // A long answer is cut to fit the line, the question still readable.
+        let lines = lines_of(&a, 160, 34);
+        let foot = lines.last().unwrap();
+        assert!(foot.contains("y send · n cancel"), "{foot}");
+        assert!(lines[row_with(&lines, "❯")].contains("❯ Run it now"));
+        // A long answer is cut to fit the input line, the question still readable.
         ch(&mut a, 'n');
         let long = "x".repeat(300);
         a.assistant_conflict(1, long, "the session has moved on".into(), now);
-        let foot = lines_of(&a, 160, 34).pop().unwrap();
-        assert!(
-            foot.contains('…') && foot.contains("y to send anyway"),
-            "{foot}"
-        );
-        assert!(foot.chars().count() <= 160);
+        let lines = lines_of(&a, 160, 34);
+        let input = &lines[row_with(&lines, "❯")];
+        assert!(input.contains('…'), "{input}");
+        assert!(input.chars().count() <= 160);
+        assert!(lines.last().unwrap().contains("y send · n cancel"));
     }
 
     /// The card opened on a short terminal, with a long history under it.
@@ -3626,6 +3650,7 @@ mod assistant {
         }
         assert_eq!(lines_of(&a, 60, 17), top);
         // A single row at a time with the arrows; a typed reply is untouched by it.
+        ch(&mut a, ' ');
         type_text(&mut a, "hold");
         press(&mut a, KeyCode::Down);
         assert_eq!(a.assistant.card_scroll(), 1);
@@ -3675,9 +3700,139 @@ mod assistant {
         assert!(screen(&a, 120, 34).contains("Projects"));
     }
 
+    // ---- the typing flow: space writes, enter reads ----
+
+    fn fg_at(buf: &ratatui::buffer::Buffer, text: &str) -> (Color, bool) {
+        let (x, y) = find(buf, text);
+        let c = &buf[(x, y)];
+        (c.fg, c.modifier.contains(Modifier::BOLD))
+    }
+
+    #[test]
+    fn the_list_says_what_space_and_enter_do_on_the_row() {
+        let a = mode_app();
+        let lines = lines_of(&a, 120, 30);
+        let input = &lines[row_with(&lines, "❯ space")];
+        assert_eq!(
+            input.trim(),
+            "❯ space to reply to shop-app · checkout-v2 · enter for the card"
+        );
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "space reply · enter card · o open · t take over · x dismiss · ? help"
+        );
+    }
+
+    #[test]
+    fn space_on_the_list_opens_the_card_already_writing() {
+        let mut a = mode_app();
+        assert_eq!(ch(&mut a, ' '), Action::None);
+        assert!(a.assistant.card_open() && a.assistant.writing());
+        let lines = lines_of(&a, 120, 30);
+        assert!(
+            lines.join("\n").contains("Deploy deletes 1,204"),
+            "the card"
+        );
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "writing to shop-app · checkout-v2 · enter send · esc stop writing"
+        );
+        // Letters are text now; the ❯ is lavender while writing.
+        type_text(&mut a, "take the backup first");
+        assert_eq!(a.assistant.draft.text, "take the backup first");
+        let buf = rendered(&a, 120, 30);
+        assert_eq!(fg_at(&buf, "❯ take").0, Color::Rgb(0xb1, 0xb9, 0xf9));
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "take the backup first".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn enter_opens_the_card_for_reading_with_a_grey_prompt() {
+        let mut a = card_app();
+        assert!(a.assistant.card_open() && !a.assistant.writing());
+        let buf = rendered(&a, 120, 34);
+        assert_eq!(fg_at(&buf, "❯ space").0, Color::Rgb(0x99, 0x99, 0x99));
+        // `t` takes over rather than typing.
+        assert!(matches!(
+            ch(&mut a, 't'),
+            Action::AssistantDriving { on: true, .. }
+        ));
+        assert!(a.assistant.draft.is_empty());
+    }
+
+    #[test]
+    fn a_picked_answer_is_bold_lavender_and_the_others_grey() {
+        let mut a = card_app();
+        let buf = rendered(&a, 120, 34);
+        assert_eq!(fg_at(&buf, "2  Hold").0, Color::Rgb(0xb1, 0xb9, 0xf9));
+        ch(&mut a, '2');
+        let buf = rendered(&a, 120, 34);
+        let (x, y) = find(&buf, "2  Hold until Monday");
+        for dx in [0, 3] {
+            let c = &buf[(x + dx, y)];
+            assert_eq!(c.fg, Color::Rgb(0xb1, 0xb9, 0xf9));
+            assert!(c.modifier.contains(Modifier::BOLD));
+        }
+        assert_eq!(fg_at(&buf, "1  Run").0, Color::Rgb(0x99, 0x99, 0x99));
+        assert_eq!(fg_at(&buf, "Run it now").0, Color::Rgb(0x99, 0x99, 0x99));
+        let lines = lines_of(&a, 120, 34);
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "writing to shop-app · checkout-v2 · enter send · esc stop writing"
+        );
+    }
+
+    #[test]
+    fn a_sent_reply_card_offers_review_keys_and_no_picks() {
+        let mut a = sent_card("handled", "safe");
+        let lines = lines_of(&a, 140, 34);
+        assert_eq!(
+            lines[row_with(&lines, "❯")].trim(),
+            "❯ k keep · u undo · w that was wrong · space to write a follow-up"
+        );
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "k keep · u undo · w wrong · space write · o open · t take over · esc back"
+        );
+        // A number picks nothing on an answered item.
+        ch(&mut a, '1');
+        assert!(a.assistant.draft.is_empty() && !a.assistant.writing());
+    }
+
+    #[test]
+    fn the_wrong_note_keeps_the_cursor_on_its_row_and_names_it() {
+        let mut a = mode_app();
+        press(&mut a, KeyCode::Down);
+        ch(&mut a, 'w');
+        let lines = lines_of(&a, 120, 30);
+        let row = &lines[row_with(&lines, "shop-site · seo-fixes")];
+        assert!(row.starts_with("❯ "), "the target keeps the cursor: {row}");
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "shop-site · seo-fixes: enter to mark it wrong · esc to cancel"
+        );
+        // And while a send-anyway question waits.
+        press(&mut a, KeyCode::Esc);
+        a.assistant_conflict(
+            2,
+            "fix it".into(),
+            "the session has moved on".into(),
+            Instant::now(),
+        );
+        let lines = lines_of(&a, 120, 30);
+        assert!(lines[row_with(&lines, "shop-site · seo-fixes")].starts_with("❯ "));
+    }
+
     #[test]
     fn ctrl_v_on_the_card_asks_for_an_image_that_is_then_refused() {
         let mut a = card_app();
+        ch(&mut a, ' ');
         type_text(&mut a, "see");
         let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
         assert_eq!(a.handle_key(ctrl_v, Instant::now()), Action::PasteImage);
