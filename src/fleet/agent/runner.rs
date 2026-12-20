@@ -999,7 +999,8 @@ async fn share_loop(
             next_broker = Instant::now();
         }
         // Adopting turned off with a sign-in still held out of Claude Code's store: it goes back.
-        let restore = !fresh.mcp_broker.adopt && super::adopt::holds(&state_dir, &profile);
+        let restore =
+            !fresh.mcp_broker.adopt && super::adopt::holds_to_settle(&state_dir, &profile);
         if ((link.is_some() && fresh.mcp_broker.adopt) || restore)
             && adopt_task.is_none()
             && Instant::now() >= next_adopt
@@ -1388,8 +1389,8 @@ const ADOPT_PASS_SLOW: Duration = Duration::from_secs(10 * 60);
 const ADOPT_BACKOFF_FIRST: Duration = Duration::from_secs(2 * 60);
 const ADOPT_BACKOFF_MAX: Duration = Duration::from_secs(4 * 60 * 60);
 
-/// Adopt passes that keep hitting a Keychain failure (refused, a dialog nobody answered, an
-/// item too big to write) come further apart, so the agent never pokes the Keychain each minute
+/// Adopt passes that keep hitting a Keychain failure (a read refused, or killed waiting on a
+/// dialog nobody answered) come further apart, so the agent never pokes the Keychain each minute
 /// for nothing; said once when that starts and once when it ends.
 #[derive(Debug, Default)]
 struct AdoptBackoff {
@@ -1422,10 +1423,9 @@ impl AdoptBackoff {
             None => (
                 ADOPT_BACKOFF_FIRST,
                 Some(BackoffSaid::Failing(format!(
-                    "Claude Code's Keychain item couldn't be read or written (see above): the \
-                     agent tries again in {} min, then less and less often (up to every {} h), \
-                     and never waits on a dialog. Run pooltime agent mcp adopt (or --restore) in \
-                     a terminal to answer macOS now",
+                    "Claude Code's Keychain item couldn't be read (see above): the agent tries \
+                     again in {} min, then less and less often (up to every {} h), and never \
+                     waits on a dialog",
                     ADOPT_BACKOFF_FIRST.as_secs() / 60,
                     ADOPT_BACKOFF_MAX.as_secs() / 3600
                 ))),
@@ -1474,6 +1474,7 @@ async fn adopt_pass(p: AdoptPlace) -> AdoptDone {
         client: None,
         sessions: super::adopt::claude_processes,
         settle: super::adopt::SETTLE,
+        retry_stuck: false,
     };
     let r = if p.restore {
         super::adopt::restore(&pass, false).await

@@ -6,6 +6,7 @@
 //!   `<h>` being the first 8 hex digits of the SHA-256 of that path; elsewhere, and on macOS when
 //!   the Keychain can't be written (over SSH), `<config dir>/.credentials.json` (0600). Both hold
 //!   the same JSON object.
+//!   pooltime only ever reads the Keychain item ([`Keychain`]); only the file is edited.
 //! - **What.** `{"claudeAiOauth": {…}, "mcpOAuth": {"<server name>|<16 hex>": {…}}}`. The hex is
 //!   the start of the SHA-256 of the server's `{"type","url","headers"}` config. An entry has
 //!   `serverName` (`plugin:<plugin>:<server>` for a plugin's), `serverUrl`, `clientId`,
@@ -62,9 +63,14 @@ pub trait Store: Send + Sync {
     /// The store's text; `None` when there is none.
     fn read(&self) -> Result<Option<String>>;
     fn write(&self, body: &str) -> Result<()>;
+    /// Whether pooltime edits this store at all: never Claude Code's Keychain item (only read),
+    /// always its `.credentials.json`. Nothing is ever written to, taken out of or put back into a
+    /// store that isn't.
+    fn editable(&self) -> bool {
+        true
+    }
     /// Look up what a write needs before the read it follows, so the gap between the last read
-    /// and the write is as short as the store allows (the Keychain item's account takes a
-    /// `security` run).
+    /// and the write is as short as the store allows.
     fn prepare(&self) -> Result<()> {
         Ok(())
     }
@@ -92,17 +98,15 @@ impl Store for FileStore {
     }
 }
 
-/// A macOS Keychain generic password, read and written only through `/usr/bin/security`, the
-/// way Claude Code itself does: the item stays in `security`'s (`apple-tool:`) partition, so who
-/// may read it silently never changes. (A write through the Security framework from the pooltime
-/// binary changed that, and every later read of the item, Claude Code's own too, asked for the
-/// login Keychain's password.) A write is `security -i` with one `add-generic-password -U` line
-/// on its stdin, the value as hex: never an argument, which every process could see. `security
-/// -i` takes a line whole only up to [`SECURITY_LINE_MAX`] bytes; a longer one fails before
-/// anything runs (there is no other safe way).
+/// A macOS Keychain generic password, Claude Code's: only ever read, through `/usr/bin/security`
+/// (which Claude Code's item trusts, so no dialog), never written. A write from another program
+/// changes who may read the item silently (every later read, Claude Code's own too, then asks for
+/// the login Keychain's password), and pooltime never counts on anyone answering a dialog: a
+/// sign-in in the Keychain moves to the broker while Claude Code's copy stays where it is
+/// ([`Store::editable`] is false; [`Store::write`] fails without running anything).
 ///
 /// Every `security` run has a hard limit ([`Keychain::wait`]): one still running then is killed
-/// and the call fails, so a dialog nobody answers never holds anything up: in the agent a few
+/// and the read fails, so a dialog nobody answers never holds anything up: in the agent a few
 /// seconds; in a terminal, long enough to answer one.
 pub struct Keychain {
     pub service: String,
@@ -110,8 +114,6 @@ pub struct Keychain {
     pub security: PathBuf,
     /// How long one `security` run may take.
     pub wait: std::time::Duration,
-    /// The item's account, once looked up ([`Store::prepare`]).
-    pub account: std::sync::Mutex<Option<String>>,
 }
 
 const SECURITY: &str = "/usr/bin/security";
@@ -120,18 +122,21 @@ const SECURITY: &str = "/usr/bin/security";
 pub const SECURITY_WAIT_UNATTENDED: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long one `security` run may take in a terminal: long enough to answer a dialog, no more.
 pub const SECURITY_WAIT_ATTENDED: std::time::Duration = std::time::Duration::from_secs(60);
-/// The longest line (with its newline) `security -i` reads whole: it reads stdin in 4 KiB
-/// pieces, and the rest of a longer line would run as a command of its own after the first part
-/// was written. Claude Code keeps to the same limit.
-pub const SECURITY_LINE_MAX: usize = 4096 - 64;
 
-/// Keychain failures since this process started, any store ([`keychain_failures`]).
+/// Keychain reads that failed in this process after `security` ran (refused, locked, killed at
+/// its limit…; an item that isn't there, or a `security` that couldn't be started, doesn't count).
 static KEYCHAIN_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many Keychain reads or writes have failed in this process (refused, timed out, too
-/// long…; an item that isn't there doesn't count): the agent backs off when a pass adds any.
+/// How many Keychain reads have failed in this process after `security` ran: the agent backs off
+/// when a pass adds any.
 pub fn keychain_failures() -> u64 {
     KEYCHAIN_FAILURES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`KEYCHAIN_FAILURES`] counted on this thread only: tests run side by side.
+    static THREAD_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What one `security` run came to.
@@ -141,34 +146,28 @@ enum Ran {
     Stopped,
 }
 
-/// Run `security` with `args`, `input` on its stdin, for at most `wait`.
+/// Why a `security` run gave no answer: it never started, or it ran and then couldn't be waited
+/// on (killed and reaped either way).
+enum RunError {
+    NotStarted(std::io::Error),
+    Lost(std::io::Error),
+}
+
+/// Run `security` with `args` for at most `wait`.
 fn run_security(
     bin: &Path,
     args: &[&str],
-    input: Option<&[u8]>,
     wait: std::time::Duration,
-) -> Result<Ran> {
-    use std::io::{Read, Write};
+) -> std::result::Result<Ran, RunError> {
+    use std::io::Read;
     use std::process::Stdio;
     let mut cmd = std::process::Command::new(bin);
     cmd.args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child =
-        crate::util::spawn_retrying(&mut cmd).with_context(|| format!("run {}", bin.display()))?;
-    // On threads of their own, so neither a child that never reads nor one that fills its
-    // stdout can hold this past the limit.
-    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
-        let input = input.to_vec();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        });
-    }
+    let mut child = crate::util::spawn_retrying(&mut cmd).map_err(RunError::NotStarted)?;
+    // On a thread of its own, so a child that fills its stdout can't hold this past the limit.
     let out = child.stdout.take().map(|mut o| {
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -176,14 +175,18 @@ fn run_security(
             b
         })
     });
-    match crate::util::wait_with_deadline(&mut child, wait, std::time::Duration::from_millis(20))
-        .with_context(|| format!("wait for {}", bin.display()))?
-    {
-        Some(status) => Ok(Ran::Exited(
+    match crate::util::wait_with_deadline(&mut child, wait, std::time::Duration::from_millis(20)) {
+        Ok(Some(status)) => Ok(Ran::Exited(
             status,
             out.and_then(|t| t.join().ok()).unwrap_or_default(),
         )),
-        None => Ok(Ran::Stopped),
+        Ok(None) => Ok(Ran::Stopped),
+        // Never left running: killed and reaped here.
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(RunError::Lost(e))
+        }
     }
 }
 
@@ -206,82 +209,15 @@ impl Keychain {
             } else {
                 SECURITY_WAIT_ATTENDED
             },
-            account: Default::default(),
         }
     }
 
-    /// A failed read or write, counted ([`keychain_failures`]).
-    fn failed(&self, what: &str, why: String) -> anyhow::Error {
+    /// A read that failed after `security` ran, counted ([`keychain_failures`]).
+    fn failed(&self, why: String) -> anyhow::Error {
         KEYCHAIN_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        anyhow::anyhow!("{} couldn't be {what}: {why}", self.describe())
-    }
-
-    fn stopped(&self) -> String {
-        format!(
-            "{} was still running after {} s (macOS was most likely asking for the Keychain's \
-             password or for access, and nobody answered) and was stopped",
-            self.security.display(),
-            self.wait.as_secs()
-        )
-    }
-
-    fn run(&self, what: &str, args: &[&str], input: Option<&[u8]>) -> Result<Ran> {
-        run_security(&self.security, args, input, self.wait)
-            .map_err(|e| self.failed(what, format!("{e:#}")))
-    }
-
-    /// The item's account (needed to update it in place), from its attributes.
-    fn account(&self) -> Result<String> {
-        let what = "looked up";
-        match self.run(what, &["find-generic-password", "-s", &self.service], None)? {
-            Ran::Stopped => Err(self.failed(what, self.stopped())),
-            Ran::Exited(s, _) if s.code() == Some(44) => {
-                Err(self.failed(what, "it is gone".into()))
-            }
-            Ran::Exited(s, _) if !s.success() => {
-                Err(self.failed(what, security_failure(s.code()).into()))
-            }
-            Ran::Exited(_, out) => String::from_utf8_lossy(&out)
-                .lines()
-                .find_map(|l| {
-                    l.trim()
-                        .strip_prefix("\"acct\"<blob>=\"")
-                        .and_then(|r| r.strip_suffix('"'))
-                        .map(str::to_owned)
-                })
-                .ok_or_else(|| self.failed(what, "it names no account".into())),
-        }
-    }
-
-    /// The `security -i` line that sets the item to `body` (with its newline): what Claude Code
-    /// writes, `add-generic-password -U -a "<account>" -s "<service>" -X "<hex>"`.
-    fn write_line(&self, account: &str, body: &str) -> Result<String> {
-        let plain = |s: &str| !s.chars().any(|c| c == '"' || c == '\\' || c.is_control());
-        if !plain(account) || !plain(&self.service) {
-            return Err(self.failed(
-                "written",
-                "its account or service name has characters security -i can't take".into(),
-            ));
-        }
-        let line = format!(
-            "add-generic-password -U -a \"{account}\" -s \"{}\" -X \"{}\"\n",
-            self.service,
-            hex::encode(body.as_bytes())
-        );
-        if line.len() > SECURITY_LINE_MAX {
-            return Err(self.failed(
-                "written",
-                format!(
-                    "it would be {} bytes on security's stdin, more than the {SECURITY_LINE_MAX} \
-                     security -i takes whole (about {} bytes of credentials), and pooltime never \
-                     passes credentials as an argument: nothing was changed (a sign-in held out \
-                     of it can't go back: sign in to that server again with /mcp)",
-                    line.len(),
-                    (SECURITY_LINE_MAX - (line.len() - 2 * body.len())) / 2
-                ),
-            ));
-        }
-        Ok(line)
+        #[cfg(test)]
+        THREAD_FAILURES.with(|c| c.set(c.get() + 1));
+        anyhow::anyhow!("{} couldn't be read: {why}", self.describe())
     }
 }
 
@@ -290,23 +226,36 @@ impl Store for Keychain {
         format!("the Keychain item {:?}", self.service)
     }
 
+    fn editable(&self) -> bool {
+        false
+    }
+
     fn read(&self) -> Result<Option<String>> {
-        let what = "read";
-        let out = match self.run(
-            what,
-            &["find-generic-password", "-s", &self.service, "-w"],
-            None,
-        )? {
-            Ran::Stopped => return Err(self.failed(what, self.stopped())),
-            // 44: no such item.
-            Ran::Exited(s, _) if s.code() == Some(44) => return Ok(None),
-            Ran::Exited(s, _) if !s.success() => {
-                return Err(self.failed(what, security_failure(s.code()).into()))
+        let args = ["find-generic-password", "-s", &self.service, "-w"];
+        let out = match run_security(&self.security, &args, self.wait) {
+            Err(RunError::NotStarted(e)) => bail!(
+                "{} couldn't be read: {} couldn't be started ({e})",
+                self.describe(),
+                self.security.display()
+            ),
+            Err(RunError::Lost(e)) => return Err(self.failed(format!("waiting for security: {e}"))),
+            Ok(Ran::Stopped) => {
+                return Err(self.failed(format!(
+                    "{} was still running after {} s (macOS was most likely asking for the \
+                     Keychain's password or for access, and nobody answered) and was stopped",
+                    self.security.display(),
+                    self.wait.as_secs()
+                )))
             }
-            Ran::Exited(_, out) => out,
+            // 44: no such item.
+            Ok(Ran::Exited(s, _)) if s.code() == Some(44) => return Ok(None),
+            Ok(Ran::Exited(s, _)) if !s.success() => {
+                return Err(self.failed(security_failure(s.code()).into()))
+            }
+            Ok(Ran::Exited(_, out)) => out,
         };
         let text = String::from_utf8(out)
-            .map_err(|_| self.failed(what, "not text".into()))?
+            .map_err(|_| self.failed("not text".into()))?
             .trim_end_matches('\n')
             .to_owned();
         // `security -w` prints a value that isn't plain text as hex.
@@ -321,31 +270,11 @@ impl Store for Keychain {
         Ok(Some(text))
     }
 
-    fn prepare(&self) -> Result<()> {
-        let mut a = self.account.lock().unwrap_or_else(|e| e.into_inner());
-        if a.is_none() {
-            *a = Some(self.account()?);
-        }
-        Ok(())
-    }
-
-    fn write(&self, body: &str) -> Result<()> {
-        self.prepare()?;
-        let account = self
-            .account
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or_default();
-        let line = self.write_line(&account, body)?;
-        let what = "written";
-        match self.run(what, &["-i"], Some(line.as_bytes()))? {
-            Ran::Stopped => Err(self.failed(what, self.stopped())),
-            Ran::Exited(s, _) if !s.success() => {
-                Err(self.failed(what, security_failure(s.code()).into()))
-            }
-            Ran::Exited(..) => Ok(()),
-        }
+    fn write(&self, _body: &str) -> Result<()> {
+        bail!(
+            "{} is Claude Code's, and pooltime never writes it",
+            self.describe()
+        )
     }
 }
 
@@ -542,6 +471,10 @@ pub fn remove_from_if(
     keys: &[String],
     matches: &dyn Fn(&str, &Value) -> bool,
 ) -> Result<bool> {
+    // Claude Code's Keychain item: never written.
+    if !store.editable() {
+        return Ok(false);
+    }
     let selected = |body: &str| -> Result<Vec<String>> {
         let v: Value = serde_json::from_str(body).context("the credential store isn't JSON")?;
         Ok(keys
@@ -606,7 +539,7 @@ pub fn remove_from_if(
     )
 }
 
-/// Take out of every store the entries that are still exactly a held sign-in (the same key and
+/// Take out of every store pooltime edits ([`Store::editable`]) the entries that are still exactly a held sign-in (the same key and
 /// refresh token): a newer one Claude Code saved under the key is left alone. The stores written.
 pub fn remove_held(stores: &[Box<dyn Store>], held: &[Held]) -> Result<Vec<String>> {
     let keys: Vec<String> = held.iter().map(|h| h.key.clone()).collect();
@@ -641,8 +574,8 @@ pub fn present(stores: &[Box<dyn Store>], keys: &[String]) -> Vec<(String, Optio
     out
 }
 
-/// Take the sign-ins `keys` out of every store holding one ([`remove_from`]). The stores
-/// written.
+/// Take the sign-ins `keys` out of every store pooltime edits ([`Store::editable`]) holding one
+/// ([`remove_from`]): never Claude Code's Keychain item. The stores written.
 pub fn remove(stores: &[Box<dyn Store>], keys: &[String]) -> Result<Vec<String>> {
     let mut wrote = Vec::new();
     for s in stores {
@@ -733,6 +666,16 @@ impl PutBack {
     }
 }
 
+/// Whether any of `held` was taken out of a store pooltime no longer edits (Claude Code's
+/// Keychain item, by an older version): it is never put back there.
+pub fn held_in_unedited(stores: &[Box<dyn Store>], held: &[Held]) -> bool {
+    held.iter().any(|h| {
+        stores
+            .iter()
+            .any(|s| s.describe() == h.store && !s.editable())
+    })
+}
+
 /// Put a held sign-in back into its store, as [`remove_from`] edits it: only that entry of the
 /// freshest read, read again immediately before writing (anything changed: start over), read
 /// back. Only into an empty place: an entry already there (a newer sign-in, or one Claude Code is
@@ -745,6 +688,13 @@ pub fn put_back(stores: &[Box<dyn Store>], h: &Held) -> Result<PutBack> {
         );
     };
     let store = store.as_ref();
+    if !store.editable() {
+        bail!(
+            "{} is Claude Code's, and pooltime never writes it: sign in to the server again \
+             with /mcp if needed",
+            store.describe()
+        );
+    }
     for _ in 0..TRIES {
         let Some(before) = store.read()? else {
             bail!(
@@ -1204,8 +1154,7 @@ mod tests {
     }
 
     /// A fake `security` in a temp dir: every run appends its arguments (one per line, then a
-    /// `--` line) to `args`, and `-i` copies its stdin to `stdin`. `find-generic-password`
-    /// without `-w` names the account `acct-a`; with `-w` it prints `value` or exits `read_exit`.
+    /// `--` line) to `args`; `find-generic-password … -w` runs `read`.
     fn fake_security(dir: &Path, read: &str) -> PathBuf {
         let bin = dir.join("security");
         let script = format!(
@@ -1213,13 +1162,8 @@ mod tests {
              d='{d}'\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$d/args\"; done\n\
              echo -- >> \"$d/args\"\n\
-             case \"$1\" in\n\
-               -i) cat > \"$d/stdin\"; exit 0 ;;\n\
-               find-generic-password)\n\
-                 case \"$*\" in\n\
-                   *-w*) {read} ;;\n\
-                   *) echo '    \"acct\"<blob>=\"acct-a\"'; exit 0 ;;\n\
-                 esac ;;\n\
+             case \"$*\" in\n\
+               find-generic-password*-w*) {read} ;;\n\
              esac\n\
              exit 1\n",
             d = dir.display()
@@ -1235,52 +1179,39 @@ mod tests {
             service: "Claude Code-credentials-0123abcd".into(),
             security: bin,
             wait,
-            account: Default::default(),
         }
     }
 
     #[test]
-    fn a_keychain_write_goes_to_security_on_stdin_never_in_argv() {
+    fn the_keychain_item_is_read_and_never_written() {
         let d = tempfile::tempdir().unwrap();
         let k = keychain_with(
-            fake_security(d.path(), "echo '{}'; exit 0"),
+            fake_security(d.path(), "echo '{\"mcpOAuth\":{}}'; exit 0"),
             std::time::Duration::from_secs(20),
         );
-        let body = r#"{"mcpOAuth":{"x|0":{"refreshToken":"RT-SECRET-VALUE"}}}"#;
-        k.write(body).unwrap();
-        let args = std::fs::read_to_string(d.path().join("args")).unwrap();
-        let hex = hex::encode(body);
-        assert!(!args.contains("SECRET"), "{args}");
-        assert!(!args.contains(&hex), "{args}");
-        assert!(args.contains("\n-i\n"), "{args}");
-        assert_eq!(
-            std::fs::read_to_string(d.path().join("stdin")).unwrap(),
-            format!(
-                "add-generic-password -U -a \"acct-a\" -s \"Claude Code-credentials-0123abcd\" \
-                 -X \"{hex}\"\n"
-            )
-        );
-        assert_eq!(k.read().unwrap().as_deref(), Some("{}"));
-    }
-
-    #[test]
-    fn a_keychain_value_too_long_for_security_i_fails_before_anything_runs() {
-        let d = tempfile::tempdir().unwrap();
-        let k = keychain_with(
-            fake_security(d.path(), "exit 0"),
-            std::time::Duration::from_secs(20),
-        );
-        k.prepare().unwrap();
-        let before = keychain_failures();
-        let e = format!("{:#}", k.write(&big()).unwrap_err());
-        assert!(e.contains("never passes credentials as an argument"), "{e}");
-        assert!(keychain_failures() > before);
-        let args = std::fs::read_to_string(d.path().join("args")).unwrap();
+        assert!(!k.editable());
+        assert_eq!(k.read().unwrap().as_deref(), Some("{\"mcpOAuth\":{}}"));
+        std::fs::remove_file(d.path().join("args")).unwrap();
+        // A write fails without running anything; taking out and putting back skip it.
+        let e = format!("{:#}", k.write("{}").unwrap_err());
+        assert!(e.contains("never writes"), "{e}");
+        let stores: Vec<Box<dyn Store>> = vec![Box::new(k)];
+        assert!(remove(&stores, &["x|0".into()]).unwrap().is_empty());
+        let held = Held {
+            store: stores[0].describe(),
+            key: "x|0".into(),
+            entry: json!({"refreshToken": "RT"}),
+            client: None,
+        };
+        assert!(held_in_unedited(&stores, std::slice::from_ref(&held)));
+        assert!(remove_held(&stores, std::slice::from_ref(&held))
+            .unwrap()
+            .is_empty());
+        assert!(put_back(&stores, &held).is_err());
         assert!(
-            !args.contains("\n-i\n") && !args.starts_with("-i\n"),
-            "{args}"
+            !d.path().join("args").exists(),
+            "security never ran for a write"
         );
-        assert!(!d.path().join("stdin").exists());
     }
 
     #[test]
@@ -1298,6 +1229,24 @@ mod tests {
             std::time::Duration::from_secs(20),
         );
         assert_eq!(k.read().unwrap(), None);
+    }
+
+    #[test]
+    fn a_security_that_never_ran_is_not_a_keychain_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let k = keychain_with(d.path().join("missing"), std::time::Duration::from_secs(5));
+        let counted = || THREAD_FAILURES.with(|c| c.get());
+        let before = counted();
+        let e = format!("{:#}", k.read().unwrap_err());
+        assert!(e.contains("couldn't be started"), "{e}");
+        assert_eq!(counted(), before, "not counted: security never ran");
+        // One that ran and was refused counts.
+        let k = keychain_with(
+            fake_security(d.path(), "exit 51"),
+            std::time::Duration::from_secs(20),
+        );
+        assert!(k.read().is_err());
+        assert_eq!(counted(), before + 1);
     }
 
     #[test]

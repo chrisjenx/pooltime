@@ -754,6 +754,7 @@ async fn restore_held(
             client: None,
             sessions: agent::adopt::claude_processes,
             settle: agent::adopt::SETTLE,
+            retry_stuck: true,
         },
         force,
     )
@@ -1142,6 +1143,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 client: None,
                 sessions: agent::adopt::claude_processes,
                 settle: agent::adopt::SETTLE,
+                retry_stuck: true,
             })
             .await;
             let lines = agent::adopt::describe(&r);

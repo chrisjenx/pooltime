@@ -8,7 +8,8 @@
 //! 1. Each signed-in HTTP server of the default profile is found in its config: a plugin's
 //!    (`plugin:<plugin>:<server>`, brokered as `<server>`), the user scope's, or a repo's (local
 //!    scope or `.mcp.json`, brokered bound to that repo, as `server mcp login --repo`).
-//! 2. It is taken out of Claude Code's store, a copy kept by this machine
+//! 2. It is taken out of Claude Code's store (its `.credentials.json`; a sign-in in the macOS
+//!    Keychain stays where it is, see below), a copy kept by this machine
 //!    (`<fleet dir>/mcp-adopt-held-<profile>.json`, 0600), so no running session can refresh it
 //!    while the broker does (two refreshers of one rotating refresh token sign each other out).
 //!    With sessions running, the store is looked at again a moment later: a session that
@@ -24,9 +25,13 @@
 //!    the broker's proved sign-in wins. Refused or failed: the copy goes back into the store as
 //!    it was. No answer: the copy stays held and the next pass asks again.
 //!
-//! When the store can't be edited (the agent never waits on a Keychain dialog, and a Keychain
-//! item too big for `security -i` is never written), a sign-in moves while it stays in the store only if no session would refresh it meanwhile: no
-//! session runs, or its access token is good for longer than a move takes.
+//! Claude Code's Keychain item (macOS) is only ever read, never written: a sign-in there moves
+//! while Claude Code's copy stays in the item, and the deny keeps Claude Code here off it once
+//! the broker has it. Nothing is taken out of the Keychain, so nothing is put back; a sign-in an
+//! older version took out of it is handed to the broker, never written back. The same goes for a
+//! store that can't be edited: a sign-in moves while it stays in the store only if no session
+//! would refresh it meanwhile (no session runs, or its access token is good for longer than a
+//! move takes).
 //!
 //! The server answers `adopted-before` for this very sign-in handed over earlier (its answer
 //! lost; the server finishes an adopt even when this machine stops waiting): this machine's copy
@@ -461,6 +466,9 @@ pub struct Pass<'a> {
     pub sessions: fn(&Path, &Path) -> Vec<String>,
     /// [`SETTLE`] (tests: none).
     pub settle: std::time::Duration,
+    /// Try again the held sign-ins an earlier pass stopped trying ([`Pending::stuck`]): a
+    /// terminal's run; never the agent's.
+    pub retry_stuck: bool,
 }
 
 /// Profiles whose sign-ins are never read or moved: a work profile's belong to another account.
@@ -636,6 +644,10 @@ struct Pending {
     sent_hash: Option<String>,
     /// When it left Claude Code's store (ms since the epoch).
     at_ms: u64,
+    /// Why passes stopped trying it (the broker can't take it, and it never goes back into
+    /// Claude Code's Keychain item): said once, then left alone until a terminal's run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stuck: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -690,11 +702,19 @@ pub fn held_lines(state_dir: &Path, profile: &str, now_ms: u64) -> Vec<String> {
                 m if m < 120 => format!("{m} min"),
                 m => format!("{} h", m / 60),
             };
-            format!(
-                "{}: held out of Claude Code's store for {age} by a move the fleet server hasn't \
-                 settled (asked again each pass; pooltime agent mcp adopt --restore puts it back)",
-                p.record.label()
-            )
+            match &p.stuck {
+                Some(why) => format!(
+                    "{}: held out of Claude Code's store for {age}, not tried again by the agent: \
+                     {why}",
+                    p.record.label()
+                ),
+                None => format!(
+                    "{}: held out of Claude Code's store for {age} by a move the fleet server \
+                     hasn't settled (asked again each pass; pooltime agent mcp adopt --restore \
+                     puts it back)",
+                    p.record.label()
+                ),
+            }
         })
         .collect()
 }
@@ -702,6 +722,108 @@ pub fn held_lines(state_dir: &Path, profile: &str, now_ms: u64) -> Vec<String> {
 /// Whether this machine holds sign-ins out of Claude Code's store (a hand-over not settled).
 pub fn holds(state_dir: &Path, profile: &str) -> bool {
     !load_pending(state_dir, profile).is_empty()
+}
+
+/// Whether it holds one the agent still tries to settle (not [`Pending::stuck`]).
+pub fn holds_to_settle(state_dir: &Path, profile: &str) -> bool {
+    load_pending(state_dir, profile)
+        .iter()
+        .any(|p| p.stuck.is_none())
+}
+
+/// Mark a held sign-in as one passes no longer try ([`Pending::stuck`]).
+fn mark_stuck(state_dir: &Path, profile: &str, record: &AdoptedName, why: &str) -> Result<()> {
+    let mut list = load_pending(state_dir, profile);
+    for x in list.iter_mut().filter(|x| same_place(&x.record, record)) {
+        x.stuck = Some(why.to_owned());
+    }
+    save_pending(state_dir, profile, list)
+}
+
+/// What `--restore` (or adopting turned off) says of a sign-in an older pooltime took out of
+/// Claude Code's Keychain item.
+const NO_KEYCHAIN_RESTORE: &str = "an older pooltime took it out of Claude Code's Keychain \
+     item; pooltime no longer edits the Keychain, so it isn't put back (this machine keeps the \
+     copy). Sign in to the server again with /mcp if you need it here, or run pooltime agent \
+     mcp adopt to hand the copy to the broker";
+
+/// Whether `item` was taken out of a store pooltime no longer edits (the Keychain item).
+fn in_keychain(p: &Pass<'_>, item: &Pending) -> bool {
+    mcp_oauth::held_in_unedited(&(p.stores)(p.config_dir, p.home), &item.held)
+}
+
+/// Settle a sign-in an older pooltime took out of Claude Code's Keychain item. It never goes
+/// back there: handed to the broker (taken, or the broker has the name already: the held copy
+/// is dropped); a dead copy is dropped; one the broker refuses stays held and passes stop
+/// trying it (said once); no answer: asked again at the next pass.
+async fn settle_keychain_held(
+    p: &Pass<'_>,
+    http: &reqwest::Client,
+    item: &Pending,
+    report: &mut Report,
+) {
+    let label = item.record.label();
+    let stuck = |why: String, report: &mut Report| {
+        let why = match mark_stuck(p.state_dir, p.profile, &item.record, &why) {
+            Ok(()) => why,
+            Err(e) => format!("{why} (and marking it here failed: {e:#})"),
+        };
+        report.failed.push(Note {
+            label: label.clone(),
+            why,
+        });
+    };
+    let Some(c) = item.candidate() else {
+        return stuck(
+            "held out of Claude Code's Keychain item by an older pooltime, with no sign-in that \
+             can be sent: this machine keeps the copy and stops trying; sign in to the server \
+             again with /mcp if you need it here"
+                .into(),
+            report,
+        );
+    };
+    match hand_over(http, p, &c).await {
+        Handed::Outcome(o) if used_up(&o) => {
+            settle(p, &c, &item.held, Handed::Outcome(o), report).await
+        }
+        // The broker serves the name with another sign-in: this one isn't needed.
+        Handed::Outcome(o) => {
+            let mut record = record_of(&c);
+            record.at_ms = crate::util::now_ms();
+            match record_name(p.state_dir, p.profile, record)
+                .and_then(|()| drop_pending(p.state_dir, p.profile, &item.record))
+            {
+                Ok(()) => report.moved.push((label, o)),
+                Err(e) => report.failed.push(Note {
+                    label,
+                    why: format!("the broker has it, but recording that here failed ({e:#})"),
+                }),
+            }
+        }
+        Handed::Refused(why) => {
+            let _ = drop_pending(p.state_dir, p.profile, &item.record);
+            report.failed.push(Note {
+                label,
+                why: format!(
+                    "{why}: the held copy is dead and was dropped; sign in to the server again \
+                     with /mcp if you need it here"
+                ),
+            });
+        }
+        Handed::Failed(why) => stuck(
+            format!(
+                "{why}: the broker can't take the copy held out of Claude Code's Keychain item \
+                 (pooltime no longer edits it, so it isn't put back): this machine keeps it and \
+                 stops trying; run pooltime agent mcp adopt to try again, or sign in to the \
+                 server again with /mcp"
+            ),
+            report,
+        ),
+        Handed::Unreached(why) | Handed::Unknown(why) => report.failed.push(Note {
+            label,
+            why: format!("{why}; the held copy is kept and handed over at the next pass"),
+        }),
+    }
 }
 
 /// Put the sign-ins this machine holds out of Claude Code's store back into it: for a fleet
@@ -732,11 +854,24 @@ pub async fn restore(p: &Pass<'_>, force: bool) -> Report {
     let http = p.client.clone().map_or_else(|| http(p.cfg), Ok).ok();
     for item in pending {
         let label = item.record.label();
+        let keychain = in_keychain(p, &item);
+        if keychain && item.stuck.is_some() && !force && !p.retry_stuck {
+            continue;
+        }
         let c = item.candidate();
         let taken = match (&c, &http) {
             (Some(c), Some(http)) => check_taken(http, p, c).await,
             _ => None,
         };
+        if keychain && taken != Some(true) {
+            // Never written back into Claude Code's Keychain item.
+            let why = match mark_stuck(p.state_dir, p.profile, &item.record, NO_KEYCHAIN_RESTORE) {
+                Ok(()) => NO_KEYCHAIN_RESTORE.to_owned(),
+                Err(e) => format!("{NO_KEYCHAIN_RESTORE} (marking it here failed: {e:#})"),
+            };
+            report.failed.push(Note { label, why });
+            continue;
+        }
         match (taken, c) {
             (Some(true), Some(c)) => {
                 settle(
@@ -1074,6 +1209,13 @@ pub async fn run(p: &Pass<'_>) -> Report {
     // Hand-overs a pass before left unsettled (no answer, or this machine stopped): asked
     // about again with the same sign-in, which the server knows by its hash.
     for item in &pending {
+        if item.stuck.is_some() && !p.retry_stuck {
+            continue;
+        }
+        if in_keychain(p, item) {
+            settle_keychain_held(p, &http, item, &mut report).await;
+            continue;
+        }
         match item.candidate() {
             Some(c) => {
                 // This machine may have stopped before the sign-in left the store, or a session
@@ -1107,6 +1249,8 @@ pub async fn run(p: &Pass<'_>) -> Report {
                         label: c.label(),
                         why: "Claude Code saved a newer sign-in for it: that one is kept, and moves at a later pass".into(),
                     }),
+                    // Only for a store pooltime edits (a Keychain one is settled above).
+                    Hidden::Left => {}
                     Hidden::Unwritable(e) => report.failed.push(Note {
                         label: c.label(),
                         why: format!("Claude Code's store couldn't be edited to settle an earlier hand-over ({e}): tried again at the next pass"),
@@ -1218,10 +1362,10 @@ pub async fn run(p: &Pass<'_>) -> Report {
                 label: c.label(),
                 why: "Claude Code refreshed it just now: moved at the next pass".into(),
             }),
-            // The store can't be edited here (the agent never waits on a Keychain dialog, or
-            // the item is too big to write safely): moved while it stays in the store only when no session would refresh
-            // it meanwhile. The deny keeps Claude Code off it afterwards.
-            Hidden::Unwritable(_)
+            // Claude Code's Keychain item (never edited), or a store that can't be edited here:
+            // moved while it stays in the store only when no session would refresh it meanwhile.
+            // The deny keeps Claude Code off it afterwards.
+            Hidden::Unwritable(_) | Hidden::Left
                 if running.is_empty() || lasts_the_move(&c.cred, crate::util::now_ms()) =>
             {
                 match hand_over(&http, p, &c).await {
@@ -1241,13 +1385,17 @@ pub async fn run(p: &Pass<'_>) -> Report {
                     }),
                 }
             }
+            Hidden::Left => report.kept.push(Note {
+                label: c.label(),
+                why: "its sign-in is in Claude Code's Keychain item, which pooltime never edits, \
+                      and a running session may refresh it soon: moves after its next refresh"
+                    .into(),
+            }),
             Hidden::Unwritable(e) => report.kept.push(Note {
                 label: c.label(),
                 why: format!(
                     "Claude Code's store can't be edited here ({e}) and a running session may \
-                     refresh this sign-in soon: kept until its next refresh (it moves then); if \
-                     macOS refused or wanted to ask, running pooltime agent mcp adopt in a \
-                     terminal lets it ask"
+                     refresh this sign-in soon: kept until its next refresh (it moves then)"
                 ),
             }),
         }
@@ -1294,6 +1442,8 @@ enum Hidden {
     Changed,
     /// The store couldn't be edited (or the copy kept): nothing changed.
     Unwritable(String),
+    /// In Claude Code's Keychain item, which pooltime never edits: left where it is.
+    Left,
 }
 
 /// Take `c` out of Claude Code's store, keeping it as [`Pending`] first. `settle_for`: how long
@@ -1313,6 +1463,11 @@ fn hide(h: &Here, c: &Candidate, settle_for: std::time::Duration) -> Hidden {
     {
         return Hidden::Changed;
     }
+    // Claude Code's Keychain item is never written: the sign-in moves while its copy stays
+    // there (the deny keeps Claude Code here off it once the broker has it).
+    if mcp_oauth::held_in_unedited(&stores, &held) {
+        return Hidden::Left;
+    }
     if let Err(e) = put_pending(
         &h.state_dir,
         &h.profile,
@@ -1323,6 +1478,7 @@ fn hide(h: &Here, c: &Candidate, settle_for: std::time::Duration) -> Hidden {
             sent_key: c.cred.key.clone(),
             sent_hash: token_hash(sent),
             at_ms: 0,
+            stuck: None,
         },
     ) {
         return Hidden::Unwritable(format!("keeping a copy here: {e:#}"));

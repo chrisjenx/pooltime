@@ -395,6 +395,7 @@ impl Machine {
             client: Some(reqwest::Client::new()),
             sessions: self.sessions,
             settle: std::time::Duration::ZERO,
+            retry_stuck: false,
         })
         .await
     }
@@ -850,6 +851,7 @@ impl Machine {
             client: Some(reqwest::Client::new()),
             sessions: self.sessions,
             settle: std::time::Duration::ZERO,
+            retry_stuck: false,
         })
         .await
     }
@@ -952,6 +954,7 @@ fn hold_now(m: &Machine, keys: &[&str], sent: &str) -> Pending {
         sent_key: sent.into(),
         sent_hash: token_hash(rt.as_deref()),
         at_ms: 0,
+        stuck: None,
     }
 }
 
@@ -1022,6 +1025,7 @@ impl Machine {
                 client: Some(reqwest::Client::new()),
                 sessions: self.sessions,
                 settle: std::time::Duration::ZERO,
+                retry_stuck: false,
             },
             force,
         )
@@ -1262,6 +1266,7 @@ async fn a_store_that_cant_be_edited_moves_only_a_sign_in_no_session_will_refres
                 client: Some(reqwest::Client::new()),
                 sessions,
                 settle: std::time::Duration::ZERO,
+                retry_stuck: false,
             })
             .await
         }
@@ -1300,6 +1305,7 @@ async fn a_work_profile_is_never_read() {
         client: Some(reqwest::Client::new()),
         sessions: |_, _| panic!("never looked at"),
         settle: std::time::Duration::ZERO,
+        retry_stuck: false,
     })
     .await;
     assert!(r.blocked.unwrap().contains("never read"));
@@ -1364,4 +1370,177 @@ fn a_config_dir_named_through_a_link_is_the_same_profile() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let line = format!("claude CLAUDE_CONFIG_DIR={}", link.display());
     assert!(process_of_profile(&line, &real, d.path()));
+}
+
+// --- Claude Code's Keychain item: only ever read ----------------------------------------------
+
+/// Writes to [`KeychainLike`] (there must never be one).
+static KEYCHAIN_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Claude Code's store as pooltime sees its Keychain item: read (here from the file), never
+/// edited.
+struct KeychainLike(PathBuf);
+
+impl mcp_oauth::Store for KeychainLike {
+    fn describe(&self) -> String {
+        "the Keychain item (test)".into()
+    }
+    fn read(&self) -> anyhow::Result<Option<String>> {
+        Ok(std::fs::read_to_string(&self.0).ok())
+    }
+    fn write(&self, _: &str) -> anyhow::Result<()> {
+        KEYCHAIN_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        anyhow::bail!("never written")
+    }
+    fn editable(&self) -> bool {
+        false
+    }
+}
+
+fn keychain_like(dir: &Path, _: &Path) -> Vec<Box<dyn mcp_oauth::Store>> {
+    vec![Box::new(KeychainLike(dir.join(".credentials.json")))]
+}
+
+fn no_keychain_writes() -> bool {
+    KEYCHAIN_WRITES.load(std::sync::atomic::Ordering::SeqCst) == 0
+}
+
+impl Machine {
+    async fn keychain_restore(&self, force: bool, retry_stuck: bool) -> Report {
+        restore(
+            &Pass {
+                cfg: &self.cfg,
+                state_dir: &self.state,
+                profile: "claude-personal",
+                config_dir: &self.config,
+                claude_json: &self.cj,
+                home: &self.home,
+                only: &[],
+                dry_run: false,
+                stores: keychain_like,
+                client: Some(reqwest::Client::new()),
+                sessions: self.sessions,
+                settle: std::time::Duration::ZERO,
+                retry_stuck,
+            },
+            force,
+        )
+        .await
+    }
+
+    /// The tracker sign-in held as an older pooltime held it: taken out of the Keychain item.
+    fn held_out_of_the_keychain(&self) {
+        let keys = vec!["tracker|0123456789abcdef".to_owned()];
+        let held = mcp_oauth::hold(&keychain_like(&self.config, &self.home), &keys).unwrap();
+        assert_eq!(held[0].store, "the Keychain item (test)");
+        let rt = held[0].cred().and_then(|c| c.refresh_token);
+        put_pending(
+            &self.state,
+            "claude-personal",
+            Pending {
+                record: AdoptedName {
+                    name: "tracker".into(),
+                    url: "https://tracker.example.com/mcp".into(),
+                    source: "user".into(),
+                    ..Default::default()
+                },
+                keys: keys.clone(),
+                held,
+                sent_key: keys[0].clone(),
+                sent_hash: token_hash(rt.as_deref()),
+                at_ms: 0,
+                stuck: None,
+            },
+        )
+        .unwrap();
+        mcp_oauth::remove(&file_store(&self.config, &self.home), &keys).unwrap();
+        assert!(!self.signed_in_here());
+    }
+}
+
+#[tokio::test]
+async fn a_keychain_sign_in_moves_without_a_write_and_the_name_is_denied_here() {
+    use crate::fleet::agent::mcp::BrokerConfig;
+    use crate::fleet::proto::MachineRole;
+    let (f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    let before = std::fs::read_to_string(m.store_path()).unwrap();
+    let r = m.pass_with(keychain_like).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    assert!(r.failed.is_empty(), "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap().len(), 1);
+    // Claude Code's copy stays where it is; nothing is held, nothing to put back.
+    assert_eq!(std::fs::read_to_string(m.store_path()).unwrap(), before);
+    assert!(!m.held());
+    // Moved: this machine uses the broker for it and denies the upstream, so Claude Code here
+    // never refreshes the copy left in the Keychain.
+    let moved = adopted(&m.state, "claude-personal");
+    assert_eq!(moved.len(), 1);
+    assert!(moved[0].handed.is_some());
+    assert!(used_here(
+        &BrokerConfig::default(),
+        MachineRole::Light,
+        &moved,
+        "tracker",
+        None
+    ));
+    assert!(!crate::fleet::agent::mcp::deny_urls("https://tracker.example.com/mcp").is_empty());
+    // The next pass sends nothing again and still writes nothing.
+    let r = m.pass_with(keychain_like).await;
+    assert_eq!(f.adopts.lock().unwrap().len(), 1, "{r:?}");
+    assert!(no_keychain_writes());
+}
+
+#[tokio::test]
+async fn a_sign_in_held_out_of_the_keychain_is_handed_over_never_written_back() {
+    let (f, url) = fake_fleet().await;
+    let m = Machine::new(&url);
+    m.held_out_of_the_keychain();
+    let r = m.pass_with(keychain_like).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "adopted".into())], "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap()[0].1["refresh_token"], "RT-SECRET");
+    assert!(!m.held(), "dropped once the broker took it");
+    assert!(!m.signed_in_here(), "never written back");
+    assert_eq!(adopted(&m.state, "claude-personal").len(), 1);
+    // The broker has the name already (another sign-in): the held copy is dropped too.
+    let (f, url) = fake_fleet().await;
+    *f.answer.lock().unwrap() = (200, json!({"outcome": "already"}));
+    let m = Machine::new(&url);
+    m.held_out_of_the_keychain();
+    let r = m.pass_with(keychain_like).await;
+    assert_eq!(r.moved, vec![("tracker".into(), "already".into())], "{r:?}");
+    assert!(!m.held() && !m.signed_in_here());
+    assert!(no_keychain_writes());
+}
+
+#[tokio::test]
+async fn a_held_keychain_sign_in_the_broker_refuses_is_kept_said_once_and_left_alone() {
+    let (f, url) = fake_fleet().await;
+    *f.answer.lock().unwrap() = (403, json!({"error": "this machine may not adopt sign-ins"}));
+    let m = Machine::new(&url);
+    m.held_out_of_the_keychain();
+    let r = m.pass_with(keychain_like).await;
+    assert_eq!(r.failed.len(), 1, "{r:?}");
+    assert!(r.failed[0].why.contains("stops trying"), "{r:?}");
+    assert!(m.held() && !holds_to_settle(&m.state, "claude-personal"));
+    assert_eq!(f.adopts.lock().unwrap().len(), 1);
+    // The agent's next passes send nothing and say nothing.
+    let r = m.pass_with(keychain_like).await;
+    assert!(r.failed.is_empty(), "{r:?}");
+    assert_eq!(f.adopts.lock().unwrap().len(), 1);
+    // Adopting turned off: the agent's restore leaves it alone too.
+    let r = m.keychain_restore(false, false).await;
+    assert!(r.failed.is_empty() && r.moved.is_empty(), "{r:?}");
+    // `--restore`: says the Keychain isn't edited any more; nothing written, the copy kept.
+    let r = m.keychain_restore(true, true).await;
+    assert!(
+        r.failed[0].why.contains("no longer edits the Keychain"),
+        "{r:?}"
+    );
+    assert!(m.held() && !m.signed_in_here());
+    assert!(
+        held_lines(&m.state, "claude-personal", crate::util::now_ms())[0]
+            .contains("not tried again")
+    );
+    assert!(no_keychain_writes());
 }
