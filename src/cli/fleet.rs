@@ -40,7 +40,8 @@ pub struct MoveArgs {
     /// id (`m` and 16 hex digits), for a move whose session row is gone (its source offline).
     pub session: String,
     /// Where to: a machine's name, `@remote` or `@local` (the least loaded machine there).
-    #[arg(required_unless_present = "abort", conflicts_with = "abort")]
+    /// Left out: the machine the fleet picks by load, as for a new session.
+    #[arg(conflicts_with = "abort")]
     pub to: Option<String>,
     /// Skip the wind-down: stop whatever is running now, with no handover. Also lets a
     /// machine with an older Claude Code take it.

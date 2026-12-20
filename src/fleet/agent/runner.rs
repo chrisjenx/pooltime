@@ -2997,6 +2997,7 @@ async fn run_move(
             session_id,
             to,
             force,
+            deps,
         } => {
             let p = profiles.route(session_id).await?;
             let cmd = source::StartCmd {
@@ -3004,6 +3005,7 @@ async fn run_move(
                 session_id: session_id.clone(),
                 to: to.clone(),
                 force: *force,
+                deps: *deps,
             };
             source::start(ctx, &p.id, cmd)?;
             Some(session_id.clone())
@@ -4803,6 +4805,7 @@ esac
                 session_id: "s1".into(),
                 to: "mini-1".into(),
                 force: false,
+                deps: false,
             };
             assert_eq!(session_of(&start), Some("s1"));
             assert_eq!((kind_of(&start), target_of(&start)), ("move_start", "s1"));
@@ -4871,6 +4874,7 @@ esac
                 session_id: "cccc3333-0000-0000-0000-00000000000c".into(),
                 to: "mini-1".into(),
                 force: false,
+                deps: false,
             };
             assert!(run_move(&t.set, &ctx, &start).await.is_err());
             // An abort is kept, so a late start is refused.

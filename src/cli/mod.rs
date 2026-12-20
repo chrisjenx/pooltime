@@ -395,8 +395,9 @@ mod tests {
         assert_eq!((a.to.as_deref(), a.force), (Some("@remote"), true));
         let a = args(parse(&["fleet", "move", "--abort", "s1"]).unwrap());
         assert_eq!((a.session.as_str(), a.to, a.abort), ("s1", None, true));
-        // A target is needed to move, and has no place in an abort.
-        assert!(parse(&["fleet", "move", "s1"]).is_err());
+        // No target: the fleet picks one; a target has no place in an abort.
+        let a = args(parse(&["fleet", "move", "s1"]).unwrap());
+        assert_eq!((a.session.as_str(), a.to, a.abort), ("s1", None, false));
         assert!(parse(&["fleet", "move", "--abort", "s1", "mini-1"]).is_err());
         assert!(parse(&["fleet", "move", "--abort", "--force", "s1"]).is_err());
     }

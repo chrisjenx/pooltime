@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::uploads::uploads;
-use super::{authorize, json_body, not_blank, ApiError, Shared};
+use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::claude::rewind::{parse_version, TESTED_BELOW, TESTED_FROM};
 use crate::fleet::proto::{capability, valid_move_id, UploadRequest, UploadStatus};
 use crate::fleet::server::auth::Role;
@@ -22,6 +22,8 @@ use crate::fleet::server::placement::{self, Target};
 
 #[derive(Deserialize)]
 struct MoveRequest {
+    /// Empty or missing: the machine placement picks.
+    #[serde(default)]
     to: String,
     #[serde(default)]
     force: bool,
@@ -68,6 +70,7 @@ fn check_versions(
 }
 
 /// `POST /fleet/v1/sessions/{id}/move {"to": "<machine>|@remote|@local", "force": false}`
+/// (`to` empty or left out: the machine placement picks by load)
 /// (view): `202 {"move_id", "to"}` once the move is recorded and its source told; `409` saying
 /// why when it can't be moved there.
 pub(super) async fn request(
@@ -77,8 +80,7 @@ pub(super) async fn request(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
-    let req: MoveRequest = json_body(&body, r#"{"to": "mini-1" | "@remote" | "@local"}"#)?;
-    not_blank(&req.to, "to")?;
+    let req: MoveRequest = json_body(&body, r#"{"to": "mini-1" | "@remote" | "@local" | ""}"#)?;
     let (id, to) = start_move(&state, &session_id, &req.to, req.force)?;
     Ok((
         StatusCode::ACCEPTED,
@@ -118,25 +120,39 @@ pub(crate) fn start_move(
                 "the session's folder is in no repo machine {from} knows, so it can't be moved"
             ))
         })?;
-        let to = match placement::parse_target(Some(req.to.trim())) {
-            Target::Location(loc) => {
+        // No machine named: the one placement picks by load, as for a new session.
+        let named_to = Some(req.to.trim()).filter(|t| !t.is_empty());
+        let to = match placement::parse_target(named_to) {
+            Target::Machine(m) => m.to_owned(),
+            Target::Auto => {
+                // Among the machines with the repo or that can clone it, those that carry a
+                // session's dependencies first.
                 let profile = session.profile.clone();
-                reg.place_among(
-                    &repo,
-                    Target::Location(loc),
-                    &[capability::MOVE],
-                    now,
-                    &|r| {
-                        r.machine != from
-                            && profile
-                                .as_deref()
-                                .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
-                    },
-                )?
+                let allowed = |r: &crate::fleet::proto::MachineReport| {
+                    r.machine != from
+                        && profile
+                            .as_deref()
+                            .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
+                };
+                let with_deps = [capability::MOVE, capability::MOVE_DEPS];
+                match reg.place_move(&repo, &with_deps, now, &allowed) {
+                    Ok(p) => p.machine,
+                    Err(_) => {
+                        reg.place_move(&repo, &[capability::MOVE], now, &allowed)?
+                            .machine
+                    }
+                }
+            }
+            requested => {
+                let profile = session.profile.clone();
+                reg.place_among(&repo, requested, &[capability::MOVE], now, &|r| {
+                    r.machine != from
+                        && profile
+                            .as_deref()
+                            .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
+                })?
                 .machine
             }
-            Target::Machine(m) => m.to_owned(),
-            Target::Auto => unreachable!("a target was given"),
         };
         if to == from {
             return Err(conflict(format!("the session is already on {to}")));
@@ -180,7 +196,10 @@ pub(crate) fn start_move(
                 )));
             }
         }
-        MoveRecord::new(
+        let deps = [&from, &to]
+            .iter()
+            .all(|m| reg.has_capability(m, capability::MOVE_DEPS));
+        let mut rec = MoveRecord::new(
             new_move_id(),
             session_id.clone(),
             from,
@@ -191,7 +210,9 @@ pub(crate) fn start_move(
             Some(named.unwrap_or(repo)),
             clone,
             SystemTime::now(),
-        )
+        );
+        rec.deps = deps;
+        rec
     };
     let (id, to) = (rec.id.clone(), rec.to.clone());
     state.begin_move(rec).map_err(conflict)?;

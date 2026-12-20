@@ -191,6 +191,7 @@ async fn move_returns_202_with_id() {
             session_id: SID.into(),
             to: "mini-1".into(),
             force: false,
+            deps: false,
         }]
     );
     let (code, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
@@ -221,6 +222,41 @@ async fn move_returns_202_with_id() {
         get(&f, &view, "/fleet/v1/moves/m0000000000000000").await.0,
         404
     );
+}
+
+#[tokio::test]
+async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry_them() {
+    let (f, laptop, mini, view) = fleet(true).await;
+    // Both machines carry dependencies.
+    for (token, name) in [(&laptop, "laptop"), (&mini, "mini-1")] {
+        let mut r = mover(name, true);
+        r.capabilities.push("move_deps".into());
+        assert_eq!(f.report(token, &r).await.status(), 200);
+    }
+    let (code, out) = ask_move(&f, &view, "").await;
+    assert_eq!(code, 202, "{out}");
+    assert_eq!(out["to"], "mini-1", "the only other machine, by load");
+    let id = out["move_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        commands(&f, &laptop).await,
+        vec![FleetCommand::MoveStart {
+            move_id: id.clone(),
+            session_id: SID.into(),
+            to: "mini-1".into(),
+            force: false,
+            deps: true,
+        }]
+    );
+    // No `to` at all works the same.
+    let r = f
+        .req(
+            "POST",
+            &format!("/fleet/v1/sessions/{SID}/move"),
+            Some(&view),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status().as_u16(), 409, "a move is under way already");
 }
 
 #[tokio::test]

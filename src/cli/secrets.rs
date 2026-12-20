@@ -40,6 +40,11 @@ pub enum SecretsCmd {
     },
     /// Run a command with a collection's keys in its environment, its output masked.
     Run(RunArgs),
+    /// Add keys from env files, and small files (a key file, up to 4 KiB), to a collection with
+    /// your own Bitwarden, unlocked first (BW_SESSION in the environment, never stored). What
+    /// a move that found secrets missing from Deploy asks you to run. Values reach bw only on
+    /// its stdin; an item already there is left as it is.
+    Add(AddArgs),
     /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
     /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
     /// still lacks them; with --check, also when one allows `pooltime secrets run` without auto
@@ -65,6 +70,53 @@ pub struct RunArgs {
     /// The command and its arguments, after `--`.
     #[arg(last = true, required = true, value_name = "COMMAND")]
     pub cmd: Vec<String>,
+}
+
+/// `pooltime secrets add <collection> [--env FILE:NAME,…]… [--file PATH]…`.
+#[derive(Debug, Args)]
+pub struct AddArgs {
+    /// The collection, e.g. Deploy.
+    pub collection: String,
+    /// An env file and the keys of it to add (repeatable), e.g. '~/.infra.env:API_TOKEN,DB_URL'.
+    #[arg(long = "env", value_name = "FILE:NAME,...")]
+    pub env: Vec<String>,
+    /// A file in your home folder to add whole (repeatable); it is restored at the same path,
+    /// mode 0600, on the machine a session moves to.
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<String>,
+}
+
+/// `add`: with the owner's unlocked `bw`.
+fn add_with(a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
+    use crate::secrets::add;
+    let session = std::env::var("BW_SESSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(Secret::new)
+        .ok_or_else(|| anyhow!(add::UNLOCK_FIRST))?;
+    let bw_bin = bw::find_bw().ok_or_else(|| anyhow!(bw::INSTALL_HINT))?;
+    let mut spec = add::Spec::default();
+    for e in &a.env {
+        let (file, names) = add::parse_env_arg(e)?;
+        let path = add::expand(&file, home);
+        spec.env.push((file, path, names));
+    }
+    for f in &a.files {
+        spec.files.push((f.clone(), add::expand(f, home)));
+    }
+    let owner = add::OwnerBw {
+        bw: bw_bin,
+        session,
+        private_state: private_state.to_path_buf(),
+    };
+    add::add(
+        &owner,
+        &a.collection,
+        &spec,
+        home,
+        &mut std::io::stdout().lock(),
+    )?;
+    Ok(0)
 }
 
 /// Where the login comes from when the command needs it.
@@ -97,10 +149,14 @@ fn failed(e: &anyhow::Error, err: &mut dyn Write) -> i32 {
 }
 
 fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
+    let home = crate::config::home_dir().context("HOME is not set")?;
+    if let SecretsCmd::Add(a) = &cmd {
+        // The owner's own bw, wherever it runs.
+        return add_with(a, &home, &bw::state_dir(&home));
+    }
     if !cfg!(target_os = "macos") {
         bail!(NEEDS_MACOS);
     }
-    let home = crate::config::home_dir().context("HOME is not set")?;
     let store = FileStore::new(creds_path(&home));
     let dir = bw::state_dir(&home);
     let make = |c: Creds| -> Result<Box<dyn SecretSource>> {
@@ -158,6 +214,7 @@ fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
             Ok(0)
         }
         SecretsCmd::Run(a) => run_with(&a, &store, &make),
+        SecretsCmd::Add(_) => unreachable!("handled above"),
     }
 }
 

@@ -251,6 +251,8 @@ struct Item {
     login: Option<Login>,
     #[serde(default)]
     fields: Option<Vec<Field>>,
+    #[serde(default)]
+    notes: Option<Secret>,
 }
 
 #[derive(Deserialize)]
@@ -408,37 +410,57 @@ impl SecretSource for BwSource {
 
     fn keys(&self, collection: &str) -> Result<(Keys, Vec<String>)> {
         self.unlocked(|session| {
-            let all = self.list_collections(session)?;
-            let ids: Vec<&str> = all
-                .iter()
-                .filter(|c| c.name == collection)
-                .map(|c| c.id.as_str())
-                .collect();
-            let id = match ids[..] {
-                [id] => id,
-                [] => {
-                    let mut seen: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
-                    seen.sort();
-                    let seen = if seen.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        seen.join(", ")
-                    };
-                    bail!("no collection named {collection:?}: the fleet account sees {seen}");
-                }
-                _ => bail!(
-                    "more than one collection is named {collection:?}: rename one in Bitwarden"
-                ),
-            };
-            let out = self.step(
-                &["list", "items", "--collectionid", id],
-                &[("BW_SESSION", session)],
-                "couldn't list the collection's items",
-            )?;
-            let items: Vec<Item> =
-                parse_json(&out).context("bw list items printed something unexpected")?;
-            to_keys(items, id, collection)
+            let (id, items) = self.items(session, collection)?;
+            to_keys(items, &id, collection)
         })
+    }
+
+    fn entries(&self, collection: &str) -> Result<super::Entries> {
+        self.unlocked(|session| {
+            let (id, items) = self.items(session, collection)?;
+            let files = to_files(&items, &id)?;
+            let (keys, _) = to_keys(items, &id, collection)?;
+            Ok(super::Entries { keys, files })
+        })
+    }
+}
+
+impl BwSource {
+    /// The id of the collection named `collection` and its items, with the vault unlocked.
+    fn items(&self, session: &Secret, collection: &str) -> Result<(String, Vec<Item>)> {
+        let all = self.list_collections(session)?;
+        let id = collection_id(&all, collection)?.to_owned();
+        let out = self.step(
+            &["list", "items", "--collectionid", &id],
+            &[("BW_SESSION", session)],
+            "couldn't list the collection's items",
+        )?;
+        let items: Vec<Item> =
+            parse_json(&out).context("bw list items printed something unexpected")?;
+        Ok((id, items))
+    }
+}
+
+/// The id of the one collection named `collection` in `all`, else why not (the names seen).
+fn collection_id<'a>(all: &'a [Collection], collection: &str) -> Result<&'a str> {
+    let ids: Vec<&str> = all
+        .iter()
+        .filter(|c| c.name == collection)
+        .map(|c| c.id.as_str())
+        .collect();
+    match ids[..] {
+        [id] => Ok(id),
+        [] => {
+            let mut seen: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
+            seen.sort();
+            let seen = if seen.is_empty() {
+                "none".to_owned()
+            } else {
+                seen.join(", ")
+            };
+            bail!("no collection named {collection:?}: the fleet account sees {seen}");
+        }
+        _ => bail!("more than one collection is named {collection:?}: rename one in Bitwarden"),
     }
 }
 
@@ -496,11 +518,7 @@ fn to_keys(items: Vec<Item>, id: &str, collection: &str) -> Result<(Keys, Vec<St
         Ok(())
     };
     for item in items {
-        if item
-            .collection_ids
-            .as_ref()
-            .is_some_and(|c| !c.iter().any(|c| c == id))
-        {
+        if !in_collection(&item, id) || item.name.starts_with(super::FILE_PREFIX) {
             continue;
         }
         if item.kind == LOGIN {
@@ -519,6 +537,35 @@ fn to_keys(items: Vec<Item>, id: &str, collection: &str) -> Result<(Keys, Vec<St
         }
     }
     Ok((Keys::from(keys), skipped))
+}
+
+/// Whether `item` is in the collection `id` (an item that doesn't say is taken to be: `bw`
+/// listed it for that collection).
+fn in_collection(item: &Item, id: &str) -> bool {
+    item.collection_ids
+        .as_ref()
+        .is_none_or(|c| c.iter().any(|c| c == id))
+}
+
+/// The file items in `items` of the collection `id`: [`super::FILE_PREFIX`] names, each with its
+/// notes (the file's bytes in base64). Two items for one file are refused.
+fn to_files(items: &[Item], id: &str) -> Result<BTreeMap<String, Secret>> {
+    let mut out = BTreeMap::new();
+    for item in items {
+        if !in_collection(item, id) || !item.name.starts_with(super::FILE_PREFIX) {
+            continue;
+        }
+        let Some(notes) = item.notes.clone().filter(|n| !n.expose().trim().is_empty()) else {
+            continue;
+        };
+        if out.insert(item.name.clone(), notes).is_some() {
+            bail!(
+                "the file {} appears more than once in the collection: remove one in Bitwarden",
+                item.name
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// The longest detail of `bw`'s shown in an error.
@@ -810,6 +857,33 @@ esac
         })
         .unwrap();
         assert!(lock_state_within(&s.state(), Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn file_items_are_files_never_keys() {
+        let stub = items(
+            r#"[{"name":"file:~/.st/signing","type":2,"collectionIds":["c-deploy"],"notes":"AAEC"},
+                {"name":"API_TOKEN","type":1,"collectionIds":["c-deploy"],"login":{"password":"TOKEN-FAKE"}},
+                {"name":"file:~/.st/elsewhere","type":2,"collectionIds":["c-other"],"notes":"AAEC"}]"#,
+        );
+        let (keys, skipped) = stub.source().keys("Deploy").unwrap();
+        assert_eq!(names(&keys), ["API_TOKEN"]);
+        assert!(
+            skipped.is_empty(),
+            "a file item is not a bad key name: {skipped:?}"
+        );
+        let e = stub.source().entries("Deploy").unwrap();
+        assert_eq!(names(&e.keys), ["API_TOKEN"]);
+        assert_eq!(
+            e.files.keys().collect::<Vec<_>>(),
+            ["file:~/.st/signing"],
+            "only the collection's"
+        );
+        assert_eq!(e.files["file:~/.st/signing"].expose(), "AAEC");
+        // One unlock for both, locked after.
+        let steps = stub.steps();
+        assert_eq!(steps.iter().filter(|s| s.contains(" unlock")).count(), 2);
+        assert_eq!(steps.last().map(String::as_str), Some("argv: lock"));
     }
 
     #[test]

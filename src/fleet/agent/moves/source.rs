@@ -11,14 +11,14 @@ use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::record::{HeldCron, Snapshot};
 use super::{
-    conversation, crons, git, home, ignored, pack, transfer, AgentMove, MoveCtx, MoveProfile,
+    conversation, crons, deps, git, home, ignored, pack, transfer, AgentMove, MoveCtx, MoveProfile,
 };
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
@@ -68,6 +68,8 @@ pub struct StartCmd {
     pub session_id: String,
     pub to: String,
     pub force: bool,
+    /// Carry the session's dependencies outside its checkout ([`super::deps`]).
+    pub deps: bool,
 }
 
 /// The source's steps up to the upload.
@@ -105,6 +107,7 @@ pub fn start(ctx: &Arc<MoveCtx>, profile: &str, cmd: StartCmd) -> Result<()> {
             let mut rec = AgentMove::new(&cmd.move_id, &cmd.session_id, MoveSide::Source, &cmd.to);
             rec.profile = Some(profile.to_owned());
             rec.force = cmd.force;
+            rec.carry_deps = cmd.deps;
             ctx.save(&mut rec)?;
             carry_on(ctx, &cmd.move_id)
         }
@@ -161,6 +164,38 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 // move fails the move with the session untouched (packing checks again).
                 let c = cwd.clone();
                 let top = tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
+                if rec.carry_deps && rec.step == MoveStep::Requested {
+                    // Before the session is told: the home folders that would make the pack
+                    // too big for the server are left out (the biggest first), and the env
+                    // keys it uses are compared with Deploy's (if that is quick).
+                    let (cfg, s, home, t, c, profiles, read) = (
+                        prof.dir.clone(),
+                        sid.clone(),
+                        ctx.home.clone(),
+                        top.clone(),
+                        cwd.clone(),
+                        ctx.profile_dirs(),
+                        ctx.deploy_compare.clone(),
+                    );
+                    let (left_out, differs) = tokio::task::spawn_blocking(move || {
+                        let mut found = deps_of(&cfg, &s, &home, &t, &c, &profiles)?;
+                        let before: Vec<PathBuf> =
+                            found.deps.folders.iter().map(|f| f.path.clone()).collect();
+                        let conv = conversation::files(&cfg, &s);
+                        let rest = deps::compressed_size(conv.iter().map(|(p, _)| p.as_path()));
+                        found.fit(pack::PACK_MAX.saturating_sub(rest + PACK_MARGIN));
+                        let left_out: Vec<PathBuf> = before
+                            .into_iter()
+                            .filter(|b| !found.deps.folders.iter().any(|f| f.path == *b))
+                            .collect();
+                        let differs = deploy_differs(&found.deps, &home, read, COMPARE_WITHIN);
+                        anyhow::Ok((left_out, differs))
+                    })
+                    .await??;
+                    rec.deps_left_out = left_out;
+                    rec.deps_not_compared = differs.is_none();
+                    rec.deps_differs = differs.unwrap_or_default();
+                }
                 rec.step = MoveStep::WindingDown;
                 rec.detail = None;
                 if rec.snapshot.is_none() {
@@ -224,7 +259,8 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 ctx.save(rec)?;
             }
             MoveStep::Packing => {
-                let (cfg, r) = (prof.dir.clone(), rec.clone());
+                let (cfg, r, home) = (prof.dir.clone(), rec.clone(), ctx.home.clone());
+                let profiles = ctx.profile_dirs();
                 let (machine, out, bundle, carried) = (
                     ctx.machine.clone(),
                     ctx.file(&rec.id, "pack"),
@@ -234,9 +270,15 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 let held = ctx.packing.clone().lock_owned().await;
                 let packed = tokio::task::spawn_blocking(move || {
                     let _held = held;
-                    make_pack(&cfg, &r, &machine, &out, &bundle, &carried)
+                    let places = PackPlaces {
+                        cfg: &cfg,
+                        home: &home,
+                        profiles: &profiles,
+                    };
+                    make_pack(&places, &r, &machine, &out, &bundle, &carried)
                 })
                 .await??;
+                rec.deps_summary = packed.deps_summary;
                 rec.ref_name = packed.code.wip_ref.clone();
                 rec.warning = unpushed_warning(&packed.code.other_unpushed);
                 rec.code = Some(packed.code);
@@ -275,7 +317,10 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 }
                 rec.pack = Some(pack);
                 rec.step = MoveStep::Uploaded;
-                rec.detail = rec.warning.clone();
+                rec.detail = [rec.deps_summary.clone(), rec.warning.clone()]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|a, b| format!("{a}; {b}"));
                 ctx.save(rec)?;
                 let _ = std::fs::remove_file(&file);
                 return Ok(());
@@ -698,18 +743,105 @@ struct Packed {
     code: git::CodeState,
     cron_ids: Vec<String>,
     skipped: Vec<crate::fleet::proto::Skipped>,
+    /// What goes with the session from outside its checkout, for the owner.
+    deps_summary: Option<String>,
+}
+
+/// Room kept in a pack for its code bundle and ignored files when home folders are fitted in
+/// before the wind-down (the pack is checked again when it is made).
+const PACK_MARGIN: u64 = 16 << 20;
+
+/// What the session (in the profile at `cfg`) depends on outside its checkout `top`.
+fn deps_of(
+    cfg: &Path,
+    sid: &str,
+    home: &Path,
+    top: &Path,
+    cwd: &Path,
+    profiles: &[PathBuf],
+) -> Result<deps::Found> {
+    let transcript =
+        conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
+    deps::detect(
+        &transcript,
+        &deps::Places {
+            home,
+            top,
+            cwd,
+            cfg,
+            profiles,
+        },
+    )
+}
+
+/// The longest a source waits to compare a session's env keys with Deploy's (before the
+/// session is told anything).
+const COMPARE_WITHIN: Duration = Duration::from_secs(20);
+
+/// The env keys the session uses whose value in Deploy (read with `read`) differs from the one
+/// in its env file here: names only, the values compared by hash in memory and never kept.
+/// `None` (not compared) when Deploy can't be read here (no login for the fleet, `bw` busy, an
+/// error) or reading it takes longer than `within` (the read is left to finish on its own).
+fn deploy_differs(
+    d: &deps::Deps,
+    home: &Path,
+    read: super::DeployRead,
+    within: Duration,
+) -> Option<Vec<String>> {
+    let wanted: Vec<(PathBuf, Vec<String>)> = d
+        .env_files
+        .iter()
+        .filter(|e| !e.keys.is_empty())
+        .map(|e| (e.path.clone(), e.keys.clone()))
+        .collect();
+    if wanted.is_empty() {
+        return Some(Vec::new());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    // Not read (no login here, `bw` busy, an error) or not in time: not compared, and said.
+    let Ok(Ok(entries)) = rx.recv_timeout(within) else {
+        return None;
+    };
+    let digest = crate::secrets::add::digest;
+    let mut out = Vec::new();
+    for (path, keys) in wanted {
+        let Ok(text) = std::fs::read_to_string(home.join(&path)) else {
+            continue;
+        };
+        let values = crate::secrets::envfile::values(&text);
+        for k in &keys {
+            if let (Some(here), Some(there)) = (values.get(k), entries.keys.get(k)) {
+                if digest(here.expose()) != digest(there.expose()) && !out.contains(k) {
+                    out.push(k.clone());
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Where [`make_pack`] looks.
+struct PackPlaces<'a> {
+    cfg: &'a Path,
+    home: &'a Path,
+    /// The profile folders here (never carried as home folders).
+    profiles: &'a [PathBuf],
 }
 
 /// Pack the stopped session: refuse a checkout that can't move, keep its work tree in the WIP
 /// ref, bundle its commits, and write the pack (conversation, ignored files, crons, hints).
 fn make_pack(
-    cfg: &Path,
+    places: &PackPlaces<'_>,
     rec: &AgentMove,
     machine: &str,
     out: &Path,
     bundle: &Path,
     carried: &Path,
 ) -> Result<Packed> {
+    let (cfg, home) = (places.cfg, places.home);
     let sid = rec.session_id.as_str();
     let cwd = rec
         .workdir
@@ -793,8 +925,23 @@ fn make_pack(
         .as_deref()
         .map(|j| launch_flags(cfg, j))
         .unwrap_or_default();
+    let mut found = if rec.carry_deps {
+        let mut f = deps_of(cfg, sid, home, &top, &cwd, places.profiles)?;
+        let why = format!(
+            "it would make the move's pack over its {} limit",
+            deps::mib(pack::PACK_MAX)
+        );
+        for left in &rec.deps_left_out {
+            f.drop_folder(left, &why);
+        }
+        f.deps.deploy_differs = rec.deps_differs.clone();
+        f.deps.deploy_not_compared = rec.deps_not_compared;
+        Some(f)
+    } else {
+        None
+    };
     git::bundle(&code, bundle)?;
-    let manifest = pack::Manifest {
+    let mut manifest = pack::Manifest {
         version: pack::VERSION,
         move_id: rec.id.clone(),
         session_id: sid.to_owned(),
@@ -826,9 +973,25 @@ fn make_pack(
             pinned,
             color,
             order,
+            deps: found.as_ref().map(|f| f.deps.clone()),
         },
     };
-    let written = pack::write(&manifest, Some(bundle), Some(&top), &conv, out);
+    // Over the server's limit with home folders in it: the biggest goes, and it is made again.
+    let written = loop {
+        let entries = found.as_ref().map(|f| f.entries.as_slice()).unwrap_or(&[]);
+        let w = pack::write_with(&manifest, Some(bundle), Some(&top), &conv, entries, out);
+        let over = matches!(&w, Err(e) if e.downcast_ref::<pack::OverCap>().is_some());
+        match found.as_mut() {
+            Some(f) if over => {
+                if !f.drop_biggest() {
+                    break w;
+                }
+                manifest.extra.deps = Some(f.deps.clone());
+            }
+            _ => break w,
+        }
+    };
+    let deps_summary = found.as_ref().and_then(|f| f.deps.summary());
     let _ = std::fs::remove_file(bundle);
     written?;
     let mut skipped = sel.skipped;
@@ -837,6 +1000,7 @@ fn make_pack(
         code,
         cron_ids: durable.into_iter().map(|(_, t)| t.id).collect(),
         skipped,
+        deps_summary,
     })
 }
 
@@ -1479,6 +1643,48 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deploy_that_cant_be_read_is_not_compared() {
+        use crate::secrets::{Entries, Keys, Secret};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(".infra.env"),
+            "export A=here\nexport B=same\n",
+        )
+        .unwrap();
+        let d = deps::Deps {
+            env_files: vec![deps::EnvNeed {
+                path: ".infra.env".into(),
+                keys: vec!["A".into(), "B".into()],
+            }],
+            ..deps::Deps::default()
+        };
+        let busy: super::super::DeployRead =
+            Arc::new(|| Err(crate::secrets::bw::Busy(Duration::ZERO).into()));
+        assert_eq!(deploy_differs(&d, tmp.path(), busy, COMPARE_WITHIN), None);
+        let slow: super::super::DeployRead = Arc::new(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(Entries::default())
+        });
+        assert_eq!(
+            deploy_differs(&d, tmp.path(), slow, Duration::from_millis(50)),
+            None
+        );
+        let read: super::super::DeployRead = Arc::new(|| {
+            Ok(Entries {
+                keys: Keys::from(std::collections::BTreeMap::from([
+                    ("A".to_owned(), Secret::new("there")),
+                    ("B".to_owned(), Secret::new(" same ")),
+                ])),
+                files: Default::default(),
+            })
+        });
+        assert_eq!(
+            deploy_differs(&d, tmp.path(), read, COMPARE_WITHIN),
+            Some(vec!["A".to_owned()])
+        );
+    }
 
     #[test]
     fn launch_flags_are_read_from_respawn_flags() {

@@ -113,6 +113,10 @@ pub struct MoveRecord {
     pub target_done: bool,
     #[serde(default)]
     pub force: bool,
+    /// Both machines carry a session's dependencies outside its checkout
+    /// ([`crate::fleet::proto::capability::MOVE_DEPS`]): the source is asked to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deps: bool,
     /// The session's name, passed on resume.
     #[serde(default)]
     pub name: String,
@@ -214,6 +218,7 @@ impl MoveRecord {
             source_done: false,
             target_done: false,
             force,
+            deps: false,
             name,
             model: None,
             repo,
@@ -260,6 +265,7 @@ impl MoveRecord {
             session_id: self.session_id.clone(),
             to: self.to.clone(),
             force: self.force,
+            deps: self.deps,
         }
     }
 
