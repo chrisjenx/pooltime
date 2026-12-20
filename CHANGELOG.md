@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.39.0](https://github.com/chrisjenx/pooltime/compare/v1.38.0...v1.39.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** a move checks the target before stopping the session (--check for a dry run) ([#239](https://github.com/chrisjenx/pooltime/issues/239)) ([e95bfa6](https://github.com/chrisjenx/pooltime/commit/e95bfa62da19d91af5f7c38e062cd16647709924))
+* **plugin:** /pooltime:move-remote and /pooltime:move-local, and a machine picker for /pooltime:move ([#238](https://github.com/chrisjenx/pooltime/issues/238)) ([c8eb49e](https://github.com/chrisjenx/pooltime/commit/c8eb49e234d62864863183518cca48bf722bdf05))
+
+
+### Bug Fixes
+
+* **fleet:** a session on a detached HEAD with uncommitted work moves, and a failed move tells the session why ([#233](https://github.com/chrisjenx/pooltime/issues/233)) ([8e0c2cf](https://github.com/chrisjenx/pooltime/commit/8e0c2cf193a6a24f929e93014855bfb54bc17556))
+
 ## [1.38.0](https://github.com/chrisjenx/pooltime/compare/v1.37.1...v1.38.0) (2026-12-20)
 
 
