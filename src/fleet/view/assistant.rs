@@ -1548,11 +1548,30 @@ impl App {
             Some(_) => {}
         }
         self.assistant.draft.clear();
-        self.card_typing(false);
+        // Done with this one: back to the list, on the next item that needs you.
+        self.assistant.card = None;
+        self.assistant_next_after(id);
         Action::AssistantAnswer {
             id,
             text,
             force: false,
+        }
+    }
+
+    /// Put the cursor on the item that needs you after item `id` (round to the first), where
+    /// there is another; else leave it where it is.
+    fn assistant_next_after(&mut self, id: i64) {
+        let ids: Vec<i64> = match &self.assistant.overview {
+            Some(ov) => self.assistant_items(&ov.needs_you).map(|i| i.id).collect(),
+            None => return,
+        };
+        let next = match ids.iter().position(|&i| i == id) {
+            Some(p) => ids[p + 1..].iter().chain(&ids[..p]).next().copied(),
+            None => ids.first().copied(),
+        };
+        if let Some(n) = next {
+            self.assistant.sel = Some(Sel::Item(n));
+            self.assistant_fix();
         }
     }
 

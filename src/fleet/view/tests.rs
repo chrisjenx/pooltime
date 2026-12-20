@@ -2425,8 +2425,8 @@ mod assistant {
             foot.trim(),
             "shop-app · checkout-v2: the session has moved on. Send anyway? y send · n cancel"
         );
-        // The input line shows the reply that is waiting, grey.
-        let input = &lines[row_with(&lines, "❯")];
+        // The input line (above the footer's rule) shows the reply that is waiting, grey.
+        let input = &lines[lines.len() - 3];
         assert_eq!(input.trim(), "❯ go ahead");
         // Only `y` sends. Enter (meant for something else) and other keys do not.
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
@@ -4469,6 +4469,59 @@ mod assistant {
         assert_eq!(ch(&mut a, 'n'), Action::None);
         assert!(a.assistant.writing(), "the card is open, writing");
         assert_eq!(a.assistant.draft.text, "fix it");
+    }
+
+    #[test]
+    fn a_reply_sent_from_the_card_closes_it_and_moves_to_the_next_that_needs_you() {
+        let other = |id: i64, name: &str| {
+            item(
+                id,
+                &format!("laptop-{name}"),
+                "shop-site",
+                name,
+                "held",
+                "Fix the meta tags?",
+            )
+        };
+        let mut a = card_app_with(
+            vec![
+                other(2, "seo-fixes"),
+                card_item(1, "held", |_| {}),
+                other(3, "img-sizes"),
+            ],
+            vec![],
+            vec![],
+        );
+        let on = |a: &App, name: &str| {
+            let lines = lines_of(a, 120, 30);
+            lines[row_with(&lines, name)].starts_with("❯ ")
+        };
+        press(&mut a, KeyCode::Down);
+        assert!(on(&a, "checkout-v2"));
+        ch(&mut a, ' ');
+        type_text(&mut a, "go");
+        assert!(matches!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer { id: 1, .. }
+        ));
+        assert!(
+            !screen(&a, 120, 30).contains("OK to run it?"),
+            "the card closed"
+        );
+        assert!(!a.assistant.writing());
+        assert!(on(&a, "img-sizes"), "the next one that needs you");
+        // From the last one it goes round to the first.
+        ch(&mut a, ' ');
+        type_text(&mut a, "yes");
+        press(&mut a, KeyCode::Enter);
+        assert!(on(&a, "seo-fixes"));
+        // With no other, the cursor stays where it was.
+        let mut a = card_app();
+        ch(&mut a, ' ');
+        type_text(&mut a, "go");
+        press(&mut a, KeyCode::Enter);
+        assert!(!screen(&a, 120, 30).contains("OK to run it?"));
+        assert!(on(&a, "checkout-v2"));
     }
 
     #[test]

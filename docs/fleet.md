@@ -1717,21 +1717,22 @@ offline, or an older agent), Recent is the assistant's activity for the session 
 "Assistant activity". A card for a reply the assistant sent shows "✓ I answered: …" and "Why I
 answered: …", and its keys are review keys.
 
-The card opens for **reading**: nothing you type goes to the session. Letters are commands (`o` opens
-the session, `t` takes it over or hands it back, `k` / `u` / `w` for a reply the assistant sent at `safe`
-or `autopilot`, `k` / `w` for a shadow reply), and any other letter only says "press space to write".
-`space` starts **writing**, and `1`-`9` fill the reply line with that answer (it stands out in the list)
-and start writing too; a reply of your own on the line is never swapped for one ("esc again to clear
-first"), while an answer picked and left as it was is. While writing, every key is text and the footer names who it goes to (`writing to
-shop-app · checkout-v2 · enter send · esc stop writing`); `enter` sends what is on the line (if the
-session has moved on, or could not be checked, the footer asks `shop-app · checkout-v2: the session has
-moved on. Send anyway? y send · n cancel`, with the reply on the input line; Enter never sends it, and
-`n` puts the reply back on the line), and `esc` stops writing and keeps the line: `enter` then goes back
-to writing it (the footer says "enter to keep writing"), a `w` note leaves it alone, and a second `esc`
-goes back to the list with the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal (the reply line
-stays put). If the server refuses a reply, the words come back on the line. A profile that keeps no text
-shows "(text isn't kept for this profile)" in place of what it doesn't have (the live question, when the
-session still shows it).
+The card opens for **reading**: nothing you type goes to the session. Letters are commands (`o` opens the
+session, `t` takes it over or hands it back, `k` / `u` / `w` for a reply the assistant sent at `safe` or
+`autopilot`, `k` / `w` for a shadow reply), and any other letter only says "press space to write". `space`
+starts **writing**, and `1`-`9` fill the reply line with that answer (it stands out in the list) and start
+writing too; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
+an answer picked and left as it was is. While writing, every key is text and the footer names who it goes
+to (`writing to shop-app · checkout-v2 · enter send · esc stop writing`); `enter` sends what is on the
+line and closes the card, the cursor on the next item that needs you (if the session has moved on, or
+could not be checked, the footer asks `shop-app · checkout-v2: the session has moved on. Send anyway? y
+send · n cancel`, with the reply on the input line; Enter never sends it, and `n` puts the reply back on
+the line), and `esc` stops writing and keeps the line: `enter` then goes back to writing it (the footer
+says "enter to keep writing"), a `w` note leaves it alone, and a second `esc` goes back to the list with
+the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal
+(the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that
+keeps no text shows "(text isn't kept for this profile)" in place of what it doesn't have (the live
+question, when the session still shows it).
 
 The same from the command line, for a script or a quick change:
 
