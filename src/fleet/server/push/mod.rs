@@ -119,8 +119,8 @@ pub fn load(cfg: &PushCfg) -> anyhow::Result<Fcm> {
 }
 
 /// What kind of notification a push is. Each is an Android notification channel (so its sound
-/// and importance can be changed in the system settings), an FCM delivery priority, an APNs
-/// interruption level, and the group (Android) or thread (iOS) its notifications stack in.
+/// and importance can be changed in the system settings), an FCM delivery priority and an APNs
+/// interruption level. Session pushes of every kind stack together ([`Notice::group`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Category {
     /// "Needs you": a session asks a question or waits for approval.
@@ -144,7 +144,7 @@ impl Category {
         }
     }
 
-    /// The group (`data.group`) and APNs `thread-id` its notifications stack under.
+    /// Its name (`data.category` of a data-only message); the group a test or error stacks in.
     pub fn key(&self) -> &'static str {
         match self {
             Category::NeedsInput => "needs_input",
@@ -202,6 +202,13 @@ pub struct PushPrefs {
     pub reminders: bool,
     /// Minutes between reminders: one of [`REMINDER_MINUTES`].
     pub reminder_minutes: u32,
+    /// The app draws its own notifications (one per session, grouped by profile): it gets
+    /// data-only messages ([`Notice::message`]). Android apps from the quiet-push change on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub draws: bool,
+    /// The app removes a session's notification on a `clear` message ([`Notice::clear`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clears: bool,
 }
 
 impl Default for PushPrefs {
@@ -211,6 +218,8 @@ impl Default for PushPrefs {
             finished: true,
             reminders: true,
             reminder_minutes: 15,
+            draws: false,
+            clears: false,
         }
     }
 }
@@ -255,14 +264,24 @@ impl PushToken {
 /// One notification, before it is addressed to a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
+    /// With names, the session's name; else "pooltime" (a move push says where it went).
     pub title: String,
+    /// With names, what happened ("Needs your input"); else the generic sentence.
     pub body: String,
-    /// `data.event`: `needs_input`, `reminder`, `finished`, `held` or `test`.
+    /// `data.event`: `needs_input`, `reminder`, `finished`, `held`, `moved`, `move_stuck`,
+    /// `move_failed`, `test` or `clear`.
     pub event: String,
     pub category: Category,
     pub session: Option<String>,
     /// No sound: a later push of one catch-up batch (only the first of it sounds).
     pub silent: bool,
+    /// The session's name (cut to [`NAME_MAX`]), only with `include_names`.
+    pub name: Option<String>,
+    /// The session's profile label, only with `include_names` and a fleet of ≥ 2 profiles.
+    pub profile: Option<String>,
+    /// A silent message that removes the notification of `session` (or, without one, every
+    /// "finished" notification) from the phone: [`Notice::clear`].
+    pub clear: bool,
 }
 
 /// How many distinct Claude Code profiles the snapshot's sessions span (sessions from old agents,
@@ -275,42 +294,54 @@ pub fn profile_count(snap: &Snapshot) -> usize {
         .len()
 }
 
+/// `name` cut to [`NAME_MAX`] characters, with `…` when it was longer.
+fn cut_name(name: &str) -> String {
+    let mut n: String = name.chars().take(NAME_MAX).collect();
+    if name.chars().count() > NAME_MAX {
+        n.pop();
+        n.push('…');
+    }
+    n
+}
+
 impl Notice {
     /// The notice for `t`: generic wording unless `include_names`, never transcript text (the
-    /// session's name is the only text of a session it carries). With
-    /// names, and when the fleet's sessions span `profiles` ≥ 2 profiles, the body starts with
-    /// the session's profile label ("Work · …").
+    /// session's name is the only text of a session it carries). With names the title is the
+    /// session's name and the body what happened, and, when the fleet's sessions span
+    /// `profiles` ≥ 2 profiles, it carries the session's profile label (a subtitle, a group).
     pub fn of(t: &Transition, include_names: bool, profiles: usize) -> Notice {
-        let body = match (include_names, t.event) {
-            (false, PushEvent::NeedsInput) => "A session needs your input".to_string(),
-            (false, PushEvent::Finished) => "A session finished".to_string(),
-            (false, PushEvent::Held) => "A session needs you".to_string(),
-            (false, PushEvent::Reminder) => "A session still needs your input".to_string(),
-            (true, event) => {
-                let mut name: String = t.name.chars().take(NAME_MAX).collect();
-                if t.name.chars().count() > NAME_MAX {
-                    name.pop();
-                    name.push('…');
-                }
-                let text = match event {
-                    PushEvent::NeedsInput => format!("{name} needs your input"),
-                    PushEvent::Finished => format!("{name} finished"),
-                    PushEvent::Held => format!("{name} needs you"),
-                    PushEvent::Reminder => format!("{name} still needs your input"),
-                };
-                match t.profile_label.as_deref().filter(|_| profiles >= 2) {
-                    Some(label) => format!("{label} · {text}"),
-                    None => text,
-                }
-            }
+        let (title, body, name, profile) = if include_names {
+            let body = match t.event {
+                PushEvent::NeedsInput => "Needs your input",
+                PushEvent::Finished => "Finished",
+                PushEvent::Held => "Needs you",
+                PushEvent::Reminder => "Still needs your input",
+            };
+            let name = cut_name(&t.name);
+            let profile = t
+                .profile_label
+                .clone()
+                .filter(|l| profiles >= 2 && !l.trim().is_empty());
+            (name.clone(), body.to_string(), Some(name), profile)
+        } else {
+            let body = match t.event {
+                PushEvent::NeedsInput => "A session needs your input",
+                PushEvent::Finished => "A session finished",
+                PushEvent::Held => "A session needs you",
+                PushEvent::Reminder => "A session still needs your input",
+            };
+            ("pooltime".to_string(), body.to_string(), None, None)
         };
         Notice {
-            title: "pooltime".into(),
+            title,
             body,
             event: t.event.as_str().into(),
             category: Category::of(t.event),
             session: Some(t.session_id.clone()),
             silent: false,
+            name,
+            profile,
+            clear: false,
         }
     }
 
@@ -322,13 +353,88 @@ impl Notice {
             category: Category::System,
             session: None,
             silent: false,
+            name: None,
+            profile: None,
+            clear: false,
         }
     }
 
-    /// The FCM `Message` for device `token`. A `legacy` device (an app from before categories,
-    /// which registered without notification settings) has only the `waiting` channel: it gets
-    /// every notice there, at high priority, as before.
-    pub fn message(&self, token: &str, legacy: bool) -> Value {
+    /// Remove session `session`'s notification from the phone (it no longer needs input, or
+    /// is gone).
+    pub fn clear(session: &str) -> Notice {
+        Notice {
+            session: Some(session.to_owned()),
+            ..Notice::clear_finished()
+        }
+    }
+
+    /// Remove every "finished" notification from the phone (the owner is at a view, which
+    /// shows them).
+    pub fn clear_finished() -> Notice {
+        Notice {
+            title: String::new(),
+            body: String::new(),
+            event: "clear".into(),
+            category: Category::System,
+            session: None,
+            silent: true,
+            name: None,
+            profile: None,
+            clear: true,
+        }
+    }
+
+    /// The text apps that draw nothing themselves showed before titles were names: "pooltime"
+    /// over "Work · fix-login needs your input" (Android notification messages have no
+    /// subtitle, and an old app expects it).
+    fn classic(&self) -> (String, String) {
+        let Some(name) = &self.name else {
+            return (self.title.clone(), self.body.clone());
+        };
+        let mut what = self.body.clone();
+        if let Some(first) = what.get(..1) {
+            what = first.to_lowercase() + &what[1..];
+        }
+        let text = format!("{name} {what}");
+        let body = match &self.profile {
+            Some(label) => format!("{label} · {text}"),
+            None => text,
+        };
+        ("pooltime".into(), body)
+    }
+
+    /// The body as an app that draws nothing itself shows it ([`Notice::classic`]).
+    pub fn classic_body(&self) -> String {
+        self.classic().1
+    }
+
+    /// The group (Android) or thread (iOS) it stacks in: the profile label when it carries one,
+    /// else `pooltime`; tests and errors stack apart (`system`).
+    pub fn group(&self) -> &str {
+        match (self.category, &self.profile) {
+            (Category::System, _) => Category::System.key(),
+            (_, Some(label)) => label,
+            (_, None) => "pooltime",
+        }
+    }
+
+    /// The FCM `Message` for `device`. A legacy device (an app from before categories, which
+    /// registered without notification settings) has only the `waiting` channel: it gets every
+    /// notice there, at high priority, as before. An Android app that draws its own
+    /// notifications (`draws`) gets a data-only message. A clear goes only to apps that take it
+    /// (`clears`; the caller checks).
+    pub fn message(&self, device: &PushToken) -> Value {
+        let token = device.token.as_str();
+        if self.clear {
+            return self.clear_message(token);
+        }
+        let legacy = device.prefs.is_none();
+        let draws = device.prefs.is_some_and(|p| p.draws)
+            && device.platform == super::auth::Platform::Android;
+        if draws {
+            return self.data_message(token);
+        }
+        let ios = device.platform == super::auth::Platform::Ios;
         let mut data = json!({ "event": self.event });
         let c = self.category;
         let (channel, priority) = if legacy {
@@ -342,15 +448,25 @@ impl Notice {
         if (legacy || c.sound()) && !self.silent {
             aps["sound"] = json!("default");
         }
+        let (title, body) = if legacy || !ios {
+            self.classic()
+        } else {
+            (self.title.clone(), self.body.clone())
+        };
+        let alert = json!({ "title": title, "body": body });
         if !legacy {
-            data["group"] = json!(c.key());
-            aps["thread-id"] = json!(c.key());
+            data["group"] = json!(self.group());
+            aps["thread-id"] = json!(self.group());
             let level = if self.silent {
                 "passive"
             } else {
                 c.apns_level()
             };
             aps["interruption-level"] = json!(level);
+            if let (true, Some(label)) = (ios, &self.profile) {
+                // The whole alert, so it reads the same whether FCM merges or replaces it.
+                aps["alert"] = json!({ "title": title, "body": body, "subtitle": label });
+            }
         }
         let mut apns = json!({ "payload": { "aps": aps } });
         if let Some(id) = &self.session {
@@ -366,10 +482,53 @@ impl Notice {
         }
         json!({
             "token": token,
-            "notification": { "title": self.title, "body": self.body },
+            "notification": alert,
             "data": data,
             "android": android,
             "apns": apns,
+        })
+    }
+
+    /// For an Android app that draws its own notifications: everything in `data` (FCM data
+    /// values are strings), delivered to the app even in the background.
+    fn data_message(&self, token: &str) -> Value {
+        let c = self.category;
+        let mut data = json!({
+            "event": self.event,
+            "title": self.title,
+            "body": self.body,
+            "category": c.key(),
+            "channel": c.channel(),
+            "group": self.group(),
+            "silent": if self.silent { "true" } else { "false" },
+        });
+        let mut android = json!({ "priority": c.android_priority() });
+        if let Some(label) = &self.profile {
+            data["profile"] = json!(label);
+        }
+        if let Some(id) = &self.session {
+            data["session"] = json!(id);
+            data["url"] = json!(format!("pooltime://session/{id}"));
+            android["collapse_key"] = json!(id);
+        }
+        json!({ "token": token, "data": data, "android": android })
+    }
+
+    /// A clear: data only, Android `normal` priority, an APNs background push (no alert, no
+    /// sound; iOS may throttle or drop it).
+    fn clear_message(&self, token: &str) -> Value {
+        let data = match &self.session {
+            Some(id) => json!({ "event": "clear", "session": id }),
+            None => json!({ "event": "clear", "scope": "finished" }),
+        };
+        json!({
+            "token": token,
+            "data": data,
+            "android": { "priority": "normal" },
+            "apns": {
+                "headers": { "apns-push-type": "background", "apns-priority": "5" },
+                "payload": { "aps": { "content-available": 1 } },
+            },
         })
     }
 }
@@ -414,6 +573,30 @@ pub struct Dispatcher {
     step: Duration,
     /// The last failure logged: the same one again (a configuration error, every send) is not.
     last_failure: Option<String>,
+    /// What each device's shade shows of each session, as far as this server sent it:
+    /// (device token, session) → the kind of the last push that reached it.
+    shown: HashMap<(String, String), Shown>,
+}
+
+/// The kind of a session's notification on a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// Needs input, a reminder or a held item: removed once the session no longer waits.
+    Waiting,
+    /// Finished: removed when the owner comes to a view.
+    Finished,
+    /// A move: removed only with its session.
+    Other,
+}
+
+impl Shown {
+    fn of(c: Category) -> Shown {
+        match c {
+            Category::NeedsInput | Category::Reminder => Shown::Waiting,
+            Category::Finished => Shown::Finished,
+            Category::System => Shown::Other,
+        }
+    }
 }
 
 impl Dispatcher {
@@ -423,7 +606,34 @@ impl Dispatcher {
             until: None,
             step: Duration::ZERO,
             last_failure: None,
+            shown: HashMap::new(),
         }
+    }
+
+    /// The notifications to remove now: of sessions that no longer wait (`live` and not
+    /// `waiting`), and of every session no longer `known` at all. Forgotten here as they are
+    /// returned, `(device token, session)`.
+    fn stale(
+        &mut self,
+        waiting: impl Fn(&str) -> bool,
+        live: impl Fn(&str) -> bool,
+        known: impl Fn(&str) -> bool,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        self.shown.retain(|(token, id), kind| {
+            let gone = !known(id) || (*kind == Shown::Waiting && live(id) && !waiting(id));
+            if gone {
+                out.push((token.clone(), id.clone()));
+            }
+            !gone
+        });
+        out.sort();
+        out
+    }
+
+    /// The owner came to a view: the "finished" notifications are to go.
+    fn forget_finished(&mut self) {
+        self.shown.retain(|_, k| *k != Shown::Finished);
     }
 
     fn backing_off(&self) -> bool {
@@ -432,16 +642,20 @@ impl Dispatcher {
 
     /// Send `notice` to one device and handle the answer.
     pub async fn send(&mut self, auth: &FleetAuth, notice: &Notice, device: &PushToken) -> Outcome {
-        let outcome = self
-            .fcm
-            .send(&notice.message(&device.token, device.prefs.is_none()))
-            .await;
+        let outcome = self.fcm.send(&notice.message(device)).await;
         match &outcome {
             Outcome::Sent => {
                 self.step = Duration::ZERO;
                 self.last_failure = None;
+                if let (Some(id), false) = (&notice.session, notice.clear) {
+                    self.shown.insert(
+                        (device.token.clone(), id.clone()),
+                        Shown::of(notice.category),
+                    );
+                }
             }
             Outcome::Unregistered => {
+                self.shown.retain(|(t, _), _| *t != device.token);
                 if let Err(e) = auth.push_drop(&device.token) {
                     tracing::warn!(error = %e, "could not forget an unregistered push token");
                 }
@@ -714,6 +928,8 @@ pub fn spawn(state: &Arc<FleetState>) {
         // answer it, before this loop looks again, so its claim is matched to the wait by when
         // each side read the fleet.
         let mut last_read_ms = 0;
+        // Whether the owner was at a view on the previous tick.
+        let mut was_active = false;
         loop {
             {
                 let Some(state) = weak.upgrade() else { return };
@@ -750,6 +966,11 @@ pub fn spawn(state: &Arc<FleetState>) {
                 // The presence gate: while the owner is at a view nothing goes, and what still
                 // matters goes once they have been away `idle_after`.
                 let active = state.presence.active(now, cfg.idle_after);
+                let waiting: HashSet<&str> = detector
+                    .waits()
+                    .iter()
+                    .map(|(w, _)| w.session_id.as_str())
+                    .collect();
                 {
                     let mut sender = sender.lock().await;
                     let Sender {
@@ -782,11 +1003,6 @@ pub fn spawn(state: &Arc<FleetState>) {
                         );
                     }
                     if !active && !held.is_empty() {
-                        let waiting: HashSet<&str> = detector
-                            .waits()
-                            .iter()
-                            .map(|(w, _)| w.session_id.as_str())
-                            .collect();
                         let seen = |at| state.presence.input_after(at);
                         let due = held.release(
                             |id| waiting.contains(id),
@@ -826,7 +1042,40 @@ pub fn spawn(state: &Arc<FleetState>) {
                             );
                         }
                     }
+                    // Remove from the phones what no longer matters: a wait that ended, a
+                    // session that is gone, and the finishes once the owner is at a view.
+                    let live: HashSet<&str> = snap
+                        .sessions
+                        .iter()
+                        .map(|s| s.info.session_id.as_str())
+                        .collect();
+                    let known = |id: &str| {
+                        live.contains(id)
+                            || snap
+                                .offline_sessions
+                                .iter()
+                                .any(|s| s.info.session_id == id)
+                    };
+                    let gone =
+                        dispatcher.stale(|id| waiting.contains(id), |id| live.contains(id), known);
+                    let arrived = active && !was_active;
+                    if arrived {
+                        dispatcher.forget_finished();
+                    }
+                    if !gone.is_empty() || arrived {
+                        let tally = send_clears(&state.auth, &gone, arrived, dispatcher).await;
+                        if tally != Tally::default() {
+                            tracing::info!(
+                                sent = tally.sent,
+                                dropped = tally.dropped,
+                                failed = tally.failed,
+                                skipped = tally.skipped,
+                                "fleet push: cleared"
+                            );
+                        }
+                    }
                 }
+                was_active = active;
                 // Reminders follow `needs_input`: without it there is nothing to remind of.
                 // None for a session the assistant is handling (its owner was not told yet),
                 // nor while the owner is at a view.
@@ -950,12 +1199,7 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
         MoveStep::Running | MoveStep::CleaningUp | MoveStep::Done
     );
     let name = if include_names && !rec.name.trim().is_empty() {
-        let mut n: String = rec.name.chars().take(NAME_MAX).collect();
-        if rec.name.chars().count() > NAME_MAX {
-            n.pop();
-            n.push('…');
-        }
-        n
+        cut_name(&rec.name)
     } else {
         "A session".to_owned()
     };
@@ -967,6 +1211,9 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
             category: Category::Finished,
             session: Some(rec.session_id.clone()),
             silent: false,
+            name: None,
+            profile: None,
+            clear: false,
         };
     }
     if let (true, false, Some(e)) = (rec.committed(), rec.target_done, rec.error.as_deref()) {
@@ -988,6 +1235,9 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
             category: Category::System,
             session: Some(rec.session_id.clone()),
             silent: false,
+            name: None,
+            profile: None,
+            clear: false,
         };
     }
     Notice {
@@ -997,6 +1247,9 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
         category: Category::System,
         session: Some(rec.session_id.clone()),
         silent: false,
+        name: None,
+        profile: None,
+        clear: false,
     }
 }
 
@@ -1056,6 +1309,46 @@ async fn send_move(
         if o == Outcome::Unregistered {
             limiter.forget(&device.token);
         }
+        count(&mut tally, &o);
+    }
+    tally
+}
+
+/// Remove the notifications `gone` (device token, session) from the phones, and with
+/// `finished` every "finished" one: silent messages to the devices whose app takes them
+/// (`clears`), outside the rate limits (they never crowd out a real push), within a backoff.
+async fn send_clears(
+    auth: &FleetAuth,
+    gone: &[(String, String)],
+    finished: bool,
+    dispatcher: &mut Dispatcher,
+) -> Tally {
+    let mut tally = Tally::default();
+    let devices = match auth.push_tokens(None) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return tally;
+        }
+    };
+    let clears = |d: &&PushToken| d.prefs.is_some_and(|p| p.clears);
+    let mut sends: Vec<(Notice, &PushToken)> = Vec::new();
+    for (token, id) in gone {
+        if let Some(d) = devices.iter().filter(clears).find(|d| d.token == *token) {
+            sends.push((Notice::clear(id), d));
+        }
+    }
+    if finished {
+        for d in devices.iter().filter(clears) {
+            sends.push((Notice::clear_finished(), d));
+        }
+    }
+    for (notice, device) in sends {
+        if dispatcher.backing_off() {
+            tally.skipped += 1;
+            continue;
+        }
+        let o = dispatcher.send(auth, &notice, device).await;
         count(&mut tally, &o);
     }
     tally
@@ -1252,6 +1545,65 @@ mod tests {
     use super::*;
     use crate::fleet::server::auth::FleetAuth;
 
+    fn device_on(
+        token: &str,
+        platform: super::super::auth::Platform,
+        prefs: Option<PushPrefs>,
+    ) -> PushToken {
+        PushToken {
+            token: token.into(),
+            name: "phone".into(),
+            platform,
+            prefs,
+        }
+    }
+
+    /// An Android app from before categories.
+    fn legacy(token: &str) -> PushToken {
+        device_on(token, super::super::auth::Platform::Android, None)
+    }
+
+    /// An Android app with categories that draws nothing itself.
+    fn current(token: &str) -> PushToken {
+        device_on(
+            token,
+            super::super::auth::Platform::Android,
+            Some(PushPrefs::default()),
+        )
+    }
+
+    fn device(token: &str, legacy_app: bool) -> PushToken {
+        if legacy_app {
+            legacy(token)
+        } else {
+            current(token)
+        }
+    }
+
+    /// An Android app that draws its own notifications and takes clears.
+    fn drawing(token: &str) -> PushToken {
+        device_on(
+            token,
+            super::super::auth::Platform::Android,
+            Some(PushPrefs {
+                draws: true,
+                clears: true,
+                ..PushPrefs::default()
+            }),
+        )
+    }
+
+    fn iphone(token: &str) -> PushToken {
+        device_on(
+            token,
+            super::super::auth::Platform::Ios,
+            Some(PushPrefs {
+                clears: true,
+                ..PushPrefs::default()
+            }),
+        )
+    }
+
     fn transition(event: PushEvent, name: &str) -> Transition {
         Transition {
             session_id: "a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c".into(),
@@ -1299,7 +1651,7 @@ mod tests {
         assert_eq!(profile_count(&snap), 1);
         let t = labelled(PushEvent::NeedsInput, "fix-login", "Work");
         assert_eq!(
-            Notice::of(&t, true, profile_count(&snap)).body,
+            Notice::of(&t, true, profile_count(&snap)).classic_body(),
             "fix-login needs your input"
         );
         assert_eq!(profile_count(&snap_with(&[None, None])), 0);
@@ -1311,17 +1663,17 @@ mod tests {
         assert_eq!(profile_count(&snap), 2);
         let t = labelled(PushEvent::NeedsInput, "fix-login", "Work");
         assert_eq!(
-            Notice::of(&t, true, 2).body,
+            Notice::of(&t, true, 2).classic_body(),
             "Work · fix-login needs your input"
         );
         let t = labelled(PushEvent::Finished, "fix-login", "Personal");
         assert_eq!(
-            Notice::of(&t, true, 2).body,
+            Notice::of(&t, true, 2).classic_body(),
             "Personal · fix-login finished"
         );
         // A session from an old agent has no profile: no prefix.
         let t = transition(PushEvent::Finished, "fix-login");
-        assert_eq!(Notice::of(&t, true, 2).body, "fix-login finished");
+        assert_eq!(Notice::of(&t, true, 2).classic_body(), "fix-login finished");
     }
 
     #[test]
@@ -1337,7 +1689,7 @@ mod tests {
         let n = Notice::of(&transition(PushEvent::NeedsInput, "fix-login"), false, 1);
         let id = "a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c";
         assert_eq!(
-            n.message("dev-token", true),
+            n.message(&legacy("dev-token")),
             json!({
                 "token": "dev-token",
                 "notification": {"title": "pooltime", "body": "A session needs your input"},
@@ -1348,7 +1700,7 @@ mod tests {
                          "payload": {"aps": {"sound": "default", "thread-id": id}}},
             })
         );
-        let t = Notice::test().message("x", true);
+        let t = Notice::test().message(&legacy("x"));
         assert_eq!(t["data"], json!({"event": "test"}));
         assert_eq!(t["notification"]["body"], "pooltime test notification");
         assert!(t["android"].get("collapse_key").is_none());
@@ -1391,11 +1743,17 @@ mod tests {
                 category: c,
                 ..Notice::of(&transition(PushEvent::NeedsInput, "x"), false, 1)
             };
-            let m = n.message("dev-token", false);
+            let m = n.message(&current("dev-token"));
             assert_eq!(m["android"]["notification"]["channel_id"], channel);
             assert_eq!(m["android"]["priority"], prio);
-            assert_eq!(m["data"]["group"], key, "the app groups by it");
-            assert_eq!(m["apns"]["payload"]["aps"]["thread-id"], key);
+            // One stack for every session push (per profile with names); tests and errors apart.
+            let group = if c == Category::System {
+                "system"
+            } else {
+                "pooltime"
+            };
+            assert_eq!(m["data"]["group"], group, "the app groups by it");
+            assert_eq!(m["apns"]["payload"]["aps"]["thread-id"], group);
             assert_eq!(m["apns"]["payload"]["aps"]["interruption-level"], level);
         }
         assert_eq!(Category::of(PushEvent::NeedsInput), Category::NeedsInput);
@@ -1404,7 +1762,7 @@ mod tests {
         assert_eq!(Notice::test().category, Category::System);
         let r = Notice::of(&transition(PushEvent::Reminder, "fix-login"), true, 1);
         assert_eq!(
-            (r.category, r.event.as_str(), r.body.as_str()),
+            (r.category, r.event.as_str(), r.classic_body().as_str()),
             (
                 Category::Reminder,
                 "reminder",
@@ -1418,14 +1776,15 @@ mod tests {
     #[test]
     fn finished_is_low_and_passive() {
         let n = Notice::of(&transition(PushEvent::Finished, "fix-login"), false, 1);
-        let m = n.message("dev-token", false);
+        let m = n.message(&current("dev-token"));
         assert_eq!(m["android"]["priority"], "normal");
         assert_eq!(m["android"]["notification"]["channel_id"], "finished");
         let aps = &m["apns"]["payload"]["aps"];
         assert_eq!(aps["interruption-level"], "passive");
         assert!(aps.get("sound").is_none(), "silent: {aps}");
         // The others keep their sound.
-        let m = Notice::of(&transition(PushEvent::NeedsInput, "x"), false, 1).message("t", false);
+        let m =
+            Notice::of(&transition(PushEvent::NeedsInput, "x"), false, 1).message(&current("t"));
         assert_eq!(m["apns"]["payload"]["aps"]["sound"], "default");
     }
 
@@ -1434,7 +1793,7 @@ mod tests {
         // A device that registered without prefs (an app from before categories) gets today's
         // message whatever the category: one `waiting` channel, high priority, its old thread.
         for e in [PushEvent::NeedsInput, PushEvent::Finished] {
-            let m = Notice::of(&transition(e, "x"), false, 1).message("t", true);
+            let m = Notice::of(&transition(e, "x"), false, 1).message(&legacy("t"));
             assert_eq!(m["android"]["notification"]["channel_id"], "waiting");
             assert_eq!(m["android"]["priority"], "high");
             assert!(m["data"].get("group").is_none());
@@ -1443,7 +1802,7 @@ mod tests {
             assert!(aps.get("interruption-level").is_none());
             assert_eq!(aps["sound"], "default");
         }
-        let t = Notice::test().message("t", true);
+        let t = Notice::test().message(&legacy("t"));
         assert_eq!(t["android"]["notification"]["channel_id"], "waiting");
     }
 
@@ -1455,7 +1814,7 @@ mod tests {
                 PushEvent::Reminder,
                 PushEvent::Finished,
             ] {
-                let m = Notice::of(&transition(e, "x"), false, 1).message("t", legacy);
+                let m = Notice::of(&transition(e, "x"), false, 1).message(&device("t", legacy));
                 assert_eq!(m["android"]["collapse_key"], ID);
                 assert_eq!(m["android"]["notification"]["tag"], ID);
                 assert_eq!(m["apns"]["headers"]["apns-collapse-id"], ID);
@@ -1466,7 +1825,7 @@ mod tests {
 
     #[test]
     fn bodies_are_generic_unless_names_are_included() {
-        let f = |e, name: &str, names| Notice::of(&transition(e, name), names, 1).body;
+        let f = |e, name: &str, names| Notice::of(&transition(e, name), names, 1).classic_body();
         assert_eq!(f(PushEvent::Finished, "x", false), "A session finished");
         assert_eq!(
             f(PushEvent::NeedsInput, "fix-login", true),
@@ -1491,9 +1850,20 @@ mod tests {
                 needs_input: true,
                 finished: true,
                 reminders: true,
-                reminder_minutes: 15
+                reminder_minutes: 15,
+                draws: false,
+                clears: false,
             }
         );
+        // Older apps send neither capability, and a stored or echoed one without them reads
+        // the same as before (both are left out while false).
+        assert_eq!(
+            serde_json::to_value(PushPrefs::default()).unwrap(),
+            json!({"needs_input": true, "finished": true, "reminders": true, "reminder_minutes": 15})
+        );
+        let new: PushPrefs =
+            serde_json::from_value(json!({"draws": true, "clears": true})).unwrap();
+        assert!(new.draws && new.clears);
         let m = |n: u32| {
             PushPrefs {
                 reminder_minutes: n,
@@ -1590,12 +1960,16 @@ mod tests {
     fn held_notice_wording() {
         let f = |names| Notice::of(&transition(PushEvent::Held, "fix-login"), names, 1);
         assert_eq!(f(false).body, "A session needs you");
-        assert_eq!(f(true).body, "fix-login needs you");
+        assert_eq!(f(true).classic_body(), "fix-login needs you");
+        assert_eq!(
+            (f(true).title.as_str(), f(true).body.as_str()),
+            ("fix-login", "Needs you")
+        );
         assert_eq!(f(true).event, "held");
         assert_eq!(f(false).title, "pooltime");
         // The name is cut like the generic ones.
         let long = "n".repeat(80);
-        let body = Notice::of(&transition(PushEvent::Held, &long), true, 1).body;
+        let body = Notice::of(&transition(PushEvent::Held, &long), true, 1).classic_body();
         assert_eq!(body.chars().count(), NAME_MAX + " needs you".len());
         assert!(body.contains('…'));
     }
@@ -1603,14 +1977,29 @@ mod tests {
     #[test]
     fn held_notice_follows_the_profile_label_rule() {
         let t = labelled(PushEvent::Held, "fix-login", "Work");
-        assert_eq!(Notice::of(&t, true, 2).body, "Work · fix-login needs you");
-        assert_eq!(Notice::of(&t, true, 1).body, "fix-login needs you");
-        assert_eq!(Notice::of(&t, true, 0).body, "fix-login needs you");
+        assert_eq!(
+            Notice::of(&t, true, 2).classic_body(),
+            "Work · fix-login needs you"
+        );
+        assert_eq!(
+            Notice::of(&t, true, 1).classic_body(),
+            "fix-login needs you"
+        );
+        assert_eq!(
+            Notice::of(&t, true, 0).classic_body(),
+            "fix-login needs you"
+        );
         // The generic text never names the profile.
-        assert_eq!(Notice::of(&t, false, 2).body, "A session needs you");
+        assert_eq!(
+            Notice::of(&t, false, 2).classic_body(),
+            "A session needs you"
+        );
         // No label (an old agent): no prefix.
         let t = transition(PushEvent::Held, "fix-login");
-        assert_eq!(Notice::of(&t, true, 2).body, "fix-login needs you");
+        assert_eq!(
+            Notice::of(&t, true, 2).classic_body(),
+            "fix-login needs you"
+        );
     }
 
     #[test]
@@ -2092,10 +2481,10 @@ mod tests {
             (n.event.as_str(), n.category),
             ("held", Category::NeedsInput)
         );
-        let m = n.message("dev-token", false);
+        let m = n.message(&current("dev-token"));
         assert_eq!(m["android"]["notification"]["channel_id"], "waiting");
         assert_eq!(m["android"]["priority"], "high");
-        assert_eq!(m["data"]["group"], "needs_input");
+        assert_eq!(m["data"]["group"], "pooltime");
         assert_eq!(m["data"]["event"], "held");
     }
 
@@ -2157,7 +2546,7 @@ mod tests {
             assert_eq!(fake.messages().len(), expect, "{prefs:?}");
             if let Some(m) = fake.messages().first() {
                 assert_eq!(m["data"]["event"], "needs_input");
-                assert_eq!(m["data"]["group"], "needs_input");
+                assert_eq!(m["data"]["group"], "pooltime");
                 assert_eq!(m["android"]["notification"]["channel_id"], "waiting");
             }
         }
@@ -2475,5 +2864,328 @@ mod tests {
             }
         }
         assert_eq!(fired, [17], "none while active; the first 5 minutes after");
+    }
+
+    fn named(event: PushEvent, label: &str, profiles: usize) -> Notice {
+        Notice::of(&labelled(event, "fix-login", label), true, profiles)
+    }
+
+    #[test]
+    fn one_tag_per_session_across_categories() {
+        for event in [
+            PushEvent::NeedsInput,
+            PushEvent::Reminder,
+            PushEvent::Finished,
+            PushEvent::Held,
+        ] {
+            for names in [true, false] {
+                let n = Notice::of(&labelled(event, "fix-login", "Work"), names, 2);
+                let m = n.message(&current("t"));
+                assert_eq!(m["android"]["notification"]["tag"], ID, "{event:?}");
+                assert_eq!(m["android"]["collapse_key"], ID);
+                let group = if names { "Work" } else { "pooltime" };
+                assert_eq!(m["data"]["group"], group, "one stack whatever the kind");
+                let m = n.message(&iphone("t"));
+                assert_eq!(m["apns"]["headers"]["apns-collapse-id"], ID);
+                assert_eq!(m["apns"]["payload"]["aps"]["thread-id"], group);
+                let m = n.message(&drawing("t"));
+                assert_eq!(m["android"]["collapse_key"], ID);
+                assert_eq!(m["data"]["session"], ID);
+                assert_eq!(m["data"]["group"], group);
+            }
+        }
+        // Tests and errors stack apart.
+        assert_eq!(Notice::test().group(), "system");
+    }
+
+    #[test]
+    fn named_title_and_profile_subtitle() {
+        let n = named(PushEvent::NeedsInput, "Work", 2);
+        assert_eq!(
+            (n.title.as_str(), n.body.as_str(), n.profile.as_deref()),
+            ("fix-login", "Needs your input", Some("Work"))
+        );
+        // iOS: the name as title, the profile as subtitle, one thread per profile.
+        let m = n.message(&iphone("t"));
+        assert_eq!(
+            m["notification"],
+            json!({"title": "fix-login", "body": "Needs your input"})
+        );
+        let aps = &m["apns"]["payload"]["aps"];
+        assert_eq!(
+            aps["alert"],
+            json!({"title": "fix-login", "body": "Needs your input", "subtitle": "Work"})
+        );
+        assert_eq!(aps["thread-id"], "Work");
+        // An Android app that draws nothing itself keeps today's text (no subtitle there).
+        let m = n.message(&current("t"));
+        assert_eq!(
+            m["notification"],
+            json!({"title": "pooltime", "body": "Work · fix-login needs your input"})
+        );
+        assert_eq!(m["data"]["group"], "Work");
+        // One profile: no label anywhere.
+        let n = named(PushEvent::Finished, "Work", 1);
+        assert_eq!(n.profile, None);
+        let m = n.message(&iphone("t"));
+        assert!(m["apns"]["payload"]["aps"].get("alert").is_none());
+        assert_eq!(m["apns"]["payload"]["aps"]["thread-id"], "pooltime");
+        assert_eq!(m["notification"]["title"], "fix-login");
+        assert_eq!(m["notification"]["body"], "Finished");
+        // The name is cut at 60 characters.
+        let long = "n".repeat(80);
+        let n = Notice::of(&transition(PushEvent::Reminder, &long), true, 1);
+        assert_eq!(n.title.chars().count(), NAME_MAX);
+        assert!(n.title.ends_with('…'));
+        assert_eq!(n.body, "Still needs your input");
+    }
+
+    #[test]
+    fn generic_text_never_names_the_profile_in_any_format() {
+        for event in [PushEvent::NeedsInput, PushEvent::Finished, PushEvent::Held] {
+            let n = Notice::of(&labelled(event, "fix-login", "Work"), false, 3);
+            assert_eq!(n.profile, None);
+            for d in [legacy("t"), current("t"), iphone("t"), drawing("t")] {
+                let m = n.message(&d).to_string();
+                assert!(!m.contains("Work"), "{m}");
+                assert!(!m.contains("fix-login"), "{m}");
+            }
+            let m = n.message(&drawing("t"));
+            assert!(m["data"].get("profile").is_none());
+            assert_eq!(m["data"]["group"], "pooltime");
+            assert_eq!(m["data"]["title"], "pooltime");
+            assert_eq!(
+                n.message(&iphone("t"))["apns"]["payload"]["aps"]["thread-id"],
+                "pooltime"
+            );
+        }
+    }
+
+    #[test]
+    fn draws_device_gets_data_only() {
+        let n = named(PushEvent::NeedsInput, "Work", 2);
+        assert_eq!(
+            n.message(&drawing("dev-token")),
+            json!({
+                "token": "dev-token",
+                "data": {
+                    "event": "needs_input", "session": ID,
+                    "url": format!("pooltime://session/{ID}"),
+                    "title": "fix-login", "body": "Needs your input", "profile": "Work",
+                    "category": "needs_input", "channel": "waiting", "group": "Work",
+                    "silent": "false",
+                },
+                "android": {"priority": "high", "collapse_key": ID},
+            })
+        );
+        let quiet = Notice {
+            silent: true,
+            ..Notice::of(&transition(PushEvent::Finished, "x"), false, 1)
+        };
+        let m = quiet.message(&drawing("t"));
+        assert_eq!(m["data"]["silent"], "true");
+        assert_eq!(m["data"]["channel"], "finished");
+        assert_eq!(m["android"]["priority"], "normal");
+        assert!(m.get("notification").is_none() && m.get("apns").is_none());
+        // Every data value is a string, as FCM requires.
+        assert!(m["data"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(Value::is_string));
+        // `draws` is for Android: an iOS app that set it still gets alerts.
+        let mut ios = iphone("t");
+        ios.prefs = ios.prefs.map(|p| PushPrefs { draws: true, ..p });
+        assert!(n.message(&ios).get("notification").is_some());
+    }
+
+    #[test]
+    fn clear_is_background_and_silent() {
+        let background = json!({
+            "headers": {"apns-push-type": "background", "apns-priority": "5"},
+            "payload": {"aps": {"content-available": 1}},
+        });
+        for d in [drawing("t"), iphone("t")] {
+            assert_eq!(
+                Notice::clear("s1").message(&d),
+                json!({
+                    "token": "t",
+                    "data": {"event": "clear", "session": "s1"},
+                    "android": {"priority": "normal"},
+                    "apns": background,
+                })
+            );
+            assert_eq!(
+                Notice::clear_finished().message(&d),
+                json!({
+                    "token": "t",
+                    "data": {"event": "clear", "scope": "finished"},
+                    "android": {"priority": "normal"},
+                    "apns": background,
+                })
+            );
+        }
+    }
+
+    /// Registers another device of view `phone`.
+    fn add_device(state: &FleetState, token: &str, platform: Platform, prefs: Option<PushPrefs>) {
+        let phone = super::super::auth::Principal {
+            role: super::super::auth::Role::View,
+            name: "phone".into(),
+        };
+        state
+            .auth
+            .push_register(&phone, token, platform, prefs.as_ref())
+            .unwrap();
+    }
+
+    use super::super::auth::Platform;
+
+    /// The messages that went to device `token`.
+    fn to(fake: &fake::FakeFcm, token: &str) -> Vec<Value> {
+        fake.messages()
+            .into_iter()
+            .filter(|m| m["token"] == token)
+            .collect()
+    }
+
+    /// A fleet whose phone is a legacy app (`live-token`) and another phone's app draws and
+    /// clears (`new-token`); a 2 s cool-off.
+    async fn two_phones(dir: &std::path::Path, fake: &fake::FakeFcm) -> Arc<FleetState> {
+        let state = fleet_with(dir, fake, false, None, |p| {
+            p.idle_after = Duration::from_secs(2);
+            p.include_names = true;
+        });
+        add_device(
+            &state,
+            "new-token",
+            Platform::Android,
+            Some(PushPrefs {
+                draws: true,
+                clears: true,
+                ..PushPrefs::default()
+            }),
+        );
+        state
+    }
+
+    #[tokio::test]
+    async fn formats_per_device() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = two_phones(d.path(), &fake).await;
+        report(
+            &state,
+            vec![info("s0", SessionState::Working, "claude-work", "Work")],
+        );
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        report(
+            &state,
+            vec![info("s0", SessionState::Blocked, "claude-work", "Work")],
+        );
+        fake.wait_for(2).await;
+        let old = &to(&fake, "live-token")[0];
+        assert_eq!(old["notification"]["title"], "pooltime");
+        assert_eq!(old["notification"]["body"], "fix-login needs your input");
+        assert_eq!(old["android"]["notification"]["channel_id"], "waiting");
+        let new = &to(&fake, "new-token")[0];
+        assert!(new.get("notification").is_none(), "{new}");
+        assert_eq!(new["data"]["title"], "fix-login");
+        assert_eq!(new["data"]["body"], "Needs your input");
+        assert_eq!(new["data"]["group"], "pooltime", "one profile: no label");
+    }
+
+    #[tokio::test]
+    async fn stop_waiting_sends_clear() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = two_phones(d.path(), &fake).await;
+        let at = |id: &str, st| info(id, st, "claude-work", "Work");
+        report(
+            &state,
+            vec![
+                at("s0", SessionState::Working),
+                at("s1", SessionState::Working),
+            ],
+        );
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        report(
+            &state,
+            vec![
+                at("s0", SessionState::Blocked),
+                at("s1", SessionState::Blocked),
+            ],
+        );
+        fake.wait_for(4).await;
+        // s0 is answered (back to work); s1 disappears.
+        report(&state, vec![at("s0", SessionState::Working)]);
+        fake.wait_for(6).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let new = to(&fake, "new-token");
+        let clears: Vec<&Value> = new
+            .iter()
+            .filter(|m| m["data"]["event"] == "clear")
+            .collect();
+        let mut ids: Vec<&str> = clears
+            .iter()
+            .map(|m| m["data"]["session"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["s0", "s1"], "{new:?}");
+        assert!(clears.iter().all(|m| m["android"]["priority"] == "normal"));
+    }
+
+    #[tokio::test]
+    async fn clear_only_to_clears_devices() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = two_phones(d.path(), &fake).await;
+        let at = |st| info("s0", st, "claude-work", "Work");
+        report(&state, vec![at(SessionState::Working)]);
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        report(&state, vec![at(SessionState::Blocked)]);
+        fake.wait_for(2).await;
+        report(&state, vec![at(SessionState::Working)]);
+        fake.wait_for(3).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            to(&fake, "live-token").len(),
+            1,
+            "a legacy app gets no clear"
+        );
+        let new = to(&fake, "new-token");
+        assert_eq!(new.len(), 2);
+        assert_eq!(new[1]["data"], json!({"event": "clear", "session": "s0"}));
+        // A clear is not a push: it does not count toward the device's cap.
+        let sender = state.push.sender.as_ref().unwrap().lock().await;
+        assert!(!sender.limiter.full("new-token", Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn becoming_active_clears_finished() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = two_phones(d.path(), &fake).await;
+        let at = |st| info("s0", st, "claude-work", "Work");
+        report(&state, vec![at(SessionState::Working)]);
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        report(&state, vec![at(SessionState::Done)]);
+        fake.wait_for(2).await;
+        assert_eq!(to(&fake, "new-token")[0]["data"]["event"], "finished");
+        // The owner comes to a view: the finishes go from the phone that takes clears.
+        typing(&state);
+        fake.wait_for(3).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let new = to(&fake, "new-token");
+        assert_eq!(new.len(), 2, "{new:?}");
+        assert_eq!(
+            new[1]["data"],
+            json!({"event": "clear", "scope": "finished"})
+        );
+        assert_eq!(to(&fake, "live-token").len(), 1);
     }
 }

@@ -1385,7 +1385,7 @@ sender_id = "123456789012"
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
 | `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
-| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name instead of "A session" (at most 60 characters), after the session's profile label ("Work · …") when the fleet's sessions span more than one profile. Never transcript or question text |
+| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). Never transcript or question text |
 | `min_interval` | `60s` | at most one push per device, session and event this often |
 | `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
@@ -1412,15 +1412,23 @@ and outcomes, never device tokens.
 (Android) or interruption level (iOS), so priority and sound can be changed per kind in the
 system settings:
 
-| Category | `data.event` | Android channel, FCM priority | iOS | Group / thread |
-|---|---|---|---|---|
-| Needs you | `needs_input`, `held` | `waiting`, high | `active`, sound | `needs_input` |
-| Reminders | `reminder` | `reminders`, high | `active`, sound | `reminder` |
-| Finished | `finished` | `finished` (low, silent), normal | `passive`, silent | `finished` |
-| System | `test` | `system`, normal | `active`, sound | `system` |
+| Category | `data.event` | Android channel, FCM priority | iOS |
+|---|---|---|---|
+| Needs you | `needs_input`, `held` | `waiting`, high | `active`, sound |
+| Reminders | `reminder` | `reminders`, high | `active`, sound |
+| Finished | `finished` | `finished` (low, silent), normal | `passive`, silent |
+| System | `test` | `system`, normal | `active`, sound |
 
-Notifications stack per category (`data.group` for the app, APNs `thread-id`); a session still
-replaces its own (collapse key, tag and `apns-collapse-id` are the session id). A device whose
+One notification per session: whatever its category, a push replaces the session's previous one
+(collapse key, tag and `apns-collapse-id` are the session id). Session pushes stack together
+(`data.group` and APNs `thread-id`: the profile label with `include_names` in a fleet of more
+than one profile, else `pooltime`); tests and errors stack under `system`. An app that registers
+`draws` (Android) gets data-only messages (`data`: `event`, `session`, `url`, `title`, `body`,
+`profile`, `category`, `channel`, `group`, `silent`) and draws them itself; one that registers
+`clears` gets silent `{event: "clear", session}` messages when a session stops needing input or
+is gone, and `{event: "clear", scope: "finished"}` when you come to a view (outside the rate
+limits). Pushes wait while you are at a pooltime view and catch up once you are away
+`idle_after`: [push.md](push.md#while-you-are-at-a-view-quiet). A device whose
 app registered without notification settings (one from before categories) keeps the old
 behaviour: everything on the `waiting` channel at high priority, threaded by session, and no
 reminders.
