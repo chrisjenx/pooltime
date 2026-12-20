@@ -1,6 +1,6 @@
 //! The screen as text, from a fixed fleet.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
@@ -3920,9 +3920,209 @@ fn moving_row_shows_step() {
     let (x, y) = find(&buf, "moving → mini-2");
     assert_eq!(
         buf[(x, y)].fg,
-        rgb(0xff, 0xc1, 0x07),
-        "a detail is a warning"
+        rgb(0xb1, 0xb9, 0xf9),
+        "progress under way is busy, not a warning"
     );
+}
+
+/// `api refactor` (on the laptop, this machine) with `m` as its move, held by `machine`.
+fn with_move(a: &mut App, machine: &str, m: Option<crate::fleet::proto::Moving>) {
+    let mut snap = a.snap.clone();
+    let s = snap
+        .sessions
+        .iter_mut()
+        .find(|s| s.info.session_id == "laptop-api refactor")
+        .unwrap();
+    s.machine = machine.into();
+    s.info.moving = m;
+    a.set_snapshot(snap);
+}
+
+fn listed(a: &App, id: &str) -> FleetSession {
+    a.snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == id)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn machine_column_shows_both_ends_while_moving() {
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    let mut m = moving("mini-1", MoveStep::Downloading);
+    m.detail = Some("40% (20/50 MiB)".into());
+    with_move(&mut a, "laptop", Some(m));
+    let shown = screen(&a, 140, 30);
+    let row = shown.lines().find(|l| l.contains("api refactor")).unwrap();
+    assert!(row.contains("laptop → mini-1"), "{row}");
+    assert!(
+        row.contains("moving → mini-1 · downloading · 40% (20/50 MiB)"),
+        "{row}"
+    );
+    // Landed: just the machine it is on.
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    let shown = screen(&a, 140, 30);
+    let row = shown.lines().find(|l| l.contains("api refactor")).unwrap();
+    assert!(!row.contains("laptop →"), "{row}");
+    assert!(row.contains("moved from laptop"), "{row}");
+    assert!(row.trim_end().contains("mini-1"), "{row}");
+}
+
+#[test]
+fn opening_a_moving_session_waits_and_opens_it_on_its_new_machine() {
+    use super::app::Action;
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Packing)));
+    a.select(&RowId::session("laptop-api refactor"));
+    let now = Instant::now();
+    // Not opened on this machine (it runs `claude attach` here otherwise).
+    assert_eq!(
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now),
+        Action::None
+    );
+    let text = a.status_now(now).expect("says why").text.clone();
+    assert_eq!(
+        text,
+        "api refactor is moving to mini-1 · packing: opens there once it is running · esc stops waiting"
+    );
+    assert!(a.take_pending_attach(now).is_none());
+    // The status follows the move.
+    let mut m = moving("mini-1", MoveStep::Downloading);
+    m.detail = Some("40%".into());
+    with_move(&mut a, "laptop", Some(m));
+    assert!(a.take_pending_attach(now).is_none());
+    let text = a.status_now(now).unwrap().text.clone();
+    assert!(text.contains("· downloading · 40%: opens there"), "{text}");
+    // Committed, not running yet: still waiting (a long move has no time limit).
+    let later = now + super::app::WAIT_OPEN_FOR * 2;
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Resuming)));
+    assert!(a.take_pending_attach(later).is_none());
+    // Running on mini-1: opened there, once.
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    let opened = a
+        .take_pending_attach(later)
+        .expect("opened on its new machine");
+    assert_eq!(opened.machine, "mini-1");
+    assert_eq!(opened.info.session_id, "laptop-api refactor");
+    assert!(a.take_pending_attach(later).is_none(), "once");
+    assert!(a.status_now(later + Duration::from_secs(60)).is_none());
+}
+
+#[test]
+fn a_stale_open_of_a_moving_session_waits_too() {
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    let stale = listed(&a, "laptop-api refactor");
+    with_move(
+        &mut a,
+        "laptop",
+        Some(moving("mini-1", MoveStep::WindingDown)),
+    );
+    let now = Instant::now();
+    assert!(a.wait_if_moving(&stale, now));
+    assert!(a.status_now(now).unwrap().text.contains("winding down"));
+    // Not moving: opened as usual.
+    assert!(!a.wait_if_moving(&listed(&a, "laptop-SSE:RVRoutes"), now));
+}
+
+#[test]
+fn esc_stops_waiting_for_a_moving_session() {
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    with_move(
+        &mut a,
+        "laptop",
+        Some(moving("mini-1", MoveStep::Uploading)),
+    );
+    a.select(&RowId::session("laptop-api refactor"));
+    let now = Instant::now();
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+    assert_eq!(a.status_now(now).unwrap().text, "stopped waiting for it");
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    assert!(a.take_pending_attach(now).is_none());
+}
+
+#[test]
+fn an_aborted_move_opens_the_session_where_it_is_or_says_why() {
+    use crate::fleet::proto::MoveStep;
+    let now = Instant::now();
+    let mut a = movable();
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Cloning)));
+    a.select(&RowId::session("laptop-api refactor"));
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Aborted)));
+    let opened = a.take_pending_attach(now).expect("running: opened here");
+    assert_eq!(opened.machine, "laptop");
+
+    // Failed, and the session is stopped: not opened, the status says why.
+    let mut a = movable();
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Cloning)));
+    a.select(&RowId::session("laptop-api refactor"));
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    let mut failed = moving("mini-1", MoveStep::Failed);
+    failed.error = Some("the clone failed".into());
+    let mut snap = a.snap.clone();
+    let s = snap
+        .sessions
+        .iter_mut()
+        .find(|s| s.info.session_id == "laptop-api refactor")
+        .unwrap();
+    s.info.state = SessionState::Stopped;
+    s.info.moving = Some(failed);
+    a.set_snapshot(snap);
+    assert!(a.take_pending_attach(now).is_none());
+    let st = a.status_now(now).unwrap();
+    assert!(st.error);
+    assert_eq!(st.text, "the move of api refactor failed: the clone failed");
+}
+
+#[test]
+fn a_move_that_closes_an_open_session_waits_to_reopen_it() {
+    use crate::fleet::proto::MoveStep;
+    let now = Instant::now();
+    // The move shows already when the attach ends.
+    let mut a = movable();
+    with_move(
+        &mut a,
+        "laptop",
+        Some(moving("mini-1", MoveStep::WindingDown)),
+    );
+    a.attach_ended(&listed(&a, "laptop-api refactor"), now);
+    assert!(a
+        .status_now(now)
+        .unwrap()
+        .text
+        .contains("is moving to mini-1"));
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    assert_eq!(a.take_pending_attach(now).unwrap().machine, "mini-1");
+
+    // It shows in the next snapshot, a moment later.
+    let mut a = movable();
+    a.attach_ended(&listed(&a, "laptop-api refactor"), now);
+    assert!(a.take_pending_attach(now).is_none());
+    assert!(a.status_now(now).is_none(), "left as usual");
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Stopping)));
+    let soon = now + Duration::from_secs(3);
+    assert!(a.take_pending_attach(soon).is_none());
+    assert!(a
+        .status_now(soon)
+        .unwrap()
+        .text
+        .contains("is moving to mini-1"));
+
+    // Long after leaving, a move is not a reason to open it.
+    let mut a = movable();
+    a.attach_ended(&listed(&a, "laptop-api refactor"), now);
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Stopping)));
+    let late = now + super::app::LEFT_INTO_MOVE + Duration::from_secs(1);
+    assert!(a.take_pending_attach(late).is_none());
+    assert!(a.status_now(late).is_none());
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    assert!(a.take_pending_attach(late).is_none());
 }
 
 #[test]

@@ -249,12 +249,14 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
 }
 
 /// A row's machine cell: with every profile shown and more than one in the fleet, the
-/// session's profile beside it (`?` for a session from an agent that reports none).
+/// session's profile beside it (`?` for a session from an agent that reports none). While the
+/// session moves, both ends: `laptop → mini-1`.
 fn machine_cell(app: &App, s: &FleetSession) -> String {
+    let at = super::model::move_route(s).unwrap_or_else(|| s.machine.clone());
     // A session with no project: its folder's size, which goes when it has been done a while.
     let machine = match s.info.folder_bytes {
-        Some(b) => format!("{} · {}", s.machine, human_bytes(b, false)),
-        None => s.machine.clone(),
+        Some(b) => format!("{at} · {}", human_bytes(b, false)),
+        None => at,
     };
     if app.profile.id().is_some() || app.profiles().len() < 2 {
         return machine;

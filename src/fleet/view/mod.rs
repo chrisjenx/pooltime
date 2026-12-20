@@ -429,6 +429,9 @@ fn ui_loop(
                 }
                 return Ok((app.place, app.assistant.seen.then(now_ms)));
             }
+            // A moving session is not opened (typing into it as it winds down, or restarting
+            // it once stopped, would split it): it opens on its new machine once there.
+            Action::Attach(s) if app.wait_if_moving(&s, now) => {}
             Action::Attach(s) if s.offline_since.is_some() => app.wait_to_open(&s, now),
             Action::Attach(s) => attach = Some(s),
             Action::Dispatch {
@@ -1391,6 +1394,8 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
             Instant::now(),
         );
     }
+    // A move that closed it: back to the list, waiting to open it on its new machine.
+    app.attach_ended(s, Instant::now());
     // Draw the list inside the update the relay began, so the session gives way to it at once.
     term.draw(|f| {
         ui::render(f, app, Instant::now(), now_ms());

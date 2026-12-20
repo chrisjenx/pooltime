@@ -9,17 +9,24 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventK
 use super::assistant::{self, Scope};
 use super::input::Input;
 use super::model::{
-    command_suggestions, entries, file_suggestions, mention_suggestions, move_phase, pick_repo,
-    session_repo, step_words, word_at, Entry, Filter, GroupKey, Head, MovePhase, NewSession,
-    ProfileFilter, RowId, Suggestion, Targets, ViewMode,
+    command_suggestions, entries, file_suggestions, mention_suggestions, move_landed, move_phase,
+    move_under_way, pick_repo, session_repo, step_words, word_at, Entry, Filter, GroupKey, Head,
+    MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
 };
 use crate::config::{Care, Level};
-use crate::fleet::proto::{capability, server_capability, FleetSession, SessionInfo, Snapshot};
+use crate::fleet::proto::{
+    capability, server_capability, FleetSession, SessionInfo, SessionState, Snapshot,
+};
 use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
 /// How long a session of an offline machine is waited for before the view gives up opening it.
 pub const WAIT_OPEN_FOR: Duration = Duration::from_secs(10 * 60);
+/// A move first seen this soon after leaving its session closed it: the view waits to reopen it
+/// on its new machine.
+pub const LEFT_INTO_MOVE: Duration = Duration::from_secs(10);
+/// How long a moving session waited for may drop out of the list before the wait gives up.
+const MOVE_UNLISTED_FOR: Duration = Duration::from_secs(30);
 /// How long a first ctrl+x (or Esc on typed text) waits for the second.
 const CONFIRM_WINDOW: Duration = Duration::from_millis(1500);
 /// How long a new session to open waits to be listed when its answer did not carry its row
@@ -190,7 +197,7 @@ pub struct Status {
     at: Instant,
 }
 
-/// [`App::wait_to_open`]'s wait.
+/// [`App::wait_to_open`]'s and [`App::wait_for_move`]'s wait.
 struct WaitOpen {
     id: String,
     machine: String,
@@ -198,6 +205,11 @@ struct WaitOpen {
     since: Instant,
     /// What the status line shows while waiting.
     status: Status,
+    /// Waiting for the session's move to land (not for its machine to come back): no time limit
+    /// while it is under way.
+    moving: bool,
+    /// When a snapshot last listed the session.
+    seen: Instant,
 }
 
 /// A new session the fleet does not list yet.
@@ -425,6 +437,8 @@ pub struct App {
     /// again, unless Esc, opening something else, or [`WAIT_OPEN_FOR`] stops the wait. Its
     /// status shows meanwhile.
     waiting_open: Option<WaitOpen>,
+    /// The session an attach just ended on, and when: a move first seen soon after closed it.
+    left: Option<(String, Instant)>,
     /// New sessions shown (and selectable) before the fleet lists them.
     starting: Vec<Starting>,
     /// Sessions a start took by name ([`Starting::likely`]), so no later start takes them too.
@@ -492,6 +506,7 @@ impl App {
             quit_armed: None,
             pending_attach: None,
             waiting_open: None,
+            left: None,
             starting: Vec::new(),
             taken_by_name: HashMap::new(),
             ref_prefix: format!("v{:08x}", rand::random::<u32>()),
@@ -1120,7 +1135,123 @@ impl App {
             name: s.info.name.clone(),
             since: now,
             status,
+            moving: false,
+            seen: now,
         });
+    }
+
+    /// Wait for `s` instead of opening it when the snapshot shows it moving: it opens on its
+    /// new machine once it runs there. Whether it waits.
+    pub fn wait_if_moving(&mut self, s: &FleetSession, now: Instant) -> bool {
+        let id = &s.info.session_id;
+        let row = self
+            .snap
+            .sessions
+            .iter()
+            .find(|x| x.info.session_id == *id)
+            .unwrap_or(s);
+        if !row.info.moving.as_ref().is_some_and(move_under_way) {
+            return false;
+        }
+        let row = row.clone();
+        self.wait_for_move(&row, now);
+        true
+    }
+
+    /// Open `s`, which is moving, on its new machine once the move lands there (Esc stops
+    /// waiting); where it is if the move ends without moving it.
+    pub fn wait_for_move(&mut self, s: &FleetSession, now: Instant) {
+        // The wait's own status shows (and follows the move) instead of an older one.
+        self.status = None;
+        self.left = None;
+        self.waiting_open = Some(WaitOpen {
+            id: s.info.session_id.clone(),
+            machine: s.machine.clone(),
+            name: s.info.name.clone(),
+            since: now,
+            status: Status {
+                text: move_wait_text(s),
+                error: false,
+                at: now,
+            },
+            moving: true,
+            seen: now,
+        });
+    }
+
+    /// An attach of `s` ended: if the session is moving (the move closed it), wait to open it
+    /// on its new machine; a move first seen within [`LEFT_INTO_MOVE`] counts too.
+    pub fn attach_ended(&mut self, s: &FleetSession, now: Instant) {
+        self.left = Some((s.info.session_id.clone(), now));
+        self.left_into_move(now);
+    }
+
+    fn left_into_move(&mut self, now: Instant) {
+        let Some((id, at)) = self.left.clone() else {
+            return;
+        };
+        if self.waiting_open.is_some() || now.saturating_duration_since(at) > LEFT_INTO_MOVE {
+            self.left = None;
+            return;
+        }
+        let row = self.snap.sessions.iter().find(|s| s.info.session_id == id);
+        if let Some(row) = row.filter(|s| s.info.moving.as_ref().is_some_and(move_under_way)) {
+            let row = row.clone();
+            self.wait_for_move(&row, now);
+        }
+    }
+
+    /// Where the move of `s` (waited for) is: the session to open now, if it is time.
+    fn follow_move(&mut self, s: FleetSession, now: Instant) -> Option<FleetSession> {
+        let live = s.offline_since.is_none();
+        let open = |app: &mut Self, s: FleetSession| {
+            app.waiting_open = None;
+            Some(s)
+        };
+        let Some(m) = s.info.moving.clone() else {
+            // Over, and its note gone: open it wherever it is now.
+            if live {
+                return open(self, s);
+            }
+            self.wait_to_open(&s, now);
+            return None;
+        };
+        if move_under_way(&m) {
+            self.set_wait_text(move_wait_text(&s));
+            return None;
+        }
+        if move_landed(m.step) {
+            if live && s.machine == m.to {
+                return open(self, s);
+            }
+            self.set_wait_text(format!(
+                "{} moved to {}: opens once {} is back · esc stops waiting",
+                s.info.name, m.to, m.to
+            ));
+            return None;
+        }
+        // Aborted or failed: it stays where it was.
+        let running = !matches!(s.info.state, SessionState::Stopped | SessionState::Failed);
+        if live && running {
+            return open(self, s);
+        }
+        self.waiting_open = None;
+        let why = m
+            .error
+            .or(m.detail)
+            .unwrap_or_else(|| "it is not running".to_owned());
+        self.set_status(
+            format!("the move of {} {}: {why}", s.info.name, step_words(m.step)),
+            true,
+            now,
+        );
+        None
+    }
+
+    fn set_wait_text(&mut self, text: String) {
+        if let Some(w) = &mut self.waiting_open {
+            w.status.text = text;
+        }
     }
 
     /// Stop waiting for an offline session when `action` opens something else.
@@ -1138,7 +1269,7 @@ impl App {
     pub fn take_pending_attach(&mut self, now: Instant) -> Option<FleetSession> {
         if let Some(w) = self
             .waiting_open
-            .take_if(|w| now.saturating_duration_since(w.since) >= WAIT_OPEN_FOR)
+            .take_if(|w| !w.moving && now.saturating_duration_since(w.since) >= WAIT_OPEN_FOR)
         {
             self.set_status(
                 format!("{} is still offline: gave up opening {}", w.machine, w.name),
@@ -1146,8 +1277,29 @@ impl App {
                 now,
             );
         }
-        if let Some(id) = self.waiting_open.as_ref().map(|w| w.id.clone()) {
-            match self.snap.sessions.iter().find(|s| s.info.session_id == id) {
+        self.left_into_move(now);
+        if let Some((id, moving, seen)) = self
+            .waiting_open
+            .as_ref()
+            .map(|w| (w.id.clone(), w.moving, w.seen))
+        {
+            let row = self
+                .snap
+                .sessions
+                .iter()
+                .find(|s| s.info.session_id == id)
+                .cloned();
+            if let (Some(_), Some(w)) = (&row, &mut self.waiting_open) {
+                w.seen = now;
+            }
+            match row {
+                Some(s) if moving => {
+                    if let Some(s) = self.follow_move(s, now) {
+                        return Some(s);
+                    }
+                }
+                // A moving session may drop out of the list for a moment on its way.
+                None if moving && now.saturating_duration_since(seen) < MOVE_UNLISTED_FOR => {}
                 Some(s) if s.offline_since.is_none() => {
                     self.waiting_open = None;
                     return Some(s.clone());
@@ -2020,6 +2172,7 @@ impl App {
             return Action::None;
         }
         match self.selected_session().cloned() {
+            Some(s) if self.wait_if_moving(&s, now) => Action::None,
             Some(s) if s.offline_since.is_some() => {
                 self.wait_to_open(&s, now);
                 Action::None
@@ -2760,6 +2913,8 @@ impl App {
                 };
                 return match (&choice.to, &session.info.moving) {
                     (Some(to), _) => {
+                        // Moved on purpose: not reopened on the new machine.
+                        self.left = None;
                         self.set_status(
                             format!("moving {} to {to}…", session.info.name),
                             false,
@@ -2829,6 +2984,28 @@ fn is_newline(key: KeyEvent) -> bool {
         KeyCode::Char('j') => key.modifiers.contains(KeyModifiers::CONTROL),
         _ => false,
     }
+}
+
+/// The status line while waiting for a moving session:
+/// `api refactor is moving to mini-1 · downloading · 40%: opens there once it is running`.
+fn move_wait_text(s: &FleetSession) -> String {
+    let Some(m) = &s.info.moving else {
+        return format!(
+            "{} opens once its move is over · esc stops waiting",
+            s.info.name
+        );
+    };
+    let detail = m
+        .detail
+        .as_deref()
+        .map(|d| format!(" · {d}"))
+        .unwrap_or_default();
+    format!(
+        "{} is moving to {} · {}{detail}: opens there once it is running · esc stops waiting",
+        s.info.name,
+        m.to,
+        step_words(m.step)
+    )
 }
 
 #[cfg(test)]
