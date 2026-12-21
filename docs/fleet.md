@@ -1635,6 +1635,29 @@ source is told when it returns.
 - Claude Code's per-session state is carried where it is keyed by session id (todo lists, tool
   results, subagent transcripts, file history). Anything else starts fresh.
 
+**End-to-end tests.** `tests/it/move_e2e.rs` moves real sessions between two real agents on one
+machine: a real fleet server, agents `laptop` and `mini-1`, real Claude Code in a temporary
+profile for each (`CLAUDE_CONFIG_DIR` under a temporary folder, answered by a fake model upstream
+on localhost, so no model or account is used), and real git (a bare remote and a checkout per
+machine). Each test starts a `--bg` session, gives it work in progress (a changed file, a new
+file, an ignored note, build output and a schedule), moves it through the server as `pooltime
+fleet move` does, and checks where it runs, what came along and what the source kept. The cases:
+a linked worktree, the main checkout, a detached HEAD, a branch with no upstream, a dirty main
+checkout on the target, a target main checkout ahead, a repo the target lacks, a round trip home,
+and a handover asking to wait for instructions. Run them before a release, and when moving or
+Claude Code changes:
+
+```sh
+POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
+```
+
+They need `claude` on `PATH` and take a few minutes, one test at a time. They start Claude Code's
+background service for each temporary profile and stop it at the end; your own profiles,
+`~/.pooltime` and the keychain are never used. The files go as a pack through the server: the
+agents run without `[shell]`, since rsync over fleet SSH needs a real SSH server. A failure prints
+the server's moves and, for both machines, `claude agents`, the move records and the agent's log.
+The Claude Code compat CI job runs them too, against the latest Claude Code.
+
 ## Push notifications
 
 The fleet server can send a push notification to the phone app when a session starts needing
