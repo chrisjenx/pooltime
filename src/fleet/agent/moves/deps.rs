@@ -1121,7 +1121,8 @@ fn credential_name(name: &str) -> Option<CredentialName> {
 }
 
 /// Whether `v` is a template reference standing for the whole value: `$NAME`, `${NAME}`,
-/// `${NAME:-default}`, `%(name)s`, `{{ name }}` or `<…>`. `$uper$ecret1` or a `$2b$12$…` hash is
+/// `${NAME:-}`, `${NAME:?message}`, `%(name)s`, `{{ name }}` or `<…>`; `${NAME:-hunter2}` is
+/// not (its default is a value). `$uper$ecret1` or a `$2b$12$…` hash is
 /// not.
 fn template_value(v: &str) -> bool {
     fn ident(s: &str) -> bool {
@@ -1135,11 +1136,16 @@ fn template_value(v: &str) -> bool {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(inner.len());
         let (name, rest) = inner.split_at(end);
+        // `${NAME:-word}` and the like: a placeholder only with no word, or when the word is an
+        // error message (`:?`, `?`); any other default is a value, so it counts as real.
         let default_ok = rest.is_empty()
-            || ([":-", "-", ":=", "=", ":?", "?", ":+", "+"]
+            || [":-", "-", ":=", "=", ":?", "?", ":+", "+"]
                 .iter()
-                .any(|op| rest.starts_with(op))
-                && !rest.contains(['{', '}', '$']));
+                .find(|op| rest.starts_with(**op))
+                .is_some_and(|op| {
+                    let word = &rest[op.len()..];
+                    !word.contains(['{', '}', '$']) && (word.is_empty() || op.ends_with('?'))
+                });
         return ident(name) && default_ok;
     }
     if let Some(name) = v.strip_prefix('$') {
@@ -1931,7 +1937,10 @@ mod tests {
             ("password: example123\n", true),
             ("password: Example#2024\n", true),
             ("password: $DB_PASSWORD\n", false),
-            ("password: ${DB_PASSWORD:-dev}\n", false),
+            ("password: ${DB_PASSWORD:-dev}\n", true),
+            ("password: ${DB_PASSWORD:-hunter2}\n", true),
+            ("password: ${DB_PASSWORD:-}\n", false),
+            ("password: ${DB_PASSWORD:?set it}\n", false),
             ("password: \"{{ db_password }}\"\n", false),
             ("password: <your password here>\n", false),
             ("password: changeme\n", false),
