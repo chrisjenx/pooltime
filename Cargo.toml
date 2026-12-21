@@ -6,7 +6,7 @@ default-members = [".", "harness", "crates/pooltime-plugin", "crates/pooltime-pl
 
 [package]
 name = "pooltime"
-version = "1.36.0"
+version = "1.44.1"
 edition = "2021"
 description = "Pool Claude Max and ChatGPT/Codex accounts behind one local Anthropic-compatible endpoint"
 license = "MIT"
@@ -72,12 +72,6 @@ toml_edit = "0.25.22"
 # The SSH server embedded in fleet agents (`pooltime ssh`, reached only through the fleet
 # server's relay) and the in-process client used by its tests.
 russh = { version = "0.66.2", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr"] }
-
-# Writing Claude Code's Keychain item (`agent mcp adopt`): the Security framework, never argv.
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = { version = "3.7.0", default-features = false }
-# The value of a Keychain item updated in place (`security_framework::item::update_item`).
-core-foundation = "0.10.1"
 
 [dev-dependencies]
 assert_cmd = "2"

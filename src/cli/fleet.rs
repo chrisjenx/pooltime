@@ -50,6 +50,11 @@ pub struct MoveArgs {
     /// Give up the session's move instead (until it is committed); it stays where it was.
     #[arg(long)]
     pub abort: bool,
+    /// Only check whether the move can go ahead (the checkout here; the repo, where the session
+    /// would go, free disk, git and Claude Code there) and print what was found. Nothing is
+    /// moved; exits non-zero when the move couldn't go ahead.
+    #[arg(long, conflicts_with = "abort")]
+    pub check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -94,7 +99,8 @@ pub struct OnboardArgs {
     #[arg(long)]
     pub no_share: bool,
     /// Leave secrets delivery off (by default every machine but a `light` one gets the fleet
-    /// server's secrets in the profile it serves).
+    /// server's secrets in the profile it serves), and the fleet server's Bitwarden login with
+    /// it (`fleet_login = false` in agent.toml).
     #[arg(long)]
     pub no_secrets: bool,
     /// Check, and print the setup script that would run (without its join code); change
@@ -491,6 +497,25 @@ fn refusal(e: &anyhow::Error) -> String {
     refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
 }
 
+/// What `pooltime fleet move` says when it gave up on a move's check and could not cancel it
+/// (`e`): an older fleet server has no `cancel-check` (`404`), so the move was not cancelled and
+/// may still start.
+fn give_up_failed(name: &str, waited: u64, move_id: &str, e: &anyhow::Error) -> String {
+    if refused(e).is_some_and(|r| r.status == reqwest::StatusCode::NOT_FOUND) {
+        format!(
+            "the move of {name} is still checking after {waited} s, and the fleet server is too \
+             old to cancel only a check: the move was not cancelled and may still start; abort \
+             it with pooltime fleet move --abort {move_id}"
+        )
+    } else {
+        format!(
+            "the move of {name} is still checking after {waited} s and could not be aborted \
+             ({}); it may still start; abort it with pooltime fleet move --abort {move_id}",
+            refusal(e)
+        )
+    }
+}
+
 /// `pooltime fleet move`.
 async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
     use crate::fleet::proto::{server_capability, MoveStep};
@@ -545,6 +570,30 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
         });
     }
     let to = args.to.unwrap_or_default();
+    if args.check {
+        if !snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::MOVE_CHECK)
+        {
+            println!(
+                "can't check moving {name}: checking a move needs a newer pooltime on the fleet \
+                 server"
+            );
+            return Ok(1);
+        }
+        return Ok(match client.check_move(&sid, &to, args.force).await {
+            Ok(rec) => {
+                let (text, code) = check_report(&name, &rec);
+                println!("{text}");
+                code
+            }
+            Err(e) => {
+                println!("can't check moving {name}: {}", refusal(&e));
+                1
+            }
+        });
+    }
     let accepted = match client.move_session(&sid, &to, args.force).await {
         Ok(a) => a,
         Err(e) => {
@@ -552,6 +601,59 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
             return Ok(1);
         }
     };
+    // The check first (when the target can): the move has started only once it passed.
+    let check_until = Instant::now() + crate::fleet::server::moves::CHECK_WAIT;
+    let checked = loop {
+        match client.get_move(&accepted.move_id).await {
+            Ok(r) if r.state == MoveStep::Checking => {
+                if Instant::now() >= check_until {
+                    // Given up: it must not go on unchecked behind our back. Only a move still
+                    // checking is aborted; a check that ended meanwhile is followed as it went.
+                    let waited = crate::fleet::server::moves::CHECK_WAIT.as_secs();
+                    match client.cancel_check(&accepted.move_id).await {
+                        Ok(r) if r.state == MoveStep::Aborted => {
+                            println!(
+                                "the move of {name} was still checking after {waited} s; \
+                                 aborted it while checking (nothing was moved)"
+                            );
+                            return Ok(1);
+                        }
+                        Ok(r) => {
+                            if !r.ended() {
+                                println!(
+                                    "the check of {name}'s move ended as it was given up: the \
+                                     move is going"
+                                );
+                            }
+                            break Some(r);
+                        }
+                        Err(e) => {
+                            println!("{}", give_up_failed(&name, waited, &accepted.move_id, &e));
+                            return Ok(1);
+                        }
+                    }
+                }
+            }
+            Ok(r) => break Some(r),
+            Err(e) if refused(&e).is_some_and(|r| definite(r.status)) => {
+                println!("can't follow the move of {name}: {}", refusal(&e));
+                return Ok(1);
+            }
+            // Not reachable now: the loop below keeps asking.
+            Err(_) => break None,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    if let Some(rec) = checked.as_ref().filter(|r| r.check) {
+        let (text, _) = check_report(name.as_str(), rec);
+        // The report's last line is the dry run's verdict: a real move says its own.
+        let lines: Vec<&str> = text.lines().collect();
+        println!("{}", lines[..lines.len() - 1].join("\n"));
+        if rec.ended() {
+            println!("the move of {name} {}", step_words(rec.state));
+            return Ok(1);
+        }
+    }
     println!(
         "moving {name} from {} to {} (move {}); ctrl+c stops following, not the move",
         s.machine, accepted.to, accepted.move_id
@@ -600,6 +702,38 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
     }
 }
 
+/// What `pooltime fleet move --check` prints of a check's record `rec`, and its exit code: 0 when
+/// the move could go ahead.
+fn check_report(name: &str, rec: &MoveRecord) -> (String, i32) {
+    use crate::fleet::proto::MoveStep;
+    let done = rec.state == MoveStep::Done;
+    let ok = done && rec.not_checked.is_empty();
+    let mut lines = vec![format!(
+        "checked moving {name} from {} to {}:",
+        rec.from, rec.to
+    )];
+    for f in &rec.findings {
+        let mark = if f.blocking { "blocks" } else { "ok    " };
+        lines.push(format!("  {mark}  {}", f.text));
+    }
+    // An error the findings don't say (a machine that didn't answer).
+    if !done && rec.findings.iter().all(|f| !f.blocking) {
+        let why = rec.error.as_deref().unwrap_or("the check did not finish");
+        lines.push(format!("  blocks  {why}"));
+    }
+    lines.push(if ok {
+        format!("{name} can move to {}; nothing was moved", rec.to)
+    } else if done {
+        format!(
+            "{name} was not fully checked ({} did not answer); nothing was moved",
+            rec.not_checked.join(" and ")
+        )
+    } else {
+        format!("{name} can't move to {} now; nothing was moved", rec.to)
+    });
+    (lines.join("\n"), if ok { 0 } else { 1 })
+}
+
 /// How long `pooltime fleet move` waits for the source's cleanup once the target runs the
 /// session (a source that is away or keeps the session's folder could take hours).
 const CLEANUP_WAIT: Duration = Duration::from_secs(30);
@@ -639,6 +773,31 @@ fn follow_end(name: &str, rec: &MoveRecord, took_over: Duration) -> Option<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn giving_up_on_an_older_server_says_the_move_was_not_cancelled() {
+        let refusal = |status: u16| -> anyhow::Error {
+            crate::fleet::retry::Refused {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                retry_after: None,
+                message: "no".into(),
+            }
+            .into()
+        };
+        let old = give_up_failed("fix-login", 95, "m0123456789abcdef", &refusal(404));
+        assert!(
+            old.contains(
+                "too old to cancel only a check: the move was not cancelled and may \
+                          still start"
+            ) && old.ends_with("pooltime fleet move --abort m0123456789abcdef"),
+            "{old}"
+        );
+        let other = give_up_failed("fix-login", 95, "m0123456789abcdef", &refusal(500));
+        assert!(
+            other.contains("could not be aborted (no); it may still start"),
+            "{other}"
+        );
+    }
 
     #[test]
     fn the_profile_defaults_to_this_shells_at_the_same_place_in_the_machines_home() {
@@ -748,6 +907,63 @@ mod tests {
         rec.detail = None;
         rec.error = Some("the pack is too big".into());
         assert_eq!(move_line(&rec), "aborted · the pack is too big");
+    }
+
+    #[test]
+    fn a_check_prints_its_findings_and_exits_non_zero_when_blocked() {
+        use crate::fleet::proto::{CheckFinding, CheckKind, MoveStep};
+        let mut rec = MoveRecord::new(
+            "m0123456789abcdef".into(),
+            "s1".into(),
+            "laptop".into(),
+            "mini-1".into(),
+            false,
+            "fix".into(),
+            None,
+            None,
+            None,
+            std::time::SystemTime::now(),
+        );
+        rec.state = MoveStep::Done;
+        rec.findings = vec![CheckFinding::note(
+            CheckKind::Destination,
+            "a new worktree .claude/worktrees/fix",
+        )];
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 0);
+        // A machine that didn't answer: done, but never a pass.
+        let mut unchecked = rec.clone();
+        unchecked.not_checked = vec!["mini-1".into()];
+        let (t, c) = check_report("fix", &unchecked);
+        assert_eq!(c, 1);
+        assert!(
+            t.ends_with("fix was not fully checked (mini-1 did not answer); nothing was moved"),
+            "{t}"
+        );
+        assert_eq!(
+            text,
+            "checked moving fix from laptop to mini-1:\n  ok      a new worktree \
+             .claude/worktrees/fix\nfix can move to mini-1; nothing was moved"
+        );
+        rec.state = MoveStep::Failed;
+        rec.findings
+            .push(CheckFinding::block(CheckKind::Git, "mini-1 has git 2.25.1"));
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("\n  blocks  mini-1 has git 2.25.1\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("fix can't move to mini-1 now; nothing was moved"));
+        // Failed without a blocking finding (a machine that didn't answer): the error.
+        rec.findings.clear();
+        rec.error = Some("machine mini-1 did not answer the move's check within 60 s".into());
+        let (text, code) = check_report("fix", &rec);
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("  blocks  machine mini-1 did not answer"),
+            "{text}"
+        );
     }
 
     #[test]

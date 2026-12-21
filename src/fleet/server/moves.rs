@@ -17,8 +17,23 @@ use serde::{Deserialize, Serialize};
 use super::registry::MoveOverlay;
 use super::FleetState;
 use crate::fleet::proto::{
-    Command, CommandResult, MoveProgress, MoveSide, MoveStep, Moving, PackRef, Skipped, UploadState,
+    CheckFinding, CheckKind, Command, CommandResult, GitPlan, GitPushed, GitRoutes, GitWay,
+    MoveProgress, MoveSide, MoveStep, MoveSurvey, Moving, PackRef, Skipped, UploadState,
 };
+
+/// How long each machine has to answer its part of a move's check, from when it was first
+/// asked. One that doesn't is not checked: a real move goes on without its answer.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+/// The longest anything waits for a move's check: both sides' deadlines and a few seconds.
+pub const CHECK_WAIT: Duration = Duration::from_secs(2 * CHECK_TIMEOUT.as_secs() + 5);
+/// A check's question not answered is asked again this often (within [`CHECK_TIMEOUT`]).
+pub const CHECK_RESEND: Duration = Duration::from_secs(20);
+
+/// How often moves still checking are ticked: every second at most, so a check's resends
+/// ([`CHECK_RESEND`]) and deadlines ([`CHECK_TIMEOUT`]) hold without anyone waiting on it.
+fn check_tick(tick: Duration) -> Duration {
+    tick.min(Duration::from_secs(1))
+}
 
 /// How long the target has to report `prepared` after the pack is uploaded.
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -122,6 +137,68 @@ pub struct MoveRecord {
     /// asked to (it falls back to the whole pack by itself).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rsync: bool,
+    /// Both machines move the whole work tree ([`crate::fleet::proto::capability::MOVE_TREE`]):
+    /// the source is asked to (and the check measures the whole tree).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
+    /// Both machines send the commits with git
+    /// ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]), over these SSH routes (the git
+    /// remote is always the last way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitRoutes>,
+    /// When the source was last asked to put the commits on the git remote for the target
+    /// ([`Command::MoveGitPush`]).
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub git_asked_at: Option<SystemTime>,
+    /// The source's answer, passed on to the target ([`Command::MoveGitPushed`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_answer: Option<GitPushed>,
+    /// The target checks the move before the session is told anything
+    /// ([`crate::fleet::proto::capability::MOVE_CHECK`]): the move starts at
+    /// [`MoveStep::Checking`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check: bool,
+    /// The target closes its record once told the session runs there
+    /// ([`crate::fleet::proto::capability::MOVE_CLOSE`]): it is sent
+    /// [`Command::MoveFinish`] too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_target: bool,
+    /// The source's cleanup gave up and the session's old copy (a stopped job) is still there:
+    /// the record is kept, and with it the target as the session's holder, until the source
+    /// reports the copy gone (else that stopped job could take the session's row back).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+    /// The source checks its side first (it lists `move_check` too).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub survey_source: bool,
+    /// Only the check runs (`pooltime fleet move --check`): nothing is moved, and the session's
+    /// row never shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_only: bool,
+    /// The source's answer to the check, once in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survey: Option<MoveSurvey>,
+    /// The target answered the check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
+    /// What the check found, the source's first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<CheckFinding>,
+    /// When the target was first asked its part of the check (its deadline counts from here).
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub check_asked_at: Option<SystemTime>,
+    /// The machines whose part of the check is missing (no answer in time, or they could not
+    /// check): the move went on without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_checked: Vec<String>,
     /// The session's name, passed on resume.
     #[serde(default)]
     pub name: String,
@@ -158,6 +235,15 @@ pub struct MoveRecord {
     pub target_seen_at: Option<SystemTime>,
 }
 
+/// Why a machine's part of a check is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckMiss {
+    /// Its agent refused the check (said why in its error, kept in the server's log): blocks.
+    Refused,
+    /// Its agent answered without a check (too old to check): not checked.
+    Unsupported,
+}
+
 /// What can happen to a move.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MoveEvent {
@@ -167,6 +253,18 @@ pub enum MoveEvent {
     /// The owner aborts while the source has been away over [`SOURCE_AWAY`]: the move ends at
     /// once, and the source is told when it next reports.
     AbortSourceAway,
+    /// The source answered the check's [`Command::MoveSurvey`] (`Err`: it could not, saying
+    /// why).
+    Surveyed(Result<MoveSurvey, CheckMiss>),
+    /// The target answered the check's [`Command::MoveCheck`].
+    Checked(Result<Vec<CheckFinding>, CheckMiss>),
+    /// The one waiting for the check went away or gave up: a move still checking is aborted,
+    /// any other is left as it is (a passed check's move goes on). Decided under the store
+    /// lock, so it can't race a tick that ends the check.
+    CallerGone,
+    /// The source has no old copy of the session any more that it kept: its reports stopped
+    /// listing the move (its agent's state was wiped, say), or it left the fleet.
+    KeptGone,
     Tick,
 }
 
@@ -188,6 +286,15 @@ pub enum MoveAction {
     },
     /// Push "Moved to <machine>" or "Move failed", as the record's state says.
     Notify,
+}
+
+/// The finding texts of a check, the blocking ones (or the others) only.
+pub fn finding_texts(findings: &[CheckFinding], blocking: bool) -> Vec<&str> {
+    findings
+        .iter()
+        .filter(|f| f.blocking == blocking)
+        .map(|f| f.text.as_str())
+        .collect()
 }
 
 impl MoveRecord {
@@ -225,6 +332,20 @@ impl MoveRecord {
             force,
             deps: false,
             rsync: false,
+            tree: false,
+            git: None,
+            git_asked_at: None,
+            git_answer: None,
+            check: false,
+            close_target: false,
+            kept: false,
+            survey_source: false,
+            check_only: false,
+            survey: None,
+            checked: false,
+            findings: Vec::new(),
+            check_asked_at: None,
+            not_checked: Vec::new(),
             name,
             model: None,
             repo,
@@ -273,6 +394,69 @@ impl MoveRecord {
             force: self.force,
             deps: self.deps,
             rsync: self.rsync,
+            tree: self.tree,
+            git: self.git.map(|_| GitPlan {
+                way: self.git_way(),
+                repo: self.repo.clone(),
+            }),
+        }
+    }
+
+    /// The way the commits go first: the one the check found, else not known (the target
+    /// tries ssh, then the commits' bundle the pack carries, then the git remote). Trust
+    /// between the machines alone says nothing of whether ssh works.
+    pub fn git_way(&self) -> GitWay {
+        self.findings
+            .iter()
+            .filter(|f| f.kind == CheckKind::GitPath && !f.blocking)
+            .find_map(|f| f.way)
+            .unwrap_or(GitWay::Unknown)
+    }
+
+    /// The command the move starts with, and the side it goes to: the check's first question
+    /// while it checks, else the start on the source.
+    pub fn first_command(&self) -> (MoveSide, Command) {
+        if self.state != MoveStep::Checking {
+            (MoveSide::Source, self.start_command())
+        } else if self.awaits_survey() {
+            (MoveSide::Source, self.survey_command())
+        } else {
+            (MoveSide::Target, self.check_command())
+        }
+    }
+
+    /// Checking, and the source's answer is still to come.
+    fn awaits_survey(&self) -> bool {
+        self.state == MoveStep::Checking
+            && self.survey_source
+            && self.survey.is_none()
+            && !self.not_checked.contains(&self.from)
+    }
+
+    fn survey_command(&self) -> Command {
+        Command::MoveSurvey {
+            move_id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            to: self.to.clone(),
+            deps: self.deps,
+            rsync: self.rsync,
+            tree: self.tree,
+            git: self.git,
+        }
+    }
+
+    fn check_command(&self) -> Command {
+        Command::MoveCheck {
+            move_id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            from: self.from.clone(),
+            profile: self.profile.clone(),
+            repo: self.repo.clone(),
+            clone: self.clone.clone(),
+            survey: self.survey.clone(),
+            rsync: self.rsync,
+            tree: self.tree,
+            git: self.git,
         }
     }
 
@@ -372,6 +556,17 @@ pub fn advance_every(
     match ev {
         MoveEvent::SourceReport(p) => from_source(&mut r, p, (now, resend), &mut out),
         MoveEvent::TargetReport(p) => from_target(&mut r, p, (now, resend), &mut out),
+        // Only checked so far: nothing to undo anywhere.
+        MoveEvent::AbortRequested | MoveEvent::AbortSourceAway | MoveEvent::CallerGone
+            if r.state == MoveStep::Checking =>
+        {
+            r.state = MoveStep::Aborted;
+            r.detail = None;
+            (r.source_done, r.target_done) = (true, true);
+        }
+        MoveEvent::Surveyed(res) => surveyed(&mut r, res, now, &mut out),
+        MoveEvent::Checked(res) => checked(&mut r, res, now, &mut out),
+        MoveEvent::CallerGone => {}
         MoveEvent::AbortRequested => {
             if abort_refusal(&r).is_none() && r.state != MoveStep::Aborting {
                 begin_abort(&mut r, None, (true, true), now, &mut out);
@@ -387,8 +582,9 @@ pub fn advance_every(
             }
         }
         MoveEvent::Tick => tick(&mut r, (now, resend), &mut out),
+        MoveEvent::KeptGone => r.kept = false,
     }
-    if (r.state, &r.detail, &r.error) != (rec.state, &rec.detail, &rec.error) {
+    if (r.state, &r.detail, &r.error, r.kept) != (rec.state, &rec.detail, &rec.error, rec.kept) {
         r.updated_at = now;
     }
     (r, out)
@@ -418,6 +614,7 @@ fn send(
 fn abort_command(r: &MoveRecord) -> Command {
     Command::MoveAbort {
         move_id: r.id.clone(),
+        reason: r.error.clone(),
     }
 }
 
@@ -450,16 +647,163 @@ fn begin_abort(
     }
 }
 
+/// The source's answer to the check: a blocking finding ends the move, else the target is
+/// asked. No answer (an error) leaves the source's side not checked.
+fn surveyed(
+    r: &mut MoveRecord,
+    res: Result<MoveSurvey, CheckMiss>,
+    now: SystemTime,
+    out: &mut Vec<MoveAction>,
+) {
+    if !r.awaits_survey() {
+        return;
+    }
+    match res {
+        Ok(s) => {
+            r.findings.extend(s.findings.iter().cloned());
+            r.survey = Some(s);
+            if r.findings.iter().any(|f| f.blocking) {
+                end_check(r, None, out);
+                return;
+            }
+            ask_target(r, now, out);
+        }
+        Err(CheckMiss::Refused) => {
+            let f = refused(&r.from);
+            r.findings.push(f);
+            end_check(r, None, out);
+        }
+        Err(CheckMiss::Unsupported) => {
+            not_checked(r, MoveSide::Source, UNSUPPORTED);
+            ask_target(r, now, out);
+        }
+    }
+}
+
+/// Why a side whose agent answered without a check is not checked.
+const UNSUPPORTED: &str = "its agent can't check moves: it needs a newer pooltime";
+
+/// The blocking finding of a machine that refused the check (its words are in the server's
+/// log: they may name paths).
+fn refused(machine: &str) -> CheckFinding {
+    CheckFinding::block(
+        crate::fleet::proto::CheckKind::Agent,
+        format!("{machine} refused to check the move (the fleet server's log says why)"),
+    )
+}
+
+/// Ask the target its part of the check.
+fn ask_target(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
+    r.detail = Some(format!("checking on {}", r.to));
+    r.check_asked_at = Some(now);
+    let cmd = r.check_command();
+    send(r, MoveSide::Target, cmd, now, out);
+}
+
+/// `side`'s part of the check is missing (`why`): noted on the record, never blocking.
+fn not_checked(r: &mut MoveRecord, side: MoveSide, why: &str) {
+    let m = if side == MoveSide::Source {
+        r.from.clone()
+    } else {
+        r.to.clone()
+    };
+    r.findings.push(CheckFinding::note(
+        crate::fleet::proto::CheckKind::Agent,
+        format!("not checked on {m} ({why})"),
+    ));
+    if !r.not_checked.contains(&m) {
+        r.not_checked.push(m);
+    }
+}
+
+/// The target's answer to the check: a blocking finding ends the move, a dry run ends, else the
+/// source is told to start. No answer (an error) leaves the target's side not checked.
+fn checked(
+    r: &mut MoveRecord,
+    res: Result<Vec<CheckFinding>, CheckMiss>,
+    now: SystemTime,
+    out: &mut Vec<MoveAction>,
+) {
+    if r.state != MoveStep::Checking || r.checked || r.awaits_survey() {
+        return;
+    }
+    r.checked = true;
+    match res {
+        Ok(found) => r.findings.extend(found),
+        Err(CheckMiss::Refused) => {
+            let f = refused(&r.to);
+            r.findings.push(f);
+        }
+        Err(CheckMiss::Unsupported) => not_checked(r, MoveSide::Target, UNSUPPORTED),
+    }
+    after_check(r, now, out);
+}
+
+/// Both parts in (or given up): end at a blocking finding or for a dry run, else start.
+fn after_check(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
+    if r.check_only || r.findings.iter().any(|f| f.blocking) {
+        end_check(r, None, out);
+        return;
+    }
+    r.state = MoveStep::Requested;
+    r.detail = None;
+    let cmd = r.start_command();
+    send(r, MoveSide::Source, cmd, now, out);
+}
+
+/// End a move at its check, nothing having been said to the session or done anywhere: failed
+/// with `error` or the blocking findings, else (a dry run) done, saying which machines were
+/// not checked. A real move's failure is pushed.
+fn end_check(r: &mut MoveRecord, error: Option<String>, out: &mut Vec<MoveAction>) {
+    (r.source_done, r.target_done) = (true, true);
+    r.detail = None;
+    let blocking = finding_texts(&r.findings, true);
+    let error = error.or_else(|| {
+        (!blocking.is_empty()).then(|| format!("the move can't go ahead: {}", blocking.join("; ")))
+    });
+    match error {
+        Some(e) => {
+            r.state = MoveStep::Failed;
+            r.error = Some(e);
+            if !r.check_only {
+                out.push(MoveAction::Notify);
+            }
+        }
+        None => {
+            r.state = MoveStep::Done;
+            r.detail = Some(if r.not_checked.is_empty() {
+                "the check passed".into()
+            } else {
+                format!(
+                    "not checked ({} did not answer)",
+                    r.not_checked.join(" and ")
+                )
+            });
+        }
+    }
+}
+
 fn from_source(
     r: &mut MoveRecord,
     p: MoveProgress,
     (now, resend): (SystemTime, Duration),
     out: &mut Vec<MoveAction>,
 ) {
+    // Nothing was asked of the source but the check (answered as a command): a stray report
+    // can't begin an abort.
+    if r.state == MoveStep::Checking {
+        return;
+    }
     if r.committed() {
         match p.step {
             MoveStep::Done => {
                 r.source_done = true;
+                // An old copy kept there: the owner hears of it once; it holds the record until
+                // the source says it is gone.
+                if p.kept && !r.kept {
+                    out.push(MoveAction::Notify);
+                }
+                r.kept = p.kept;
                 if r.target_done {
                     r.state = MoveStep::Done;
                     // Cleaned up: its notes go; the target's warning and what the source says
@@ -533,6 +877,17 @@ fn from_source(
         }
         return;
     }
+    // The source's answer to the target's ask for the commits on the git remote: passed on.
+    if let Some(answer) = p.git_pushed.clone() {
+        if r.git_asked_at.is_some() && r.git_answer.is_none() {
+            r.git_answer = Some(answer.clone());
+            let cmd = Command::MoveGitPushed {
+                move_id: r.id.clone(),
+                answer,
+            };
+            send(r, MoveSide::Target, cmd, now, out);
+        }
+    }
     match p.step {
         MoveStep::WindingDown | MoveStep::Stopping | MoveStep::Packing | MoveStep::Uploading
             if pre_upload(r.state) =>
@@ -577,6 +932,9 @@ fn from_target(
     r.target_started |= p.started_job;
     // Heard from: a target still downloading or cloning holds the prepare deadline off.
     r.target_seen_at = Some(now);
+    if r.state == MoveStep::Checking {
+        return;
+    }
     if r.committed() {
         match p.step {
             MoveStep::Resuming if r.state == MoveStep::Committed => {
@@ -600,8 +958,21 @@ fn from_target(
                 let cmd = Command::MoveFinish {
                     move_id: r.id.clone(),
                 };
-                send(r, MoveSide::Source, cmd, now, out);
+                send(r, MoveSide::Source, cmd.clone(), now, out);
+                if r.close_target {
+                    // Seen running: the target closes its record.
+                    send(r, MoveSide::Target, cmd, now, out);
+                }
                 out.push(MoveAction::Notify);
+            }
+            // Still running there after it was told to close: told again now and then.
+            MoveStep::Running
+                if r.target_done && r.close_target && due(r.target_sent_at, now, resend) =>
+            {
+                let cmd = Command::MoveFinish {
+                    move_id: r.id.clone(),
+                };
+                send(r, MoveSide::Target, cmd, now, out);
             }
             // The copy owns the session now: a failed start is retried there, never handed back.
             MoveStep::Failed if !r.target_done => {
@@ -638,6 +1009,27 @@ fn from_target(
     if r.uploaded_at.is_none() {
         // It was never asked to unpack.
         return;
+    }
+    // The commits came neither over ssh nor from the git remote: the source is asked to put
+    // them there, and its answer passed on, each again while the target still waits.
+    if p.git_ask && target_progress(p.step) {
+        match r.git_answer.clone() {
+            Some(answer) if due(r.target_sent_at, now, resend) => {
+                let cmd = Command::MoveGitPushed {
+                    move_id: r.id.clone(),
+                    answer,
+                };
+                send(r, MoveSide::Target, cmd, now, out);
+            }
+            None if due(r.git_asked_at, now, resend) => {
+                r.git_asked_at = Some(now);
+                let cmd = Command::MoveGitPush {
+                    move_id: r.id.clone(),
+                };
+                send(r, MoveSide::Source, cmd, now, out);
+            }
+            _ => {}
+        }
     }
     match p.step {
         s if target_progress(s) => {
@@ -683,6 +1075,37 @@ fn tick(r: &mut MoveRecord, (now, resend): (SystemTime, Duration), out: &mut Vec
     if r.state == MoveStep::Aborting {
         if due(r.source_sent_at, now, resend) {
             send(r, MoveSide::Source, abort_command(r), now, out);
+        }
+        return;
+    }
+    if r.state == MoveStep::Checking {
+        // Each side has its own deadline, from when it was first asked.
+        let source = r.awaits_survey();
+        let (machine, asked, sent) = if source {
+            (r.from.clone(), r.created_at, r.source_sent_at)
+        } else {
+            (
+                r.to.clone(),
+                r.check_asked_at.unwrap_or(r.created_at),
+                r.target_sent_at,
+            )
+        };
+        if since(asked, now) > CHECK_TIMEOUT {
+            let why = format!(
+                "{machine} did not answer within {} s",
+                CHECK_TIMEOUT.as_secs()
+            );
+            if source {
+                not_checked(r, MoveSide::Source, &why);
+                ask_target(r, now, out);
+            } else {
+                r.checked = true;
+                not_checked(r, MoveSide::Target, &why);
+                after_check(r, now, out);
+            }
+        } else if due(sent, now, resend.min(CHECK_RESEND)) {
+            let (to, cmd) = r.first_command();
+            send(r, to, cmd, now, out);
         }
         return;
     }
@@ -800,19 +1223,39 @@ impl MoveStore {
     /// under way, or `to` is the source of a committed move of it that has not cleaned up yet
     /// (its stopped job is still there: the session would be stopped or removed again).
     pub fn refuse_new(&self, session_id: &str, to: &str) -> Option<String> {
-        let moves = self.by_session(session_id);
+        let moves: Vec<&MoveRecord> = self
+            .by_session(session_id)
+            .into_iter()
+            .filter(|r| !r.check_only)
+            .collect();
         if let Some(busy) = moves.iter().find(|r| r.in_progress()) {
             return Some(format!("the session is already being moved to {}", busy.to));
         }
         moves
             .iter()
-            .find(|r| r.committed() && !r.source_done && r.from == to)
-            .map(|_| {
-                format!(
-                    "machine {to} has not cleaned up after the session's last move away from it \
-                     (it may be offline); move it there once it has"
-                )
+            .find(|r| r.committed() && (!r.source_done || r.kept) && r.from == to)
+            .map(|r| {
+                if r.kept {
+                    format!(
+                        "machine {to} still has the session's old copy from its last move away \
+                         (its cleanup gave up); remove it there first"
+                    )
+                } else {
+                    format!(
+                        "machine {to} has not cleaned up after the session's last move away \
+                         from it (it may be offline); move it there once it has"
+                    )
+                }
             })
+    }
+
+    /// The moves whose old copy `machine` kept and its report (listing `listed`) no longer has.
+    pub fn kept_from(&self, machine: &str, listed: &[String]) -> Vec<String> {
+        self.moves
+            .values()
+            .filter(|r| r.kept && r.from == machine && !listed.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect()
     }
 
     /// Moves not yet ended.
@@ -825,7 +1268,7 @@ impl MoveStore {
         let now = SystemTime::now();
         let mut next = self.moves.clone();
         next.insert(rec.id.clone(), rec);
-        next.retain(|_, r| keep(r, now));
+        retain(&mut next, now);
         if let Some(path) = &self.path {
             if let Some(dir) = path.parent() {
                 crate::fleet::tls::create_private_dir(dir)?;
@@ -837,7 +1280,7 @@ impl MoveStore {
     }
 
     fn prune(&mut self, now: SystemTime) {
-        self.moves.retain(|_, r| keep(r, now));
+        retain(&mut self.moves, now);
     }
 
     /// Keep `rec` in memory only (it differs from the record on disk in nothing written).
@@ -851,7 +1294,8 @@ impl MoveStore {
     /// warning.
     pub fn overlay(&self, now: SystemTime) -> HashMap<String, MoveOverlay> {
         let mut out: HashMap<String, MoveOverlay> = HashMap::new();
-        let mut recs: Vec<&MoveRecord> = self.moves.values().collect();
+        // A dry run's check is never a session's move.
+        let mut recs: Vec<&MoveRecord> = self.moves.values().filter(|r| !r.check_only).collect();
         recs.sort_by_key(|r| (r.committed_at, r.created_at));
         for r in recs.iter().filter(|r| r.committed()) {
             let o = out.entry(r.session_id.clone()).or_default();
@@ -882,9 +1326,77 @@ impl MoveStore {
 /// long, so the source is told to abort when it returns.
 pub const KEEP_UNCONFIRMED: Duration = Duration::from_secs(30 * 24 * 3600);
 
+/// Forget the moves [`keep`] lets go of at `now`, except a session's newest committed move
+/// while an old copy of it is kept anywhere: that move names the session's holder, and with it
+/// gone an older one would name a machine the session left.
+fn retain(moves: &mut BTreeMap<String, MoveRecord>, now: SystemTime) {
+    let mut newest: HashMap<&str, &MoveRecord> = HashMap::new();
+    for r in moves.values().filter(|r| r.committed() && !r.check_only) {
+        let n = newest.entry(r.session_id.as_str()).or_insert(r);
+        if (r.committed_at, r.created_at) > (n.committed_at, n.created_at) {
+            *n = r;
+        }
+    }
+    let held: std::collections::HashSet<String> = moves
+        .values()
+        .filter(|r| r.kept)
+        .filter_map(|r| newest.get(r.session_id.as_str()).map(|n| n.id.clone()))
+        .collect();
+    moves.retain(|id, r| keep(r, now) || held.contains(id));
+}
+
 fn keep(r: &MoveRecord, now: SystemTime) -> bool {
     let age = since(r.updated_at, now);
-    !r.ended() || age < KEEP_ENDED || (!r.source_done && age < KEEP_UNCONFIRMED)
+    !r.ended() || r.kept || age < KEEP_ENDED || (!r.source_done && age < KEEP_UNCONFIRMED)
+}
+
+/// Held by the one waiting for a move's check (see [`FleetState::wait_check`]) until its answer
+/// is out: dropped while the move is still checking, it aborts it.
+pub(crate) struct CheckGuard {
+    state: Arc<FleetState>,
+    id: String,
+}
+
+impl CheckGuard {
+    /// Tell the move its caller is gone (one [`MoveEvent::CallerGone`], retried once when it
+    /// could not be recorded): the record as it then is.
+    fn caller_gone(&self) -> Option<MoveRecord> {
+        let mut rec = self.state.move_event(&self.id, MoveEvent::CallerGone)?;
+        if rec.state == MoveStep::Checking {
+            // Held back (the store could not write it): once more.
+            rec = self.state.move_event(&self.id, MoveEvent::CallerGone)?;
+            if rec.state == MoveStep::Checking {
+                tracing::error!(move_id = %self.id, "fleet move: its caller went away while checking, and its abort could not be recorded; the move may start later without its caller hearing of it");
+            }
+        }
+        Some(rec)
+    }
+}
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        // A move still checking is aborted (its step change is logged); any other goes on.
+        self.caller_gone();
+    }
+}
+
+/// The event a check's answer (`side`'s, from `machine`) makes: what it found, else why not.
+fn check_answer(side: MoveSide, machine: &str, res: CommandResult) -> MoveEvent {
+    if !res.ok {
+        tracing::info!(machine = %machine, error = %res.error.as_deref().unwrap_or(""), "fleet move: an agent refused the check");
+    }
+    match side {
+        MoveSide::Source => MoveEvent::Surveyed(if res.ok {
+            res.move_survey.ok_or(CheckMiss::Unsupported)
+        } else {
+            Err(CheckMiss::Refused)
+        }),
+        _ => MoveEvent::Checked(if res.ok {
+            res.move_check.ok_or(CheckMiss::Unsupported)
+        } else {
+            Err(CheckMiss::Refused)
+        }),
+    }
 }
 
 /// A new move id: `m` and sixteen lowercase hex digits.
@@ -908,7 +1420,10 @@ impl FleetState {
                 return Err(why);
             }
             let mut rec = rec;
-            rec.source_sent_at = Some(rec.created_at);
+            match rec.first_command().0 {
+                MoveSide::Source => rec.source_sent_at = Some(rec.created_at),
+                _ => rec.target_sent_at = Some(rec.created_at),
+            }
             store
                 .put(rec.clone())
                 .map_err(|e| format!("could not record the move: {e:#}"))?;
@@ -916,8 +1431,14 @@ impl FleetState {
             rec
         };
         self.bump();
+        let (side, first) = rec.first_command();
+        let machine = if side == MoveSide::Source {
+            &rec.from
+        } else {
+            &rec.to
+        };
         let sent = self
-            .send_move_command(&rec.id, &rec.from, rec.start_command())
+            .send_move_command(&rec.id, machine, first)
             .map_err(|e| e.to_string());
         if let Err(e) = sent {
             let mut failed = rec;
@@ -932,8 +1453,69 @@ impl FleetState {
             self.bump();
             return Err(e);
         }
-        tracing::info!(move_id = %rec.id, from = %rec.from, to = %rec.to, "fleet move: started");
+        tracing::info!(move_id = %rec.id, from = %rec.from, to = %rec.to, check = rec.check, "fleet move: started");
         Ok(())
+    }
+
+    /// Wait for move `id`'s check to be over (each side answered, or its deadline passed):
+    /// ticked meanwhile, so a deadline counts to the second. An error for an unknown move, or
+    /// one still checking past both sides' deadlines (its record could not be written).
+    ///
+    /// The one waiting is the one the check answers (a session moving itself, a dry run): when
+    /// this wait is dropped (its caller went away) or gives up, a move still checking is
+    /// aborted, so it never goes on without its caller hearing of it.
+    ///
+    /// The guard comes back with the record: hold it until the answer is out, so a caller gone
+    /// before then still aborts a move that is checking. Once the check passed and the source
+    /// was told to start, it is too late: the answer (or the session's wind-down message) says
+    /// the move is on.
+    pub(super) async fn wait_check(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<(MoveRecord, CheckGuard), String> {
+        self.wait_check_within(id, CHECK_WAIT).await
+    }
+
+    /// [`Self::wait_check`], giving up after `within`.
+    pub(super) async fn wait_check_within(
+        self: &Arc<Self>,
+        id: &str,
+        within: Duration,
+    ) -> Result<(MoveRecord, CheckGuard), String> {
+        let guard = CheckGuard {
+            state: self.clone(),
+            id: id.to_owned(),
+        };
+        let mut last_tick = Instant::now();
+        let deadline = Instant::now() + within;
+        loop {
+            let rec = self
+                .moves()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "the move is gone".to_owned())?;
+            if rec.state != MoveStep::Checking {
+                return Ok((rec, guard));
+            }
+            if Instant::now() >= deadline {
+                // Decided under the store lock: a check that ended meanwhile is its answer.
+                if let Some(rec) = guard.caller_gone() {
+                    if !matches!(rec.state, MoveStep::Checking | MoveStep::Aborted) {
+                        return Ok((rec, guard));
+                    }
+                }
+                return Err(format!(
+                    "the move's check did not end within {} s (the fleet server could not record \
+                     it)",
+                    within.as_secs()
+                ));
+            }
+            if last_tick.elapsed() >= Duration::from_secs(1) {
+                last_tick = Instant::now();
+                self.move_event(id, MoveEvent::Tick);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Advance move `id` by `ev`: the record is persisted (and session rows updated) before any
@@ -1009,6 +1591,11 @@ impl FleetState {
             Command::MoveUnpack { .. } | Command::MoveGo { .. } => Some(MoveSide::Target),
             _ => None,
         };
+        let check = match command {
+            Command::MoveSurvey { .. } => Some(MoveSide::Source),
+            Command::MoveCheck { .. } => Some(MoveSide::Target),
+            _ => None,
+        };
         let (cid, rx) = self.registry().enqueue(machine, command, Instant::now())?;
         let weak: Weak<FleetState> = Arc::downgrade(self);
         let move_id = move_id.to_owned();
@@ -1016,6 +1603,10 @@ impl FleetState {
         tokio::spawn(async move {
             let answer = tokio::time::timeout(ANSWER_WAIT, rx).await;
             let Some(state) = weak.upgrade() else { return };
+            if let (Some(side), Ok(Ok(res))) = (check, &answer) {
+                state.move_event(&move_id, check_answer(side, &machine, res.clone()));
+                return;
+            }
             match answer {
                 Ok(Ok(CommandResult {
                     ok: false, error, ..
@@ -1037,6 +1628,9 @@ impl FleetState {
                         pack: None,
                         skipped: Vec::new(),
                         started_job: side == MoveSide::Target && rec.target_started,
+                        kept: false,
+                        git_ask: false,
+                        git_pushed: None,
                     };
                     let ev = match side {
                         MoveSide::Source => MoveEvent::SourceReport(p),
@@ -1056,6 +1650,7 @@ impl FleetState {
     /// end of a move; a source's `uploaded` counts only with a pack the server holds complete
     /// for that move.
     pub(super) fn feed_moves(self: &Arc<Self>, machine: &str, moves: Vec<MoveProgress>) {
+        let listed: Vec<String> = moves.iter().map(|p| p.move_id.clone()).collect();
         for mut p in moves {
             let Some(rec) = self.moves().get(&p.move_id).cloned() else {
                 continue;
@@ -1085,6 +1680,27 @@ impl FleetState {
             };
             self.move_event(&rec.id, ev);
         }
+        // An old copy kept on this machine that its report no longer lists (its agent's state
+        // was wiped, say): nothing there to remove any more.
+        let gone = self.moves().kept_from(machine, &listed);
+        for id in gone {
+            self.move_event(&id, MoveEvent::KeptGone);
+        }
+    }
+
+    /// Let go of the old copies kept on machines that left the fleet (`live`: the machines that
+    /// still have a token).
+    pub(super) fn forget_kept_on_gone(self: &Arc<Self>, live: &std::collections::HashSet<String>) {
+        let gone: Vec<String> = self
+            .moves()
+            .moves
+            .values()
+            .filter(|r| r.kept && !live.contains(&r.from))
+            .map(|r| r.id.clone())
+            .collect();
+        for id in gone {
+            self.move_event(&id, MoveEvent::KeptGone);
+        }
     }
 
     /// The pack `pack` names as the server holds it, when it is this move's and complete.
@@ -1106,6 +1722,25 @@ impl FleetState {
     /// Tick every active move now and then (deadlines, commands sent again). Needs a tokio
     /// runtime.
     pub fn start_move_ticks(self: &Arc<Self>) {
+        // Checks are short: their resends and deadlines count to the second, whoever waits.
+        let weak = Arc::downgrade(self);
+        let every = check_tick(self.settings.move_timing.tick);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(state) = weak.upgrade() else { return };
+                let ids: Vec<String> = state
+                    .moves()
+                    .active()
+                    .iter()
+                    .filter(|r| r.state == MoveStep::Checking)
+                    .map(|r| r.id.clone())
+                    .collect();
+                for id in ids {
+                    state.move_event(&id, MoveEvent::Tick);
+                }
+            }
+        });
         let weak = Arc::downgrade(self);
         let every = self.settings.move_timing.tick;
         tokio::spawn(async move {
@@ -1184,6 +1819,9 @@ mod tests {
             pack: None,
             skipped: Vec::new(),
             started_job: false,
+            kept: false,
+            git_ask: false,
+            git_pushed: None,
         }
     }
 
@@ -1226,6 +1864,8 @@ mod tests {
                         Command::MoveGo { .. } => "go",
                         Command::MoveFinish { .. } => "finish",
                         Command::MoveAbort { .. } => "abort",
+                        Command::MoveGitPush { .. } => "git push",
+                        Command::MoveGitPushed { .. } => "git pushed",
                         _ => "other",
                     },
                 )),
@@ -1273,6 +1913,47 @@ mod tests {
         // Reported again: sent once.
         let (_, a) = advance(&r, uploaded_event(), t0() + MIN);
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_target_without_the_commits_has_the_source_put_them_on_the_remote() {
+        use crate::fleet::proto::GitRemote;
+        let asking = |at: SystemTime, r: &MoveRecord| {
+            let mut p = progress(MoveSide::Target, MoveStep::Unpacking);
+            p.git_ask = true;
+            advance(r, MoveEvent::TargetReport(p), at)
+        };
+        // The target asks: the source is told to push, once until the resend is due.
+        let (r, a) = asking(t0() + MIN, &uploaded());
+        assert_eq!(sends(&a), vec![s("laptop", "git push")]);
+        assert_eq!(r.git_asked_at, Some(t0() + MIN));
+        let (r, a) = asking(t0() + MIN + Duration::from_secs(5), &r);
+        assert!(sends(&a).is_empty(), "{a:?}");
+        let (r, a) = asking(t0() + MIN + RESEND_EVERY, &r);
+        assert_eq!(sends(&a), vec![s("laptop", "git push")]);
+        // The source's answer goes to the target, once; again only while it still waits.
+        let answer = GitPushed {
+            how: GitRemote::Pushed,
+            note: None,
+        };
+        let mut p = progress(MoveSide::Source, MoveStep::Uploaded);
+        p.git_pushed = Some(answer.clone());
+        let at = t0() + 3 * MIN + RESEND_EVERY;
+        let (r, a) = advance(&r, MoveEvent::SourceReport(p.clone()), at);
+        assert_eq!(sends(&a), vec![s("mini-1", "git pushed")]);
+        assert_eq!(r.git_answer, Some(answer));
+        let (r, a) = advance(&r, MoveEvent::SourceReport(p), at + MIN);
+        assert!(sends(&a).is_empty(), "{a:?}");
+        let (_, a) = asking(at + MIN + RESEND_EVERY, &r);
+        assert_eq!(sends(&a), vec![s("mini-1", "git pushed")]);
+        // An answer nobody asked for goes nowhere.
+        let mut p = progress(MoveSide::Source, MoveStep::Uploaded);
+        p.git_pushed = Some(GitPushed {
+            how: GitRemote::Failed,
+            note: None,
+        });
+        let (r, a) = advance(&uploaded(), MoveEvent::SourceReport(p), t0() + MIN);
+        assert!(sends(&a).is_empty() && r.git_answer.is_none(), "{a:?}");
     }
 
     #[test]
@@ -1424,6 +2105,39 @@ mod tests {
         assert_eq!(r.state, MoveStep::Done);
         assert!(r.ended());
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_target_that_closes_is_told_to_once_it_runs_and_again_while_it_does_not() {
+        let mut r = committed();
+        r.close_target = true;
+        let mut running = progress(MoveSide::Target, MoveStep::Running);
+        running.started_job = true;
+        let (r, a) = advance(&r, MoveEvent::TargetReport(running.clone()), t0() + 3 * MIN);
+        assert!(r.target_done);
+        assert_eq!(
+            sends(&a),
+            vec![s("laptop", "finish"), s("mini-1", "finish")]
+        );
+        // Still reported running: told again, not more often than the resend.
+        let (r, a) = advance(&r, MoveEvent::TargetReport(running.clone()), t0() + 4 * MIN);
+        assert!(sends(&a).is_empty());
+        let (r, a) = advance(&r, MoveEvent::TargetReport(running.clone()), t0() + 6 * MIN);
+        assert_eq!(sends(&a), vec![s("mini-1", "finish")]);
+        // Closed: nothing more for it, whatever the source does.
+        let (r, a) = advance(&r, tgt(MoveStep::Done), t0() + 9 * MIN);
+        assert!(sends(&a).is_empty());
+        let (r, _) = advance(&r, src(MoveStep::Done), t0() + 10 * MIN);
+        assert_eq!(r.state, MoveStep::Done);
+        let (_, a) = advance(&r, tgt(MoveStep::Done), t0() + 20 * MIN);
+        assert!(sends(&a).is_empty());
+        // An older target (no `move_close`) is never told.
+        let (_, a) = advance(
+            &committed(),
+            MoveEvent::TargetReport(running),
+            t0() + 3 * MIN,
+        );
+        assert_eq!(sends(&a), vec![s("laptop", "finish")]);
     }
 
     /// The move with its target running the session, the source told to clean up.
@@ -1705,6 +2419,14 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some("the pack is too big"));
         assert_eq!(sends(&a), vec![s("laptop", "abort"), s("mini-1", "abort")]);
         assert!(a.contains(&MoveAction::Notify));
+        // The abort says why, for the session's note.
+        assert!(a.iter().all(|x| match x {
+            MoveAction::Send {
+                command: Command::MoveAbort { reason, .. },
+                ..
+            } => reason.as_deref() == Some("the pack is too big"),
+            _ => true,
+        }));
         // The source then says it failed too: the failure was pushed once already.
         let (failed, a) = advance(&r, src(MoveStep::Failed), t0() + MIN);
         assert_eq!(failed.state, MoveStep::Failed);
@@ -1877,6 +2599,107 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_old_copy_holds_the_record_until_it_is_gone() {
+        let mut store = MoveStore::open(None);
+        let r = running(None);
+        let mut kept = progress(MoveSide::Source, MoveStep::Done);
+        kept.kept = true;
+        kept.detail = Some("the session's old copy here is kept: busy; remove it by hand".into());
+        let (r, actions) = advance(&r, MoveEvent::SourceReport(kept.clone()), t0() + 3 * MIN);
+        assert_eq!(r.state, MoveStep::Done);
+        assert!(r.kept);
+        // The owner hears of it once, not on every report after.
+        assert!(
+            actions.iter().any(|a| matches!(a, MoveAction::Notify)),
+            "{actions:?}"
+        );
+        let n = crate::fleet::server::push::move_notice(&r, false);
+        assert_eq!(
+            (n.title.as_str(), n.event.as_str()),
+            ("Old copy kept", "move_kept")
+        );
+        assert_eq!(
+            n.body,
+            "A session moved to mini-1, but its old copy stays on laptop: remove it there by hand"
+        );
+        let (r, again) = advance(&r, MoveEvent::SourceReport(kept), t0() + 4 * MIN);
+        assert!(
+            !again.iter().any(|a| matches!(a, MoveAction::Notify)),
+            "{again:?}"
+        );
+        // Long past the time ended moves are forgotten: still held, its target still the
+        // session's holder, and no move back to the old copy's machine.
+        let late = t0() + KEEP_UNCONFIRMED + KEEP_ENDED;
+        assert!(keep(&r, late));
+        store.hold(r.clone());
+        store.prune(late);
+        assert_eq!(
+            store
+                .overlay(late)
+                .get("s1")
+                .and_then(|o| o.holder.as_deref()),
+            Some("mini-1")
+        );
+        let why = store.refuse_new("s1", "laptop").unwrap();
+        assert!(why.contains("still has the session's old copy"), "{why}");
+        assert_eq!(store.refuse_new("s1", "mini-2"), None);
+        // The source says the copy is gone: let go of, then forgotten in time.
+        let mut gone = progress(MoveSide::Source, MoveStep::Done);
+        gone.detail = Some("the session's old copy here was removed".into());
+        let (r, actions) = advance(&r, MoveEvent::SourceReport(gone), t0() + 5 * MIN);
+        assert!(!r.kept);
+        assert!(!actions.iter().any(|a| matches!(a, MoveAction::Notify)));
+        assert_eq!(
+            r.detail.as_deref(),
+            Some("the session's old copy here was removed")
+        );
+        assert!(!keep(&r, late));
+        store.hold(r);
+        assert_eq!(store.refuse_new("s1", "laptop"), None);
+        store.prune(late);
+        assert!(store.overlay(late).is_empty());
+    }
+
+    #[test]
+    fn a_kept_copy_never_hands_the_session_back_to_a_machine_it_left() {
+        // laptop to mini-1, the copy on laptop kept; then mini-1 to mini-2.
+        let mut store = MoveStore::open(None);
+        let mut kept = progress(MoveSide::Source, MoveStep::Done);
+        kept.kept = true;
+        let (first, _) = advance(
+            &running(None),
+            MoveEvent::SourceReport(kept),
+            t0() + 3 * MIN,
+        );
+        assert!(first.kept);
+        store.hold(first.clone());
+        let mut second = first.clone();
+        second.id = "m7777777777777777".into();
+        (second.from, second.to) = ("mini-1".into(), "mini-2".into());
+        second.kept = false;
+        second.created_at = t0() + 10 * MIN;
+        second.committed_at = Some(t0() + 11 * MIN);
+        second.updated_at = t0() + 12 * MIN;
+        store.hold(second.clone());
+        let holder =
+            |store: &MoveStore, now| store.overlay(now).get("s1").and_then(|o| o.holder.clone());
+        assert_eq!(holder(&store, t0()).as_deref(), Some("mini-2"));
+        // Long after the second move ended: it stays while the first's copy is kept, so the
+        // holder never goes back to mini-1.
+        let late = t0() + KEEP_UNCONFIRMED + KEEP_ENDED;
+        store.prune(late);
+        assert!(store.get(&second.id).is_some());
+        assert_eq!(holder(&store, late).as_deref(), Some("mini-2"));
+        assert!(store.refuse_new("s1", "laptop").is_some());
+        // The copy goes: both are forgotten in time.
+        let (first, _) = advance(&first, MoveEvent::KeptGone, late);
+        assert!(!first.kept);
+        store.hold(first);
+        store.prune(late + KEEP_ENDED + MIN);
+        assert!(store.overlay(late + KEEP_ENDED + MIN).is_empty());
+    }
+
+    #[test]
     fn move_back_to_a_source_still_cleaning_up_is_refused() {
         let mut store = MoveStore::open(None);
         let (r, _) = advance(&running(None), src(MoveStep::CleaningUp), t0() + 3 * MIN);
@@ -1904,5 +2727,379 @@ mod tests {
         let id = new_move_id();
         assert!(crate::fleet::proto::valid_move_id(&id), "{id}");
         assert_ne!(id, new_move_id());
+    }
+
+    // The check before the session is told anything.
+
+    fn checking(survey_source: bool) -> MoveRecord {
+        let mut r = rec();
+        r.check = true;
+        r.survey_source = survey_source;
+        r.state = MoveStep::Checking;
+        r
+    }
+
+    fn survey(findings: Vec<CheckFinding>) -> MoveSurvey {
+        MoveSurvey {
+            findings,
+            branch: Some("feat".into()),
+            ..MoveSurvey::default()
+        }
+    }
+
+    fn block(text: &str) -> CheckFinding {
+        CheckFinding::block(crate::fleet::proto::CheckKind::Disk, text)
+    }
+
+    fn note(text: &str) -> CheckFinding {
+        CheckFinding::note(crate::fleet::proto::CheckKind::Destination, text)
+    }
+
+    #[test]
+    fn the_commits_go_the_way_the_check_found_else_a_way_not_known() {
+        let git_of = |r: &MoveRecord| match r.start_command() {
+            Command::MoveStart { git, .. } => git,
+            c => panic!("{c:?}"),
+        };
+        // An older end: no git (the bundle).
+        let mut r = rec();
+        assert_eq!(git_of(&r), None);
+        let routes = |fetch, push| GitRoutes { fetch, push };
+        // No check said: not known, whatever trust allows (the bundle goes too).
+        for (fetch, push) in [(true, true), (false, true), (false, false)] {
+            r.git = Some(routes(fetch, push));
+            assert_eq!(git_of(&r).unwrap().way, GitWay::Unknown);
+        }
+        assert_eq!(git_of(&r).unwrap().repo, r.repo);
+        // The check found the target can't fetch, the source can push: pushed.
+        r.git = Some(routes(true, true));
+        r.findings.push(note("a new worktree"));
+        r.findings
+            .push(CheckFinding::git_way(GitWay::Push, "git: laptop pushes"));
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Push);
+        r.findings = vec![CheckFinding::git_way(GitWay::Pack, "git: in the pack")];
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Pack);
+        // A way this build doesn't know is not known.
+        r.findings = vec![CheckFinding::git_way(GitWay::Unknown, "git: ?")];
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Unknown);
+        // The survey and the check are asked about the same routes.
+        let Command::MoveSurvey { git, .. } = r.survey_command() else {
+            panic!()
+        };
+        assert_eq!(git, Some(routes(true, true)));
+        let Command::MoveCheck { git, .. } = r.check_command() else {
+            panic!()
+        };
+        assert_eq!(git, Some(routes(true, true)));
+    }
+
+    #[test]
+    fn a_move_without_a_check_starts_on_the_source() {
+        let r = rec();
+        let (side, cmd) = r.first_command();
+        assert_eq!(side, MoveSide::Source);
+        assert!(matches!(cmd, Command::MoveStart { .. }), "{cmd:?}");
+    }
+
+    #[test]
+    fn a_passed_check_starts_the_wind_down() {
+        let r = checking(true);
+        let (side, cmd) = r.first_command();
+        assert_eq!(side, MoveSide::Source);
+        assert!(matches!(cmd, Command::MoveSurvey { .. }), "{cmd:?}");
+        // The source's answer goes to the target with the check.
+        let (r, a) = advance(&r, MoveEvent::Surveyed(Ok(survey(vec![]))), t0());
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("mini-1", "other")]);
+        let MoveAction::Send {
+            command: Command::MoveCheck { survey: sent, .. },
+            ..
+        } = &a[0]
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!(
+            sent.as_ref().and_then(|s| s.branch.as_deref()),
+            Some("feat")
+        );
+        // A second answer changes nothing.
+        let (same, a) = advance(&r, MoveEvent::Surveyed(Ok(survey(vec![]))), t0());
+        assert_eq!(same, r);
+        assert!(a.is_empty());
+        // The target finds nothing blocking: the source is told to start (wind down).
+        let (r, a) = advance(
+            &r,
+            MoveEvent::Checked(Ok(vec![note("a new worktree")])),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Requested);
+        assert_eq!(sends(&a), [s("laptop", "start")]);
+        assert_eq!(r.findings, [note("a new worktree")]);
+        // And the move goes on as before.
+        let (r, _) = advance(&r, src(MoveStep::WindingDown), t0() + MIN);
+        assert_eq!(r.state, MoveStep::WindingDown);
+    }
+
+    #[test]
+    fn a_blocking_finding_fails_the_move_before_the_source_is_told() {
+        // The source's own refusal: the target is never asked.
+        let (r, a) = advance(
+            &checking(true),
+            MoveEvent::Surveyed(Ok(survey(vec![block("mid rebase")]))),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("the move can't go ahead: mid rebase")
+        );
+        assert!(sends(&a).is_empty(), "{a:?}");
+        assert!(a.contains(&MoveAction::Notify));
+        assert!(r.ended() && r.source_done && r.target_done);
+
+        // The target's: no start, no abort to anyone.
+        let (r, _) = advance(
+            &checking(true),
+            MoveEvent::Surveyed(Ok(survey(vec![]))),
+            t0(),
+        );
+        let (r, a) = advance(
+            &r,
+            MoveEvent::Checked(Ok(vec![note("a new worktree"), block("1 GiB free")])),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("the move can't go ahead: 1 GiB free")
+        );
+        assert_eq!(a, vec![MoveAction::Notify]);
+        // A late report or tick does nothing more.
+        let (same, a) = advance(&r, MoveEvent::Tick, t0() + 10 * MIN);
+        assert_eq!(same.state, MoveStep::Failed);
+        assert!(a.is_empty());
+
+        // A machine that can't answer the check (an error) is not checked: a real move goes
+        // on, with a note; only findings block.
+        let (r, a) = advance(
+            &checking(false),
+            MoveEvent::Checked(Err(CheckMiss::Unsupported)),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Requested);
+        assert_eq!(sends(&a), [s("laptop", "start")]);
+        assert_eq!(r.not_checked, ["mini-1"]);
+        assert_eq!(
+            r.findings[0].text,
+            "not checked on mini-1 (its agent can't check moves: it needs a newer pooltime)"
+        );
+        assert!(!r.findings[0].blocking);
+        // An explicit refusal blocks, in plain words, on either side.
+        let (r, a) = advance(
+            &checking(false),
+            MoveEvent::Checked(Err(CheckMiss::Refused)),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some(
+                "the move can't go ahead: mini-1 refused to check the move (the fleet server's \
+                 log says why)"
+            )
+        );
+        assert_eq!(a, vec![MoveAction::Notify]);
+        let (r, a) = advance(
+            &checking(true),
+            MoveEvent::Surveyed(Err(CheckMiss::Refused)),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert!(sends(&a).is_empty(), "the target is never asked: {a:?}");
+    }
+
+    #[test]
+    fn each_side_has_its_own_deadline_and_no_answer_is_not_checked() {
+        let r = checking(true);
+        // Asked again while it waits (every 20 s at most), not given up before its time.
+        assert!(
+            CHECK_WAIT < Duration::from_secs(100),
+            "well under a client's timeout"
+        );
+        let (r, a) = advance(&r, MoveEvent::Tick, t0() + CHECK_RESEND);
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("laptop", "other")]);
+        // The source silent past its minute: not checked, and the target is asked (its own
+        // minute starts now).
+        let late = t0() + CHECK_TIMEOUT + MIN / 6;
+        let (r, a) = advance(&r, MoveEvent::Tick, late);
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("mini-1", "other")]);
+        assert_eq!(r.not_checked, ["laptop"]);
+        assert_eq!(r.check_asked_at, Some(late));
+        // Its late answer changes nothing.
+        let (same, _) = advance(&r, MoveEvent::Surveyed(Ok(survey(vec![block("x")]))), late);
+        assert_eq!(same, r);
+        // Within the target's minute it goes on waiting.
+        let (r, a) = advance(&r, MoveEvent::Tick, late + CHECK_TIMEOUT / 2);
+        assert_eq!(r.state, MoveStep::Checking);
+        assert_eq!(sends(&a), [s("mini-1", "other")]);
+        // The target silent too: a real move starts anyway, noted.
+        let (r, a) = advance(&r, MoveEvent::Tick, late + CHECK_TIMEOUT + MIN / 6);
+        assert_eq!(r.state, MoveStep::Requested);
+        assert_eq!(sends(&a), [s("laptop", "start")]);
+        assert_eq!(r.not_checked, ["laptop", "mini-1"]);
+        assert!(r.findings.iter().all(|f| !f.blocking));
+        assert!(
+            r.findings[1]
+                .text
+                .starts_with("not checked on mini-1 (mini-1 did not answer"),
+            "{:?}",
+            r.findings
+        );
+        // Its late answer is ignored.
+        let (same, a) = advance(
+            &r,
+            MoveEvent::Checked(Ok(vec![block("late")])),
+            t0() + 5 * MIN,
+        );
+        assert_eq!(same.state, MoveStep::Requested);
+        assert!(a.is_empty());
+
+        // A dry run says it wasn't checked.
+        let mut dry = checking(false);
+        dry.check_only = true;
+        let (dry, a) = advance(&dry, MoveEvent::Tick, t0() + 2 * MIN);
+        assert_eq!(dry.state, MoveStep::Done);
+        assert_eq!(
+            dry.detail.as_deref(),
+            Some("not checked (mini-1 did not answer)")
+        );
+        assert!(sends(&a).is_empty());
+    }
+
+    #[test]
+    fn a_stray_report_while_checking_begins_no_abort() {
+        let r = checking(true);
+        for ev in [
+            src(MoveStep::Failed),
+            src(MoveStep::Aborted),
+            tgt(MoveStep::Failed),
+        ] {
+            let (same, a) = advance(&r, ev, t0());
+            assert_eq!(same.state, MoveStep::Checking);
+            assert!(a.is_empty(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_only_check_skips_the_survey_and_a_dry_run_ends_done() {
+        let mut r = checking(false);
+        r.check_only = true;
+        let (side, cmd) = r.first_command();
+        assert_eq!(side, MoveSide::Target);
+        let Command::MoveCheck { survey, .. } = cmd else {
+            panic!("{cmd:?}")
+        };
+        assert_eq!(survey, None);
+        // A survey answer it never asked for is ignored.
+        let (same, _) = advance(&r, MoveEvent::Surveyed(Ok(survey_none())), t0());
+        assert_eq!(same, r);
+        let (r, a) = advance(&r, MoveEvent::Checked(Ok(vec![note("fine")])), t0());
+        assert_eq!(r.state, MoveStep::Done);
+        assert_eq!(r.detail.as_deref(), Some("the check passed"));
+        assert!(
+            a.is_empty(),
+            "a dry run starts nothing and pushes nothing: {a:?}"
+        );
+        // A failed dry run pushes nothing either.
+        let mut r = checking(false);
+        r.check_only = true;
+        let (r, a) = advance(&r, MoveEvent::Checked(Ok(vec![block("no disk")])), t0());
+        assert_eq!(r.state, MoveStep::Failed);
+        assert!(a.is_empty());
+    }
+
+    fn survey_none() -> MoveSurvey {
+        MoveSurvey::default()
+    }
+
+    #[test]
+    fn an_abort_while_checking_ends_it_at_once() {
+        let (r, a) = advance(&checking(true), MoveEvent::AbortRequested, t0());
+        assert_eq!(r.state, MoveStep::Aborted);
+        assert!(a.is_empty(), "nothing to undo anywhere: {a:?}");
+        assert!(r.source_done && r.target_done);
+    }
+
+    #[test]
+    fn a_caller_gone_aborts_only_a_move_still_checking() {
+        let (r, a) = advance(&checking(true), MoveEvent::CallerGone, t0());
+        assert_eq!(r.state, MoveStep::Aborted);
+        assert!(a.is_empty(), "nothing to undo anywhere: {a:?}");
+        assert!(r.source_done && r.target_done);
+        // Past its check (the start sent): too late, the move goes on.
+        let (passed, _) = advance(&checking(false), MoveEvent::Checked(Ok(vec![])), t0());
+        assert_eq!(passed.state, MoveStep::Requested);
+        let (r, a) = advance(&passed, MoveEvent::CallerGone, t0() + MIN);
+        assert_eq!(r, passed);
+        assert!(a.is_empty(), "{a:?}");
+        // Ended: left as it is.
+        let (failed, _) = advance(
+            &checking(false),
+            MoveEvent::Checked(Ok(vec![block("no room")])),
+            t0(),
+        );
+        let (r, _) = advance(&failed, MoveEvent::CallerGone, t0() + MIN);
+        assert_eq!(r, failed);
+    }
+
+    #[test]
+    fn checks_are_ticked_every_second_at_most() {
+        assert_eq!(check_tick(TICK_EVERY), Duration::from_secs(1));
+        assert_eq!(
+            check_tick(Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        assert!(check_tick(TICK_EVERY) < CHECK_RESEND / 10);
+    }
+
+    #[test]
+    fn dry_runs_never_show_on_rows_or_block_a_move() {
+        let mut store = MoveStore::open(None);
+        let mut r = checking(true);
+        r.check_only = true;
+        store.put(r).unwrap();
+        assert_eq!(store.refuse_new("s1", "mini-1"), None);
+        assert!(store.overlay(t0()).is_empty());
+        // A real move while checking is under way, and shows.
+        let mut real = checking(true);
+        real.id = "m1111111111111111".into();
+        store.put(real).unwrap();
+        assert!(store.refuse_new("s1", "mini-1").is_some());
+        let o = store.overlay(SystemTime::now());
+        assert_eq!(
+            o["s1"].moving.as_ref().map(|m| m.step),
+            Some(MoveStep::Checking)
+        );
+    }
+
+    #[test]
+    fn a_record_from_an_older_server_reads_without_a_check() {
+        let mut v = serde_json::to_value(rec()).unwrap();
+        for k in [
+            "check",
+            "survey_source",
+            "check_only",
+            "survey",
+            "checked",
+            "findings",
+        ] {
+            assert!(v.get(k).is_none(), "{k} left out when unset");
+        }
+        v["state"] = serde_json::json!("requested");
+        let r: MoveRecord = serde_json::from_value(v).unwrap();
+        assert!(!r.check && r.findings.is_empty());
+        assert_eq!(r.first_command().0, MoveSide::Source);
     }
 }

@@ -173,7 +173,23 @@ fn session_scope(s: &FleetSession) -> Scope {
 fn project_scope(s: &FleetSession, policy: &ProfilePolicy) -> Scope {
     Scope::Project {
         profile: policy.profile.clone(),
-        project: s.info.project.clone(),
+        project: repo_project(&s.info.project),
+    }
+}
+
+/// The project the assistant files a session under: `owner/repo` for a GitHub checkout, so a
+/// session in a worktree, on another branch or in a folder of the repo shares its repo's level,
+/// figures and suggestions. A folder outside GitHub (`~/…` or `/…`) is its own project.
+pub(crate) fn repo_project(project: &str) -> String {
+    if project.starts_with('~') || project.starts_with('/') {
+        return project.to_string();
+    }
+    let mut parts = project.splitn(3, '/');
+    match (parts.next(), parts.next()) {
+        (Some(owner), Some(repo)) if !owner.is_empty() && !repo.is_empty() => {
+            format!("{owner}/{repo}")
+        }
+        _ => project.to_string(),
     }
 }
 
@@ -474,8 +490,9 @@ impl Assistant {
             .released(session_id, key, now_ms());
     }
 
-    /// The push path sent a generic push for the session without waiting for the claim (the
-    /// stash was full): a held item for this stall must not push again.
+    /// The push path sent a generic needs-input push for the session without waiting for a
+    /// claim (none was asked for, or the stash was full): a held item for this stall must not
+    /// push again.
     pub(crate) fn note_pushed(&self, session_id: &str) {
         self.shared().push_claims.pushed(session_id, now_ms());
     }
@@ -655,4 +672,19 @@ pub(crate) fn db_path(dir: &Path) -> PathBuf {
     dir.parent()
         .map(|p| p.join("fleet.db"))
         .unwrap_or_else(|| PathBuf::from("fleet.db"))
+}
+
+#[cfg(test)]
+mod repo_project_tests {
+    use super::repo_project;
+
+    #[test]
+    fn a_repo_folder_or_worktree_files_under_its_repo() {
+        assert_eq!(repo_project("o/app"), "o/app");
+        assert_eq!(repo_project("o/app/web"), "o/app");
+        assert_eq!(repo_project("o/app/.claude/worktrees/x"), "o/app");
+        assert_eq!(repo_project("~/notes/drafts"), "~/notes/drafts");
+        assert_eq!(repo_project("/srv/tool"), "/srv/tool");
+        assert_eq!(repo_project(""), "");
+    }
 }

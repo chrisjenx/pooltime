@@ -114,9 +114,32 @@ pub struct AgentConfig {
     /// `[peers]`: sessions on other machines listed as local peers (macOS only).
     #[serde(default, skip_serializing_if = "PeersConfig::is_default")]
     pub peers: PeersConfig,
+    /// `[secrets]`: whether this machine takes the fleet server's Bitwarden login.
+    #[serde(default, skip_serializing_if = "SecretsConfig::is_default")]
+    pub secrets: SecretsConfig,
+    /// `[inference]`: the loopback relay that carries Claude Code's inference to the pool over
+    /// the fleet server's TLS ([`super::inference`]).
+    #[serde(default, skip_serializing_if = "InferenceConfig::is_default")]
+    pub inference: InferenceConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
+    /// The fleet folder this agent.toml was read from ([`AgentConfig::load`]), resolved (no
+    /// links) when it was read; never a field of the file: `cert`'s folder is the file's own
+    /// word.
+    #[serde(skip)]
+    pub loaded_from: LoadedFrom,
+}
+
+/// Where an [`AgentConfig`] was read from (`None`: made in code, not read). Not part of what a
+/// config is: two configs equal but for this are equal.
+#[derive(Clone, Debug, Default)]
+pub struct LoadedFrom(pub Option<PathBuf>);
+
+impl PartialEq for LoadedFrom {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 pub fn default_report_every() -> std::time::Duration {
@@ -304,6 +327,38 @@ impl TunnelConfig {
     }
 }
 
+/// `[inference]`: Claude Code's inference to the pool through the fleet server
+/// ([`super::inference`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InferenceConfig {
+    /// Serve the loopback relay and point the profiles using the fleet's pool at it, while the
+    /// server relays inference. Off: profiles use the pool's own URL (`gateway_url`).
+    pub relay: bool,
+    /// The relay's port on 127.0.0.1. Not the pool's 3460, so a pool on this machine keeps it.
+    pub port: u16,
+}
+
+impl Default for InferenceConfig {
+    fn default() -> Self {
+        InferenceConfig {
+            relay: true,
+            port: super::inference::DEFAULT_PORT,
+        }
+    }
+}
+
+impl InferenceConfig {
+    fn is_default(&self) -> bool {
+        *self == InferenceConfig::default()
+    }
+
+    /// The URL profiles use for the relay.
+    pub fn relay_url(&self) -> String {
+        super::inference::relay_url(self.port)
+    }
+}
+
 /// `[peers]`: other machines' sessions as local peers (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -397,6 +452,41 @@ impl ShellConfig {
         *self == ShellConfig::default()
     }
 }
+
+/// `[secrets]`: `pooltime secrets` on this machine (`docs/secrets.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsConfig {
+    /// Take the fleet server's Bitwarden login into `~/.pooltime/secrets/creds`. Unset: every
+    /// macOS machine but a `light` one does; `false` keeps the login typed here
+    /// (`pooltime secrets setup`) and never changes it; `true` takes it on a light one too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_login: Option<bool>,
+}
+
+impl SecretsConfig {
+    fn is_default(&self) -> bool {
+        *self == SecretsConfig::default()
+    }
+}
+
+impl AgentConfig {
+    /// This machine takes the fleet server's Bitwarden login (`os`: `std::env::consts::OS`;
+    /// `pooltime secrets` is macOS only; `fleet_dir`: where agent.toml is). Unset: every Mac but
+    /// a light one, and but one whose setup left secrets off (`--no-secrets`: its marker there
+    /// with no `secrets_profile`).
+    pub fn takes_secrets_login(&self, os: &str, fleet_dir: &std::path::Path) -> bool {
+        os == "macos"
+            && self.secrets.fleet_login.unwrap_or_else(|| {
+                let opted_out = self.share.secrets_profile.is_empty()
+                    && fleet_dir.join(SETUP_SECRETS_MARK).exists();
+                self.role != crate::fleet::proto::MachineRole::Light && !opted_out
+            })
+    }
+}
+
+/// What the setup script leaves beside agent.toml once it decided about secrets for the machine.
+pub const SETUP_SECRETS_MARK: &str = "setup-secrets.done";
 
 /// `[uploads]`: files a view uploads into a session's folder (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -510,6 +600,9 @@ impl AgentConfig {
             mcp_broker: Default::default(),
             credentials: Default::default(),
             peers: PeersConfig::default(),
+            secrets: SecretsConfig::default(),
+            loaded_from: LoadedFrom::default(),
+            inference: InferenceConfig::default(),
             report_every: default_report_every(),
         }
     }
@@ -642,14 +735,20 @@ impl AgentConfig {
     }
 
     pub fn load(fleet_dir: &Path) -> anyhow::Result<AgentConfig> {
-        let path = Self::path(fleet_dir);
-        let text = std::fs::read_to_string(&path).with_context(|| {
+        // Resolved once, here: the folder the file is read from is the one recorded, whatever
+        // a link on the way points at later.
+        let dir = std::fs::canonicalize(fleet_dir).unwrap_or_else(|_| fleet_dir.to_path_buf());
+        let path = Self::path(&dir);
+        let text = crate::fsutil::read_own_file(&path).with_context(|| {
             format!(
                 "read {} (run `pooltime agent join CODE` first)",
                 path.display()
             )
         })?;
-        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        let mut cfg: AgentConfig =
+            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        cfg.loaded_from = LoadedFrom(Some(dir));
+        Ok(cfg)
     }
 
     pub fn save(&self, fleet_dir: &Path) -> anyhow::Result<()> {
@@ -745,6 +844,36 @@ fn add_folders(all: &mut BTreeMap<String, String>, root: &Path, git_only: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_toml_is_never_read_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        AgentConfig::new(
+            "https://fleet.example.com".into(),
+            "FAKE-T".into(),
+            "m".into(),
+            "/c".into(),
+        )
+        .save(&real)
+        .unwrap();
+        assert_eq!(AgentConfig::load(&real).unwrap().machine, "m");
+        // POOLTIME_HOME=/tmp/p with its agent.toml linked to the real one: refused.
+        let p = d.path().join("p");
+        std::fs::create_dir(&p).unwrap();
+        std::os::unix::fs::symlink(real.join("agent.toml"), p.join("agent.toml")).unwrap();
+        let e = format!("{:#}", AgentConfig::load(&p).unwrap_err());
+        assert!(e.contains("symlink"), "{e}");
+        std::fs::remove_file(p.join("agent.toml")).unwrap();
+        std::fs::hard_link(real.join("agent.toml"), p.join("agent.toml")).unwrap();
+        let e = format!("{:#}", AgentConfig::load(&p).unwrap_err());
+        assert!(e.contains("hard links") && !e.contains("FAKE"), "{e}");
+        assert!(
+            AgentConfig::load(&real).is_err(),
+            "the original has two names too"
+        );
+    }
 
     #[test]
     fn a_sessions_root_must_be_a_plain_folder_away_from_home() {
@@ -870,6 +999,46 @@ mod tests {
         let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
         assert!(text.contains(r#"trust = "system""#), "{text}");
         assert_eq!(AgentConfig::load(dir.path()).unwrap().trust, Trust::System);
+    }
+
+    #[test]
+    fn the_bitwarden_login_is_taken_on_macs_but_light_ones_unless_set() {
+        use crate::fleet::proto::MachineRole;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        let fd = dir.path();
+        assert!(c.takes_secrets_login("macos", fd));
+        // Setup left secrets off (its marker, no secrets profile): not by default.
+        std::fs::write(fd.join(SETUP_SECRETS_MARK), "").unwrap();
+        assert!(!c.takes_secrets_login("macos", fd));
+        c.share.secrets_profile = "claude-personal".into();
+        assert!(c.takes_secrets_login("macos", fd));
+        c.share.secrets_profile.clear();
+        c.secrets.fleet_login = Some(true);
+        assert!(c.takes_secrets_login("macos", fd));
+        c.secrets.fleet_login = None;
+        std::fs::remove_file(fd.join(SETUP_SECRETS_MARK)).unwrap();
+        assert!(!c.takes_secrets_login("linux", fd));
+        c.role = MachineRole::Light;
+        assert!(!c.takes_secrets_login("macos", fd));
+        c.secrets.fleet_login = Some(true);
+        assert!(c.takes_secrets_login("macos", fd));
+        assert!(!c.takes_secrets_login("linux", fd));
+        c.role = MachineRole::Heavy;
+        c.secrets.fleet_login = Some(false);
+        assert!(!c.takes_secrets_login("macos", fd));
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(text.contains("[secrets]\nfleet_login = false"), "{text}");
+        assert_eq!(
+            AgentConfig::load(dir.path()).unwrap().secrets.fleet_login,
+            Some(false)
+        );
+        // Unset: not written at all.
+        c.secrets = Default::default();
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(!text.contains("[secrets]"), "{text}");
     }
 
     #[test]

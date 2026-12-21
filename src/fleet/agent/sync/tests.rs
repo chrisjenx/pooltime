@@ -795,6 +795,7 @@ fn giving_a_brokered_name_back_never_deletes_or_rolls_back_the_laptops_entry() {
         settings: &settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     let wanted = [
         mcp::Wanted {
@@ -998,6 +999,8 @@ fn a_missing_or_unreadable_folder_never_reads_as_deleted() {
         key: "git__h__acme__app".into(),
     }]);
     pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
+    pass(&f, &mut a);
     let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
     // The memory folder moved away, the rules folder unreadable: nothing is deleted.
     std::fs::rename(&mem, lap.join("moved")).unwrap();
@@ -1067,6 +1070,8 @@ fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     write(&c0.join("rules/b.md"), "b");
     write(&c0.join("rules/c.md"), "c");
     let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
     pass(&f, &mut a);
     let live = |f: &Fx| {
         f.store
@@ -1471,6 +1476,8 @@ fn a_wiped_and_recreated_config_dir_gets_its_files_back() {
     write(&c0.join("rules/b.md"), "b");
     write(&settings(&f, 0), r#"{"theme":"dark"}"#);
     let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
     pass(&f, &mut a);
     let live = |f: &Fx| {
         f.store
@@ -2119,6 +2126,60 @@ fn the_paths_rule_is_offered_once() {
 }
 
 #[test]
+fn the_fleet_rule_reaches_every_machine_and_a_deletion_holds() {
+    let f = fx();
+    let rules = f.homes[0].join(".claude-personal/rules");
+    write(&rules.join("mine.md"), "mine");
+    let mut a = engine(&f, 0, true);
+    // Written once a pass has reached the server (it then knows whether it was deleted before).
+    pass(&f, &mut a);
+    let rule = rules.join(super::super::share::FLEET_RULE);
+    assert!(!rule.exists());
+    pass(&f, &mut a);
+    assert_eq!(read(&rule), super::super::share::FLEET_RULE_TEXT);
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    let theirs = f.homes[1]
+        .join(".claude-personal/rules")
+        .join(super::super::share::FLEET_RULE);
+    assert_eq!(read(&theirs), read(&rule));
+    // Edited on another machine: the seed keeps the edit.
+    write(&theirs, "my own words");
+    for _ in 0..2 {
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    assert_eq!(read(&rule), "my own words");
+    // Deleted: deleted everywhere, and never made again.
+    std::fs::remove_file(&rule).unwrap();
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    assert!(!rule.exists() && !theirs.exists());
+    // A new seed with no state of its own (the old one rebuilt, or the role moved) still
+    // doesn't bring it back.
+    let state = f.homes[1].join(".pooltime/fleet/sync-state-claude-personal.json");
+    let _ = std::fs::remove_file(&state);
+    let mut c = engine(&f, 1, true);
+    for _ in 0..2 {
+        pass(&f, &mut c);
+    }
+    assert!(!theirs.exists());
+}
+
+#[test]
+fn a_non_seed_never_writes_the_fleet_rule() {
+    let f = fx();
+    let rules = f.homes[1].join(".claude-personal/rules");
+    write(&rules.join("mine.md"), "mine");
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    pass(&f, &mut b);
+    assert!(!rules.join(super::super::share::FLEET_RULE).exists());
+}
+
+#[test]
 fn repo_permissions_sync_when_on_without_credentials_and_mixed_machines_settle() {
     let f = fx();
     let tok = fake("ghp_");
@@ -2323,6 +2384,7 @@ fn a_repo_bound_name_given_back_takes_the_fleets_agreed_project_entry() {
         settings: &broker_settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     let (server, helper) = (
         "https://fleet.example.com",
@@ -2652,6 +2714,7 @@ fn fleet_entry_is_machine_local_for_config_sync() {
         settings: &settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     mcp::apply_fleet(&place, Some(e.clone())).unwrap();
     pass(&f, &mut mini);

@@ -67,6 +67,9 @@ const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
 pub const SHARE_EVERY: Duration = Duration::from_secs(3);
 /// How often config is synced through the fleet server (`[share] server = true`).
 const SYNC_EVERY: Duration = Duration::from_secs(15);
+/// How soon the Bitwarden login is asked for again after the server said it hasn't seen this
+/// machine take it yet.
+const LOGIN_RETRY: Duration = Duration::from_secs(10);
 /// How often the fleet server's secrets are fetched.
 const SECRETS_EVERY: Duration = Duration::from_secs(60);
 /// A config sync request's limit.
@@ -440,6 +443,40 @@ pub async fn run(
         .parent()
         .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
     let endpoints = super::profiles::pool_endpoints(&cfg, &pooltime_home);
+    // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
+    // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
+    // tried again, and profiles move to the relay once it listens.
+    let relay = start_relay(&cfg).await;
+    let relay_listening = match &relay {
+        Some((_, Some(_))) => super::inference::Listening::fixed(true),
+        // Its port may be held a moment longer by the agent this one replaces.
+        Some((_, None)) => super::inference::Listening::starting(),
+        None => super::inference::Listening::fixed(false),
+    };
+    // Applied by the report loop (with what the server says) and by the relay's task (when it
+    // starts or stops listening: profiles follow at once, server reachable or not).
+    let relay_switch = Arc::new(std::sync::Mutex::new(
+        super::inference::Switch::new(
+            &cfg,
+            profiles.all().iter().map(|p| p.dir.clone()).collect(),
+            Some(&pooltime_home),
+            false,
+        )
+        .following(relay_listening.clone()),
+    ));
+    let relay_task = run_relay(
+        relay,
+        cfg.inference.port,
+        relay_listening,
+        {
+            let s = relay_switch.clone();
+            move || {
+                apply_relay(&s, None);
+            }
+        },
+        RELAY_START_GRACE,
+        RELAY_REBIND,
+    );
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
     let refs = Arc::new(ClientRefs::default());
@@ -452,6 +489,22 @@ pub async fn run(
         }
     }
     let updates = Arc::new(super::update::Shared::default());
+    {
+        // An older pooltime knows nothing of the inference relay: before the agent restarts onto
+        // one (a fleet pinned to an older version), profiles go back to the pool's own URL.
+        let (cfg, dirs, home) = (
+            cfg.clone(),
+            profiles
+                .all()
+                .iter()
+                .map(|p| p.dir.clone())
+                .collect::<Vec<_>>(),
+            pooltime_home.clone(),
+        );
+        updates.on_downgrade(move || {
+            super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
+        });
+    }
     let peers = match super::peers::ProcessSpawner::new() {
         Ok(spawner) => peer_manager(
             &cfg,
@@ -493,10 +546,13 @@ pub async fn run(
     let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
+    // Home folders moves renamed here go once their time is up.
+    tokio::spawn(super::moves::stale::sweep_loop(move_ctx.clone()));
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref()) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone())) => {}
+        _ = relay_task => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
@@ -512,6 +568,130 @@ pub async fn run(
     }
     tracing::info!("agent stopped");
     Ok(())
+}
+
+/// How often a relay whose port was taken (or whose listener failed) tries to listen again.
+const RELAY_REBIND: Duration = Duration::from_secs(30);
+/// How long a starting relay whose port is taken keeps trying before profiles go back to the
+/// pool's own URL: the agent it replaces (a restart, an update) may hold the port that long.
+const RELAY_START_GRACE: Duration = Duration::from_secs(10);
+/// How often a starting relay tries its port during [`RELAY_START_GRACE`].
+const RELAY_START_RETRY: Duration = Duration::from_millis(250);
+
+/// Apply what the server said (`None`: as last heard) to the relay's profiles.
+fn apply_relay(
+    switch: &std::sync::Mutex<super::inference::Switch>,
+    heard: Option<super::inference::Heard>,
+) -> Vec<PathBuf> {
+    switch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .apply(heard)
+}
+
+/// Serve the relay, listening again whenever it can't (its port taken by another program, a
+/// failed listener): `listening` says when it does, and `changed` runs after each change so
+/// profiles follow at once. A relay that couldn't listen at start keeps trying for `grace`
+/// before it counts as not listening. Never ends.
+async fn run_relay(
+    relay: Option<(super::inference::Relay, Option<tokio::net::TcpListener>)>,
+    port: u16,
+    listening: super::inference::Listening,
+    changed: impl Fn(),
+    grace: Duration,
+    rebind: Duration,
+) {
+    let Some((relay, mut listener)) = relay else {
+        return std::future::pending().await;
+    };
+    if listener.is_none() {
+        let until = Instant::now() + grace;
+        let mut last_err = None;
+        while listener.is_none() && Instant::now() < until {
+            tokio::time::sleep(RELAY_START_RETRY.min(grace)).await;
+            match super::inference::bind(port).await {
+                Ok(l) => listener = Some(l),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if listener.is_none() {
+            tracing::warn!(
+                port,
+                "inference relay not listening: cannot listen on 127.0.0.1:{port} ({}); \
+                 profiles keep the pool's own URL until it can (or set another [inference] port \
+                 in agent.toml)",
+                last_err.map_or_else(|| "no attempt in time".to_owned(), |e| e.to_string())
+            );
+            listening.set(false);
+            changed();
+        }
+    }
+    let mut warned = listener.is_none();
+    loop {
+        let l = match listener.take() {
+            Some(l) => l,
+            None => {
+                tokio::time::sleep(rebind).await;
+                match super::inference::bind(port).await {
+                    Ok(l) => {
+                        tracing::info!(port, "inference relay listening on 127.0.0.1 now");
+                        l
+                    }
+                    Err(e) => {
+                        if !warned {
+                            tracing::warn!(port, "inference relay: still cannot listen ({e})");
+                            warned = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        listening.set(true);
+        changed();
+        let r = relay.clone().serve(l).await;
+        listening.set(false);
+        changed();
+        tracing::error!(
+            "inference relay stopped listening ({}); trying again",
+            r.err()
+                .map_or_else(|| "closed".to_owned(), |e| e.to_string())
+        );
+        warned = false;
+    }
+}
+
+/// The inference relay when `[inference] relay` is on, with its listener when it could listen
+/// (logged when not: [`run_relay`] tries again).
+async fn start_relay(
+    cfg: &AgentConfig,
+) -> Option<(super::inference::Relay, Option<tokio::net::TcpListener>)> {
+    if !cfg.inference.relay {
+        return None;
+    }
+    let relay = match super::inference::Relay::new(cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("inference relay off: {e:#}");
+            return None;
+        }
+    };
+    match super::inference::bind(cfg.inference.port).await {
+        Ok(l) => {
+            tracing::info!(
+                port = cfg.inference.port,
+                "inference relay listening on 127.0.0.1"
+            );
+            Some((relay, Some(l)))
+        }
+        Err(e) => {
+            tracing::info!(
+                port = cfg.inference.port,
+                "inference relay: cannot listen on 127.0.0.1 yet ({e}); trying again"
+            );
+            Some((relay, None))
+        }
+    }
 }
 
 /// What the move drivers need: the profiles (the default first), the repos and the server.
@@ -544,6 +724,7 @@ fn move_ctx(
             .collect(),
         resend.clone(),
     )
+    .with_login_from(cfg.loaded_from.0.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -559,6 +740,7 @@ async fn report_loop(
     updates: &super::update::Shared,
     moves: &super::moves::Moves,
     peers: Option<&Arc<super::peers::PeerManager>>,
+    relay_switch: Option<Arc<std::sync::Mutex<super::inference::Switch>>>,
 ) {
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
@@ -582,6 +764,12 @@ async fn report_loop(
     let peers_want = peers.map_or_else(|| Arc::new(Notify::new()), |m| m.report_wanted());
     loop {
         let pass = Instant::now();
+        // Every pass, the server reachable or not: profiles follow the relay's state (one that
+        // can't listen gives back the profiles a run before left on it), and are looked at
+        // again every minute. Cheap in between.
+        if let Some(s) = &relay_switch {
+            apply_relay(s, None);
+        }
         start_watches(profiles, &wake, &mut watches);
         if let Some(m) = peers {
             start_session_watches(m, &wake, &mut session_watches);
@@ -650,6 +838,7 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                moves.sweep_kept();
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {
                     report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);
@@ -658,8 +847,11 @@ async fn report_loop(
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
                     match post_report(link, &report).await {
-                        Ok((assistant, update)) => {
+                        Ok((assistant, update, relays)) => {
                             updates.answer(update);
+                            if let Some(s) = &relay_switch {
+                                apply_relay(s, relays);
+                            }
                             // Never fails or delays the loop: a write that fails is tried again
                             // with the next answer.
                             if let Err(e) = status_cache
@@ -849,11 +1041,15 @@ async fn share_loop(
     let mut next_broker = Instant::now();
     let mut broker_cfg = (cfg.mcp_broker.clone(), cfg.role);
     let mut broker_warned = false;
+    // Which handed-over names keep their deny for a used-up sign-in Claude Code still holds.
+    let mut deny_check = DenyCheck::default();
     let mut adopt_said: Vec<String> = Vec::new();
     // A running adopt pass (`[mcp_broker] adopt`), its own task: whatever it waits on (the
     // fleet server, a Keychain item) never holds up the rest of this loop.
-    let mut adopt_task: Option<(tokio::task::JoinHandle<Vec<String>>, Instant)> = None;
+    let mut adopt_task: Option<(tokio::task::JoinHandle<AdoptDone>, Instant)> = None;
     let mut next_adopt = Instant::now();
+    // Passes that hit a Keychain failure come further and further apart.
+    let mut adopt_backoff = AdoptBackoff::default();
     // A running credentials pass (`[credentials] adopt`), its own task, and what it last said.
     let mut cred_task: Option<tokio::task::JoinHandle<Vec<String>>> = None;
     let mut next_cred = Instant::now();
@@ -871,6 +1067,8 @@ async fn share_loop(
     let mut fleet_mcp_on: Option<bool> = None;
     let mut next_trust = Instant::now();
     let mut next_repo_lines = Instant::now();
+    let mut next_login = Instant::now();
+    let mut login_said: Option<super::secrets_login::Said> = None;
     // The settings as last read: repos added since the agent started count at once.
     let mut fresh = cfg.clone();
     loop {
@@ -959,18 +1157,79 @@ async fn share_loop(
                 Err(_) => secret_names = super::sync::written_secrets(&state_dir, &profile),
             }
         }
+        // The fleet server's Bitwarden login for `pooltime secrets` (macOS only), whether this
+        // machine takes it or not: the report says where its login comes from.
+        if let (Some(link), "macos", false) =
+            (link, std::env::consts::OS, home.as_os_str().is_empty())
+        {
+            if Instant::now() >= next_login {
+                next_login = Instant::now() + SECRETS_EVERY;
+                use super::secrets_login::{self as login, Fetched, Said};
+                let takes = fresh.takes_secrets_login(std::env::consts::OS, &state_dir);
+                // Only into this user's own home, and only for the agent.toml read from there
+                // (the one this agent started with, not `cert`'s folder): an agent run with
+                // another HOME or POOLTIME_HOME never fetches or writes the login.
+                let at = crate::secrets::home::agent_login_home(
+                    cfg.loaded_from.0.as_deref(),
+                    &state_dir,
+                );
+                let fetched = if takes && at.is_ok() {
+                    login::fetch(link).await
+                } else {
+                    Fetched::Failed
+                };
+                // The server hands it out only once a report says this machine takes it: the
+                // report this pass's status goes into is a few seconds away.
+                if matches!(fetched, Fetched::NotYet) {
+                    next_login = Instant::now() + LOGIN_RETRY;
+                }
+                let (h, refused) = match at {
+                    Ok(h) => (h, None),
+                    Err(e) => (home.clone(), Some(format!("{e:#}"))),
+                };
+                if let Ok((st, said)) = tokio::task::spawn_blocking(move || {
+                    if let Some(why) = refused {
+                        return login::refused(&h, takes, why);
+                    }
+                    let bw = crate::secrets::bw::find_bw().is_some();
+                    login::settle(&h, takes, fetched, bw)
+                })
+                .await
+                {
+                    if said != login_said {
+                        match &said {
+                            Some(Said::Info(l)) => tracing::info!("{l}"),
+                            Some(Said::Warn(l)) => tracing::warn!("{l}"),
+                            None => {}
+                        }
+                    }
+                    login_said = said;
+                    lock(tracker).set_secrets_login(Some(st));
+                }
+            }
+        }
         // An adopt pass that finished: what it did, once per distinct line; a name it moved
         // gets the broker's entry now.
         if let Some((h, started)) = &adopt_task {
             if h.is_finished() {
                 if let Some((h, _)) = adopt_task.take() {
-                    if let Ok(lines) = h.await {
+                    if let Ok((lines, keychain_failed)) = h.await {
                         for l in &lines {
                             if !adopt_said.contains(l) {
                                 tracing::info!("mcp adopt: {l}");
                             }
                         }
                         adopt_said = lines;
+                        deny_check.dirty = true;
+                        let (wait, said) = adopt_backoff.after(keychain_failed);
+                        match said {
+                            Some(BackoffSaid::Failing(l)) => tracing::warn!("mcp adopt: {l}"),
+                            Some(BackoffSaid::Working(l)) => tracing::info!("mcp adopt: {l}"),
+                            None => {}
+                        }
+                        if let Some(w) = wait {
+                            next_adopt = Instant::now() + w;
+                        }
                     }
                 }
                 adopt_slow_said = false;
@@ -990,7 +1249,10 @@ async fn share_loop(
             next_broker = Instant::now();
         }
         // Adopting turned off with a sign-in still held out of Claude Code's store: it goes back.
-        let restore = !fresh.mcp_broker.adopt && super::adopt::holds(&state_dir, &profile);
+        // (And hand-overs left unsettled are settled, through the fleet server only.)
+        let restore = !fresh.mcp_broker.adopt
+            && (super::adopt::holds_to_settle(&state_dir, &profile)
+                || super::adopt::unsettled_due(&state_dir, &profile));
         if ((link.is_some() && fresh.mcp_broker.adopt) || restore)
             && adopt_task.is_none()
             && Instant::now() >= next_adopt
@@ -1060,7 +1322,26 @@ async fn share_loop(
                     config_dir: &default.dir,
                     sync_on: current.server,
                 };
-                deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
+                let failed = deliver_broker(
+                    link,
+                    cfg,
+                    &broker_cfg,
+                    &place,
+                    &mut broker_warned,
+                    &mut deny_check,
+                )
+                .await;
+                // A failed read of Claude Code's store for it backs off like an adopt pass's.
+                if failed == Some(true) {
+                    let (wait, said) = adopt_backoff.after(true);
+                    if let Some(BackoffSaid::Failing(l)) = said {
+                        tracing::warn!("mcp adopt: {l}");
+                    }
+                    if let Some(w) = wait {
+                        deny_check.not_before = Some(Instant::now() + w);
+                        next_adopt = next_adopt.max(Instant::now() + w);
+                    }
+                }
             }
         }
         // `crossSessionInbound` while peers are on here (`[peers] inbound`, and the profile
@@ -1368,8 +1649,61 @@ struct BrokerPlace<'a> {
     sync_on: bool,
 }
 
+/// What an adopt pass said (lines) and whether it hit a Keychain failure.
+type AdoptDone = (Vec<String>, bool);
+
 /// An adopt pass running longer than this is said to be (once).
 const ADOPT_PASS_SLOW: Duration = Duration::from_secs(10 * 60);
+
+/// The wait before the next adopt pass after the first one in a row that hit a Keychain
+/// failure; it doubles with each further one, up to [`ADOPT_BACKOFF_MAX`].
+const ADOPT_BACKOFF_FIRST: Duration = Duration::from_secs(2 * 60);
+const ADOPT_BACKOFF_MAX: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Adopt passes that keep hitting a Keychain failure (a read refused, or killed waiting on a
+/// dialog nobody answered) come further apart, so the agent never pokes the Keychain each minute
+/// for nothing; said once when that starts and once when it ends.
+#[derive(Debug, Default)]
+struct AdoptBackoff {
+    /// The current wait, while passes fail.
+    wait: Option<Duration>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackoffSaid {
+    Failing(String),
+    Working(String),
+}
+
+impl AdoptBackoff {
+    /// After a pass (`failed`: it hit a Keychain failure): the wait before the next one, when
+    /// longer than the usual, and what to log, only when the state changed.
+    fn after(&mut self, failed: bool) -> (Option<Duration>, Option<BackoffSaid>) {
+        if !failed {
+            return (
+                None,
+                self.wait.take().map(|_| {
+                    BackoffSaid::Working("passes work again: they run each minute again".into())
+                }),
+            );
+        }
+        let (wait, said) = match self.wait {
+            None => (
+                ADOPT_BACKOFF_FIRST,
+                Some(BackoffSaid::Failing(format!(
+                    "a pass couldn't read Claude Code's Keychain item or settle a sign-in (see \
+                     above): the agent tries again in {} min, then less and less often (up to \
+                     every {} h), and never waits on a dialog",
+                    ADOPT_BACKOFF_FIRST.as_secs() / 60,
+                    ADOPT_BACKOFF_MAX.as_secs() / 3600
+                ))),
+            ),
+            Some(w) => ((w * 2).min(ADOPT_BACKOFF_MAX), None),
+        };
+        self.wait = Some(wait);
+        (Some(wait), said)
+    }
+}
 
 /// What an adopt pass works on, owned (it runs as its own task).
 struct AdoptPlace {
@@ -1384,14 +1718,17 @@ struct AdoptPlace {
 }
 
 /// Move the MCP sign-ins Claude Code made here into the broker (`[mcp_broker] adopt`), so a
-/// server the owner signs in to on this machine reaches every machine. A Keychain write never
-/// asks (nobody would see the dialog): it fails at once, and the name is used through the broker
-/// anyway (the deny keeps Claude Code here off its own copy). With adopting off, only puts back
-/// sign-ins still held out of Claude Code's store. What it did, as lines (names and reasons only).
-async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
+/// server the owner signs in to on this machine reaches every machine. A Keychain call never
+/// waits on a dialog (nobody would see it): it is stopped within seconds and fails, and the name
+/// is used through the broker anyway (the deny keeps Claude Code here off its own copy). With
+/// adopting off, only puts back sign-ins still held out of Claude Code's store. What it did, as
+/// lines (names and reasons only), and whether it hit a Keychain failure ([`AdoptBackoff`]).
+async fn adopt_pass(p: AdoptPlace) -> AdoptDone {
     if !p.restore && super::sync::find_pooltime(&p.home).is_none() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
+    // Only this pass reads Claude Code's Keychain item in the agent, one at a time.
+    let failures = crate::claude_code::mcp_oauth::keychain_failures();
     let pass = super::adopt::Pass {
         cfg: &p.cfg,
         state_dir: &p.state_dir,
@@ -1405,13 +1742,17 @@ async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
         client: None,
         sessions: super::adopt::claude_processes,
         settle: super::adopt::SETTLE,
+        retry_stuck: false,
     };
     let r = if p.restore {
         super::adopt::restore(&pass, false).await
     } else {
         super::adopt::run(&pass).await
     };
-    super::adopt::describe(&r)
+    (
+        super::adopt::describe(&r),
+        r.back_off || crate::claude_code::mcp_oauth::keychain_failures() > failures,
+    )
 }
 
 /// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when
@@ -1425,13 +1766,28 @@ async fn deliver_broker(
     (broker, role): &(super::mcp::BrokerConfig, crate::fleet::proto::MachineRole),
     place: &BrokerPlace<'_>,
     warned: &mut bool,
-) {
+    deny: &mut DenyCheck,
+) -> Option<bool> {
     use crate::fleet::proto::McpBrokerList;
     let pool_name = crate::claude_code::mcp::MCP_SERVER_NAME;
     // Names this machine handed to the broker (`agent mcp adopt`) are used here whatever `use`
-    // says: their sign-in left this machine.
-    let adopted = super::adopt::adopted(place.state_dir, place.profile);
+    // says: their sign-in left this machine. A record that can't be read changes nothing (its
+    // denies stay: fail closed).
+    let adopted = match super::adopt::adopted_checked(place.state_dir, place.profile) {
+        Ok(a) => a,
+        Err(e) => {
+            let line = format!("{e:#}");
+            if !deny.said.contains(&line) {
+                tracing::warn!("mcp broker: {line}: brokered servers and their denies left as they are until it can be read");
+                deny.said.push(line);
+            }
+            return None;
+        }
+    };
     let enabled = broker.enabled(*role);
+    // What the broker serves for this profile, when known: a name handed over from here that it
+    // no longer serves has no successor there to protect.
+    let mut listed: Option<Vec<(String, Option<String>)>> = None;
     let (servers, pool, pool_off): (Vec<crate::fleet::proto::McpBrokered>, bool, Option<String>) =
         if !enabled && adopted.is_empty() {
             (Vec::new(), false, None)
@@ -1458,23 +1814,32 @@ async fn deliver_broker(
             {
                 Ok(r) => match json_of::<McpBrokerList>(r).await {
                     Ok(l) => (
-                        l.servers
-                            .into_iter()
-                            .filter(|s| {
-                                s.profile == place.profile
-                                    && super::adopt::used_here(
-                                        broker,
-                                        *role,
-                                        &adopted,
-                                        &s.name,
-                                        s.repo.as_deref(),
-                                    )
-                            })
-                            .collect(),
+                        {
+                            listed = Some(
+                                l.servers
+                                    .iter()
+                                    .filter(|s| s.profile == place.profile)
+                                    .map(|s| (s.name.clone(), s.repo.clone()))
+                                    .collect(),
+                            );
+                            l.servers
+                        }
+                        .into_iter()
+                        .filter(|s| {
+                            s.profile == place.profile
+                                && super::adopt::used_here(
+                                    broker,
+                                    *role,
+                                    &adopted,
+                                    &s.name,
+                                    s.repo.as_deref(),
+                                )
+                        })
+                        .collect(),
                         enabled && l.pool_mcp && !broker.skip.iter().any(|n| n == pool_name),
                         l.pool_mcp_off.filter(|_| enabled),
                     ),
-                    Err(_) => return,
+                    Err(_) => return None,
                 },
                 Err(e)
                     if retry::refused(&e)
@@ -1482,7 +1847,7 @@ async fn deliver_broker(
                 {
                     (Vec::new(), false, None)
                 }
-                Err(_) => return,
+                Err(_) => return None,
             }
         };
     let wanted: Vec<super::mcp::Wanted> = servers
@@ -1497,6 +1862,26 @@ async fn deliver_broker(
         .into_iter()
         .filter_map(|s| Some((s.name, s.url, s.repo?)))
         .collect();
+    // Handed over from here and no longer brokered here (`use --skip` from before it was
+    // refused, a revoked token, a pinned server): their deny stays while Claude Code still holds
+    // the used-up sign-in. One the broker no longer serves has no successor to protect: its deny
+    // goes.
+    let brokered_here: Vec<(String, Option<String>)> = wanted
+        .iter()
+        .map(|w| (w.name.clone(), None))
+        .chain(bound.iter().map(|(n, _, r)| (n.clone(), Some(r.clone()))))
+        .collect();
+    let released = super::adopt::released_to_guard(&adopted, &brokered_here, listed.as_deref());
+    // Claude Code's store is read for that at most hourly, right after an adopt pass, or for a
+    // name not checked yet, and never while a failed read's backoff lasts: otherwise the last
+    // answer stands (a name never checked keeps its deny).
+    let key = |a: &super::adopt::AdoptedName| (a.name.clone(), a.repo.clone());
+    let recheck = deny.should_recheck(&released, Instant::now());
+    let cached: Vec<super::adopt::AdoptedName> = released
+        .iter()
+        .filter(|a| deny.held.get(&key(a)) != Some(&false))
+        .cloned()
+        .collect();
     let state_dir = place.state_dir.to_path_buf();
     let nothing = wanted.is_empty() && bound.is_empty() && !pool;
     let helper = match super::sync::find_pooltime(place.home) {
@@ -1509,7 +1894,7 @@ async fn deliver_broker(
                 );
                 *warned = true;
             }
-            return;
+            return None;
         }
     };
     let (cj, st, profile, server, home, config_dir, sync_on) = (
@@ -1533,6 +1918,16 @@ async fn deliver_broker(
         (folders, roots)
     });
     let r = tokio::task::spawn_blocking(move || {
+        let (kept, checked): (Vec<super::adopt::AdoptedName>, Option<bool>) = if recheck {
+            // Not counted for the adopt pass: this check keeps its own backoff.
+            let stores = crate::claude_code::mcp_oauth::uncounted_stores(&config_dir, &home);
+            let refs: Vec<&super::adopt::AdoptedName> = released.iter().collect();
+            let (kept, unreadable) = super::adopt::still_held_copies(&refs, &stores);
+            (kept.into_iter().cloned().collect(), Some(unreadable))
+        } else {
+            (cached, None)
+        };
+        let keep_denied: Vec<String> = kept.iter().map(|a| a.url.clone()).collect();
         // This machine's checkouts of each repo a sign-in is bound to, by config sync's key,
         // each where Claude Code keys its local scope (a git checkout's main worktree root).
         let mut checkouts: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -1571,6 +1966,7 @@ async fn deliver_broker(
             settings: &st,
             state_dir: &state_dir,
             profile: &profile,
+            keep_denied: &keep_denied,
         };
         let r = super::mcp::apply_all(
             &place,
@@ -1597,11 +1993,70 @@ async fn deliver_broker(
         if let Err(e) = super::mcp::apply_pool(&place, want_pool, pool_off) {
             tracing::warn!("mcp: {e:#}");
         }
-        r
+        (r, kept, checked, released)
     })
     .await;
-    if let Ok(Err(e)) = r {
-        tracing::warn!("mcp broker: {e:#}");
+    match r {
+        Ok((r, kept, checked, released)) => {
+            if let Err(e) = r {
+                tracing::warn!("mcp broker: {e:#}");
+            }
+            if checked.is_some() {
+                deny.held = released
+                    .iter()
+                    .map(|a| (key(a), kept.iter().any(|k| key(k) == key(a))))
+                    .collect();
+                deny.at = Some(Instant::now());
+                deny.dirty = false;
+            }
+            // Said once per name while it lasts.
+            let lines: Vec<String> = kept.iter().map(super::adopt::kept_deny_line).collect();
+            for l in &lines {
+                if !deny.said.contains(l) {
+                    tracing::info!("mcp broker: {l}");
+                }
+            }
+            deny.said = lines;
+            checked
+        }
+        Err(e) => {
+            tracing::warn!("mcp broker: {e}");
+            None
+        }
+    }
+}
+
+/// How often, at most, Claude Code's store is read again for [`DenyCheck`].
+const DENY_RECHECK: Duration = Duration::from_secs(60 * 60);
+
+/// The last check of which handed-over names Claude Code's store still holds the used-up copy
+/// of ([`super::adopt::still_held_copies`]), so their deny stays: read at most hourly, right
+/// after an adopt pass, or for a name not checked yet; never while a failed read backs off.
+#[derive(Debug, Default)]
+struct DenyCheck {
+    /// Per name and repo checked: whether the copy is still there.
+    held: HashMap<(String, Option<String>), bool>,
+    at: Option<Instant>,
+    /// An adopt pass ran since: read again at the next broker pass.
+    dirty: bool,
+    /// A read failed: not again before this ([`AdoptBackoff`]).
+    not_before: Option<Instant>,
+    /// What was said last (once per line).
+    said: Vec<String>,
+}
+
+impl DenyCheck {
+    /// Whether to read Claude Code's store again for `released`.
+    fn should_recheck(&self, released: &[super::adopt::AdoptedName], now: Instant) -> bool {
+        !released.is_empty()
+            && self.not_before.is_none_or(|t| now >= t)
+            && (self.dirty
+                || self
+                    .at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= DENY_RECHECK)
+                || released
+                    .iter()
+                    .any(|a| !self.held.contains_key(&(a.name.clone(), a.repo.clone()))))
     }
 }
 
@@ -1644,6 +2099,7 @@ async fn deliver_fleet_mcp(
             settings: &st,
             state_dir: &sd,
             profile: &profile,
+            keep_denied: &[],
         };
         super::mcp::apply_fleet(&place, want)
     })
@@ -1962,6 +2418,7 @@ async fn post_report(
 ) -> anyhow::Result<(
     Option<crate::fleet::proto::MachineAssistant>,
     super::update::Heard,
+    Option<super::inference::Heard>,
 )> {
     let resp = link
         .send(
@@ -1972,14 +2429,26 @@ async fn post_report(
         )
         .await?;
     // An older server, with the assistant off.
-    if resp.status() == reqwest::StatusCode::NO_CONTENT {
-        return Ok((None, super::update::Heard::Older));
+    let status = resp.status();
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok((
+            None,
+            super::update::Heard::Older,
+            super::inference::answer_relays(status, &[]),
+        ));
     }
     // The report itself went through: a body that cannot be read is only "no summary", and says
-    // nothing about the fleet's version (the last target stays).
+    // nothing about the fleet's version (the last target stays) or the relay (the route stays).
     match resp.bytes().await {
-        Ok(body) => Ok(super::status_cache::decode_answer(&body)),
-        Err(_) => Ok((None, super::update::Heard::Unreadable)),
+        Ok(body) => {
+            let (assistant, heard) = super::status_cache::decode_answer(&body);
+            Ok((
+                assistant,
+                heard,
+                super::inference::answer_relays(status, &body),
+            ))
+        }
+        Err(_) => Ok((None, super::update::Heard::Unreadable, None)),
     }
 }
 
@@ -2360,7 +2829,11 @@ async fn run_command(
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
-        | Command::MoveAbort { .. }) => run_move(profiles, move_ctx, command).await,
+        | Command::MoveAbort { .. }
+        | Command::MoveSurvey { .. }
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }) => run_move(profiles, move_ctx, command).await,
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask, and none keeps its place for long: one that
         // hangs must not hold up every transcript on this machine.
@@ -2574,14 +3047,90 @@ fn running_folders(sessions: &[crate::fleet::proto::SessionInfo]) -> Vec<String>
 }
 
 /// Start (or report again) a move's step: each command only starts its driver, whose progress
-/// goes out in the reports; a command for a step done already answers ok again.
+/// goes out in the reports; a command for a step done already answers ok again. A refusal goes
+/// to the server as the move's error: it names no path there (this agent's log has it whole).
 async fn run_move(
     profiles: &ProfileSet,
     ctx: &Arc<super::moves::MoveCtx>,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
-    use super::moves::{source, target};
+    run_move_step(profiles, ctx, command).await.map_err(|e| {
+        let full = format!("{e:#}");
+        let note = super::moves::server_note(&full);
+        if note != full {
+            tracing::warn!(error = %full, "a move command was refused");
+        }
+        anyhow::anyhow!(note)
+    })
+}
+
+async fn run_move_step(
+    profiles: &ProfileSet,
+    ctx: &Arc<super::moves::MoveCtx>,
+    command: &Command,
+) -> anyhow::Result<CommandResult> {
+    use super::moves::{check, source, target};
     let session = match command {
+        // Checks only read: answered at once.
+        Command::MoveSurvey {
+            move_id,
+            session_id,
+            to,
+            deps,
+            rsync,
+            tree,
+            git,
+            ..
+        } => {
+            let p = profiles.route(session_id).await?;
+            let cmd = check::SurveyCmd {
+                move_id: move_id.clone(),
+                session_id: session_id.clone(),
+                to: to.clone(),
+                deps: *deps,
+                rsync: *rsync,
+                tree: *tree,
+                git: *git,
+            };
+            let survey = check::survey_once(ctx, &p.id, move_id, cmd).await;
+            return Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                move_survey: Some(survey),
+                ..Default::default()
+            });
+        }
+        Command::MoveCheck {
+            move_id,
+            session_id,
+            from,
+            profile,
+            repo,
+            clone,
+            survey,
+            rsync,
+            tree,
+            git,
+            ..
+        } => {
+            let cmd = check::CheckCmd {
+                move_id: move_id.clone(),
+                session_id: session_id.clone(),
+                from: from.clone(),
+                profile: profile.clone(),
+                repo: repo.clone(),
+                clone: clone.clone(),
+                survey: survey.clone(),
+                rsync: *rsync,
+                tree: *tree,
+                git: *git,
+            };
+            return Ok(CommandResult {
+                ok: true,
+                move_check: Some(check::check_once(ctx, move_id, cmd).await),
+                ..Default::default()
+            });
+        }
         Command::MoveStart {
             move_id,
             session_id,
@@ -2589,6 +3138,8 @@ async fn run_move(
             force,
             deps,
             rsync,
+            tree,
+            git,
         } => {
             let p = profiles.route(session_id).await?;
             let cmd = source::StartCmd {
@@ -2598,6 +3149,8 @@ async fn run_move(
                 force: *force,
                 deps: *deps,
                 rsync: *rsync,
+                tree: *tree,
+                git: git.clone(),
             };
             source::start(ctx, &p.id, cmd)?;
             Some(session_id.clone())
@@ -2632,11 +3185,19 @@ async fn run_move(
             None
         }
         Command::MoveFinish { move_id } => {
-            source::finish(ctx, move_id)?;
+            super::moves::finish(ctx, move_id)?;
             None
         }
-        Command::MoveAbort { move_id } => {
-            super::moves::abort(ctx, move_id)?;
+        Command::MoveAbort { move_id, reason } => {
+            super::moves::abort_because(ctx, move_id, reason.as_deref())?;
+            None
+        }
+        Command::MoveGitPush { move_id } => {
+            source::git_push(ctx, move_id)?;
+            None
+        }
+        Command::MoveGitPushed { move_id, answer } => {
+            target::git_pushed(ctx, move_id, answer)?;
             None
         }
         _ => bail!("not a move command"),
@@ -2921,7 +3482,12 @@ async fn handle(
             cli.move_pin(session_id, *to).await?;
             Ok(done(session_id))
         }
-        Command::ReadFile { path, session_id } => {
+        Command::ReadFile {
+            path,
+            session_id,
+            offset,
+            len,
+        } => {
             // The session the view reads: its folders (for relative references) and transcript.
             let session_id = session_id.as_deref().filter(|s| !s.is_empty());
             let FileScope {
@@ -2937,6 +3503,11 @@ async fn handle(
             let machine = cfg.machine.clone();
             let asked = path.clone();
             let path = path.clone();
+            // A part of the file (a video a page plays, a file the view downloads), when asked.
+            let span = offset.map(|offset| super::files::Span {
+                offset,
+                len: len.unwrap_or(super::files::MAX_SPAN),
+            });
             let found = read_bounded(FILE_READ_WAIT, move || {
                 let home = crate::config::home_dir();
                 roots.extend(super::files::session_roots(
@@ -2972,6 +3543,7 @@ async fn handle(
                     &path,
                     session.as_ref(),
                     with_session.then_some(&lookup),
+                    span,
                 )
             })
             .await
@@ -2993,6 +3565,7 @@ async fn handle(
             Ok(CommandResult {
                 ok: true,
                 data: Some(base64::engine::general_purpose::STANDARD.encode(found.bytes)),
+                size: found.size,
                 path: found.at.map(|p| p.to_string_lossy().into_owned()),
                 ..Default::default()
             })
@@ -3150,7 +3723,11 @@ async fn handle(
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
-        | Command::MoveAbort { .. } => bail!("moves are run in run_command"),
+        | Command::MoveAbort { .. }
+        | Command::MoveSurvey { .. }
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. } => bail!("moves are run in run_command"),
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
@@ -3199,11 +3776,15 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::MoveStart { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_mut().filter(|s| !s.is_empty()),
         // A move's target has no such session yet, so an unpack must not be routed to one;
         // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
@@ -3238,11 +3819,15 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::MoveStart { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
         // A move's target has no such session yet, so an unpack must not be routed to one;
         // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
@@ -3275,6 +3860,10 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::OpenAttach { .. }
             | Command::OpenShell { .. }
             | Command::FetchUpload { .. }
+            | Command::MoveSurvey { .. }
+            | Command::MoveCheck { .. }
+            | Command::MoveGitPush { .. }
+            | Command::MoveGitPushed { .. }
             | Command::Retired
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
@@ -3312,6 +3901,10 @@ fn kind_of(command: &Command) -> &'static str {
         Command::MoveGo { .. } => "move_go",
         Command::MoveFinish { .. } => "move_finish",
         Command::MoveAbort { .. } => "move_abort",
+        Command::MoveSurvey { .. } => "move_survey",
+        Command::MoveCheck { .. } => "move_check",
+        Command::MoveGitPush { .. } => "move_git_push",
+        Command::MoveGitPushed { .. } => "move_git_pushed",
         Command::Peers { .. } => "peers",
         Command::PeerDeliver { .. } => "peer_deliver",
         Command::Unsupported => "unsupported",
@@ -3338,12 +3931,15 @@ fn target_of(command: &Command) -> &str {
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::FetchUpload { upload_id, .. } => upload_id,
-        Command::MoveStart { session_id, .. } | Command::MoveUnpack { session_id, .. } => {
-            session_id
-        }
+        Command::MoveStart { session_id, .. }
+        | Command::MoveUnpack { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
+        | Command::MoveCheck { session_id, .. } => session_id,
         Command::MoveGo { move_id }
         | Command::MoveFinish { move_id }
-        | Command::MoveAbort { move_id } => move_id,
+        | Command::MoveGitPush { move_id }
+        | Command::MoveGitPushed { move_id, .. }
+        | Command::MoveAbort { move_id, .. } => move_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
         | Command::Pin { session_id, .. }
@@ -3406,6 +4002,197 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    fn test_relay() -> super::super::inference::Relay {
+        super::super::inference::Relay::with_client(
+            reqwest::Client::new(),
+            "https://127.0.0.1:9",
+            "ptf_t",
+        )
+    }
+
+    async fn listens(l: &super::super::inference::Listening) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while l.get() != Some(true) {
+            assert!(Instant::now() < deadline, "never listened");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A relay whose port another program holds counts as not listening once its start grace
+    /// is over, listens once the port is free, and says so: the profiles follow that, never a
+    /// port someone else holds.
+    #[tokio::test]
+    async fn a_relay_whose_port_was_taken_listens_once_it_is_free() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        assert!(super::super::inference::bind(port).await.is_err());
+        let listening = super::super::inference::Listening::starting();
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            || {},
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(listening.get(), Some(false));
+        drop(holder);
+        listens(&listening).await;
+        // It is ours now: a loopback caller gets the relay's own answer.
+        let r = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/api/v1/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        task.abort();
+    }
+
+    /// The fleet server unreachable (no report answer ever comes) and the relay's port held by
+    /// another program: once the start grace is over, profiles a run before left on the relay
+    /// go back to the pool's own URL at once, not at the next report the server answers.
+    #[tokio::test]
+    async fn profiles_leave_a_taken_relay_port_without_the_server() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        let relay_url = super::super::inference::relay_url(port);
+        std::fs::write(
+            dir.join("settings.json"),
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{relay_url}"}}}}"#),
+        )
+        .unwrap();
+        let mut cfg = AgentConfig::new(
+            "https://127.0.0.1:9".into(),
+            "t".into(),
+            "mini".into(),
+            "/c".into(),
+        );
+        cfg.gateway_url = Some("http://pool.example.lan:3460".into());
+        cfg.inference.port = port;
+        let listening = super::super::inference::Listening::starting();
+        let switch = Arc::new(std::sync::Mutex::new(
+            super::super::inference::Switch::new(
+                &cfg,
+                vec![dir.clone()],
+                Some(&home.path().join(".pooltime")),
+                false,
+            )
+            .following(listening.clone()),
+        ));
+        // The report loop's first pass, before anything is known: nothing moves.
+        assert!(apply_relay(&switch, None).is_empty());
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            {
+                let s = switch.clone();
+                move || {
+                    apply_relay(&s, None);
+                }
+            },
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+        ));
+        let read = || std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read().contains("pool.example.lan") {
+            assert!(Instant::now() < deadline, "still on the relay: {}", read());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(listening.get(), Some(false));
+        task.abort();
+    }
+
+    /// A new agent whose port the agent it replaces still holds for a moment never counts as
+    /// not listening: the profiles stay on the relay throughout.
+    #[tokio::test]
+    async fn a_port_held_a_moment_by_the_agent_before_is_waited_for() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let listening = super::super::inference::Listening::starting();
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            || {},
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(listening.get(), None, "still starting");
+        drop(holder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listening.get() {
+                Some(true) => break,
+                Some(false) => panic!("counted as not listening"),
+                None => {}
+            }
+            assert!(Instant::now() < deadline, "never listened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        task.abort();
+    }
+
+    #[test]
+    fn the_deny_check_reads_the_keychain_at_most_hourly_and_never_while_backing_off() {
+        let a = crate::fleet::agent::adopt::AdoptedName {
+            name: "tracker".into(),
+            handed: Some("h".into()),
+            ..Default::default()
+        };
+        let released = vec![a];
+        let now = Instant::now();
+        let mut d = DenyCheck::default();
+        assert!(!d.should_recheck(&[], now), "nothing let go: no read");
+        assert!(d.should_recheck(&released, now), "never checked");
+        d.held.insert(("tracker".into(), None), true);
+        d.at = Some(now);
+        assert!(!d.should_recheck(&released, now + Duration::from_secs(60)));
+        assert!(d.should_recheck(&released, now + DENY_RECHECK));
+        // Right after an adopt pass.
+        d.dirty = true;
+        assert!(d.should_recheck(&released, now + Duration::from_secs(60)));
+        // Never while a failed read backs off.
+        d.not_before = Some(now + Duration::from_secs(600));
+        assert!(!d.should_recheck(&released, now + Duration::from_secs(60)));
+        assert!(d.should_recheck(&released, now + Duration::from_secs(601)));
+    }
+
+    #[test]
+    fn adopt_passes_hitting_the_keychain_back_off_to_hours_and_say_so_once() {
+        let mut b = AdoptBackoff::default();
+        // Working: the usual pace, nothing said.
+        assert_eq!(b.after(false), (None, None));
+        // The first failure: said once, a longer wait.
+        let (w, said) = b.after(true);
+        assert_eq!(w, Some(ADOPT_BACKOFF_FIRST));
+        assert!(matches!(said, Some(BackoffSaid::Failing(_))));
+        // Each further one: twice as long, nothing said, up to the most.
+        let mut last = ADOPT_BACKOFF_FIRST;
+        for _ in 0..20 {
+            let (w, said) = b.after(true);
+            let w = w.unwrap();
+            assert!(said.is_none());
+            assert_eq!(w, (last * 2).min(ADOPT_BACKOFF_MAX));
+            last = w;
+        }
+        assert_eq!(last, ADOPT_BACKOFF_MAX);
+        assert!(ADOPT_BACKOFF_MAX >= Duration::from_secs(60 * 60));
+        // Working again: said once, the usual pace.
+        let (w, said) = b.after(false);
+        assert_eq!(w, None);
+        assert!(matches!(said, Some(BackoffSaid::Working(_))));
+        assert_eq!(b.after(false), (None, None));
+        // Failing again starts over from the first wait.
+        assert_eq!(b.after(true).0, Some(ADOPT_BACKOFF_FIRST));
+    }
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3530,6 +4317,64 @@ case "$1" in
   agents) printf '[{"id":"aaaa1111","sessionId":"sess-1","name":"first","cwd":"/r","kind":"background","state":"working"}]' ;;
 esac
 "#;
+
+    #[tokio::test]
+    async fn the_agents_moves_read_deploy_keys_only_for_the_folder_agent_toml_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("claude.sh"), FAKE_CLAUDE).unwrap();
+        std::fs::create_dir(dir.path().join("config")).unwrap();
+        let mut cli = ClaudeCli::new(vec![
+            "sh".into(),
+            dir.path().join("claude.sh").to_string_lossy().into(),
+        ]);
+        cli.config_dir = Some(dir.path().join("config"));
+        cli.env
+            .insert("FAKE_DIR".into(), dir.path().to_string_lossy().into());
+        let fleet = dir.path().join("fleet");
+        std::fs::create_dir(&fleet).unwrap();
+        let made = AgentConfig::new(
+            "http://127.0.0.1:9".into(),
+            "t".into(),
+            "m".into(),
+            fleet.join("cert.pem"),
+        );
+        made.save(&fleet).unwrap();
+        // Read from a folder: the production move context knows it (and, it not being this
+        // user's own fleet folder, refuses there instead). Made in code: it knows none.
+        for (cfg, knows) in [(AgentConfig::load(&fleet).unwrap(), true), (made, false)] {
+            let link = Link {
+                http: reqwest::Client::new(),
+                server: cfg.server.clone(),
+                token: cfg.token.clone(),
+                dialer: None,
+                tunnels: TunnelLimit::default(),
+                attaches: TunnelLimit::new(MAX_ATTACHES),
+                shells: Default::default(),
+            };
+            let profiles = Arc::new(ProfileSet::new(&cfg, &cli, dir.path()).unwrap());
+            let moves = Arc::new(super::super::moves::Moves::load(
+                dir.path(),
+                Arc::new(super::super::update::Shared::default()),
+            ));
+            let ctx = move_ctx(
+                &cfg,
+                &profiles,
+                &link,
+                &moves,
+                &Arc::new(Notify::new()),
+                dir.path(),
+            );
+            for read in [&ctx.deploy, &ctx.deploy_compare] {
+                let e = format!("{:#}", read().unwrap_err());
+                assert_eq!(
+                    !e.contains("weren't read from a fleet folder"),
+                    knows,
+                    "{e}"
+                );
+                assert!(!e.contains("FAKE"), "{e}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_command_whose_result_was_rate_limited_runs_once_and_its_result_arrives() {
@@ -3972,6 +4817,8 @@ esac
                 force: false,
                 deps: false,
                 rsync: false,
+                tree: false,
+                git: None,
             };
             assert_eq!(session_of(&start), Some("s1"));
             assert_eq!((kind_of(&start), target_of(&start)), ("move_start", "s1"));
@@ -3998,6 +4845,7 @@ esac
                 },
                 Command::MoveAbort {
                     move_id: id.clone(),
+                    reason: None,
                 },
             ];
             for c in &by_id {
@@ -4042,10 +4890,15 @@ esac
                 force: false,
                 deps: false,
                 rsync: false,
+                tree: false,
+                git: None,
             };
             assert!(run_move(&t.set, &ctx, &start).await.is_err());
             // An abort is kept, so a late start is refused.
-            let abort = Command::MoveAbort { move_id: id.into() };
+            let abort = Command::MoveAbort {
+                move_id: id.into(),
+                reason: None,
+            };
             assert!(run_move(&t.set, &ctx, &abort).await.unwrap().ok);
             assert_eq!(
                 moves.get(id).map(|m| m.step),
@@ -4108,6 +4961,8 @@ esac
                 Command::ReadFile {
                     path: t.repo.join("x.md").to_string_lossy().into_owned(),
                     session_id: Some(sid()),
+                    offset: None,
+                    len: None,
                 },
             ] {
                 let err = handle(&t.cfg, &t.set, &cmd).await.err().unwrap();
@@ -4290,6 +5145,8 @@ esac
             let read = Command::ReadFile {
                 path: mock.to_string_lossy().into_owned(),
                 session_id: Some(SA.into()),
+                offset: None,
+                len: None,
             };
             assert!(handle(&t.cfg, &t.set, &read).await.unwrap().ok);
         }
@@ -4307,6 +5164,8 @@ esac
             let read = |path: &str, sid: &str| Command::ReadFile {
                 path: path.into(),
                 session_id: Some(sid.into()),
+                offset: None,
+                len: None,
             };
             assert!(handle(&t.cfg, &t.set, &read(&in_a, SA)).await.unwrap().ok);
             assert!(handle(&t.cfg, &t.set, &read(&in_b, SB)).await.unwrap().ok);

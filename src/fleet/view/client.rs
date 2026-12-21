@@ -86,7 +86,7 @@ impl ViewConfig {
 
     pub fn load(fleet_dir: &Path) -> anyhow::Result<ViewConfig> {
         let path = Self::path(fleet_dir);
-        let text = std::fs::read_to_string(&path).with_context(|| {
+        let text = crate::fsutil::read_own_file(&path).with_context(|| {
             format!(
                 "read {} (run `pooltime view join CODE` first)",
                 path.display()
@@ -247,6 +247,17 @@ pub struct Client {
     http: reqwest::Client,
     server: String,
     token: String,
+}
+
+/// A file, or part of one, from a machine ([`Client::file_part`]).
+#[derive(Clone, Debug)]
+pub struct FilePart {
+    pub bytes: bytes::Bytes,
+    /// The file really read, when the agent found it elsewhere than asked.
+    pub at: Option<String>,
+    /// The whole file's size, when only a part was asked for and sent; `None` means `bytes` is
+    /// the whole file.
+    pub size: Option<u64>,
 }
 
 impl Client {
@@ -485,6 +496,19 @@ impl Client {
         path: &str,
         session: Option<&str>,
     ) -> anyhow::Result<(bytes::Bytes, Option<String>)> {
+        let got = self.file_part(machine, path, session, None).await?;
+        Ok((got.bytes, got.at))
+    }
+
+    /// [`Self::file`], or with `part` (offset, most bytes) only that part of it, with the whole
+    /// file's size. An older server or agent sends the whole file instead, without its size.
+    pub async fn file_part(
+        &self,
+        machine: &str,
+        path: &str,
+        session: Option<&str>,
+        part: Option<(u64, u64)>,
+    ) -> anyhow::Result<FilePart> {
         let mut path = format!(
             "/files/{}?path={}",
             crate::cli::client::seg(machine),
@@ -492,6 +516,9 @@ impl Client {
         );
         if let Some(s) = session.filter(|s| !s.is_empty()) {
             path += &format!("&session={}", crate::cli::client::seg(s));
+        }
+        if let Some((offset, len)) = part {
+            path += &format!("&offset={offset}&len={len}");
         }
         retry_rate_limited(|| async {
             let resp = self
@@ -501,12 +528,22 @@ impl Client {
                 .await
                 .context("reach the fleet server")?;
             let resp = Self::check(resp).await?;
-            let at = resp
-                .headers()
-                .get(crate::fleet::server::routes::FILE_PATH_HEADER)
-                .and_then(|v| v.to_str().ok())
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let at = header(crate::fleet::server::routes::FILE_PATH_HEADER)
+                .as_deref()
                 .and_then(percent_decoded);
-            Ok((resp.bytes().await?, at))
+            let size =
+                header(crate::fleet::server::routes::FILE_SIZE_HEADER).and_then(|v| v.parse().ok());
+            Ok(FilePart {
+                bytes: resp.bytes().await?,
+                at,
+                size,
+            })
         })
         .await
     }
@@ -982,6 +1019,30 @@ impl Client {
         .await
     }
 
+    /// `POST /sessions/{id}/move` with `"check": true`: only check whether the session can
+    /// move to `to`; the check's record once it has ended (`done`: it could go ahead; its
+    /// `findings`). Only for a server listing
+    /// [`crate::fleet::proto::server_capability::MOVE_CHECK`] (an older one would move it).
+    pub async fn check_move(
+        &self,
+        session_id: &str,
+        to: &str,
+        force: bool,
+    ) -> anyhow::Result<MoveRecord> {
+        let body = serde_json::to_vec(&json!({ "to": to, "force": force, "check": true }))?;
+        let path = format!("/sessions/{}/move", crate::cli::client::seg(session_id));
+        let resp = self
+            .request(reqwest::Method::POST, &path)
+            // The server waits for each machine's answer, a minute at most.
+            .timeout(2 * crate::fleet::server::moves::CHECK_TIMEOUT + Duration::from_secs(30))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
     /// `GET /moves/{id}`: where the move is.
     pub async fn get_move(&self, move_id: &str) -> anyhow::Result<MoveRecord> {
         let resp = self
@@ -1002,6 +1063,17 @@ impl Client {
         self.write(
             reqwest::Method::POST,
             &format!("/moves/{}/abort", crate::cli::client::seg(move_id)),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /moves/{id}/cancel-check`: give the move up only if it is still checking (a passed
+    /// check's move goes on); the record as it then is. An older server answers `404`.
+    pub async fn cancel_check(&self, move_id: &str) -> anyhow::Result<MoveRecord> {
+        self.write(
+            reqwest::Method::POST,
+            &format!("/moves/{}/cancel-check", crate::cli::client::seg(move_id)),
             None,
         )
         .await
@@ -1070,6 +1142,37 @@ fn percent_decoded(s: &str) -> Option<String> {
 
 #[cfg(test)]
 pub(super) mod tests {
+
+    #[test]
+    fn view_toml_is_never_read_through_a_link() {
+        use super::ViewConfig;
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        ViewConfig {
+            server: "https://fleet.example.com".into(),
+            token: "FAKE-TOKEN".into(),
+            name: "laptop".into(),
+            cert: "/c".into(),
+            trust: Default::default(),
+        }
+        .save(&real)
+        .unwrap();
+        assert_eq!(ViewConfig::load(&real).unwrap().name, "laptop");
+        let other = d.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(real.join("view.toml"), other.join("view.toml")).unwrap();
+        let e = format!("{:#}", ViewConfig::load(&other).unwrap_err());
+        assert!(e.contains("symlink"), "{e}");
+        std::fs::remove_file(other.join("view.toml")).unwrap();
+        std::fs::hard_link(real.join("view.toml"), other.join("view.toml")).unwrap();
+        let e = format!("{:#}", ViewConfig::load(&other).unwrap_err());
+        assert!(e.contains("hard links") && !e.contains("FAKE"), "{e}");
+        assert!(
+            ViewConfig::load(&real).is_err(),
+            "the original has two names too"
+        );
+    }
 
     #[test]
     fn a_home_start_sends_folder_and_no_repo() {
@@ -1182,6 +1285,16 @@ pub(super) mod tests {
         })
         .await;
         assert_eq!(tries.lock().unwrap().len(), 1);
+    }
+
+    /// A client of the server at `server` (`http://host:port`) with `token`, as the view has one.
+    pub(crate) fn at(server: String, token: String) -> Client {
+        Client {
+            // Loopback: never through a proxy the environment names.
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            server,
+            token,
+        }
     }
 
     /// A server on loopback answering every request with `status` and `body`, remembering the

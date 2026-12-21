@@ -1,6 +1,6 @@
 {
   "name": "pooltime",
-  "description": "Slash commands for the pooltime fleet: /pooltime:move moves this session to another machine; /pooltime:machines and :start wrap the other fleet tools.",
+  "description": "Slash commands for the pooltime fleet: /pooltime:move (or :move-remote, :move-local) moves this session to another machine; /pooltime:machines and :start wrap the other fleet tools; /pooltime:audit cleans up a project's Claude setup for the fleet.",
   "homepage": "https://github.com/chrisjenx/pooltime",
   "repository": "https://github.com/chrisjenx/pooltime",
   "license": "MIT"

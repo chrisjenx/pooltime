@@ -36,7 +36,7 @@ use crate::fleet::server::assistant::store::{
     ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Reopen, Resolution, Scope,
     Setting,
 };
-use crate::fleet::server::assistant::{Assistant, Lookup};
+use crate::fleet::server::assistant::{repo_project, Assistant, Lookup};
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
@@ -88,7 +88,7 @@ pub(super) async fn report_answer(
         .map_err(|_| store_failed())?;
     Ok(ReportAnswer {
         assistant: Some(summary),
-        update: None,
+        ..ReportAnswer::default()
     })
 }
 
@@ -151,11 +151,20 @@ fn with_text(a: &Assistant, mut item: Item) -> Item {
     item
 }
 
+/// The item as views get it: [`with_text`], under its repo's project. One made before
+/// sessions were filed by repo names its worktree or folder, and a level or care set from it
+/// would land on a project no session uses, not on the repo's row.
+fn shown(a: &Assistant, item: Item) -> Item {
+    let mut item = with_text(a, item);
+    item.project = repo_project(&item.project);
+    item
+}
+
 async fn load(a: &Arc<Assistant>, id: i64) -> Result<Item, ApiError> {
     let item = db(a, move |st| st.item(id))
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such item"))?;
-    Ok(with_text(a, item))
+    Ok(shown(a, item))
 }
 
 /// A `profile=` filter; blank means none.
@@ -200,7 +209,7 @@ fn holder(
     Ok((
         s.machine.clone(),
         a.policy_for(s, &snap),
-        s.info.project.clone(),
+        repo_project(&s.info.project),
     ))
 }
 
@@ -362,7 +371,7 @@ async fn overview(
     }
     let needing: HashSet<i64> = best.values().map(|&(_, id)| id).collect();
     for i in open {
-        let i = with_text(&a, i);
+        let i = shown(&a, i);
         if i.waits() {
             if needing.contains(&i.id) {
                 needs_you.push(i);
@@ -381,7 +390,7 @@ async fn overview(
     let handled = handled
         .into_iter()
         .filter(|i| kept(&filter, &i.profile))
-        .map(|i| with_text(&a, i))
+        .map(|i| shown(&a, i))
         .collect();
     let profile_of: HashMap<String, String> = snap
         .sessions
@@ -1147,7 +1156,7 @@ fn project_views(
             continue;
         }
         let policy = a.policy_for(s, snap);
-        seen.entry((policy.profile.clone(), s.info.project.clone()))
+        seen.entry((policy.profile.clone(), repo_project(&s.info.project)))
             .or_insert((policy, 0))
             .1 += 1;
     }
@@ -1387,7 +1396,7 @@ async fn put_settings(
                     ApiError::new(StatusCode::NOT_FOUND, "no online machine has that session")
                 })?;
             let policy = a.policy_for(s, &snap);
-            let project = s.info.project.clone();
+            let project = repo_project(&s.info.project);
             (
                 Scope::Session(sid.clone()),
                 policy.profile.clone(),
@@ -2259,6 +2268,66 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         put(json!({"project": "o/homelab", "level": "safe"})).await;
         assert!(set_at() > first, "a new level starts a new window");
+    }
+
+    #[tokio::test]
+    async fn worktrees_and_folders_of_a_repo_are_one_project() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(
+            &state,
+            vec![
+                working("s1", "default", "o/homelab"),
+                working("s2", "default", "o/homelab/.claude/worktrees/fix-login"),
+                working("s3", "default", "o/homelab/web"),
+                working("s4", "default", "~/notes/drafts"),
+            ],
+        );
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "PUT",
+            "/fleet/v1/assistant/settings",
+            &view,
+            Some(json!({"project": "o/homelab", "level": "shadow"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let projects = v.as_array().unwrap();
+        assert_eq!(projects.len(), 2, "{v}");
+        let homelab = projects
+            .iter()
+            .find(|p| p["project"] == "o/homelab")
+            .unwrap();
+        assert_eq!(homelab["sessions"], 3, "{v}");
+        assert_eq!(homelab["level"], "shadow");
+        assert!(
+            projects.iter().any(|p| p["project"] == "~/notes/drafts"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_item_made_in_a_worktree_before_repos_were_one_project_shows_the_repo() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        // Stored when the session's own folder was its project.
+        let mut old = item("default", "s1", ItemKind::Held, None, true);
+        old.project = "o/homelab/.claude/worktrees/fix-login".into();
+        let id = insert(&state, &old);
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["needs_you"][0]["id"], id, "{v}");
+        // So `l` or `c` on it sets the row the repo's sessions run at.
+        assert_eq!(v["needs_you"][0]["project"], "o/homelab", "{v}");
+        let path = format!("/fleet/v1/assistant/items/{id}");
+        let (status, v) = send(&state, "GET", &path, &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["project"], "o/homelab", "{v}");
     }
 
     #[tokio::test]

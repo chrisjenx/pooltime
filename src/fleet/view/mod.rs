@@ -9,6 +9,7 @@ pub mod coalesce;
 pub mod escapes;
 pub mod input;
 pub mod links;
+pub mod marks;
 pub mod model;
 pub mod pool;
 pub mod presence;
@@ -37,7 +38,7 @@ use ratatui::Terminal;
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
 use self::model::RowId;
-use crate::config::Paths;
+use crate::config::{Care, Level, Paths};
 use crate::fleet::agent::AgentConfig;
 use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo, Snapshot};
 use crate::util::now_ms;
@@ -95,8 +96,26 @@ enum Msg {
         id: i64,
         said: Option<Vec<assistant::Said>>,
     },
-    /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
-    AssistantLevelFailed(assistant::Scope),
+    /// The open card's session as its machine reads it (`None`: it couldn't be read).
+    AssistantPeek {
+        id: i64,
+        peek: Option<Box<pooltime_plugin::Peek>>,
+    },
+    /// A level or care change was stored: the view fetches again to show it.
+    AssistantSettingStored {
+        scope: assistant::Scope,
+        level: Option<Level>,
+        care: Option<Care>,
+        /// The server's answer: the setting as stored and the level in effect.
+        answer: serde_json::Value,
+    },
+    /// A level or care change did not go through: nothing was stored, so what was sent is
+    /// shown no longer.
+    AssistantSettingFailed {
+        scope: assistant::Scope,
+        level: Option<Level>,
+        care: Option<Care>,
+    },
     /// The server wants the owner's say before sending this answer anyway.
     AssistantConflict {
         id: i64,
@@ -224,7 +243,8 @@ pub async fn run(
     }
     let mut app = App::new(AgentConfig::load(fleet_dir).ok().map(|c| c.machine));
     app.profile = profile.filter;
-    app.links = links::serve(client.clone()).await.ok();
+    links::raise_open_files();
+    app.links = links::serve(client.clone()).ok();
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
     app.assistant.since = state
@@ -456,6 +476,21 @@ fn ui_loop(
                     .map(|p| assistant::said_lines(&p));
                 let _ = tx2.send(Msg::AssistantTranscript { id, said });
             });
+            // The session's open question and latest message, from its machine: on its own
+            // too, so the card opens at once and fills in when it lands (not for a reply
+            // already sent, whose card doesn't use it).
+            if req.peek {
+                let (c, tx3) = (client.clone(), tx.clone());
+                let (id, session_id) = (req.id, req.session_id.clone());
+                rt.spawn(async move {
+                    let peek = c
+                        .peek(&session_id, Some(0))
+                        .await
+                        .ok()
+                        .map(|(_, p)| Box::new(p));
+                    let _ = tx3.send(Msg::AssistantPeek { id, peek });
+                });
+            }
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
@@ -624,21 +659,18 @@ fn ui_loop(
                             care.map_or(client::Field::Keep, client::Field::Set),
                         )
                         .await;
-                    let name = match &scope {
-                        assistant::Scope::Project { project, .. } => project.as_str(),
-                        assistant::Scope::Session(_) => "session",
-                    };
                     let msg = match set {
-                        Ok(v) => Msg::Done {
-                            text: assistant::setting_words(name, &v),
-                            error: false,
-                            open: None,
+                        // The view says what it did and what it covers.
+                        Ok(answer) => Msg::AssistantSettingStored {
+                            scope,
+                            level,
+                            care,
+                            answer,
                         },
                         Err(e) => {
-                            // Nothing was stored: the level sent must not be stepped from.
-                            if level.is_some() {
-                                let _ = tx.send(Msg::AssistantLevelFailed(scope));
-                            }
+                            // Nothing was stored: what was sent must not show, or be stepped
+                            // from.
+                            let _ = tx.send(Msg::AssistantSettingFailed { scope, level, care });
                             Msg::Done {
                                 text: format!("could not change the setting: {e:#}"),
                                 error: true,
@@ -685,7 +717,7 @@ fn ui_loop(
                     let sent = c.assistant_dismiss(id).await;
                     drop(done);
                     sent?;
-                    Ok("dismissed · u to bring it back".to_owned())
+                    Ok("off the list · u to bring it back".to_owned())
                 });
             }
             Action::AssistantBringBack(id) => {
@@ -966,6 +998,7 @@ async fn fetch_assistant(
         })?;
     Ok(assistant::Fetched {
         version: req.version,
+        seq: req.seq,
         profile: req.profile,
         overview: serde_json::from_value(overview).context("decode the assistant's overview")?,
         projects: projects
@@ -1156,7 +1189,19 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
             Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
-            Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
+            Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
+            Msg::AssistantSettingStored {
+                scope,
+                level,
+                care,
+                answer,
+            } => {
+                app.assistant_setting_said(&scope, level, care, &answer, now);
+                app.assistant_setting_stored(&scope, level, care);
+            }
+            Msg::AssistantSettingFailed { scope, level, care } => {
+                app.assistant_setting_failed(&scope, level, care);
+            }
             Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {
                 app.assistant_conflict(id, text, reason, now);
@@ -1358,7 +1403,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         .links
         .as_ref()
         .filter(|_| !local)
-        .map(|base| links::Target::remote(base, &m.name, &s.info.session_id, &s.info.cwd));
+        .and_then(|l| l.target(&m.name, &s.info.session_id, &s.info.cwd));
     relay::debug_log(&format!(
         "open {} on {} local={local}",
         s.info.job_id, m.name
@@ -1445,8 +1490,9 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     );
     let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
+    let quick = started.elapsed() < Duration::from_secs(5);
     let quick_exit = match &res {
-        Ok(relay::End::Exited(text)) if started.elapsed() < Duration::from_secs(5) => Some(text),
+        Ok(relay::End::Exited(text) | relay::End::Ended(text)) if quick => Some(text),
         _ => None,
     };
     execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
@@ -1475,6 +1521,9 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
             true,
             Instant::now(),
         );
+    } else if let Ok(relay::End::Ended(why)) = &res {
+        // The helper gave up getting the link back, or the machine said why it ended.
+        app.set_status(format!("{}: {why}", s.info.name), true, Instant::now());
     }
     // A move that closed it: back to the list, waiting to open it on its new machine.
     app.attach_ended(s, Instant::now());

@@ -26,7 +26,9 @@ const SCRIPT: &str = r#"echo "$PWD|$*" >> "$FAKE_DIR/calls.log"
 case "$1" in
   --version) echo "2.1.353 (Claude Code)" ;;
   agents) if [ -f "$FAKE_DIR/stopped" ]; then cat "$FAKE_DIR/agents-stopped.json"; else cat "$FAKE_DIR/agents.json"; fi ;;
-  stop) touch "$FAKE_DIR/stopped"; echo "stopped $2" ;;
+  stop)
+    [ -f "$FAKE_DIR/fail-stop" ] && { echo "Error: could not stop $2: socket $FAKE_DIR/sock is gone"; exit 1; }
+    touch "$FAKE_DIR/stopped"; echo "stopped $2" ;;
   respawn)
     rm -f "$FAKE_DIR/stopped"
     if [ -f "$FAKE_DIR/answer" ]; then
@@ -319,6 +321,10 @@ struct World {
     store: Shared,
     src: Machine,
     tgt: Machine,
+    /// The move takes the whole work tree (both ends advertise `move_tree`).
+    tree: std::sync::atomic::AtomicBool,
+    /// The commits go with git (both ends advertise `move_git_ssh`), first this way.
+    git: Mutex<Option<crate::fleet::proto::GitPlan>>,
 }
 
 fn timing(wind_down: Duration) -> Timing {
@@ -327,6 +333,10 @@ fn timing(wind_down: Duration) -> Timing {
         poll: Duration::from_millis(50),
         verify: Duration::from_millis(300),
         verify_poll: Duration::from_millis(50),
+        cleanup_tries: 3,
+        cleanup_backoff: Duration::from_millis(20),
+        git_answer_wait: Duration::from_secs(5),
+        pack_max: super::pack::PACK_MAX,
     }
 }
 
@@ -405,6 +415,14 @@ fn machine_in(
         Arc::new(Notify::new()),
     );
     ctx.timing = timing(wind_down);
+    // No process has a home folder open (a real `lsof` may be missing on a test machine).
+    std::fs::write(fake.join("lsof"), "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(fake.join("lsof"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    ctx.lsof = fake.join("lsof");
     if let Some(d) = deploy {
         ctx.deploy_compare = d.clone();
         ctx.deploy = d;
@@ -563,7 +581,30 @@ impl World {
             store,
             src,
             tgt,
+            tree: Default::default(),
+            git: Mutex::default(),
         }
+    }
+
+    /// Moves of this world take the whole work tree.
+    fn whole_tree(&self) {
+        self.tree.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Moves of this world send the commits with git, first `way`.
+    fn git_first(&self, way: crate::fleet::proto::GitWay) {
+        *self.git.lock().unwrap() = Some(crate::fleet::proto::GitPlan {
+            way,
+            repo: Some("app".into()),
+        });
+    }
+
+    fn git_plan(&self) -> Option<crate::fleet::proto::GitPlan> {
+        self.git.lock().unwrap().clone()
+    }
+
+    fn is_tree(&self) -> bool {
+        self.tree.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn move_id(&self) -> String {
@@ -577,7 +618,7 @@ impl World {
 
     /// The session answers the wind-down message with `rows` (what it did), then `text`.
     fn will_answer_with(&self, rows: &[serde_json::Value], text: &str) {
-        let asked = json!({"type": "user", "uuid": "u2", "message": {"role": "user", "content": source::WIND_DOWN}});
+        let asked = json!({"type": "user", "uuid": "u2", "message": {"role": "user", "content": source::wind_down_text(self.is_tree())}});
         let said = json!({"type": "assistant", "uuid": "a2", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}});
         let body: String = std::iter::once(&asked)
             .chain(rows)
@@ -630,6 +671,8 @@ impl World {
                 force,
                 deps: false,
                 rsync: false,
+                tree: self.is_tree(),
+                git: self.git_plan(),
             },
         )
         .unwrap();
@@ -775,6 +818,8 @@ async fn wind_down_timeout_fails_and_unlocks() {
             force: false,
             deps: false,
             rsync: false,
+            tree: false,
+            git: None,
         },
     )
     .is_err());
@@ -883,6 +928,37 @@ async fn redelivered_unpack_does_not_redo_steps() {
     lock::clear_moving(&w.sid);
 }
 
+/// A checkout that comes out different from what the source captured (here: the target's git
+/// rewrites a file as it hashes it) fails the move before the session starts, with the
+/// difference counted (no path) and nothing left on the target.
+#[tokio::test]
+async fn a_checkout_that_does_not_match_fails_before_the_switch() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    git(&w.tgt_repo, &["config", "filter.shout.clean", "tr a-z A-Z"]);
+    write(
+        &w.tgt_repo.join(".git/info/attributes"),
+        "new.txt filter=shout\n",
+    );
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.unwrap())).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let error = rec.error.unwrap();
+    assert_eq!(
+        error,
+        "unpacking failed on mini-1: the checkout here does not match the session's (1 file \
+         differs from the session's); the session stays where it was"
+    );
+    // Undone: no worktree, no branch, no conversation, nothing started.
+    assert!(!w.tgt_repo.join(".claude/worktrees/feat").exists());
+    assert_eq!(git(&w.tgt_repo, &["branch", "--list", "worktree-feat"]), "");
+    assert!(rec.installed.is_empty());
+    assert!(w.tgt.calls().is_empty(), "{:?}", w.tgt.calls());
+    assert!(!rec.started_job);
+    lock::clear_moving(&w.sid);
+}
+
 #[tokio::test]
 async fn go_removes_stale_job_record_first() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
@@ -987,6 +1063,44 @@ async fn go_detects_copy_started() {
     // The server tries again: a failed start can be started again.
     target::go(&w.tgt.ctx, &id).unwrap();
     assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+    lock::clear_moving(&w.sid);
+}
+
+/// The target closes its record once the server saw the session run there (and only then).
+#[tokio::test]
+async fn the_target_closes_its_record_when_the_server_says_the_move_is_over() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let id = w.move_id();
+    // Not running yet: refused, the record as it was.
+    assert!(super::finish(&w.tgt.ctx, &id).is_err());
+    assert_eq!(w.tgt.rec(&id).step, MoveStep::Prepared);
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    super::finish(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.rec(&id);
+    assert_eq!(rec.step, MoveStep::Done);
+    assert!(rec.started_job);
+    let p = w.tgt.ctx.moves.progress();
+    assert_eq!(
+        p.iter().find(|p| p.move_id == id).unwrap().step,
+        MoveStep::Done
+    );
+    // Told again, or Go again: only reported.
+    super::finish(&w.tgt.ctx, &id).unwrap();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Done);
+    assert_eq!(
+        w.tgt
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("--bg"))
+            .count(),
+        1
+    );
+    // Still a session that came here: an older move from here never touches it.
+    assert!(rec.resumed_here());
     lock::clear_moving(&w.sid);
 }
 
@@ -1206,20 +1320,36 @@ async fn settle_ctx(ctx: &MoveCtx, id: &str) -> AgentMove {
 }
 
 #[tokio::test]
-async fn failed_cleanup_keeps_the_marker_and_finishes_when_sent_again() {
+async fn failed_cleanup_keeps_the_marker_and_finishes_when_tried_again() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     w.uploaded().await;
     let id = w.move_id();
     std::fs::write(w.src.fake.join("fail-rm"), "").unwrap();
-    source::finish(&w.src.ctx, &id).unwrap();
-    let rec = w.src.settle(&id).await;
+    // Waits long enough for the checks below to run between the tries.
+    let mut ctx = clone_ctx(&w.src.ctx);
+    ctx.timing.cleanup_backoff = Duration::from_secs(2);
+    let ctx = Arc::new(ctx);
+    source::finish(&ctx, &id).unwrap();
+    // The first try fails: tried again, the session still marked meanwhile.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let rec = loop {
+        let r = w.src.rec(&id);
+        if r.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("try 1 of 3"))
+        {
+            break r;
+        }
+        assert!(std::time::Instant::now() < until, "{:?}", r.detail);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
     assert_eq!(rec.step, MoveStep::CleaningUp);
-    assert!(rec.error.unwrap().contains("tried again"));
-    let p = w.src.ctx.moves.progress();
-    let p = p.iter().find(|p| p.move_id == id).unwrap();
-    assert_eq!(p.step, MoveStep::CleaningUp);
-    assert!(p.error.as_deref().unwrap().contains("tried again"));
-    assert!(p.detail.as_deref().unwrap().contains("tried again"));
+    let detail = rec.detail.unwrap();
+    // What failed, in the words of the command that did.
+    assert!(
+        detail.contains("the background service is busy"),
+        "{detail}"
+    );
     // Still marked: no reply, stop or removal starts the stopped job again.
     assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
     assert!(lock::refuse_reply_if_stopped(&[&w.sid]).is_err());
@@ -1230,14 +1360,94 @@ async fn failed_cleanup_keeps_the_marker_and_finishes_when_sent_again() {
         .is_err());
     // An abort can't take it back after the commit.
     assert!(abort(&w.src.ctx, &id).is_err());
-    assert!(!w.src.calls().iter().any(|c| c.starts_with("respawn")));
-    // The server sends the finish again.
+    // It clears up: a later try finishes.
     std::fs::remove_file(w.src.fake.join("fail-rm")).unwrap();
-    source::finish(&w.src.ctx, &id).unwrap();
-    let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    let rec = settle_ctx(&ctx, &id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.detail);
+    assert_eq!(rec.detail, None);
     assert!(!w.folder.exists());
     assert_eq!(lock::moving_to(&w.sid), None);
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("respawn")));
+}
+
+#[tokio::test]
+async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    std::fs::write(w.src.fake.join("fail-rm"), "").unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    // Three tries, then given up: the move is over here, the old copy kept, the note saying
+    // what failed (no path).
+    assert_eq!(rec.step, MoveStep::Done);
+    assert_eq!(
+        w.src
+            .calls()
+            .iter()
+            .filter(|c| **c == format!("rm {}", w.job))
+            .count(),
+        3
+    );
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with("the session's old copy here is kept: cleaning up failed 3 times (")
+            && detail.contains("the background service is busy")
+            && detail.ends_with(&format!(
+                "; remove it by hand (claude rm {} on laptop)",
+                w.job
+            )),
+        "{detail}"
+    );
+    assert!(!detail.contains(&*w.root.to_string_lossy()), "{detail}");
+    assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
+    // Still marked: nothing here restarts the old copy or claims the session back; the
+    // report says a copy is kept. Its work is kept in the moved ref too.
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    assert!(lock::refuse_reply_if_stopped(&[&w.sid]).is_err());
+    assert!(rec.kept);
+    assert!(w
+        .src
+        .ctx
+        .moves
+        .progress()
+        .iter()
+        .any(|p| p.move_id == id && p.kept));
+    assert!(rec
+        .ref_name
+        .clone()
+        .unwrap()
+        .starts_with("refs/pooltime/moved/"));
+    // Kept past the time finished moves are forgotten.
+    w.src.ctx.moves.prune(
+        Duration::ZERO,
+        std::time::SystemTime::now() + Duration::from_secs(60),
+    );
+    assert!(w.src.ctx.moves.get(&id).is_some());
+    // The server's finish again only reports.
+    source::finish(&w.src.ctx, &id).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Done);
+    assert_eq!(
+        w.src
+            .calls()
+            .iter()
+            .filter(|c| **c == format!("rm {}", w.job))
+            .count(),
+        3
+    );
+    // The owner removes the job by hand: the next sweep lets the session go and says so.
+    w.src.ctx.moves.sweep_kept();
+    assert!(w.src.ctx.moves.get(&id).unwrap().kept);
+    std::fs::remove_dir_all(w.src.cfg.join("jobs").join(&w.job)).unwrap();
+    w.src.ctx.moves.sweep_kept();
+    let rec = w.src.ctx.moves.get(&id).unwrap();
+    assert!(!rec.kept && rec.kept_job.is_none());
+    assert_eq!(
+        rec.detail.as_deref(),
+        Some("the session's old copy here was removed")
+    );
+    assert_eq!(lock::moving_to(&w.sid), None);
+    assert!(!w.src.ctx.moves.progress().iter().any(|p| p.kept));
 }
 
 #[tokio::test]
@@ -1248,15 +1458,26 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
     write(&w.folder.join("later.txt"), "after the move\n");
     git(&w.folder, &["add", "later.txt"]);
     git(&w.folder, &["commit", "-qm", "after the move"]);
-    source::finish(&w.src.ctx, &id).unwrap();
-    let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::CleaningUp);
+    // Another try would wait longer than the settle below allows.
+    let mut ctx = clone_ctx(&w.src.ctx);
+    ctx.timing.cleanup_backoff = Duration::from_secs(60);
+    let ctx = Arc::new(ctx);
+    source::finish(&ctx, &id).unwrap();
+    let rec = settle_ctx(&ctx, &id).await;
+    assert_eq!(rec.step, MoveStep::Done);
     let detail = rec.detail.unwrap();
     assert!(
-        detail.contains("worktree changed after the move") && detail.contains("by hand"),
+        detail.starts_with("the session's old copy here is kept: ")
+            && detail.contains("worktree changed after the move")
+            && detail.ends_with(&format!(
+                "; its old folder has changes since the move: commit or clean them, then \
+                 remove it by hand (claude rm {} on laptop)",
+                w.job
+            )),
         "{detail}"
     );
-    // The report the server reads carries the note and the error.
+    assert_eq!(detail.matches("by hand").count(), 1, "{detail}");
+    // The report the server reads carries the note.
     let p = w
         .src
         .ctx
@@ -1265,15 +1486,17 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
         .into_iter()
         .find(|p| p.move_id == id)
         .unwrap();
-    assert_eq!(p.step, MoveStep::CleaningUp);
+    assert_eq!(p.step, MoveStep::Done);
     assert_eq!(p.detail.as_deref(), Some(detail.as_str()));
-    assert_eq!(p.error.as_deref(), Some(detail.as_str()));
     assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
     assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
     assert!(w.folder.join("later.txt").is_file());
-    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
     // The moved work is kept all the same.
     assert!(rec.ref_name.unwrap().starts_with("refs/pooltime/moved/"));
+    // Nothing another try could change: given up at once, the session kept marked.
+    assert!(rec.kept && p.kept);
+    assert!(!detail.contains("try 1"), "{detail}");
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
     lock::clear_moving(&w.sid);
 }
 
@@ -1331,6 +1554,35 @@ async fn go_counts_a_started_job_when_the_resume_errs() {
 }
 
 #[tokio::test]
+async fn ignored_files_that_cannot_be_kept_keep_the_worktree_saying_so_once() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    write(&w.folder.join(".pooltime/move"), "-notes/private/\n");
+    write(&w.folder.join("notes/private/secret.md"), "mine\n");
+    w.uploaded().await;
+    let id = w.move_id();
+    // Where they would go is taken by a file: every try fails.
+    write(&w.src.ctx.file(&id, "left"), "in the way\n");
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done);
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with(
+            "the session's old copy here is kept: the ignored files the move did not carry \
+             could not be kept ("
+        ) && detail.ends_with(&format!(
+            "the session's worktree stays; remove it by hand (claude rm {} on laptop)",
+            w.job
+        )),
+        "{detail}"
+    );
+    assert_eq!(detail.matches("by hand").count(), 1, "{detail}");
+    assert!(rec.kept);
+    assert!(w.folder.join("notes/private/secret.md").is_file());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
 async fn skipped_ignored_files_survive_source_cleanup() {
     use std::os::unix::fs::PermissionsExt;
     let w = World::new(true, false, Duration::from_secs(20)).await;
@@ -1367,10 +1619,7 @@ async fn skipped_ignored_files_survive_source_cleanup() {
     let detail = rec.detail.unwrap();
     assert_eq!(
         detail,
-        format!(
-            "2 ignored files not carried were kept in {}",
-            left.display()
-        )
+        format!("2 ignored files not carried were kept in this machine's pooltime agent folder, moves/{id}.left")
     );
     assert!(!w.src.ctx.file(&id, "carried").exists());
 }
@@ -1512,13 +1761,74 @@ async fn nested_checkout_keeps_the_worktree() {
     let id = w.move_id();
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::CleaningUp);
+    assert_eq!(rec.step, MoveStep::Done);
     assert_eq!(
         rec.detail.as_deref(),
-        Some("the session's worktree holds another checkout (1); remove it by hand")
+        Some(
+            format!(
+                "the session's old copy here is kept: the session's worktree holds another \
+                 checkout (1); remove it by hand (claude rm {} on laptop)",
+                w.job
+            )
+            .as_str()
+        )
     );
+    assert!(rec.kept);
     assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
     assert!(inner.join("wip.txt").is_file());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_whole_tree_move_keeps_a_worktree_with_a_checkout_in_its_build_output() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.whole_tree();
+    // A checkout in ignored build output: the move goes, but the worktree (and the checkout's
+    // unpushed work) stays.
+    let inner = w.folder.join("target/dep");
+    std::fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    write(&inner.join("wip.txt"), "not pushed anywhere\n");
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done);
+    assert!(
+        rec.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("the session's worktree holds another checkout (1)")),
+        "{:?}",
+        rec.detail
+    );
+    assert!(rec.kept);
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
+    assert!(inner.join("wip.txt").is_file());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_whole_tree_move_removes_a_worktree_whose_build_output_holds_a_clean_dependency() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.whole_tree();
+    // A dependency checked out in build output, clean and on its remote.
+    let dep = w.folder.join("target/dep");
+    git(
+        &w.root,
+        &[
+            "clone",
+            "-q",
+            w.root.join("origin.git").to_str().unwrap(),
+            dep.to_str().unwrap(),
+        ],
+    );
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert!(!rec.kept, "{:?}", rec.detail);
+    assert!(!w.folder.exists());
     lock::clear_moving(&w.sid);
 }
 
@@ -1749,6 +2059,37 @@ async fn a_failed_move_after_wind_down_tells_the_session() {
     assert!(!state.contains("was cancelled"), "{state}");
 }
 
+/// A failure says what failed in the words of the command that did (`claude stop` said it on
+/// stdout): the move's record, which the server sees, without the path; the session's own note
+/// with it.
+#[tokio::test]
+async fn a_failure_note_says_what_failed_and_only_the_session_sees_paths() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    std::fs::write(w.src.fake.join("fail-stop"), "").unwrap();
+    w.will_answer("Handover: nothing running");
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let error = rec.error.unwrap();
+    assert!(
+        error.starts_with("stopping failed: stopping the session: claude stop ")
+            && error.contains(&format!(
+                "Error: could not stop {}: socket <path> is gone",
+                w.job
+            )),
+        "{error}"
+    );
+    assert!(!error.contains(&*w.root.to_string_lossy()), "{error}");
+    let state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    let sock = w.src.fake.join("sock");
+    assert!(
+        state.contains("The move to mini-1 was cancelled (")
+            && state.contains(&*sock.to_string_lossy()),
+        "{state}"
+    );
+}
+
 #[tokio::test]
 async fn an_aborted_move_after_wind_down_tells_the_session() {
     let w = World::new(true, true, Duration::from_secs(20)).await;
@@ -1763,6 +2104,24 @@ async fn an_aborted_move_after_wind_down_tells_the_session() {
         std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
     assert!(
         state.contains("The move to mini-1 was cancelled (it was aborted)"),
+        "{state}"
+    );
+}
+
+#[tokio::test]
+async fn a_move_the_server_gave_up_tells_the_session_why() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.will_answer("Handover: nothing running");
+    w.start(false);
+    let id = w.move_id();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Uploaded);
+    let why = "unpacking failed on mini-1: git fetch failed: couldn't find remote ref HEAD";
+    super::abort_because(&w.src.ctx, &id, Some(why)).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Aborted);
+    let state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    assert!(
+        state.contains("The move to mini-1 was cancelled (unpacking failed on mini-1"),
         "{state}"
     );
 }
@@ -2071,7 +2430,7 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
                 head: head.clone(),
                 kept: head.clone(),
                 index_tree: None,
-                ahead_ok: false,
+                leave: Vec::new(),
             },
             carried: vec!["notes/plan.md".into(), "notes/written.md".into()],
             picked_at: Some(picked),
@@ -2156,74 +2515,149 @@ async fn a_session_from_a_main_checkout_goes_into_the_targets_clean_main_checkou
     lock::clear_moving(&w.sid);
 }
 
-#[tokio::test]
-async fn a_main_checkout_ahead_of_the_session_takes_its_work_on_top() {
-    let w = World::new(false, false, Duration::from_secs(20)).await;
-    // The mini has the session's commit, then one more of its own.
+/// The session's `main` on the laptop tracks `origin/main`.
+fn track_origin(w: &World) {
+    git(
+        &w.repo,
+        &["branch", "-q", "--set-upstream-to=origin/main", "main"],
+    );
+}
+
+/// The mini's main checkout fast-forwarded to the session's commit, then (with `more`) one
+/// commit of its own on top. Returns the main checkout's HEAD.
+fn mini_main_at_the_sessions_commit(w: &World, more: bool) -> String {
     let theirs = git(&w.folder, &["rev-parse", "HEAD"]);
     git(
         &w.tgt_repo,
         &["fetch", "-q", &w.folder.display().to_string(), &theirs],
     );
     git(&w.tgt_repo, &["merge", "-q", "--ff-only", &theirs]);
-    // The mini's main moved on since (a file the session never touched).
-    write(&w.tgt_repo.join("later.txt"), "newer\n");
-    git(&w.tgt_repo, &["add", "later.txt"]);
-    git(&w.tgt_repo, &["commit", "-qm", "newer on the mini"]);
-    let ahead = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    if more {
+        write(&w.tgt_repo.join("later.txt"), "newer\n");
+        git(&w.tgt_repo, &["add", "later.txt"]);
+        git(&w.tgt_repo, &["commit", "-qm", "newer on the mini"]);
+    }
+    git(&w.tgt_repo, &["rev-parse", "HEAD"])
+}
+
+/// The session went beside the mini's main checkout (left as it was, at `main_head`, README as
+/// `readme`), in `.claude/worktrees/<folder>` on branch `branch` at its commit, tracking
+/// `origin/main`, with its work unstaged.
+fn assert_aside(
+    w: &World,
+    rec: &AgentMove,
+    why: git::MainAside,
+    folder: &str,
+    branch: &str,
+    main_head: &str,
+    readme: &str,
+) {
+    assert!(!rec.adopted);
+    assert!(rec.home.is_none());
+    assert_eq!(rec.main_aside, Some(why));
+    let wt = rec.workdir.clone().unwrap();
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees").join(folder));
+    assert_eq!(rec.ref_name.as_deref(), Some(branch));
+    assert_eq!(git(&wt, &["symbolic-ref", "--short", "HEAD"]), branch);
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        git(&w.folder, &["rev-parse", "HEAD"]),
+        "at the session's commit"
+    );
+    assert_eq!(
+        git(&wt, &["rev-parse", "--abbrev-ref", "@{u}"]),
+        "origin/main",
+        "upstream kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert_eq!(git(&wt, &["diff", "--cached", "--name-only"]), "");
+    // The main checkout is untouched.
+    assert_eq!(
+        git(&w.tgt_repo, &["symbolic-ref", "--short", "HEAD"]),
+        "main"
+    );
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), main_head);
+    assert_eq!(
+        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
+        readme
+    );
+}
+
+#[tokio::test]
+async fn a_main_checkout_at_the_sessions_commit_takes_it() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    let at = mini_main_at_the_sessions_commit(&w, false);
     let rec = w.prepared().await;
     assert!(rec.adopted, "{:?}", rec.detail);
+    assert_eq!(rec.main_aside, None);
     assert_eq!(rec.workdir.as_deref(), Some(w.tgt_repo.as_path()));
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), at);
     assert_eq!(
-        git(&w.tgt_repo, &["rev-parse", "HEAD"]),
-        ahead,
-        "the branch stays"
+        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
+        "hello, moved\n"
     );
-    let read = |rel: &str| std::fs::read_to_string(w.tgt_repo.join(rel)).ok();
-    assert_eq!(read("README.md").as_deref(), Some("hello, moved\n"));
-    assert_eq!(read("later.txt").as_deref(), Some("newer\n"));
     assert!(!w.tgt_repo.join(".claude/worktrees").exists());
-    // An abort puts it back as it was found.
-    let id = w.move_id();
-    abort(&w.tgt.ctx, &id).unwrap();
-    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
-    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
-    assert_eq!(read("README.md").as_deref(), Some("hello\n"));
-    assert_eq!(git(&w.tgt_repo, &["status", "--porcelain"]), "");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_main_checkout_ahead_of_the_session_gets_a_worktree_named_after_the_branch() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    let rec = w.prepared().await;
+    assert_aside(
+        &w,
+        &rec,
+        git::MainAside::Ahead,
+        "main",
+        "main-moved-1",
+        &ahead,
+        "hello\n",
+    );
     assert_eq!(
-        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
-        ""
+        git(&w.tgt_repo, &["status", "--porcelain"]),
+        "",
+        "nothing merged into the main checkout"
+    );
+    // The session is told where it is and why.
+    let id = w.move_id();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    let calls = w.tgt.calls();
+    let resume = &calls[index_of(&calls, "--bg --resume")];
+    assert!(
+        resume.contains("main checkout of the repo, on your branch, is on a newer commit than yours, so it was left as it is"),
+        "{resume}"
+    );
+    assert!(
+        resume.contains("branch `main-moved-1` at your commit, tracking `origin/main`"),
+        "{resume}"
     );
     lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
-async fn a_main_checkout_ahead_whose_change_conflicts_gets_a_worktree() {
+async fn a_main_checkout_that_went_another_way_gets_a_worktree() {
     let w = World::new(false, false, Duration::from_secs(20)).await;
-    // The mini has the session's commit, then one more of its own.
-    let theirs = git(&w.folder, &["rev-parse", "HEAD"]);
-    git(
-        &w.tgt_repo,
-        &["fetch", "-q", &w.folder.display().to_string(), &theirs],
-    );
-    git(&w.tgt_repo, &["merge", "-q", "--ff-only", &theirs]);
-    // The mini changed the very line the session changed.
+    track_origin(&w);
+    // The mini's main has a commit of its own the session lacks (and lacks the session's).
     write(&w.tgt_repo.join("README.md"), "hello from the mini\n");
     git(&w.tgt_repo, &["commit", "-qam", "the mini's own readme"]);
-    let ahead = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    let apart = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
     let rec = w.prepared().await;
-    assert!(!rec.adopted);
-    assert!(rec.home.is_none());
-    let wt = rec.workdir.unwrap();
-    assert!(
-        wt.starts_with(w.tgt_repo.join(".claude/worktrees")),
-        "{}",
-        wt.display()
-    );
-    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
-    assert_eq!(
-        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
-        "hello from the mini\n"
+    assert_aside(
+        &w,
+        &rec,
+        git::MainAside::Apart,
+        "main",
+        "main-moved-1",
+        &apart,
+        "hello from the mini\n",
     );
     lock::clear_moving(&w.sid);
 }
@@ -2231,19 +2665,199 @@ async fn a_main_checkout_ahead_whose_change_conflicts_gets_a_worktree() {
 #[tokio::test]
 async fn a_dirty_main_checkout_on_the_target_is_left_alone() {
     let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
     write(&w.tgt_repo.join("README.md"), "someone's edit\n");
     let rec = w.prepared().await;
-    assert!(!rec.adopted);
-    assert!(rec.home.is_none());
-    let wt = rec.workdir.unwrap();
-    assert!(
-        wt.starts_with(w.tgt_repo.join(".claude/worktrees")),
-        "{}",
-        wt.display()
+    assert_aside(
+        &w,
+        &rec,
+        git::MainAside::Busy,
+        "main",
+        "main-moved-1",
+        &head,
+        "someone's edit\n",
     );
+    // An abort removes the worktree and its branch; the main checkout keeps its edit.
+    let id = w.move_id();
+    abort(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
+    assert!(!w.tgt_repo.join(".claude/worktrees/main").exists());
+    assert_eq!(git(&w.tgt_repo, &["branch", "--list", "main-moved-*"]), "");
     assert_eq!(
         std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
         "someone's edit\n"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_taken_main_folder_gives_folder_and_branch_the_same_moved_name() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    // `.claude/worktrees/main` is taken, and so is the folder `main-moved-1` (its branch is not).
+    let wts = w.tgt_repo.join(".claude/worktrees");
+    std::fs::create_dir_all(wts.join("main")).unwrap();
+    std::fs::create_dir_all(wts.join("main-moved-1")).unwrap();
+    let rec = w.prepared().await;
+    assert_aside(
+        &w,
+        &rec,
+        git::MainAside::Ahead,
+        "main-moved-2",
+        "main-moved-2",
+        &ahead,
+        "hello\n",
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_second_move_beside_the_main_checkout_that_fails_leaves_the_first_alone() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    let first = w.prepared().await;
+    assert_aside(
+        &w,
+        &first,
+        git::MainAside::Ahead,
+        "main",
+        "main-moved-1",
+        &ahead,
+        "hello\n",
+    );
+    let wt = first.workdir.clone().unwrap();
+    // The first one's session works there meanwhile.
+    write(&wt.join("mine.txt"), "the first session's\n");
+    let refs_before = git(&w.tgt_repo, &["for-each-ref"]);
+    // A second move of the same kind into the same repo, whose bundle turns out bad once its
+    // folder is picked.
+    let (id, id2) = (w.move_id(), "m2ndmoveaa".to_owned());
+    let ctx = &w.tgt.ctx;
+    std::fs::copy(
+        ctx.file(&id, "manifest.json"),
+        ctx.file(&id2, "manifest.json"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(ctx.file(&id2, "d")).unwrap();
+    std::fs::write(ctx.file(&id2, "d").join("code.bundle"), "not a bundle").unwrap();
+    let mut cmd = w.unpack_cmd(PackRef::default());
+    cmd.move_id = id2.clone();
+    target::unpack(ctx, cmd).unwrap();
+    let second = w.tgt.settle(&id2).await;
+    assert_eq!(second.step, MoveStep::Failed);
+    // It picked a folder of its own (not the first's), and its undo removed only that.
+    let wts = w.tgt_repo.join(".claude/worktrees");
+    let err = second.error.clone().unwrap_or_default();
+    assert!(err.contains("bundle"), "it failed at its bundle: {err}");
+    assert!(
+        !wts.join("main-moved-2").exists(),
+        "its own folder, removed"
+    );
+    assert_eq!(second.workdir, None, "the record no longer names it");
+    assert_eq!(
+        git(&w.tgt_repo, &["branch", "--list", "main-moved-2"]),
+        "",
+        "{:?}",
+        second.error
+    );
+    // The first one's worktree, work and branch are all there.
+    assert_eq!(
+        git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+        "main-moved-1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("mine.txt")).unwrap(),
+        "the first session's\n"
+    );
+    assert!(git(&w.tgt_repo, &["worktree", "list"]).contains("main-moved-1"));
+    assert_eq!(git(&w.tgt_repo, &["for-each-ref"]), refs_before);
+    assert_eq!(w.tgt.rec(&id).step, MoveStep::Prepared);
+    // Another move claims the freed folder and works there; then the server aborts the
+    // failed move: its second undo must not touch that folder.
+    let third = wts.join("main-moved-2").display().to_string();
+    git(
+        &w.tgt_repo,
+        &["worktree", "add", "-q", "-b", "third-move", &third],
+    );
+    write(&wts.join("main-moved-2/third.txt"), "the third session's\n");
+    abort(&w.tgt.ctx, &id2).unwrap();
+    assert_eq!(w.tgt.settle(&id2).await.step, MoveStep::Aborted);
+    assert_eq!(
+        std::fs::read_to_string(wts.join("main-moved-2/third.txt")).unwrap(),
+        "the third session's\n"
+    );
+    assert_eq!(
+        git(&w.tgt_repo, &["branch", "--list", "third-move"]),
+        "+ third-move"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn the_note_names_an_upstream_only_when_the_new_branch_has_one() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    // The session's `main` tracks a remote the mini doesn't have.
+    let origin = w.root.join("origin.git").display().to_string();
+    git(&w.repo, &["remote", "add", "up", &origin]);
+    git(&w.repo, &["fetch", "-q", "up"]);
+    git(
+        &w.repo,
+        &["branch", "-q", "--set-upstream-to=up/main", "main"],
+    );
+    mini_main_at_the_sessions_commit(&w, true);
+    let rec = w.prepared().await;
+    assert_eq!(rec.main_aside, Some(git::MainAside::Ahead));
+    let wt = rec.workdir.unwrap();
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees/main"));
+    let id = w.move_id();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    let calls = w.tgt.calls();
+    let resume = &calls[index_of(&calls, "--bg --resume")];
+    assert!(
+        resume.contains("You are on branch `main-moved-1` at your commit; all changes"),
+        "{resume}"
+    );
+    assert!(!resume.contains("tracking"), "{resume}");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn beside_a_main_checkout_with_the_same_upstream_folder_and_branch_agree() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    // The mini's main checkout is on `trunk`, tracking the session's upstream, and ahead; its
+    // `main` is behind the session's commit and checked out nowhere (reusable).
+    git(
+        &w.tgt_repo,
+        &["checkout", "-q", "-b", "trunk", "--track", "origin/main"],
+    );
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    let main_before = git(&w.tgt_repo, &["rev-parse", "main"]);
+    // Its folder `main` is taken: folder and branch both `main-moved-1`, never `main` reused.
+    std::fs::create_dir_all(w.tgt_repo.join(".claude/worktrees/main")).unwrap();
+    let rec = w.prepared().await;
+    assert_eq!(rec.main_aside, Some(git::MainAside::Ahead));
+    let wt = rec.workdir.clone().unwrap();
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees/main-moved-1"));
+    assert_eq!(rec.ref_name.as_deref(), Some("main-moved-1"));
+    assert_eq!(
+        git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+        "main-moved-1"
+    );
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "main"]), main_before);
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
+    assert_eq!(
+        git(&w.tgt_repo, &["symbolic-ref", "--short", "HEAD"]),
+        "trunk"
     );
     lock::clear_moving(&w.sid);
 }
@@ -2264,7 +2878,7 @@ async fn a_changed_home_gets_a_new_worktree() {
                 head: head.clone(),
                 kept: head,
                 index_tree: None,
-                ahead_ok: false,
+                leave: Vec::new(),
             },
             carried: vec![],
             picked_at: None,
@@ -2378,6 +2992,8 @@ async fn a_move_carries_what_the_session_uses_outside_its_checkout() {
             force: true,
             deps: true,
             rsync: false,
+            tree: false,
+            git: None,
         },
     )
     .unwrap();
@@ -2528,6 +3144,8 @@ async fn an_abort_undoes_restored_dependencies() {
             force: true,
             deps: true,
             rsync: false,
+            tree: false,
+            git: None,
         },
     )
     .unwrap();
@@ -2563,6 +3181,217 @@ async fn an_abort_undoes_restored_dependencies() {
         "the folders the move made go too"
     );
     lock::clear_moving(&w.sid);
+}
+
+/// A move that carried a home folder: the source's copy is untouched until the target runs
+/// the session; then, used by no other session here, it is renamed with a marker saying where
+/// it went, and the note says so. Used by another session, it only gets the marker. A move
+/// given up never touches it.
+#[tokio::test]
+async fn the_source_renames_or_marks_a_carried_home_folder_once_the_target_has_it() {
+    for (other_uses_it, abort) in [(false, false), (true, false), (false, true)] {
+        let mut w = World::new(false, false, Duration::from_secs(20)).await;
+        let st = w.root.join("home/.example-state");
+        write(&st.join("ledger.json"), "{\"last\":1}");
+        w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cat ~/.example-state/ledger.json"}}
+        ]}})]);
+        if other_uses_it {
+            // Another session in the same profile, stopped, that used the folder too.
+            let other = "e81e0000-1111-4222-8333-444455556666";
+            write(
+                &w.src
+                    .cfg
+                    .join("projects/-elsewhere")
+                    .join(format!("{other}.jsonl")),
+                &format!(
+                    "{}\n",
+                    json!({"type": "assistant", "cwd": "/tmp", "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": st.join("ledger.json")}}
+                    ]}})
+                ),
+            );
+            let mut rows: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(w.src.fake.join("agents-stopped.json")).unwrap(),
+            )
+            .unwrap();
+            rows.as_array_mut().unwrap().push(json!({"id": "e81e0000", "sessionId": other, "name": "other", "cwd": "/tmp", "kind": "background", "state": "done"}));
+            std::fs::write(w.src.fake.join("agents-stopped.json"), rows.to_string()).unwrap();
+        }
+        let home2 = w.root.join("home2");
+        let transcript = w.transcript();
+        w.tgt = machine_in(
+            &w.root,
+            "mini-1",
+            &w.link,
+            &transcript,
+            &w.tgt_repo,
+            BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
+            Duration::from_secs(20),
+            &home2,
+            None,
+        );
+        std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+        source::start(
+            &w.src.ctx,
+            "default",
+            StartCmd {
+                move_id: w.move_id(),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                force: true,
+                deps: true,
+                rsync: false,
+                tree: false,
+                git: None,
+            },
+        )
+        .unwrap();
+        let id = w.move_id();
+        let up = w.src.settle(&id).await;
+        assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+        let homes = w.src.ctx.file(&id, stale::HOMES);
+        assert!(homes.is_file());
+        // Not before the target has it.
+        assert!(st.join("ledger.json").is_file() && !st.join(stale::MARKER).exists());
+        if abort {
+            source::abort(&w.src.ctx, &id, None).unwrap();
+            let gone = w.src.settle(&id).await;
+            assert_eq!(gone.step, MoveStep::Aborted, "{:?}", gone.error);
+            assert!(st.join("ledger.json").is_file() && !st.join(stale::MARKER).exists());
+            assert!(!homes.exists());
+            lock::clear_moving(&w.sid);
+            continue;
+        }
+        target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
+        target::go(&w.tgt.ctx, &id).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+        assert!(home2.join(".example-state/ledger.json").is_file());
+
+        source::finish(&w.src.ctx, &id).unwrap();
+        let done = w.src.settle(&id).await;
+        assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+        let note = done.detail.clone().unwrap_or_default();
+        let home = w.root.join("home");
+        let moved: Vec<PathBuf> = std::fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(".example-state.moved-"))
+            .collect();
+        let marked_at = if other_uses_it {
+            assert!(moved.is_empty(), "{moved:?}");
+            assert!(
+                note.contains("~/.example-state/ stays here, marked as moved to mini-1 (a session or a process here uses it)"),
+                "{note}"
+            );
+            st.clone()
+        } else {
+            assert_eq!(moved.len(), 1, "{moved:?}");
+            assert!(!st.exists());
+            assert!(
+                note.contains("~/.example-state/ was renamed ~/.example-state.moved-")
+                    && note.contains("on mini-1"),
+                "{note}"
+            );
+            moved[0].clone()
+        };
+        assert!(marked_at.join("ledger.json").is_file());
+        let marker: stale::Marker =
+            serde_json::from_slice(&std::fs::read(marked_at.join(stale::MARKER)).unwrap()).unwrap();
+        assert_eq!(
+            (marker.to.as_str(), marker.move_id.as_str()),
+            ("mini-1", id.as_str())
+        );
+        assert_eq!(marker.renamed, !other_uses_it);
+        assert!(!homes.exists());
+        assert!(!note.contains(&w.root.display().to_string()), "{note}");
+        // Finishing again does nothing more and says the same.
+        source::finish(&w.src.ctx, &id).unwrap();
+        assert_eq!(w.src.settle(&id).await.detail.unwrap_or_default(), note);
+        lock::clear_moving(&w.sid);
+    }
+}
+
+/// The session coming back to the source before its home folders are settled leaves them as
+/// they are: by a newer move that resumed it here, or by running here again.
+#[tokio::test]
+async fn a_session_back_on_the_source_keeps_its_home_folders() {
+    for by_move in [true, false] {
+        let mut w = World::new(false, false, Duration::from_secs(20)).await;
+        let st = w.root.join("home/.example-state");
+        write(&st.join("ledger.json"), "{\"last\":1}");
+        w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cat ~/.example-state/ledger.json"}}
+        ]}})]);
+        let home2 = w.root.join("home2");
+        let transcript = w.transcript();
+        w.tgt = machine_in(
+            &w.root,
+            "mini-1",
+            &w.link,
+            &transcript,
+            &w.tgt_repo,
+            BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
+            Duration::from_secs(20),
+            &home2,
+            None,
+        );
+        std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+        source::start(
+            &w.src.ctx,
+            "default",
+            StartCmd {
+                move_id: w.move_id(),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                force: true,
+                deps: true,
+                rsync: false,
+                tree: false,
+                git: None,
+            },
+        )
+        .unwrap();
+        let id = w.move_id();
+        let up = w.src.settle(&id).await;
+        assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+        target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
+        target::go(&w.tgt.ctx, &id).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+
+        let mut rec = w.src.rec(&id);
+        let homes = w.src.ctx.file(&id, stale::HOMES);
+        assert!(homes.is_file());
+        let note = if by_move {
+            // A newer move brought it back here and resumed it.
+            let mut back = rec.clone();
+            back.id = "m00000000000000ff".into();
+            back.side = MoveSide::Target;
+            back.step = MoveStep::Running;
+            back.created_at = rec.created_at + Duration::from_secs(1);
+            w.src.ctx.moves.put(&back).unwrap();
+            let note = stale::after_move(&w.src.ctx, &mut rec).await;
+            assert_eq!(note, None);
+            assert!(!st.join(stale::MARKER).exists());
+            assert!(!homes.exists());
+            note
+        } else {
+            // It runs here again (its row is live): it counts as using its folders.
+            std::fs::remove_file(w.src.fake.join("stopped")).unwrap();
+            let note = stale::after_move(&w.src.ctx, &mut rec).await;
+            assert!(st.join(stale::MARKER).is_file());
+            note
+        };
+        assert!(st.join("ledger.json").is_file(), "{note:?}");
+        if !by_move {
+            let n = note.unwrap_or_default();
+            assert!(n.contains("stays here, marked as moved to mini-1"), "{n}");
+        }
+        lock::clear_moving(&w.sid);
+    }
 }
 
 /// An `ssh` for tests that runs the command here, as the target's SSH server would there (its
@@ -2650,6 +3479,8 @@ fn start_rsync(w: &World, src: &Arc<MoveCtx>, deps: bool) {
             force: true,
             deps,
             rsync: true,
+            tree: false,
+            git: None,
         },
     )
     .unwrap();
@@ -2892,4 +3723,966 @@ async fn files_sent_for_a_move_the_target_gives_up_go_and_no_more_come() {
     assert!(!inbox.exists());
     assert!(inbox::open(&w.tgt.ctx.state_dir, &id).is_err());
     lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old_worktree() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.whole_tree();
+    // Not git-ignored: goes whatever its name. Ignored build output (target/, a node_modules
+    // in the ignored notes) stays.
+    write(&w.folder.join("build/keep.txt"), "not ignored\n");
+    write(&w.folder.join("notes/node_modules/x.js"), "built\n");
+    // A note in build output stays on the source and is kept there.
+    write(
+        &w.folder.join("target/notes.md"),
+        "a note in build output\n",
+    );
+    let rec = w.prepared().await;
+    let id = w.move_id();
+    let wt = rec.workdir.clone().unwrap();
+    let read = |rel: &str| std::fs::read_to_string(wt.join(rel)).ok();
+    assert_eq!(read("notes/plan.md").as_deref(), Some("the plan\n"));
+    assert_eq!(
+        read("notes/written.md").as_deref(),
+        Some("the session wrote this\n")
+    );
+    assert_eq!(read("build/keep.txt").as_deref(), Some("not ignored\n"));
+    assert_eq!(read("README.md").as_deref(), Some("hello, moved\n"));
+    assert!(!wt.join("target").exists());
+    assert!(!wt.join("notes/node_modules").exists());
+    let m = target_manifest(&w.tgt, &id);
+    assert!(m.ignored.is_empty(), "{:?}", m.ignored);
+    let t = m.extra.tree.unwrap();
+    assert!(t
+        .files
+        .iter()
+        .any(|f| f.path == Path::new("notes/plan.md") && f.size == 9));
+    // git carries what it sees: only ignored files go as files.
+    assert!(!t
+        .files
+        .iter()
+        .any(|f| f.path == Path::new("build/keep.txt")));
+
+    // The old worktree goes with `git worktree remove`, the job with `claude rm`.
+    std::fs::write(
+        w.src.fake.join("rm-worktree"),
+        w.folder.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let done = w.src.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+    assert!(
+        done.detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("1 ignored file not carried was kept")),
+        "{:?}",
+        done.detail
+    );
+    assert!(!w.folder.exists());
+    assert!(!git(&w.repo, &["worktree", "list"]).contains(".claude/worktrees/feat"));
+    let left = w.src.ctx.file(&id, "left");
+    assert!(left.join("target/notes.md").is_file());
+    assert!(!left.join("target/big.bin").exists());
+    assert!(w.src.calls().iter().any(|c| *c == format!("rm {}", w.job)));
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_whole_tree_move_asks_the_session_to_clean_first() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    w.whole_tree();
+    w.will_answer("Handover: nothing running");
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    let job_state =
+        std::fs::read_to_string(w.src.cfg.join("jobs").join(&w.job).join("state.json")).unwrap();
+    assert!(job_state.contains("clean this project's build output"));
+    assert!(job_state.contains("Never run `git clean -x`"));
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn an_older_peer_gets_todays_ignored_files() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.prepared().await;
+    let m = target_manifest(&w.tgt, &w.move_id());
+    assert!(m.extra.tree.is_none());
+    assert!(m.ignored.contains(&PathBuf::from("notes/plan.md")));
+    // The old ask: no clean.
+    assert!(!source::wind_down_text(false).contains("clean"));
+    lock::clear_moving(&w.sid);
+}
+
+/// A whole-tree world whose checkout has a git-ignored `.env` and an untracked, not-ignored
+/// secret, both machines reading a Deploy that has `deploy`.
+async fn tree_world_with_env(deploy: &[(&str, &str)]) -> World {
+    use crate::secrets::{Entries, Keys, Secret};
+    let mut w = World::new(true, false, Duration::from_secs(20)).await;
+    w.whole_tree();
+    write(
+        &w.folder.join(".gitignore"),
+        ".claude/worktrees/\nnotes/\ntarget/\n.env\n",
+    );
+    write(
+        &w.folder.join(".env"),
+        "API_KEY=VALUE-A-FAKE\nOTHER_KEY=VALUE-B-FAKE\n",
+    );
+    write(
+        &w.folder.join("config/release.properties"),
+        "keyPassword=VALUE-K-FAKE-123456\n",
+    );
+    let keys: BTreeMap<String, Secret> = deploy
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), Secret::new(*v)))
+        .collect();
+    let read: DeployRead = Arc::new(move || {
+        Ok(Entries {
+            keys: Keys::from(keys.clone()),
+            files: BTreeMap::new(),
+        })
+    });
+    let transcript = w.transcript();
+    w.src = machine_in(
+        &w.root,
+        "laptop",
+        &w.link,
+        &transcript,
+        &w.repo,
+        BTreeMap::new(),
+        Duration::from_secs(20),
+        &w.root.join("home"),
+        Some(read.clone()),
+    );
+    w.tgt = machine_in(
+        &w.root,
+        "mini-1",
+        &w.link,
+        &transcript,
+        &w.tgt_repo,
+        BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
+        Duration::from_secs(20),
+        &w.root.join("home2"),
+        Some(read),
+    );
+    std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+    w
+}
+
+#[tokio::test]
+async fn a_checkout_env_file_never_travels_and_its_keys_come_from_deploy() {
+    let w =
+        tree_world_with_env(&[("API_KEY", "VALUE-A-FAKE"), ("OTHER_KEY", "VALUE-B-FAKE")]).await;
+    let up = w.uploaded().await;
+    let pack = up.pack.clone().unwrap();
+    let bytes = w.store.lock().unwrap().uploads[&pack.upload_id].bytes();
+    let pf = w.root.join("pack-check.zst");
+    std::fs::write(&pf, bytes).unwrap();
+    let into = w.root.join("pack-check");
+    let m = pack::read(&pf, &into).unwrap();
+    assert!(!into.join("ignored/.env").exists());
+    let manifest = std::fs::read_to_string(into.join("manifest.json")).unwrap();
+    assert!(!manifest.contains("VALUE-"), "no value in the manifest");
+    let t = m.extra.tree.unwrap();
+    assert_eq!(t.env_files.len(), 1);
+    assert_eq!(t.env_files[0].path, PathBuf::from(".env"));
+    assert!(up.skipped.iter().any(|s| s.path == ".env"));
+    assert!(up
+        .skipped
+        .iter()
+        .any(|s| s.path == "config/release.properties"));
+    // The untracked secret is not in the WIP commit either.
+    let wip = up.code.clone().unwrap().wip.unwrap();
+    let listed = git(&w.repo, &["ls-tree", "-r", "--name-only", &wip]);
+    assert!(listed.contains("new.txt"), "{listed}");
+    assert!(!listed.contains("release.properties"), "{listed}");
+
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
+    let rec = w.tgt.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    let wt = rec.workdir.unwrap();
+    let env = std::fs::read_to_string(wt.join(".env")).unwrap();
+    assert!(
+        env.contains("VALUE-A-FAKE") && env.contains("VALUE-B-FAKE"),
+        "{}",
+        env.len()
+    );
+    assert!(!wt.join("config/release.properties").exists());
+
+    // The source keeps both secrets, and its worktree (its secrets aside, as captured) goes.
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let done = w.src.settle(&id).await;
+    assert_eq!(
+        done.step,
+        MoveStep::Done,
+        "{:?} {:?}",
+        done.error,
+        done.detail
+    );
+    assert!(!w.folder.exists());
+    let left = w.src.ctx.file(&id, "left");
+    assert!(left.join(".env").is_file());
+    assert!(left.join("config/release.properties").is_file());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_checkout_env_key_missing_or_different_in_deploy_refuses_before_the_wind_down() {
+    for (deploy, said) in [
+        (
+            [("API_KEY", "VALUE-A-FAKE"), ("UNRELATED", "VALUE-U-FAKE")],
+            ".env: OTHER_KEY (missing)",
+        ),
+        (
+            [("API_KEY", "VALUE-A-FAKE"), ("OTHER_KEY", "VALUE-X-FAKE")],
+            ".env: OTHER_KEY (different)",
+        ),
+    ] {
+        let w = tree_world_with_env(&deploy).await;
+        std::fs::write(
+            w.src.fake.join("agents.json"),
+            std::fs::read_to_string(w.src.fake.join("agents-idle.json")).unwrap(),
+        )
+        .unwrap();
+        w.start(false);
+        let rec = w.src.settle(&w.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Failed);
+        let err = rec.error.unwrap();
+        assert!(err.contains(said), "{err}");
+        assert!(err.contains("Bitwarden's Deploy"), "{err}");
+        assert!(!err.contains("VALUE-") && !err.contains("API_KEY"), "{err}");
+        // Nothing was said to the session, nothing stopped.
+        let calls = w.src.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("respawn") || c.starts_with("stop")),
+            "{calls:?}"
+        );
+        lock::clear_moving(&w.sid);
+    }
+}
+
+#[tokio::test]
+async fn a_whole_tree_into_a_main_checkout_keeps_what_it_overwrites_for_an_abort() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    w.whole_tree();
+    // The mini's main checkout has its own ignored plan.
+    write(&w.tgt_repo.join("notes/plan.md"), "the mini's plan\n");
+    let rec = w.prepared().await;
+    assert!(rec.adopted, "{:?}", rec.detail);
+    let read = |rel: &str| std::fs::read_to_string(w.tgt_repo.join(rel)).ok();
+    assert_eq!(read("notes/plan.md").as_deref(), Some("the plan\n"));
+    assert_eq!(
+        read("notes/written.md").as_deref(),
+        Some("the session wrote this\n")
+    );
+    let id = w.move_id();
+    abort(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
+    assert_eq!(read("notes/plan.md").as_deref(), Some("the mini's plan\n"));
+    assert_eq!(read("notes/written.md"), None);
+    assert_eq!(read("README.md").as_deref(), Some("hello\n"));
+    assert_eq!(git(&w.tgt_repo, &["status", "--porcelain"]), "");
+    lock::clear_moving(&w.sid);
+}
+
+// The commits with git (`move_git_ssh`): fetched over ssh, pushed over ssh, through the git
+// remote, and the bundle when nothing else works.
+
+use crate::fleet::proto::GitWay;
+
+/// A [`ship::Ship`] reaching `other` through the `ssh` stand-in, whose `pooltime` there is the
+/// script `pooltime` (one that runs what the agent would: [`gitssh::tests::served_by`]).
+fn git_ship(w: &World, other: &str, pooltime: &str) -> ship::Ship {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = w.root.join(format!("git-bin-{other}"));
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, body) in [("ssh", gitssh::tests::FAKE_SSH), ("pooltime", pooltime)] {
+        std::fs::write(bin.join(name), body).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ship::Ship {
+        hosts: ship::Hosts::Fixed(
+            vec![crate::fleet::proto::SshHost {
+                name: other.into(),
+                host_key: crate::fleet::ssh::hostkey::public_from_bytes([7; 32]),
+                online: true,
+            }],
+            "me".into(),
+        ),
+        exe: bin.join("pooltime"),
+        pooltime_home: w.root.join("pooltime-home"),
+        ssh: bin.join("ssh"),
+        rsync: "rsync".into(),
+        env: vec![
+            (
+                "POOLTIME_BIN".into(),
+                bin.join("pooltime").display().to_string(),
+            ),
+            ("SSH_LOG".into(), bin.join("ssh.log").display().to_string()),
+        ],
+        pause: Duration::from_millis(10),
+    }
+}
+
+/// What `other`'s `ssh` stand-in was asked.
+fn git_ssh_log(w: &World, other: &str) -> String {
+    std::fs::read_to_string(w.root.join(format!("git-bin-{other}/ssh.log"))).unwrap_or_default()
+}
+
+/// The target's context with its repo and `ship` set.
+fn target_with(w: &World, ship: Option<ship::Ship>) -> Arc<MoveCtx> {
+    let c = &w.tgt.ctx;
+    let repos = BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]);
+    let mut n = MoveCtx::new(
+        c.moves.clone(),
+        c.link.clone(),
+        c.machine.clone(),
+        c.state_dir.clone(),
+        c.home.clone(),
+        c.clone_root.clone(),
+        Box::new(move || repos.clone()),
+        c.profiles.clone(),
+        c.nudge.clone(),
+    );
+    n.timing = c.timing;
+    n.lsof = c.lsof.clone();
+    n.ship = ship.map(Arc::new);
+    Arc::new(n)
+}
+
+/// Unpack the move uploaded as `up` on `tgt`, to its end.
+async fn unpack_on(w: &World, tgt: &Arc<MoveCtx>, up: &AgentMove) -> AgentMove {
+    target::unpack(tgt, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+    settle_ctx(tgt, &w.move_id()).await
+}
+
+/// The refs of the code bundle in the pack read into `into`.
+fn bundle_heads(w: &World, into: &Path) -> String {
+    git(
+        &w.repo,
+        &[
+            "bundle",
+            "list-heads",
+            into.join("code.bundle").to_str().unwrap(),
+        ],
+    )
+}
+
+/// What the server does when the target `tgt` waits for move `id`'s commits on the git remote
+/// (`git_ask`): asks the source, and passes its answer on. Its answer, once given.
+fn answer_asks(
+    w: &World,
+    tgt: &Arc<MoveCtx>,
+    id: &str,
+) -> tokio::task::JoinHandle<Option<crate::fleet::proto::GitPushed>> {
+    let (src, tgt, id) = (w.src.ctx.clone(), tgt.clone(), id.to_owned());
+    tokio::spawn(async move {
+        for _ in 0..600 {
+            if tgt.moves.get(&id).is_some_and(|r| r.git_ask) {
+                source::git_push(&src, &id).unwrap();
+                for _ in 0..600 {
+                    if let Some(a) = src.moves.get(&id).and_then(|r| r.git_pushed) {
+                        target::git_pushed(&tgt, &id, &a).unwrap();
+                        return Some(a);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                return None;
+            }
+            if tgt
+                .moves
+                .get(&id)
+                .is_some_and(|r| r.finished() || r.step == MoveStep::Prepared)
+            {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    })
+}
+
+fn origin(w: &World) -> PathBuf {
+    w.root.join("origin.git")
+}
+
+fn temp_branches(w: &World) -> String {
+    git(
+        &origin(w),
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/pooltime/",
+        ],
+    )
+}
+
+/// The moved worktree holds the session's commit and its work in progress.
+fn moved_whole(rec: &AgentMove) {
+    let wt = rec.workdir.clone().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(wt.join("src/lib.rs")).unwrap(),
+        "fn a() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert!(wt.join("new.txt").is_file());
+}
+
+#[tokio::test]
+async fn git_the_target_fetches_the_commits_from_the_source_over_ssh() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    let code = up.code.clone().unwrap();
+    let pinned = format!("refs/pooltime/moving/{}/{id}", w.sid);
+    assert_eq!(code.wip_ref.as_deref(), Some(pinned.as_str()));
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("mini-1 fetches the commits from here over ssh; they are in the pack too"),
+        "{said}"
+    );
+    // Nothing on the remote; the session's commit is on no remote, so the pack carries the
+    // commits' bundle too, the safety net.
+    assert_eq!(temp_branches(&w), "");
+    assert!(up.git_bundle);
+    let (m, into) = uploaded_pack(&w, &up, "git-fetch-pack");
+    assert_eq!(m.extra.git, Some(GitWay::Fetch));
+    let heads = bundle_heads(&w, &into);
+    assert!(heads.contains(&pinned), "{heads}");
+    assert!(heads.contains(&code.head), "{heads}");
+
+    let serve = gitssh::upload_pack(&w.src.ctx.state_dir, &id).unwrap();
+    let pooltime = gitssh::tests::served_by(&serve, gitssh::UPLOAD_PACK);
+    let tgt = target_with(&w, Some(git_ship(&w, "laptop", &pooltime)));
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    let log = git_ssh_log(&w, "laptop");
+    assert!(log.contains("laptop.pooltime"), "{log}");
+    assert!(log.contains("agent move-git upload-pack"), "{log}");
+    assert_eq!(
+        git(&w.tgt_repo, &["rev-parse", &gitssh::incoming_head(&id)]),
+        code.wip.clone().unwrap()
+    );
+    assert!(!tgt.file(&id, "gitssh").exists());
+
+    // The source's cleanup drops the pinned ref.
+    source::finish(&w.src.ctx, &id).unwrap();
+    let done = w.src.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+    assert_eq!(git(&w.repo, &["for-each-ref", "refs/pooltime/moving/"]), "");
+}
+
+#[tokio::test]
+async fn git_the_source_pushes_into_the_target_when_it_cannot_fetch() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Push);
+    let id = w.move_id();
+    let repos = BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]);
+    let serve = gitssh::receive_pack(&w.tgt.ctx.state_dir, &repos, "app", &id).unwrap();
+    let pooltime = gitssh::tests::served_by(&serve, gitssh::RECEIVE_PACK);
+    let src = shipping(&w.src, Some(git_ship(&w, "mini-1", &pooltime)));
+    source::start(
+        &src,
+        "default",
+        StartCmd {
+            move_id: id.clone(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            force: true,
+            deps: false,
+            rsync: false,
+            tree: false,
+            git: w.git_plan(),
+        },
+    )
+    .unwrap();
+    let up = settle_ctx(&src, &id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(said.contains("commits pushed to mini-1 over ssh"), "{said}");
+    let log = git_ssh_log(&w, "mini-1");
+    assert!(
+        log.contains("agent move-git receive-pack --repo app"),
+        "{log}"
+    );
+    let code = up.code.clone().unwrap();
+    assert_eq!(
+        git(&w.tgt_repo, &["rev-parse", &gitssh::incoming_head(&id)]),
+        code.wip.clone().unwrap()
+    );
+    assert_eq!(temp_branches(&w), "");
+    assert!(!src.file(&id, "gitssh").exists());
+    // The target needs no ssh: the commits are there.
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    // The push's note and hook went with the unpack.
+    assert!(!tgt.file(&id, gitssh::MARK).exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_no_ssh_the_bundle_carries_the_commits_and_nothing_is_published() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // No ssh either way: the pack's bundle carries the commits, the remote gets nothing.
+    w.git_first(GitWay::Push);
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(said.contains("the commits go in the pack"), "{said}");
+    assert!(said.contains("ssh is not set up here"), "{said}");
+    assert!(up.git_bundle);
+    assert_eq!(temp_branches(&w), "");
+    let tgt = target_with(&w, None);
+    let asks = answer_asks(&w, &tgt, &id);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    assert_eq!(
+        asks.await.unwrap(),
+        None,
+        "the source was asked for the remote"
+    );
+    assert_eq!(
+        git(
+            &origin(&w),
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+        ),
+        "refs/heads/main"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+/// Two unpushed commits, the source's view of the remote's `main` (a stale one) at the first:
+/// its bundle is cut there, at a commit neither the target nor the remote has.
+fn stale_base(w: &World) {
+    for name in ["first.txt", "second.txt"] {
+        write(&w.folder.join(name), name);
+        git(&w.folder, &["add", name]);
+        git(&w.folder, &["commit", "-qm", name]);
+        if name == "first.txt" {
+            let first = git(&w.folder, &["rev-parse", "HEAD"]);
+            git(&w.repo, &["update-ref", "refs/remotes/origin/main", &first]);
+            git(
+                &w.repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ],
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn git_no_push_when_the_commit_is_on_the_remote_already() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    git(&w.folder, &["push", "-q", "origin", "worktree-feat"]);
+    git(&w.folder, &["fetch", "-q", "origin"]);
+    w.git_first(GitWay::Remote);
+    let up = w.uploaded().await;
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("the commits are on the git remote already"),
+        "{said}"
+    );
+    assert_eq!(temp_branches(&w), "");
+    // `git ls-remote` showed it there: the pack carries only the work in progress.
+    assert!(!up.git_bundle);
+    let (_, into) = uploaded_pack(&w, &up, "git-remote-pack");
+    let heads = bundle_heads(&w, &into);
+    assert_eq!(heads.lines().count(), 1, "{heads}");
+    assert!(heads.contains("refs/pooltime/moving/"), "{heads}");
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_ssh_failing_and_no_remote_the_target_takes_the_bundle() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let gone = w.root.join("gone.git");
+    git(
+        &w.repo,
+        &["remote", "set-url", "origin", gone.to_str().unwrap()],
+    );
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    assert!(up.git_bundle);
+    let (m, _) = uploaded_pack(&w, &up, "git-bundle-pack");
+    assert_eq!(m.extra.git, Some(GitWay::Fetch));
+    // The target can't reach the source, and no remote of its own is the source's: the pack's
+    // bundle, with no ask.
+    let tgt = target_with(&w, None);
+    let asks = answer_asks(&w, &tgt, &w.move_id());
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    assert_eq!(asks.await.unwrap(), None);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_the_check_found_no_way_the_commits_go_in_the_pack() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Pack);
+    let up = w.uploaded().await;
+    assert!(up.git_bundle);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(said.contains("the commits go in the pack"), "{said}");
+    assert_eq!(temp_branches(&w), "");
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_ssh_failing_and_the_bundle_not_applying_the_source_pushes_the_temporary_branch() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    stale_base(&w);
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    assert!(up.git_bundle);
+    assert_eq!(temp_branches(&w), "");
+    // The check said ssh works, but it fails now, and the pack's bundle doesn't apply on the
+    // target: it asks for the remote (through the server), the source pushes the temporary
+    // branch, the target fetches it.
+    let tgt = target_with(&w, None);
+    let asks = answer_asks(&w, &tgt, &id);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert!(!rec.git_ask);
+    let wt = rec.workdir.clone().unwrap();
+    assert!(wt.join("second.txt").is_file() && wt.join("README.md").is_file());
+    let answer = asks.await.unwrap().expect("asked and answered");
+    assert_eq!(answer.how, crate::fleet::proto::GitRemote::Pushed);
+    // Fetched from the temporary branch (its ref kept for the move), and deleted there.
+    assert_ne!(
+        git(
+            &w.tgt_repo,
+            &[
+                "for-each-ref",
+                &format!("refs/pooltime/incoming/{id}/remote")
+            ]
+        ),
+        ""
+    );
+    assert_eq!(temp_branches(&w), "");
+    assert!(!tgt.file(&id, "gitanswer").exists());
+    // Asked again (a resend): answered from the record, no second push.
+    source::git_push(&w.src.ctx, &id).unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let done = w.src.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+    assert!(!w
+        .src
+        .ctx
+        .state_dir
+        .join("moves/temp-branches.ledger")
+        .exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_a_bundle_too_big_for_the_pack_goes_with_git_alone() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // An unpushed commit with a file that doesn't compress, bigger than the pack may be here.
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let noise: Vec<u8> = (0..1_000_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    std::fs::write(w.folder.join("noise.bin"), &noise).unwrap();
+    git(&w.folder, &["add", "noise.bin"]);
+    git(&w.folder, &["commit", "-qm", "noise"]);
+    w.git_first(GitWay::Fetch);
+    let mut ctx = clone_ctx(&w.src.ctx);
+    ctx.timing.pack_max = 600_000;
+    let src = Arc::new(ctx);
+    let id = w.move_id();
+    source::start(
+        &src,
+        "default",
+        StartCmd {
+            move_id: id.clone(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            force: true,
+            deps: false,
+            rsync: false,
+            tree: false,
+            git: w.git_plan(),
+        },
+    )
+    .unwrap();
+    let up = settle_ctx(&src, &id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    // Only the work in progress went in the pack.
+    assert!(!up.git_bundle);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("mini-1 fetches the commits from here over ssh")
+            && !said.contains("pack too"),
+        "{said}"
+    );
+    let (_, into) = uploaded_pack(&w, &up, "git-too-big-pack");
+    let heads = bundle_heads(&w, &into);
+    assert_eq!(heads.lines().count(), 1, "{heads}");
+    // The target can't reach the source and has no bundle: the remote, asked for.
+    let tgt = target_with(&w, None);
+    let asks = answer_asks(&w, &tgt, &id);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    assert!(rec.workdir.clone().unwrap().join("noise.bin").is_file());
+    let answer = asks.await.unwrap().expect("asked and answered");
+    assert_eq!(answer.how, crate::fleet::proto::GitRemote::Pushed);
+    assert_eq!(temp_branches(&w), "");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_an_abort_during_a_slow_push_deletes_the_branch_once_it_lands() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    assert_eq!(up.step, MoveStep::Uploaded);
+    let id = w.move_id();
+    // The remote holds a push (not a delete) until the gate opens, and notes one that landed.
+    let (gate, landed) = (w.root.join("gate"), w.root.join("landed"));
+    let hooks = origin(&w).join("hooks");
+    for (name, body) in [
+        (
+            "pre-receive",
+            format!(
+                "#!/bin/sh\nwhile read old new ref; do\n  case \"$new\" in\n    0000000000000000000000000000000000000000) ;;\n    *) while [ ! -f '{}' ]; do sleep 0.05; done ;;\n  esac\ndone\n",
+                gate.display()
+            ),
+        ),
+        (
+            "post-receive",
+            format!(
+                "#!/bin/sh\nwhile read old new ref; do\n  case \"$new\" in\n    0000000000000000000000000000000000000000) ;;\n    *) touch '{}' ;;\n  esac\ndone\n",
+                landed.display()
+            ),
+        ),
+    ] {
+        std::fs::write(hooks.join(name), body).unwrap();
+        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    // The target asked; the source's push hangs on the remote.
+    source::git_push(&w.src.ctx, &id).unwrap();
+    let ledger = w.src.ctx.state_dir.join("moves/temp-branches.ledger");
+    let began = std::time::Instant::now();
+    while !ledger.exists() {
+        assert!(began.elapsed() < Duration::from_secs(10), "no ledger entry");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Given up meanwhile: its sweep finds nothing yet, and keeps the entry of the push.
+    abort(&w.src.ctx, &id).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Aborted);
+    assert!(ledger.exists(), "the entry of a push under way was dropped");
+    assert_eq!(temp_branches(&w), "");
+    assert!(!landed.exists());
+    // The push lands late: it sweeps its own branch, and the entry goes only once it is gone.
+    std::fs::write(&gate, "").unwrap();
+    let began = std::time::Instant::now();
+    while ledger.exists() {
+        assert!(began.elapsed() < Duration::from_secs(15), "never swept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(landed.exists(), "the push never landed");
+    assert_eq!(temp_branches(&w), "");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_a_failed_fetch_fails_the_unpack_and_leaves_nothing() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // On the remote when packed (no bundle of the commits), gone from it since.
+    git(&w.folder, &["push", "-q", "origin", "worktree-feat"]);
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    assert!(!up.git_bundle);
+    git(
+        &origin(&w),
+        &["update-ref", "-d", "refs/heads/worktree-feat"],
+    );
+    let id = w.move_id();
+    // The target can't reach the source, the remote hasn't it, and the source can't push.
+    let tgt = target_with(&w, None);
+    let failed = crate::fleet::proto::GitPushed {
+        how: crate::fleet::proto::GitRemote::Failed,
+        note: Some("the git remote takes no push".into()),
+    };
+    let (t2, id2) = (tgt.clone(), id.clone());
+    let answer = tokio::spawn(async move {
+        while !t2
+            .moves
+            .get(&id2)
+            .is_some_and(|r| r.git_ask || r.finished())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = target::git_pushed(&t2, &id2, &failed);
+    });
+    let rec = unpack_on(&w, &tgt, &up).await;
+    answer.await.unwrap();
+    assert_eq!(rec.step, MoveStep::Failed);
+    let err = rec.error.clone().unwrap();
+    assert!(err.contains("the session's commits did not come"), "{err}");
+    assert!(err.contains("the git remote takes no push"), "{err}");
+    assert_eq!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    assert_eq!(rec.incoming_repo, None);
+    assert!(!rec.git_ask);
+    assert!(!tgt.file(&id, "gitanswer").exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_an_abort_removes_the_temporary_branch_the_pinned_ref_and_the_incoming_refs() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Remote);
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    // The target gave up after it took the commits: its refs go.
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert_ne!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    abort(&tgt, &id).unwrap();
+    assert_eq!(settle_ctx(&tgt, &id).await.step, MoveStep::Aborted);
+    assert_eq!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    // The source's abort: the pinned ref goes, and the temporary branch it pushed (when the
+    // target asked, say).
+    let head = up.code.clone().unwrap().head;
+    gitssh::push_temp(&w.src.ctx.state_dir, &w.folder, "origin", &head, &id).unwrap();
+    assert_ne!(temp_branches(&w), "");
+    abort(&w.src.ctx, &id).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Aborted);
+    assert_eq!(temp_branches(&w), "");
+    assert_eq!(git(&w.repo, &["for-each-ref", "refs/pooltime/moving/"]), "");
+    assert!(!w
+        .src
+        .ctx
+        .state_dir
+        .join("moves/temp-branches.ledger")
+        .exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_the_check_says_which_way_the_commits_go() {
+    use crate::fleet::proto::{CheckKind, GitRoutes};
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let id = w.move_id();
+    let routes = GitRoutes {
+        fetch: true,
+        push: true,
+    };
+    // The source has no ssh: it can't push to the target, but the remote takes a push.
+    let survey = check::survey_once(
+        &w.src.ctx,
+        "default",
+        &id,
+        check::SurveyCmd {
+            move_id: id.clone(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            git: Some(routes),
+            ..Default::default()
+        },
+    )
+    .await;
+    let g = survey.git.clone().expect("the git ways surveyed");
+    assert_eq!(g.push_ssh, Some(false));
+    assert!(!g.on_remote);
+    assert_eq!(g.remote_push, Some(true), "{:?}", g.why);
+    // The dry run pushed nothing.
+    assert_eq!(temp_branches(&w), "");
+
+    let finding = |tgt: Arc<MoveCtx>, survey: crate::fleet::proto::MoveSurvey| {
+        let id = id.clone();
+        async move {
+            let found = check::check_once(
+                &tgt,
+                &id,
+                check::CheckCmd {
+                    move_id: id.clone(),
+                    session_id: "s".into(),
+                    from: "laptop".into(),
+                    repo: Some("app".into()),
+                    survey: Some(survey),
+                    git: Some(routes),
+                    ..Default::default()
+                },
+            )
+            .await;
+            found
+                .into_iter()
+                .find(|f| f.kind == CheckKind::GitPath)
+                .expect("a git finding")
+        }
+    };
+    // The target reaches the source: it fetches.
+    let answers = "#!/bin/sh\n[ \"$1 $2 $3\" = \"agent move-git probe\" ] || exit 2\necho 'pooltime move-git: ok (git)'\n";
+    let tgt = target_with(&w, Some(git_ship(&w, "laptop", answers)));
+    let f = finding(tgt, survey.clone()).await;
+    assert_eq!((f.way, f.blocking), (Some(GitWay::Fetch), false), "{f:?}");
+    assert!(git_ssh_log(&w, "laptop").contains("agent move-git probe"));
+    // It can't (an older pooltime there): through the remote, saying why.
+    let old = "#!/bin/sh\necho \"error: unrecognized subcommand 'move-git'\" >&2\nexit 2\n";
+    let tgt = target_with(&w, Some(git_ship(&w, "laptop", old)));
+    let f = finding(tgt, survey.clone()).await;
+    assert_eq!((f.way, f.blocking), (Some(GitWay::Remote), false), "{f:?}");
+    assert!(
+        f.text.contains("can't serve a move's commits"),
+        "{}",
+        f.text
+    );
+    // And no remote takes a push either: not refused, the commits go in the pack.
+    let mut none = survey.clone();
+    let g = none.git.as_mut().unwrap();
+    g.remote_push = Some(false);
+    let tgt = target_with(&w, None);
+    let f = finding(tgt, none).await;
+    assert_eq!((f.way, f.blocking), (Some(GitWay::Pack), false), "{f:?}");
+    assert!(
+        f.text.contains("the session's commits will go in the pack"),
+        "{}",
+        f.text
+    );
 }

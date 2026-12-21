@@ -1016,8 +1016,15 @@ pub fn spawn(state: &Arc<FleetState>) {
                     (read_ms, clear_ms),
                     now,
                 );
+                // Every needs-input push that goes now (not held back for a claim, or crowded
+                // out of the stash): a held item for the same stall, after a raise, must not push
+                // again.
                 if let Some(a) = state.assistant.as_ref() {
-                    for id in &crowded {
+                    let now_going = transitions
+                        .iter()
+                        .filter(|t| t.event == PushEvent::NeedsInput)
+                        .map(|t| &t.session_id);
+                    for id in crowded.iter().chain(now_going) {
                         a.note_pushed(id);
                     }
                 }
@@ -1283,6 +1290,22 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
     } else {
         "A session".to_owned()
     };
+    if rec.kept && rec.state == MoveStep::Done {
+        return Notice {
+            title: "Old copy kept".into(),
+            body: format!(
+                "{name} moved to {}, but its old copy stays on {}: remove it there by hand",
+                rec.to, rec.from
+            ),
+            event: "move_kept".into(),
+            category: Category::System,
+            session: Some(rec.session_id.clone()),
+            silent: false,
+            name: None,
+            profile: None,
+            clear: false,
+        };
+    }
     if ok {
         return Notice {
             title: format!("Moved to {}", rec.to),
@@ -1333,8 +1356,9 @@ pub fn move_notice(rec: &super::moves::MoveRecord, include_names: bool) -> Notic
     }
 }
 
-/// A move ended: "Moved to <machine>" once the target runs the session, "Move stuck" while its
-/// start on the target keeps failing after the commit, else "Move failed".
+/// A move ended: "Moved to <machine>" once the target runs the session, "Old copy kept" when the
+/// source's cleanup gave up, "Move stuck" while its start on the target keeps failing after the
+/// commit, else "Move failed".
 /// Through the same sender as every push (its backoff, not its per-event limits: moves are
 /// rare and asked for). The body is the session's name (when `include_names`), never its text.
 pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {

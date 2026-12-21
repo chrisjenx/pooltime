@@ -11,10 +11,12 @@ pub mod doctor;
 pub mod files;
 pub mod images;
 pub mod inbox;
+pub mod inference;
 pub mod instance;
 pub mod judge;
 pub mod ledger;
 pub mod mcp;
+pub mod mcp_login;
 pub mod mcp_status;
 pub mod moves;
 pub mod peer_settings;
@@ -23,6 +25,7 @@ pub mod profiles;
 pub mod report;
 pub mod resources;
 pub mod runner;
+pub mod secrets_login;
 pub mod share;
 pub mod status_cache;
 pub mod sync;
@@ -52,6 +55,49 @@ const CERT_FILE: &str = "agent-server.pem";
 /// the settings of an earlier one, if any). When the server hands out this machine's pool key,
 /// returns it (URL and key) to give to [`point_at_pool`] once the profiles are settled, so it
 /// lands in the default profile actually served.
+/// Refuses a join `code` for another fleet server than the one agent.toml in `fleet_dir`
+/// already names, unless `force`: rejoining elsewhere sends this machine's logins (the
+/// Bitwarden one, its sign-ins) to that server, so it is never done by the way. An agent.toml
+/// that is there but can't be read is refused the same way. A code that doesn't decode is left
+/// for the join itself to refuse.
+pub fn check_join_server(fleet_dir: &Path, code: &str, force: bool) -> anyhow::Result<()> {
+    let Ok(jc) = crate::fleet::server::auth::JoinCode::decode(code) else {
+        return Ok(());
+    };
+    if force {
+        return Ok(());
+    }
+    // Fails closed: an agent.toml that is there but can't be read (or is refused, a link) may
+    // name another server just the same.
+    let old = match AgentConfig::load(fleet_dir) {
+        Ok(old) => old,
+        // Only a file that isn't there lets the join through; anything else (no permission to
+        // look, say) is refused like a file that can't be read.
+        Err(_)
+            if AgentConfig::path(fleet_dir)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(())
+        }
+        Err(e) => bail!(
+            "{:#}\nthis machine may already be in another fleet: to join this one anyway, run \
+             pooltime agent join --force",
+            e
+        ),
+    };
+    let norm = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+    if norm(&old.server) == norm(&jc.url) {
+        return Ok(());
+    }
+    bail!(
+        "this machine is already in the fleet of {}, and this code is for {}: to move it to the \
+         other fleet (which then gets its logins), run pooltime agent join --force",
+        old.server,
+        jc.url
+    )
+}
+
 pub async fn join(
     fleet_dir: &Path,
     code: &str,
@@ -180,6 +226,58 @@ pub fn setup_claude_env(
 #[cfg(test)]
 mod join_tests {
     use super::*;
+
+    #[test]
+    fn a_join_code_for_another_server_needs_force() {
+        use crate::fleet::server::auth::JoinCode;
+        let d = tempfile::tempdir().unwrap();
+        let code = |url: &str| {
+            JoinCode {
+                url: url.into(),
+                fingerprint: "ab".repeat(32),
+                code: "FAKE-CODE".into(),
+                trust: None,
+            }
+            .encode()
+        };
+        // Not joined yet: any server.
+        check_join_server(d.path(), &code("https://a.example.com"), false).unwrap();
+        AgentConfig::new(
+            "https://a.example.com/".into(),
+            "t".into(),
+            "m".into(),
+            "/c".into(),
+        )
+        .save(d.path())
+        .unwrap();
+        check_join_server(d.path(), &code("https://A.example.com"), false).unwrap();
+        let e = check_join_server(d.path(), &code("https://b.example.com"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--force") && e.contains("b.example.com"), "{e}");
+        assert!(!e.contains("FAKE"), "{e}");
+        check_join_server(d.path(), &code("https://b.example.com"), true).unwrap();
+        // An agent.toml that can't be read, or is refused (a link): refused unless --force.
+        let toml = AgentConfig::path(d.path());
+        std::fs::write(&toml, "not = [toml").unwrap();
+        let e = check_join_server(d.path(), &code("https://a.example.com"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--force"), "{e}");
+        check_join_server(d.path(), &code("https://a.example.com"), true).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        AgentConfig::new(
+            "https://a.example.com".into(),
+            "t".into(),
+            "m".into(),
+            "/c".into(),
+        )
+        .save(elsewhere.path())
+        .unwrap();
+        std::fs::remove_file(&toml).unwrap();
+        std::os::unix::fs::symlink(AgentConfig::path(elsewhere.path()), &toml).unwrap();
+        assert!(check_join_server(d.path(), &code("https://a.example.com"), false).is_err());
+    }
 
     #[test]
     fn save_cert_writes_a_pin_and_removes_a_stale_one_under_system_trust() {

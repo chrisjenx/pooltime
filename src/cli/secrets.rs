@@ -1,6 +1,7 @@
 //! `pooltime secrets`: set this machine up with the fleet account's Bitwarden login, list what it
 //! can read (names only), and run a command with a collection's keys (see `docs/secrets.md`).
 
+use std::ffi::OsStr;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -27,12 +28,23 @@ const ASKED: [&str; 3] = ["client_id", "client_secret", "master password"];
 #[derive(Debug, Subcommand)]
 pub enum SecretsCmd {
     /// Save the fleet account's Bitwarden login (its API key and master password) in
-    /// ~/.pooltime/secrets/creds, then show the collections it can read.
+    /// ~/.pooltime/secrets/creds, then show the collections it can read. Optional on a fleet
+    /// machine: its agent saves the fleet server's login there on its own.
     Setup {
         /// Read client_id, client_secret and the master password from stdin, one per line.
         #[arg(long)]
         stdin: bool,
+        /// Then send it to the fleet server too, as `pooltime secrets share` does (asks first,
+        /// on a terminal).
+        #[arg(long)]
+        share: bool,
     },
+    /// Send this machine's Bitwarden login to the fleet server, over its agent's own
+    /// connection, so the server hands it to every machine that takes it. Checks the login
+    /// works, then asks on the terminal (no flag skips that); refused with POOLTIME_HOME set.
+    /// The server must allow this machine first: pooltime server secret allow-adopt <this
+    /// machine>.
+    Share,
     /// The collections the fleet account can read, or the key names in one. Never values.
     List {
         /// A collection, e.g. Deploy.
@@ -40,10 +52,12 @@ pub enum SecretsCmd {
     },
     /// Run a command with a collection's keys in its environment, its output masked.
     Run(RunArgs),
-    /// Add keys from env files, and small files (a key file, up to 4 KiB), to a collection with
-    /// your own Bitwarden, unlocked first (BW_SESSION in the environment, never stored). What
-    /// a move that found secrets missing from Deploy asks you to run. Values reach bw only on
-    /// its stdin; an item already there is left as it is.
+    /// Add keys (typed in, or from env files) and small files (a key file, up to 2 KiB) to a
+    /// collection with your own Bitwarden: BW_SESSION when set, else, only at a terminal, it
+    /// unlocks Bitwarden itself (Touch ID or your master password) and locks it again when done;
+    /// with no terminal (a script, a Claude session), set BW_SESSION first. The session is
+    /// never stored. What a move that found secrets missing from Deploy asks you to run. Values
+    /// reach bw only on its stdin; an item already there is left as it is.
     Add(AddArgs),
     /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
     /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
@@ -72,11 +86,16 @@ pub struct RunArgs {
     pub cmd: Vec<String>,
 }
 
-/// `pooltime secrets add <collection> [--env FILE:NAME,…]… [--file PATH]…`.
+/// `pooltime secrets add <collection> [NAME…] [--env FILE:NAME,…]… [--file PATH]…`.
 #[derive(Debug, Args)]
 pub struct AddArgs {
     /// The collection, e.g. Deploy.
     pub collection: String,
+    /// Keys to type in, e.g. LINODE_TOKEN: each value is asked for at a hidden prompt, or, when
+    /// stdin is not a terminal, read from it, one line per name in order (pbpaste | pooltime
+    /// secrets add Deploy LINODE_TOKEN).
+    #[arg(value_name = "NAME")]
+    pub names: Vec<String>,
     /// An env file and the keys of it to add (repeatable), e.g. '~/.infra.env:API_TOKEN,DB_URL'.
     #[arg(long = "env", value_name = "FILE:NAME,...")]
     pub env: Vec<String>,
@@ -86,16 +105,17 @@ pub struct AddArgs {
     pub files: Vec<String>,
 }
 
-/// `add`: with the owner's unlocked `bw`.
+/// `add`: asks for the typed keys' values (on the terminal, not echoed, or one line each on
+/// stdin when it is not a terminal), then adds with the owner's `bw`, unlocking it here when
+/// `BW_SESSION` isn't set.
 fn add_with(a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
     use crate::secrets::add;
-    let session = std::env::var("BW_SESSION")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(Secret::new)
-        .ok_or_else(|| anyhow!(add::UNLOCK_FIRST))?;
+    use std::io::IsTerminal;
     let bw_bin = bw::find_bw().ok_or_else(|| anyhow!(bw::INSTALL_HINT))?;
-    let mut spec = add::Spec::default();
+    let mut spec = add::Spec {
+        typed: a.names.clone(),
+        ..add::Spec::default()
+    };
     for e in &a.env {
         let (file, names) = add::parse_env_arg(e)?;
         let path = add::expand(&file, home);
@@ -104,17 +124,37 @@ fn add_with(a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
     for f in &a.files {
         spec.files.push((f.clone(), add::expand(f, home)));
     }
-    let owner = add::OwnerBw {
-        bw: bw_bin,
-        session,
-        private_state: private_state.to_path_buf(),
+    let term = add::Terminal {
+        stdin: std::io::stdin().is_terminal(),
+        stderr: std::io::stderr().is_terminal(),
     };
-    add::add(
-        &owner,
-        &a.collection,
+    let session = std::env::var("BW_SESSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(Secret::new);
+    let mut ask = |n: &str| rpassword::prompt_password(format!("{n}: "));
+    let mut lines;
+    let values = if term.stdin {
+        add::Values::Prompt(&mut ask)
+    } else {
+        lines = std::io::stdin().lock();
+        add::Values::Lines(&mut lines)
+    };
+    // bw asks for the master password on the terminal, even when the values came on stdin.
+    let (access, entries) = add::prepare(
         &spec,
         home,
+        session,
+        term,
+        || std::fs::File::open("/dev/tty"),
+        values,
+    )?;
+    add::with_owner(
+        bw_bin,
+        private_state.to_path_buf(),
+        access,
         &mut std::io::stdout().lock(),
+        |owner, out| add::put(owner, &a.collection, &entries, out),
     )?;
     Ok(0)
 }
@@ -149,7 +189,11 @@ fn failed(e: &anyhow::Error, err: &mut dyn Write) -> i32 {
 }
 
 fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
-    let home = crate::config::home_dir().context("HOME is not set")?;
+    if let SecretsCmd::Guard { profiles, check } = cmd {
+        // Settings files only, on any machine: the fleet's tokens are on Linux ones too.
+        return guard_cmd(paths, &profiles, check);
+    }
+    let home = crate::secrets::home::user_home()?;
     if let SecretsCmd::Add(a) = &cmd {
         // The owner's own bw, wherever it runs.
         return add_with(a, &home, &bw::state_dir(&home));
@@ -159,11 +203,18 @@ fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
     }
     let store = FileStore::new(creds_path(&home));
     let dir = bw::state_dir(&home);
+    // The login is read again under bw's lock: the fleet agent may replace it meanwhile.
     let make = |c: Creds| -> Result<Box<dyn SecretSource>> {
+        Ok(Box::new(
+            BwSource::new(dir.clone(), c)?.reload_from(store.path().to_path_buf()),
+        ))
+    };
+    // share's: the login it was given, which is the one it sends.
+    let given = |c: Creds| -> Result<Box<dyn SecretSource>> {
         Ok(Box::new(BwSource::new(dir.clone(), c)?))
     };
     match cmd {
-        SecretsCmd::Setup { stdin } => {
+        SecretsCmd::Setup { stdin, share } => {
             use std::io::IsTerminal;
             let mut out = std::io::stdout().lock();
             if stdin {
@@ -174,35 +225,26 @@ fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
             } else {
                 setup(Input::Missing, &store, &make, &dir, &mut out)?;
             }
+            let fleet_dir = paths.fleet_dir();
+            let agent = crate::fleet::agent::config::AgentConfig::load(&fleet_dir).ok();
+            if share {
+                share_here(paths, &home, &store, &given, &mut out)?;
+            } else if agent
+                .as_ref()
+                .is_some_and(|c| c.takes_secrets_login(std::env::consts::OS, &fleet_dir))
+            {
+                writeln!(out, "{TAKES_FLEET_LOGIN}")?;
+            }
             if let Some(hint) = guard_hint(&served_profiles(paths)) {
                 writeln!(out, "{hint}")?;
             }
             Ok(0)
         }
-        SecretsCmd::Guard { profiles, check } => {
-            let dirs = if profiles.is_empty() {
-                let dirs = served_profiles(paths);
-                if dirs.is_empty() {
-                    bail!(
-                        "no fleet agent on this machine to say which profiles it serves: pass \
-                         --profile DIR"
-                    );
-                }
-                dirs
-            } else {
-                profiles
-                    .iter()
-                    .map(|p| crate::fleet::agent::config::expand_home(p))
-                    .collect()
-            };
-            let machines = crate::cli::ssh::known_machines(paths);
-            Ok(guard(
-                &dirs,
-                check,
-                &machines,
-                &mut std::io::stdout().lock(),
-            ))
+        SecretsCmd::Share => {
+            share_here(paths, &home, &store, &given, &mut std::io::stdout().lock())?;
+            Ok(0)
         }
+        SecretsCmd::Guard { .. } => unreachable!("handled above"),
         SecretsCmd::List { collection } => {
             let source = source(&store, &make)?;
             list(
@@ -216,6 +258,141 @@ fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
         SecretsCmd::Run(a) => run_with(&a, &store, &make),
         SecretsCmd::Add(_) => unreachable!("handled above"),
     }
+}
+
+/// `guard`: the profiles named, else the ones this machine's fleet agent serves.
+fn guard_cmd(paths: &crate::config::Paths, profiles: &[String], check: bool) -> Result<i32> {
+    let dirs = if profiles.is_empty() {
+        let dirs = served_profiles(paths);
+        if dirs.is_empty() {
+            bail!(
+                "no fleet agent on this machine to say which profiles it serves: pass \
+                 --profile DIR"
+            );
+        }
+        dirs
+    } else {
+        profiles
+            .iter()
+            .map(|p| crate::fleet::agent::config::expand_home(p))
+            .collect()
+    };
+    let machines = crate::cli::ssh::known_machines(paths);
+    Ok(guard(
+        &dirs,
+        check,
+        &machines,
+        &mut std::io::stdout().lock(),
+    ))
+}
+
+/// What `setup` ends with on a machine that takes the fleet server's login.
+const TAKES_FLEET_LOGIN: &str = "This machine takes the fleet server's Bitwarden login: once the \
+     server has one, its agent puts that one here instead. To make this login the fleet's, run \
+     pooltime secrets share; to keep it on this machine only, set fleet_login = false under \
+     [secrets] in ~/.pooltime/fleet/agent.toml.";
+
+/// Where `share` reads agent.toml: `~/.pooltime/fleet`, beside the login it sends
+/// (`~/.pooltime/secrets/creds`), and nowhere else. Refused with `POOLTIME_HOME` set
+/// (`pooltime_home`) or a fleet dir elsewhere (`fleet_dir`, as this run resolved it): a planted
+/// agent.toml there could name another server to send the login to.
+fn share_fleet_dir(
+    home: &Path,
+    pooltime_home: Option<&OsStr>,
+    fleet_dir: &Path,
+) -> Result<PathBuf> {
+    if pooltime_home.is_some_and(|v| !v.is_empty()) {
+        bail!(
+            "pooltime secrets share sends the login only to the fleet server in \
+             ~/.pooltime/fleet/agent.toml: run it without POOLTIME_HOME"
+        );
+    }
+    crate::secrets::home::fleet_dir_of(home, fleet_dir)
+}
+
+/// Sends a login, answering whether the server's changed ([`crate::fleet::agent::secrets_login::share`]).
+type SendLogin<'a> = &'a dyn Fn(&crate::fleet::agent::config::AgentConfig, &Creds) -> Result<bool>;
+
+/// `share` (and `setup --share`): checks the login saved here works, asks on the terminal
+/// (`answer`; `None`: there is none, refused) whether to send it to the server agent.toml names,
+/// and only on `y` sends it. Never shows a value. The login is read once: `make` must check the
+/// one it is given (not read the file again, as `run`'s does), so what is sent is exactly what
+/// was checked, even if the agent replaces the file meanwhile.
+fn share_login(
+    agent: Option<&crate::fleet::agent::config::AgentConfig>,
+    store: &dyn CredStore,
+    make: MakeSource,
+    answer: Option<&mut dyn BufRead>,
+    out: &mut dyn Write,
+    send: SendLogin,
+) -> Result<()> {
+    let cfg = agent.ok_or_else(|| {
+        anyhow!("this machine hasn't joined a fleet (no agent.toml): pooltime agent join first")
+    })?;
+    let Some(answer) = answer else {
+        bail!(
+            "pooltime secrets share asks before it sends the login: run it on a terminal (no flag \
+             skips the question)"
+        );
+    };
+    let creds = store.load()?.ok_or_else(|| anyhow!(NO_LOGIN))?;
+    // A login that doesn't work is never handed to every machine.
+    let names = make(creds.clone())
+        .and_then(|s| s.collections())
+        .map_err(|e| anyhow!("{e:#}\nThis login doesn't work here, so it wasn't sent."))?;
+    if names.is_empty() {
+        bail!("the fleet account sees no collections with this login, so it wasn't sent");
+    }
+    write!(
+        out,
+        "Send this machine's Bitwarden login to the fleet server at {}? Every machine that takes \
+         it will use it. [y/N] ",
+        cfg.server
+    )?;
+    out.flush()?;
+    let mut line = String::new();
+    answer.read_line(&mut line)?;
+    if !matches!(line.trim(), "y" | "Y") {
+        bail!("not sent");
+    }
+    if send(cfg, &creds)? {
+        writeln!(
+            out,
+            "Sent the Bitwarden login to the fleet server: every machine that takes it saves it \
+             within a minute."
+        )?;
+    } else {
+        writeln!(out, "The fleet server already has this Bitwarden login.")?;
+    }
+    Ok(())
+}
+
+/// [`share_login`] from the command line: agent.toml from the login's own root, the question
+/// on this terminal (stdin and stdout both), the login sent over the agent's connection.
+fn share_here(
+    paths: &crate::config::Paths,
+    home: &Path,
+    store: &FileStore,
+    make: MakeSource,
+    out: &mut dyn Write,
+) -> Result<()> {
+    use std::io::IsTerminal;
+    let fleet_dir = share_fleet_dir(
+        home,
+        std::env::var_os("POOLTIME_HOME").as_deref(),
+        &paths.fleet_dir(),
+    )?;
+    let agent = crate::fleet::agent::config::AgentConfig::load(&fleet_dir).ok();
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut stdin = std::io::stdin().lock();
+    let answer: Option<&mut dyn BufRead> = if terminal { Some(&mut stdin) } else { None };
+    let send = |cfg: &crate::fleet::agent::config::AgentConfig, c: &Creds| -> Result<bool> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(crate::fleet::agent::secrets_login::share(cfg, c))
+    };
+    share_login(agent.as_ref(), store, make, answer, out, &send)
 }
 
 /// `run`: reads the collection's keys, then runs the command with them. An error is pooltime's
@@ -257,6 +434,9 @@ fn setup(
         Input::Lines(r) => read_lines(r)?,
         Input::Missing => bail!(NEEDS_INPUT),
     };
+    // Under bw's lock, as the fleet agent saves its login: neither changes the file (or the
+    // marker saying the fleet server's login is there) under the other or a running command.
+    let lock = bw::lock_state(bw_state)?;
     store.save(&creds)?;
     writeln!(out, "Saved the Bitwarden login in {CREDS_FILE}.")?;
     let stays_saved = |e: anyhow::Error| {
@@ -265,7 +445,8 @@ fn setup(
              `pooltime secrets list`, or run `pooltime secrets setup` again to change it."
         )
     };
-    bw::reset_state(bw_state).map_err(stays_saved)?;
+    bw::clear_state(bw_state, &lock).map_err(stays_saved)?;
+    drop(lock);
     let names = make(creds)
         .and_then(|s| s.collections())
         .map_err(stays_saved)?;
@@ -284,7 +465,7 @@ fn setup(
 }
 
 /// Asks for each value on the terminal, not echoed.
-fn prompt() -> Result<Creds> {
+pub(crate) fn prompt() -> Result<Creds> {
     let mut got = Vec::with_capacity(ASKED.len());
     for what in ASKED {
         let v = Secret::new(
@@ -300,7 +481,7 @@ fn prompt() -> Result<Creds> {
 }
 
 /// Three lines, each with only its line ending taken off; none may be empty.
-fn read_lines(r: &mut dyn BufRead) -> Result<Creds> {
+pub(crate) fn read_lines(r: &mut dyn BufRead) -> Result<Creds> {
     let mut got = Vec::with_capacity(ASKED.len());
     for what in ASKED {
         let mut buf = String::new();
@@ -371,12 +552,13 @@ fn say_skipped(skipped: &[String], err: &mut dyn Write) {
     }
 }
 
-/// `pooltime agent doctor`'s lines for deploy keys (none off macOS). Blocking: `bw` runs.
-pub fn doctor_checks() -> Vec<Check> {
+/// `pooltime agent doctor`'s lines for deploy keys (none off macOS); `takes`: this machine
+/// takes the fleet server's Bitwarden login. Blocking: `bw` runs.
+pub fn doctor_checks(takes: bool) -> Vec<Check> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    doctor_checks_in(crate::config::home_dir())
+    doctor_checks_in(crate::config::home_dir(), takes)
 }
 
 /// The doctor's line when [`doctor_checks`] itself failed (a panic on its thread).
@@ -387,18 +569,46 @@ pub fn doctor_crashed(e: &dyn std::fmt::Display) -> Check {
     }
 }
 
-fn doctor_checks_in(home: Option<PathBuf>) -> Vec<Check> {
+fn doctor_checks_in(home: Option<PathBuf>, takes: bool) -> Vec<Check> {
     let Some(home) = home else {
         return vec![Check {
             mark: Mark::Info,
             text: "deploy keys: not checked (HOME is not set)".into(),
         }];
     };
-    checks(
-        bw::find_bw(),
-        &bw::state_dir(&home),
-        &FileStore::new(creds_path(&home)),
-    )
+    let store = FileStore::new(creds_path(&home));
+    let origin = Origin {
+        takes,
+        from_server: store.from_server(),
+    };
+    checks(bw::find_bw(), &bw::state_dir(&home), &store, origin)
+}
+
+/// Where the login comes from, for the doctor's lines.
+#[derive(Debug, Clone, Copy, Default)]
+struct Origin {
+    /// This machine takes the fleet server's login.
+    takes: bool,
+    /// The login here was saved from the fleet server.
+    from_server: bool,
+}
+
+impl Origin {
+    /// The words after "Bitwarden login saved: yes".
+    fn saved(self) -> &'static str {
+        match self {
+            Origin {
+                from_server: true, ..
+            } => " (from the fleet server)",
+            Origin { takes: true, .. } => {
+                " (typed here; the fleet server's replaces it once the server has one)"
+            }
+            Origin { takes: false, .. } => {
+                " (typed here; this machine doesn't take the fleet server's: a light machine, one \
+                 set up with --no-secrets, or [secrets] fleet_login = false)"
+            }
+        }
+    }
 }
 
 /// How long the doctor waits for another `pooltime secrets` command to finish with Bitwarden.
@@ -406,7 +616,7 @@ const DOCTOR_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The doctor's lines: `bw` and its version, whether the login is stored, and whether it unlocks
 /// and which collections it sees. Never a value or the account.
-fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> {
+fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore, origin: Origin) -> Vec<Check> {
     let line = |mark, text: String| Check {
         mark,
         text: format!("deploy keys: {text}"),
@@ -425,12 +635,27 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore) -> Vec<Check> 
             Err(e) => line(Mark::Warn, format!("bw found but not working ({e:#})")),
         },
         (None, _) if set_up => line(Mark::Fail, bw::INSTALL_HINT.to_owned()),
+        // The fleet server's login comes on its own; bw is all that is missing then.
+        (None, _) if origin.takes => line(Mark::Warn, bw::INSTALL_HINT.to_owned()),
         (None, _) => line(Mark::Info, bw::INSTALL_HINT.to_owned()),
     }];
     let creds = match creds {
         Ok(Some(c)) => {
-            out.push(line(Mark::Ok, "Bitwarden login saved: yes".into()));
+            out.push(line(
+                Mark::Ok,
+                format!("Bitwarden login saved: yes{}", origin.saved()),
+            ));
             c
+        }
+        Ok(None) if origin.takes => {
+            out.push(line(
+                Mark::Info,
+                "no Bitwarden login saved yet: the fleet agent saves the fleet server's within a \
+                 minute of the server having one (pooltime server secrets-login set there), or \
+                 pooltime secrets setup; see docs/secrets.md"
+                    .into(),
+            ));
+            return out;
         }
         Ok(None) => {
             out.push(line(
@@ -604,16 +829,13 @@ fn guard_lines(dir: &Path) -> Vec<Check> {
 }
 
 /// `pooltime agent doctor`'s guard rule lines, one set per served profile in `dirs`; none when
-/// this machine has no Bitwarden login saved. Reads files only (no `bw`, no lock).
+/// this machine has nothing they guard. Reads files only (no `bw`, no lock).
 pub fn guard_checks(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<Check> {
-    if !cfg!(target_os = "macos") {
-        return Vec::new();
-    }
-    guard_checks_in(home, dirs)
+    guard_checks_in(home, dirs, cfg!(target_os = "macos"))
 }
 
-fn guard_checks_in(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<Check> {
-    if !home.is_some_and(set_up) {
+fn guard_checks_in(home: Option<&Path>, dirs: &[PathBuf], mac: bool) -> Vec<Check> {
+    if !home.is_some_and(|h| guarded(h, mac)) {
         return Vec::new();
     }
     dirs.iter().flat_map(|d| guard_lines(d)).collect()
@@ -624,17 +846,25 @@ fn set_up(home: &Path) -> bool {
     creds_path(home).symlink_metadata().is_ok()
 }
 
-/// `pooltime agent doctor --fix`: the served profiles to offer the guard rules to (a login is
-/// saved, and the profile's settings read but lack some of them).
-pub fn guard_offers(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return Vec::new();
-    }
-    guard_offers_in(home, dirs)
+/// Whether the rules guard something here: a Bitwarden login (macOS, where `pooltime secrets`
+/// runs), or, on any machine, a fleet agent's or view's token, which opens the fleet server's
+/// API, the Bitwarden login included.
+fn guarded(home: &Path, mac: bool) -> bool {
+    let fleet = home.join(".pooltime").join("fleet");
+    (mac && set_up(home))
+        || ["agent.toml", "view.toml"]
+            .iter()
+            .any(|f| fleet.join(f).symlink_metadata().is_ok())
 }
 
-fn guard_offers_in(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
-    if !home.is_some_and(set_up) {
+/// `pooltime agent doctor --fix`: the served profiles to offer the guard rules to (something
+/// here is guarded, and the profile's settings read but lack some of them).
+pub fn guard_offers(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    guard_offers_in(home, dirs, cfg!(target_os = "macos"))
+}
+
+fn guard_offers_in(home: Option<&Path>, dirs: &[PathBuf], mac: bool) -> Vec<PathBuf> {
+    if !home.is_some_and(|h| guarded(h, mac)) {
         return Vec::new();
     }
     dirs.iter().filter(|d| lacks_guard(d)).cloned().collect()
@@ -643,8 +873,9 @@ fn guard_offers_in(home: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// What `--fix` asks before adding the rules to the profile at `dir`.
 pub fn guard_question(dir: &Path) -> String {
     format!(
-        "Add pooltime's guard rules to {}? They deny reading or changing ~/.pooltime/secrets, and \
-         add auto mode rules for pooltime secrets run.",
+        "Add pooltime's guard rules to {}? They deny reading or changing ~/.pooltime/secrets and \
+         the fleet's tokens (~/.pooltime/fleet/agent.toml, view.toml), and add auto mode rules \
+         for pooltime secrets and pooltime ssh.",
         settings_of(dir).display()
     )
 }
@@ -880,7 +1111,7 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(s.state().parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), s.state()).unwrap();
-        let c = checks(Some(s.bw()), &s.state(), &store);
+        let c = checks(Some(s.bw()), &s.state(), &store, Origin::default());
         let text = shown(&c);
         assert!(!text.contains("not working"), "{text}");
         assert!(
@@ -943,7 +1174,7 @@ mod tests {
 
     #[test]
     fn doctor_without_home_says_so() {
-        let c = doctor_checks_in(None);
+        let c = doctor_checks_in(None, false);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].mark, Mark::Info);
         assert!(c[0].text.contains("HOME is not set"), "{}", c[0].text);
@@ -1011,6 +1242,30 @@ mod tests {
         );
         assert!(parse(&["run", "Deploy", "--"]).is_err(), "needs a command");
         assert!(parse(&["setup", "--stdin"]).is_ok());
+        let Some(Command::Secrets(SecretsCmd::Add(a))) = parse(&[
+            "add",
+            "Deploy",
+            "LINODE_TOKEN",
+            "B",
+            "--env",
+            "~/.x.env:C",
+            "--file",
+            "~/.k",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not add")
+        };
+        assert_eq!(
+            (a.collection.as_str(), a.names, a.env, a.files),
+            (
+                "Deploy",
+                vec!["LINODE_TOKEN".to_owned(), "B".to_owned()],
+                vec!["~/.x.env:C".to_owned()],
+                vec!["~/.k".to_owned()]
+            )
+        );
         assert!(parse(&["list"]).is_ok());
         assert!(parse(&["list", "Deploy"]).is_ok());
     }
@@ -1042,7 +1297,7 @@ mod tests {
         }
 
         fn checks(&self) -> Vec<Check> {
-            guard_checks_in(Some(self.home.path()), &self.dirs())
+            guard_checks_in(Some(self.home.path()), &self.dirs(), true)
         }
     }
 
@@ -1050,8 +1305,28 @@ mod tests {
     fn doctor_says_nothing_of_guard_rules_without_a_login() {
         let fx = GuardFx::new(false);
         assert!(fx.checks().is_empty());
-        assert!(guard_offers_in(Some(fx.home.path()), &fx.dirs()).is_empty());
-        assert!(guard_checks_in(None, &fx.dirs()).is_empty());
+        assert!(guard_offers_in(Some(fx.home.path()), &fx.dirs(), true).is_empty());
+        assert!(guard_checks_in(None, &fx.dirs(), true).is_empty());
+    }
+
+    #[test]
+    fn doctor_checks_the_guard_rules_on_any_fleet_machine() {
+        // No Bitwarden login, but the fleet agent's token: it opens the fleet server's API.
+        let fx = GuardFx::new(false);
+        let fleet = fx.home.path().join(".pooltime/fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        std::fs::write(fleet.join("agent.toml"), "").unwrap();
+        for mac in [true, false] {
+            let c = guard_checks_in(Some(fx.home.path()), &fx.dirs(), mac);
+            assert_eq!(c.len(), 2, "{}", shown(&c));
+            assert_eq!(
+                guard_offers_in(Some(fx.home.path()), &fx.dirs(), mac),
+                fx.dirs()
+            );
+        }
+        // A login alone counts only where pooltime secrets runs.
+        let fx = GuardFx::new(true);
+        assert!(guard_checks_in(Some(fx.home.path()), &fx.dirs(), false).is_empty());
     }
 
     #[test]
@@ -1063,7 +1338,10 @@ mod tests {
         assert!(c.iter().all(|c| c.mark == Mark::Warn), "{text}");
         assert!(text.contains(".claude-a/settings.json: missing"), "{text}");
         assert!(text.contains("pooltime secrets guard"), "{text}");
-        assert_eq!(guard_offers_in(Some(fx.home.path()), &fx.dirs()), fx.dirs());
+        assert_eq!(
+            guard_offers_in(Some(fx.home.path()), &fx.dirs(), true),
+            fx.dirs()
+        );
 
         guard::install(&fx.a.join("settings.json")).unwrap();
         let mut top = guard::read(&fx.b.join("settings.json"))
@@ -1081,12 +1359,12 @@ mod tests {
         assert_eq!(c[0].mark, Mark::Ok, "{text}");
         assert!(text.contains(".claude-a/settings.json: present"), "{text}");
         assert!(
-            text.contains(".claude-b/settings.json: partly (9 of 10"),
+            text.contains(".claude-b/settings.json: partly (30 of 31"),
             "{text}"
         );
         assert_eq!(c[1].mark, Mark::Warn, "{text}");
         assert_eq!(
-            guard_offers_in(Some(fx.home.path()), &fx.dirs()),
+            guard_offers_in(Some(fx.home.path()), &fx.dirs(), true),
             vec![fx.b.clone()]
         );
 
@@ -1097,7 +1375,7 @@ mod tests {
             text.contains("not valid JSON") && text.contains(".claude-b"),
             "{text}"
         );
-        assert!(guard_offers_in(Some(fx.home.path()), &fx.dirs()).is_empty());
+        assert!(guard_offers_in(Some(fx.home.path()), &fx.dirs(), true).is_empty());
     }
 
     #[test]
@@ -1274,7 +1552,7 @@ mod tests {
         let s = Stub::new();
         let store = MemStore::default();
         *store.0.borrow_mut() = Some(creds());
-        let c = checks(Some(s.bw()), &s.state(), &store);
+        let c = checks(Some(s.bw()), &s.state(), &store, Origin::default());
         let text = shown(&c);
         assert!(c.iter().all(|c| c.mark == Mark::Ok), "{text}");
         assert!(text.contains("2025.12.0"), "{text}");
@@ -1282,11 +1560,11 @@ mod tests {
         assert!(!text.contains("FAKE"), "{text}");
 
         s.put("fail-unlock", "Invalid master password.");
-        let c = checks(Some(s.bw()), &s.state(), &store);
+        let c = checks(Some(s.bw()), &s.state(), &store, Origin::default());
         assert!(c.iter().any(|c| c.mark == Mark::Fail), "{}", shown(&c));
         assert!(!shown(&c).contains("FAKE"));
 
-        let c = checks(None, &s.state(), &store);
+        let c = checks(None, &s.state(), &store, Origin::default());
         assert!(
             c.iter()
                 .any(|c| c.mark == Mark::Fail && c.text.contains("brew install")),
@@ -1302,7 +1580,7 @@ mod tests {
         *store.0.borrow_mut() = Some(creds());
         let held = bw::lock_state(&s.state()).unwrap();
         let t = std::time::Instant::now();
-        let c = checks(Some(s.bw()), &s.state(), &store);
+        let c = checks(Some(s.bw()), &s.state(), &store, Origin::default());
         assert!(t.elapsed() < std::time::Duration::from_secs(10));
         drop(held);
         let text = shown(&c);
@@ -1322,7 +1600,12 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(s.state().parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), s.state()).unwrap();
-        let c = checks(Some(s.bw()), &s.state(), &MemStore::default());
+        let c = checks(
+            Some(s.bw()),
+            &s.state(),
+            &MemStore::default(),
+            Origin::default(),
+        );
         let text = shown(&c);
         assert!(text.contains("isn't usable"), "{text}");
         assert!(c.iter().all(|c| c.mark == Mark::Info), "{text}");
@@ -1332,7 +1615,7 @@ mod tests {
     fn doctor_without_setup_is_information_only() {
         let s = Stub::new();
         for bw in [Some(s.bw()), None] {
-            let c = checks(bw, &s.state(), &MemStore::default());
+            let c = checks(bw, &s.state(), &MemStore::default(), Origin::default());
             let text = shown(&c);
             assert!(
                 c.iter().all(|c| matches!(c.mark, Mark::Ok | Mark::Info)),
@@ -1345,6 +1628,184 @@ mod tests {
             "{:?}",
             s.steps()
         );
+    }
+
+    #[test]
+    fn share_reads_agent_toml_only_beside_the_login() {
+        let home = Path::new("/Users/me");
+        let ok = home.join(".pooltime/fleet");
+        assert_eq!(share_fleet_dir(home, None, &ok).unwrap(), ok);
+        assert_eq!(
+            share_fleet_dir(home, Some(OsStr::new("")), &ok).unwrap(),
+            ok
+        );
+        let e = share_fleet_dir(home, Some(OsStr::new("/tmp/x")), Path::new("/tmp/x/fleet"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("POOLTIME_HOME"), "{e}");
+        // Even pointing at the usual place.
+        assert!(share_fleet_dir(home, Some(OsStr::new("/Users/me/.pooltime")), &ok).is_err());
+        let e = share_fleet_dir(home, None, Path::new("/tmp/x/fleet"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("/tmp/x/fleet"), "{e}");
+    }
+
+    #[test]
+    fn share_checks_the_login_and_asks_first() {
+        use std::cell::Cell;
+        let s = Stub::new();
+        let store = MemStore::default();
+        *store.0.borrow_mut() = Some(creds());
+        let cfg = crate::fleet::agent::config::AgentConfig::new(
+            "https://fleet.example.com".into(),
+            "t".into(),
+            "mini-1".into(),
+            "/c".into(),
+        );
+        let sent = Cell::new(0);
+        let send = |_: &crate::fleet::agent::config::AgentConfig, c: &Creds| -> Result<bool> {
+            assert_eq!(c, &creds());
+            sent.set(sent.get() + 1);
+            Ok(true)
+        };
+        let run = |answer: Option<&[u8]>| {
+            let mut out = Vec::new();
+            let mut a = answer.unwrap_or_default();
+            let r = share_login(
+                Some(&cfg),
+                &store,
+                &maker(&s),
+                answer.map(|_| &mut a as &mut dyn BufRead),
+                &mut out,
+                &send,
+            );
+            (r.map_err(|e| format!("{e:#}")), text(&out))
+        };
+        // No terminal: refused, nothing sent, bw not even run.
+        let (r, _) = run(None);
+        assert!(r.unwrap_err().contains("terminal"));
+        assert!(s.steps().is_empty(), "{:?}", s.steps());
+        // Anything but y: not sent. The question names the server.
+        for no in [&b"n\n"[..], b"\n", b"yes please\n", b""] {
+            let (r, out) = run(Some(no));
+            assert_eq!(r.unwrap_err(), "not sent");
+            assert!(out.contains("https://fleet.example.com"), "{out}");
+        }
+        assert_eq!(sent.get(), 0);
+        let (r, out) = run(Some(b"y\n"));
+        r.unwrap();
+        assert!(out.contains("Sent the Bitwarden login"), "{out}");
+        assert_eq!(sent.get(), 1);
+        assert!(!out.contains("FAKE"), "{out}");
+        // A login that doesn't work is never sent, even with y.
+        s.put("fail-unlock", "Invalid master password.");
+        let (r, _) = run(Some(b"y\n"));
+        let e = r.unwrap_err();
+        assert!(e.contains("wasn't sent"), "{e}");
+        assert!(!e.contains("FAKE"), "{e}");
+        assert_eq!(sent.get(), 1);
+        // No agent.toml: nothing to send to.
+        let mut a: &[u8] = b"y\n";
+        let e = share_login(
+            None,
+            &store,
+            &maker(&s),
+            Some(&mut a),
+            &mut Vec::new(),
+            &send,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("agent join"), "{e}");
+    }
+
+    #[test]
+    fn share_sends_exactly_the_login_it_checked() {
+        use std::cell::{Cell, RefCell};
+        // A file the agent replaces right after share reads it.
+        struct Replaced(Cell<u32>);
+        impl CredStore for Replaced {
+            fn load(&self) -> Result<Option<Creds>> {
+                self.0.set(self.0.get() + 1);
+                let mut c = creds();
+                if self.0.get() > 1 {
+                    c.password = Secret::new("PW-FAKE-NEWER");
+                }
+                Ok(Some(c))
+            }
+            fn save(&self, _: &Creds) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let s = Stub::new();
+        let store = Replaced(Cell::new(0));
+        let checked = RefCell::new(Vec::new());
+        let make = |c: Creds| -> Result<Box<dyn SecretSource>> {
+            checked.borrow_mut().push(c.clone());
+            Ok(Box::new(BwSource::with_program(s.bw(), s.state(), c)))
+        };
+        let sent = RefCell::new(Vec::new());
+        let send = |_: &crate::fleet::agent::config::AgentConfig, c: &Creds| -> Result<bool> {
+            sent.borrow_mut().push(c.clone());
+            Ok(true)
+        };
+        let cfg = crate::fleet::agent::config::AgentConfig::new(
+            "https://fleet.example.com".into(),
+            "t".into(),
+            "mini-1".into(),
+            "/c".into(),
+        );
+        let mut a: &[u8] = b"y\n";
+        share_login(
+            Some(&cfg),
+            &store,
+            &make,
+            Some(&mut a),
+            &mut Vec::new(),
+            &send,
+        )
+        .unwrap();
+        assert_eq!(store.0.get(), 1, "read once");
+        assert_eq!(*checked.borrow(), vec![creds()]);
+        assert_eq!(*sent.borrow(), vec![creds()]);
+    }
+
+    #[test]
+    fn doctor_says_where_the_login_comes_from() {
+        let s = Stub::new();
+        let takes = Origin {
+            takes: true,
+            from_server: false,
+        };
+        // Not there yet on a machine that takes the fleet's: it comes on its own, but bw must
+        // be installed for it.
+        let c = checks(None, &s.state(), &MemStore::default(), takes);
+        let text = shown(&c);
+        assert!(
+            c.iter()
+                .any(|c| c.mark == Mark::Warn && c.text.contains("brew install bitwarden-cli")),
+            "{text}"
+        );
+        assert!(text.contains("secrets-login set"), "{text}");
+        let store = MemStore::default();
+        *store.0.borrow_mut() = Some(creds());
+        for (origin, says) in [
+            (
+                Origin {
+                    takes: true,
+                    from_server: true,
+                },
+                "yes (from the fleet server)",
+            ),
+            (takes, "the fleet server's replaces it"),
+            (Origin::default(), "fleet_login = false"),
+        ] {
+            let c = checks(Some(s.bw()), &s.state(), &store, origin);
+            let text = shown(&c);
+            assert!(text.contains(says), "{says}: {text}");
+            assert!(!text.contains("FAKE"), "{text}");
+        }
     }
 
     #[test]

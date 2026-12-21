@@ -154,7 +154,7 @@ fn inference_allowed(headers: &HeaderMap, host: Option<&str>, app: &AppState) ->
 }
 
 /// `localhost`, a loopback IPv4 address or `[::1]`, with or without a port.
-fn loopback_host(host: &str) -> bool {
+pub(crate) fn loopback_host(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {
             Some((v6, tail)) if tail.is_empty() || tail.starts_with(':') => v6,

@@ -9,13 +9,14 @@ name: Release
 #                 commit) and a *draft* GitHub release with those notes.
 # plan            decides whether this run builds and publishes:
 #                 - push to main: only when release-please just created a release;
-#                 - manual run (workflow_dispatch) without a tag: builds the four targets as a check;
+#                 - manual run (workflow_dispatch) without a tag: builds the three targets as a check;
 #                 - manual run with the tag of a release release-please created (e.g. vX.Y.Z):
 #                   builds that tag and uploads/publishes it, to recover a release whose build or
 #                   upload failed (re-running the failed jobs of the original run works too).
 #                   Only for releases that are signed (1.28.0 on): an older tag has no
 #                   crates/pooltime-release-sign, so its release job fails.
-# build           the four release binaries (tarballs, per-asset .sha256).
+# build           the three release binaries (tarballs, per-asset .sha256): macOS on Apple silicon
+#                 and Linux musl on x86_64 and arm64. There is no Intel Mac build.
 # release         signs SHA256SUMS (Ed25519 + ML-DSA-65, crates/pooltime-release-sign; needs the
 #                 POOLTIME_RELEASE_SIGNING_KEYS secret, and fails without it), uploads the binaries,
 #                 SHA256SUMS and its signatures to the draft release, then publishes it, so
@@ -118,7 +119,7 @@ jobs:
             echo "::notice::manual run: building and publishing ${tag}"
           else
             build=true
-            echo "::notice::manual run without a tag: building the four targets only"
+            echo "::notice::manual run without a tag: building the three targets only"
           fi
 
           if [[ -n "$tag" ]]; then
@@ -151,9 +152,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-15
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-latest
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl

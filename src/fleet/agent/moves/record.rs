@@ -80,6 +80,14 @@ pub struct AgentMove {
     /// never lived there), not the session's home.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    /// Target: the repo's main checkout is on the session's branch but didn't take the session
+    /// (why): its worktree is named after the branch, and its note says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_aside: Option<super::git::MainAside>,
+    /// Target: the branch the move makes for its worktree when it must be a new one named as
+    /// the folder ([`super::git::aside_folder`]), kept so a try cut off makes the same again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
     /// Target: the worktree's branch (`ref_name`) was made by the move.
     #[serde(default)]
     pub created_branch: bool,
@@ -141,6 +149,10 @@ pub struct AgentMove {
     /// and the target takes shells from here: [`crate::fleet::proto::capability::MOVE_RSYNC`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rsync: bool,
+    /// Source: move the whole work tree, the session asked to clean its build output first
+    /// ([`crate::fleet::proto::capability::MOVE_TREE`] on both ends: [`super::tree`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
     /// Source: why they went as the whole pack instead (rsync failed, …), said with the upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rsync_skipped: Option<String>,
@@ -155,6 +167,39 @@ pub struct AgentMove {
     /// abort undoes it from the journal beside the record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps_written: Option<super::restore::Written>,
+    /// Source: its cleanup gave up and the session's old copy is kept here: its stopped job's
+    /// folder (`kept_job`). Until that is gone the session stays marked (no reply restarts it,
+    /// nothing removes it but the owner) and the record is reported and never forgotten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_job: Option<PathBuf>,
+    /// Source: what became of the home folders the move carried, once the target had them
+    /// ([`super::stale`]), for the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homes_note: Option<String>,
+    /// Source: the commits go with git ([`crate::fleet::proto::capability::MOVE_GIT_SSH`] on
+    /// both ends: [`super::gitssh`]), first the way this plan says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<crate::fleet::proto::GitPlan>,
+    /// Source: the pack carries the commits' bundle as for an older agent, a safety net: the
+    /// session's commit could not be seen on the git remote, or no way was known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_bundle: bool,
+    /// Source: what it did when the target asked it to put the commits on the git remote
+    /// ([`crate::fleet::proto::Command::MoveGitPush`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_pushed: Option<crate::fleet::proto::GitPushed>,
+    /// Target: it waits for the source to put the commits on the git remote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_ask: bool,
+    /// Source: how the commits went, said with the upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_note: Option<String>,
+    /// Target: the repo the move fetched the session's commits into (its
+    /// `refs/pooltime/incoming/<move>/` refs go when the move is undone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_repo: Option<PathBuf>,
     /// When this agent first heard of the move (older records: the epoch).
     #[serde(default = "epoch")]
     pub created_at: SystemTime,
@@ -223,6 +268,8 @@ impl AgentMove {
             home: None,
             home_applied: None,
             adopted: false,
+            main_aside: None,
+            new_branch: None,
             created_branch: false,
             applied: false,
             branches_before: Vec::new(),
@@ -239,11 +286,21 @@ impl AgentMove {
             deps_not_compared: false,
             deps_written: None,
             rsync: false,
+            tree: false,
             rsync_skipped: None,
             sent: None,
             rsync_done: false,
             ff_from: None,
             ff_to: None,
+            kept: false,
+            kept_job: None,
+            homes_note: None,
+            git: None,
+            git_bundle: false,
+            git_pushed: None,
+            git_ask: false,
+            git_note: None,
+            incoming_repo: None,
             created_at: SystemTime::now(),
             updated_at: SystemTime::now(),
         }
@@ -283,6 +340,9 @@ impl AgentMove {
             pack: self.pack.clone(),
             skipped: self.skipped.clone(),
             started_job: self.started_job,
+            kept: self.kept,
+            git_ask: self.git_ask,
+            git_pushed: self.git_pushed.clone(),
         }
     }
 }
@@ -320,12 +380,24 @@ pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
     };
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
+    let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::target::TREE_JOURNAL)));
+    // A source's list of the home folders it carried, should the move have ended without it.
+    let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::stale::HOMES)));
     vec![
         // A target's copies of the files the move replaced, kept until the record goes.
         dir.join(format!("{id}.replaced")),
+        dir.join(format!("{id}.{}", super::target::OVERWRITTEN)),
         // Files a source sent with rsync that the move never took.
         dir.join(format!("{id}.{}", super::inbox::EXT)),
     ]
+}
+
+/// The record of move `id` in `dir`, when there is one that reads.
+pub(super) fn load(dir: &Path, id: &str) -> Option<AgentMove> {
+    let bytes = std::fs::read(path_of(dir, id).ok()?).ok()?;
+    serde_json::from_slice::<AgentMove>(&bytes)
+        .ok()
+        .filter(|m| m.id == id)
 }
 
 /// Every record in `dir`; one that can't be read is skipped (and said once in the log).

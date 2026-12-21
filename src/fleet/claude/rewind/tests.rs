@@ -1074,6 +1074,32 @@ fn a_file_named_like_pathspec_magic_is_kept_as_itself() {
 }
 
 #[test]
+fn files_left_out_of_a_snapshot_are_names_not_patterns() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(crate::fleet::git::git(dir.path(), args)
+            .unwrap()
+            .status
+            .success())
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join("creds[1].yml"), "left out").unwrap();
+    std::fs::write(dir.path().join("creds1.yml"), "kept").unwrap();
+    let (_, c) = snapshot_ref_leaving(
+        dir.path(),
+        dir.path(),
+        "refs/pooltime/test/leave",
+        "test",
+        &[],
+        &["creds[1].yml".to_owned()],
+    )
+    .unwrap()
+    .unwrap();
+    let listed = crate::fleet::git::git_out(dir.path(), &["ls-tree", "--name-only", &c]).unwrap();
+    assert_eq!(listed.trim(), "creds1.yml");
+}
+
+#[test]
 fn the_safety_ref_is_skipped_outside_git_and_on_a_clean_tree() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(checkout_top(dir.path()).unwrap(), None);

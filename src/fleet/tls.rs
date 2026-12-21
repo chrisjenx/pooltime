@@ -184,13 +184,21 @@ impl Trust {
 /// The HTTP client for a joined server: pinned to the certificate at `cert`, or the system
 /// trust store.
 pub fn client_for(trust: Trust, cert: &Path) -> anyhow::Result<reqwest::Client> {
+    client_builder_for(trust, cert)?
+        .build()
+        .context("build client")
+}
+
+/// [`client_for`]'s settings as a builder, for a client that needs more of its own (the
+/// inference relay's timeouts and keep-alives).
+pub fn client_builder_for(trust: Trust, cert: &Path) -> anyhow::Result<reqwest::ClientBuilder> {
     match trust {
         Trust::Pinned => {
             let pem = std::fs::read_to_string(cert)
                 .with_context(|| format!("read {}", cert.display()))?;
-            pinned_client(&pem)
+            pinned_builder(&pem)
         }
-        Trust::System => system_client(),
+        Trust::System => system_builder(&[]),
     }
 }
 
@@ -203,6 +211,10 @@ pub fn system_client() -> anyhow::Result<reqwest::Client> {
 /// [`system_client`], also trusting the CA certificates in `extra_pems` (tests use a throwaway
 /// CA, so no real network or system store is involved).
 pub fn system_client_with_roots(extra_pems: &[&str]) -> anyhow::Result<reqwest::Client> {
+    system_builder(extra_pems)?.build().context("build client")
+}
+
+fn system_builder(extra_pems: &[&str]) -> anyhow::Result<reqwest::ClientBuilder> {
     let mut b = reqwest::Client::builder()
         .https_only(true)
         // A redirect would replay the request (a join's one-time secret, a bearer token) to
@@ -216,18 +228,20 @@ pub fn system_client_with_roots(extra_pems: &[&str]) -> anyhow::Result<reqwest::
             .context("parse CA certificate")?;
         b = b.tls_certs_merge(certs);
     }
-    b.build().context("build client")
+    Ok(b)
 }
 
 /// A client that trusts only `pem` (no system roots).
 pub fn pinned_client(pem: &str) -> anyhow::Result<reqwest::Client> {
+    pinned_builder(pem)?.build().context("build client")
+}
+
+fn pinned_builder(pem: &str) -> anyhow::Result<reqwest::ClientBuilder> {
     let cert =
         reqwest::Certificate::from_pem(pem.as_bytes()).context("parse pinned certificate")?;
-    reqwest::Client::builder()
+    Ok(reqwest::Client::builder()
         .tls_certs_only([cert])
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("build client")
+        .redirect(reqwest::redirect::Policy::none()))
 }
 
 /// The TLS settings of [`client_for`] for a connection made without reqwest (a port tunnel's

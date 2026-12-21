@@ -1,5 +1,126 @@
 # Changelog
 
+## [1.44.1](https://github.com/chrisjenx/pooltime/compare/v1.44.0...v1.44.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **view:** a dropped connection reattaches the session instead of leaving it ([#274](https://github.com/chrisjenx/pooltime/issues/274)) ([6676e44](https://github.com/chrisjenx/pooltime/commit/6676e4446f06a2e26607092d1d03e9f522615ca1))
+
+## [1.44.0](https://github.com/chrisjenx/pooltime/compare/v1.43.0...v1.44.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** sessions keep scratch files in their checkout's .scratch/, and the audit moves strays there ([#272](https://github.com/chrisjenx/pooltime/issues/272)) ([b372053](https://github.com/chrisjenx/pooltime/commit/b3720535ab16e506b3c00bfd603364fd2add889b))
+
+
+### Bug Fixes
+
+* **fleet:** a stopping pool takes no new relayed inference, and a restarting agent keeps its profiles on the relay ([#267](https://github.com/chrisjenx/pooltime/issues/267)) ([24f8565](https://github.com/chrisjenx/pooltime/commit/24f8565d482e80c6a619203cebac506d6a8ddea4))
+
+## [1.43.0](https://github.com/chrisjenx/pooltime/compare/v1.42.0...v1.43.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a move takes the session's whole work tree, less build output, and asks it to clean first ([#262](https://github.com/chrisjenx/pooltime/issues/262)) ([db4640a](https://github.com/chrisjenx/pooltime/commit/db4640a82c25c8dcc21c2f087cc1ff84212d5893))
+* **secrets:** pooltime secrets add Deploy NAME asks for the value and unlocks Bitwarden itself ([#257](https://github.com/chrisjenx/pooltime/issues/257)) ([22ab356](https://github.com/chrisjenx/pooltime/commit/22ab35606fc41fd7c83d35453214c581a2e1666d))
+
+## [1.42.0](https://github.com/chrisjenx/pooltime/compare/v1.41.1...v1.42.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** inference to the pool goes over the fleet server's TLS, plain text only on loopback ([#261](https://github.com/chrisjenx/pooltime/issues/261)) ([b57e0bf](https://github.com/chrisjenx/pooltime/commit/b57e0bfa2329fa253de71770a849aceec35cc8ce))
+* **plugin:** /pooltime:audit cleans up a project's Claude setup for the fleet ([#252](https://github.com/chrisjenx/pooltime/issues/252)) ([88fd144](https://github.com/chrisjenx/pooltime/commit/88fd144871d933c95028b0bff4f7a900b59c443c))
+
+
+### Bug Fixes
+
+* **fleet:** the fleet rule says ssh reaches every machine, the laptop too, through the fleet server ([#264](https://github.com/chrisjenx/pooltime/issues/264)) ([ead80c2](https://github.com/chrisjenx/pooltime/commit/ead80c23f30ed49b27483e9ca3bc90623c75b735))
+
+## [1.41.1](https://github.com/chrisjenx/pooltime/compare/v1.41.0...v1.41.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **fleet:** MCP policy URL patterns match the way Claude Code documents them ([#260](https://github.com/chrisjenx/pooltime/issues/260)) ([7b85e9a](https://github.com/chrisjenx/pooltime/commit/7b85e9a084297339ab19e589b8b964c4ba0f0cec))
+* **view:** a remote session's HTML pages run their scripts, each session in its own origin ([#256](https://github.com/chrisjenx/pooltime/issues/256)) ([16f893e](https://github.com/chrisjenx/pooltime/commit/16f893e2fc0201749c71035a2152d4ca0c2509c1))
+* **view:** Shift+Enter adds a line in sessions opened from pooltime view ([#259](https://github.com/chrisjenx/pooltime/issues/259)) ([528c808](https://github.com/chrisjenx/pooltime/commit/528c8088fbb45f266c1368b61b5036ca3fa21fb3))
+
+## [1.41.0](https://github.com/chrisjenx/pooltime/compare/v1.40.0...v1.41.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a shorter fleet rule that covers sessions and lasting work, and shorter guard rules ([#250](https://github.com/chrisjenx/pooltime/issues/250)) ([eba9239](https://github.com/chrisjenx/pooltime/commit/eba92391b90de71dc553c2de2426f456cd483d0d))
+* **fleet:** the broker signs in like Claude Code's plugins, with their client id and a localhost callback ([#248](https://github.com/chrisjenx/pooltime/issues/248)) ([1e8b347](https://github.com/chrisjenx/pooltime/commit/1e8b3472d785e2450c35d0a58b2e6ad4f38df61e))
+* **view:** Assistant cards say what is open and what you can do ([#254](https://github.com/chrisjenx/pooltime/issues/254)) ([883abff](https://github.com/chrisjenx/pooltime/commit/883abff029c9568a17f8d286842671a4594a6cf7))
+
+## [1.40.0](https://github.com/chrisjenx/pooltime/compare/v1.39.0...v1.40.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a move verifies the copy before switching, says what failed, and cleans up within bounds ([#243](https://github.com/chrisjenx/pooltime/issues/243)) ([0e8fe79](https://github.com/chrisjenx/pooltime/commit/0e8fe799392a5b507ab984d42f486f4080c2b8f8))
+* **fleet:** a moved session's home folders on the old machine are renamed or marked once the new one has them ([#251](https://github.com/chrisjenx/pooltime/issues/251)) ([48db161](https://github.com/chrisjenx/pooltime/commit/48db161fc60d6b4f518f5d0d37bbdcde0870c496))
+* **view:** ctrl+n opens the Assistant and goes back where you were ([#245](https://github.com/chrisjenx/pooltime/issues/245)) ([ed92313](https://github.com/chrisjenx/pooltime/commit/ed9231333332c8e1a4a360c5f83cf634b0bb96ff))
+
+
+### Bug Fixes
+
+* **fleet:** a moved session never merges into a main checkout ahead of it; it gets its own worktree ([#249](https://github.com/chrisjenx/pooltime/issues/249)) ([fe8aaf9](https://github.com/chrisjenx/pooltime/commit/fe8aaf922986c898220bc5ef0fc7b2f7100b2d40))
+* **view:** a level or care change shows at once in the Assistant list and card ([#247](https://github.com/chrisjenx/pooltime/issues/247)) ([b3803b6](https://github.com/chrisjenx/pooltime/commit/b3803b6b9d3719da3aace44230a8bcb2daff105c))
+
+## [1.39.0](https://github.com/chrisjenx/pooltime/compare/v1.38.0...v1.39.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** a move checks the target before stopping the session (--check for a dry run) ([#239](https://github.com/chrisjenx/pooltime/issues/239)) ([e95bfa6](https://github.com/chrisjenx/pooltime/commit/e95bfa62da19d91af5f7c38e062cd16647709924))
+* **plugin:** /pooltime:move-remote and /pooltime:move-local, and a machine picker for /pooltime:move ([#238](https://github.com/chrisjenx/pooltime/issues/238)) ([c8eb49e](https://github.com/chrisjenx/pooltime/commit/c8eb49e234d62864863183518cca48bf722bdf05))
+
+
+### Bug Fixes
+
+* **fleet:** a session on a detached HEAD with uncommitted work moves, and a failed move tells the session why ([#233](https://github.com/chrisjenx/pooltime/issues/233)) ([8e0c2cf](https://github.com/chrisjenx/pooltime/commit/8e0c2cf193a6a24f929e93014855bfb54bc17556))
+
+## [1.38.0](https://github.com/chrisjenx/pooltime/compare/v1.37.1...v1.38.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** a shared rule tells every session how fleet machines work ([#235](https://github.com/chrisjenx/pooltime/issues/235)) ([59e1884](https://github.com/chrisjenx/pooltime/commit/59e1884cbd8559956bccb1149b11a9d13cd75c87))
+
+
+### Bug Fixes
+
+* **fleet:** a move doesn't read through a home folder it leaves out for size ([#237](https://github.com/chrisjenx/pooltime/issues/237)) ([ccdffb1](https://github.com/chrisjenx/pooltime/commit/ccdffb171c626a531b0d2c53d8ccc1b5e5a12e54))
+
+## [1.37.1](https://github.com/chrisjenx/pooltime/compare/v1.37.0...v1.37.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **view:** the assistant card shows what the session said and asked ([#236](https://github.com/chrisjenx/pooltime/issues/236)) ([4b16bc7](https://github.com/chrisjenx/pooltime/commit/4b16bc7c0efff2b8bb5c8753910596c79f830470))
+
+## [1.37.0](https://github.com/chrisjenx/pooltime/compare/v1.36.0...v1.37.0) (2026-12-20)
+
+
+### Features
+
+* **fleet:** files and apps go over pooltime ssh; fleet_fetch and fleet_show_app are removed ([#228](https://github.com/chrisjenx/pooltime/issues/228)) ([19f5b08](https://github.com/chrisjenx/pooltime/commit/19f5b08b9bdc4008a5ce4881a4eb8398275e0f00))
+* **fleet:** moves copy files with rsync over fleet ssh ([#231](https://github.com/chrisjenx/pooltime/issues/231)) ([4ecfb22](https://github.com/chrisjenx/pooltime/commit/4ecfb22711311b8ccbbab9714e3964410500b219))
+
+
+### Bug Fixes
+
+* **fleet:** a repo's worktrees, branches and folders share its assistant level ([#234](https://github.com/chrisjenx/pooltime/issues/234)) ([589c69d](https://github.com/chrisjenx/pooltime/commit/589c69d376cdae82be14dbb30fea6be8db2a12aa))
+* **fleet:** adopt never edits Claude Code's Keychain item or waits on a dialog ([#232](https://github.com/chrisjenx/pooltime/issues/232)) ([aa30b25](https://github.com/chrisjenx/pooltime/commit/aa30b2526966dd72ac280efb991d2a5a20414bdb))
+* **fleet:** ssh follow-ups ([#227](https://github.com/chrisjenx/pooltime/issues/227)) ([f59f766](https://github.com/chrisjenx/pooltime/commit/f59f7668f21513644ee15d7e442cf0275ecaf4da))
+* **fleet:** ssh handshake timeout and recipe fixes ([#230](https://github.com/chrisjenx/pooltime/issues/230)) ([37ad840](https://github.com/chrisjenx/pooltime/commit/37ad8405071203f454a1497a09794029914e1366))
+
 ## [1.36.0](https://github.com/chrisjenx/pooltime/compare/v1.35.1...v1.36.0) (2026-12-20)
 
 

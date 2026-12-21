@@ -20,6 +20,10 @@ pub enum AgentCmd {
         /// list (what `pooltime fleet onboard` does).
         #[arg(long, value_name = "FILE")]
         code_file: Option<PathBuf>,
+        /// Join even though agent.toml already names another fleet server: this machine moves
+        /// to the code's fleet, which then gets its logins.
+        #[arg(long)]
+        force: bool,
     },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
@@ -165,6 +169,20 @@ pub enum AgentCmd {
         #[arg(value_name = "MOVE_ID")]
         move_id: String,
     },
+    /// Serve git for a moving session's commits over fleet SSH: `upload-pack` (the source, a
+    /// fetch of the move's pinned ref and branch only), `receive-pack` (the target, a push into
+    /// the move's own refs of repo `--repo`), or `probe`. Run by the other machine's agent
+    /// through `pooltime ssh`, git appending the move id.
+    #[command(hide = true)]
+    MoveGit {
+        #[arg(value_name = "ACTION")]
+        action: String,
+        /// The target's repo a push goes into (`receive-pack`).
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(value_name = "MOVE_ID")]
+        move_id: Option<String>,
+    },
     /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
     /// to start in a folder whose trust prompt nobody accepted.
     Trust {
@@ -251,6 +269,27 @@ pub enum ServiceCmd {
 
 /// What a user types at `ask_share` to sync through the fleet server.
 const SHARE_VIA_SERVER: &str = "server";
+
+/// On the seed syncing through the server: make the default profile's `rules` folder when it
+/// has none, so the agent can add the fleet rule (it only writes into a folder already there,
+/// leaving sync's view of a missing folder alone). Claude Code reads the folder as is.
+fn seed_rules_dir(cfg: &AgentConfig) {
+    if !(cfg.share.server && cfg.share.seed) {
+        return;
+    }
+    let Some(profile) = cfg
+        .profile_dirs(Some(cfg.claude_cli().resolved_config_dir()))
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
+    if profile.is_dir() {
+        if let Err(e) = std::fs::create_dir_all(profile.join("rules")) {
+            eprintln!("could not make {}: {e}", profile.join("rules").display());
+        }
+    }
+}
 
 /// At join, on a terminal: share Claude files, and is this machine the seed?
 fn ask_share() -> anyhow::Result<Option<(PathBuf, bool)>> {
@@ -572,25 +611,43 @@ pub enum AgentCredentialsCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentMcpCmd {
-    /// Sign the fleet server in again to NAME, an MCP server it already brokers, at the same
-    /// URL (e.g. after `needs_login`): prints a link to open on any device (a phone works).
-    /// Adding a server, or pointing a name at another URL, is done on the fleet server
-    /// (`pooltime server mcp login`).
+    /// Sign the fleet server in to NAME, as Claude Code signs in to it here: run it on the
+    /// machine with the browser. Any remote MCP server this profile uses: a plugin's, the user
+    /// scope's, a project's `.mcp.json` or local scope (bound to that repo: inside a repo that
+    /// defines NAME, that repo's). The browser comes back to this machine
+    /// (`http://localhost:PORT/callback`), which hands the sign-in to the fleet server: a
+    /// server's `oauth` block (Slack's plugin) gives the client id and port, so no app of yours;
+    /// any other registers a client dynamically, on a free port. A name the broker has is signed
+    /// in again at its URL; a new one needs this machine allowed to add names
+    /// (`pooltime server secret allow-adopt MACHINE`). Pointing a name at another URL is done on
+    /// the fleet server (`pooltime server mcp login`).
     Login {
-        name: String,
-        /// The URL it is brokered at (default: the one the fleet server has for NAME); another
-        /// URL is refused.
+        #[arg(required_unless_present = "all")]
+        name: Option<String>,
+        /// Every remote server this profile and its projects use, one browser sign-in at a
+        /// time, except ones the broker has and that work, and names kept here
+        /// (`agent mcp use --skip`).
+        #[arg(long, conflicts_with_all = ["name", "url", "repo", "client_id", "client_secret", "callback_port"])]
+        all: bool,
+        /// With --all: only list what would be signed in, and what is left and why.
+        #[arg(long, requires = "all")]
+        dry_run: bool,
+        /// The URL (default: the broker's for NAME, else the configured one); another URL than
+        /// the broker's is refused.
         #[arg(long)]
         url: Option<String>,
         /// The profile id it is brokered for (default: this agent's default profile).
         #[arg(long)]
         profile: Option<String>,
-        /// The repo a repo-bound sign-in is for (its git remote, `github.com/OWNER/REPO`, or
-        /// its config sync key), as `pooltime server mcp login --repo` bound it.
+        /// The repo a project's sign-in is bound to (its git remote, `github.com/OWNER/REPO`,
+        /// or its config sync key). Default: the current repo, when it defines NAME (or the
+        /// broker has NAME for it).
         #[arg(long, value_name = "REPO")]
         repo: Option<String>,
         /// A client id registered with the server, for servers without dynamic client
-        /// registration (its redirect URL: `pooltime server mcp callback-url`).
+        /// registration (its redirect URL: `http://localhost:PORT/callback` with
+        /// --callback-port, else `pooltime server mcp callback-url`). Default: the server's
+        /// `oauth.clientId` in its config (a plugin's .mcp.json).
         #[arg(long)]
         client_id: Option<String>,
         /// Also read a client secret for --client-id from stdin (a terminal gets a hidden
@@ -600,7 +657,26 @@ pub enum AgentMcpCmd {
         /// OAuth scopes to ask for (space-separated); default: what the server advertises.
         #[arg(long)]
         scope: Option<String>,
+        /// The localhost port the browser comes back to (default: the config's
+        /// `oauth.callbackPort`, else a free one).
+        #[arg(long, value_name = "PORT")]
+        callback_port: Option<u16>,
+        /// Don't wait for the browser here, only print the link (to open on another device;
+        /// the default in an SSH session): with a config's localhost callback, finish with
+        /// `pbpaste | pooltime agent mcp finish` and the address the browser ended on copied;
+        /// without one, the browser comes back to the fleet server's public URL.
+        #[arg(long)]
+        no_listen: bool,
+        /// Sign in a server Claude Code doesn't use here (a rejected or unapproved `.mcp.json`
+        /// server, one turned off) without asking; without a terminal, it is refused otherwise.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
+    /// Finish a sign-in whose browser came back to a localhost address nothing listened on:
+    /// reads the whole address the browser ended on (`http://localhost:PORT/callback?code=…`)
+    /// from stdin (`pbpaste | pooltime agent mcp finish`), or asks for it at a terminal, hidden.
+    /// Never an argument: it holds a sign-in code, which a shell keeps in its history.
+    Finish,
     /// List the fleet server's brokered MCP servers and which this machine uses.
     List,
     /// Whether this machine uses brokered servers: `auto` (every role but `light`), `on` or
@@ -640,6 +716,23 @@ pub enum AgentMcpCmd {
         /// wanted).
         #[arg(long, conflicts_with_all = ["names", "all", "dry_run", "auto"])]
         restore: bool,
+        /// Delete the copy this machine holds of NAME's sign-in (one an unsettled move, or an
+        /// older pooltime, took out of Claude Code's store), putting it back nowhere; repeat for
+        /// more.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["names", "all", "dry_run", "auto", "restore"])]
+        drop: Vec<String>,
+    },
+    /// Stop treating NAME as moved from here, so the agent lifts its deny at its next pass.
+    /// Claude Code here then reaches the upstream again with the copy of the sign-in it kept,
+    /// which the broker already used: the provider may revoke the broker's sign-in for every
+    /// machine. Without --force, only says so.
+    Forget {
+        /// The moved servers (as `agent mcp list` names them).
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Do it.
+        #[arg(long)]
+        force: bool,
     },
     /// Claude Code's headersHelper for brokered servers: prints this machine's fleet token as
     /// an Authorization header, only for its own fleet server's proxy URL and never to a
@@ -711,11 +804,47 @@ fn unbroker_all(dir: &std::path::Path) -> anyhow::Result<()> {
             .map(|(path, n)| format!("{n} (in {path})")),
     );
     let settings = p.dir.join("settings.json");
+    // A used-up sign-in Claude Code still holds keeps its deny; a record of what was handed
+    // over that can't be read keeps everything as it is (fail closed).
+    let adopted = match agent::adopt::adopted_checked(dir, &p.id) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!(
+                "warning: {e:#}: brokered MCP servers and their denies left as they are (fix or \
+                 remove the file, then run this again)"
+            );
+            return Ok(());
+        }
+    };
+    let handed: Vec<&agent::adopt::AdoptedName> = adopted
+        .iter()
+        .filter(|a| a.handed.is_some() || a.unsettled)
+        .collect();
+    let kept = if handed.is_empty() {
+        Vec::new()
+    } else {
+        agent::adopt::still_held_copies(
+            &handed,
+            &crate::claude_code::mcp_oauth::stores(&p.dir, &home),
+        )
+        .0
+    };
+    for a in &kept {
+        println!("{}", agent::adopt::kept_deny_line(a));
+    }
+    if !kept.is_empty() {
+        println!(
+            "those deny entries stay after the agent is gone; to lift one, run pooltime agent mcp \
+             forget NAME --force first (then uninstall again)"
+        );
+    }
+    let keep_denied: Vec<String> = kept.iter().map(|a| a.url.clone()).collect();
     let place = agent::mcp::Place {
         claude_json: &cj,
         settings: &settings,
         state_dir: dir,
         profile: &p.id,
+        keep_denied: &keep_denied,
     };
     agent::mcp::apply(&place, &cfg.server, "", &[], agreed.as_ref())?;
     if agent::mcp::load_pool(dir, &p.id).written.is_some() {
@@ -762,6 +891,7 @@ async fn restore_held(
             client: None,
             sessions: agent::adopt::claude_processes,
             settle: agent::adopt::SETTLE,
+            retry_stuck: true,
         },
         force,
     )
@@ -895,8 +1025,287 @@ async fn agent_credentials(dir: &std::path::Path, cmd: AgentCredentialsCmd) -> a
     }
 }
 
+/// Ask `question` [y/N] at a terminal; `false` without one.
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
+}
+
+/// The terminal settings [`Hidden`] changed, for a signal that ends the process while it reads.
+static SAVED_TERMINAL: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+
+/// The signals that end a read at a terminal (`ISIG` stays on: Ctrl-C and Ctrl-\ still work).
+const ENDING_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+extern "C" fn restore_terminal_and_die(sig: libc::c_int) {
+    // SAFETY: tcsetattr, signal and raise are async-signal-safe; the settings were saved before
+    // this handler was installed.
+    unsafe {
+        if let Some(t) = SAVED_TERMINAL.get() {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, t);
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// [`restore_terminal_and_die`] for each of `ending` not ignored already (SIGHUP under nohup,
+/// say, stays ignored), and `paused` ignored; what each was, for [`restore_signals`].
+fn guard_signals(
+    ending: &[libc::c_int],
+    paused: &[libc::c_int],
+) -> Vec<(libc::c_int, libc::sigaction)> {
+    let mut previous = Vec::new();
+    // SAFETY: sigaction with zeroed structs filled in by the kernel; the handler only restores
+    // the saved terminal settings and re-raises.
+    unsafe {
+        for &sig in ending {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0
+                || old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = restore_terminal_and_die as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut new.sa_mask);
+            if libc::sigaction(sig, &new, &mut old) == 0 {
+                previous.push((sig, old));
+            }
+        }
+        for &sig in paused {
+            let mut ignore: libc::sigaction = std::mem::zeroed();
+            ignore.sa_sigaction = libc::SIG_IGN;
+            libc::sigemptyset(&mut ignore.sa_mask);
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, &ignore, &mut old) == 0 {
+                previous.push((sig, old));
+            }
+        }
+    }
+    previous
+}
+
+/// Put back what [`guard_signals`] changed.
+fn restore_signals(previous: Vec<(libc::c_int, libc::sigaction)>) {
+    for (sig, old) in previous {
+        // SAFETY: restoring an action sigaction gave back.
+        unsafe {
+            libc::sigaction(sig, &old, std::ptr::null_mut());
+        }
+    }
+}
+
+/// The terminal with no echo and no line editing (a terminal's line editing cuts a line at
+/// about 1 KiB; an address can be longer), signals still on; restored on drop, and by a signal
+/// that ends the process meanwhile (Ctrl-C, a closed terminal, a kill), unless that signal was
+/// ignored already. Ctrl-Z (`SIGTSTP`) is ignored while it reads.
+struct Hidden {
+    saved: libc::termios,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl Hidden {
+    fn start() -> std::io::Result<Hidden> {
+        // SAFETY: plain termios and sigaction calls on stdin, with zeroed structs filled in by
+        // the kernel; the handler only restores the saved settings and re-raises.
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _ = SAVED_TERMINAL.set(saved);
+            // Ctrl-Z would stop the process with the terminal left quiet: ignored while it reads.
+            let previous = guard_signals(&ENDING_SIGNALS, &[libc::SIGTSTP]);
+            let guard = Hidden { saved, previous };
+            let mut quiet = saved;
+            quiet.c_lflag &= !(libc::ICANON | libc::ECHO);
+            quiet.c_cc[libc::VMIN] = 1;
+            quiet.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(guard)
+        }
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        // SAFETY: restoring what `start` saved.
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
+            restore_signals(std::mem::take(&mut self.previous));
+        }
+    }
+}
+
+/// The address a browser ended on, for `mcp finish`: piped in (`pbpaste | pooltime agent mcp
+/// finish`), or pasted at a terminal with nothing echoed ([`Hidden`]).
+pub(crate) fn read_pasted_address() -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read, Write};
+    let mut stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        let mut v = String::new();
+        stdin.read_to_string(&mut v)?;
+        let v = v.trim().to_owned();
+        anyhow::ensure!(!v.is_empty(), "nothing on stdin");
+        return Ok(v);
+    }
+    eprint!("the address the browser ended on (hidden; or pipe it: pbpaste | pooltime agent mcp finish): ");
+    std::io::stderr().flush()?;
+    let hidden = Hidden::start()?;
+    let mut out = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        if stdin.read(&mut b)? == 0 {
+            break;
+        }
+        match b[0] {
+            b'\r' | b'\n' => break,
+            // Ctrl-D: stop (Ctrl-C is a signal, which restores the terminal).
+            4 => {
+                drop(hidden);
+                eprintln!();
+                anyhow::bail!("cancelled");
+            }
+            // Backspace.
+            8 | 127 => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    drop(hidden);
+    eprintln!();
+    let v = String::from_utf8(out)?.trim().to_owned();
+    anyhow::ensure!(!v.is_empty(), "nothing pasted");
+    Ok(v)
+}
+
+/// How one `agent mcp login` sign-in ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginOutcome {
+    SignedIn,
+    /// Only the link was printed (`--no-listen`, an SSH session): it ends in the browser.
+    LinkPrinted,
+    Failed,
+}
+
+/// One broker sign-in from this machine (`agent mcp login`): with a localhost callback (the
+/// config's port, else a free one), bind it, have the fleet server start the sign-in, open the
+/// browser and relay what comes back; with `no_listen`, only print the link. `local_ok`: the
+/// fleet server takes localhost callbacks (checked before anything is sent, so an older one
+/// never registers a client for nothing).
+async fn broker_login(
+    cfg: &AgentConfig,
+    profile: &str,
+    name: &str,
+    mut req: crate::fleet::proto::McpLoginRequest,
+    r: &agent::mcp_login::Resolved,
+    no_listen: bool,
+    local_ok: bool,
+) -> anyhow::Result<LoginOutcome> {
+    use crate::fleet::proto::{McpFinishAnswer, McpLoginAnswer};
+    use agent::mcp_login;
+    if r.from_config {
+        println!(
+            "  with its config's own client (oauth.clientId{}): no app of yours needed",
+            r.callback_port
+                .map(|p| format!(", callback port {p}"))
+                .unwrap_or_default()
+        );
+    }
+    let local = !no_listen || req.callback_port.is_some();
+    anyhow::ensure!(
+        !local || local_ok,
+        "the fleet server is too old to sign in with a localhost callback: update pooltime there \
+         (pooltime fleet update), or sign in with --no-listen (the browser then comes back to the \
+         fleet server, for a server with no oauth block)"
+    );
+    // Bound before the sign-in starts: a busy port stops it before anything happens. With no
+    // port of the config's, a free one (the client is registered dynamically with it).
+    let bound = if no_listen {
+        None
+    } else {
+        let b = mcp_login::bind(r.callback_port.unwrap_or(0))?;
+        req.callback_port = Some(b.port());
+        Some(b)
+    };
+    let body = fleet_call(
+        cfg,
+        reqwest::Method::POST,
+        &format!("/fleet/v1/mcp-broker/{profile}/{name}/login"),
+        Some(serde_json::to_value(&req)?),
+    )
+    .await?;
+    let a: McpLoginAnswer = serde_json::from_slice(&body)?;
+    let Some(port) = req.callback_port else {
+        super::server::print_login_link(name, &a.authorize_url, a.expires_ms);
+        return Ok(LoginOutcome::LinkPrinted);
+    };
+    let want = crate::fleet::server::mcp::local_redirect_uri(port);
+    anyhow::ensure!(
+        a.redirect_uri.as_deref() == Some(want.as_str()),
+        "the fleet server is too old to sign in with a localhost callback (it would send the \
+         browser to itself): update pooltime there (pooltime fleet update)"
+    );
+    let Some(bound) = bound else {
+        println!(
+            "Open this link in a browser to sign the fleet server in to {name}:\n\n{}\n",
+            a.authorize_url
+        );
+        println!(
+            "The browser then ends on {want}?code=… (a page that doesn't load): within 10 \
+             minutes, copy that whole address and run `pbpaste | pooltime agent mcp finish` (or \
+             `pooltime server mcp finish` on the fleet server, the same way)."
+        );
+        return Ok(LoginOutcome::LinkPrinted);
+    };
+    let state = mcp_login::state_of(&a.authorize_url)?;
+    println!(
+        "Sign in in the browser (opening it now; or open this link on this machine):\n\n{}\n",
+        a.authorize_url
+    );
+    let _ = super::client::open_browser(&a.authorize_url);
+    println!(
+        "waiting for the browser on {want} (up to {} minutes)…",
+        mcp_login::LOCAL_WAIT.as_secs() / 60
+    );
+    let rcfg = std::sync::Arc::new(cfg.clone());
+    let relay: mcp_login::Relay = std::sync::Arc::new(move |req| {
+        let cfg = rcfg.clone();
+        Box::pin(async move {
+            let body = fleet_call(
+                &cfg,
+                reqwest::Method::POST,
+                "/fleet/v1/mcp-broker/finish",
+                Some(serde_json::to_value(&req)?),
+            )
+            .await?;
+            Ok(serde_json::from_slice::<McpFinishAnswer>(&body)?)
+        })
+    });
+    let a = mcp_login::catch(bound, state, relay, mcp_login::LOCAL_WAIT).await?;
+    let (ok, msg) = mcp_login::describe(&a, name);
+    if ok {
+        println!("{msg}");
+        Ok(LoginOutcome::SignedIn)
+    } else {
+        eprintln!("{msg}");
+        Ok(LoginOutcome::Failed)
+    }
+}
+
 async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i32> {
-    use crate::fleet::proto::{McpBrokerList, McpLoginAnswer, McpLoginRequest};
+    use crate::fleet::proto::{McpBrokerList, McpFinishAnswer, McpLoginRequest};
     if let AgentMcpCmd::Header { fleet_dir } = cmd {
         use std::io::IsTerminal;
         anyhow::ensure!(
@@ -925,67 +1334,289 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
         AgentMcpCmd::Header { .. } => unreachable!("answered above"),
         AgentMcpCmd::Login {
             name,
+            all,
+            dry_run,
             url,
             profile,
             repo,
             client_id,
             client_secret,
             scope,
+            callback_port,
+            no_listen,
+            yes,
         } => {
+            use agent::mcp_login;
+            // Over SSH (or with no display) the browser isn't on this machine: its localhost
+            // never sees the callback, so only print the link, as with --no-listen.
+            let no_listen = no_listen || {
+                let far = super::client::headless();
+                if far {
+                    println!(
+                        "no browser on this machine (an SSH session): printing the link only; run \
+                         this on the machine with the browser to have it caught there"
+                    );
+                }
+                far
+            };
             let repo = repo
                 .as_deref()
                 .map(crate::fleet::server::mcp::repo_key_arg)
                 .transpose()?;
-            let profile = match profile {
-                Some(p) => p,
-                None => default_profile_id(&cfg)?,
-            };
-            let client_secret = if client_secret {
-                Some(super::server::read_secret_value("the client secret")?)
-            } else {
-                None
-            };
-            let url = match url {
-                Some(u) => u,
-                None => {
-                    let body = fleet_call(
-                        &cfg,
-                        reqwest::Method::GET,
-                        &format!("/fleet/v1/mcp-broker?profile={profile}&repos=1"),
-                        None,
+            let home = crate::config::home_dir().unwrap_or_default();
+            let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+            let prof = match &profile {
+                Some(p) => set.get(p).with_context(|| {
+                    format!(
+                        "this machine doesn't serve the profile {p} (it serves {}): run this \
+                         where it is served",
+                        set.all()
+                            .iter()
+                            .map(|x| x.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )
-                    .await?;
-                    let l: McpBrokerList = serde_json::from_slice(&body)?;
-                    match l
-                        .servers
-                        .into_iter()
-                        .find(|s| s.name == name && s.repo == repo)
-                    {
-                        Some(s) => s.url,
-                        None => anyhow::bail!(
-                            "{name} isn't brokered for {profile}: add it on the fleet server \
-                             (pooltime server mcp login {name} --url URL)"
-                        ),
-                    }
+                })?,
+                None => set.default(),
+            };
+            let profile = prof.id.clone();
+            let cj = crate::claude_code::Profile::from_dir(&prof.dir, &home).claude_json;
+            let json = match std::fs::read(&cj) {
+                Ok(b) => serde_json::from_slice(&b)
+                    .with_context(|| format!("{} isn't JSON", cj.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", cj.display())),
+            };
+            let user_settings: serde_json::Value = std::fs::read(prof.dir.join("settings.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(serde_json::Value::Null);
+            // The repo this runs in: its `.mcp.json` is read too, and its servers are meant.
+            let (tracked, roots) = cfg.sync_folders();
+            let here_dir = std::env::current_dir().ok().and_then(|d| {
+                let o = crate::fleet::git::git(&d, &["rev-parse", "--show-toplevel"]).ok()?;
+                o.status
+                    .success()
+                    .then(|| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            });
+            let here = here_dir
+                .as_deref()
+                .and_then(|d| agent::sync::repo_key(d, &roots));
+            // The folder's own trust (a trusted parent doesn't count), for what its settings
+            // may turn on.
+            let here_trusted = here_dir.as_ref().is_some_and(|d| {
+                json.get("projects")
+                    .and_then(|p| p.get(d.to_string_lossy().as_ref()))
+                    .and_then(|e| e.get("hasTrustDialogAccepted"))
+                    == Some(&serde_json::Value::Bool(true))
+            });
+            let plugins = agent::mcp::plugin_servers(
+                &prof.dir,
+                here_dir.as_deref().map(|dir| agent::mcp::Here {
+                    dir,
+                    trusted: here_trusted,
+                }),
+            );
+            let key = |d: &std::path::Path| agent::sync::repo_key(d, &roots);
+            // --all: only the repos config sync tracks, and the current one.
+            let allowed: Option<Vec<String>> = all.then(|| {
+                let mut keys: Vec<String> = tracked
+                    .iter()
+                    .filter(|d| d.is_dir())
+                    .filter_map(|d| agent::sync::repo_key(d, &roots))
+                    .collect();
+                keys.extend(here.clone());
+                keys.sort();
+                keys.dedup();
+                keys
+            });
+            let extra: Vec<std::path::PathBuf> = here_dir.into_iter().collect();
+            let managed = mcp_login::Managed::read(&mcp_login::PolicySources::system(&prof.dir));
+            let sources = mcp_login::Sources {
+                claude_json: &json,
+                plugins: &plugins,
+                extra_folders: &extra,
+                repo_key: &key,
+                user_settings: &user_settings,
+                repos: allowed.as_deref(),
+                managed: &managed,
+            };
+            let (targets, notes) = mcp_login::targets(&sources);
+            let body = fleet_call(
+                &cfg,
+                reqwest::Method::GET,
+                &format!("/fleet/v1/mcp-broker?profile={profile}&repos=1"),
+                None,
+            )
+            .await?;
+            let list = serde_json::from_slice::<McpBrokerList>(&body)?;
+            let (on_broker, local_ok) = (list.servers, list.local_callbacks);
+            let req_for =
+                |r: &mcp_login::Resolved, client_secret: Option<String>| McpLoginRequest {
+                    url: r.url.clone(),
+                    client_id: r.client_id.clone(),
+                    client_secret,
+                    scope: scope.clone(),
+                    repo: r.repo.clone(),
+                    callback_port: r.callback_port,
+                };
+            if !all {
+                let name = name.context("a server name, or --all")?;
+                let r = mcp_login::resolve(
+                    &name,
+                    &mcp_login::Flags {
+                        url,
+                        client_id,
+                        callback_port,
+                        client_secret,
+                        repo,
+                    },
+                    here.as_deref(),
+                    &on_broker,
+                    &targets,
+                )?;
+                let client_secret = if client_secret {
+                    Some(super::server::read_secret_value("the client secret")?)
+                } else {
+                    None
+                };
+                if r.off.is_none() && !managed.touching.is_empty() {
+                    eprintln!(
+                        "note: an organisation's policy for Claude Code is on this machine ({}); \
+                         what of it this can read doesn't refuse {}, but signed in, every machine \
+                         using the broker gets it",
+                        managed.touching.join("; "),
+                        r.label(&name)
+                    );
                 }
-            };
-            let req = McpLoginRequest {
-                url,
-                client_id,
-                client_secret,
-                scope,
-                repo,
-            };
+                if let Some(why) = &r.off {
+                    // The broker would hand it to every machine (into that repo's local scope,
+                    // which Claude Code connects without asking): the owner's call.
+                    eprintln!(
+                        "{} isn't used by Claude Code here: {why}. Signed in, every machine using \
+                         the broker gets it, and Claude Code there connects it without asking.",
+                        r.label(&name)
+                    );
+                    anyhow::ensure!(
+                        yes || confirm("sign it in anyway?")?,
+                        "not signed in (--yes signs it in without asking)"
+                    );
+                }
+                println!("signing the fleet server in to {}", r.label(&name));
+                let req = req_for(&r, client_secret);
+                let out = broker_login(&cfg, &profile, &name, req, &r, no_listen, local_ok).await?;
+                return Ok(if out == LoginOutcome::Failed { 1 } else { 0 });
+            }
+            // An older fleet server: stop before anything registers a client there.
+            anyhow::ensure!(
+                no_listen || local_ok,
+                "the fleet server is too old to sign in with a localhost callback: update \
+                 pooltime there first (pooltime fleet update)"
+            );
+            let (todo, left) =
+                mcp_login::plan_everything(&sources, &targets, &on_broker, &cfg.mcp_broker.skip)?;
+            for (label, why) in &left {
+                println!("  skip {label}: {why}");
+            }
+            for n in &notes {
+                println!("  skip {}: {}", n.label, n.why);
+            }
+            if todo.is_empty() {
+                println!("nothing to sign in: the broker has every server this profile uses");
+                return Ok(0);
+            }
+            println!(
+                "{} to sign in, one browser sign-in each: {}",
+                todo.len(),
+                todo.iter()
+                    .map(mcp_login::Target::label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if dry_run {
+                return Ok(0);
+            }
+            let (mut done, mut printed, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, t) in todo.iter().enumerate() {
+                println!(
+                    "\n[{}/{}] {}  {}",
+                    i + 1,
+                    todo.len(),
+                    t.label(),
+                    mcp_login::shown(&t.url)
+                );
+                let r = mcp_login::resolve(
+                    &t.name,
+                    &mcp_login::Flags {
+                        repo: t.repo.clone(),
+                        ..Default::default()
+                    },
+                    None,
+                    &on_broker,
+                    &targets,
+                );
+                let out = match r {
+                    Ok(r) => broker_login(
+                        &cfg,
+                        &profile,
+                        &t.name,
+                        req_for(&r, None),
+                        &r,
+                        no_listen,
+                        local_ok,
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("{e:#}");
+                        LoginOutcome::Failed
+                    }),
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        LoginOutcome::Failed
+                    }
+                };
+                match out {
+                    LoginOutcome::SignedIn => &mut done,
+                    LoginOutcome::LinkPrinted => &mut printed,
+                    LoginOutcome::Failed => &mut failed,
+                }
+                .push(t.label());
+            }
+            println!();
+            if !done.is_empty() {
+                println!("signed in: {}", done.join(", "));
+            }
+            if !printed.is_empty() {
+                println!(
+                    "link printed (finish each in the browser): {}",
+                    printed.join(", ")
+                );
+            }
+            if !failed.is_empty() {
+                println!("not signed in: {}", failed.join(", "));
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        AgentMcpCmd::Finish => {
+            let pasted = read_pasted_address()?;
+            let req = agent::mcp_login::finish_request(&pasted)?;
             let body = fleet_call(
                 &cfg,
                 reqwest::Method::POST,
-                &format!("/fleet/v1/mcp-broker/{profile}/{name}/login"),
+                "/fleet/v1/mcp-broker/finish",
                 Some(serde_json::to_value(&req)?),
             )
             .await?;
-            let a: McpLoginAnswer = serde_json::from_slice(&body)?;
-            super::server::print_login_link(&name, &a.authorize_url, a.expires_ms);
-            Ok(0)
+            let a: McpFinishAnswer = serde_json::from_slice(&body)?;
+            let (ok, msg) = agent::mcp_login::describe(&a, "the server");
+            if ok {
+                println!("{msg}");
+                Ok(0)
+            } else {
+                eprintln!("{msg}");
+                Ok(1)
+            }
         }
         AgentMcpCmd::List => {
             let body = fleet_call(
@@ -1097,7 +1728,26 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             dry_run,
             auto,
             restore,
+            drop,
         } => {
+            if !drop.is_empty() {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+                let profile = set.default();
+                let gone = agent::adopt::drop_held(dir, &profile.id, &drop)?;
+                for n in &drop {
+                    if !gone
+                        .iter()
+                        .any(|g| g == n || g.split(' ').next() == Some(n.as_str()))
+                    {
+                        println!("{n}: no held copy");
+                    }
+                }
+                for g in &gone {
+                    println!("{g}: held copy dropped (put back nowhere; sign in again with /mcp if you need it here)");
+                }
+                return Ok(0);
+            }
             if restore {
                 let (lines, ok) = restore_held(dir, &cfg, true).await?;
                 if lines.is_empty() {
@@ -1150,6 +1800,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 client: None,
                 sessions: agent::adopt::claude_processes,
                 settle: agent::adopt::SETTLE,
+                retry_stuck: true,
             })
             .await;
             let lines = agent::adopt::describe(&r);
@@ -1168,7 +1819,59 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 0
             })
         }
+        AgentMcpCmd::Forget { names, force } => {
+            let id = default_profile_id(&cfg)?;
+            let moved = agent::adopt::adopted_checked(dir, &id)?;
+            let known: Vec<&String> = names
+                .iter()
+                .filter(|n| moved.iter().any(|a| a.name == **n || a.label() == **n))
+                .collect();
+            for n in names.iter().filter(|n| !known.contains(n)) {
+                println!("{n}: not moved from here");
+            }
+            if known.is_empty() {
+                return Ok(1);
+            }
+            if !force {
+                for n in &known {
+                    println!(
+                        "{n}: the broker serves it with the sign-in moved from here, and Claude \
+                         Code here kept a copy the broker already used. Forgetting it lifts the \
+                         deny, so Claude Code here may refresh that copy: the provider may then \
+                         revoke the broker's sign-in for every machine. Run again with --force to \
+                         do it."
+                    );
+                }
+                return Ok(1);
+            }
+            let gone = agent::adopt::forget(dir, &id, &names)?;
+            for g in &gone {
+                println!("{g}: no longer treated as moved from here; the agent lifts its deny at its next pass");
+            }
+            Ok(0)
+        }
         AgentMcpCmd::Use { mode, skip } => {
+            // A name moved from here whose used-up copy Claude Code still holds can't be
+            // skipped: the broker serves it, and a sign-in here would reuse a refresh token
+            // the broker already used.
+            if let (Some(s), Ok(id)) = (&skip, default_profile_id(&cfg)) {
+                let home = crate::config::home_dir().unwrap_or_default();
+                let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+                let stores = crate::claude_code::mcp_oauth::stores(&set.default().dir, &home);
+                let blocked = agent::adopt::skip_blocked(dir, &id, &stores, s)?;
+                if !blocked.is_empty() {
+                    for n in &blocked {
+                        eprintln!(
+                            "{n}: not skipped: the broker serves it with the sign-in moved from \
+                             here, and Claude Code here still holds a copy the broker already \
+                             used, so using it here would reuse that refresh token (the provider \
+                             may revoke the broker's sign-in for every machine). To do it anyway: \
+                             pooltime agent mcp forget {n} --force, then skip it."
+                        );
+                    }
+                    return Ok(1);
+                }
+            }
             if let Some(m) = mode {
                 cfg.mcp_broker.mode = m;
             }
@@ -1231,12 +1934,17 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
     }
     let dir = paths.fleet_dir();
     match cmd {
-        AgentCmd::Join { code, code_file } => {
+        AgentCmd::Join {
+            code,
+            code_file,
+            force,
+        } => {
             let code = match (code, code_file) {
                 (Some(c), _) => c,
                 (None, Some(f)) => read_code_file(&f)?,
                 (None, None) => bail!("give a join code, or --code-file"),
             };
+            agent::check_join_server(&dir, &code, force)?;
             let (mut cfg, inference) = agent::join(&dir, &code).await?;
             println!("joined {} as machine {}", cfg.server, cfg.machine);
             // Profiles first, so the pool lands in the default profile actually served.
@@ -1271,6 +1979,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 }
                 cfg.share.seed = seed;
                 cfg.save(&dir)?;
+                seed_rules_dir(&cfg);
             }
             println!("{}", join_next_step(&cfg));
             Ok(0)
@@ -1319,6 +2028,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.save(&dir)?;
                 if id.is_empty() {
                     println!("secrets off; the agent takes the values it wrote out again");
+                    if let Some(note) = secrets_off_login_note(&cfg, std::env::consts::OS, &dir) {
+                        println!("{note}");
+                    }
                 } else {
                     println!(
                         "secrets go into {id}'s settings if it is the agent's default profile (within a minute)"
@@ -1372,6 +2084,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.share.server = true;
                 cfg.share.seed = seed;
                 cfg.save(&dir)?;
+                seed_rules_dir(&cfg);
                 println!(
                     "syncing Claude files through the fleet server as {} (a running agent picks this up within seconds)",
                     if seed {
@@ -1557,6 +2270,31 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             println!("{}", inbox.display());
             Ok(0)
         }
+        AgentCmd::MoveGit {
+            action,
+            repo,
+            move_id,
+        } => {
+            use crate::fleet::agent::moves::gitssh;
+            if action == gitssh::PROBE {
+                println!("{}", gitssh::probe_line()?);
+                return Ok(0);
+            }
+            let cfg = AgentConfig::load(&dir)?;
+            let state = crate::fleet::agent::runner::state_dir(&cfg);
+            let move_id = move_id.context("no move id")?;
+            let mut cmd = match action.as_str() {
+                gitssh::UPLOAD_PACK => gitssh::upload_pack(&state, &move_id)?,
+                gitssh::RECEIVE_PACK => {
+                    let repos = cfg.all_repos();
+                    let repo = repo.context("no repo named")?;
+                    gitssh::receive_pack(&state, &repos, &repo, &move_id)?
+                }
+                other => bail!("no move-git action {other}"),
+            };
+            let status = cmd.status().context("running git")?;
+            Ok(status.code().unwrap_or(1))
+        }
         AgentCmd::Mcp(cmd) => agent_mcp(&dir, cmd).await,
         AgentCmd::Credentials(cmd) => agent_credentials(&dir, cmd).await,
         AgentCmd::Trust { repos, all } => {
@@ -1595,9 +2333,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             report.lines.extend(sync_checks(&cfg, &dir));
             // `bw` runs (and may wait for another secrets command): off the async workers.
             report.lines.extend(
-                tokio::task::spawn_blocking(super::secrets::doctor_checks)
-                    .await
-                    .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
+                tokio::task::spawn_blocking({
+                    let takes = cfg.takes_secrets_login(std::env::consts::OS, &dir);
+                    move || super::secrets::doctor_checks(takes)
+                })
+                .await
+                .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
             );
             let home = crate::config::home_dir();
             // As the service resolves them, not from this shell's CLAUDE_CONFIG_DIR.
@@ -1753,6 +2494,19 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     }
                 }
             }
+            // Without the agent nothing listens on the inference relay: profiles using it go back
+            // to the pool's own URL.
+            if !print {
+                if let Ok(cfg) = AgentConfig::load(&dir) {
+                    let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                    for d in agent::inference::restore_direct(&cfg, env_dir, Some(&paths.home)) {
+                        println!(
+                            "{} uses the pool's own URL again (the inference relay is gone with the agent)",
+                            d.join("settings.json").display()
+                        );
+                    }
+                }
+            }
             // Without the agent nothing keeps the broker's entries working: give them back.
             if let Err(e) = unbroker_all(&dir) {
                 eprintln!("warning: brokered MCP servers not given back: {e:#}");
@@ -1840,6 +2594,30 @@ fn init_logging() {
         .try_init();
 }
 
+/// What `agent share --secrets-profile ""` adds about the fleet's Bitwarden login (`cfg` as
+/// saved): on a Mac that took it and no longer does, that it stops too, and how to keep it; on
+/// one that still takes it, that it does. Nothing where it never comes.
+fn secrets_off_login_note(
+    cfg: &AgentConfig,
+    os: &str,
+    fleet_dir: &std::path::Path,
+) -> Option<&'static str> {
+    if os != "macos" || cfg.role == crate::fleet::proto::MachineRole::Light {
+        return None;
+    }
+    if cfg.takes_secrets_login(os, fleet_dir) {
+        return (cfg.secrets.fleet_login != Some(true)).then_some(
+            "The fleet's Bitwarden login still comes here: to stop it too, set fleet_login = \
+             false under [secrets] in ~/.pooltime/fleet/agent.toml.",
+        );
+    }
+    (cfg.secrets.fleet_login.is_none()).then_some(
+        "This also stops the fleet's Bitwarden login coming here (a copy already saved stays, \
+         no longer updated). To keep taking it, set fleet_login = true under [secrets] in \
+         ~/.pooltime/fleet/agent.toml.",
+    )
+}
+
 async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let (Ok(mut term), Ok(mut int)) = (
@@ -1859,8 +2637,75 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
 
+    /// The disposition of `sig` now.
+    fn disposition(sig: libc::c_int) -> libc::sighandler_t {
+        // SAFETY: reading the action only.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut old), 0);
+            old.sa_sigaction
+        }
+    }
+
+    #[test]
+    fn the_hidden_read_leaves_ignored_signals_ignored_and_pauses_ctrl_z() {
+        // Signals no other code here touches: one ignored already, one at its default.
+        let (ignored, default, paused) = (libc::SIGVTALRM, libc::SIGPROF, libc::SIGTTOU);
+        // SAFETY: setting dispositions of signals nothing else in the tests uses.
+        unsafe {
+            libc::signal(ignored, libc::SIG_IGN);
+            libc::signal(default, libc::SIG_DFL);
+            libc::signal(paused, libc::SIG_DFL);
+        }
+        let ours = restore_terminal_and_die as *const () as libc::sighandler_t;
+        let previous = guard_signals(&[ignored, default], &[paused]);
+        assert_eq!(disposition(ignored), libc::SIG_IGN);
+        assert_eq!(disposition(default), ours);
+        assert_eq!(disposition(paused), libc::SIG_IGN);
+        restore_signals(previous);
+        assert_eq!(disposition(ignored), libc::SIG_IGN);
+        assert_eq!(disposition(default), libc::SIG_DFL);
+        assert_eq!(disposition(paused), libc::SIG_DFL);
+        // SAFETY: as above.
+        unsafe {
+            libc::signal(ignored, libc::SIG_DFL);
+        }
+    }
+
     fn cfg() -> AgentConfig {
         AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into())
+    }
+
+    #[test]
+    fn turning_secrets_off_says_what_happens_to_the_bitwarden_login() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        // Off with setup's mark: the login stops too, unless fleet_login = true.
+        std::fs::write(
+            d.path()
+                .join(crate::fleet::agent::config::SETUP_SECRETS_MARK),
+            "",
+        )
+        .unwrap();
+        let note = secrets_off_login_note(&c, "macos", d.path()).unwrap();
+        assert!(
+            note.contains("also stops") && note.contains("fleet_login = true"),
+            "{note}"
+        );
+        c.secrets.fleet_login = Some(true);
+        assert_eq!(secrets_off_login_note(&c, "macos", d.path()), None);
+        c.secrets.fleet_login = Some(false);
+        assert_eq!(secrets_off_login_note(&c, "macos", d.path()), None);
+        // Without the mark (joined before it): it still comes, and how to stop it.
+        let bare = tempfile::tempdir().unwrap();
+        c.secrets.fleet_login = None;
+        let note = secrets_off_login_note(&c, "macos", bare.path()).unwrap();
+        assert!(
+            note.contains("still comes") && note.contains("fleet_login = false"),
+            "{note}"
+        );
+        // Never on Linux.
+        assert_eq!(secrets_off_login_note(&c, "linux", d.path()), None);
     }
 
     #[test]

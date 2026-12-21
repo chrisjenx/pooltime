@@ -55,7 +55,8 @@ same on macOS and Linux and safe to re-run. It:
    put into that profile (`pooltime agent share --secrets-profile <profile id>`). A machine already
    syncing, through the server or a folder, or already taking secrets into a profile, is left as it
    is. `--no-share` / `--no-secrets` on `add-machine` or `fleet onboard` (or the variables below)
-   leave either off. Each is decided once per machine (a marker beside `agent.toml` records it):
+   leave either off; `--no-secrets` also keeps the fleet server's Bitwarden login off the machine
+   (`fleet_login = false` under `[secrets]` in `agent.toml`, see [Deploy keys](secrets.md)). Each is decided once per machine (a marker beside `agent.toml` records it):
    running the script again never turns on what was left off, or turned off since; only when it
    couldn't (an older pooltime, a failure) does a later run try again, and a machine joining
    afresh (no `agent.toml`) is asked again;

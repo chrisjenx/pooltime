@@ -26,6 +26,119 @@ outside the repository. Never write an absolute path containing a home directory
 `/Users/<name>/...` or `/home/<name>/...`.
 ";
 
+/// A rule for every Claude Code session on every machine: what a fleet machine is (temporary,
+/// unattended, holding none of the user's keys) and the pooltime commands that stand in for what
+/// it lacks. Sessions outside this repo know nothing of pooltime otherwise. Kept current by
+/// [`keep_fleet_rule`].
+pub(super) const FLEET_RULE: &str = "pooltime-fleet.md";
+pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet
+
+You run on one machine of the user's pooltime fleet, and can be moved to another at any time.
+Treat every machine as temporary, the user's laptop too (being there only means the user can
+watch): this checkout, `/tmp` and anything else on disk can be deleted at any moment, nobody
+is at the machine, and the user can't set things up on it for you.
+`hostname -s` says where you are; the `fleet_machines` tool lists the others.
+
+**Keep what matters where it lasts.**
+- Code and docs: commit and push as you go.
+- Work, follow-ups and their status: the project's issue tracker and its PRs (GitHub unless the
+  project uses another), not files or memory.
+- What a later session must know (decisions, preferences, gotchas): project memory, which syncs
+  to every machine.
+- Keys, tokens and secret files: the user's Bitwarden, through `pooltime secrets`.
+- Anything else worth keeping (artifacts, data): storage the project already uses, never only
+  this disk.
+
+**Scratch files go in your checkout**, in `.scratch/` at its top
+(`mkdir -p .scratch && echo '*' > .scratch/.gitignore`; leave the repo's `.gitignore` alone),
+never in `/tmp`, the job's `tmp` folder, `~/Downloads` or loose in your home: a move carries
+the checkout (less secrets and build output) and the hidden tool folders you used, not those,
+and they may be deleted to free disk. `.scratch/` is as temporary as the checkout. Clone other
+repos outside the checkout: one inside it blocks a move.
+
+**Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
+machines. `pooltime secrets list [<collection>]` shows what exists;
+`pooltime secrets run <collection> [--only NAME,...] -- <cmd>` runs a command with them in its
+environment, masked in its output; an SSH key: `pooltime secrets run <collection> --only KEY --
+ssh-agent bash -c 'ssh-add - <<<\"$KEY\" && ./deploy.sh'`.
+A missing key: ask the user to add it from their own machine (`pooltime secrets add`).
+
+**Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
+login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
+
+**Sessions.** The `pooltime-fleet` tools (when this profile has them) start, move
+(`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any
+machine: ask it for something or hand it work.
+
+**Clean up after yourself.** When a piece of work is done or merged, first keep what should last
+(above), then remove what you made: your worktrees and branches, build output, scratch files,
+background processes, emulators and dev servers, and the sessions you started (`fleet_remove`).
+pooltime's own cleanup is only a backstop.
+
+**Run headless where nobody watches.** On a `remote` machine (see `fleet_machines`), run
+emulators, simulators and browsers without a window (`emulator -no-window`, `xcrun simctl boot`
+without Simulator.app, `--headless`); it saves memory and CPU.
+
+**Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
+`<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
+the fleet server. Use them for the task at hand, never for secrets.
+
+**Blocked by this machine** (a missing key, tool or sign-in)? Check `pooltime secrets list` and
+`pooltime agent doctor` first.
+";
+
+/// In a shared folder: the sha256 of the fleet rule as last written (`""`: the user's own).
+const FLEET_RULE_MARKER: &str = ".pooltime-fleet-rule";
+
+/// sha256 of earlier [`FLEET_RULE_TEXT`]s: a copy still holding one is pooltime's to update.
+/// Add the old text's hash here whenever the text changes.
+const FLEET_RULE_PAST: &[&str] = &[
+    // Before the line on what a move carries from outside the worktree.
+    "19ea0c71103905a4dbe0fcdd346faafd41191b539aa9b17b6d8269eefcc0195d",
+    // Before the rule was rewritten for lasting work, sessions, headless tools and cleanup.
+    "daf66151d72dc8fa353c79dc1f74d17132c550f1f264516c30c5adb37779b13e",
+    // Before it said how `ssh` reaches every machine.
+    "240689e188248cc68a642a31febdc6e2de74206200bc63e2e365a7307e237a14",
+    // Before scratch files went in the checkout's `.scratch/`.
+    "ea02f14fdd678174586f2a00e0bcc831800f4b0b7b43ee3c3673c1858826539a",
+];
+
+/// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
+/// (`None`: never offered on this machine); the result is the value to keep for next time.
+/// - no file: written the first time only (a deletion afterwards is the user's choice);
+/// - a file holding this text, the text written last or an earlier version's: pooltime's, so
+///   brought up to this version's text;
+/// - any other file (edited by hand, or the user's own): left alone.
+pub(super) fn keep_fleet_rule(rules: &Path, last: Option<&str>) -> Result<Option<String>> {
+    keep_rule(
+        &rules.join(FLEET_RULE),
+        last,
+        FLEET_RULE_TEXT,
+        FLEET_RULE_PAST,
+    )
+}
+
+/// [`keep_fleet_rule`] for `file`, its current `text` and the hashes of its earlier texts.
+fn keep_rule(file: &Path, last: Option<&str>, text: &str, past: &[&str]) -> Result<Option<String>> {
+    let now = crate::fleet::sync::sha256_hex(text.as_bytes());
+    let have = match std::fs::read(file) {
+        Ok(b) => Some(crate::fleet::sync::sha256_hex(&b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+    };
+    let ours = |s: &str| s == now || last == Some(s) || past.contains(&s);
+    match have {
+        None if last.is_some() => Ok(last.map(str::to_owned)),
+        // Never offered here and not ours: "" matches no hash, so it stays the user's.
+        Some(s) if !ours(&s) => Ok(Some(last.unwrap_or_default().to_owned())),
+        Some(s) if s == now => Ok(Some(now)),
+        _ => {
+            atomic_write(file, text.as_bytes(), 0o644)?;
+            Ok(Some(now))
+        }
+    }
+}
+
 /// Stands for the home directory in shared copies, so paths fit every machine.
 pub const HOME_MARK: &str = "@@POOLTIME_HOME@@";
 
@@ -258,6 +371,9 @@ impl Sharer {
         if let Err(e) = self.add_paths_rule() {
             st.problems.push(format!("paths rule: {e:#}"));
         }
+        if let Err(e) = self.keep_fleet_rule() {
+            st.problems.push(format!("fleet rule: {e:#}"));
+        }
         for f in self.cfg.files.clone() {
             let res = self.sync_file(&self.config_dir.join(&f), &format!("config/{f}"));
             Self::count(&mut st, res, &f);
@@ -286,6 +402,29 @@ impl Sharer {
             std::fs::write(rules.join(PATHS_RULE), PATHS_RULE_TEXT)?;
         }
         self.state.insert(mark.to_owned(), String::new());
+        Ok(())
+    }
+
+    /// Keep the fleet rule current ([`keep_fleet_rule`]), once the rules folder is there. What
+    /// was written last is kept in the share, not per machine: the rules folder is shared, so a
+    /// machine that joins (or is rebuilt) after the rule was deleted doesn't bring it back.
+    fn keep_fleet_rule(&mut self) -> Result<()> {
+        let rules = self.config_dir.join("rules");
+        if !rules.is_dir() {
+            return Ok(());
+        }
+        let marker = self.cfg.dir.join(FLEET_RULE_MARKER);
+        let last = match std::fs::read_to_string(&marker) {
+            Ok(s) => Some(s.trim().to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", marker.display())),
+        };
+        let next = keep_fleet_rule(&rules, last.as_deref())?;
+        if next != last {
+            if let Some(v) = next {
+                atomic_write(&marker, v.as_bytes(), 0o644)?;
+            }
+        }
         Ok(())
     }
 
@@ -926,6 +1065,22 @@ pub(super) fn set_key(v: &mut Value, key: &str, x: Value) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_fleet_rule_stays_short_and_keeps_its_old_text() {
+        // Every session reads it.
+        assert!(
+            FLEET_RULE_TEXT.len() < 3400,
+            "{} bytes",
+            FLEET_RULE_TEXT.len()
+        );
+        // Changed the text? Add the old text's sha256 (this value) to `FLEET_RULE_PAST`, or
+        // installed copies stop updating; then update the hash here.
+        assert_eq!(
+            crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
+            "9d4fdc6716b36604f12ade78c480254e0861f72d55b696ed9f3fc971ec036be4"
+        );
+    }
+
     struct Fx {
         _tmp: tempfile::TempDir,
         share: PathBuf,
@@ -1395,6 +1550,85 @@ machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
             project_dir_name(Path::new("/Users/me/.claude-x/a.b")),
             "-Users-me--claude-x-a-b"
         );
+    }
+
+    #[test]
+    fn the_fleet_rule_is_kept_current_until_the_user_takes_it_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path();
+        let file = rules.join(FLEET_RULE);
+        let now = crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes());
+        // First time: written.
+        let last = keep_fleet_rule(rules, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), FLEET_RULE_TEXT);
+        assert_eq!(last.as_deref(), Some(now.as_str()));
+        // A copy still holding what was written last (an older version's text): updated.
+        std::fs::write(&file, "older pooltime text").unwrap();
+        let old = crate::fleet::sync::sha256_hex(b"older pooltime text");
+        let last = keep_fleet_rule(rules, Some(&old)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), FLEET_RULE_TEXT);
+        assert_eq!(last.as_deref(), Some(now.as_str()));
+        // Edited by hand: left alone, now and later.
+        std::fs::write(&file, "edited").unwrap();
+        let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
+        let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited");
+        // Deleted: never made again.
+        std::fs::remove_file(&file).unwrap();
+        let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
+        keep_fleet_rule(rules, last.as_deref()).unwrap();
+        assert!(!file.exists());
+        // The user's own file there before pooltime ever offered it: never overwritten.
+        std::fs::write(&file, "theirs").unwrap();
+        let last = keep_fleet_rule(rules, None).unwrap();
+        let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
+        keep_fleet_rule(rules, last.as_deref()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn an_unedited_copy_of_an_earlier_fleet_rule_is_updated() {
+        let (earlier, text) = ("rule v1\n", "rule v2\n");
+        let past = [crate::fleet::sync::sha256_hex(earlier.as_bytes())];
+        let past: Vec<&str> = past.iter().map(String::as_str).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FLEET_RULE);
+        // A machine that never wrote it (its copy came through sync) still updates it.
+        std::fs::write(&file, earlier).unwrap();
+        let now = crate::fleet::sync::sha256_hex(text.as_bytes());
+        let last = keep_rule(&file, None, text, &past).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(last.as_deref(), Some(now.as_str()));
+        // One edited by hand stays as it is.
+        std::fs::write(&file, format!("{earlier}my own line\n")).unwrap();
+        keep_rule(&file, None, text, &past).unwrap();
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .ends_with("my own line\n"));
+    }
+
+    #[test]
+    fn in_a_shared_folder_a_deleted_fleet_rule_stays_deleted_for_new_machines() {
+        let f = fx();
+        for h in &f.homes {
+            write(&h.join(".claude/rules/mine.md"), "mine");
+        }
+        let mut a = sharer(&f, 0, true);
+        a.tick(&[]);
+        let rule = f.share.join("config/rules").join(FLEET_RULE);
+        assert_eq!(std::fs::read_to_string(&rule).unwrap(), FLEET_RULE_TEXT);
+        let mut b = sharer(&f, 1, false);
+        b.tick(&[]);
+        assert!(f.homes[1].join(".claude/rules").join(FLEET_RULE).exists());
+        std::fs::remove_file(&rule).unwrap();
+        a.tick(&[]);
+        b.tick(&[]);
+        // A machine with no state of its own (rebuilt) joins: still gone.
+        let _ = std::fs::remove_dir_all(f.homes[1].join(".pooltime"));
+        let mut c = sharer(&f, 1, false);
+        c.tick(&[]);
+        a.tick(&[]);
+        assert!(!rule.exists());
     }
 
     #[test]

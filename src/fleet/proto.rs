@@ -15,6 +15,17 @@ pub const VERSION_HEADER: &str = "x-pooltime-fleet";
 /// (an older server) commands are handed out once and never again, so an agent need not dedup.
 pub const ACKS_HEADER: &str = "x-pooltime-fleet-acks";
 
+/// Where a machine sends its Claude Code's inference for the pool the server runs in:
+/// `<INFERENCE_PATH>/v1/messages` and so on (machine tokens only). See
+/// [`crate::fleet::agent::inference`]. Outside the protocol version check: this route and
+/// [`CLIENT_AUTH_HEADER`] must stay as they are across protocol versions.
+pub const INFERENCE_PATH: &str = "/fleet/v1/inference";
+
+/// On an inference relay call: the `Authorization` Claude Code sent (its pool key), moved aside so
+/// `Authorization` can carry the machine's fleet token. The server puts it back before the pool
+/// sees the request.
+pub const CLIENT_AUTH_HEADER: &str = "x-pooltime-client-authorization";
+
 /// Capability name an agent lists for each command kind it can run.
 pub mod capability {
     pub const DISPATCH: &str = "dispatch";
@@ -80,6 +91,28 @@ pub mod capability {
     /// `ssh` are installed. A source is asked to ([`super::Command::MoveStart`]'s `rsync`) only
     /// when both ends list it and the target takes shells from the source.
     pub const MOVE_RSYNC: &str = "move_rsync";
+    /// Checks a move before the session is told anything ([`super::Command::MoveSurvey`] on
+    /// the source, [`super::Command::MoveCheck`] on the target): the server runs the check only
+    /// when the target lists it, and asks the source first only when it lists it too.
+    pub const MOVE_CHECK: &str = "move_check";
+    /// Closes its record of a move it took a session in (`running` to `done`) once the server
+    /// confirms the session runs there ([`super::Command::MoveFinish`] to the target); older
+    /// agents leave it at `running`.
+    pub const MOVE_CLOSE: &str = "move_close";
+    /// Moves a session's whole work tree (tracked, untracked and ignored files) minus build
+    /// output, secrets and links, checks it against the source's file list and tree hash before
+    /// the switch, and asks the session to clean its build output first; the source removes the
+    /// verified worktree with `git worktree remove` ([`super::Command::MoveStart`]'s `tree`).
+    /// Used only when both ends list it; otherwise a move carries the selected ignored files.
+    pub const MOVE_TREE: &str = "move_tree";
+    /// A moved session's commits go between the machines with git over fleet SSH: the target
+    /// fetches them from the source's repo, else the source pushes them into the target's,
+    /// else they go through the git remote (a temporary branch `pooltime/move/<move id>`,
+    /// commits only); the pack then carries only the uncommitted work. The source pins the
+    /// session's commit in `refs/pooltime/moving/<session>/<move>` for it. Used only when both
+    /// ends list it ([`super::Command::MoveStart`]'s `git`); otherwise a `git bundle` in the
+    /// pack carries the commits.
+    pub const MOVE_GIT_SSH: &str = "move_git_ssh";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -315,6 +348,32 @@ pub struct Resources {
     /// Claude Code files shared with the other machines; `None` when sharing is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share: Option<ShareStatus>,
+    /// Whether this machine has the fleet's Bitwarden login (`pooltime secrets`, macOS only);
+    /// `None` off macOS and from older agents. Never a value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secrets_login: Option<SecretsLoginStatus>,
+}
+
+/// Where a machine's Bitwarden login for `pooltime secrets` comes from (`docs/secrets.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsLoginStatus {
+    /// `fleet` (the fleet server's login, saved here by the agent), `own` (one typed here with
+    /// `pooltime secrets setup`) or `none`. A string, so a newer agent's word never fails an
+    /// older server's report.
+    pub state: String,
+    /// The machine takes the fleet server's login (macOS, not `light`, unless
+    /// `[secrets] fleet_login` says otherwise).
+    pub takes: bool,
+    /// What keeps it from having the fleet's login, in words (never a value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Something to know that isn't a fault (the server has no login yet), in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The fleet server has a login that differs from the one here, not saved yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// How this machine's side of the shared Claude Code files stands.
@@ -945,6 +1004,9 @@ pub mod server_capability {
     pub const SESSION_MODEL: &str = "session_model";
     /// Relays SSH connections to machines (`/fleet/v1/ssh`, `pooltime ssh`).
     pub const SSH: &str = "ssh";
+    /// Checks a move before its session is told anything (the `checking` step), and runs only
+    /// that check for a move asked for with `"check": true` (an older server would move it).
+    pub const MOVE_CHECK: &str = "move_check";
 }
 
 /// `POST /fleet/v1/ssh`: a machine or the admin view asks for one SSH connection to `machine`.
@@ -1092,6 +1154,40 @@ impl std::fmt::Debug for SecretsAnswer {
     }
 }
 
+/// The fleet account's Bitwarden login (`pooltime secrets`): `GET /fleet/v1/secrets/login`
+/// hands it to machines, `PUT` takes it from one (`pooltime secrets share`). Credentials: never
+/// logged (`Debug` prints none of them).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsLogin {
+    pub client_id: String,
+    pub client_secret: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SecretsLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretsLogin { … }")
+    }
+}
+
+/// `GET /fleet/v1/secrets/login`: the login, or `None` when the server holds none (never set,
+/// or removed: agents then take out the copy they saved).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsLoginAnswer {
+    pub login: Option<SecretsLogin>,
+    /// When it was last set (ms since the epoch); 0 with none.
+    pub updated_ms: u64,
+}
+
+/// `PUT /fleet/v1/secrets/login`'s answer: whether the server's login changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsLoginShareAnswer {
+    pub changed: bool,
+}
+
 /// `POST /fleet/v1/secrets/adopt`: a sign-in a machine's agent read from a command-line tool
 /// (`gh auth token`, …), to hand to every machine as secrets. Credentials: never logged.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1227,6 +1323,11 @@ pub struct McpBrokerList {
     /// Why it doesn't, when it doesn't (for `pooltime agent doctor`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_mcp_off: Option<String>,
+    /// The server takes sign-ins with a localhost callback ([`McpLoginRequest::callback_port`])
+    /// and their relay ([`McpFinishRequest`]); `false` from an older server, which would
+    /// ignore the port and register a client with its own callback instead.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_callbacks: bool,
 }
 
 /// Where the fleet server proxies the pool's MCP for machines (machine tokens only).
@@ -1251,6 +1352,12 @@ pub struct McpLoginRequest {
     /// Bind the sign-in to this repo (its config sync key): machines use it in that repo only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Sign in like a Claude Code plugin: the browser comes back to
+    /// `http://localhost:PORT/callback` on the machine it runs on (the redirect a server's
+    /// pre-registered public client allows, e.g. Slack's), not to the fleet server; that machine
+    /// relays the code ([`McpFinishRequest`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
 }
 
 impl std::fmt::Debug for McpLoginRequest {
@@ -1261,6 +1368,7 @@ impl std::fmt::Debug for McpLoginRequest {
             .field("client_secret", &self.client_secret.as_ref().map(|_| "…"))
             .field("scope", &self.scope)
             .field("repo", &self.repo)
+            .field("callback_port", &self.callback_port)
             .finish()
     }
 }
@@ -1271,6 +1379,48 @@ impl std::fmt::Debug for McpLoginRequest {
 pub struct McpLoginAnswer {
     pub authorize_url: String,
     pub expires_ms: u64,
+    /// Where the browser comes back to (absent from a server older than localhost callbacks,
+    /// which ignores `callback_port`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+}
+
+/// `POST /fleet/v1/mcp-broker/finish`: what the browser came back with to a localhost callback,
+/// relayed by the machine that caught it. The code and state are credentials: never logged.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpFinishRequest {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The authorization server's `error` (the owner said no).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for McpFinishRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpFinishRequest")
+            .field("code", &self.code.as_ref().map(|_| "…"))
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a relayed sign-in ended: `signed-in`, `unknown-state` (never issued, already used or
+/// expired) or `failed` (with `error`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpFinishAnswer {
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What stopped a session, as the assistant's peek classifies it.
@@ -1404,6 +1554,15 @@ pub struct ReportAnswer {
     /// The pooltime version the fleet wants its machines on. Left out by older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<FleetUpdate>,
+    /// The server relays inference to the pool it runs in ([`INFERENCE_PATH`]), so machines
+    /// point their Claude Code at their agent's loopback relay. Left out (false) by older
+    /// servers and by a server that runs in no pool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inference_relay: bool,
+    /// With `inference_relay`: the URLs machines may know the relayed pool by (its network
+    /// names with its port, `inference_url`). A profile using one of them moves to the relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inference_relay_urls: Vec<String>,
 }
 
 /// Which pooltime version a fleet's machines follow (`pooltime server update-policy`).
@@ -1601,6 +1760,9 @@ fn github_projects_are_owner_slash_repo_and_safe() {
 #[serde(rename_all = "snake_case")]
 pub enum MoveStep {
     Requested,
+    /// The machines check the move before the session is told anything
+    /// ([`capability::MOVE_CHECK`]).
+    Checking,
     WindingDown,
     Stopping,
     Packing,
@@ -1652,6 +1814,218 @@ pub struct Skipped {
     pub why: String,
 }
 
+/// What one check of a move is about ([`CheckFinding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    /// The source's checkout (a rebase in progress and the like).
+    Checkout,
+    /// The session's repo on the target: there, or to be cloned.
+    Repo,
+    /// Where the session would go on the target.
+    Destination,
+    /// Free disk on the target.
+    Disk,
+    /// git on the target.
+    Git,
+    /// Claude Code on the target.
+    Claude,
+    /// The session's profile on the target.
+    Profile,
+    /// The move's size against the pack's and rsync's limits.
+    Size,
+    /// The session itself (its row, folder or transcript) on the source.
+    Session,
+    /// A machine could not run the check.
+    Agent,
+    /// How the session's commits would go ([`capability::MOVE_GIT_SSH`]): its finding names
+    /// the [`GitWay`].
+    GitPath,
+    /// A kind a newer agent has that this build doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One thing a move's check found: a `blocking` one ends the move before the session is told
+/// anything; the others are said with it. `text` is for people and names no absolute path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFinding {
+    pub kind: CheckKind,
+    pub text: String,
+    #[serde(default)]
+    pub blocking: bool,
+    /// A [`CheckKind::GitPath`] finding's way: the one the move takes. Older agents and servers
+    /// leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub way: Option<GitWay>,
+}
+
+impl CheckFinding {
+    /// A finding that ends the move.
+    pub fn block(kind: CheckKind, text: impl Into<String>) -> CheckFinding {
+        CheckFinding {
+            kind,
+            text: text.into(),
+            blocking: true,
+            way: None,
+        }
+    }
+
+    /// A finding said with the move.
+    pub fn note(kind: CheckKind, text: impl Into<String>) -> CheckFinding {
+        CheckFinding {
+            kind,
+            text: text.into(),
+            blocking: false,
+            way: None,
+        }
+    }
+
+    /// The [`CheckKind::GitPath`] finding saying the move's commits go `way`.
+    pub fn git_way(way: GitWay, text: impl Into<String>) -> CheckFinding {
+        CheckFinding {
+            kind: CheckKind::GitPath,
+            text: text.into(),
+            blocking: false,
+            way: Some(way),
+        }
+    }
+}
+
+/// Which ways over fleet SSH a move's commits may take, as the server's trust rules allow
+/// them ([`capability::MOVE_GIT_SSH`] on both ends). The git remote is always the last way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitRoutes {
+    /// The source takes shells from the target: the target may fetch from the source's repo.
+    pub fetch: bool,
+    /// The target takes shells from the source: the source may push into the target's repo.
+    pub push: bool,
+}
+
+/// The way a move's commits go ([`capability::MOVE_GIT_SSH`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitWay {
+    /// The target fetches them from the source's repo over fleet SSH.
+    Fetch,
+    /// The source pushes them into the target's repo over fleet SSH.
+    Push,
+    /// Through the git remote: the session's commit is there already, or the pack's bundle
+    /// carries the commits; only when neither (the bundle did not fit, or doesn't apply) the
+    /// source pushes them to a temporary branch `pooltime/move/<move id>` (commits only, never
+    /// the uncommitted work) that the target deletes once it has fetched it.
+    Remote,
+    /// No git way worked in the check: the commits go in the pack's bundle.
+    Pack,
+    /// Not known (no check said, or a way a newer server has that this build doesn't know):
+    /// the target tries fetching over ssh, then the commits' bundle the pack carries, then the
+    /// git remote.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the source did when the target asked it to put the commits on the git remote
+/// ([`Command::MoveGitPush`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitRemote {
+    /// Pushed to the move's temporary branch `pooltime/move/<move id>`.
+    Pushed,
+    /// The session's commit is on the git remote already (seen with `git ls-remote`).
+    OnRemote,
+    /// Neither: the commits come only in the pack's bundle, if at all.
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The source's answer to [`Command::MoveGitPush`], passed on to the target in
+/// [`Command::MoveGitPushed`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushed {
+    pub how: GitRemote,
+    /// Why it failed, for the log (no paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// What a move's source asks of the git transport ([`Command::MoveStart`]'s `git`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPlan {
+    /// The way to take first, as the check found it ([`GitWay::Unknown`] when no check said);
+    /// the move falls back to the pack's bundle, then the git remote, by itself.
+    pub way: GitWay,
+    /// The target's name for the session's repo (where [`GitWay::Push`] pushes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+/// What the source found of the git ways for a move's check ([`MoveSurvey::git`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitSurvey {
+    /// ssh from the source to the target works; `None`: not tried (no route).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_ssh: Option<bool>,
+    /// The session's commit is on the git remote already, under one of its branches (seen with
+    /// `git ls-remote`).
+    pub on_remote: bool,
+    /// `git push --dry-run` of the move's temporary branch passes; `None`: not tried (the
+    /// commit is on the remote already, or there is no remote).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_push: Option<bool>,
+    /// Why ssh or the dry run failed, for the check's finding (no paths).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub why: Vec<String>,
+}
+
+/// How much a move would write, as the source estimates it before the session is told
+/// anything.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MoveEstimate {
+    /// The checkout's files written on the target, before compression: the ignored files
+    /// carried and the work tree's changes (the whole work tree after its excludes, when it
+    /// goes whole: [`capability::MOVE_TREE`]).
+    pub files_bytes: u64,
+    /// The conversation's files (written in the profile's folder, in the home folder).
+    pub conversation_bytes: u64,
+    /// About how big the pack would be, compressed, without home folders (they are fitted in).
+    pub pack_bytes: u64,
+    /// The home folders the session uses that would go (carried when both ends carry
+    /// dependencies, and only those that fit the pack or rsync's limit).
+    pub deps_bytes: u64,
+    /// The repo's git objects: what a clone on the target would take, about.
+    pub repo_bytes: u64,
+}
+
+/// The source's answer to [`Command::MoveSurvey`]: what it found, and what the target needs to
+/// judge the move.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MoveSurvey {
+    pub findings: Vec<CheckFinding>,
+    /// `owner/repo` when the remote is on GitHub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+    /// The checked-out branch; `None` when HEAD is detached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// That branch's upstream (`origin/main`), when it has one. Unset by older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    /// The name of the Claude Code worktree (`.claude/worktrees/<name>`) the session is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Unset when the source could not tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<MoveEstimate>,
+    /// The git ways as the source sees them (asked for with [`Command::MoveSurvey`]'s `git`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitSurvey>,
+}
+
 /// One agent's report of its side of one move, in [`MachineReport::moves`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MoveProgress {
@@ -1673,6 +2047,18 @@ pub struct MoveProgress {
     /// The target started the session's Claude Code job (it needs stopping to abort).
     #[serde(default)]
     pub started_job: bool,
+    /// Source, done: its cleanup gave up and the session's old copy (its stopped job) is still
+    /// there; reported until it is gone. The server keeps the target as the session's holder
+    /// meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+    /// Target: the commits did not come over ssh nor from the git remote; it waits for the
+    /// source to put them on the git remote ([`Command::MoveGitPush`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_ask: bool,
+    /// Source: what it did when asked to put the commits on the git remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_pushed: Option<GitPushed>,
 }
 
 /// A session's move as the server and views see it ([`SessionInfo::moving`]).
@@ -1787,11 +2173,17 @@ pub enum Command {
     /// repos, repo roots and temp dirs, plus what the transcript of `session_id` (when given)
     /// names in the home folder. Older views send no session. With a session, a path in its
     /// folder that isn't there may open the file the session wrote elsewhere (the result's
-    /// `path` says which).
+    /// `path` says which). With `offset` (and `len`), only that part of the file comes back, and
+    /// the result's `size` says how big the whole file is; older agents ignore them and send the
+    /// whole file, without `size`.
     ReadFile {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        len: Option<u64>,
     },
     /// Read the session's transcript: its open question, latest text, recent tool calls.
     Peek {
@@ -1919,6 +2311,62 @@ pub enum Command {
         /// the source.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rsync: bool,
+        /// Move the whole work tree, and ask the session to clean its build output first: both
+        /// ends list [`capability::MOVE_TREE`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tree: bool,
+        /// Send the commits with git over fleet SSH or the git remote, the pack carrying only
+        /// the uncommitted work: both ends list [`capability::MOVE_GIT_SSH`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git: Option<GitPlan>,
+    },
+    /// Source: check, changing nothing, whether the session can move to `to`, and estimate
+    /// its size; answered in the result's `move_survey`. Only sent to agents listing
+    /// [`capability::MOVE_CHECK`].
+    MoveSurvey {
+        move_id: String,
+        session_id: String,
+        to: String,
+        /// The home folders it uses would go too ([`capability::MOVE_DEPS`] on both ends).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deps: bool,
+        /// The files would go with rsync ([`capability::MOVE_RSYNC`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rsync: bool,
+        /// The whole work tree would go ([`capability::MOVE_TREE`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tree: bool,
+        /// The commits would go with git ([`capability::MOVE_GIT_SSH`]) over these routes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git: Option<GitRoutes>,
+    },
+    /// Target: check, changing nothing, whether the session of machine `from` can come here;
+    /// answered in the result's `move_check`. Only sent to agents listing
+    /// [`capability::MOVE_CHECK`].
+    MoveCheck {
+        move_id: String,
+        session_id: String,
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// The repo (a name from the target's config) the session's project is checked out as.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        /// A GitHub project (`owner/repo`) to clone first when the target has no `repo`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clone: Option<String>,
+        /// What the source found of its checkout; `None` from a source that can't check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        survey: Option<MoveSurvey>,
+        /// The files would go with rsync, the pack the fallback.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rsync: bool,
+        /// The whole work tree would go ([`capability::MOVE_TREE`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tree: bool,
+        /// The commits would go with git ([`capability::MOVE_GIT_SSH`]) over these routes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git: Option<GitRoutes>,
     },
     /// Target: fetch `pack` (from machine `from`), unpack it for `session_id` and get the
     /// session ready to resume, without starting it.
@@ -1939,17 +2387,34 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clone: Option<String>,
     },
+    /// Source: the target could not get the session's commits over ssh nor from the git
+    /// remote: put them on the git remote (a temporary branch, commits only), answering in its
+    /// report's `git_pushed`. Only sent to agents listing [`capability::MOVE_GIT_SSH`].
+    MoveGitPush {
+        move_id: String,
+    },
+    /// Target: the source's answer to [`Command::MoveGitPush`].
+    MoveGitPushed {
+        move_id: String,
+        answer: GitPushed,
+    },
     /// Target: start the prepared session.
     MoveGo {
         move_id: String,
     },
-    /// Source: the target runs the session; remove the local copy.
+    /// Source: the target runs the session; remove the local copy. Target (only one listing
+    /// [`capability::MOVE_CLOSE`]): the server saw the session run there; close the move's
+    /// record.
     MoveFinish {
         move_id: String,
     },
     /// Either side: give the move up and undo what it did here.
     MoveAbort {
         move_id: String,
+        /// Why the server gave the move up (a side's failure), for the session's note; none
+        /// for the owner's abort. Older agents ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The peers on the other machines, replacing the agent's stand-ins; `rev` identifies the
     /// list.
@@ -2033,6 +2498,10 @@ impl Command {
             | Command::MoveGo { .. }
             | Command::MoveFinish { .. }
             | Command::MoveAbort { .. } => Some(capability::MOVE),
+            Command::MoveSurvey { .. } | Command::MoveCheck { .. } => Some(capability::MOVE_CHECK),
+            Command::MoveGitPush { .. } | Command::MoveGitPushed { .. } => {
+                Some(capability::MOVE_GIT_SSH)
+            }
             Command::Peers { .. } | Command::PeerDeliver { .. } => Some(capability::PEERS),
             Command::Retired | Command::Unsupported => None,
         }
@@ -2082,6 +2551,10 @@ pub struct CommandResult {
     /// A file's content, base64 (`ReadFile`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
+    /// For a [`Command::ReadFile`] of a part of a file (`offset`), the whole file's size in
+    /// bytes. Older agents send the whole file and leave it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     /// [`Command::Peek`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peek: Option<pooltime_plugin::Peek>,
@@ -2117,6 +2590,12 @@ pub struct CommandResult {
     /// [`Command::SetModel`]'s answer: a [`model_change`] value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_change: Option<String>,
+    /// [`Command::MoveSurvey`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_survey: Option<MoveSurvey>,
+    /// [`Command::MoveCheck`]'s answer: what the target found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_check: Option<Vec<CheckFinding>>,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
@@ -2140,6 +2619,28 @@ impl CommandResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_bitwarden_login_never_prints() {
+        let l = SecretsLogin {
+            client_id: "user.FAKE-ID".into(),
+            client_secret: "FAKE-SECRET".into(),
+            password: "FAKE-PW".into(),
+        };
+        let a = SecretsLoginAnswer {
+            login: Some(l.clone()),
+            updated_ms: 1,
+        };
+        for shown in [format!("{l:?}"), format!("{a:?}"), format!("{a:#?}")] {
+            assert!(!shown.contains("FAKE"), "{shown}");
+        }
+        let back: SecretsLoginAnswer =
+            serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        // An older server's empty answer reads as no login.
+        let none: SecretsLoginAnswer = serde_json::from_str("{}").unwrap();
+        assert_eq!(none.login, None);
+    }
 
     #[test]
     fn judge_and_compare_round_trip_and_need_judge() {
@@ -2200,6 +2701,11 @@ mod tests {
                 force: true,
                 deps: true,
                 rsync: true,
+                tree: true,
+                git: Some(GitPlan {
+                    way: GitWay::Fetch,
+                    repo: Some("app".into()),
+                }),
             },
             Command::MoveUnpack {
                 move_id: "m0123456789abcdef".into(),
@@ -2220,6 +2726,11 @@ mod tests {
             },
             Command::MoveAbort {
                 move_id: "m0123456789abcdef".into(),
+                reason: None,
+            },
+            Command::MoveAbort {
+                move_id: "m0123456789abcdef".into(),
+                reason: Some("unpacking failed on mini-1".into()),
             },
         ];
         for cmd in cmds {
@@ -2229,6 +2740,17 @@ mod tests {
             assert_eq!(cmd.capability(), Some(capability::MOVE));
         }
         assert_eq!(capability::MOVE, "move");
+        // An older server's abort has no reason.
+        assert_eq!(
+            serde_json::from_value::<Command>(serde_json::json!(
+                {"kind": "move_abort", "move_id": "m0123456789abcdef"}
+            ))
+            .unwrap(),
+            Command::MoveAbort {
+                move_id: "m0123456789abcdef".into(),
+                reason: None,
+            }
+        );
         // Optional fields are left out when unset, and `force` may be missing.
         let v = serde_json::to_value(Command::MoveUnpack {
             move_id: "m0123456789abcdef".into(),
@@ -2246,7 +2768,11 @@ mod tests {
             assert!(v.get(key).is_none(), "{key}");
         }
         let Command::MoveStart {
-            force, deps, rsync, ..
+            force,
+            deps,
+            rsync,
+            tree,
+            ..
         } = serde_json::from_value(
             json!({"kind": "move_start", "move_id": "m0123456789abcdef", "session_id": "s1", "to": "mini-1"}),
         )
@@ -2254,9 +2780,48 @@ mod tests {
             panic!("not a move_start");
         };
         assert!(
-            !force && !deps && !rsync,
+            !force && !deps && !rsync && !tree,
             "an older server's start carries nothing more"
         );
+    }
+
+    #[test]
+    fn the_git_round_trip_commands_need_move_git_ssh() {
+        let answer = GitPushed {
+            how: GitRemote::Failed,
+            note: Some("the git remote takes no push".into()),
+        };
+        for cmd in [
+            Command::MoveGitPush {
+                move_id: "m0123456789abcdef".into(),
+            },
+            Command::MoveGitPushed {
+                move_id: "m0123456789abcdef".into(),
+                answer: answer.clone(),
+            },
+        ] {
+            let v = serde_json::to_value(&cmd).unwrap();
+            assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+            assert_eq!(cmd.capability(), Some(capability::MOVE_GIT_SSH));
+        }
+        // A report's git fields are left out when unset, and read back when set.
+        let mut p: MoveProgress = serde_json::from_value(json!({
+            "move_id": "m0123456789abcdef", "session_id": "s1", "side": "target",
+            "step": "unpacking"
+        }))
+        .unwrap();
+        assert!(!p.git_ask && p.git_pushed.is_none());
+        let v = serde_json::to_value(&p).unwrap();
+        assert!(v.get("git_ask").is_none() && v.get("git_pushed").is_none());
+        (p.git_ask, p.git_pushed) = (true, Some(answer));
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(serde_json::from_value::<MoveProgress>(v).unwrap(), p);
+        // A way or an answer a newer build has is not known here.
+        let w: GitWay = serde_json::from_value(json!("carrier_pigeon")).unwrap();
+        assert_eq!(w, GitWay::Unknown);
+        let h: GitRemote = serde_json::from_value(json!("carrier_pigeon")).unwrap();
+        assert_eq!(h, GitRemote::Unknown);
+        assert_eq!(serde_json::to_value(GitWay::Pack).unwrap(), json!("pack"));
     }
 
     #[test]
@@ -2300,6 +2865,9 @@ mod tests {
                     why: "over 5 MiB".into(),
                 }],
                 started_job: false,
+                kept: false,
+                git_ask: false,
+                git_pushed: None,
             }],
             ..Default::default()
         };
@@ -2327,6 +2895,67 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(step).unwrap(), json!(wire));
         }
+    }
+
+    #[test]
+    fn move_checks_tolerate_newer_and_older_peers() {
+        // A finding kind from a newer agent, and fields left out by an older one.
+        let f: CheckFinding =
+            serde_json::from_value(json!({"kind": "rsync_back", "text": "x"})).unwrap();
+        assert_eq!((f.kind, f.blocking), (CheckKind::Unknown, false));
+        let s: MoveSurvey = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(s, MoveSurvey::default());
+        let c: Command = serde_json::from_value(
+            json!({"kind": "move_check", "move_id": "m0123456789abcdef", "session_id": "s1",
+                   "from": "laptop"}),
+        )
+        .unwrap();
+        let Command::MoveCheck { survey, rsync, .. } = &c else {
+            panic!("{c:?}")
+        };
+        assert_eq!((survey, *rsync), (&None, false));
+        assert_eq!(c.capability(), Some(capability::MOVE_CHECK));
+        // An agent that never heard of them answers that it can't (a server never sends one to
+        // an agent not listing `move_check`).
+        let old: Command =
+            serde_json::from_value(json!({"kind": "move_from_the_future", "move_id": "m1"}))
+                .unwrap();
+        assert_eq!(old, Command::Unsupported);
+        // The git ways: a finding's way, a survey's and a command's routes, all optional.
+        let f: CheckFinding =
+            serde_json::from_value(json!({"kind": "git_path", "text": "git: x", "way": "fetch"}))
+                .unwrap();
+        assert_eq!((f.kind, f.way), (CheckKind::GitPath, Some(GitWay::Fetch)));
+        let f: CheckFinding = serde_json::from_value(
+            json!({"kind": "git_path", "text": "x", "way": "carrier_pigeon"}),
+        )
+        .unwrap();
+        assert_eq!(f.way, Some(GitWay::Unknown));
+        assert!(
+            serde_json::to_value(CheckFinding::note(CheckKind::Disk, "x"))
+                .unwrap()
+                .get("way")
+                .is_none()
+        );
+        let s: MoveSurvey = serde_json::from_value(json!({"git": {"on_remote": true}})).unwrap();
+        assert_eq!(
+            s.git,
+            Some(GitSurvey {
+                on_remote: true,
+                ..GitSurvey::default()
+            })
+        );
+        let Command::MoveCheck { git, .. } = &c else {
+            panic!()
+        };
+        assert_eq!(*git, None);
+        // An older server's result has no answer: none, not an error.
+        let r: CommandResult = serde_json::from_value(json!({"ok": true})).unwrap();
+        assert_eq!((r.move_survey, r.move_check), (None, None));
+        assert_eq!(
+            serde_json::to_value(MoveStep::Checking).unwrap(),
+            json!("checking")
+        );
     }
 
     #[test]
@@ -2445,6 +3074,8 @@ mod tests {
     fn report_answer_carries_machine_assistant() {
         let answer = ReportAnswer {
             update: None,
+            inference_relay: false,
+            inference_relay_urls: Vec::new(),
             assistant: Some(MachineAssistant {
                 needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
                 paused: false,
@@ -2511,7 +3142,9 @@ mod tests {
             old,
             Command::ReadFile {
                 path: "/a.md".into(),
-                session_id: None
+                session_id: None,
+                offset: None,
+                len: None,
             }
         );
         // Without a session the command is what older agents know, word for word.
@@ -2522,10 +3155,36 @@ mod tests {
         let new = Command::ReadFile {
             path: "/a.md".into(),
             session_id: Some("s-1".into()),
+            offset: None,
+            len: None,
         };
         let v = serde_json::to_value(&new).unwrap();
         assert_eq!(v["session_id"], "s-1");
         assert_eq!(serde_json::from_value::<Command>(v).unwrap(), new);
+        // A part of a file: older agents ignore the fields and send it whole.
+        let part = Command::ReadFile {
+            path: "/a.mp4".into(),
+            session_id: None,
+            offset: Some(4),
+            len: Some(8),
+        };
+        let v = serde_json::to_value(&part).unwrap();
+        assert_eq!(
+            v,
+            json!({"kind": "read_file", "path": "/a.mp4", "offset": 4, "len": 8})
+        );
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), part);
+        // The answer's size is left out when there is none, and older views ignore it.
+        let r = CommandResult {
+            ok: true,
+            size: Some(12),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(&r).unwrap()["size"], 12);
+        assert!(serde_json::to_value(CommandResult::default())
+            .unwrap()
+            .get("size")
+            .is_none());
     }
 
     #[test]
@@ -2635,6 +3294,13 @@ mod tests {
                     online: true,
                     linked: 4,
                     ..Default::default()
+                }),
+                secrets_login: Some(SecretsLoginStatus {
+                    state: "own".into(),
+                    takes: false,
+                    problem: Some("kept its own".into()),
+                    note: Some("a note".into()),
+                    pending: true,
                 }),
             },
             pooltime_version: Some("1.4.0".into()),

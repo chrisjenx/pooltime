@@ -3,6 +3,7 @@
 
 pub mod assistant;
 pub mod auth;
+pub mod local_pool;
 pub mod mcp;
 pub mod moves;
 pub mod peers;
@@ -98,6 +99,17 @@ pub struct Settings {
     /// still offline after a restart are listed with them ([`registry::Known`]). `None`: kept
     /// in memory only.
     pub known_dir: Option<PathBuf>,
+    /// A standalone server's pool, on its own host or over https: machines' inference is
+    /// forwarded there ([`local_pool`]). A server inside a pool uses that pool instead.
+    pub local_pool: Option<Arc<local_pool::LocalPool>>,
+    /// Names machines reach this host by (advertised names, the bind address), for the pool
+    /// URLs a machine's profiles may use ([`local_pool::relay_names`]).
+    pub relay_hosts: Vec<String>,
+    /// The pool's network URL as machines were given it, when not `inference_url` (a
+    /// standalone server reads `[fleet] inference_url` from `config.toml` for this only).
+    pub relay_url_hint: Option<String>,
+    /// Machines' inference being relayed now (answers included), so stopping waits for it.
+    pub relays_in_flight: InFlight,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -239,7 +251,94 @@ impl Default for Settings {
             moves_dir: None,
             move_timing: moves::MoveTiming::default(),
             known_dir: None,
+            local_pool: None,
+            relay_hosts: Vec::new(),
+            relay_url_hint: None,
+            relays_in_flight: InFlight::default(),
         }
+    }
+}
+
+/// Requests in flight, counted until their answer's body ends or is dropped; and whether new
+/// ones are still taken.
+#[derive(Clone, Debug, Default)]
+pub struct InFlight {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl InFlight {
+    /// One more request, until the guard is dropped.
+    pub fn enter(&self) -> InFlightGuard {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlightGuard(self.count.clone())
+    }
+
+    pub fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Take no new request from now on (the pool this server runs in is stopping): those in
+    /// flight finish.
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until none is in flight.
+    pub async fn idle(&self) {
+        while self.count() > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// One request of an [`InFlight`].
+#[derive(Debug)]
+pub struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InFlightGuard {
+    /// `body`, holding this guard until it ends or is dropped.
+    pub fn hold(self, body: axum::body::Body) -> axum::body::Body {
+        axum::body::Body::new(HeldBody {
+            inner: body,
+            _guard: self,
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A body owning an [`InFlightGuard`]; frames, size hints and trailers pass through.
+struct HeldBody {
+    inner: axum::body::Body,
+    _guard: InFlightGuard,
+}
+
+impl http_body::Body for HeldBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -407,6 +506,7 @@ impl FleetState {
         let moves = moves::MoveStore::open(settings.moves_dir.as_deref());
         registry.set_moves(moves.overlay(std::time::SystemTime::now()));
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
+        registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
         Arc::new(FleetState {
             remote_update,
             moves: Mutex::new(moves),
@@ -584,7 +684,7 @@ impl FleetState {
 
     /// Drop machines whose machine token was revoked (`pooltime server revoke` writes the
     /// database from another process) from the snapshot. Returns whether any went.
-    pub fn forget_revoked(&self) -> bool {
+    pub fn forget_revoked(self: &Arc<Self>) -> bool {
         let live = match self.auth.active_names(Role::Machine) {
             Ok(live) => live,
             Err(e) => {
@@ -592,6 +692,8 @@ impl FleetState {
                 return false;
             }
         };
+        // An old copy kept on a machine that left: nothing there to remove any more.
+        self.forget_kept_on_gone(&live);
         let gone = self.registry().retain_machines(|name| live.contains(name));
         if gone {
             self.bump();
@@ -774,7 +876,7 @@ impl FleetState {
         wait: Duration,
         wakes: bool,
     ) -> Result<CommandResult, CallError> {
-        // Reads (transcript pages, the 20 s transcript lease renewals, file lists) and the
+        // Reads (transcript pages, the 20 s transcript lease renewals, files and file lists) and the
         // assistant's judge and compare runs, and peer traffic change nothing a view shows, so
         // they do not wake every `/events` stream.
         let reads = matches!(
@@ -782,6 +884,7 @@ impl FleetState {
             Command::Transcript { .. }
                 | Command::TranscriptWatch { .. }
                 | Command::ListFiles { .. }
+                | Command::ReadFile { .. }
                 | Command::RewindPoints { .. }
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Judge { .. }
@@ -825,6 +928,15 @@ impl FleetState {
     }
 
     /// The Claude Code profile ids `machine` last reported serving.
+    /// Whether `machine`'s last report says it takes the fleet's Bitwarden login (a Mac, not
+    /// light, not opted out). False before its first report, and from older agents.
+    pub fn takes_secrets_login(&self, machine: &str) -> bool {
+        self.registry()
+            .report_of(machine)
+            .and_then(|r| r.resources.secrets_login.as_ref().map(|l| l.takes))
+            .unwrap_or(false)
+    }
+
     pub fn reported_profiles(&self, machine: &str) -> Vec<String> {
         self.registry()
             .report_of(machine)
@@ -843,6 +955,31 @@ impl FleetState {
         let mut u = update::fleet_update(&policy, env!("CARGO_PKG_VERSION"), &machines);
         u.nudge_ms = self.remote_update.nudge_ms(crate::util::now_ms());
         u
+    }
+
+    /// Whether machines' inference is relayed, and the URLs machines may know the pool by:
+    /// always for a server inside a pool; for a standalone one once its pool has answered
+    /// `/health`, and from then on while it runs (the pool restarting, or down for a while, is a
+    /// 502 through the relay, no worse than going direct: machines' profiles don't move back
+    /// and forth with it).
+    pub fn inference_relay(&self) -> (bool, Vec<String>) {
+        let port = match (self.pool.get(), &self.settings.local_pool) {
+            (Some(p), _) => p.host.rsplit(':').next().and_then(|p| p.parse().ok()),
+            (None, Some(l)) if l.answered() => l.port(),
+            _ => None,
+        };
+        let Some(port) = port else {
+            return (false, Vec::new());
+        };
+        let hint = self
+            .settings
+            .inference_url
+            .as_deref()
+            .or(self.settings.relay_url_hint.as_deref());
+        (
+            true,
+            local_pool::relay_names(&self.settings.relay_hosts, port, hint),
+        )
     }
 
     /// The update policy now.
@@ -1022,6 +1159,12 @@ impl Hosted {
                     .map(remote_update::StarterRef),
                 moves_dir: Some(fleet_dir.to_path_buf()),
                 known_dir: Some(fleet_dir.to_path_buf()),
+                relay_hosts: cfg
+                    .advertise
+                    .iter()
+                    .cloned()
+                    .chain(Some(cfg.bind.to_string()))
+                    .collect(),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,
@@ -1039,6 +1182,23 @@ impl Hosted {
     pub fn with_config(mut self, paths: &crate::config::Paths) -> Hosted {
         self.settings.config = Some(paths.clone());
         self
+    }
+
+    /// A standalone server: relay machines' inference to `pool` (on this host, or https), and
+    /// tell machines the pool's network URL is `url_hint` too (`[fleet] inference_url`).
+    pub fn with_local_pool(
+        mut self,
+        pool: local_pool::LocalPool,
+        url_hint: Option<String>,
+    ) -> Hosted {
+        self.settings.local_pool = Some(Arc::new(pool));
+        self.settings.relay_url_hint = url_hint;
+        self
+    }
+
+    /// Machines' inference relayed now: stopping waits for it ([`InFlight::idle`]).
+    pub fn relays_in_flight(&self) -> InFlight {
+        self.settings.relays_in_flight.clone()
     }
 
     /// The port the server under `fleet_dir` was last opened on, for join codes' default URL.
@@ -1086,6 +1246,9 @@ impl Hosted {
         state.start_move_ticks();
         state.start_peer_sweeps();
         state.start_known_saves();
+        if let Some(p) = &state.settings.local_pool {
+            tokio::spawn(p.clone().watch());
+        }
         serve(listener, self.tls, router(state)).await
     }
 
@@ -1125,6 +1288,11 @@ pub async fn serve(
     router: axum::Router,
 ) -> std::io::Result<()> {
     let acceptor = TlsAcceptor::from(tls);
+    // Dropped with this loop (the pool's daemon hands off to a newer generation, or stops):
+    // every open connection then finishes what it is serving and takes no new request, so a
+    // machine's next inference call opens a connection to the server that serves now rather
+    // than reaching this one's pool on an old HTTP/2 connection.
+    let (_open, closing) = watch::channel(());
     loop {
         // Transient errors (ECONNABORTED, EMFILE) must not end the loop and take the server down.
         let tcp = match listener.accept().await {
@@ -1140,16 +1308,24 @@ pub async fn serve(
         };
         let acceptor = acceptor.clone();
         let service = TowerToHyperService::new(router.clone());
+        let mut closing = closing.clone();
         tokio::spawn(async move {
             let Ok(Ok(stream)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
             else {
                 return;
             };
-            // With upgrades: port tunnels are websockets.
-            let _ = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                .await;
+            // With upgrades: port tunnels are websockets (an upgraded connection has left
+            // hyper, so closing never cuts one).
+            let builder = Builder::new(TokioExecutor::new());
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+            let mut conn = std::pin::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => return,
+                // Only ever an error: the sender is never used, only dropped.
+                _ = closing.changed() => conn.as_mut().graceful_shutdown(),
+            }
+            let _ = conn.await;
         });
     }
 }
@@ -1182,6 +1358,77 @@ mod tests {
             },
             Instant::now(),
         );
+    }
+
+    /// A move of `s1` from `from` to `to`, done, its old copy kept on `from`.
+    fn kept_move(id: &str, from: &str, to: &str) -> moves::MoveRecord {
+        let now = std::time::SystemTime::now();
+        let mut r = moves::MoveRecord::new(
+            id.into(),
+            "s1".into(),
+            from.into(),
+            to.into(),
+            false,
+            "fix the bug".into(),
+            None,
+            None,
+            None,
+            now,
+        );
+        r.committed_at = Some(now);
+        r.state = crate::fleet::proto::MoveStep::Done;
+        (r.source_done, r.target_done) = (true, true);
+        r.kept = true;
+        r
+    }
+
+    #[tokio::test]
+    async fn a_kept_copy_no_longer_reported_or_on_a_machine_gone_is_let_go() {
+        use crate::fleet::proto::{MoveProgress, MoveSide, MoveStep};
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        state
+            .moves()
+            .put(kept_move("m1111111111111111", "m1", "mini-1"))
+            .unwrap();
+        state
+            .moves()
+            .put(kept_move("m2222222222222222", "m2", "mini-1"))
+            .unwrap();
+        let kept = |id: &str| state.moves().get(id).unwrap().kept;
+        // Still listed: still kept.
+        let listed = MoveProgress {
+            move_id: "m1111111111111111".into(),
+            session_id: "s1".into(),
+            side: MoveSide::Source,
+            step: MoveStep::Done,
+            detail: None,
+            error: None,
+            pack: None,
+            skipped: Vec::new(),
+            started_job: false,
+            kept: true,
+            git_ask: false,
+            git_pushed: None,
+        };
+        state.feed_moves("m1", vec![listed]);
+        assert!(kept("m1111111111111111"));
+        // Another machine's report says nothing of it.
+        state.feed_moves("m2", Vec::new());
+        assert!(kept("m1111111111111111"));
+        // m2's report no longer lists its own: its agent forgot it, so nothing is left there.
+        assert!(!kept("m2222222222222222"));
+        // m1 reports none (its state was wiped): let go of too.
+        state.feed_moves("m1", Vec::new());
+        assert!(!kept("m1111111111111111"));
+        // A machine that left the fleet keeps nothing either.
+        state
+            .moves()
+            .put(kept_move("m3333333333333333", "m3", "mini-1"))
+            .unwrap();
+        state.forget_revoked();
+        assert!(!kept("m3333333333333333"));
+        assert_eq!(state.moves().refuse_new("s1", "m3"), None);
     }
 
     #[test]

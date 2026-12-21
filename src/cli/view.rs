@@ -705,7 +705,7 @@ mod tests {
         .view;
         assert!(matches!(
             v.cmd,
-            Some(ViewCmd::AttachPty { ref machine, session: Some(ref s), spare: false, give_up_secs: 60 })
+            Some(ViewCmd::AttachPty { ref machine, session: Some(ref s), spare: false, give_up_secs: 120 })
                 if machine == "mini-1" && s == "abc-1"
         ));
         let v = Cli::try_parse_from(["pooltime", "attach-pty", "--machine", "m", "--spare"])

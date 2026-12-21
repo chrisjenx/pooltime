@@ -231,6 +231,12 @@ pub async fn serve_until(
             tokio::time::sleep(grace).await;
         }
         flag.runtime.begin_drain();
+        // The fleet server in this process takes no new relayed inference either (its
+        // machines' relays try again, reaching the next generation or a 502): only what is in
+        // flight is waited for.
+        if let Some(f) = &flag.fleet {
+            f.relays_in_flight().close();
+        }
         let _ = started_tx.send(kind);
     };
     // The connection's address is kept for the remote admin key's source check.
@@ -242,12 +248,24 @@ pub async fn serve_until(
     .into_future();
     let mut main = pin!(main);
 
+    // Machines' inference relayed by this pool's fleet server reaches the pool through the
+    // fleet server's own connections, not this listener's: it is waited for too.
+    let relayed = state.fleet.as_ref().map(|f| f.relays_in_flight());
+    let relaying = || relayed.as_ref().is_some_and(|r| r.count() > 0);
+    let mut started_rx = started_rx;
+    let mut main_done = false;
     let kind = tokio::select! {
         r = &mut main => {
             r.context("server stopped")?;
-            return Ok((Outcome::Drained, StopKind::Stop));
+            // The signal said how before the connections closed.
+            let kind = started_rx.try_recv().unwrap_or(StopKind::Stop);
+            if !relaying() {
+                return Ok((Outcome::Drained, kind));
+            }
+            main_done = true;
+            kind
         }
-        k = started_rx => k.unwrap_or(StopKind::Stop),
+        k = &mut started_rx => k.unwrap_or(StopKind::Stop),
     };
 
     tracing::info!(
@@ -260,9 +278,24 @@ pub async fn serve_until(
     let holder = (kind == StopKind::Stop)
         .then(|| tokio::spawn(axum::serve(gate.acceptor(), draining_router()).into_future()));
     drop(gate);
+    let drained = async {
+        if !main_done {
+            (&mut main).await.context("server failed while draining")?;
+        }
+        if let Some(r) = &relayed {
+            if r.count() > 0 {
+                tracing::info!(
+                    relayed = r.count(),
+                    "draining: waiting for relayed inference"
+                );
+                r.idle().await;
+            }
+        }
+        anyhow::Ok(())
+    };
     let outcome = tokio::select! {
-        r = &mut main => {
-            r.context("server failed while draining")?;
+        r = drained => {
+            r?;
             Outcome::Drained
         }
         _ = tokio::time::sleep(opts.drain_timeout) => Outcome::TimedOut,

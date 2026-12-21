@@ -28,6 +28,7 @@ use crate::server::auth::{bearer_of, FleetClient};
 
 mod assistant;
 mod fleet_mcp;
+pub(crate) mod inference;
 mod mcp;
 mod moves;
 mod peers;
@@ -137,6 +138,10 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/sessions/{session_id}/move", post(moves::request))
         .route("/fleet/v1/moves/{move_id}", get(moves::get))
         .route("/fleet/v1/moves/{move_id}/abort", post(moves::abort))
+        .route(
+            "/fleet/v1/moves/{move_id}/cancel-check",
+            post(moves::cancel_check),
+        )
         .route("/fleet/v1/moves/{move_id}/pack", post(moves::pack))
         .route(
             "/fleet/v1/moves/{move_id}/pack/{upload_id}/finish",
@@ -192,6 +197,10 @@ pub fn router(state: Shared) -> Router {
         .merge(mcp::routes())
         .merge(peers::routes())
         .layer(middleware::from_fn(version_gate))
+        // Machines' inference: its own contract (the machine's bearer token, Claude Code's key
+        // in `x-pooltime-client-authorization`), kept across protocol versions so a rolling
+        // update never stops inference between a server and agents a version apart.
+        .merge(inference::routes())
         // Claude Code's MCP client and a browser: no protocol header.
         .merge(mcp::open_routes())
         // Fetched by plain `curl` on a machine being set up: no protocol header.
@@ -603,9 +612,8 @@ async fn report(
     let moves = report.moves.clone();
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
-    if !moves.is_empty() {
-        state.feed_moves(&p.name, moves);
-    }
+    // Every report, even one listing none: a kept old copy no longer listed is gone.
+    state.feed_moves(&p.name, moves);
     state.sample_weights(&p.name);
     // The report is recorded either way: an assistant answer that can't be made is left out.
     let mut answer = match &state.assistant {
@@ -619,6 +627,7 @@ async fn report(
         None => ReportAnswer::default(),
     };
     answer.update = Some(state.fleet_update());
+    (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
     Ok(Json(answer).into_response())
 }
 
@@ -691,6 +700,9 @@ async fn command_result(
 /// On a file's answer, the file the agent really read when it is not the one asked for:
 /// absolute, percent-encoded.
 pub const FILE_PATH_HEADER: &str = "x-pooltime-path";
+/// On the answer to a request for part of a file (`offset`), the whole file's size in bytes;
+/// absent when the agent sent the whole file (older agents do).
+pub const FILE_SIZE_HEADER: &str = "x-pooltime-size";
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -698,10 +710,15 @@ struct FileQuery {
     /// The session the view reads, whose transcript's references it may open too.
     #[serde(default)]
     session: Option<String>,
+    /// Only the part of the file from here (and at most `len` bytes of it).
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    len: Option<u64>,
 }
 
-/// `GET /fleet/v1/files/{machine}?path=[&session=]`: a file on that machine (see
-/// `Command::ReadFile`).
+/// `GET /fleet/v1/files/{machine}?path=[&session=][&offset=&len=]`: a file on that machine, or
+/// part of it (see `Command::ReadFile`).
 async fn file(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -712,6 +729,8 @@ async fn file(
     let command = Command::ReadFile {
         path: q.path,
         session_id: q.session.filter(|s| !s.is_empty()),
+        offset: q.offset,
+        len: q.offset.and(q.len),
     };
     let Json(out) = run_command(&state, machine, command).await?;
     let result = out.result;
@@ -726,6 +745,10 @@ async fn file(
         .decode(result.data.unwrap_or_default())
         .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "the agent sent a broken file"))?;
     let mut resp = ([("content-type", "application/octet-stream")], bytes).into_response();
+    if let Some(size) = result.size {
+        resp.headers_mut()
+            .insert(FILE_SIZE_HEADER, HeaderValue::from(size));
+    }
     // The file really read, when the agent found it elsewhere than asked (percent-encoded).
     if let Some(at) = result.path.filter(|p| !p.is_empty()) {
         if let Ok(v) = HeaderValue::from_str(&crate::cli::client::seg(&at)) {

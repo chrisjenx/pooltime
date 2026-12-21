@@ -141,8 +141,12 @@ registered repo, the session's own git work tree, or anywhere in the machine's h
 hidden folders and `~/Library` when the session's transcript names it; see
 [fleet.md](fleet.md#files-from-remote-sessions)). Keys, credentials and `.env` files
 are refused ("refused: sensitive file"), by the agent and by the app before it asks. HTML opens as
-a page with its stylesheets, images and fonts inlined, but only files inside the page's own folder
-(not dotfiles, not secrets, not absolute paths elsewhere), and nothing loaded from the network.
+a page with its stylesheets, images (`srcset` ones too) and fonts inlined, but only files inside
+the page's own folder, or stylesheets, scripts, pictures, fonts and media in a folder up to three
+above it that is at least three deep (a sibling folder in its project, `../assets/logo.svg`; for a
+page outside the machine's repos the agent sends those only from the page's git work tree, and
+under a repo it sends any file there that isn't a secret), never through a dotfile or hidden
+folder, not secrets, not absolute paths elsewhere, and nothing loaded from the network.
 Scripts stay off by default. A page that has scripts (a `<script>`, an `on…=` handler or a
 `javascript:` link) shows a small **Scripts off · Run** pill over the top of the page; it fades
 after about 4 seconds and takes no room, and tapping it runs that page's scripts. The ⋮ menu has

@@ -71,10 +71,19 @@ const FETCH_FOR: Duration = Duration::from_secs(240);
 /// `git fetch` the remote `origin` of the repo at `dir` (a moved session's commits may be on it
 /// already), non-interactively, as a clone is.
 pub async fn fetch(dir: &Path) -> anyhow::Result<()> {
+    fetch_remote(dir, "origin").await
+}
+
+/// [`fetch`] from the remote named `remote` of the repo at `dir` (a name from its config, never
+/// a URL or an option).
+pub async fn fetch_remote(dir: &Path, remote: &str) -> anyhow::Result<()> {
+    if !crate::fleet::agent::moves::gitssh::remote_name_ok(remote) {
+        bail!("not a remote's name");
+    }
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(dir)
-        .args(["fetch", "--quiet", "--no-tags", "origin"])
+        .args(["fetch", "--quiet", "--no-tags", "--", remote])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env(
             "GIT_SSH_COMMAND",

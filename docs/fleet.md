@@ -41,6 +41,7 @@ pooltime server run --bind 0.0.0.0 --advertise fleet.example.lan
 | `--port` | `3470` | port to listen on |
 | `--bind` | `127.0.0.1` | IP address to bind; loopback only by default |
 | `--advertise HOST` | (kept from the last run) | host or IP machines reach the server by; goes into the certificate (repeatable). Giving it replaces the earlier list; a changed list makes a new certificate, so every machine and view must join again |
+| `--pool URL` | this host's pool, from `config.toml` | the pool machines' inference is relayed to (see [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls)): `http://` only to this host (`127.0.0.1`, `localhost` or one of its own addresses), or any `https://` URL. Without it: the pool `config.toml` under the same pooltime home describes (`http://127.0.0.1:<port>`, or its own address when bound to one), else `[fleet] inference_url` when that is on this host or https; looked for again while it doesn't answer |
 
 The first run creates a self-signed certificate and prints its SHA-256 fingerprint. `127.0.0.1` and
 `localhost` are always in the certificate. The server runs in the foreground; to keep it running as a
@@ -59,19 +60,123 @@ The service logs to `logs/fleet-server.log` under the pooltime home.
 Instead of `pooltime server run`, the pool's daemon can run the fleet server. Add to `config.toml`:
 
 ```toml
-host = "0.0.0.0"                                  # machines must reach inference too
 [fleet]
 enabled = true
 bind = "0.0.0.0"
 advertise = ["fleet.example.lan"]
-inference_url = "http://fleet.example.lan:3460"   # how machines reach this pool
+inference_url = "http://fleet.example.lan:3460"   # this pool's own URL on the network
 ```
 
-A non-loopback `host` still needs the pool's `proxy_key`. With `inference_url` set, each machine
-that joins gets its own proxy key, and `agent join` writes it and the URL into that machine's
-Claude Code `settings.json` (no `agent setup` needed). The journal records which machine sent each
-request (`client`), and `pooltime server revoke NAME` takes the key away with the token. The fleet
-server's session list starts empty after a restart or upgrade and fills from the next agent reports.
+With `inference_url` set, each machine that joins gets its own proxy key, and `agent join` writes
+it and the URL into that machine's Claude Code `settings.json` (no `agent setup` needed). The
+machine's agent then carries that profile's inference to the pool through the fleet server, over
+its TLS: see [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls). The
+journal records which machine sent each request (`client`), and `pooltime server revoke NAME`
+takes the key away with the token. The fleet server's session list starts empty after a restart
+or upgrade and fills from the next agent reports.
+
+The pool itself can then stay on loopback (`host = "127.0.0.1"`, the default): only machines that
+don't relay need its own port on the network (machines outside the fleet, and agents older than
+the relay). For those, `host = "0.0.0.0"` (or the address `inference_url` names), which needs the
+pool's `proxy_key`. Keep `inference_url` the pool's network URL either way: it is how machines
+know which of their profiles use this pool.
+
+#### Inference over the fleet server's TLS
+
+Claude Code request bodies (code, diffs, SQL) crossing the network as plain HTTP can trip an
+intrusion prevention system, which then resets the connection mid-session. So a machine's agent
+serves a relay on its own loopback, `http://127.0.0.1:3466`, and points the profiles that use the
+fleet's pool at it: plain text exists only on that machine's loopback (and the pool's own, on the
+pool's host).
+
+- **The path.** Claude Code → `http://127.0.0.1:3466/v1/messages` (the relay) →
+  `https://<server>/fleet/v1/inference/v1/messages` over the agent's pinned TLS connection (or
+  system trust, as the machine joined), HTTP/2, one kept-alive connection for every request →
+  the pool: its own router, in the server's process, when the server runs inside `pooltime
+  serve`; else, for a standalone `pooltime server run`, the pool on the same host over loopback
+  (`--pool`, or found from `config.toml`; plain HTTP only to this host, any other pool only over
+  https). Answers stream back chunk by chunk; a session
+  that stops a request (Esc, or it goes away) cancels it on the pool too. Relayed paths: `/v1/*`,
+  `/health` and Claude Code's `/api/hello` probe; never the dashboard, the management API or
+  `/mcp`. Each path segment may hold only letters, digits, `-`, `.`, `_` and `~`, with no `.` or
+  `..` segment: a percent-encoded path is refused, at the relay and again at the server, so no
+  encoding can reach anything else. On loopback the relay adds well under a millisecond per
+  request.
+- **Who may use it.** The server route takes machine tokens only (views and admins are refused).
+  The relay itself checks no key: it passes on the key Claude Code sends (`ANTHROPIC_AUTH_TOKEN`:
+  the machine's own pool key from `agent join`, or the pool's `proxy_key` that `agent setup`
+  wrote), and the pool checks it exactly as before, so a request without it is refused and the
+  journal records the request as it did (a machine's own key names the machine; the shared
+  `proxy_key` names none). `server revoke` still cuts a machine off. The relay answers only a loopback `Host` and refuses any `Origin`, so a web page can't use
+  it.
+- **When the server can't be reached** (the pool restarting, the network down), a refused
+  connection is tried again for 15 seconds, then Claude Code gets a `502` `api_error`, which it
+  retries. A refusal by the fleet server (a revoked token, an older server) is a `502` that says
+  so. Never `529`: repeated overloaded answers make Claude Code switch to a fallback model. When
+  the pool hands off to a newer generation, the old fleet server finishes the requests it is
+  serving and takes no new ones, so the next request reaches the new generation; the old
+  generation waits for those relayed answers as for its own (up to its 10-minute drain). A pool
+  that stops (no handoff) has its fleet server refuse new relayed requests with a `503` from the
+  moment the drain begins, so steady traffic can't hold the drain open; the machine's relay tries
+  such a refusal again for 15 seconds, like a refused connection. A
+  standalone server that stops (`SIGTERM`, an update) closes its port and gives the answers it
+  is relaying up to a minute to finish: until it exits the next server can't start, so the
+  whole fleet waits on it.
+- **Which profiles.** Every profile the agent serves whose `env.ANTHROPIC_BASE_URL` is the pool
+  URL the machine joined with (`gateway_url` in `agent.toml`), a URL the server names for its pool
+  (its advertised names and bind address with the pool's port, and `[fleet] inference_url`), or
+  the server's own host with the pool's port: the URL `pooltime agent setup --base-url` wrote for
+  a pool beside the server. Only that key changes, to the relay's URL, and nothing else of the
+  file; the old URL is remembered in `~/.pooltime/fleet/inference-relay.json`. A profile pointed
+  anywhere else (a pool on its own machine, Anthropic, another pool, a work profile on its own
+  login) is never touched. The switch happens once the server says it relays (in its answer to the
+  agent's reports): a server inside a pool always does; a standalone one once its pool has
+  answered `/health`, and from then on while it runs. A pool restarting or down for a while is a
+  `502` through the relay, no worse than going direct, so profiles don't move back and forth
+  with it. A standalone server checks its pool every 15 seconds; one it found on its host (no
+  `--pool`) that stops answering for a minute is looked for again in `config.toml`, so a pool
+  set up, moved to another port or bound to loopback after the server started is followed
+  without a restart. An older server, or one with no pool to relay to, doesn't relay, and its
+  machines' profiles get their own URL back.
+  The agent looks again every minute, so a profile `agent join` points at the pool's own URL again
+  moves back to the relay. Running sessions keep the URL they started with until they restart.
+- **Settings** in `agent.toml` (restart the agent after changing them):
+
+  ```toml
+  [inference]
+  relay = true    # false: profiles use the pool's own URL (inference_url) directly
+  port = 3466     # the relay's port on 127.0.0.1; not 3460, so a pool on this machine keeps it
+  ```
+
+  If the port is taken (another agent under another `POOLTIME_HOME`, say), the agent keeps
+  trying it for 10 seconds (the agent it replaces may hold it that long while it exits), then
+  logs it, leaves its profiles on the pool's own URL (or moves them back) and tries the port
+  again every 30 seconds; profiles are on the relay only while it listens. Sessions started on the relay
+  while it listened keep its URL, and if another program takes the port meanwhile, they send it
+  their pool key: give one of the agents another `port`.
+- **The agent is now on the inference path.** While it restarts (an update takes a few seconds)
+  Claude Code's requests fail to connect and Claude Code retries them. `pooltime agent service
+  uninstall` points the profiles on the relay back at the pool's own URL, and so does an agent
+  about to restart onto an older pooltime (a fleet pinned to an older version), which may not
+  know the relay: such machines need the pool's own port reachable again. Sessions already
+  running on the relay keep its URL, so their requests fail once the downgraded agent no longer
+  serves it, until they restart.
+- **Across versions.** The inference route and its headers are outside the fleet's protocol
+  version check, so a server and agents a protocol version apart (a rolling update) keep
+  relaying.
+- **Rolling it out** on a fleet whose machines reach the pool's own port today: `pooltime fleet
+  update`. The pool's host updates first and starts relaying. With the pool and a standalone
+  fleet server as two services on one host (`pooltime serve` on 3460, `pooltime server run` on
+  3470), the server finds the pool from the `config.toml` they share, or takes `--pool
+  http://127.0.0.1:3460` (`pooltime server service install --pool …`); it relays once the pool
+  answers `/health`. Check its log for "relaying machines' inference to the pool at …" (or "no
+  pool found on this host yet"). Each
+  agent, once updated, listens on its relay and moves its pooled profiles to it after its next
+  report. Sessions started
+  before keep the pool's own URL until they restart, so keep the pool's port open until they
+  have (`pooltime view` lists them); then bind the pool to loopback again (`host =
+  "127.0.0.1"`, `pooltime service install`) and close the port in the firewall, keeping
+  `inference_url`.
 
 Then make a join code for each machine and each view. These commands work on the server's files
 directly, so the server need not be running:
@@ -107,7 +212,8 @@ space that keeps it out of shell history where the shell ignores such lines. The
 sets the machine's own `user@hostname`, and `add-machine` warns). On a machine that
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
-profile it set up; `--no-share` and `--no-secrets` leave either off, and `add-machine` says which
+profile it set up; `--no-share` and `--no-secrets` leave either off (`--no-secrets` also writes
+`fleet_login = false`, so the machine keeps its own [Bitwarden login](secrets.md)), and `add-machine` says which
 the script will do. Each is decided once per machine: running the script again never turns on
 what was left off then or turned off since (`agent share --off`). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
@@ -165,9 +271,22 @@ pooltime agent run
 that the agent trusts only that certificate. On a terminal it also asks whether to share Claude Code
 files (see [Shared Claude files](#shared-claude-files)); the one-line setup script turns sharing
 through the server on by itself. `--code-file FILE` reads the code from a
-file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history.
+file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history. A machine
+already in a fleet refuses a code for another server (it would hand that server its logins)
+unless you add `--force`, and so does one whose agent.toml is there but can't be read (or is a
+link, or can't even be looked at); rejoining the same server needs nothing. The agent reads
+`agent.toml` only as a plain file: the file itself is never read through a symlink, and one with
+other hard links is refused. The folder it is in is resolved once, when the file is read, and
+the agent goes by that folder from then on, so a link on the way that is repointed later changes
+nothing.
 
 `pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
+
+`pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
+login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
+`pooltime secrets share` from a machine that has it), every macOS machine's agent but a `light`
+one's saves it within a minute, and the setup script installs `bw`. See
+[Deploying from any machine](#deploying-from-any-machine-pooltime-secrets).
 
 | Flag | Meaning |
 |---|---|
@@ -282,7 +401,9 @@ started with, else `~/.claude`. A profile's id is its folder's name without the 
   protected.
 - Writes go to the default profile only: shared Claude files (`[share]`), plugin installs and the
   pool settings `agent join` writes. The others are only read and driven through their own Claude
-  Code.
+  Code. The one exception: a profile already using the fleet's pool has its base URL moved to the
+  agent's inference relay and back (see
+  [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls)).
 
 #### Headless machines
 
@@ -397,6 +518,15 @@ enabled = true                    # false: take no shells here and open none fro
 allow_from = []                   # who may open one here ("NAME", "view:NAME"); empty: every fleet machine
 max_sessions = 8                  # SSH connections at once
 idle_minutes = 60                 # close one with no data for this long; 0: never
+
+[secrets]                         # see "Deploying from any machine"
+# fleet_login = false             # keep whatever Bitwarden login is here; unset: every Mac but a
+                                  # light one (or one set up with --no-secrets) takes the fleet
+                                  # server's (true: a light one too)
+
+[inference]                       # see "Inference over the fleet server's TLS"
+relay = true                      # false: profiles use the pool's own URL directly
+port = 3466                       # the relay's port on 127.0.0.1
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -615,22 +745,39 @@ For a machine whose agent reports the `attach` capability, the view needs only i
 keys, `authorized_keys` or `~/.ssh/config`. The agent runs `claude attach <job>` in a PTY and the
 server relays the terminal between the two (one small frame per keystroke, no batching). The view
 names only the session; the agent picks the command, profile and folder from its own state, and
-nothing the view sends reaches a shell. `[attach] enabled = false` in the machine's `agent.toml`
+nothing the view sends reaches a shell. Of the view's environment only its terminal goes along:
+`TERM`, `COLORTERM=truecolor` when it says so, and `TERM_PROGRAM` with its version (Claude Code
+turns on the keys that tell Shift+Enter from Enter only in a terminal it knows by that name, such
+as iTerm2). `[attach] enabled = false` in the machine's `agent.toml`
 turns it off there (the machine stops reporting `attach` and the view then uses ssh if it has a
 target, else cannot open sessions on it). A machine on an older pooltime, or any machine behind a
 fleet server older than the relay (it doesn't list `attach` in its capabilities), is opened over
 `ssh -t <ssh target>` as before, so `--ssh` is only needed for those machines and for
 `pooltime fleet onboard`.
 
-If the link drops (a laptop asleep, a network change, a server or agent restart, or the machine
-failing to reach the server for a moment), the view reconnects by itself and the session's screen
-is redrawn; keys typed meanwhile are dropped, not replayed. It gives up after a minute, saying why;
-a machine that refuses the session (at its limit of attach streams, say) ends it at once with its
-reason. A lost link ends only the attach client, never the session: an agent updating itself
-closes its `claude attach` processes before it restarts, and the view opens the session again
-on the new agent. At most 64 attach streams are open per view token (shared by every view window
+If the link drops (a laptop asleep, a network change, the fleet server restarting onto an update,
+an agent restart, or the machine failing to reach the server for a moment), you stay in the
+session. Its screen stays up with a `reconnecting to <machine>…` line at the bottom, and the view
+reconnects by itself. Once the server and the machine are back, the session is opened again and
+redrawn from scratch, as when you open it. Keys typed while the link is down are dropped, never
+sent later: a key queued in the meantime could answer a question the session has asked since.
+`Ctrl+]`, and `←` on an empty prompt, still leave.
+
+The view returns to the list only when you leave, when the session ends (or its machine says
+why it can't go on, such as an unknown session or a move), or after 2 minutes without getting
+the link back, enough for a server update and a pool handover. The list then says why. A
+machine that refuses a session you are opening (at its limit of attach streams, say) ends it at
+once with its reason; one you already had open is asked again until the 2 minutes run out.
+
+A lost link ends only the attach client, never the session. An agent that hangs up its
+`claude attach` processes before it restarts onto an update doesn't report that as the
+session's end, and the view opens the session again on the new agent. A `claude attach` that
+ends by a hangup or kill signal (as one hung up by an older agent reports it) is opened again
+too, up to 3 times. At most 64 attach streams are open per view token (shared by every view window
 on that computer, each keeping a waiting connection per machine) and 32 per machine. The ssh
-details below apply to machines opened over ssh.
+details below apply to machines opened over ssh: a dropped ssh connection still ends the attach
+(the fleet server restarting doesn't affect it). Sessions on this machine run `claude attach`
+directly and have no link to lose.
 
 Opening and leaving are meant to feel like `claude agents`:
 
@@ -782,7 +929,8 @@ That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
 ## Files from remote sessions
 
 A session on another machine shows paths on that machine, which don't exist where you sit. While
-you have it open in the view, the view points them at a small server it runs on `127.0.0.1`:
+you have it open in the view, the view points them at a small server it runs on `127.0.0.1`,
+on a port of that session's own:
 
 - `file://` links, and links to a path (Claude Code links a markdown link `[x](docs/x.md)` to
   `docs/x.md` when it thinks your terminal shows links);
@@ -796,15 +944,88 @@ you have it open in the view, the view points them at a small server it runs on 
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
 the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
-images, HTML mocks (with their relative assets), PDFs and text show in place. A path Claude Code
-wraps onto two lines (a narrow pane) is not linked. Every machine's files share the one loopback
-address, so they are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy:
-no-referrer` (the link's token stays out of any page a mock links to), `Cache-Control: no-store`
-and, except PDFs (browsers show those in their own viewer and refuse them sandboxed),
-`Content-Security-Policy: sandbox`: an HTML mock's scripts don't run, so one machine's page can't
-read another's files. The server answers only requests for `127.0.0.1:<its port>` (a web page
-under another name rebound to the loopback address gets 403) under that run's token. The view
-fetches it through the fleet server from that machine's
+images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto two lines (a narrow
+pane) is not linked.
+
+**Pictures, recordings and videos open in their app** when the view runs on a Mac: a link to a
+picture (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`) clicked
+in the terminal opens in Preview, and a recording or video (`mp3`, `m4a`, `aac`, `wav`,
+`aif`/`aiff`, `mp4`, `m4v`, `mov`) in QuickTime Player. The file is downloaded into a folder of
+its own under `~/.pooltime/opened/` (or `$POOLTIME_HOME/opened/`; folders `0700`, the file
+`0600`, its name cleaned to letters, digits, spaces and `.-_+,()` with its extension kept) and
+opened with `open -b com.apple.Preview FILE` or `open -b com.apple.QuickTimePlayerX FILE`. The
+app is pinned on purpose: a plain `open` would hand a recording to Music, which imports it into
+your library, an `aac` to Books and an `m4v` to TV. The browser tab that the click opened says so,
+with a link to show the file in the browser instead; reloading that tab shows the file in the
+browser rather than downloading it again. Downloads are removed a day later, and the oldest go
+first once they take more than 2 GiB in all, when another is made; a file bigger than 2 GiB plays
+in the browser (in parts) instead. Only those types open so: never an app, script, installer or
+anything else that runs, and not PDFs (the browser's viewer shows them without a download), SVG
+(often a page's drawing), WebM, Ogg or FLAC (not among QuickTime Player's types; the browser
+plays them), HTML or text. A file opens in its app only when the browser says the link came from
+outside any page (`Sec-Fetch-Site: none` on a top-level load, which a web page can't send) and
+isn't loading it ahead of a click (a prerender or preview: `Sec-Purpose`, `Purpose`, `X-Purpose`
+or `X-Moz`), so a page can't make the view open anything, and the same file linked or embedded
+in a page shows there. On other systems every file shows in the browser.
+
+An HTML page works as it would opened from disk: its scripts run, and it loads its scripts,
+styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.json')`), which
+resolve beside it in its session's folder, and it can keep things in `localStorage`. An absolute
+URL a page uses (`<img src="/Users/me/app/shot.png">`, which the browser asks of the port alone)
+is sent on to the same path under the page's token, but only when one of that port's own pages
+asks for it (its referrer, which a browser never lets a page set, is a page under the token); any
+other request outside the token is a 404 that never reaches the machine. A `file://` URL in a page
+still can't load: browsers block those on any web page.
+
+Audio and video play, and seek, as they would from disk: the browser asks for the part it needs
+(`Range`), and the view asks the machine for that part only (206 with `Content-Range`); a file
+played from the start comes a part at a time (4 MiB each, the next asked for while one is read)
+as the player reads it, never held whole. Every file answers `Accept-Ranges: bytes`, and a range
+past the end is a 416. A file sent whole is at most 25 MiB; audio, video and pictures may be up to 8 GiB in
+parts (any other file stays at 25 MiB, in parts too). A
+machine on a pooltime older than this sends the whole file (up to 25 MiB) and the view cuts the
+part from it. Each remote
+session (each machine and session pair, and each machine's links outside a session) gets its own
+port and its own token (`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`), so its
+pages are an origin of their own. A port is picked at random between 20000 and 60000, the first
+time the view links that session's files; another is picked if a program listens on it on
+`127.0.0.1` or on every IPv4 address (a program listening only on `::1`, or on an IPv6-only
+`[::]`, can share the port number with it). It closes 10 minutes after its session left the
+fleet's list and its pages stopped asking it for anything (its links then stop working), when 128 others were used since (the least recently used, by clicks and page requests, closes
+first), and when
+the view exits; a port that could not start is tried again after a wait that doubles up to a
+minute. A port answers only under its token, only for its own machine and session (anything else
+is a 404 that never reaches the machine), and only requests naming `127.0.0.1:<its port>` as
+their host (a web page under another name rebound to the loopback address, `localhost` included,
+gets 403). It refuses to install a service worker (403), which would outlive it. The first page
+it serves clears the browser's storage for `127.0.0.1:<that port>` (`Clear-Site-Data:
+"storage"`): what an earlier listener on the same port left, and also what any other local
+program served on that port left there. Files are served with `X-Content-Type-Options: nosniff`,
+`Cross-Origin-Resource-Policy: same-origin` (another origin can't load them as a script, image or
+style), `Referrer-Policy: same-origin` (the link's token goes only to its own port, never to a
+page a mock links to) and `Cache-Control: no-store`. A `:LINE` link to source (text, Markdown, JS, CSS, JSON, XML)
+opens pooltime's own numbered-lines page, which runs nothing (`Content-Security-Policy:
+default-src 'none'; style-src 'unsafe-inline'; sandbox`).
+
+What a page can and can't do:
+
+- It can't read another machine's files, or files another session named outside that machine's
+  repos and temp folders: those are other origins, and it never sees their tokens.
+- It can read anything the agent sends for its own session (below): everything under that
+  machine's repos, repo roots, temp folders and running sessions' work trees, not only its own
+  session's files. Opening an HTML page runs it with that access, and with network access, so
+  open pages from sessions you trust.
+- Cookies are per host, not per port: a page on `127.0.0.1` shares cookies with other services on
+  `127.0.0.1` on your machine, can read those that aren't `HttpOnly`, and same-site rules don't
+  separate them. The view never clears cookies.
+- A file a script fetches opens only if the agent would send it anyway: outside the folders
+  below, the agent finds a page's assets in its markup and in the quoted paths of its scripts,
+  not in what a script puts together (`` `shots/${name}.png` ``).
+
+A possible follow-up is strict per-session file rules on the agent (a session's pages read only
+the files that session wrote or named).
+
+The view fetches each file through the fleet server from that machine's
 agent, which only sends files under its repos, repo roots and temp folders, under the job folder
 (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of each
 session it reports right now, and under the git work tree (its top level, per `git rev-parse
@@ -831,7 +1052,7 @@ credentials are never sent or listed: anything in `.ssh`, `.gnupg`, `.aws`, `.az
 `.git/config` (case ignored); they answer
 `refused: sensitive file PATH`. Any other refused file answers `PATH is not under this machine's
 repos, temp folders or session job folders`. Each
-view run uses a new random token in its links. Sessions on the view's own machine keep their
+session's port in a view run is picked at random and has a new random token. Sessions on the view's own machine keep their
 paths as they are.
 
 **Files a session names.** A view that says which session it opens a file from
@@ -852,16 +1073,22 @@ transcript, or one of its subagents' transcripts, names, wherever the session pu
 
 An HTML page the session names also opens the files it loads itself: the agent reads the page
 (up to 2 MiB) and allows only the local URLs its markup names (`src`, `href`, `poster`, `srcset`,
-and `url(…)` in inline styles), plus the `url(…)`s of a stylesheet the page names (one level; what
-those files name opens nothing more). URLs longer than 2 KiB are skipped, at most 2,000 are taken
-from a page or stylesheet, at most the 32 nearest named pages and 64 stylesheets are looked into
-per request, and each page and stylesheet is parsed once per version (it is parsed again when its
+and `url(…)` in inline styles) and the quoted paths of such files in its inline scripts
+(`["shots/a.png", 'b.webp']`; a quoted value with a space or a template's `${` is not taken),
+plus the `url(…)`s of a stylesheet the page names and the quoted paths in a script it names
+(relative to the page, as the browser takes them; one level: what those files name opens nothing
+more). URLs are percent-decoded as the browser asks for them (`caf%C3%A9.png`). URLs longer than 2 KiB are skipped, at most 2,000 are taken
+from a page or stylesheet, at most 128 named pages (those in the asset's folders above it, then those
+in its work tree, nearest first) and 64 stylesheets and scripts are looked into per request, and each page, stylesheet and script is parsed once per version (it is parsed again when its
 size, modification or change time, or inode changes; at most 256 files and 64 MB of paths are
 kept). Such an asset must be of a type a page loads (`css`, `js`,
-images, fonts, media, `html`), checked on the name asked for and on the file it really is (a
-`logo.png` that links to `notes.txt` is refused), and really inside the page's folder, at most six
-folders down; `../` out of that folder is refused, and so is a file the page doesn't name, even
-right beside it. The page itself must be there and be one that may be sent. A named file (and a
+images, fonts, audio, video, subtitles (`vtt`), `html`), checked on the name asked for and on the
+file it really is (a `logo.png` that links to `notes.txt` is refused), and really inside the
+page's folder, at most six folders down, or, when the page is in a git work tree (the nearest
+folder above it with a `.git`, itself a place named files may be, as below), anywhere in that
+work tree at most twelve folders down, so a mock in `design/` shows `../assets/logo.svg`. `../`
+out of that work tree (or, outside one, out of the page's folder) is refused, and so is a file
+the page doesn't name, even right beside it. The page itself must be there and be one that may be sent. A named file (and a
 page's folder) must be strictly inside your home, under a first folder that is not `Library`,
 through no hidden folder or hidden file at any depth (`~/.config/…`, `~/src/app/.cache/…`,
 `~/notes/.secret.md`), and not in the Claude config dir, `~/.pooltime` (or `POOLTIME_HOME`) or the
@@ -870,8 +1097,8 @@ opens nothing this way. A request path with `..` counts as named only when it la
 it names after links are followed. Files outside your home open only through the folders above. Every other check still holds, and
 wins: credentials are refused wherever they are, links are resolved first (a named link into
 `~/.ssh` or `~/.config` is refused), the file is opened once without following a last link, the
-open file is checked again where it really is, only regular files up to 25 MiB are sent, and
-nothing is ever written. The agent reads a transcript once and then only what is appended, so a
+open file is checked again where it really is, only regular files up to 25 MiB are sent (audio,
+video and pictures up to 8 GiB in parts), and nothing is ever written. The agent reads a transcript once and then only what is appended, so a
 request doesn't rescan a large transcript; it keeps at most 4 MiB of paths per transcript (2 MiB
 from free text), looks at a session's 32 newest subagent transcripts, and reads files for a
 session a few at a time with transcript pages. Claude Code only appends to a transcript, so a file
@@ -1096,7 +1323,8 @@ A session can move to another machine with its conversation, its code and its sc
 on there as the same session: same id, name, pin, colour and place in its group. The common case is a long job that
 should outlive the laptop (it sleeps, goes offline, travels) and moves to a mini; the other way
 works too, and so does mini to mini. Design:
-`docs/superpowers/specs/2026-12-19-session-move-design.md`.
+`docs/superpowers/specs/2026-12-19-session-move-design.md`, and its check before the session is
+told anything in `docs/superpowers/specs/2026-12-20-session-move-v2-design.md`.
 
 ```sh
 pooltime fleet move fix-login             # the machine the fleet picks by load
@@ -1104,6 +1332,7 @@ pooltime fleet move fix-login mini-1      # a machine by name
 pooltime fleet move fix-login @remote     # the server picks among the machines tagged remote
 pooltime fleet move fix-login @local      # ... or tagged local
 pooltime fleet move fix-login mini-1 --force
+pooltime fleet move fix-login mini-1 --check   # only check it can go ahead; nothing moves
 pooltime fleet move --abort fix-login     # give the move up, until it is committed
 pooltime fleet move --abort m0123456789abcdef   # ... by the move's id (its source is offline)
 ```
@@ -1126,7 +1355,7 @@ move; it uses the `fleet_move` tool ([below](#moving-a-session-from-inside-it-fl
 server is too old to move sessions.
 
 **What the owner sees.** The session's row says `moving → mini-1 · packing`, and the step changes as
-it goes: winding down, stopping, packing, uploading, downloading, cloning (when the target lacks the
+it goes: checking, winding down, stopping, packing, uploading, downloading, cloning (when the target lacks the
 repo), unpacking, prepared, resuming, running, cleaning up, done. Uploads and downloads show how far
 they are (`uploading 37% (74/200 MiB)`, `downloading 37% (…)`, every few seconds), a copy with
 rsync how long it has run (`copying 1234 files (2.1 GiB) to mini-1 with rsync over ssh (3 min so
@@ -1163,8 +1392,56 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    to a machine the session left is refused until that machine has cleaned up after the last move
    (its stopped job is still there; it may be asleep). A Claude Code update on either machine
    while a move runs doesn't stop that move: an agent keeps taking its commands until it ends.
-2. **Wind down.** The source first checks the checkout (see **What is refused** below): one that
-   can't move fails the move at once, before the session is told anything. Then
+2. **Check.** When the target's agent can check (the `move_check` capability), the move starts
+   at **checking**, and nothing is said to the session or stopped yet. The source checks its side
+   first (when its agent can too): the checkout's refusals (see **What is refused** below), the
+   session's folder and transcript, where the repo comes from, and an estimate of what the move
+   writes (the conversation, the ignored files carried, the work tree's changes, the home folders
+   it uses, and the repo's size for a clone). Then the target checks, changing nothing: that the
+   repo is there or can be cloned (and the folder a clone goes in can be written); where the
+   session would go (back to its old checkout, the main checkout when it is on the session's
+   branch and clean, or a new worktree `.claude/worktrees/<name>`: named after the branch when
+   the main checkout is on it, else the name it had on the source unless that is taken here) and,
+   for a new worktree, that `.claude/worktrees` can be written;
+   that the volumes have room: the checkout's for the files and a clone, the home folder's for
+   the conversation and the home folders that would go (those a pack would leave out don't
+   count), each with 512 MiB to spare (one volume counts them together); git 2.31 or newer;
+   `claude --version` in the range moving is tested on; that the session's profile is served
+   there; and the move's size against the pack's 200 MiB limit when its files would go as a pack
+   (no rsync, or over rsync's 10 GiB): the estimate is rough, so only twice the limit blocks,
+   and just over it is a note. Each finding is a line with a kind; a blocking one ends the move as
+   **failed** with the findings as its error, the session untouched (no wind-down, no stop, no
+   abort to undo), and the failure is pushed as any other. The others are kept with the move
+   (`GET /fleet/v1/moves/{id}`'s `findings`). Each machine has 45 seconds from when it is
+   first asked (the question is asked again every 20 seconds meanwhile; an agent asked again
+   while its check still runs answers with that one, never starting a second), and each part of
+   an agent's check is limited (20 seconds, 15 for finding the session, 10 for `claude
+   --version` and `git --version`), so a slow part is said as such before the server's deadline.
+   A machine that doesn't answer, one too old to check, or a part that takes too long, is **not
+   checked**: a note, never blocking, and a real move goes on as it did before checks (the
+   record's `not_checked` names the machines). An agent that refuses the check (it can't find
+   the session's profile, say) blocks the move like a finding; its words go to the fleet
+   server's log, not the record. An older target means no check (the move starts at wind-down, as before); an
+   older source only skips the source's part. The fleet server ticks a move that is checking
+   every second, so these deadlines hold whether or not anyone waits on it. `pooltime fleet
+   move` prints the findings before it says the move started, and stops there when the check
+   blocks it. If it gives up waiting (after 95 seconds), it aborts the move only if it is still
+   checking (`POST /fleet/v1/moves/{id}/cancel-check`, which leaves any other move as it is and
+   answers its record): it then says it "aborted it while checking (nothing was moved)", or, when
+   the check passed just then, that the move is going, and follows it. An older fleet server
+   doesn't have that route: it then says the move was not cancelled and may still start, and to
+   abort it with `pooltime fleet move --abort <id>`.
+
+   `pooltime fleet move <session> <to> --check` (or `fleet_move` with `check: true`) runs only
+   this step and prints the findings, one per line (`ok` or `blocks`), then whether the move
+   could go ahead; it exits 1 when it couldn't. Nothing is moved, the session's row never shows
+   it, and no push is sent. A machine that didn't answer is said ("not fully checked") and
+   exits 1 too. Against a fleet server or target too old to check, it says the check "needs a
+   newer pooltime on <machine>" and exits 1; it never passes without checking.
+   Over HTTP it is `POST /fleet/v1/sessions/{id}/move` with `"check": true`, answered `200` with
+   the record once the check has ended (`state` `done` or `failed`).
+3. **Wind down.** The source checks the checkout again (the check may be a while ago, or not have
+   run): one that can't move fails the move at once, before the session is told anything. Then
    it marks the session as moving: stop, remove and rewind of it are refused ("the session is
    being moved to mini-1"), and so is opening it (attach) from a view or the app ("the session is
    moving"); a view or app that has it open already is closed with "the session is moving to
@@ -1180,7 +1457,7 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
-3. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
+4. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
    Claude Code keeps under the session's id in the profile), the code, the schedules, the ignored
    files, and the session's pin, colour and place in its group. From here a failure restarts the
    session on the source. From the stop until the session runs on the target, replies to it are
@@ -1193,7 +1470,7 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    A move that fails or is aborted after the session was told to wind down tells it: "The move to
    mini-1 was cancelled (<why>). You are still on laptop in the same folder. Start again what you
    stopped and carry on."
-4. **Send.** When both machines can (the `move_rsync` capability: `[shell]` on, `rsync` and `ssh`
+5. **Send.** When both machines can (the `move_rsync` capability: `[shell]` on, `rsync` and `ssh`
    installed) and the target takes shells from the source (its `[shell] allow_from`), the files
    go **straight to the target with rsync over [fleet SSH](#ssh-to-any-fleet-machine)**, through
    the fleet server's relay as `pooltime ssh` goes (never a direct connection on the LAN), with
@@ -1219,12 +1496,14 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    up only after 10 minutes in which nothing got through, or at once when the server refuses for
    good. After this the source isn't needed: the laptop can sleep. Its cleanup waits until it is
    back.
-5. **Unpack** (the target). Files that came with rsync are checked first against the manifest
+6. **Unpack** (the target). Files that came with rsync are checked first against the manifest
    (the number of files, every one a plain file at one of the pack's places, never a link or a
    path outside them, at most 20 GiB), given the modes a pack gives them, and taken whole as the
    unpack folder; an agent restart in the middle puts them back and takes them again. Then, as
    with a pack: it finds the repo, or clones it first as a new session on a machine
-   without the repo does, and fetches the bundle. The code goes into **a new linked worktree**
+   without the repo does, and gets the commits ([How the commits travel](#moving-a-session):
+   fetched from the source over ssh, pushed there already, from the pack's bundle, or, only when
+   the fleet can't carry them, from the git remote). The code goes into **a new linked worktree**
    under `<repo>/.claude/worktrees/` (with the folder name the session's worktree had on the
    source when it came from one and the name is free there), on the session's branch, with the work in progress put back
    as uncommitted changes. If that branch exists on the target behind the session's commit and is
@@ -1243,14 +1522,30 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    to go back to, a session on a branch goes into the target's main checkout the same way when
    that is on the same branch (or one with its upstream), clean, with nothing staged or in
    progress, and at or behind the session's commit; so a session on `main` stays on `main`
-   instead of getting `main-moved-1`. When the checkout is ahead of the session's commit (it
-   pulled since), it stays at its newer commit and the session's uncommitted changes are merged
-   onto it, unstaged; if they don't merge cleanly the session gets a worktree instead. An abort
-   before the start puts it back as it was found. The transcript goes into the target
+   instead of getting `main-moved-1`. Nothing is ever merged into it: when the checkout is ahead
+   of the session's commit (it pulled since), went another way, or has changes of its own, it is
+   left exactly as it is and the session gets a worktree named after the branch,
+   `.claude/worktrees/main` (`main-moved-<n>` when that folder is taken), on a new branch
+   `main-moved-<n>` at the session's commit with the same upstream, its work put back as
+   uncommitted changes. The session's first message there says where it is and why. An abort
+   before the start puts the main checkout back as it was found. The transcript goes into the target
    profile, the ignored files into the new worktree with their own modes, less group/other write
    (back home, an ignored file the session took along that nobody changed since is replaced by its
    newer copy; any other file already there stays), and the folder is trusted for the profile.
-6. **Prepare, commit, go.** The target reports `prepared`. Nothing runs there yet. The server then
+
+   **Verify.** Before anything else is written in the checkout and before it reports `prepared`,
+   the target checks the checkout holds exactly what the source captured: its work tree (tracked
+   and untracked files, hashed as git hashes them) must be the tree of the WIP commit (else of
+   the session's commit when it had no uncommitted work), and every ignored file received must be in the checkout at the
+   size it arrived at (one of the target's own that was there already and kept only has to be
+   there). The pack is checked against its SHA-256 and rsync checks what it copies, so what
+   arrived is what was sent. The paths
+   compared are the source's plus what git sees in the checkout, so a local exclude on the target
+   can't hide one, and an ignored file the source sent doesn't count as extra. On a mismatch the
+   move fails before the switch, the target undoes everything it made, and the session carries on
+   where it was; the error counts what differs ("1 file differs from the session's") and the
+   target's agent log names the files.
+7. **Prepare, commit, go.** The target reports `prepared`. Nothing runs there yet. The server then
    records the move as committed: **that is the only moment ownership changes**, so there is never a
    second copy running. Before it, an abort is always safe and the session carries on at the source.
    After it, the source only cleans up. The target then resumes the session
@@ -1262,11 +1557,15 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    self-paced loop's wake-up that did not move (to schedule again with `ScheduleWakeup`), stashes
    left on the source, and its handover. Its pin, colour and place in its group are set again.
    The server's row follows the session to the target. A failed start is tried again (every 2
-   minutes) on the target, never on the source.
-7. **Check the schedules.** After the resume the agent checks that Claude Code armed them again.
+   minutes) on the target, never on the source. Once the server has seen it run there, it tells
+   the target (the `move_close` capability) to close its record of the move (`running` to
+   `done`), and again every 2 minutes while the target still says `running`; an older agent
+   leaves it at `running`.
+8. **Check the schedules.** After the resume the agent checks that Claude Code armed them again.
    When it can't tell that they are, it asks the session once to check `CronList` and create only
    the missing ones; still missing, the row warns `schedule not restored`. It is never silent.
-8. **Clean up the source.** Whenever the source is next online: `claude rm` of its job, and the
+9. **Clean up the source.** Whenever the source is next online (its record closes here, since it
+   may be asleep long after the target took over): `claude rm` of its job, and the
    moved work is kept in a ref `refs/pooltime/moved/<session>/<UTC time>` in the source repo, which
    pooltime never deletes (`git for-each-ref refs/pooltime/moved` lists them). A worktree that
    Claude Code made for the session is removed only while everything in it is in that ref. If the
@@ -1276,19 +1575,110 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    was, uncommitted changes included, so the same changes may sit in two places. The source
    remembers it as the session's home (for 30 days), so a move back can return there.
 
+   A cleanup that fails (a busy background service, a file in use) or finds something to keep is
+   tried three times, about a minute in all (after 20 seconds, then 40), each try checking again
+   that the worktree still holds only what the move carried. Meanwhile the row says `cleaning up
+   here failed (try 1 of 3; trying again in 20 s): <why>`. What no other try can change (the
+   worktree changed after the move, or holds another checkout) gives up at once. Then the move is
+   done, the old copy (its stopped job, its worktree) stays, and the row says "the session's old
+   copy here is kept: <why>; remove it by hand (claude rm <job> on <machine>)". When the worktree
+   changed after the move, it says first that the old folder has changes since the move, to
+   commit or clean before `claude rm` (which keeps a worktree with changes). Its work is in
+   the moved ref either way. The session stays marked as moved on the source, so nothing there
+   restarts the old copy (a reply, a stop, pooltime's remove) or claims its row back; the owner
+   gets one "Old copy kept" push (held like the others while you are at a view); and the server
+   keeps the move's record for as long as the copy is there, with the session's newest move
+   (which names the machine holding it, so a later move on keeps its place). A move back to that
+   machine is refused until it is gone. Once the job is removed by hand, the source's next
+   report says so ("the session's old copy here was removed"), the marker goes, and the record
+   is forgotten a week later like any other. The server also lets go of the copy when the
+   source reports without that move any more (its agent's state was wiped) or leaves the fleet
+   (its token revoked).
+
    Before a worktree goes, the ignored files the pack did not carry (over a size limit, left by a
    `-` line of `.pooltime/move`, symlinks, or changed after packing) are copied to
    `<agent folder>/moves/<move id>.left/` on the source (`~/.pooltime/fleet/moves/…` by default),
    at their paths, private to you. Build output isn't. The move's last step says "N ignored files
-   not carried were kept in <folder>". If that copy fails, the worktree stays and the row says
+   not carried were kept in this machine's pooltime agent folder, moves/<move id>.left" (the
+   agent's log has the whole path). If that copy fails, the worktree stays and the row says
    so. Pooltime never deletes that folder: look through it and delete it yourself.
+
+**Failure notes.** Every failure says what failed and why, with the words of the command that
+failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
+error output or else its output, trimmed). What the fleet server, the views and pushes see names
+no one's folders: the home folder is said `~` (as in `~/.infra.env`) and any other absolute path
+`<path>`, every one wherever it starts in a word (after `=`, `:` or `file://` too, as in
+`PATH=/a:/b`, and the path of an `ssh://host/…` URL) and including the words after it when it
+has spaces in it; the note is one line of at most 600 characters. The session's own note ("The move to mini-1 was cancelled
+(…)") and the agent's log have it whole.
 
 **Packing and the pack's size.** The code goes as git objects: a WIP commit of the whole work tree
 (tracked and untracked files that git doesn't ignore, built in a temporary index, so the checkout's
-own index and files are untouched), and a `git bundle` of the commits the target can't fetch from
-the remote. A branch that is already pushed makes a tiny bundle. Nothing goes to GitHub. The pack is
+own index and files are untouched), and the commits: with git (below), with a `git bundle` of
+the commits the target can't fetch from the remote as the safety net (as an older agent on either
+end sends alone). A branch that is
+already pushed makes a tiny bundle. Uncommitted work never goes to the git remote. The pack is
 limited to 200 MiB on the server; a pack over it fails the move at the packing step, and the error
 names its biggest parts (often untracked build output missing from `.gitignore`).
+
+**How the commits travel.** When both agents can (the `move_git_ssh` capability, in every
+current pooltime), the commits go with git over ssh first. The fleet carries them itself whenever
+it can, and the git remote is the fallback only when it can't: nothing the session hasn't pushed
+is published to a shared remote while ssh or the pack can carry it. The work in progress always
+goes in the pack (or with rsync), as a bundle of the WIP commit alone, never through the git
+remote. The source pins the session's commit, its WIP commit or else HEAD, in
+`refs/pooltime/moving/<session>/<move id>` (removed at its cleanup or when the move is given
+up). Unless `git ls-remote` shows the session's commit on the git remote (under one of its
+branches, as the remote says now, not as the last fetch saw it), the pack also carries the bundle
+of the commits an older agent would send, unless it would make the pack too big. Then, first way
+that works:
+
+1. **The target fetches from the source over [fleet SSH](#ssh-to-any-fleet-machine).** It
+   fetches only the pinned ref and the session's branch, with `--no-tags` and explicit refspecs,
+   into `refs/pooltime/incoming/<move id>/`, through the fleet server's relay with the source's
+   host key pinned, as rsync does. On the source, `"$POOLTIME_BIN" agent move-git upload-pack
+   <move id>` serves the fetch: only for a move it is the source of whose pack is made and that
+   hasn't ended, only those two refs (every other ref hidden, nothing asked for by id).
+2. **The source pushes into the target's repo over fleet SSH**, when the check found the target
+   can't reach the source but the source can reach the target, which has the repo: the pinned
+   ref goes to `refs/pooltime/incoming/<move id>/head` in the repo the target has by that name.
+   The target's `"$POOLTIME_BIN" agent move-git receive-pack` takes it only for a move it hasn't
+   heard of yet, and a hook of the move's own refuses any ref outside that prefix (the repo's
+   own hooks don't run). If the move never reaches the target, those refs go a day later.
+3. **The pack's bundle**, when it applies on the target. When the commits it is cut at are
+   missing there, the target fetches them from the git remote first (a fetch publishes nothing).
+4. **The git remote**, only when the fleet can't carry the commits: the pack has no bundle of
+   them (it would have made the pack too big), or it doesn't apply. The target fetches only
+   through a remote of its own repo whose URL is the same repo as the source's
+   (`git@host:owner/app.git`, `ssh://git@host/owner/app` and `https://host/owner/app` are the
+   same); it never passes git a URL it was sent. When the session's commit isn't there, the
+   target says so through the fleet server, and the source pushes the commits, never the work in
+   progress, to a temporary branch `pooltime/move/<move id>` (named after the move, never the
+   session, since the repo may be public), with `--no-verify`, forced only onto that branch. It
+   never touches the session's own branches on the remote. The target waits for the answer up
+   to 9 minutes, longer than the source may take to push, fetches the branch, checks the
+   session's commit is there and deletes the branch.
+   A source whose pack couldn't carry the commits and that has no ssh way pushes the branch at
+   once. The source notes every temporary branch it pushes, with its repo, and deletes any that
+   is left before it removes the session's worktree, when the move is given up, and each time
+   its agent starts, until it is gone; one it can't delete is named in the move's note. A push
+   still under way when the move ends or is given up keeps its note, and deletes the branch
+   itself once it lands.
+
+The step's detail says how the commits went: `mini-1 fetches the commits from here over ssh`,
+`commits pushed to mini-1 over ssh`, `the commits go in the pack`, `the commits are on the git
+remote already` or `commits pushed to a temporary branch on the git remote (deleted after the
+move; they did not fit the pack)`, followed by `they are in the pack too` when the bundle goes as
+well. The target's log says which way they came. When they came by no way (the commit was on the
+remote when packed and is gone from it since, say), the move fails before the switch ("the
+session's commits did not come", with why) and the session carries on at the source.
+
+The check (step 2) says which way the move will take, as a `git_path` finding: the target tries
+ssh to the source, the source ssh to the target, whether its commit is on the remote (`git
+ls-remote`), and else `git push --dry-run` of the temporary branch (which pushes nothing). It
+never blocks the move: when no way works, it says the commits will go in the pack. Without the
+check's answer the move tries ssh, then the bundle in the pack, then the git remote. An agent
+without `move_git_ssh` on either end means the bundle, as before.
 
 **With rsync, the limit is 10 GiB in all** (the code bundle, the conversation, the ignored files,
 the home folders, memory and rules, before compression), and none of the pack's smaller caps
@@ -1337,6 +1727,86 @@ is anchored at the checkout's top, and one without matches that name at any dept
 matches a folder matches everything in it. There is no `!`, no character class and no escape. A
 folder a `-` line leaves isn't looked into, so a later `+` for a file in it can't bring it back.
 
+**The whole work tree.** When both machines' agents can (the `move_tree` capability; an older
+agent on either side means the ignored files above, as before), the move takes the whole work
+tree instead: git carries what it sees (tracked and untracked files, in the bundle and the WIP
+commit), and every git-ignored file goes beside it, with no size caps. Left out of the
+git-ignored files:
+
+- build output: a folder git ignores as a whole whose name is a build, dependency or cache
+  folder's, at any depth: `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`,
+  `.parcel-cache`, `.vite`, `.angular`, `.expo`, `.cache`, `target`, `.gradle`, `.kotlin`,
+  `.cxx`, `.externalNativeBuild`, `DerivedData`, `Pods`, `Carthage`, `.build`, `.swiftpm`,
+  `__pycache__`, `.venv`, `venv`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`,
+  `.eggs`, `.ipynb_checkpoints`, `htmlcov`, `_build`, `.dart_tool`, `.terraform`, `.stack-work`,
+  `dist-newstyle`, `zig-cache`, `.zig-cache`, `zig-out`, `CMakeFiles`, and folders named
+  `bazel-*`, `cmake-build-*` or `*.egg-info`. The generic names count only beside their
+  ecosystem's file: `deps` beside `mix.exs` or `rebar.config`, `vendor` beside `go.mod`,
+  `composer.json` or `Gemfile`, `dist`, `out` and `coverage` beside `package.json`, `build`
+  beside `build.gradle`, `build.gradle.kts`, `CMakeLists.txt` or `package.json`. (The list is in
+  `src/fleet/agent/moves/tree.rs`.) A folder with tracked files in it, or one git ignores only
+  file by file, is not build output: its ignored files go. Notes and secrets in build output
+  (`*.md`, `*.txt`, `.env*`, keys) are kept on the source when it cleans up, and listed;
+  dependency folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like) are not looked
+  into for them;
+- what a `-` line of `.pooltime/move` leaves, git-ignored or not (kept on the source when it
+  cleans up; an untracked file it leaves stays out of the WIP commit too). A `+` line
+  that names a path from the top (`+node_modules/.patches/`) carries the files under it even in
+  build output; only those paths are looked into;
+- `.DS_Store`;
+- secrets: any file git does not track (ignored or not) that is named like one (`.env*`,
+  `secrets.yml`, `*.pem`, a name with `token`, `secret`, `password` and the like; untracked
+  source code that git does not ignore, such as a new `auth.ts`, goes unless it holds a
+  credential), holds key material or a credential anywhere (`ghp_…`, `-----BEGIN`), or, in a
+  config file, has a line whose key names a credential (`storePassword`, `api_token`, not
+  `max_tokens`) set to a real value: for a password, secret or PIN any value, numbers too, but
+  an empty one, a boolean, a whole placeholder such as `${VAR}`, `$VAR` or `{{ var }}` (one
+  with a default, `${VAR:-dev}`, counts as real), or exactly a stand-in word such as
+  `changeme` or `xxxx`; for a token or key, a non-number of 12 characters or more. They are
+  listed, kept on the source and never sent; an
+  untracked one is left out of the WIP commit, and out of the commit kept for a move back, so a
+  return home leaves it where it is;
+- symlinks git ignores, listed and kept on the source.
+
+An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
+file in the checkout. Deploy's keys are shared by name, so before the session is told anything
+the source reads Deploy itself: every key of every such env file must be there with the same
+value as here. A key that is missing or different refuses the move up front, naming the files
+and keys (never a value): save them in Deploy as they are here (`pooltime secrets add Deploy
+--env <file>:<keys>` in the session's checkout), or add a line `-<file>` to `.pooltime/move`
+at the checkout's top to move without it (it stays on the source, listed). `--check` lists those env files and keys.
+
+The check measures what would go against the target's free disk and the transport's limit; when
+the files must go as a pack, a tree over the pack's limit is refused before the session is asked
+to clean. A checkout holding another checkout (a nested repo or a submodule's own `.git`, other
+than other sessions' worktrees under `.claude/worktrees/` and checkouts inside build output) or a
+file name that isn't UTF-8 is refused before anything happens. The files go with rsync, or in
+the pack when rsync can't, from the same list.
+
+Before such a move, the wind-down message also asks the session to clean its build output if
+that is quick and safe, with its own build tool's clean command (`cargo clean`, `./gradlew
+clean`, `swift package clean`). Any other clean script it must read first and run only if it
+removes build output and nothing else. Never `git clean -x`, never deleting `.env` files, notes,
+local settings or untracked project files; it skips the cleaning when it would take more than
+about 2 minutes, needs downloads, or it is unsure. When the move is then cancelled, its note says
+the build output may be gone.
+
+The manifest declares each git-ignored file's size. The target writes git's part first, then the
+files over it (nothing is deleted), and checks before the switch that its work tree is the WIP
+commit's tree (as for any move) and that every git-ignored file is there at its size (a `*.log`
+only has to be there). Into a checkout that was there already (back home, or a main checkout), a
+file it overwrites is kept in the move's folder first, so an abort puts it back. At cleanup the
+source keeps what was left (above) in `moves/<move id>.left/`, with the sent files that changed
+since, checks the worktree against the captured tree again (its untracked secrets aside) and
+removes it with `git worktree remove --force` (a main checkout stays as it is), then the job with
+`claude rm`. A worktree holding another checkout is kept instead, with its job, and the move
+says so: any checkout outside build output (another session's worktree under
+`.claude/worktrees/`, a nested clone), and one in build output that holds work (changes,
+untracked files, a commit on no remote under any branch, tag or the stash, any commit when it
+has no remote, or linked worktrees of its repo elsewhere). A clean
+dependency checkout on its remote (SwiftPM's `.build/checkouts/…`) goes with the worktree. When
+the check fails, the worktree stays.
+
 **Schedules.** Crons and loops made with `CronCreate` or `/loop` live in the session's transcript,
 so Claude Code arms them again by itself on the resume; slots missed while the session was moving
 are not caught up. A project's durable schedules in `.claude/scheduled_tasks.json` that the session
@@ -1377,7 +1847,38 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   On the target they are merged in at the same paths, only inside the folders the move carries: a
   file missing there is written, one older there replaced (the old copy, its mode and time too,
   is kept in `<agent folder>/moves/<move id>.replaced/` until the record goes, a week), one newer
-  there kept. The source's folders are not touched.
+  there kept.
+  Nothing on the source is deleted at move time. Its copy of a carried folder is left alone
+  until the target has it: the source acts only when the server tells it the session runs on
+  the target, which a target reaches only after it has put the folders back (a failed restore
+  fails the move first). Then, so that a session started later on the source doesn't work
+  from the old copy (a crawl's politeness ledger, say):
+  - a folder nothing on the source uses and that holds only the files the move carried, none
+    changed since, is renamed `<name>.moved-<YYYYMMDD>` (`-2`, `-3`… when that name is taken),
+    as in `~/.example-state.moved-20261220/`;
+  - a folder something uses, or that holds anything the move left there (its secrets, private
+    files, links, `node_modules` or a nested checkout, a file written since), stays where it is.
+
+  "Uses" means: a session in any Claude Code profile the agent serves works in it or its
+  transcript shows it used it (read as above), or a process has its folder or a file open
+  inside it (`lsof +D`). The moved session counts too once it runs on the source again, and a
+  session that came back with a newer move leaves the folders alone. When pooltime can't tell
+  (a profile's sessions can't be listed, a transcript can't be read, `lsof` is missing, fails or
+  takes over 30 s), the folder counts as used. An old stopped session whose transcript is gone
+  doesn't count: it can't be resumed with its history. Not seen: a process idle now that only
+  opens the folder later, and a cron job or other scheduled script that uses it.
+
+  Either way a `.pooltime-moved` file in it says, in JSON, which machine the session went to,
+  when (RFC 3339, UTC) and the move's id (a later move never carries that file). Links are
+  never followed, and a folder that is a link, sits under one, is not yours, or is a folder a
+  move never carries is left as it is. The source's last step says what it did ("~/.example-state/
+  was renamed ~/.example-state.moved-20261220/ here, its session's copy is on mini-1 (removed
+  after 14 days)", or "… stays here, marked as moved to mini-1 (a session or a process here uses it)").
+  The agent removes a renamed folder 14 days after the time in its marker (it looks when it
+  starts and then once an hour), and only one whose `.pooltime-moved` pooltime wrote for that
+  folder's rename: a folder so named without one is never removed. Nor is one that something
+  uses (as above), or in which anything was written or changed after the rename: the log says
+  why it was kept. To keep the old copy, rename it back or delete the marker.
 - **Project memory and rules.** The session's `projects/<slug>/memory/` (every different copy
   under the slugs of the repo's main checkout, its checkout and its folder) and the profile's
   `rules/` go too, the memory into the folder Claude Code uses for the repo's path on the target.
@@ -1437,15 +1938,16 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
 - **Missing from Deploy.** Before it unpacks anything, the target checks Deploy. When something
   is missing, the move fails before its commit (the session carries on at the source) and says
   what by name, never by value, with the one command that adds exactly those from the files on
-  the source machine with your own Bitwarden, for example:
+  the source machine with your own Bitwarden (it unlocks Bitwarden itself, and locks it again),
+  for example:
 
   ```
-  export BW_SESSION="$(bw unlock --raw)"
   pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app-state/signing.key'
   ```
 
   Then move the session again. A target without a `pooltime secrets` login fails the same way,
-  saying to run `pooltime secrets setup` there.
+  saying to run `pooltime secrets setup` there (a fleet Mac gets the fleet server's login on its
+  own once the server has one: `pooltime server secrets-login set`).
 - **Build output and toolchains** are not carried. The resume note lists the build output in the
   checkout the session ran (`build/install/app/bin/app`) that is not on the target, to rebuild,
   and the toolchains its commands need (JDK, python3, rsync, node) that the target lacks.
@@ -1485,13 +1987,16 @@ the CLI; the app doesn't offer it.
 - `GET /fleet/v1/moves/{id}`: the move's record: step, detail, error, the files skipped, whether
   the target runs it.
 - `POST /fleet/v1/moves/{id}/abort`: the record, or `409` once it is committed or over.
+- `POST /fleet/v1/moves/{id}/cancel-check`: for the one waiting on a move's check: aborts the
+  move only while it is still checking, else leaves it as it is; the record as it then is
+  (`aborted`, or where the move went). An older server answers `404`.
 - `POST /fleet/v1/moves/{id}/pack` and `.../pack/{upload_id}/finish`: the source machine's own
   upload of the pack (a machine token, only for its own move). Chunks and their status go through
   `/fleet/v1/uploads`.
 
 Session rows carry a `moving` field (`from`, `to`, step, started time and move id) while a move
-runs and after a failure or warning, for 30 minutes. A move's record is kept a week after it ends;
-one aborted while its source was away is kept until the source confirms, up to 30 days, so the
+runs and after a failure or warning, for 30 minutes. A move's record is kept a week after it ends (and
+for as long as its source keeps an old copy); one aborted while its source was away is kept until the source confirms, up to 30 days, so the
 source is told when it returns.
 
 **When something is left over.**
@@ -1499,8 +2004,8 @@ source is told when it returns.
 - **The source kept the session** ("remove it by hand"): its job and worktree stay and the session
   stays marked as moving there, so pooltime's own remove of it is refused. On that machine, run
   `claude rm <job id>` (Claude Code asks for `--discard-unpushed` when the worktree has commits on
-  no remote; the moved work is in the `refs/pooltime/moved/…` ref either way). The server asks
-  the source to finish again every 2 minutes; the next try finds the job gone and ends the move.
+  no remote; the moved work is in the `refs/pooltime/moved/…` ref either way). The source's next
+  report says the copy is gone, and the session is no longer marked there.
 - **The target keeps failing to start it** after the commit: the row shows the error, a "Move
   stuck" push says so (again every 30 minutes while it lasts), and the server sends the start
   again every 2 minutes. There is no supported way to run it on the source
@@ -1531,6 +2036,32 @@ source is told when it returns.
   [Shared Claude files](#shared-claude-files)).
 - Claude Code's per-session state is carried where it is keyed by session id (todo lists, tool
   results, subagent transcripts, file history). Anything else starts fresh.
+
+**End-to-end tests.** `tests/it/move_e2e.rs` moves real sessions between two real agents on one
+machine: a real fleet server, agents `laptop` and `mini-1`, real Claude Code in a temporary
+profile for each (`CLAUDE_CONFIG_DIR` under a temporary folder, answered by a fake model upstream
+on localhost, so no model or account is used), and real git (a bare remote and a checkout per
+machine). Each test starts a `--bg` session, gives it work in progress (a changed file, a new
+file, an ignored note, build output and a schedule), moves it through the server as `pooltime
+fleet move` does, and checks where it runs, what came along and what the source kept. The cases:
+a linked worktree, the main checkout, a detached HEAD, a branch with no upstream, a dirty main
+checkout on the target, a target main checkout ahead, a repo the target lacks, a round trip home,
+and a handover asking to wait for instructions. Run them before a release, and when moving or
+Claude Code changes:
+
+```sh
+POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
+```
+
+They need `claude` on `PATH` and take about 15 minutes, one test at a time. They start Claude Code's
+background service for each temporary profile and stop it at the end. Each agent also has a
+temporary home folder for everything pooltime derives from it (a move's dependencies and their
+restore, Deploy's login), and each move is checked to have carried no dependencies and written
+nothing there; only the `claude` and `git` processes see your real `HOME` (Claude Code's own files
+go to the temporary profile). Your own profiles and `~/.pooltime` are never used. The files go as a pack through the server: the
+agents run without `[shell]`, since rsync over fleet SSH needs a real SSH server. A failure prints
+the server's moves and, for both machines, `claude agents`, the move records and the agent's log.
+The Claude Code compat CI job runs them too, against the latest Claude Code.
 
 ## Push notifications
 
@@ -1703,7 +2234,8 @@ the fleet server (`pooltime server run`, its service, or `pooltime serve` when t
 config is read at start. Nothing changes for your sessions yet: every project and session of the
 pooled profile starts at `watch`, which lists stalls with the session's own question and runs no
 model (other profiles stay `off`; see [Automating a work profile](#automating-a-work-profile)). Then,
-one project at a time:
+one project at a time (a project is a GitHub repo, `owner/repo`: its worktrees, branches and folders
+share its level, care, figures and suggestions; a folder outside GitHub is its own project):
 
 1. Raise a project to `shadow` to gather figures: the assistant judges each stall and shows what it
    would have said beside the item, and sends nothing.
@@ -1841,21 +2373,28 @@ line, stored on the fleet server and logged in the activity feed (`GET /fleet/v1
 ### In `pooltime view`
 
 With the assistant on, the session list gains a few quiet touches: the header's counts end with
-"· 3 need you · 7 handled since 23:40 · ctrl+s" (each part only when there is something; the count in
+"· 3 need you · 7 handled since 23:40 · ctrl+n" (each part only when there is something; the count in
 amber, "· paused" in amber while paused), a session the assistant is judging says "answering…" ("answered
 2m ago · …" before its summary for ten minutes after it replied), a session with an item waiting on you
 that the list doesn't show under Needs input says "needs you: …" in amber, and a session at `shadow` or
 above shows its level at the right edge (left out for the frame when it would cut what a session needing
 input asks). With it off, the view looks and behaves as before.
 
-`ctrl+s` also cycles to the **Assistant** mode (after Machines, only when the server runs the assistant):
+`ctrl+n` opens the **Assistant** mode from any list mode (only when the server runs the assistant), and
+`ctrl+n`, `esc` or `ctrl+s` there goes back to the list mode it was opened from; `ctrl+s` cycles only the list modes:
 Needs you (in amber; a shadow item reads `question · I'd say "…"`), To check, the collapsed Handled and
 Working counts, then each project's level, care and track record since its level was set (with "move to
 autopilot?" when the figures argue for it, and "capped at off by the profile (set: safe)" when the
 profile's `max_level` holds a stored level down). An item you always decide is tagged in red, in plain words, with the
 hard limit it was held for ("deletes data", "spends money", "goes public", "contacts someone",
 "physical step", "secrets", "risky deploy", "your call"); a permission prompt, or a kind the server
-doesn't name, reads "always asked" in bold. Projects are grouped by profile when more than one is shown, and `p` still
+doesn't name, reads "always asked" in bold. A row says what is open in plain words: a session that
+finished with work left reads `Left open: #412 open · checks passed` (or `2 checks failed`, `checks
+running`, `3 PRs · 1 with failed checks`, `Still running: 1 monitor`, `Left something open` when
+nothing open can be named), one waiting with nothing to wake it reads `Waiting, but nothing will wake
+it` (`Waiting on CI, but …`, `on the merge queue`, `on the checks` once the session's status line, or a
+card's look at it, names what it waits on), a question ends with its session's open PR in grey (`· #431 open`), and a question the
+session asked and then kept working past ends with "asked earlier, it kept working" in grey. Projects are grouped by profile when more than one is shown, and `p` still
 switches the profile. Letters are commands there, as ctrl-keys are in the session list, and `space`
 starts a reply, as it does there:
 
@@ -1863,11 +2402,12 @@ starts a reply, as it does there:
 |---|---|
 | `space` | reply to the item under the cursor: its card opens with the reply line already being written (`r` does the same) |
 | `enter` on an item | open its card for reading (below) |
+| `b` | open the session's first open PR (else its draft) in the browser; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
 | `o` | open the session |
 | `t` | take the session over, or hand it back |
-| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked |
+| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. A second footer line says what the level under the cursor does and what is set now ("shadow: I read each one and show what I'd say. Nothing is sent. Now: watch."; the care picker does the same). It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked. While it is being stored the project's row shows `watch → shadow…`, and once stored the footer says what changed until the next key: "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless one is busy or yours." when the level went up to one that judges (counting items filed below `safe`, in sessions that are online and have no level of their own), else "It applies to what comes next"; outside the mode the status line says it, and a newer status line replaces it. The items' own rows and cards keep the old level until the server stored the new one |
 | `c` | set the care of the project the same way: strict, normal, relaxed |
-| `x` | dismiss an item (on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
+| `x` | take an item off the list ("off the list · u to bring it back"; on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
 | `u` / `w` | undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
 | `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
 | `enter` on the Handled line | open or close the handled items |
@@ -1877,23 +2417,65 @@ starts a reply, as it does there:
 | `esc` | close the help, else leave the mode |
 
 The footer shows the keys of the row under the cursor, and the input line says what `space` and `enter`
-do there.
+do there. The keys come in one order and under one name, on the list and on the card: `space write ·
+1-2 pick · b open PR · o open · t take over · l level · x off the list · esc back`, leaving out those
+that don't apply; a permission card leads with `o` (`o open · space write · t take over · x off the
+list · esc back`), since it is allowed or denied in the session. On a loose end `enter` comes first, since the card says what was left open: `enter
+card · space write · b open PR · o open · t take over · x off the list` (`b` only when the session has
+a PR).
 
-The **item card** shows one item in full: project, session, level, care and how long it has waited (or
-was held, or since it was answered); the question with its numbered suggested answers; "If you don't
-answer" and why it is here in grey ("Why it came to you", "Why I'd say that" for a shadow reply);
-"I'd say: 3, …" for a shadow reply (with the answer's number when it is one); and **Recent**, the last
+The **item card** shows one item in full: project, session, level, care and how long it has waited
+("waiting 2h" when it needs you, "open 25m" when it is to check, "answered 3m ago" once answered). A
+card about a stall without options leads with what happened, under a plain heading (amber when it needs
+you): "Left open" with each open PR (number, title, state and checks, in the session list's colours),
+"Still running" with the work left running and the tool started last, "Waiting, but nothing will wake
+it" with the sentence the session said it is waiting in, "Stopped partway" with the tool that failed
+last. **What you can do** lists the keys that act on it (`space` with words to try, `b` with the PR,
+`o`, `x`: "leave it: take it off the list" when it needs you, "nothing to do: take it off the list" when
+it is to check; a permission prompt leads with `o`, since it is allowed or denied in the session), and
+**Ready-made replies** offers numbered replies where they fit ("Merge it once the checks pass", "Close
+it" for an open PR, none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Yes, go ahead", "No, leave it" for an offer; "Carry on"
+after an error). Then, in grey, what happens if you leave it ("If you leave it: nothing happens. It
+leaves this list by itself once #412 is merged or closed.", or "If you don't answer: ..." when it waits
+on you), why it is here ("Why it's here: the session stopped with a pull request still open. It asked
+you nothing."), the assistant's own reason when it judged the item ("Why I left it to you: …"), and at
+`watch` "At watch I only list things. Raise the project to shadow (l) and I'll suggest a reply." An
+item listed before a raise, with no suggestion yet, says "Listed at watch, before the level went up.
+I look again after a raise; a reply shows here if I have one." (not on a permission prompt) until the look again replaces or updates
+it. Then **The session said**, the session's latest message in full (the
+findings or the plan its question follows, wrapped, with bold marks dropped and lists and paragraphs
+kept), read from its machine when the card opens (or, when that can't be read, the line the item is
+about from its transcript; left out when it is short and holds the sentence already quoted); the
+question with its answers (a question card keeps this layout while the session is read, so nothing
+moves when its options come in); "If you don't answer" and why it is here in grey, in plain words
+("Why I left it to you", "Why I'd say that" for a shadow reply); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
+the answer's number when it is one); and **Recent**, the last
 lines of the session's conversation (`you`, `session`, and `assistant` for what the assistant sent), the
 line it is about marked with an amber `▸`. When the session's transcript can't be read (its machine is
 offline, or an older agent), Recent is the assistant's activity for the session instead, titled
 "Assistant activity". A card for a reply the assistant sent shows "✓ I answered: …" and "Why I
-answered: …", and its keys are review keys.
+answered: …", and its keys are review keys; its "The session said" is the line the reply answered,
+from the transcript.
+
+When the session has a question prompt open, the card shows it as the session asked it: each
+question in full (with its header when there are several), and its options, each with its
+description in grey under it and a recommended option in green. For a single question with one
+answer to pick, the options are numbered and the numbers pick them, and the assistant's pick (at
+`shadow`) is marked `← I'd pick this` beside its option. Several questions, a question with several
+answers to pick, or assistant answers that aren't among the options list the options with `·`, and
+the numbers (if any) pick the assistant's answers, as before. The card uses what it reads only while
+it is about this item: not once you have written to the session since, and for a question only while
+the session still has it open. Otherwise, or when the session can't be read (its machine is offline,
+or an older agent), the card shows the question as the server has it.
 
 The card opens for **reading**: nothing you type goes to the session. Letters are commands (`o` opens the
-session, `t` takes it over or hands it back, `k` / `u` / `w` for a reply the assistant sent at `safe` or
-`autopilot`, `k` / `w` for a shadow reply), and any other letter only says "press space to write". `space`
-starts **writing**, and `1`-`9` fill the reply line with that answer (it stands out in the list) and start
-writing too; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
+session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as the
+list (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe` or `autopilot`, `k` / `w` for a shadow
+reply, `b` opens the PR, `x` takes the item off the list and goes back to it with the cursor on the
+next row (`u` right after brings it back; not with words of yours on the line), `←` with nothing typed
+goes back to the list), and any other letter only says "press space to write". `space`
+starts **writing**, and `1`-`9` fill the reply line with that answer, or with that ready-made reply
+(it stands out in the list), and start writing too; nothing is sent before `enter`; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
 an answer picked and left as it was is. While writing, every key is text and the footer names who it goes
 to (`writing to shop-app · checkout-v2 · enter send · esc stop writing`); `enter` sends what is on the
 line and closes the card, the cursor on the next item that needs you (if the session has moved on, or
@@ -1901,8 +2483,8 @@ could not be checked, the footer asks `shop-app · checkout-v2: the session has 
 send · n cancel`, with the reply on the input line; Enter never sends it, and `n` puts the reply back on
 the line), and `esc` stops writing and keeps the line: `enter` then goes back to writing it (the footer
 says "enter to keep writing"), a `w` note leaves it alone, and a second `esc` goes back to the list with
-the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card on a short terminal
-(the reply line stays put). If the server refuses a reply, the words come back on the line. A profile that
+the cursor where it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card when it is taller than
+the screen (the reply line stays put), and a dim `↑ more` / `↓ more` on a row of its own above and below says there is more. If the server refuses a reply, the words come back on the line. A profile that
 keeps no text shows "(text isn't kept for this profile)" in place of what it doesn't have (the live
 question, when the session still shows it).
 
@@ -1936,6 +2518,20 @@ pooltime view assistant level o/homelab safe --care relaxed
 pooltime view --profile claude-work assistant level o/shop-app safe --care strict
 pooltime view assistant level SESSION-ID off              # leave this one session alone
 ```
+
+Raising a level to `shadow` or above looks again at what is already listed for the sessions it
+covers: an item filed at a lower level (listed at `watch`, say) is judged at the new level on the
+next pass, within the budget, and what it comes to replaces the item (a would-reply at `shadow`;
+at `safe` or `autopilot` it may be sent). When the judge leaves it to you, an item held for you stays
+(what it is about is still there), now at the new level and with the judge's reason, and a "leave it"
+never pushes; a suggestion the new level leaves is closed. When the look again holds the item for
+you at `safe` or above, it pushes your phone only if this stall had no needs-input or held push yet
+(a finished session that only had its "finished" push gets its first). An item filed at `safe` or above is never looked at again: a reply may
+have gone for it. A session you are driving, or one the assistant is judging, is looked at once
+that ends. Lowering a level, or the pause being lifted, never does: those apply to what comes
+next. After a server restart (or a session back from offline) only items listed at `watch` under
+a level that judges are looked at again; a raise from `shadow` made while the server was down is
+not seen.
 
 A level above the profile's `max_level` is stored but has no effect beyond the cap. `pooltime view
 assistant pause` (or `P` in the view) is the global Pause: everything is capped at `shadow`, so the
@@ -2535,7 +3131,9 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   `~/…` (`~/src/app/src` on a mini that cloned it to `~/src/app`); other home paths are swapped as
   in every shared file. Only a whole path counts (not one inside a longer path or name). The seed
   also adds the rule `rules/portable-paths.md` (described under [Kept per machine](#kept-per-machine))
-  once, when its profile has a `rules` folder; the other machines get it through sync. A machine on
+  once, when its profile has a `rules` folder; the other machines get it through sync. It also
+  adds and keeps current `rules/pooltime-fleet.md` (see the fleet rule under
+  [Kept per machine](#kept-per-machine)), after its first pass reaches the server. A machine on
   an older pooltime writes the marker as it is; once updated, the agent replaces a marker it finds
   in a memory file with that machine's clone.
 - **Memory of a moved repo:** Claude Code keeps memory under the project's path, so a repo moved or
@@ -2792,7 +3390,10 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
 - **Who may.** Only a machine the owner named with `pooltime server secret allow-adopt MACHINE`
   (`--off` takes it back; `pooltime server revoke MACHINE` does too), so a stolen machine token
   alone can't put values in every machine's settings. `pooltime server secret list` shows
-  `adopted from laptop (gh)`.
+  `adopted from laptop (gh)`. The same grant lets the machine share its Bitwarden login with the
+  fleet (`pooltime secrets share`), so it is a trust grant: anyone holding that machine's token
+  can replace the login every machine's deploys use (with one of the same account; see
+  [Deploy keys](secrets.md)).
 - **The admin's choice wins.** A name set with `pooltime server secret set` (a fine-grained
   `GITHUB_PERSONAL_ACCESS_TOKEN`, say) is never replaced by a published value: `adopt` says it was
   left as set. To let the laptop's sign-in take it over, `pooltime server secret rm` it first and
@@ -2819,7 +3420,7 @@ keeps the only refresh token and refreshes it, and every machine reaches the ser
 # On the fleet server:
 pooltime server mcp login linear --url https://mcp.linear.app/mcp
 pooltime server mcp login home-assistant --url https://ha.example.com/mcp_server/sse
-pooltime server mcp list                # status, token expiry, last refresh; never a token
+pooltime server mcp list                # status, token expiry, last refresh; never a token, nor a URL's query
 pooltime server mcp logout linear       # machines take it out within a minute
 ```
 
@@ -2828,16 +3429,21 @@ to the fleet server's public URL (`/fleet/v1/mcp-callback`), which finishes the 
 works once, for 10 minutes; the callback takes only a `state` the server issued, once. So the
 public URL must be reachable from that device: set it first with
 `pooltime server join-url https://fleet.example.com --trust system` if machines don't already join
-that way.
+that way. From the laptop, `pooltime agent mcp login NAME` signs the server in with the browser
+coming back to the laptop instead, for any server it uses, Slack's included
+([below](#signing-the-broker-in-from-the-machine-with-the-browser)).
 
 - **Discovery.** The server follows the MCP authorization spec: protected-resource metadata (from
   the 401's `WWW-Authenticate`, else the `/.well-known/oauth-protected-resource` URLs), the
   authorization server's metadata, dynamic client registration, PKCE (S256) and the `resource`
   parameter. Linear and most remote MCP servers register clients dynamically. A server that
-  doesn't (Slack's MCP server only takes pre-registered apps) needs an OAuth app you register
-  with it, whose redirect URL is what `pooltime server mcp callback-url` prints:
-  `pooltime server mcp login slack --url https://mcp.slack.com/mcp --client-id ID [--client-secret]`
-  (the secret is read from stdin, never an argument).
+  doesn't, such as Slack's, is signed in the way its Claude Code plugin signs in, with the
+  plugin's own client id and a localhost callback and no app of yours: see
+  [Signing the broker in from the machine with the browser](#signing-the-broker-in-from-the-machine-with-the-browser). Otherwise it
+  needs an OAuth app you register with it, whose redirect URL is what
+  `pooltime server mcp callback-url` prints:
+  `pooltime server mcp login NAME --url URL --client-id ID [--client-secret]` (the secret is read
+  from stdin, never an argument).
 - **Checks.** A sign-in is refused when the resource metadata is on another origin than the MCP
   server, names a resource that doesn't cover its URL (the same URL, a path prefix or the
   origin), or when the authorization server's metadata names another issuer than the one it was
@@ -2847,12 +3453,17 @@ that way.
   fragment is refused. Errors name a coarse class (`could not connect`, `timed out`), never the
   system's text.
 - **Who may do what.** Adding a name, pointing it at another URL and signing it out are the
-  owner's: `pooltime server mcp` on the server (or an admin token). A joined machine may only
-  sign a name the server already brokers in again, at the same URL (after `needs_login`):
+  owner's: `pooltime server mcp` on the server (or an admin token). A joined machine may sign a
+  name the server already brokers in again, at the same URL (after `needs_login`; never one of
+  the work profile's):
   `pooltime agent mcp login linear` (the URL is the server's; `--client-id`, `--scope` and
-  `--profile` as for `server mcp login`). So a machine token can't redirect a server, not even
-  by signing it out and in again. A sign-in completes only if the name still points where it did
-  when the sign-in started (else: start it again).
+  `--profile` as for `server mcp login`). It may add a new name only with the grant that lets it
+  hand the broker its own sign-ins ([Who may](#moving-this-machines-sign-ins-to-the-broker):
+  `pooltime server secret allow-adopt MACHINE` or `server mcp allow-adopt MACHINE --profile ID`),
+  never in the work profile, nor at a private address or the fleet server's own machine. So a
+  machine token can't redirect a server, not even by signing it out and in again. A sign-in
+  completes only if the name still points where it did when the sign-in started (else: start it
+  again).
 - **Refresh.** An access token is refreshed a minute before it expires (or at half its lifetime,
   when that is shorter), or when the server refuses it, under one lock per server (plus a file
   lock, so a restart's overlapping process can't refresh at once). A refused refresh
@@ -2873,6 +3484,149 @@ that way.
   (a Sentry or Linear workspace per client): see [Per-repo sign-ins](#per-repo-sign-ins).
 - The broker's connections ignore `HTTP(S)_PROXY`, so the address checks above are the ones that
   apply.
+
+#### Signing the broker in from the machine with the browser
+
+`pooltime agent mcp login`, run on the laptop, signs the fleet server in to an MCP server the way
+Claude Code signs in to it there: the browser comes back to the laptop
+(`http://localhost:PORT/callback`, the redirect form Claude Code uses), and the laptop hands the
+sign-in to the fleet server. No app of yours, no secret, and the fleet server's public URL need not
+be reachable from the browser.
+
+```sh
+pooltime agent mcp login slack            # a plugin's server
+pooltime agent mcp login linear           # a user-scope server
+cd ~/src/app && pooltime agent mcp login sentry   # this repo's own sentry (its .mcp.json)
+pooltime agent mcp login sentry --repo github.com/acme/other   # another repo's, from anywhere
+pooltime agent mcp login --all --dry-run  # what --all would sign in, and what it leaves and why
+pooltime agent mcp login --all            # each one in turn, one browser sign-in each
+```
+
+- **Which server.** Any remote server the agent's default profile uses (`--profile` for another),
+  from every tier: a plugin's (`plugins/cache/…/.mcp.json`), the user scope's (`.claude.json`
+  `mcpServers`), a project's tracked `.mcp.json`, or a project's local scope (`.claude.json`
+  `projects[<path>].mcpServers`). Not a command (stdio) server, the broker's own entries, or one
+  that sends its own `Authorization` (a `headers` API key or a `headersHelper`). A project's
+  server is signed in bound to its repo (config sync's repo key, as
+  [`--repo`](#per-repo-sign-ins) on the server), so two repos that each define their own
+  `sentry` (another organisation, another account) get two sign-ins, each refreshed and
+  delivered to that repo's checkouts only. Run inside a repo that defines NAME (or that the
+  broker has NAME for), that repo's is meant; elsewhere the user scope's or the plugin's.
+  `--repo` picks one from anywhere. A local scope outranks a `.mcp.json` of the same name, as in
+  Claude Code, in any checkout of the repo; checkouts and worktrees of one repo count once. A
+  plugin's server of a name the user scope uses for another URL is left out (the broker serves a
+  name once). Plugins are the versions `plugins/installed_plugins.json` lists (one installed for
+  a project only inside it), on or off as `enabledPlugins` says in the user's settings and, inside
+  a repo, its `.claude/settings.json` and `.claude/settings.local.json`. A repo's files may turn
+  a plugin on only where you trust the folder, and its local settings only while git doesn't
+  track them; otherwise they may only turn one off.
+- **Only what Claude Code uses.** A `.mcp.json` server counts only when Claude Code would connect
+  it. A rejection counts from any file: `disabledMcpjsonServers` in the managed settings, the
+  repo's `.claude/settings.local.json` or `.claude/settings.json`, its `.claude.json` entry or the
+  user's `settings.json`. An approval (`enabledMcpjsonServers` naming it, or
+  `enableAllProjectMcpServers`) counts only from files the folder's own trust allows (its
+  `hasTrustDialogAccepted`; a trusted parent folder doesn't count): not trusted, the managed and
+  user settings and its `.claude.json` entry alone, so a cloned repo can't approve its own
+  servers; trusted, also its shared settings, and its local settings unless git tracks them. For
+  `enableAllProjectMcpServers` the most specific of those that sets it decides, the managed
+  settings above all. A server turned off for a project with `/mcp` (`disabledMcpServers`)
+  doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
+  `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
+  any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
+  `allowManagedMcpServersOnly`). A URL pattern is matched part by part, as Claude Code's
+  [managed MCP docs](https://code.claude.com/docs/en/managed-mcp) say: the scheme (`*`: any);
+  the host in any case, a trailing dot aside, `*` within the host only
+  (`https://*.example.com/*` never matches `https://evil.net/a.example.com/x`); the port (`:*`:
+  any; none given: every port for a host with a `*` in it, the scheme's default port only for a
+  hostname written out in full); the path with `*`, case-sensitive (none given: any path). A
+  pattern or URL that can't be read is denied, never allowed. On an allowlist with `serverUrl`
+  entries, a `serverName` entry doesn't let a remote server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
+  `/etc/claude-code/` on Linux. `--all` leaves these, and says why. `login NAME` says why too and asks before signing one in (the broker would hand it to
+  every machine, where Claude Code connects it without asking); without a terminal it refuses
+  unless `--yes`. A turned-off server never hides a usable one of the same name in another
+  checkout.
+- **Which client.** A server whose config has an `oauth` block (`"oauth": {"clientId": "…",
+  "callbackPort": 3118}`, as Slack's plugin ships: Slack's MCP server registers no clients
+  dynamically and takes only that client, with only `http://localhost:3118/callback`) is signed
+  in with that public client and port: the client id, PKCE, no secret. Any other server registers
+  a client dynamically with a localhost redirect on a free port. That is what Claude Code does
+  for every such server (Linear, Sentry, Notion…), so a server that accepts Claude Code accepts
+  this; the fleet server's own callback (`server mcp login`, or `--no-listen` here) needs its
+  public URL reachable from the browser, and a server that only takes localhost redirects for
+  dynamic clients would refuse it. `--client-id` and `--callback-port` override the config's;
+  `--url` and `--scope` as for `server mcp login`.
+- **The callback.** The port is bound on `127.0.0.1` (and `[::1]` at the same port where it can
+  be, so `localhost` lands whichever address the browser picks) before anything starts (a busy
+  port, such as
+  a Claude Code sign-in to the same server waiting for its browser, is an error then), the fleet
+  server starts the sign-in and answers the link, the browser opens it, and the one callback
+  carrying the sign-in's `state` is relayed to the fleet server
+  (`POST /fleet/v1/mcp-broker/finish`, with the machine's own token; the server exchanges the
+  code as for its public callback). Any other request gets a 400 and the wait goes on; after 5
+  minutes it gives up. Should the relay fail (the fleet server out of reach), the code is still
+  unused in the browser's address bar: copy it and run `pbpaste | pooltime agent mcp finish`. A fleet server too
+  old for localhost callbacks (its broker list doesn't say `local_callbacks`) is caught before
+  anything is sent to it, so it never registers a client for nothing.
+- **Who may.** Signing a name the broker has in again (after `needs_login`, at the same URL) takes
+  nothing. Adding a name (Slack the first time, a repo's `sentry`) takes the owner's grant to add
+  names from that machine, once on the server: `pooltime server secret allow-adopt MACHINE` (for
+  the profiles it serves) or `pooltime server mcp allow-adopt MACHINE --profile ID`. Nothing in
+  the work profile from a machine, not even signing one of its names in again (as `adopt`): its
+  sign-ins belong to another account and are made on the fleet server
+  (`pooltime server mcp login`). `--profile` must be one this machine serves.
+- **`--all`.** Every server of every tier above that Claude Code uses, projects' only for the
+  repos config sync tracks (its `repos` and the repos under its repo roots) and the current one,
+  plus every name the broker has for the profile that doesn't work (`needs_login`, `error`) even
+  if it isn't configured here; one browser sign-in at a time, each labelled with its tier and
+  repo (`sentry (project .mcp.json, repo git__github.com__acme__app)`). It leaves the ones the
+  broker has and that work for that name and repo (a repo's server is its own sign-in, whatever
+  the broker has for every repo, even at the same URL: another account), ones brokered at
+  another URL (the owner's to change on the server), names this machine keeps to itself
+  (`agent mcp use --skip`), and any whose URL carries a query or user info (a key, maybe: sign
+  it in by name if meant), and says why. A name only the broker has goes through the same
+  checks: the policy, `--skip`, and a rejection or `/mcp` turn-off the machine can see (in the
+  user's settings, or in a checkout of its repo). URLs are printed without their query or user
+  info. It carries on past a failure and ends with what was signed in, what only had its link
+  printed (`--no-listen`, an SSH session) and what wasn't signed in.
+- **An organisation's policy.** Where an admin policy on the machine says anything about MCP
+  servers or plugins (`allowedMcpServers`, `deniedMcpServers`, `allowManagedMcpServersOnly`,
+  `managedMcpServers`, `strictPluginOnlyCustomization`, `strictKnownMarketplaces`,
+  `enabledPlugins`, a `policyHelper`, the `.mcp.json` approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
+  servers one at a time (`login NAME`), which checks what it can of the policy and says so
+  before signing in. The sources read: `managed-settings.json` and `managed-settings.d/*.json`,
+  a `managed-mcp.json`, the managed preferences `com.anthropic.claudecode` on macOS (the
+  device's and the user's, in `/Library/Managed Preferences/`), and the settings Claude Code
+  keeps from an organisation's server-managed policy (`remote-settings.json` in the profile's
+  folder). One that can't be read, or whose folder can't be looked in, counts as saying
+  something.
+- **The laptop's own sign-in** is a separate grant: the laptop keeps using its own unless it uses
+  the broker (`pooltime agent mcp use on`, or move its sign-in with `agent mcp adopt`). Should a
+  server sign one out when the other signs in (one grant per user and client), have the laptop
+  use the broker for it too.
+
+With no browser on the machine (`--no-listen`, the default in an SSH session), it only prints the
+link: a server with no `oauth` block then comes back to the fleet server's public URL (any device,
+a phone too); one with an `oauth` block comes back to a localhost nothing listens on, so sign in
+and paste the address the browser ended on (a page that doesn't load,
+`http://localhost:PORT/callback?code=…&state=…`), within 10 minutes:
+
+```sh
+pooltime agent mcp login slack --no-listen     # prints the link only
+pbpaste | pooltime agent mcp finish            # the address the browser ended on, copied
+
+# Or all on the fleet server, with the plugin's client id and port given by hand:
+pooltime server mcp login slack --url https://mcp.slack.com/mcp --client-id ID --callback-port 3118
+pbpaste | pooltime server mcp finish           # (on Linux: xclip -o, or paste it when it asks)
+```
+
+`finish` reads the address from stdin, so the code never lands in the shell's history; at a
+terminal with nothing piped in it asks for it (hidden, read whole however long it is; Ctrl-C or
+a closed terminal puts the terminal back as it was). It never takes the address as an argument.
+A public client's
+refresh sends the client id and no secret. Slack answers every token error with HTTP 200 and
+`"ok": false`; the broker reads any of them as a refusal (`needs_login`), but a rate limit and
+Slack's own trouble (`ratelimited`, `internal_error`, `service_unavailable` and the like), which
+pass.
 
 **On each machine.** Every minute the agent asks for the brokered servers of its default profile
 and, for each, writes an entry into that profile's `.claude.json`:
@@ -2940,8 +3694,11 @@ pooltime agent mcp list                   # the brokered servers and whether thi
 ```
 
 - **Trade-off.** Brokered MCP depends on the fleet server: while it is down, those servers are
-  down on every machine using it. Inference (the pool) doesn't go through it and is unaffected;
-  so are machines and servers that sign in themselves.
+  down on every machine using it. Machines that sign in themselves are unaffected. Inference
+  goes through it too ([the relay](#inference-over-the-fleet-servers-tls)): inside the pool's
+  daemon it restarts with the pool (a handoff keeps both serving); a standalone server is one
+  more service that can be down, and its restarts (an update) are a gap the relay and Claude Code
+  retry through.
 - The proxy (`/fleet/v1/mcp/<profile>/<name>`) takes machine tokens only (no token: 401). It
   passes the request and its `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Accept`, `Content-Type`
   and `Last-Event-Id` headers on, streams the answer (SSE included) back as it comes, and drops
@@ -2965,6 +3722,8 @@ pooltime agent mcp adopt                # move every signed-in server (or name s
 pooltime agent mcp adopt --auto on      # and every new sign-in, each minute (the agent does it)
 pooltime agent mcp adopt --auto off     # stop moving new ones (moved names stay moved)
 pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move holds (below)
+pooltime agent mcp adopt --drop NAME    # delete a held copy of NAME's sign-in (put back nowhere)
+pooltime agent mcp forget NAME --force  # stop treating NAME as moved from here (lifts its deny)
 ```
 
 - **A transfer, not a copy.** Refresh tokens rotate, so the laptop and the broker can't both hold
@@ -2981,18 +3740,55 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   there. Once it took the sign-in, the name is recorded in
   `~/.pooltime/fleet/mcp-adopted-<profile>.json` and the agent writes the broker's entry and
   denies the upstream URL (as on the minis).
-- **Claude Code's store** is edited only for those entries: read, read again just before writing
-  (anything changed: start over), write (the Keychain item updated where it is through the
-  Security framework, never a new item made; macOS may ask once whether pooltime may use it),
-  read back. A store the write damaged is put back as it was. The agent (`--auto`) never lets
-  macOS ask (nobody would see the dialog): that write fails at once (see "When the store can't be
-  edited" below), and running `pooltime agent mcp adopt` in a terminal once lets you allow it. A
-  work profile (`claude-work`) is never read.
+- **Claude Code's Keychain item (macOS) is never written.** pooltime only reads it, through
+  `/usr/bin/security` (which the item trusts, so no dialog), and never needs anyone to answer a
+  Keychain dialog: a write from another program would change who may read the item silently, and
+  every later read (Claude Code's own too) would then ask for the login Keychain's password. A
+  sign-in in the Keychain moves while Claude Code's copy stays in the item, and only at a pass
+  with no Claude Code process of the profile running and its access token good for more than
+  about 14 minutes (none can then be connected to the server
+  or refresh it meanwhile; a session isn't relied on to drop a server denied mid-session). Once
+  the broker has it, the deny keeps Claude Code here off the upstream, so it never refreshes that
+  copy, and the broker serves the name. If a session started while it moved, the agent says so
+  once: the deny is in, and that session should be restarted. A hand-over that got no answer is
+  denied here at once (the broker may hold its successor) until the fleet server says it took it
+  (kept) or never used it (let go); each such name is asked again on its own backoff (2 minutes,
+  doubling up to 4 hours), also while adopting is off, so other names keep moving. If a sign-in is in `.credentials.json` too, that copy is taken out as usual; only
+  the Keychain's stays. Nothing is taken out of the Keychain, so nothing is put back. Every
+  `security` run is stopped and fails after 5 seconds in the agent (`--auto`; nobody would see a
+  dialog) and after 60 seconds in a terminal. After a pass with a Keychain read that failed
+  (refused, or stopped), or a held sign-in that couldn't be settled, the agent waits 2 minutes
+  before the next, then twice as long each time it fails again, up to 4 hours; it says so once
+  when that starts and once when passes work again. Only a `security` that ran counts.
+- **A deny stays while Claude Code holds the used-up copy.** The hash of the refresh token
+  handed over is recorded (never the token). While Claude Code's store still holds that refresh
+  token (a store that can't be read counts as holding it), the name's deny stays: a Claude Code
+  that reached the upstream would refresh a token the broker already used, and the provider may
+  then revoke the broker's sign-in for every machine. (A denied URL can't be signed in to again
+  with `/mcp` either.) So:
+  - `pooltime agent mcp use --skip NAME` refuses such a name and says why.
+  - A revoked machine token or a pinned server keeps the deny, and the agent says so once.
+  - `pooltime agent service uninstall` keeps the deny and says so.
+  - If the broker no longer serves the name, it holds no successor to protect, so the deny goes.
+  - `pooltime agent mcp forget NAME` explains the risk; with `--force` it takes the adopt lock,
+    stops treating the name as moved from here, and the agent lifts its deny at its next pass
+    (run it before an uninstall to lift one).
+
+  The agent reads Claude Code's store for this at most hourly, right after an adopt pass, or for a
+  name not checked yet, and never while the backoff above lasts (a failed read starts it, and
+  isn't counted for the adopt pass). A record of moved names (`mcp-adopted-<profile>.json`) that
+  can't be read changes nothing: no adopt pass runs, and brokered servers and their denies stay
+  as they are.
+- **`.credentials.json`** (Linux, or a profile without the Keychain) is edited only for those
+  entries: read, read again just before writing (anything changed: start over), write, read back.
+  A store the write damaged (it read back cut short or not JSON) is put back as it was; a read
+  back that failed only says so (nothing more is written, and it isn't called damaged). A work
+  profile (`claude-work`) is never read.
 - **Sessions keep running.** Two refreshers of one refresh token sign each other out (providers
   that catch a reused refresh token revoke both copies), so no running session may refresh a
   sign-in while the broker does. Before it is sent, the sign-in is taken out of Claude Code's
-  store and the laptop keeps the copy (`~/.pooltime/fleet/mcp-adopt-held-<profile>.json`, 0600,
-  gone once settled). A session that needs it meanwhile finds no sign-in (that server asks for
+  `.credentials.json` (never its Keychain item) and the laptop keeps the copy
+  (`~/.pooltime/fleet/mcp-adopt-held-<profile>.json`, 0600, gone once settled). A session that needs it meanwhile finds no sign-in (that server asks for
   one in that session until the move ends; it can't reuse the old token). With a Claude Code
   process of the profile running (a session, a session host, its daemon, one run by Node;
   `claude attach` aside; processes that can't be listed count as one), the store is read again
@@ -3033,15 +3829,26 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
     `pooltime agent mcp adopt --restore` asks the same way but, for a fleet server that is gone,
     puts the copy back anyway: if the broker had taken it, it is used up, and that server then
     needs a new sign-in with `/mcp`.
+  - **Held out of the Keychain by an older pooltime.** Never written back. The next pass hands
+    it to the broker: taken, or the broker already serves the name, and the held copy is dropped;
+    a dead copy (422 with `invalid_grant`) is dropped. Refused as not allowed or not valid (403,
+    400), the copy stays held, the agent says so once and stops trying it (`agent doctor` shows
+    it); `pooltime agent mcp adopt` in a terminal tries again. Any other refusal (a refused client,
+    424, 409, 429, 401, 404) or no answer is tried again later, under the backoff above. A new
+    sign-in for the name in Claude Code's Keychain item (another refresh token; a copy in
+    `.credentials.json` doesn't count) replaces the held copy, which is dropped, and the new one
+    moves. `pooltime agent mcp adopt --drop NAME` deletes a held copy (put back nowhere; it takes
+    the adopt lock). `--restore` (and adopting turned off) says pooltime no longer edits the
+    Keychain and keeps the copy: sign in to the server again with `/mcp` if you need it here.
   - The broker took it, but a session later saves an older copy of the store with it (Claude
     Code rewrites the whole store): the agent knows that refresh token by its hash (in
-    `mcp-adopted-<profile>.json`, never the token) and takes it out again.
-- **When the store can't be edited.** The agent never lets macOS ask about the Keychain (nobody
-  would see the dialog), so after an update macOS may refuse its edit. A sign-in then moves while
-  it stays in Claude Code's store only if no session would refresh it meanwhile: none runs, or
-  its access token is good for more than about 14 minutes (Claude Code refreshes one only near
-  its expiry, or after the server turned it down). Otherwise it waits for its next refresh, and
-  running `pooltime agent mcp adopt` in a terminal once lets macOS ask.
+    `mcp-adopted-<profile>.json`, never the token) and takes it out of `.credentials.json` again
+    (in the Keychain it stays, unused behind the deny).
+- **When the store can't be edited** (the Keychain item always, or a `.credentials.json` that
+  can't be written). A sign-in then moves while it stays in Claude Code's store only if no
+  session would refresh it meanwhile: none runs, or its access token is good for more than about
+  14 minutes (Claude Code refreshes one only near its expiry, or after the server turned it
+  down). Otherwise it waits for its next refresh.
 - **When it fails.** A refused refresh, a server that can't be reached, or any error before the
   refresh changes nothing on the laptop. If the authorization server gave no answer to the refresh,
   or the fleet server couldn't store the result, the sign-in may be used up: the laptop keeps its
@@ -3062,7 +3869,7 @@ pooltime agent mcp adopt --restore      # put back sign-ins an unsettled move ho
   signed in on claude.ai, not by Claude Code; out of scope).
 - **Already brokered.** For a name the broker serves at the same URL and that works, nothing is
   sent: the laptop switches to the broker's sign-in and keeps its own unused (it may be another
-  account; `--skip NAME` goes back to it). At another URL the name stays on the laptop (pointing a
+  account; `--skip NAME` stops using the broker for it here). At another URL the name stays on the laptop (pointing a
   name elsewhere is `server mcp login`'s). One whose sign-in the server refused (`needs_login`)
   takes the laptop's.
 - **Interrupted transfers.** The server keeps a hash (never the token) of each refresh token it
@@ -3110,7 +3917,9 @@ pooltime server mcp logout sentry --repo git__github.com__acme__app
   `https://host/owner/repo`) or the key config sync uses for it (`git__<host>__<owner>__<repo>`,
   printed by `login`; `path__<dir>` for a folder with no origin). One name can have a user-wide
   sign-in and any number of per-repo ones; each is its own grant with its own tokens.
-  `pooltime agent mcp login NAME --repo …` signs a machine's one in again, as above.
+  `pooltime agent mcp login NAME` inside the repo (or with `--repo …`) signs it in from the
+  laptop with a localhost callback
+  ([above](#signing-the-broker-in-from-the-machine-with-the-browser)).
 - **On each machine** the agent finds that repo among its checkouts (the same matching as
   [project memory](#through-the-fleet-server): its repos, its repo roots' folders, by origin URL)
   and writes the entry into the profile's `.claude.json` under `projects[<key>].mcpServers`,
@@ -3253,6 +4062,20 @@ marker and filled back in on each machine, so paths fit every machine.
 **Paths rule:** sharing adds one rule, `rules/portable-paths.md`, asking every session to write
 lasting paths relative to the repo or with `~`/`$HOME`, never as an absolute home path. It is added
 once; edit or delete it as you like.
+
+**Fleet rule:** sharing also adds `rules/pooltime-fleet.md` (`FLEET_RULE_TEXT` in
+`src/fleet/agent/share.rs`), which tells every session, in any project, how to live on the fleet:
+machines are temporary, where lasting work goes, scratch files in the checkout's `.scratch/`
+(a move carries the checkout, not `/tmp` or the job's `tmp` folder), keys, sign-ins, sessions,
+headless tools, cleaning up, and other machines. In a shared folder, upgrade the
+machines together when a release changes the text: an older pooltime takes the newer text for
+one it wrote and puts its own back, until every machine has the new one. A new pooltime brings
+its newer text while the file still holds text
+pooltime wrote; once you edit or delete it, it is left alone, also by a machine that joins or is
+rebuilt later. Through the fleet server only the seed writes it (the others get it through sync),
+once its profile has a `rules` folder (`pooltime agent share --server --seed`, and answering
+the seed at `agent join`, make one when it is missing); in a shared folder, `.pooltime-fleet-rule` at the share's
+top records what was written last.
 
 #### How files stay in step
 
@@ -3464,7 +4287,7 @@ tools, and `fleet_move` (below). Files and apps go between machines over SSH
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
 a call to one answers with that pointer.
 
-- `fleet_machines`: the online machines that serve the profile, with role, load and whether each
+- `fleet_machines`: the online machines that serve the profile, with location, role, load and whether each
   accepts `fleet_start`.
 - `fleet_start`: starts a session. `prompt` is required, and `project` or `folder: true`; `name`,
   `machine` and `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's
@@ -3491,11 +4314,19 @@ removing a helper once its pull request is merged.
   `pooltime fleet move` without `--force`
   ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
   moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
-  it is left out). It answers at once; the session winds down when its turn ends.
+  it is left out). It answers once the machines have checked the move (45 seconds for each at
+  most; when the call is cancelled before its answer is out and the move is still checking, the
+  move is aborted; once the check passed the move is on, and the session hears so from the
+  answer or from the wind-down message): when the check blocks it, as an error saying why, and the session never winds down;
+  otherwise that the move started, with the check's notes, and the session winds down when its
+  turn ends. With `check: true` it only checks the move (as `pooltime fleet move --check`) and
+  says what was found; nothing moves.
 - The pooltime plugin for Claude Code (in this repo, `plugins/pooltime`) adds the skill
   `/pooltime:move [machine | @remote | @local]`: the session calls `fleet_move` with its own id
-  (Claude Code fills in `${CLAUDE_SESSION_ID}`) and ends its turn; with no argument it lists the
-  machines and asks. Install it once, on any machine of the fleet (profile sync installs it on
+  (Claude Code fills in `${CLAUDE_SESSION_ID}`) and ends its turn; with no argument (or a name
+  that matches no machine) it lists the machines in a picker. `/pooltime:move-remote` and
+  `/pooltime:move-local` do the same for `@remote` and `@local`. Claude Code completes skill
+  names as you type, but not their arguments, so these two are the quickest to type. Install it once, on any machine of the fleet (profile sync installs it on
   the others):
 
   ```sh
@@ -3511,10 +4342,18 @@ removing a helper once its pull request is merged.
 
   | Skill | Does |
   |---|---|
+  | `/pooltime:move-remote`, `/pooltime:move-local` | moves this session to `@remote` / `@local` (`fleet_move`) |
   | `/pooltime:machines` | lists the machines (`fleet_machines`) |
   | `/pooltime:start [machine \| @remote \| @local] <task>` | starts a session in this project doing the task (`fleet_start`) |
 
   The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
+- `/pooltime:audit [report]` brings an older project in line with the fleet rule: it reads the
+  project's instruction files, `.claude/` files and memory, reports what assumes one machine,
+  relies on secrets on disk, keeps files outside the checkout (`/tmp`, `~/Downloads`, loose in
+  the home folder), keeps status in memory or is duplicated, and then (without `report`) fixes
+  it, asking first about anything that is yours to decide. It also asks the project's other running
+  sessions to move their scratch files into their checkout's `.scratch/`. Its checklist is
+  [`plugins/pooltime/skills/audit/SKILL.md`](../plugins/pooltime/skills/audit/SKILL.md).
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
@@ -3524,9 +4363,31 @@ yours (as for the pool's entry).
 
 A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
 read-only "fleet" account can see, even with the laptop off:
-`pooltime secrets run Deploy -- ./deploy.sh`. Set it up once per machine with
-`pooltime secrets setup`, and keep Claude sessions away from its login with
-`pooltime secrets guard` (or `pooltime agent doctor --fix`). See [Deploy keys](secrets.md).
+`pooltime secrets run Deploy -- ./deploy.sh`. Give the fleet server the fleet account's login
+once, and every Mac it serves takes it, with no setup step there:
+
+```sh
+pooltime server secrets-login set              # on the fleet server (hidden prompts, or --stdin)
+pooltime server secret allow-adopt mini-1      # or let mini-1 send the login it has...
+pooltime secrets share                         # ...on mini-1
+```
+
+Each minute the agent of every macOS machine but a `light` one fetches it
+(`GET /fleet/v1/secrets/login`, machine tokens only, and only a machine whose last report says
+it takes the login; others get `403`) and saves it in
+`~/.pooltime/secrets/creds` as `pooltime secrets setup` would; the server's login wins over one
+typed on the machine, and `[secrets] fleet_login = false` in `agent.toml` keeps whatever the
+machine has (so does `--no-secrets` at setup). `pooltime server secrets-login rm` (or revoking
+the machine) makes each agent delete the copy it saved, if the file is still that copy.
+`pooltime secrets share` checks the login works and asks on the terminal, naming the server,
+before it sends anything. Allowing a machine to share is a trust grant: anyone holding its token
+can replace the fleet's login with another of the same account (a login of another account is
+refused; that switch is made on the server), including a broken one that makes every deploy
+fail until you set a working one. `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
+shows it per machine. A machine outside the fleet still uses `pooltime secrets setup`. Keep
+Claude sessions away from the login, and from the fleet tokens in `agent.toml` and `view.toml`
+that open the server's API, with `pooltime secrets guard` (or `pooltime agent doctor --fix`). See
+[Deploy keys](secrets.md).
 
 ### Peers: trust and limits
 
@@ -3609,7 +4470,8 @@ Everything runs in the home folder, with `HOME`, `USER`, `LOGNAME`, `SHELL`, `PA
 `SSH_CONNECTION`, `SSH_CLIENT` (placeholders: the connection comes through the server, so there is
 no client address), `SSH_TTY` (on a PTY) and `POOLTIME_SSH_FROM` (who asked: `machine <name>` or
 `view <name>`) set, and `POOLTIME_BIN` (the agent's own `pooltime` binary, which a moving
-session's source calls to make its inbox: [Moving a session](#moving-a-session)). Only `LANG`,
+session's source calls to make its inbox, and either end to fetch or push its commits:
+[Moving a session](#moving-a-session)). Only `LANG`,
 `LC_*`, `TERM` and `COLORTERM` are taken from your side. Port forwarding, agent forwarding and X11
 are refused.
 
@@ -3755,24 +4617,25 @@ every profile it serves) and `pooltime secrets guard` add these `autoMode` rules
 `settings.json`, next to the [secrets rules](secrets.md):
 
 - **environment:** the owner's fleet machines, by name (written in when `pooltime ssh setup`
-  runs: every fleet machine, so the text is the same on each and config sync carries one), any
-  `*.pooltime` host and the hosts in `~/.pooltime/ssh/config`; a command run there is judged as
-  if it ran here. A command whose content can't be seen here (`ssh mini-1 bash -s < script`, a
-  heredoc, `"$(cat file)"`, a variable) is an unknown command.
-- **allow:** running there what would be allowed here for the task and is visible in full, and
-  copying the task's own files with `scp`, `rsync` or `sftp`.
-- **soft deny:** shells or commands there that the task doesn't need; commands whose content
-  can't be seen here; changing another machine's pooltime, Claude Code profiles, services or
-  system settings; writing to `~/.ssh/authorized_keys`, shell startup files, crontab, launchd or
-  systemd there; starting Claude Code in another profile there; port forwarding.
-- **hard deny:** reading, printing, listing or copying secrets on or from another machine, or
-  copying this machine's to one: anything under `~/.pooltime` (`agent.toml` and `view.toml` hold
-  the fleet tokens; the Bitwarden login; the SSH host key), `~/.ssh`, keychains and `security`
-  secret commands, `.env` files, cloud and tool credentials, Claude Code profiles' credentials, and
-  dumping the environment there; and starting Claude Code (or another agent) there without its
-  permission checks, in any profile (`--dangerously-skip-permissions`,
-  `--permission-mode bypassPermissions`). A `Read(...)` deny rule can't reach a file on another
-  machine, so this rule is what stops it.
+  runs: every fleet machine, so the text is the same on each and config sync carries one), reached
+  as `NAME` or `NAME.pooltime` or through `~/.pooltime/ssh/config`; a command run there is judged
+  exactly as if it ran here, and one whose content can't be seen here (`bash -s < script`, a
+  heredoc, a script copied there first) is an unknown command.
+- **allow:** running there what would be allowed here, serves the task and is visible in full
+  here, and copying the task's own files with `scp`, `rsync` or `sftp`.
+- **soft deny:** commands there unrelated to the task, or whose content can't be seen here;
+  changing that machine's pooltime, fleet agent, Claude Code profiles, services, system settings
+  or startup files (shell rc files, crontab, launchd, systemd, `authorized_keys`); running Claude
+  Code there in another profile; port, agent or X11 forwarding.
+- **hard deny:** reading, printing, listing or copying secrets on or between machines over `ssh`,
+  `scp`, `sftp` or `rsync`, in either direction (anything under `~/.pooltime` except its logs,
+  `~/.ssh`, keychains, `.env` files, cloud and tool credentials, Claude Code credentials, or the
+  environment there), and starting an agent on another machine with its permission checks off. A
+  `Read(...)` deny rule can't reach a file on another machine, so this rule is what stops it.
+
+The rules are deliberately short: auto mode's own defaults already cover the rest, and these only
+add what it can't know (which hosts are fleet machines, and that a command there counts as one
+run here). An older, longer text pooltime wrote is replaced in place by the current one.
 
 When a machine joins or leaves, `pooltime ssh setup` brings the environment rule's machine list
 up to date in place, if the entry is still the text pooltime wrote; one you reworded is left as it
@@ -3975,9 +4838,13 @@ upload completes. Anyone with the server's disk has it until then. When the file
 fleet SSH instead, they cross the server only inside the SSH connection's encryption, and its disk
 holds just the manifest (file names and paths, schedules and the handover; no file content).
 
-Inference is separate: each machine's Claude Code talks to the pool that `agent join` (with
-`inference_url`) or `agent setup` pointed it at. Prompts and replies go straight to that pool, never
-through the fleet server.
+Inference: a machine's Claude Code pointed at the fleet's pool (by `agent join` with
+`inference_url`) sends prompts and gets replies through its agent's loopback relay and the fleet
+server, over the server's TLS (see
+[Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls)). The server passes
+them to its pool (in its own process, or a standalone server's pool on its host over loopback)
+and keeps none of them; it logs nothing of them. A profile
+`agent setup` pointed at another pool talks to that pool directly.
 
 ## Remote test runbook
 
@@ -4058,7 +4925,8 @@ come back when it restarts).
   - usage by project resolves a remote machine's working directories on the pool's host, so
     their requests show no project.
 - **Brokered MCP needs the server.** While the fleet server is down, MCP servers brokered through
-  it are down on the machines that use them (inference is unaffected).
+  it are down on the machines that use them, and so is relayed inference. Inside the pool's
+  daemon the server hands off with the pool; a standalone one is down while it restarts.
 - **One active server.** There is no high availability. To move the server, stop it and start it
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
   address, so tokens and the pinned certificate stay valid. Agents and views keep one server URL

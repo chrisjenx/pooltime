@@ -10,10 +10,12 @@
 //! The drivers ([`source`], [`target`]) run each move's steps in the background, started by the
 //! server's commands ([`MoveCtx`]); progress goes out in the agent's report.
 
+pub mod check;
 pub mod conversation;
 pub mod crons;
 pub mod deps;
 pub mod git;
+pub mod gitssh;
 pub mod home;
 pub mod ignored;
 pub mod inbox;
@@ -22,8 +24,11 @@ pub mod record;
 pub mod restore;
 pub mod ship;
 pub mod source;
+pub mod stale;
 pub mod target;
 pub mod transfer;
+pub mod tree;
+pub mod verify;
 
 #[cfg(test)]
 mod driver_tests;
@@ -175,6 +180,27 @@ impl Moves {
             .collect()
     }
 
+    /// Let go of the old copies kept after a cleanup gave up whose job is gone now (the owner
+    /// removed it): the session is no longer marked, and the report says the copy is gone.
+    pub fn sweep_kept(&self) {
+        let gone: Vec<AgentMove> = self
+            .lock()
+            .values()
+            .map(|h| &h.rec)
+            .filter(|r| r.kept && r.kept_job.as_deref().is_none_or(|j| !j.is_dir()))
+            .cloned()
+            .collect();
+        for mut rec in gone {
+            rec.kept = false;
+            rec.kept_job = None;
+            rec.detail = Some("the session's old copy here was removed".into());
+            rec.updated_at = SystemTime::now();
+            if let Err(e) = self.put(&rec) {
+                tracing::warn!(move_id = %rec.id, "{e:#}");
+            }
+        }
+    }
+
     /// Every move held, for the report (by move id, so an unchanged set reads the same).
     pub fn progress(&self) -> Vec<MoveProgress> {
         self.lock().values().map(|h| h.rec.progress()).collect()
@@ -185,12 +211,14 @@ impl Moves {
     /// ([`inbox::tomb`]) and removed once it is let go: off the async runtime when called on one.
     pub fn prune(&self, keep: Duration, now: SystemTime) {
         let mut gone = Vec::new();
+        let pushed: std::collections::BTreeSet<String>;
         {
             let mut held = self.lock();
             let old: Vec<String> = held
                 .values()
                 .filter(|h| {
                     h.rec.finished()
+                        && !h.rec.kept
                         && now.duration_since(h.rec.updated_at).unwrap_or_default() > keep
                 })
                 .map(|h| h.rec.id.clone())
@@ -207,6 +235,12 @@ impl Moves {
             if let Some(state) = self.dir.parent() {
                 gone.extend(inbox::orphans(state, &|id| held.contains_key(id), now));
             }
+            pushed = held.keys().cloned().collect();
+        }
+        // Commits a source pushed for a move this agent never heard of.
+        if let Some(state) = self.dir.parent() {
+            let held = |id: &str| pushed.contains(id);
+            gitssh::orphan_pushes(state, &held, inbox::ORPHAN_AFTER, now);
         }
         if !gone.is_empty() {
             remove_dirs(gone);
@@ -244,6 +278,16 @@ pub struct Timing {
     pub verify: Duration,
     /// How often they are looked for.
     pub verify_poll: Duration,
+    /// How many times the source's cleanup is tried before the old copy is kept for the owner
+    /// to remove by hand.
+    pub cleanup_tries: u32,
+    /// The wait before the cleanup's second try; doubled before each later one.
+    pub cleanup_backoff: Duration,
+    /// How long a target waits for the source to put the commits on the git remote
+    /// ([`crate::fleet::proto::Command::MoveGitPush`]) before it takes the pack's bundle.
+    pub git_answer_wait: Duration,
+    /// The biggest pack ([`pack::PACK_MAX`], the server's limit; smaller in tests).
+    pub pack_max: u64,
 }
 
 impl Default for Timing {
@@ -253,6 +297,13 @@ impl Default for Timing {
             poll: Duration::from_secs(5),
             verify: Duration::from_secs(90),
             verify_poll: Duration::from_secs(3),
+            // Three tries over about a minute (20 s, then 40 s).
+            cleanup_tries: 3,
+            cleanup_backoff: Duration::from_secs(20),
+            // Longer than the source may take to answer, so the target never gives up on a
+            // push still under way.
+            git_answer_wait: gitssh::ANSWER_WITHIN,
+            pack_max: pack::PACK_MAX,
         }
     }
 }
@@ -263,12 +314,8 @@ pub type RepoList = Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
 /// Reads Bitwarden's Deploy collection here (a blocking call), for a moved session's secrets.
 pub type DeployRead = Arc<dyn Fn() -> Result<crate::secrets::Entries> + Send + Sync>;
 
-/// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`).
-pub fn deploy_reader(home: &Path) -> DeployRead {
-    deploy_reader_with(home, crate::secrets::bw::LOCK_WAIT)
-}
-
-/// [`deploy_reader`], waiting at most `lock_wait` for another `bw` user.
+/// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`),
+/// waiting at most `lock_wait` for another `bw` user.
 pub fn deploy_reader_with(home: &Path, lock_wait: Duration) -> DeployRead {
     let home = home.to_path_buf();
     Arc::new(move || {
@@ -277,8 +324,24 @@ pub fn deploy_reader_with(home: &Path, lock_wait: Duration) -> DeployRead {
             "this machine has no Bitwarden login for the fleet: run pooltime secrets setup here"
         })?;
         BwSource::new(bw::state_dir(&home), creds)?
+            .reload_from(creds_path(&home))
             .with_lock_wait(lock_wait)
             .entries(crate::secrets::DEPLOY)
+    })
+}
+
+/// [`deploy_reader_with`] for the agent whose agent.toml was read from `loaded_from`, its state
+/// in `state_dir`: the login in this user's own home only, and only for an agent.toml read
+/// from there ([`crate::secrets::home::agent_login_home`]).
+fn deploy_reader_for(
+    loaded_from: Option<PathBuf>,
+    state_dir: &Path,
+    lock_wait: Duration,
+) -> DeployRead {
+    let state_dir = state_dir.to_path_buf();
+    Arc::new(move || {
+        let home = crate::secrets::home::agent_login_home(loaded_from.as_deref(), &state_dir)?;
+        deploy_reader_with(&home, lock_wait)()
     })
 }
 
@@ -327,6 +390,11 @@ pub struct MoveCtx {
     /// How a source sends a move's files with rsync over fleet SSH; `None` (no shells here,
     /// rsync or ssh missing): always the pack.
     pub ship: Option<Arc<ship::Ship>>,
+    /// The move checks running here ([`check::Running`]).
+    pub checks: check::Running,
+    /// The `lsof` asked whether a process uses a home folder before a move renames it or the
+    /// sweep removes it ([`stale::open_inside`]).
+    pub lsof: PathBuf,
 }
 
 impl MoveCtx {
@@ -342,6 +410,11 @@ impl MoveCtx {
         profiles: Vec<MoveProfile>,
         nudge: Arc<Notify>,
     ) -> MoveCtx {
+        // Until [`MoveCtx::with_login_from`] says where agent.toml was read: none.
+        let (deploy, deploy_compare) = (
+            deploy_reader_for(None, &state_dir, crate::secrets::bw::LOCK_WAIT),
+            deploy_reader_for(None, &state_dir, Duration::ZERO),
+        );
         MoveCtx {
             moves,
             link,
@@ -356,11 +429,25 @@ impl MoveCtx {
             active: Mutex::new(HashMap::new()),
             packing: Arc::default(),
             restores: Mutex::default(),
-            deploy: deploy_reader(&home),
-            deploy_compare: deploy_reader_with(&home, Duration::ZERO),
+            deploy,
+            deploy_compare,
             ship: None,
+            checks: check::Running::default(),
+            lsof: stale::find_lsof(),
             home,
         }
+    }
+
+    /// Deploy keys through the login, for an agent whose agent.toml was read from
+    /// `loaded_from` ([`crate::fleet::agent::config::AgentConfig::loaded_from`]).
+    pub fn with_login_from(mut self, loaded_from: Option<PathBuf>) -> MoveCtx {
+        self.deploy = deploy_reader_for(
+            loaded_from.clone(),
+            &self.state_dir,
+            crate::secrets::bw::LOCK_WAIT,
+        );
+        self.deploy_compare = deploy_reader_for(loaded_from, &self.state_dir, Duration::ZERO);
+        self
     }
 
     /// The profile `id` (the default one for `None`).
@@ -485,10 +572,19 @@ impl MoveCtx {
 }
 
 /// Carry on the unfinished moves after the agent started: the source's own steps and cleanups,
-/// a target's resume and aborts. A target cut off while unpacking can't carry on (the command
+/// a target's resume and aborts; and sweep the temporary branches of moves that are over
+/// ([`gitssh::sweep`]). A target cut off while unpacking can't carry on (the command
 /// with the pack's details is gone): it undoes what it made and fails, so the server aborts the
 /// move and the source runs the session again.
 pub fn resume(ctx: &Arc<MoveCtx>) {
+    // The temporary branches this agent pushed for moves that are over.
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let c = ctx.clone();
+        rt.spawn_blocking(move || {
+            let done = |id: &str| c.moves.get(id).is_none_or(|r| r.finished());
+            gitssh::sweep(&c.state_dir, &done)
+        });
+    }
     for rec in ctx.moves.unfinished() {
         match (rec.side, rec.step) {
             (MoveSide::Source, MoveStep::CleaningUp) => source::finish(ctx, &rec.id).map(drop),
@@ -504,23 +600,38 @@ pub fn resume(ctx: &Arc<MoveCtx>) {
     }
 }
 
+/// `MoveFinish`: on the source, clean up after the move; on the target, close its record (the
+/// server saw the session run here).
+pub fn finish(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    match ctx.moves.get(id) {
+        Some(r) if r.side == MoveSide::Target => target::close(ctx, id),
+        _ => source::finish(ctx, id),
+    }
+}
+
 /// `MoveAbort`: give the move up on whichever side this agent is. A move it never heard of is
 /// kept as aborted, so a late command for it is refused.
 pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    abort_because(ctx, id, None)
+}
+
+/// [`abort`], the server saying why (a side's failure): the session's note says so.
+pub fn abort_because(ctx: &Arc<MoveCtx>, id: &str, reason: Option<&str>) -> Result<()> {
     match ctx.moves.get(id) {
-        Some(r) if r.side == MoveSide::Source => source::abort(ctx, id),
+        Some(r) if r.side == MoveSide::Source => source::abort(ctx, id, reason),
         Some(_) => target::abort(ctx, id),
         None => {
             let mut rec = AgentMove::new(id, "", MoveSide::Unknown, "");
             rec.step = MoveStep::Aborted;
-            // Files a source sent with rsync before the move was given up.
+            // Files a source sent with rsync before the move was given up, and its commits.
             let _ = std::fs::remove_dir_all(ctx.file(id, inbox::EXT));
+            gitssh::forget_push(&ctx.state_dir, id, true);
             ctx.save(&mut rec)
         }
     }
 }
 
-/// `git -C dir args…`'s trimmed stdout, or an error with git's first line.
+/// `git -C dir args…`'s trimmed stdout, or an error with git's first meaningful line.
 pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
     let out = crate::fleet::git::command()
         .arg("-C")
@@ -530,23 +641,222 @@ pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("running git (is git installed?)")?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!(
             "git {} failed: {}",
             args.first().copied().unwrap_or(""),
-            err.lines().next().unwrap_or("").trim()
+            said(
+                &String::from_utf8_lossy(&out.stderr),
+                &String::from_utf8_lossy(&out.stdout)
+            )
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// The unfinished source move of `session_id`, while there is one (and the session did not
-/// come back here since: see [`came_back`]).
+/// The longest line of a command's output a failure says.
+const SAID_MAX: usize = 200;
+
+/// What a failed command said, for a failure note: the first meaningful line of its `stderr`
+/// (else its `stdout`), trimmed: a git `fatal:` or `error:` line first wherever it is (the
+/// `warning:` and `hint:` lines before it skipped), else the first that isn't a hint; that
+/// prefix dropped; at most [`SAID_MAX`] characters; `(no output)` when it said nothing.
+pub(crate) fn said(stderr: &str, stdout: &str) -> String {
+    let lines: Vec<&str> = [stderr, stdout]
+        .into_iter()
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .find_map(|l| {
+            l.strip_prefix("fatal: ")
+                .or_else(|| l.strip_prefix("error: "))
+        })
+        .or_else(|| lines.iter().copied().find(|l| !l.starts_with("hint:")));
+    match line {
+        Some(l) => bounded(l, SAID_MAX),
+        None => "(no output)".into(),
+    }
+}
+
+/// `s`, at most `max` characters (a cut one ends with `…`).
+fn bounded(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// The longest failure text a move's record carries to the server (room for the secrets
+/// refusal's instructions).
+pub const NOTE_MAX: usize = 600;
+
+/// A failure text for the move's record, which the server and the owner's views see: on one
+/// line, at most [`NOTE_MAX`] characters, naming no one's folders: this user's home folder said
+/// `~` (as rsync's fallback reasons say it), every other absolute path said `<path>`. The
+/// session's own note and this agent's log keep the whole text.
+pub fn server_note(text: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    server_note_in(text, home.trim_end_matches('/'))
+}
+
+fn server_note_in(text: &str, home: &str) -> String {
+    let quote = |c: &char| matches!(c, '"' | '\'' | '`');
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i];
+        let mut word = String::new();
+        let mut pos = 0;
+        // The last word the word's last path runs into.
+        let mut j = i;
+        // Every path in the word, one after another (`a=/x:/y`).
+        while let Some(at) = path_start(t, pos) {
+            let lead = &t[pos..at];
+            word.push_str(lead);
+            // In quotes, the path ends at the closing quote (it may hold spaces); else the next
+            // path in the word ends it, at the separator before that.
+            let q = lead.chars().rev().find(quote);
+            let closed = q.and_then(|q| t[at + 1..].find(q).map(|p| at + 1 + p));
+            let next = path_start(t, at + 1).map(|n| n - 1);
+            let end = match (closed, next) {
+                (Some(c), Some(n)) => Some(c.min(n)),
+                (c, n) => c.or(n),
+            };
+            let path = &t[at..end.unwrap_or(t.len())];
+            pos = at + path.len();
+            if let Some(rest) = under_home(path, home) {
+                // The home folder is said `~`; the rest of a home path may stay (it names
+                // nobody).
+                word.push('~');
+                word.push_str(rest);
+                continue;
+            }
+            word.push_str("<path>");
+            if end.is_some() {
+                continue;
+            }
+            // The word's last path is masked to its end: in quotes, to the closing quote in a
+            // later word; else to the end of the word and any following words that go on like
+            // a path (`My Drive/x`).
+            match q {
+                Some(q) => {
+                    let tail = loop {
+                        if j + 1 == toks.len() {
+                            break trailing(toks[j]);
+                        }
+                        j += 1;
+                        if let Some(p) = toks[j].find(q) {
+                            break toks[j][p..].to_owned();
+                        }
+                    };
+                    word.push_str(&tail);
+                }
+                None => {
+                    let mut tail = trailing(path);
+                    while j + 1 < toks.len()
+                        && toks[j + 1].contains('/')
+                        && path_start(toks[j + 1], 0).is_none()
+                    {
+                        j += 1;
+                        tail = trailing(toks[j]);
+                    }
+                    word.push_str(&tail);
+                }
+            }
+            pos = t.len();
+        }
+        word.push_str(&t[pos..]);
+        out.push(word);
+        i = j + 1;
+    }
+    bounded(&out.join(" "), NOTE_MAX)
+}
+
+/// Where the next absolute path starts in the word `t`, at `from` or after: a `/` at its start
+/// or after `=`, `:`, a quote or a bracket (`--git-dir=/x`, `host:/x`, `file:///x`, `"/x"`), or
+/// the path of an `ssh://host/x` URL (and the like); not a web URL's `//host/…` nor the `/`
+/// inside a name (`origin/main`, `owner/repo`).
+fn path_start(t: &str, from: usize) -> Option<usize> {
+    let b = t.as_bytes();
+    let mut i = from;
+    while i < b.len() {
+        if b[i] == b'/' {
+            let after_sep = i == 0 || b"=:\"'`([<,".contains(&b[i - 1]);
+            // `scheme://host/…`: a host follows.
+            let url_host = b.get(i + 1) == Some(&b'/') && b.get(i + 2).is_some_and(|c| *c != b'/');
+            if after_sep && !url_host {
+                return Some(i);
+            }
+            if after_sep && url_host {
+                // A remote machine's path follows the host: said `<path>` too.
+                let scheme = t[..i.saturating_sub(1)]
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let host_end = t[i + 2..].find('/').map(|k| i + 2 + k);
+                if matches!(
+                    scheme.as_str(),
+                    "ssh" | "git+ssh" | "ssh+git" | "sftp" | "rsync" | "scp"
+                ) {
+                    if let Some(k) = host_end {
+                        return Some(k);
+                    }
+                }
+                // A web URL: past its `//`, its `/`s are the site's own.
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `path` without the home folder `home` it starts with (as a whole: `/Users/user` is not in
+/// `/Users/username`).
+fn under_home<'a>(path: &'a str, home: &str) -> Option<&'a str> {
+    if home.len() < 2 {
+        return None;
+    }
+    let rest = path.strip_prefix(home)?;
+    let whole = rest.chars().next().is_none_or(|c| {
+        c == '/'
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | ':' | '.'
+            )
+    });
+    whole.then_some(rest)
+}
+
+/// The punctuation that ends the word `w` (`").`), kept after a masked path.
+fn trailing(w: &str) -> String {
+    let n = w
+        .chars()
+        .rev()
+        .take_while(|c| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | ':' | '.'
+            )
+        })
+        .count();
+    w.chars().skip(w.chars().count() - n).collect()
+}
+
+/// The unfinished source move of `session_id`, or a done one whose old copy is kept here, while
+/// there is one (and the session did not come back here since: see [`came_back`]).
 fn marked<'a>(held: &'a BTreeMap<String, Held>, session_id: &str) -> Option<&'a AgentMove> {
     held.values().map(|h| &h.rec).find(|r| {
         r.side == MoveSide::Source
             && r.session_id == session_id
-            && !r.finished()
+            && (!r.finished() || r.kept)
             && !came_back(held, r)
     })
 }
@@ -571,6 +881,97 @@ mod tests {
         let mut m = AgentMove::new(id, sid, MoveSide::Source, "mini-1");
         m.step = step;
         m
+    }
+
+    #[test]
+    fn a_failure_says_what_the_command_said_on_one_bounded_line() {
+        assert_eq!(
+            said("\nhint: try this\nfatal: not a git repository\n", "x"),
+            "not a git repository"
+        );
+        // A warning before the error is not what failed.
+        assert_eq!(
+            said(
+                "warning: refname is ambiguous\nerror: pathspec 'x' did not match\n",
+                ""
+            ),
+            "pathspec 'x' did not match"
+        );
+        assert_eq!(
+            said("warning: only a warning\n", ""),
+            "warning: only a warning"
+        );
+        assert_eq!(
+            said("  \n", "kept abcd1234: it has changes\n"),
+            "kept abcd1234: it has changes"
+        );
+        assert_eq!(said("", ""), "(no output)");
+        let long = said(&"e".repeat(500), "");
+        assert_eq!(long.chars().count(), SAID_MAX + 1);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn a_note_for_the_server_names_no_ones_folders() {
+        let note = |s: &str| server_note_in(s, "/Users/me");
+        assert_eq!(
+            note(
+                "unpacking failed on mini-1: writing /Users/me/.pooltime/agent/moves/m1.json: \
+                  disk full"
+            ),
+            "unpacking failed on mini-1: writing ~/.pooltime/agent/moves/m1.json: disk full"
+        );
+        assert_eq!(
+            note("reading `/opt/data/x.bin` (in \"/tmp/a b\")\nand more"),
+            "reading `<path>` (in \"<path>\") and more"
+        );
+        assert_eq!(
+            note("kept in ~/notes and /Users/me. Also /Users/meg/x."), // pooltime-allow-private: a sibling of the placeholder home
+            "kept in ~/notes and ~. Also <path>."
+        );
+        // Inside a word: after `=`, `:` and in a `file://` URL.
+        assert_eq!(
+            note("git --git-dir=/srv/repo.git failed"),
+            "git --git-dir=<path> failed"
+        );
+        assert_eq!(note("ssh host:/srv/x failed"), "ssh host:<path> failed");
+        assert_eq!(
+            note("fetching file:///srv/x.git failed"),
+            "fetching file:<path> failed"
+        );
+        assert_eq!(
+            note("--work-tree=/Users/me/app: no"),
+            "--work-tree=~/app: no"
+        );
+        // A path with spaces is masked whole.
+        assert_eq!(
+            note("copying /Volumes/My Drive/proj/f failed"),
+            "copying <path> failed"
+        );
+        assert_eq!(
+            note("reading '/Volumes/My Drive' failed"),
+            "reading '<path>' failed"
+        );
+        // Every path in a word, and the path of an ssh URL.
+        assert_eq!(
+            note("PATH=/Users/me/bin:/opt/x/bin:/Users/me/y, then"),
+            "PATH=~/bin:<path>:~/y, then"
+        );
+        assert_eq!(note("a=/srv/x:/srv/y"), "a=<path>:<path>");
+        assert_eq!(note("(\"/srv/a\",/srv/b)"), "(\"<path>\",<path>)");
+        assert_eq!(
+            note("cloning ssh://git@host:22/srv/repo.git failed"),
+            "cloning ssh://git@host:22<path> failed"
+        );
+        assert_eq!(note("git+ssh://host/x/y"), "git+ssh://host<path>");
+        assert_eq!(note("ssh://host"), "ssh://host");
+        // Branch names, remotes and URLs are not paths.
+        assert_eq!(
+            note("fetching origin/main from https://github.com/owner/repo failed: owner/repo"),
+            "fetching origin/main from https://github.com/owner/repo failed: owner/repo"
+        );
+        let long = note(&"word ".repeat(200));
+        assert_eq!(long.chars().count(), NOTE_MAX + 1);
     }
 
     #[test]

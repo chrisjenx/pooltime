@@ -88,7 +88,7 @@ impl Server {
         Server::start_with(dir, port, self.settings.clone())
     }
 
-    fn code(&self, role: Role, name: &str) -> String {
+    pub(crate) fn code(&self, role: Role, name: &str) -> String {
         self.state
             .auth
             .create_join_code(
@@ -1015,6 +1015,27 @@ fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
     assert_eq!(r["profiles"][0]["base_url"], "http://127.0.0.1:10");
 }
 
+/// GET the view link `base` + `path` (resolved) with `range` (none when empty): the status, the
+/// `Content-Range` and the body.
+async fn r_ranges(
+    base: &str,
+    path: &std::path::Path,
+    range: &str,
+) -> (u16, Option<String>, Vec<u8>) {
+    let url = format!("{base}{}", path.canonicalize().unwrap().display());
+    let mut req = reqwest::Client::new().get(url);
+    if !range.is_empty() {
+        req = req.header("range", range);
+    }
+    let r = req.send().await.unwrap();
+    let cr = r
+        .headers()
+        .get("content-range")
+        .map(|v| v.to_str().unwrap().to_owned());
+    assert_eq!(r.headers()["accept-ranges"], "bytes");
+    (r.status().as_u16(), cr, r.bytes().await.unwrap().to_vec())
+}
+
 #[tokio::test]
 async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
     let server = Server::new();
@@ -1050,9 +1071,9 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
             trust: Default::default(),
         })
         .unwrap();
-    let served = pooltime::fleet::view::links::serve(client).await.unwrap();
+    let links = pooltime::fleet::view::links::serve_with(client, None).unwrap();
     // No session shown: only the repos and temp folders.
-    let base = pooltime::fleet::view::links::base(&served, "mini", "");
+    let base = links.base("mini", "").unwrap();
     let get = |path: std::path::PathBuf| {
         let url = format!("{base}{}", path.canonicalize().unwrap().display());
         async move { reqwest::get(url).await.unwrap() }
@@ -1061,6 +1082,25 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["content-type"], "image/png");
     assert_eq!(&r.bytes().await.unwrap()[..], b"\x89PNG fake");
+    assert_eq!(
+        r_ranges(&base, &repo.path().join("build/shot.png"), "bytes=1-3").await,
+        (206, Some("bytes 1-3/9".into()), b"PNG".to_vec())
+    );
+    // A recording comes in parts through the fleet, the agent reading only what is asked.
+    let clip: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+    std::fs::write(repo.path().join("build/clip.mp3"), &clip).unwrap();
+    let whole = r_ranges(&base, &repo.path().join("build/clip.mp3"), "").await;
+    assert_eq!((whole.0, whole.1, whole.2.len()), (200, None, clip.len()));
+    assert_eq!(whole.2, clip);
+    let tail = r_ranges(&base, &repo.path().join("build/clip.mp3"), "bytes=-100").await;
+    assert_eq!(
+        tail,
+        (
+            206,
+            Some("bytes 4900-4999/5000".into()),
+            clip[4900..].to_vec()
+        )
+    );
     // A file that is never under a repo or a temp folder (the checkout itself may be, in CI or a
     // worktree under $TMPDIR).
     let r = get(std::path::PathBuf::from("/etc/hosts")).await;

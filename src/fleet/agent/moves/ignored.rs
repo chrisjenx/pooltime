@@ -111,7 +111,7 @@ pub struct Selection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rule {
+pub(super) enum Rule {
     Carry,
     Leave,
 }
@@ -126,10 +126,10 @@ struct Pattern {
 
 /// The `.pooltime/move` rules.
 #[derive(Default)]
-struct Rules(Vec<Pattern>);
+pub(super) struct Rules(Vec<Pattern>);
 
 impl Rules {
-    fn load(top: &Path) -> Rules {
+    pub(super) fn load(top: &Path) -> Rules {
         std::fs::read_to_string(top.join(".pooltime").join("move"))
             .map(|s| Rules::parse(&s))
             .unwrap_or_default()
@@ -171,8 +171,22 @@ impl Rules {
         self.0.iter().any(|p| p.rule == Rule::Carry)
     }
 
+    /// The paths `+pattern` lines name from the checkout's top: an anchored pattern's leading
+    /// segments up to its first wildcard (`+node_modules/.patches/` names
+    /// `node_modules/.patches`, `+web/dist/*.map` names `web/dist`). A pattern without a `/`, or
+    /// starting with a wildcard, names none.
+    pub(super) fn carry_roots(&self) -> Vec<PathBuf> {
+        let wild = |s: &str| s == "**" || s.contains(['*', '?']);
+        self.0
+            .iter()
+            .filter(|p| p.rule == Rule::Carry && p.anchored)
+            .map(|p| p.segs.iter().take_while(|s| !wild(s)).collect::<PathBuf>())
+            .filter(|r| !r.as_os_str().is_empty())
+            .collect()
+    }
+
     /// The last rule matching `rel` (a folder when `is_dir`) or a folder it is in.
-    fn check(&self, rel: &Path, is_dir: bool) -> Option<Rule> {
+    pub(super) fn check(&self, rel: &Path, is_dir: bool) -> Option<Rule> {
         let segs: Vec<String> = rel
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())

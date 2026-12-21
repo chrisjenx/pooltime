@@ -386,6 +386,8 @@ pub struct App {
     rename_from: String,
     pub help: bool,
     pub mode: ViewMode,
+    /// The list mode ctrl+n left for the Assistant, which ctrl+n (or ctrl+s) goes back to.
+    before_assistant: ViewMode,
     /// The assistant's data and the Assistant mode's state; idle while the server has it off.
     pub assistant: assistant::State,
     pub collapsed: HashSet<GroupKey>,
@@ -403,8 +405,9 @@ pub struct App {
     pub cleared: bool,
     /// A session being opened (name, machine), shown while it starts.
     pub opening: Option<(String, String)>,
-    /// Base of links to remote files ([`super::links::serve`]); none when it could not start.
-    pub links: Option<String>,
+    /// The link server for remote sessions' files ([`super::links::serve`]); none when it could
+    /// not start.
+    pub links: Option<super::links::Links>,
     /// Where new sessions go (ctrl+o); `None` lets the server place them.
     pub place: Option<String>,
     /// The GitHub project (and folder in it) the view was started in: where new sessions go
@@ -482,6 +485,7 @@ impl App {
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
+            before_assistant: ViewMode::default(),
             assistant: assistant::State::default(),
             collapsed: HashSet::new(),
             status: None,
@@ -532,13 +536,9 @@ impl App {
         if self.local_machine() == Some(s.machine.as_str()) {
             return Some(super::links::Target::local(&s.info.cwd));
         }
-        let served = self.links.as_deref()?;
-        Some(super::links::Target::remote(
-            served,
-            &s.machine,
-            &s.info.session_id,
-            &s.info.cwd,
-        ))
+        self.links
+            .as_ref()?
+            .target(&s.machine, &s.info.session_id, &s.info.cwd)
     }
 
     /// Claude Code's version here: the local machine's report (for the filter's profile when
@@ -748,6 +748,16 @@ impl App {
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
+        if let Some(links) = &self.links {
+            links.keep(
+                self.snap
+                    .sessions
+                    .iter()
+                    .map(|s| (s.machine.as_str(), s.info.session_id.as_str())),
+                self.snap.machines.iter().map(|m| m.name.as_str()),
+                Instant::now(),
+            );
+        }
         if self.mode == ViewMode::Assistant && !self.assistant_on() {
             // The server turned the assistant off: the mode goes with it.
             self.mode = ViewMode::State;
@@ -895,6 +905,8 @@ impl App {
     }
 
     pub fn set_status(&mut self, text: impl Into<String>, error: bool, now: Instant) {
+        // Newer than what the last Assistant setting did: that line steps aside.
+        self.assistant.said_yields();
         self.status = Some(Status {
             text: text.into(),
             error,
@@ -1600,6 +1612,10 @@ impl App {
         }
         if self.move_pick.is_some() {
             return self.move_pick_key(key, now);
+        }
+        if ctrl && key.code == KeyCode::Char('n') {
+            self.toggle_assistant(now);
+            return Action::None;
         }
         let peeking = self.peek;
         let action = self.key_in_view(key, now, second_esc);
@@ -2346,13 +2362,32 @@ impl App {
 
     /// Ctrl+S: by state → by folder → machines → (the assistant, when the server has it) → by
     /// state.
+    /// ctrl+s: the next list mode. The Assistant has its own key (ctrl+n), so it is not in the
+    /// cycle; ctrl+s there goes back to the list mode it was opened from.
     pub(super) fn switch_view(&mut self) {
-        self.mode = match self.mode {
+        let mode = match self.mode {
             ViewMode::State => ViewMode::Folder,
             ViewMode::Folder => ViewMode::Machines,
-            ViewMode::Machines if self.assistant_on() => ViewMode::Assistant,
-            ViewMode::Machines | ViewMode::Assistant => ViewMode::State,
+            ViewMode::Machines => ViewMode::State,
+            ViewMode::Assistant => self.before_assistant,
         };
+        self.enter_mode(mode);
+    }
+
+    /// ctrl+n: the Assistant from any list mode, and back to that mode again.
+    pub(super) fn toggle_assistant(&mut self, now: Instant) {
+        if self.mode == ViewMode::Assistant {
+            self.enter_mode(self.before_assistant);
+        } else if self.assistant_on() {
+            self.before_assistant = self.mode;
+            self.enter_mode(ViewMode::Assistant);
+        } else {
+            self.set_status("the assistant is off on the fleet server", false, now);
+        }
+    }
+
+    fn enter_mode(&mut self, mode: ViewMode) {
+        self.mode = mode;
         if self.mode == ViewMode::Assistant {
             // Its keys are commands: a find left open would take the typing.
             self.finding = false;
@@ -3855,7 +3890,9 @@ mod tests {
     #[test]
     fn files_the_peek_box_names_are_links_to_where_the_session_is() {
         let (mut a, now) = (app(), Instant::now());
-        a.links = Some("http://127.0.0.1:9/tok".into());
+        a.links = Some(crate::fleet::view::links::Links::fixed(
+            "http://127.0.0.1:9/tok",
+        ));
         // The `:3` is drawn plain: the link paints only the code span, yet opens line 3.
         let text = "wrote `docs/summary.md`:3 and /tmp/x.png";
         for s in &mut a.snap.sessions {

@@ -207,7 +207,8 @@ const NEVER_IN_CONTAINERS: &[&str] = &[
 ];
 
 /// Folders in a carried folder that are never carried: dependencies and other checkouts.
-const SKIP_IN_FOLDERS: &[&str] = &["node_modules", ".venv", "venv", "__pycache__", ".git"];
+pub(super) const SKIP_IN_FOLDERS: &[&str] =
+    &["node_modules", ".venv", "venv", "__pycache__", ".git"];
 
 /// Env key names never taken from an env file (the machine's own).
 const MACHINE_VARS: &[&str] = &[
@@ -597,6 +598,22 @@ fn uses_in(transcript: &Path, home: &Path, fallback_cwd: &Path) -> Uses {
     uses
 }
 
+/// The home folders (home-relative, as [`folder_of`] rolls them up) the transcript at
+/// `transcript` shows a session used, read as [`detect`] reads them: whether they exist, are
+/// carried or sensitive is not asked. `cwd`: the session's folder, for rows without one.
+pub(super) fn folders_used(transcript: &Path, home: &Path, cwd: &Path) -> BTreeSet<PathBuf> {
+    let homes = with_canon(home);
+    let uses = uses_in(transcript, home, cwd);
+    uses.paths
+        .iter()
+        .chain(&uses.sourced)
+        .chain(&uses.executed)
+        .filter_map(|p| inside_any(p, &homes))
+        .filter(|r| super::clean_rel(r))
+        .filter_map(|r| folder_of(&r).ok())
+        .collect()
+}
+
 /// Where a session's dependencies are looked for.
 pub struct Places<'a> {
     pub home: &'a Path,
@@ -943,7 +960,10 @@ fn known_format(h: &[u8]) -> bool {
 ///   ([`has_credential`]);
 /// - else **data**, whatever its mode: a private ledger, cached page or script goes with the
 ///   session (its mode kept).
-fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
+///
+/// `scan`: whether to read the whole file for credentials ([`holds_credentials`]). The folder
+/// walk asks without it first and reads through only what it would carry ([`detect_with`]).
+fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, scan: bool) -> Kind {
     if sensitive(rel) {
         return Kind::Secret;
     }
@@ -960,11 +980,255 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     // Named like a key, or holding key material, but not a key file anyone keeps private: never
     // required, never packed. Nor a private file shaped like a raw key, whatever its name, or any
     // file holding a credential: no list of markers knows every format.
-    if named || material || (private && raw) || holds_credentials(abs) {
+    if named || material || (private && raw) || (scan && holds_credentials(abs)) {
         Kind::Private
     } else {
         Kind::Data
     }
+}
+
+/// What a file of a moved session's checkout that git does not track is, for the whole-tree
+/// gather ([`super::tree`]): [`kind`] in full (the name alone, key material, a raw key, and a
+/// credential anywhere in it), and besides, in a config-shaped file ([`config_shaped`]), a line
+/// that sets a password, secret, token or key (`storePassword=…`). `Some(true)`: a secret,
+/// `Some(false)`: maybe one; neither is ever copied. `None`: a plain file.
+///
+/// One exception, for a file git sees (untracked, not `ignored`): source code named like a key
+/// (`auth.ts`, `token_count.rs`) is code a session writes; it goes (in the WIP commit) unless it
+/// holds key material or a credential. A git-ignored one (`src/secrets.ts`) gets [`kind`] in
+/// full.
+pub(super) fn checkout_secret(
+    abs: &Path,
+    rel: &Path,
+    meta: &std::fs::Metadata,
+    ignored: bool,
+) -> Option<bool> {
+    match kind(abs, rel, meta, true) {
+        Kind::Secret => Some(true),
+        Kind::Private if !ignored && source_code(rel) && !holds_key(abs, meta) => None,
+        Kind::Private => Some(false),
+        Kind::Data if config_shaped(rel) && sets_credential(abs) => Some(false),
+        Kind::Data => None,
+    }
+}
+
+/// Whether `rel` is a source file by its extension.
+fn source_code(rel: &Path) -> bool {
+    const EXT: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "kt", "kts", "java", "swift",
+        "m", "mm", "c", "cc", "cpp", "h", "hpp", "cs", "rb", "php", "ex", "exs", "erl", "dart",
+        "scala", "clj", "hs", "zig", "lua", "vue", "svelte",
+    ];
+    rel.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| EXT.contains(&e))
+}
+
+/// Whether the file `abs` holds key material in its first bytes, looks like a raw key while
+/// private, or holds a credential anywhere: what makes a file a secret besides its name.
+fn holds_key(abs: &Path, meta: &std::fs::Metadata) -> bool {
+    let h = head(abs);
+    let material = KEY_MATERIAL
+        .iter()
+        .any(|k| String::from_utf8_lossy(&h).contains(k));
+    let private = meta.permissions().mode() & 0o077 == 0;
+    material || (private && raw_key(&h, meta.len())) || holds_credentials(abs)
+}
+
+/// Whether `rel` is named like a config or script file whose `NAME=value` lines may set a
+/// credential: `*.properties`, `*.ini`, `*.cfg`, `*.conf`, `*.toml`, `*.yml`, `*.yaml`, a shell
+/// script, or a file without an extension (`.secrets`).
+fn config_shaped(rel: &Path) -> bool {
+    let n = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext = n.trim_start_matches('.').rsplit_once('.').map(|(_, e)| e);
+    match ext {
+        None => true,
+        Some(e) => matches!(
+            e,
+            "properties"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "toml"
+                | "yml"
+                | "yaml"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "env"
+                | "local"
+        ),
+    }
+}
+
+/// The most of a config file [`sets_credential`] reads.
+const CONFIG_READ: u64 = 1 << 20;
+
+/// The parts of a key name, lowercase: split at `_`, `-`, `.` and where a lowercase letter or
+/// digit meets a capital (`storePassword` is `store`, `password`).
+fn name_parts(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if matches!(c, '_' | '-' | '.') {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+/// What a key name says its value is ([`credential_name`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialName {
+    /// A password or secret: any real value counts, however short.
+    Password,
+    /// A token or key: one that looks like one (long enough).
+    Token,
+}
+
+/// Whether a key name names a credential, and which kind: a part `password`, `passwd`, `pwd`,
+/// `pass`, `secret` or `pin` (`storePassword`, `client_secret`) is a password; a part `token`,
+/// `apikey`, `credential(s)`, or the parts `api key`, `private key` or `access key` together, a
+/// token. `max_tokens` and `keyboard_layout` are neither.
+fn credential_name(name: &str) -> Option<CredentialName> {
+    const PASSWORD: &[&str] = &["password", "passwd", "pwd", "pass", "secret", "pin"];
+    const TOKEN: &[&str] = &["token", "apikey", "credential", "credentials"];
+    const TWO: &[[&str; 2]] = &[["api", "key"], ["private", "key"], ["access", "key"]];
+    let p = name_parts(name);
+    if p.iter().any(|x| PASSWORD.contains(&x.as_str())) {
+        return Some(CredentialName::Password);
+    }
+    let token = p.iter().any(|x| TOKEN.contains(&x.as_str()))
+        || p.windows(2)
+            .any(|w| TWO.iter().any(|t| w[0] == t[0] && w[1] == t[1]));
+    token.then_some(CredentialName::Token)
+}
+
+/// Whether `v` is a template reference standing for the whole value: `$NAME`, `${NAME}`,
+/// `${NAME:-}`, `${NAME:?message}`, `%(name)s`, `{{ name }}` or `<…>`; `${NAME:-hunter2}` is
+/// not (its default is a value). `$uper$ecret1` or a `$2b$12$…` hash is
+/// not.
+fn template_value(v: &str) -> bool {
+    fn ident(s: &str) -> bool {
+        let mut c = s.chars();
+        c.next()
+            .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+            && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    if let Some(inner) = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        let end = inner
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(inner.len());
+        let (name, rest) = inner.split_at(end);
+        // `${NAME:-word}` and the like: a placeholder only with no word, or when the word is an
+        // error message (`:?`, `?`); any other default is a value, so it counts as real.
+        let default_ok = rest.is_empty()
+            || [":-", "-", ":=", "=", ":?", "?", ":+", "+"]
+                .iter()
+                .find(|op| rest.starts_with(**op))
+                .is_some_and(|op| {
+                    let word = &rest[op.len()..];
+                    !word.contains(['{', '}', '$']) && (word.is_empty() || op.ends_with('?'))
+                });
+        return ident(name) && default_ok;
+    }
+    if let Some(name) = v.strip_prefix('$') {
+        return ident(name);
+    }
+    if let Some(name) = v.strip_prefix("%(").and_then(|r| r.strip_suffix(")s")) {
+        return ident(name);
+    }
+    if let Some(inner) = v.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
+        return !inner.trim().is_empty() && !inner.contains("{{") && !inner.contains("}}");
+    }
+    if let Some(inner) = v.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+        return !inner.is_empty() && !inner.contains(['<', '>']);
+    }
+    false
+}
+
+/// Whether a value set in a config file under a credential name of kind `kind` looks like a
+/// real one. Not one: an empty value, a boolean, a whole template reference
+/// ([`template_value`]), only `x`s or only `*`s, or exactly (any case) one of the stand-in
+/// words (`changeme`, `example`, `your_password`, `redacted`, …); any extra character makes
+/// it real. A password (any length) counts when it is a number too; a token needs 12
+/// characters and not to be a number.
+fn credential_value(v: &str, kind: CredentialName) -> bool {
+    const STAND_INS: &[&str] = &[
+        "changeme",
+        "change_me",
+        "example",
+        "password",
+        "secret",
+        "your_password",
+        "your-password",
+        "<redacted>",
+        "redacted",
+        "todo",
+        "none",
+        "null",
+        "placeholder",
+    ];
+    let v = v
+        .trim()
+        .trim_end_matches(',')
+        .trim_matches(|c| c == '"' || c == '\'');
+    let low = v.to_ascii_lowercase();
+    let placeholder = template_value(v)
+        || (v.len() >= 3 && low.chars().all(|c| c == 'x'))
+        || v.chars().all(|c| c == '*')
+        || STAND_INS.contains(&low.as_str());
+    let boolean = matches!(
+        low.as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "~"
+    );
+    let shaped = match kind {
+        CredentialName::Password => true,
+        CredentialName::Token => v.chars().count() >= 12 && v.parse::<f64>().is_err(),
+    };
+    !v.is_empty() && !boolean && !placeholder && shaped
+}
+
+/// Whether the file `abs` has a line `NAME=value` or `NAME: value` (after an optional `export`)
+/// whose name names a credential ([`credential_name`]) and whose value looks like one
+/// ([`credential_value`]). A file too big or not text counts as not.
+fn sets_credential(abs: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(abs) else {
+        return false;
+    };
+    let mut text = String::new();
+    if f.take(CONFIG_READ).read_to_string(&mut text).is_err() {
+        return false;
+    }
+    text.lines().any(|line| {
+        let l = line.trim();
+        let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
+        let Some(at) = l.find(['=', ':']) else {
+            return false;
+        };
+        let (name, value) = (l[..at].trim(), l[at + 1..].trim());
+        let ident = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+        ident && credential_name(name).is_some_and(|k| credential_value(value, k))
+    })
 }
 
 /// The files of a store that only works whole, in a carried folder `fabs` (home-relative
@@ -1070,7 +1334,7 @@ fn overlaps(a: &Path, profiles: &[PathBuf]) -> bool {
 }
 
 /// The plain files under `dir` (relative to it), skipping [`SKIP_IN_FOLDERS`] and other
-/// checkouts; the links seen are counted.
+/// checkouts (and pooltime's [`super::stale::MARKER`]s); the links seen are counted.
 fn walk(dir: &Path) -> (Vec<(PathBuf, std::fs::Metadata)>, usize) {
     let mut out = Vec::new();
     let mut links = 0;
@@ -1093,7 +1357,10 @@ fn walk(dir: &Path) -> (Vec<(PathBuf, std::fs::Metadata)>, usize) {
                 if !skip {
                     stack.push(r);
                 }
-            } else if m.is_file() && e.file_name() != ".DS_Store" {
+            } else if m.is_file()
+                && e.file_name() != ".DS_Store"
+                && e.file_name() != super::stale::MARKER
+            {
                 out.push((r, m));
             }
         }
@@ -1375,16 +1642,35 @@ pub fn detect_with(transcript: &Path, p: &Places<'_>, caps: Caps) -> Result<Foun
             path: folder.clone(),
             ..Folder::default()
         };
+        // The cheap checks first (name, first 4 KiB). When what they would carry is over the cap
+        // on its own, the folder is left out below whatever it holds (those bytes are its
+        // `bytes`, which the cap compares), so its files aren't read through; its secrets are
+        // still found. Otherwise what they would carry is read through for credentials.
         let mut items = Vec::new();
         for (rel, m) in files {
             let hrel = folder.join(&rel);
             if env_files.contains_key(&hrel) {
                 continue;
             }
-            let k = kind(&fabs.join(&rel), &hrel, &m);
+            let k = kind(&fabs.join(&rel), &hrel, &m, false);
             items.push((rel, m, k));
         }
-        stores_together(&fabs, folder, &mut items);
+        let data: u64 = items
+            .iter()
+            .filter(|(_, _, k)| *k == Kind::Data)
+            .map(|(_, m, _)| m.len())
+            .sum();
+        let scan = data <= caps.home;
+        if scan {
+            for (rel, _, k) in items.iter_mut() {
+                if *k == Kind::Data && holds_credentials(&fabs.join(&*rel)) {
+                    *k = Kind::Private;
+                }
+            }
+        }
+        if scan {
+            stores_together(&fabs, folder, &mut items);
+        }
         for (rel, m, k) in items {
             let hrel = folder.join(&rel);
             // A script it sources (not only `NAME=` lines): the keys it names count.
@@ -1616,6 +1902,61 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_line_counts_only_with_a_credential_name_and_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("app.yml");
+        for (body, want) in [
+            ("max_tokens: 1024\n", false),
+            ("tokenizer: cl100k_base_tokenizer\n", false),
+            ("api_token: ghx_placeholder_fake_value\n", true),
+            ("api_token: placeholder\n", false),
+            ("api_token: ghx0FAKE0VALUE0abcdef\n", true),
+            ("storePassword=VALUE-S-FAKE-123456\n", true),
+            ("storePassword=${STORE_PASSWORD}\n", false),
+            ("db_password: \"\"\n", false),
+            ("secret_enabled: true\n", false),
+            ("aws_access_key_id = VALUE0FAKE0123456\n", true),
+            ("keyboard_layout = us-international-x\n", false),
+            ("password: short\n", true),
+            ("password: s3cret99\n", true),
+            ("storePassword=android1\n", true),
+            ("password: ${DB_PASSWORD}\n", false),
+            ("password: %(db_password)s\n", false),
+            ("password: your_password\n", false),
+            ("password: xxxxxx\n", false),
+            ("password: 123456\n", true),
+            ("pin: 1234\n", true),
+            ("api_key: short-key\n", false),
+            ("password: $uper$ecret1\n", true),
+            (
+                "password: $2b$12$abcdefghijklmnopqrstuv0123456789ABCDEFGHIJKLMNOPQRSTU\n",
+                true,
+            ),
+            ("password: example123\n", true),
+            ("password: Example#2024\n", true),
+            ("password: $DB_PASSWORD\n", false),
+            ("password: ${DB_PASSWORD:-dev}\n", true),
+            ("password: ${DB_PASSWORD:-hunter2}\n", true),
+            ("password: ${DB_PASSWORD:-}\n", false),
+            ("password: ${DB_PASSWORD:?set it}\n", false),
+            ("password: \"{{ db_password }}\"\n", false),
+            ("password: <your password here>\n", false),
+            ("password: changeme\n", false),
+            ("password: CHANGEME\n", false),
+            ("password: xxxx\n", false),
+            ("password: ********\n", false),
+            ("password: redacted\n", false),
+            ("password: null\n", false),
+            ("api_token: 123456789012345\n", false),
+        ] {
+            std::fs::write(&f, body).unwrap();
+            assert_eq!(sets_credential(&f), want, "{body}");
+        }
+        assert_eq!(name_parts("storePassword"), ["store", "password"]);
+        assert_eq!(name_parts("API_KEY"), ["api", "key"]);
+    }
     use serde_json::json;
 
     fn put(p: &Path, body: &[u8], mode: u32) {
@@ -1931,7 +2272,7 @@ mod tests {
             let abs = tmp.path().join(rel);
             put(&abs, body, mode);
             let m = std::fs::metadata(&abs).unwrap();
-            kind(&abs, Path::new(rel), &m)
+            kind(&abs, Path::new(rel), &m, true)
         };
         const OPENSSH: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n";
         // Private and holding key material, or named like a key and looking like one: secrets.
@@ -2161,7 +2502,7 @@ mod tests {
         if std::fs::File::open(&unreadable).is_err() {
             let m = std::fs::metadata(&unreadable).unwrap();
             assert_eq!(
-                kind(&unreadable, Path::new("a/locked.json"), &m),
+                kind(&unreadable, Path::new("a/locked.json"), &m, true),
                 Kind::Private
             );
         }
@@ -2204,7 +2545,7 @@ mod tests {
             put(&abs, body, 0o600);
             let m = std::fs::metadata(&abs).unwrap();
             let hrel = Path::new(".app").join(rel);
-            let k = kind(&abs, &hrel, &m);
+            let k = kind(&abs, &hrel, &m, true);
             items.push((PathBuf::from(rel), m, k));
         }
         stores_together(&fabs, Path::new(".app"), &mut items);
@@ -2261,6 +2602,61 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_over_the_cap_only_by_what_stays_behind_is_still_scanned() {
+        // Over the cap counting a big key file that stays behind, but what would be carried fits:
+        // the folder is carried, so its files are read through and a credential stays behind.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let top = home.join("app");
+        std::fs::create_dir_all(&top).unwrap();
+        put(&home.join(".big/dump.key"), &[1u8; 6 << 10], 0o600);
+        put(&home.join(".big/filler"), &[b'a'; 5 << 10], 0o644);
+        let mut settings = vec![b' '; 5000];
+        settings.extend_from_slice(b"{\"note\":\"eyJhbGciOiJIUzI1NiJ9.e30.x\"}");
+        put(&home.join(".big/settings.json"), &settings, 0o600);
+        let t = tmp.path().join("t.jsonl");
+        std::fs::write(
+            &t,
+            row(&top, "Bash", json!({"command": "cat ~/.big/filler"})),
+        )
+        .unwrap();
+        let found = detect_with(
+            &t,
+            &Places {
+                home: &home,
+                top: &top,
+                cwd: &top,
+                cfg: &home.join(".claude"),
+                profiles: &[],
+            },
+            Caps {
+                home: 12 << 10,
+                profile: PROFILE_MAX,
+            },
+        )
+        .unwrap();
+        assert!(found
+            .deps
+            .folders
+            .iter()
+            .any(|f| f.path == Path::new(".big")));
+        assert!(found
+            .deps
+            .home_files
+            .iter()
+            .any(|h| h == Path::new(".big/filler")));
+        assert!(!found
+            .deps
+            .home_files
+            .iter()
+            .any(|h| h == Path::new(".big/settings.json")));
+        assert!(!found
+            .entries
+            .iter()
+            .any(|(_, n)| n.ends_with("settings.json")));
+    }
+
+    #[test]
     fn folders_over_the_caps_are_left_out_and_said() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -2269,6 +2665,13 @@ mod tests {
         std::fs::create_dir_all(home.join(".big")).unwrap();
         let f = std::fs::File::create(home.join(".big/blob")).unwrap();
         f.set_len(HOME_MAX + 1).unwrap();
+        // A key in the folder over the cap: still found (it comes from Deploy), though the
+        // folder's files aren't read through.
+        put(
+            &home.join(".big/id_ed25519"),
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE\n-----END OPENSSH PRIVATE KEY-----\n",
+            0o600,
+        );
         // Bytes that don't compress, and a small folder.
         let mut x: u32 = 1;
         let noise: Vec<u8> = (0..256 << 10)
@@ -2318,6 +2721,11 @@ mod tests {
             .find(|s| s.path == "~/.big/")
             .unwrap();
         assert!(big.why.contains("over the 1024.0 MiB"), "{}", big.why);
+        assert!(found
+            .deps
+            .secret_files
+            .iter()
+            .any(|h| h == Path::new(".big/id_ed25519")));
         assert!(!found
             .entries
             .iter()
