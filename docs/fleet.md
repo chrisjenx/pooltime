@@ -1387,7 +1387,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    (`409`, with the reason) when the target is the session's own machine, is offline, doesn't serve
    the session's Claude profile, or has an agent without the `move` capability; when either
    machine's agent is too old to move with (it lacks `move_check`, `move_tree` or
-   `move_git_ssh`): "<machine> needs a newer pooltime (update the fleet)"; when either machine's
+   `move_git_ssh`): "<machine> needs a newer pooltime (update the fleet)", which is also the
+   answer when no machine can take it (no target, `@remote` or `@local`) but such older ones
+   could; when either machine's
    Claude Code is outside rewind's tested range (2.1.346 up to, not including, 2.2.0), or the
    target's is older than the source's; when the session's folder is in no repo; and when the
    target has no copy of the repo and can't clone it (the repo needs a GitHub remote). A move back
@@ -1573,11 +1575,12 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    worktree, which nothing carries). A main checkout or another worktree is left exactly as it
    was, uncommitted changes included, so the same changes may sit in two places. A worktree
    that still holds files the move did not carry and the target can't get back (secrets other
-   than env files, whose keys come back from Deploy, and what a `-` line of `.pooltime/move`
-   leaves) is kept too, with its job: "the session's worktree holds files the move did not carry
-   (N: secrets, or what .pooltime/move leaves)"; keep what you need of them, then remove it by
-   hand. Build output and git-ignored links go with the worktree. The source
-   remembers it as the session's home (for 30 days), so a move back can return there.
+   than env files, whose keys come back from Deploy, notes in build output, and what a `-` line
+   of `.pooltime/move` leaves) is kept too, with its job: "the session's worktree holds files
+   the move did not carry (N: secrets, notes in build output, or what .pooltime/move leaves)";
+   keep what you need of them, then remove it by hand. So is the worktree of a move an older
+   pooltime made (what that move left there is not known). The rest of the build output and
+   git-ignored links go with the worktree. The source remembers it as the session's home (for 30 days), so a move back can return there.
 
    A cleanup that fails (a busy background service, a file in use) or finds something to keep is
    tried three times, about a minute in all (after 20 seconds, then 40), each try checking again
@@ -1704,7 +1707,10 @@ out of the git-ignored files:
   beside `build.gradle`, `build.gradle.kts`, `CMakeLists.txt` or `package.json`. (The list is in
   `src/fleet/agent/moves/tree.rs`.) A folder with tracked files in it, or one git ignores only
   file by file, is not build output: its ignored files go. Build output is not carried: the
-  target rebuilds it, and it goes with the worktree when the source cleans up;
+  target rebuilds it. Notes and secrets in it (`*.md`, `*.txt`, `.env*`, keys) are listed and
+  keep the source's worktree when it cleans up, so they are never lost with it; dependency
+  folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like) are not looked into for
+  them, and the rest of the build output goes with the worktree;
 - what a `-` line of `.pooltime/move` (below) leaves, git-ignored or not (it keeps the source's
   worktree when it cleans up; an untracked file it leaves stays out of the WIP commit too);
 - `.DS_Store`;

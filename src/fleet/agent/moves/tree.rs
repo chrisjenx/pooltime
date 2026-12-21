@@ -7,8 +7,10 @@
 //!   `.claude/worktrees/` are left alone),
 //! - build output: only folders git ignores whole, by name ([`BUILD_DIRS`], [`BUILD_PREFIXES`],
 //!   [`BUILD_SUFFIXES`]), the generic names ([`MARKED`]) only beside their ecosystem's marker
-//!   file. Never looked into: what is in one goes with the worktree when the source cleans up,
-//!   as the session's own clean would have removed it,
+//!   file. Not carried: the target rebuilds it. Notes-like files and secrets in one (`*.md`,
+//!   `*.txt`, `.env*`, [`crate::fleet::agent::files::sensitive`]) are listed and stay on the
+//!   source, with its worktree ([`Gathered::stays`]), never lost with it; dependency stores
+//!   ([`DEP_STORES`]) are not looked into, and the rest goes with the worktree,
 //! - the project's own exclude list, the `-pattern` lines of `.pooltime/move` at the checkout's
 //!   top ([`Leaves`]): what they name stays on the source, and so does the source's worktree
 //!   while it is there ([`Gathered::stays`]). `+pattern` lines of older versions are ignored
@@ -257,6 +259,40 @@ fn glob(pat: &str, name: &str) -> bool {
 
 /// Why a file a `-` line of `.pooltime/move` names is left.
 const LEFT_BY_RULE: &str = "left by .pooltime/move";
+/// Why a notes-like file or a secret in build output is left.
+const LEFT_IN_BUILD: &str = "in a build folder: kept on this machine, not moved";
+/// Build folders that hold other people's code or caches, never looked into for notes.
+pub const DEP_STORES: &[&str] = &[
+    "node_modules",
+    "Pods",
+    "Carthage",
+    "vendor",
+    "deps",
+    ".venv",
+    "venv",
+    ".tox",
+    ".nox",
+    ".eggs",
+    ".terraform",
+    ".dart_tool",
+    ".gradle",
+    ".stack-work",
+    ".build",
+    ".swiftpm",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".parcel-cache",
+    ".turbo",
+    ".angular",
+    ".expo",
+    ".vite",
+    ".ipynb_checkpoints",
+    "zig-cache",
+    ".zig-cache",
+];
 /// The most files left behind the manifest names (past it, the last entry counts the rest).
 const LEFT_MAX: usize = 50;
 /// The biggest env file whose keys are read.
@@ -291,6 +327,19 @@ pub fn build_folder(top: &Path, rel: &Path) -> bool {
             markers.iter().any(|m| beside.join(m).is_file())
         }
     }
+}
+
+/// Whether a file in build output stays on the source rather than going with the worktree:
+/// notes (`*.md`, `*.txt`), env files (`.env*`) and secrets by name.
+fn notes_like(rel: &Path) -> bool {
+    let n = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    n.ends_with(".md")
+        || n.ends_with(".txt")
+        || n.starts_with(".env")
+        || crate::fleet::agent::files::sensitive(rel)
 }
 
 /// Whether the target checks only that `rel` is there, not its size: a log, which a process
@@ -405,6 +454,41 @@ impl Walk<'_> {
     fn nested(&mut self, rel: PathBuf) {
         if !in_worktrees(&rel) {
             self.g.nested.push(rel);
+        }
+    }
+
+    /// The build folder `dir`: not carried, but unless it is a dependency store, its notes and
+    /// secrets stay on the source ([`notes_like`]). Another checkout in it is passed over (the
+    /// cleanup looks at those).
+    fn build_output(&mut self, dir: &Path) {
+        if dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|n| DEP_STORES.contains(&n))
+        {
+            return;
+        }
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            let abs = self.top.join(&at);
+            let Ok(m) = std::fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if m.is_dir() {
+                if at != dir && std::fs::symlink_metadata(abs.join(".git")).is_ok() {
+                    continue;
+                }
+                let Ok(rd) = std::fs::read_dir(&abs) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    stack.push(at.join(e.file_name()));
+                }
+                continue;
+            }
+            if m.is_file() && notes_like(&at) && self.seen.insert(at.clone()) {
+                self.leave(&at, m.len(), LEFT_IN_BUILD, true);
+            }
         }
     }
 
@@ -526,6 +610,7 @@ impl Walk<'_> {
                 continue;
             }
             if build_folder(self.top, &dir) {
+                self.build_output(&dir);
                 continue;
             }
             let Ok(rd) = std::fs::read_dir(&abs) else {
@@ -1078,9 +1163,16 @@ mod tests {
         );
         assert_eq!(g.refusal(), None);
         assert_eq!(g.bytes, g.files.iter().map(|f| f.size).sum::<u64>());
-        // Build output is never looked into: nothing in it is listed or held on the source.
-        assert!(g.stays.is_empty(), "{:?}", g.stays);
-        assert!(left(&g).is_empty(), "{:?}", left(&g));
+        // A note in build output is listed and stays on the source, keeping its worktree; a
+        // dependency store's readme is not looked for.
+        assert_eq!(g.stays, [PathBuf::from("target/notes.md")]);
+        assert_eq!(
+            left(&g),
+            [(
+                "target/notes.md".to_owned(),
+                "in a build folder: kept on this machine, not moved".to_owned()
+            )]
+        );
         assert!(g.unsent.is_empty());
         assert!(any_size(Path::new("logs/run.log")));
         assert!(!any_size(Path::new("notes/plan.md")));

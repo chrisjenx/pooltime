@@ -1559,8 +1559,8 @@ async fn files_the_target_cannot_get_back_keep_the_worktree_saying_so_once() {
         detail,
         format!(
             "the session's old copy here is kept: the session's worktree holds files the move \
-             did not carry (1: secrets, or what .pooltime/move leaves); keep what you need of \
-             them, then remove it by hand (claude rm {} on laptop)",
+             did not carry (1: secrets, notes in build output, or what .pooltime/move \
+             leaves); keep what you need of them, then remove it by hand (claude rm {} on laptop)",
             w.job
         )
     );
@@ -1568,6 +1568,63 @@ async fn files_the_target_cannot_get_back_keep_the_worktree_saying_so_once() {
     assert!(w.folder.join("notes/private/secret.md").is_file());
     // Nothing is copied aside any more.
     assert!(!w.src.ctx.file(&id, "left").exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_note_in_build_output_keeps_the_worktree_never_lost_with_it() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    write(
+        &w.folder.join("target/notes.md"),
+        "a note in build output\n",
+    );
+    w.uploaded().await;
+    let id = w.move_id();
+    assert!(w
+        .src
+        .rec(&id)
+        .skipped
+        .iter()
+        .any(|s| s.path == "target/notes.md"));
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done);
+    assert!(rec.kept);
+    assert!(rec
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("the session's worktree holds files the move did not carry")));
+    assert!(w.folder.join("target/notes.md").is_file());
+    assert!(!w.src.calls().iter().any(|c| *c == format!("rm {}", w.job)));
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_move_an_older_version_packed_keeps_its_worktree_at_cleanup() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.uploaded().await;
+    let id = w.move_id();
+    // The list as the version with `.left/` wrote it, which this one can't trust.
+    std::fs::write(
+        w.src.ctx.file(&id, "carried"),
+        r#"{"at":{"secs_since_epoch":1,"nanos_since_epoch":0},"files":["notes/plan.md"],"keep":["target/notes.md"]}"#,
+    )
+    .unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert!(rec.kept);
+    assert_eq!(
+        rec.detail.unwrap(),
+        format!(
+            "the session's old copy here is kept: an older pooltime made the move, so what it \
+             left in the session's worktree is not known; keep what you need of it, then \
+             remove it by hand (claude rm {} on laptop)",
+            w.job
+        )
+    );
+    assert!(w.folder.join("notes/plan.md").is_file());
+    assert!(!w.src.calls().iter().any(|c| *c == format!("rm {}", w.job)));
     lock::clear_moving(&w.sid);
 }
 
@@ -3715,11 +3772,8 @@ async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old
     // in the ignored notes) stays.
     write(&w.folder.join("build/keep.txt"), "not ignored\n");
     write(&w.folder.join("notes/node_modules/x.js"), "built\n");
-    // A note in build output is build output: it goes with the old worktree.
-    write(
-        &w.folder.join("target/notes.md"),
-        "a note in build output\n",
-    );
+    // Build output that is no note: it goes with the old worktree.
+    write(&w.folder.join("target/debug/app"), "built\n");
     let rec = w.prepared().await;
     let id = w.move_id();
     let wt = rec.workdir.clone().unwrap();

@@ -213,9 +213,12 @@ async fn a_peer_too_old_to_move_with_is_refused_naming_it_and_a_check_says_so() 
         assert_eq!(rec["findings"][0]["blocking"], true, "{rec}");
         assert!(queued(&f, &laptop).await.is_empty());
         assert!(queued(&f, &mini).await.is_empty());
-        // Placement never picks it.
-        let (code, out) = ask_move(&f, &view, "@remote").await;
-        assert_eq!(code, 409, "{out}");
+        // Placement never picks it, and says why when nothing else could take the move.
+        for to in ["@remote", ""] {
+            let (code, out) = ask_move(&f, &view, to).await;
+            assert_eq!(code, 409, "{to}: {out}");
+            assert_eq!(out["error"], why.as_str(), "{to}");
+        }
     }
 }
 

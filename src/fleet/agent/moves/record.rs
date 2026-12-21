@@ -453,6 +453,19 @@ mod tests {
     }
 
     #[test]
+    fn a_record_an_older_version_wrote_still_reads() {
+        // Fields of the version with `.left/` copies: ignored, and no git plan.
+        let mut v =
+            serde_json::to_value(AgentMove::new("m1", "s1", MoveSide::Source, "mini-1")).unwrap();
+        v["tree"] = true.into();
+        v["left_files"] = 3.into();
+        v.as_object_mut().unwrap().remove("git");
+        let m: AgentMove = serde_json::from_value(v).unwrap();
+        assert_eq!(m.id, "m1");
+        assert!(m.git.is_none());
+    }
+
+    #[test]
     fn terminal_and_unknown_steps_are_finished() {
         let mut m = AgentMove::new("m1", "s1", MoveSide::Source, "mini-1");
         for (step, done) in [

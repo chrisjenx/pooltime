@@ -909,6 +909,10 @@ const CARRIED: &str = "carried";
 /// What the gather of the whole work tree left here ([`tree::Gathered`]).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Carried {
+    /// Written by a whole-tree move of this version. A list an older version wrote (or none)
+    /// lacks it: what that move left here is not known, so the cleanup keeps the worktree.
+    #[serde(default)]
+    whole: bool,
     /// The files and folders the target can't get back ([`tree::Gathered::stays`]): while any
     /// is still there, the cleanup keeps the worktree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1149,6 +1153,7 @@ fn make_pack(
         env_files: g.env_files,
     };
     let list = Carried {
+        whole: true,
         stays: g.stays,
         unsent: g.unsent,
     };
@@ -1760,6 +1765,10 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
                  it by hand (claude rm {j} on {})",
                 ctx.machine
             ),
+            Some((j, _)) if why.starts_with(OLDER) => format!(
+                "keep what you need of it, then remove it by hand (claude rm {j} on {})",
+                ctx.machine
+            ),
             Some((j, _)) if why.starts_with(STAYS) => format!(
                 "keep what you need of them, then remove it by hand (claude rm {j} on {})",
                 ctx.machine
@@ -1796,6 +1805,10 @@ const CHANGED: &str = "the session's worktree changed after the move";
 /// Why a cleanup keeps the session's worktree: files the move left here, which the target
 /// can't get back ([`tree::Gathered::stays`]).
 const STAYS: &str = "the session's worktree holds files the move did not carry";
+/// Why a cleanup keeps the session's worktree: an older pooltime made the move, and what it
+/// left here is not listed ([`Carried::whole`]).
+const OLDER: &str =
+    "an older pooltime made the move, so what it left in the session's worktree is not known";
 
 /// How a cleanup ended.
 enum Cleaned {
@@ -1889,6 +1902,11 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         top.clone().filter(|t| t.is_dir()),
         rec.code.clone(),
     ) {
+        // A move an older version made: what it left here (it kept those aside itself) is not
+        // known, and would go with the worktree.
+        if !carried.whole {
+            return Ok(Cleaned::Kept(OLDER.into()));
+        }
         // Another clone or worktree inside it would go too, unpushed work and all, as would
         // what the move left here and the target can't get back: the worktree is kept then.
         // `git worktree remove --force` takes build folders too (the gather passed over
@@ -1910,7 +1928,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         }
         if left > 0 {
             return Ok(Cleaned::Kept(format!(
-                "{STAYS} ({left}: secrets, or what .pooltime/move leaves)"
+                "{STAYS} ({left}: secrets, notes in build output, or what .pooltime/move leaves)"
             )));
         }
         // The whole work tree moved and was verified there: the worktree goes with git, once

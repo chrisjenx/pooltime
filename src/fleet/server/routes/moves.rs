@@ -158,19 +158,31 @@ pub(crate) fn start_move(
                 let with_deps = [&movers[..], &[capability::MOVE_DEPS]].concat();
                 match reg.place_move(&repo, &with_deps, now, &allowed) {
                     Ok(p) => p.machine,
-                    Err(_) => reg.place_move(&repo, &movers, now, &allowed)?.machine,
+                    Err(_) => match reg.place_move(&repo, &movers, now, &allowed) {
+                        Ok(p) => p.machine,
+                        Err(e) => return Err(too_old_among(&reg, None, now, &allowed, e.into())),
+                    },
                 }
             }
             requested => {
                 let profile = session.profile.clone();
                 let movers = [&[capability::MOVE][..], &V2].concat();
-                reg.place_among(&repo, requested, &movers, now, &|r| {
+                let allowed = |r: &crate::fleet::proto::MachineReport| {
                     r.machine != from
                         && profile
                             .as_deref()
                             .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
-                })?
-                .machine
+                };
+                match reg.place_among(&repo, requested, &movers, now, &allowed) {
+                    Ok(p) => p.machine,
+                    Err(e) => {
+                        let at = match requested {
+                            Target::Location(l) => Some(l),
+                            _ => None,
+                        };
+                        return Err(too_old_among(&reg, at, now, &allowed, e.into()));
+                    }
+                }
             }
         };
         if to == from {
@@ -297,6 +309,36 @@ const V2: [&str; 3] = [
     capability::MOVE_TREE,
     capability::MOVE_GIT_SSH,
 ];
+
+/// No machine could take a move (`err`): when online machines (at `at`, any location when
+/// `None`) that `allowed` lets take it can move sessions but are too old for today's moves,
+/// that says why, naming them; else `err`.
+fn too_old_among(
+    reg: &crate::fleet::server::registry::Registry,
+    at: Option<crate::fleet::proto::MachineLocation>,
+    now: std::time::Instant,
+    allowed: &dyn Fn(&crate::fleet::proto::MachineReport) -> bool,
+    err: ApiError,
+) -> ApiError {
+    let has =
+        |r: &crate::fleet::proto::MachineReport, c: &str| r.capabilities.iter().any(|x| x == c);
+    let older: Vec<&str> = reg
+        .online_reports(now)
+        .into_iter()
+        .filter(|r| allowed(r))
+        .filter(|r| at.is_none_or(|l| crate::fleet::proto::effective_location(r) == l))
+        .filter(|r| has(r, capability::MOVE) && !V2.iter().all(|c| has(r, c)))
+        .map(|r| r.machine.as_str())
+        .collect();
+    match older.as_slice() {
+        [] => err,
+        [one] => conflict(newer_needed(one)),
+        [rest @ .., last] => conflict(format!(
+            "{} and {last} need a newer pooltime (update the fleet)",
+            rest.join(", ")
+        )),
+    }
+}
 
 /// What a move says of a machine whose agent is too old for it.
 fn newer_needed(machine: &str) -> String {
