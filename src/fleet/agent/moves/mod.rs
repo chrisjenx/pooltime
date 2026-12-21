@@ -23,6 +23,7 @@ pub mod record;
 pub mod restore;
 pub mod ship;
 pub mod source;
+pub mod stale;
 pub mod target;
 pub mod transfer;
 pub mod verify;
@@ -361,6 +362,9 @@ pub struct MoveCtx {
     pub ship: Option<Arc<ship::Ship>>,
     /// The move checks running here ([`check::Running`]).
     pub checks: check::Running,
+    /// The `lsof` asked whether a process uses a home folder before a move renames it or the
+    /// sweep removes it ([`stale::open_inside`]).
+    pub lsof: PathBuf,
 }
 
 impl MoveCtx {
@@ -394,6 +398,7 @@ impl MoveCtx {
             deploy_compare: deploy_reader_with(&home, Duration::ZERO),
             ship: None,
             checks: check::Running::default(),
+            lsof: stale::find_lsof(),
             home,
         }
     }

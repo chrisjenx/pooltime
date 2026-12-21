@@ -493,6 +493,8 @@ pub async fn run(
     let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
+    // Home folders moves renamed here go once their time is up.
+    tokio::spawn(super::moves::stale::sweep_loop(move_ctx.clone()));
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}

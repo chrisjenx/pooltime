@@ -1477,7 +1477,38 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   On the target they are merged in at the same paths, only inside the folders the move carries: a
   file missing there is written, one older there replaced (the old copy, its mode and time too,
   is kept in `<agent folder>/moves/<move id>.replaced/` until the record goes, a week), one newer
-  there kept. The source's folders are not touched.
+  there kept.
+  Nothing on the source is deleted at move time. Its copy of a carried folder is left alone
+  until the target has it: the source acts only when the server tells it the session runs on
+  the target, which a target reaches only after it has put the folders back (a failed restore
+  fails the move first). Then, so that a session started later on the source doesn't work
+  from the old copy (a crawl's politeness ledger, say):
+  - a folder nothing on the source uses and that holds only the files the move carried, none
+    changed since, is renamed `<name>.moved-<YYYYMMDD>` (`-2`, `-3`… when that name is taken),
+    as in `~/.example-state.moved-20261220/`;
+  - a folder something uses, or that holds anything the move left there (its secrets, private
+    files, links, `node_modules` or a nested checkout, a file written since), stays where it is.
+
+  "Uses" means: a session in any Claude Code profile the agent serves works in it or its
+  transcript shows it used it (read as above), or a process has its folder or a file open
+  inside it (`lsof +D`). The moved session counts too once it runs on the source again, and a
+  session that came back with a newer move leaves the folders alone. When pooltime can't tell
+  (a profile's sessions can't be listed, a transcript can't be read, `lsof` is missing, fails or
+  takes over 30 s), the folder counts as used. An old stopped session whose transcript is gone
+  doesn't count: it can't be resumed with its history. Not seen: a process idle now that only
+  opens the folder later, and a cron job or other scheduled script that uses it.
+
+  Either way a `.pooltime-moved` file in it says, in JSON, which machine the session went to,
+  when (RFC 3339, UTC) and the move's id (a later move never carries that file). Links are
+  never followed, and a folder that is a link, sits under one, is not yours, or is a folder a
+  move never carries is left as it is. The source's last step says what it did ("~/.example-state/
+  was renamed ~/.example-state.moved-20261220/ here, its session's copy is on mini-1 (removed
+  after 14 days)", or "… stays here, marked as moved to mini-1 (a session or a process here uses it)").
+  The agent removes a renamed folder 14 days after the time in its marker (it looks when it
+  starts and then once an hour), and only one whose `.pooltime-moved` pooltime wrote for that
+  folder's rename: a folder so named without one is never removed. Nor is one that something
+  uses (as above), or in which anything was written or changed after the rename: the log says
+  why it was kept. To keep the old copy, rename it back or delete the marker.
 - **Project memory and rules.** The session's `projects/<slug>/memory/` (every different copy
   under the slugs of the repo's main checkout, its checkout and its folder) and the profile's
   `rules/` go too, the memory into the folder Claude Code uses for the repo's path on the target.
@@ -3432,8 +3463,9 @@ once; edit or delete it as you like.
 **Fleet rule:** sharing also adds `rules/pooltime-fleet.md`, so every session, in any project,
 knows it is on a fleet machine: machines and checkouts are temporary and unattended, keys come
 from [`pooltime secrets`](secrets.md) rather than the machine's disk, sign-ins arrive from the
-laptop, `pooltime ssh` reaches the other machines, and what must outlast the session goes to git,
-project memory or Bitwarden. A new pooltime brings its newer text while the file still holds text
+laptop, `pooltime ssh` reaches the other machines, what must outlast the session goes to git,
+project memory or Bitwarden, and a move brings files from outside the worktree only as its note
+lists them (everything else stays on the old machine). A new pooltime brings its newer text while the file still holds text
 pooltime wrote; once you edit or delete it, it is left alone, also by a machine that joins or is
 rebuilt later. Through the fleet server only the seed writes it (the others get it through sync),
 once its profile has a `rules` folder (`pooltime agent share --server --seed`, and answering

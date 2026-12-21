@@ -409,6 +409,14 @@ fn machine_in(
         Arc::new(Notify::new()),
     );
     ctx.timing = timing(wind_down);
+    // No process has a home folder open (a real `lsof` may be missing on a test machine).
+    std::fs::write(fake.join("lsof"), "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(fake.join("lsof"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    ctx.lsof = fake.join("lsof");
     if let Some(d) = deploy {
         ctx.deploy_compare = d.clone();
         ctx.deploy = d;
@@ -3081,6 +3089,213 @@ async fn an_abort_undoes_restored_dependencies() {
         "the folders the move made go too"
     );
     lock::clear_moving(&w.sid);
+}
+
+/// A move that carried a home folder: the source's copy is untouched until the target runs
+/// the session; then, used by no other session here, it is renamed with a marker saying where
+/// it went, and the note says so. Used by another session, it only gets the marker. A move
+/// given up never touches it.
+#[tokio::test]
+async fn the_source_renames_or_marks_a_carried_home_folder_once_the_target_has_it() {
+    for (other_uses_it, abort) in [(false, false), (true, false), (false, true)] {
+        let mut w = World::new(false, false, Duration::from_secs(20)).await;
+        let st = w.root.join("home/.example-state");
+        write(&st.join("ledger.json"), "{\"last\":1}");
+        w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cat ~/.example-state/ledger.json"}}
+        ]}})]);
+        if other_uses_it {
+            // Another session in the same profile, stopped, that used the folder too.
+            let other = "e81e0000-1111-4222-8333-444455556666";
+            write(
+                &w.src
+                    .cfg
+                    .join("projects/-elsewhere")
+                    .join(format!("{other}.jsonl")),
+                &format!(
+                    "{}\n",
+                    json!({"type": "assistant", "cwd": "/tmp", "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": st.join("ledger.json")}}
+                    ]}})
+                ),
+            );
+            let mut rows: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(w.src.fake.join("agents-stopped.json")).unwrap(),
+            )
+            .unwrap();
+            rows.as_array_mut().unwrap().push(json!({"id": "e81e0000", "sessionId": other, "name": "other", "cwd": "/tmp", "kind": "background", "state": "done"}));
+            std::fs::write(w.src.fake.join("agents-stopped.json"), rows.to_string()).unwrap();
+        }
+        let home2 = w.root.join("home2");
+        let transcript = w.transcript();
+        w.tgt = machine_in(
+            &w.root,
+            "mini-1",
+            &w.link,
+            &transcript,
+            &w.tgt_repo,
+            BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
+            Duration::from_secs(20),
+            &home2,
+            None,
+        );
+        std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+        source::start(
+            &w.src.ctx,
+            "default",
+            StartCmd {
+                move_id: w.move_id(),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                force: true,
+                deps: true,
+                rsync: false,
+            },
+        )
+        .unwrap();
+        let id = w.move_id();
+        let up = w.src.settle(&id).await;
+        assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+        let homes = w.src.ctx.file(&id, stale::HOMES);
+        assert!(homes.is_file());
+        // Not before the target has it.
+        assert!(st.join("ledger.json").is_file() && !st.join(stale::MARKER).exists());
+        if abort {
+            source::abort(&w.src.ctx, &id, None).unwrap();
+            let gone = w.src.settle(&id).await;
+            assert_eq!(gone.step, MoveStep::Aborted, "{:?}", gone.error);
+            assert!(st.join("ledger.json").is_file() && !st.join(stale::MARKER).exists());
+            assert!(!homes.exists());
+            lock::clear_moving(&w.sid);
+            continue;
+        }
+        target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
+        target::go(&w.tgt.ctx, &id).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+        assert!(home2.join(".example-state/ledger.json").is_file());
+
+        source::finish(&w.src.ctx, &id).unwrap();
+        let done = w.src.settle(&id).await;
+        assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+        let note = done.detail.clone().unwrap_or_default();
+        let home = w.root.join("home");
+        let moved: Vec<PathBuf> = std::fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(".example-state.moved-"))
+            .collect();
+        let marked_at = if other_uses_it {
+            assert!(moved.is_empty(), "{moved:?}");
+            assert!(
+                note.contains("~/.example-state/ stays here, marked as moved to mini-1 (a session or a process here uses it)"),
+                "{note}"
+            );
+            st.clone()
+        } else {
+            assert_eq!(moved.len(), 1, "{moved:?}");
+            assert!(!st.exists());
+            assert!(
+                note.contains("~/.example-state/ was renamed ~/.example-state.moved-")
+                    && note.contains("on mini-1"),
+                "{note}"
+            );
+            moved[0].clone()
+        };
+        assert!(marked_at.join("ledger.json").is_file());
+        let marker: stale::Marker =
+            serde_json::from_slice(&std::fs::read(marked_at.join(stale::MARKER)).unwrap()).unwrap();
+        assert_eq!(
+            (marker.to.as_str(), marker.move_id.as_str()),
+            ("mini-1", id.as_str())
+        );
+        assert_eq!(marker.renamed, !other_uses_it);
+        assert!(!homes.exists());
+        assert!(!note.contains(&w.root.display().to_string()), "{note}");
+        // Finishing again does nothing more and says the same.
+        source::finish(&w.src.ctx, &id).unwrap();
+        assert_eq!(w.src.settle(&id).await.detail.unwrap_or_default(), note);
+        lock::clear_moving(&w.sid);
+    }
+}
+
+/// The session coming back to the source before its home folders are settled leaves them as
+/// they are: by a newer move that resumed it here, or by running here again.
+#[tokio::test]
+async fn a_session_back_on_the_source_keeps_its_home_folders() {
+    for by_move in [true, false] {
+        let mut w = World::new(false, false, Duration::from_secs(20)).await;
+        let st = w.root.join("home/.example-state");
+        write(&st.join("ledger.json"), "{\"last\":1}");
+        w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cat ~/.example-state/ledger.json"}}
+        ]}})]);
+        let home2 = w.root.join("home2");
+        let transcript = w.transcript();
+        w.tgt = machine_in(
+            &w.root,
+            "mini-1",
+            &w.link,
+            &transcript,
+            &w.tgt_repo,
+            BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
+            Duration::from_secs(20),
+            &home2,
+            None,
+        );
+        std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+        source::start(
+            &w.src.ctx,
+            "default",
+            StartCmd {
+                move_id: w.move_id(),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                force: true,
+                deps: true,
+                rsync: false,
+            },
+        )
+        .unwrap();
+        let id = w.move_id();
+        let up = w.src.settle(&id).await;
+        assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+        target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
+        target::go(&w.tgt.ctx, &id).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+
+        let mut rec = w.src.rec(&id);
+        let homes = w.src.ctx.file(&id, stale::HOMES);
+        assert!(homes.is_file());
+        let note = if by_move {
+            // A newer move brought it back here and resumed it.
+            let mut back = rec.clone();
+            back.id = "m00000000000000ff".into();
+            back.side = MoveSide::Target;
+            back.step = MoveStep::Running;
+            back.created_at = rec.created_at + Duration::from_secs(1);
+            w.src.ctx.moves.put(&back).unwrap();
+            let note = stale::after_move(&w.src.ctx, &mut rec).await;
+            assert_eq!(note, None);
+            assert!(!st.join(stale::MARKER).exists());
+            assert!(!homes.exists());
+            note
+        } else {
+            // It runs here again (its row is live): it counts as using its folders.
+            std::fs::remove_file(w.src.fake.join("stopped")).unwrap();
+            let note = stale::after_move(&w.src.ctx, &mut rec).await;
+            assert!(st.join(stale::MARKER).is_file());
+            note
+        };
+        assert!(st.join("ledger.json").is_file(), "{note:?}");
+        if !by_move {
+            let n = note.unwrap_or_default();
+            assert!(n.contains("stays here, marked as moved to mini-1"), "{n}");
+        }
+        lock::clear_moving(&w.sid);
+    }
 }
 
 /// An `ssh` for tests that runs the command here, as the target's SSH server would there (its
