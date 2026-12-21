@@ -83,7 +83,11 @@ struct Slot;
 
 impl Slot {
     fn take() -> Option<Slot> {
-        (!RUNNING.swap(true, Ordering::AcqRel)).then_some(Slot)
+        // Built only when it was free: a `Slot` made and dropped here would free the one held.
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Slot)
     }
 }
 
@@ -207,12 +211,14 @@ impl ClaudeCli {
     /// Say in `sessions` (all of this profile's) which run an older Claude Code than `installed`,
     /// and start at most one respawn that is due, in the background: one asked for whose
     /// session's work has ended, else (with `idle`) an outdated session idle for that long. What
-    /// `hold` gives is kept until it ends.
+    /// `hold` gives is kept until it ends. Rows that are not `fresh` (an earlier listing, this one
+    /// failed) are only marked: nothing is judged or started by them.
     pub fn respawn_pass<'a, G: Send + 'static>(
         &self,
         sessions: impl IntoIterator<Item = &'a mut SessionInfo>,
         installed: Option<&str>,
         idle: Option<Duration>,
+        fresh: bool,
         hold: impl FnOnce() -> G,
     ) {
         let dir = self.resolved_config_dir();
@@ -228,7 +234,7 @@ impl ClaudeCli {
         });
         let sessions: Vec<&mut SessionInfo> = sessions.into_iter().collect();
         // Not known now (its `--version` failed): nothing is judged or started by itself.
-        let halted = installed.and_then(|v| judge(&dir, v, &sessions, now));
+        let halted = installed.and_then(|v| judge(&dir, v, fresh.then_some(&sessions[..]), now));
         let watching = auto().trials.contains_key(&dir);
         let auto_due = idle
             .filter(|_| halted.is_none() && !watching)
@@ -240,7 +246,7 @@ impl ClaudeCli {
         let (mut by_hand, mut by_itself) = (None, None);
         for s in sessions {
             let id = s.session_id.clone();
-            if s.pid.is_none() {
+            if s.pid.is_none() && fresh {
                 // Stopped: its next start is on the installed version, nothing left to do.
                 asked().retain(|k, a| *k != id || a.failed.is_some());
                 continue;
@@ -271,7 +277,7 @@ impl ClaudeCli {
                 }
             }
         }
-        if by_hand.is_none() && by_itself.is_none() {
+        if !fresh || (by_hand.is_none() && by_itself.is_none()) {
             return;
         }
         let Some(slot) = Slot::take() else {
@@ -398,9 +404,14 @@ impl ClaudeCli {
     }
 }
 
-/// Watch the profile's trial (in `sessions`, all of its), and say why automatic respawns to
+/// Watch the profile's trial (in `sessions`, all of its; not without them), and say why automatic respawns to
 /// `installed` are stopped there, if they are.
-fn judge(dir: &Path, installed: &str, sessions: &[&mut SessionInfo], now: u64) -> Option<String> {
+fn judge(
+    dir: &Path,
+    installed: &str,
+    sessions: Option<&[&mut SessionInfo]>,
+    now: u64,
+) -> Option<String> {
     let mut a = auto();
     // Another version is installed since: start over.
     if a.halted.get(dir).is_some_and(|(v, _)| v != installed) {
@@ -409,9 +420,9 @@ fn judge(dir: &Path, installed: &str, sessions: &[&mut SessionInfo], now: u64) -
     let settled = a
         .trials
         .get(dir)
-        .filter(|t| now.saturating_sub(t.since) >= SETTLE_MS)
+        .filter(|t| sessions.is_some() && now.saturating_sub(t.since) >= SETTLE_MS)
         .cloned();
-    let row = |t: &Trial| sessions.iter().find(|s| s.session_id == t.session);
+    let row = |t: &Trial| sessions?.iter().find(|s| s.session_id == t.session);
     // Can't be told now (stopped by a move or for a model change, or its process's record can't
     // be read): judged once it can, or in the end as it is.
     let unclear = settled.as_ref().is_some_and(|t| {

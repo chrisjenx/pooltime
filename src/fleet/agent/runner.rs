@@ -860,12 +860,7 @@ async fn report_loop(
                 }
                 // Sessions on an older Claude Code than their profile's: marked, and respawned
                 // when asked for or idle.
-                // Not from an old listing, which would misjudge a session just respawned.
-                for p in profiles
-                    .all()
-                    .iter()
-                    .filter(|p| !listing.failed.contains(&p.id))
-                {
+                for p in profiles.all() {
                     let default = profiles.default().id.as_str();
                     p.cli.respawn_pass(
                         sessions
@@ -873,6 +868,8 @@ async fn report_loop(
                             .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
                         by_id.get(&p.id).cloned().flatten().as_deref(),
                         cfg.respawn.idle(),
+                        // An old listing would misjudge a session just respawned.
+                        !listing.failed.contains(&p.id),
                         || updates.command(),
                     );
                 }

@@ -127,7 +127,7 @@ esac
     async fn pass(&self, installed: &str, idle: Option<Duration>) -> Vec<ClaudeInfo> {
         let cli = self.cli();
         let mut l = cli.list().await.unwrap();
-        cli.respawn_pass(&mut l, Some(installed), idle, || ());
+        cli.respawn_pass(&mut l, Some(installed), idle, true, || ());
         l.sort_by(|a, b| a.job_id.cmp(&b.job_id));
         l.into_iter()
             .map(|s| s.claude.unwrap_or_default())
@@ -170,6 +170,47 @@ fn only_an_older_version_is_outdated() {
     assert!(!is_older("2.1.100", "2.1.100"));
     assert!(!is_older("2.1.101", "2.1.100"));
     assert!(!is_older("odd", "2.1.100"));
+}
+
+/// Trying for a slot that is taken must not free it.
+#[tokio::test]
+async fn one_slot_is_held_until_it_is_let_go() {
+    // Other tests take it too, for moments.
+    let slot = loop {
+        match Slot::take() {
+            Some(s) => break s,
+            None => tokio::time::sleep(Duration::from_millis(1)).await,
+        }
+    };
+    for _ in 0..3 {
+        assert!(Slot::take().is_none());
+    }
+    drop(slot);
+}
+
+/// However long one takes, no other starts beside it.
+#[tokio::test]
+async fn a_slow_respawn_keeps_the_others_waiting() {
+    let f = Fake::with(14, 4);
+    std::fs::write(f.path("slow"), "1.5").unwrap();
+    std::fs::write(f.path("fail"), "").unwrap();
+    f.until(NOW, IDLE, halted).await;
+    f.settle(IDLE).await;
+    assert_eq!(f.calls(), 1);
+}
+
+/// Rows of an earlier listing are marked, and nothing is done by them.
+#[tokio::test]
+async fn an_old_listing_only_marks() {
+    let f = Fake::new(15);
+    let cli = f.cli();
+    let mut l = cli.list().await.unwrap();
+    for _ in 0..5 {
+        cli.respawn_pass(&mut l, Some(NOW), IDLE, false, || ());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(l[0].claude.as_ref().unwrap().update.as_deref(), Some(NOW));
+    assert_eq!(f.calls(), 0);
 }
 
 #[tokio::test]
@@ -316,9 +357,16 @@ async fn the_next_session_waits_until_the_first_proved_good() {
     let f = Fake::with(9, 2);
     let new = |i: &[ClaudeInfo]| i.iter().filter(|c| c.version == NOW).count();
     f.until(NOW, IDLE, |i| new(i) == 1).await;
-    let t0 = std::time::Instant::now();
+    // Its trial starts when its respawn ends, a moment after it is seen on the new version.
+    let dir = f.path("cfg");
+    let ended = loop {
+        if let Some(t) = auto().trials.get(&dir) {
+            break t.since;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
     f.until(NOW, IDLE, |i| new(i) == 2).await;
-    assert!(t0.elapsed() >= Duration::from_millis(SETTLE_MS / 2));
+    assert!(crate::util::now_ms() - ended >= SETTLE_MS);
     assert_eq!(f.calls(), 2);
 }
 

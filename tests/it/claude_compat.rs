@@ -251,7 +251,13 @@ async fn respawns_an_idle_session(cli: &ClaudeCli, config: &Path, sid: &str) {
     let t0 = Instant::now();
     let after = until("the automatic respawn", async || {
         let mut rows = cli.list().await.ok()?;
-        cli.respawn_pass(&mut rows, Some("999.0.0"), Some(Duration::ZERO), || ());
+        cli.respawn_pass(
+            &mut rows,
+            Some("999.0.0"),
+            Some(Duration::ZERO),
+            true,
+            || (),
+        );
         rows.into_iter()
             .find(|s| s.session_id == sid && s.pid.is_some() && s.pid != asked.pid)
     })
