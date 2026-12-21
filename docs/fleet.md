@@ -168,7 +168,8 @@ files (see [Shared Claude files](#shared-claude-files)); the one-line setup scri
 through the server on by itself. `--code-file FILE` reads the code from a
 file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history. A machine
 already in a fleet refuses a code for another server (it would hand that server its logins)
-unless you add `--force`; rejoining the same server needs nothing. The agent reads `agent.toml`
+unless you add `--force`, and so does one whose agent.toml is there but can't be read (or is a
+link); rejoining the same server needs nothing. The agent reads `agent.toml`
 only as a plain file: a symlink or a file with other hard links is refused.
 
 `pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.

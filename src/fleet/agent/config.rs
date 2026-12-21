@@ -120,6 +120,21 @@ pub struct AgentConfig {
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
+    /// The fleet folder this agent.toml was read from ([`AgentConfig::load`]), never a field of
+    /// the file: `cert`'s folder is the file's own word.
+    #[serde(skip)]
+    pub loaded_from: LoadedFrom,
+}
+
+/// Where an [`AgentConfig`] was read from (`None`: made in code, not read). Not part of what a
+/// config is: two configs equal but for this are equal.
+#[derive(Clone, Debug, Default)]
+pub struct LoadedFrom(pub Option<PathBuf>);
+
+impl PartialEq for LoadedFrom {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 pub fn default_report_every() -> std::time::Duration {
@@ -549,6 +564,7 @@ impl AgentConfig {
             credentials: Default::default(),
             peers: PeersConfig::default(),
             secrets: SecretsConfig::default(),
+            loaded_from: LoadedFrom::default(),
             report_every: default_report_every(),
         }
     }
@@ -688,7 +704,10 @@ impl AgentConfig {
                 path.display()
             )
         })?;
-        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        let mut cfg: AgentConfig =
+            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        cfg.loaded_from = LoadedFrom(Some(fleet_dir.to_path_buf()));
+        Ok(cfg)
     }
 
     pub fn save(&self, fleet_dir: &Path) -> anyhow::Result<()> {

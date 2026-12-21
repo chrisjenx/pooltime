@@ -547,6 +547,7 @@ fn move_ctx(
             .collect(),
         resend.clone(),
     )
+    .with_login_from(cfg.loaded_from.0.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -978,9 +979,13 @@ async fn share_loop(
                 next_login = Instant::now() + SECRETS_EVERY;
                 use super::secrets_login::{self as login, Fetched, Said};
                 let takes = fresh.takes_secrets_login(std::env::consts::OS, &state_dir);
-                // Only into this user's own home, and only for the agent.toml there: an agent
-                // run with another HOME or POOLTIME_HOME never fetches or writes the login.
-                let at = crate::secrets::home::login_home(&state_dir);
+                // Only into this user's own home, and only for the agent.toml read from there
+                // (the one this agent started with, not `cert`'s folder): an agent run with
+                // another HOME or POOLTIME_HOME never fetches or writes the login.
+                let at = crate::secrets::home::agent_login_home(
+                    cfg.loaded_from.0.as_deref(),
+                    &state_dir,
+                );
                 let fetched = if takes && at.is_ok() {
                     login::fetch(link).await
                 } else {

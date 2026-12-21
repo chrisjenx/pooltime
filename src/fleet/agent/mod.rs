@@ -55,17 +55,29 @@ const CERT_FILE: &str = "agent-server.pem";
 /// lands in the default profile actually served.
 /// Refuses a join `code` for another fleet server than the one agent.toml in `fleet_dir`
 /// already names, unless `force`: rejoining elsewhere sends this machine's logins (the
-/// Bitwarden one, its sign-ins) to that server, so it is never done by the way. A code that
-/// doesn't decode is left for the join itself to refuse.
+/// Bitwarden one, its sign-ins) to that server, so it is never done by the way. An agent.toml
+/// that is there but can't be read is refused the same way. A code that doesn't decode is left
+/// for the join itself to refuse.
 pub fn check_join_server(fleet_dir: &Path, code: &str, force: bool) -> anyhow::Result<()> {
     let Ok(jc) = crate::fleet::server::auth::JoinCode::decode(code) else {
         return Ok(());
     };
-    let Ok(old) = AgentConfig::load(fleet_dir) else {
+    if force {
         return Ok(());
+    }
+    // Fails closed: an agent.toml that is there but can't be read (or is refused, a link) may
+    // name another server just the same.
+    let old = match AgentConfig::load(fleet_dir) {
+        Ok(old) => old,
+        Err(_) if AgentConfig::path(fleet_dir).symlink_metadata().is_err() => return Ok(()),
+        Err(e) => bail!(
+            "{:#}\nthis machine may already be in another fleet: to join this one anyway, run \
+             pooltime agent join --force",
+            e
+        ),
     };
     let norm = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
-    if force || norm(&old.server) == norm(&jc.url) {
+    if norm(&old.server) == norm(&jc.url) {
         return Ok(());
     }
     bail!(
@@ -235,6 +247,26 @@ mod join_tests {
         assert!(e.contains("--force") && e.contains("b.example.com"), "{e}");
         assert!(!e.contains("FAKE"), "{e}");
         check_join_server(d.path(), &code("https://b.example.com"), true).unwrap();
+        // An agent.toml that can't be read, or is refused (a link): refused unless --force.
+        let toml = AgentConfig::path(d.path());
+        std::fs::write(&toml, "not = [toml").unwrap();
+        let e = check_join_server(d.path(), &code("https://a.example.com"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--force"), "{e}");
+        check_join_server(d.path(), &code("https://a.example.com"), true).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        AgentConfig::new(
+            "https://a.example.com".into(),
+            "t".into(),
+            "m".into(),
+            "/c".into(),
+        )
+        .save(elsewhere.path())
+        .unwrap();
+        std::fs::remove_file(&toml).unwrap();
+        std::os::unix::fs::symlink(AgentConfig::path(elsewhere.path()), &toml).unwrap();
+        assert!(check_join_server(d.path(), &code("https://a.example.com"), false).is_err());
     }
 
     #[test]

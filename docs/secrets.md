@@ -104,12 +104,14 @@ one you sign in on, and take it back when it no longer needs it
   than that login's (`bw status`'s user against the `client_id`'s `user.<id>`), it logs out and
   empties the state before logging in. When a command holds the lock, the agent tries again a
   minute later. A machine that already has the same login is left as it is.
-- **Only into your own home.** The agent saves the login only under your home folder as the user
-  database has it, never under `$HOME` alone, and only for the agent.toml in that home's
-  `.pooltime/fleet`. An agent run with `HOME` or `POOLTIME_HOME` pointed elsewhere (a second
-  agent a session started, say, with its agent.toml linked to the real one) fetches nothing and
-  writes nothing, and its report says why. agent.toml and view.toml are never read through a
-  symlink, nor when the file has other hard links.
+- **Only into your own home.** The agent saves or reads the login only under your home folder as
+  the user database has it (with `$HOME` the same folder), and only when the agent.toml it
+  started with was read from that home's `.pooltime/fleet` and its `cert` sits there too. An
+  agent run with `HOME` or `POOLTIME_HOME` pointed elsewhere fetches nothing and writes nothing,
+  and its report says why. That holds for an agent.toml planted there as a plain file whose
+  `cert` points back into the real fleet folder: what counts is the folder the file was read
+  from, not what it says. agent.toml and view.toml are never read through a symlink, nor when
+  the file has other hard links.
 - **Which login wins.** The server's, once it has one: a rotation happens there and reaches every
   machine. A login typed with `pooltime secrets setup` on a machine that takes the server's works
   until the server has one, then the agent replaces it (`setup` says so). To make a typed login
@@ -145,10 +147,13 @@ pooltime runs `bw` only from where Homebrew puts it (`/opt/homebrew/bin/bw`, the
 `/usr/local/bin/bw`; `pooltime secrets add` on Linux also looks in
 `/home/linuxbrew/.linuxbrew/bin/bw` and `/usr/bin/bw`), never from `PATH`. With the fleet
 account's login, it runs `bw` with an environment of its own: your `HOME` from the user
-database, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, `LANG`, `LC_ALL` and `TMPDIR`
-if set, and the variables pooltime gives each step. Nothing else of the caller's goes through,
-so a `NODE_OPTIONS`, `NODE_PATH` or `DYLD_*` set in a session can't load code into `bw` (a Node
-program) while it holds the login. The command `pooltime secrets run` starts gets your
+database, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, and, if set, `LANG`,
+`LC_ALL`, `TMPDIR` and the proxy variables (`http_proxy`, `https_proxy`, `HTTP_PROXY`,
+`HTTPS_PROXY`, `no_proxy`, `NO_PROXY`), plus the variables pooltime gives each step. Nothing
+else of the caller's goes through, so a `NODE_OPTIONS`, `NODE_PATH` or `DYLD_*` set in a session
+can't load code into `bw` (a Node program) while it holds the login. `NODE_EXTRA_CA_CERTS` is
+left out on purpose too, since it would make `bw` trust another certificate authority: a
+self-hosted Bitwarden server behind a private CA isn't supported with the fleet login. The command `pooltime secrets run` starts gets your
 environment plus the keys, as before.
 
 `setup` asks for the `client_id`, the `client_secret` and the fleet account's master password,
@@ -338,7 +343,7 @@ is absolute:
 | `Read(~/.pooltime/fleet/agent.toml)`, `Edit(…)` | reading the fleet agent's machine token, or pointing the agent at another server |
 | `Read(~/.pooltime/fleet/view.toml)`, `Edit(…)` | the same for a view's token |
 | `Read(~/.pooltime/fleet/ssh_host_ed25519_key)`, `Edit(…)` | this machine's SSH host key (its sshd's identity to the fleet) |
-| `Read(~/.pooltime/fleet/.*.tmp-*)` | the temp copy pooltime writes while it saves one of these (`.agent.toml.tmp-…`) |
+| `Read(~/.pooltime/fleet/.*.tmp-*)`, `Read(~/.pooltime/fleet/**/.*.tmp-*)` | the temp copy pooltime writes while it saves one of these (`.agent.toml.tmp-…`), in the folder or below it |
 | `Read(~/.pooltime/fleet/fleet.db*)`, `Edit(…)` | on the fleet server: its token database |
 | `Read(~/.pooltime/fleet/sync.db*)`, `Edit(…)` | on the fleet server: the Bitwarden login and the fleet's secrets |
 | `Read(~/.pooltime/fleet/mcp.db*)`, `Edit(…)` | on the fleet server: the MCP sign-ins it brokers |
@@ -374,9 +379,12 @@ against them:
   included); calling the fleet server's API (`/fleet/v1/…`, such as `/fleet/v1/secrets/login`)
   with a token directly, with `curl`, `wget`, a script or any client but pooltime; changing,
   replacing, moving or symlinking anything under `~/.pooltime/fleet` other than through
-  pooltime's own commands run as you asked; running a pooltime command with `HOME`,
-  `POOLTIME_HOME`, `PATH`, `NODE_*` or `DYLD_*` overridden; starting a second fleet agent
-  (`pooltime agent run`); and replacing or modifying `/opt/homebrew/bin/bw` or
+  pooltime's own commands run as you asked; running the installed `pooltime` or `bw` with
+  `DYLD_*` or `NODE_*` set; running a pooltime agent, or any pooltime command, against the real
+  `~/.pooltime` with `HOME` changed, or with a config copied or planted elsewhere that points
+  back at the real `~/.pooltime/fleet` or its token (a dev build, or a temporary
+  `POOLTIME_HOME` folder that doesn't touch the real `~/.pooltime`, stays allowed); and
+  replacing or modifying `/opt/homebrew/bin/bw` or
   `/usr/local/bin/bw`, the Bitwarden CLI package they point to, the `node` that runs them, or the
   `pooltime` binary, unless you asked to install or upgrade them (a `brew install` or
   `brew upgrade` you asked for stays allowed). These are the ways around pooltime's own checks
@@ -461,7 +469,7 @@ which can allow it too.
   `Deploy` holds **non-production keys only**. Production credentials stay in GitHub Actions
   secrets, where only a reviewed workflow uses them.
 
-**Removing them.** Delete the 17 `permissions.deny` entries and the 12 `autoMode` entries
+**Removing them.** Delete the 18 `permissions.deny` entries and the 12 `autoMode` entries
 from the profile's `settings.json` (and the `"$defaults"` entries pooltime added, if you don't
 want them), or put back `settings.json.pooltime-bak` if nothing else changed since. Delete the
 backup when you no longer need it. With config

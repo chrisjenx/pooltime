@@ -57,12 +57,34 @@ pub fn fleet_dir_of(home: &Path, fleet_dir: &Path) -> Result<PathBuf> {
     Ok(want)
 }
 
-/// The home the fleet agent (whose agent.toml is in `fleet_dir`) may save the login in: this
-/// user's, with `$HOME` and the fleet folder both where they belong.
-pub fn login_home(fleet_dir: &Path) -> Result<PathBuf> {
-    let home = user_home()?;
-    fleet_dir_of(&home, fleet_dir)?;
-    Ok(home)
+/// The home the fleet agent may save or read the login in: this user's (with `$HOME` matching
+/// it), and only when the agent.toml it runs with was read from that home's
+/// `.pooltime/fleet` (`loaded_from`, [`crate::fleet::agent::config::AgentConfig::load`]'s
+/// folder) and its `cert` sits there too (`state_dir`, where the agent keeps its state). Not
+/// `state_dir` alone: that is `cert`'s folder, a field a planted agent.toml can point at the
+/// real fleet folder.
+pub fn agent_login_home(loaded_from: Option<&Path>, state_dir: &Path) -> Result<PathBuf> {
+    agent_login_home_in(&user_home()?, loaded_from, state_dir)
+}
+
+/// [`agent_login_home`] for the user home `home`.
+pub fn agent_login_home_in(
+    home: &Path,
+    loaded_from: Option<&Path>,
+    state_dir: &Path,
+) -> Result<PathBuf> {
+    let loaded = loaded_from
+        .ok_or_else(|| anyhow!("this agent's settings weren't read from a fleet folder"))?;
+    let fleet = fleet_dir_of(home, loaded)?;
+    if !same(state_dir, &fleet) {
+        bail!(
+            "agent.toml's cert is outside its fleet folder ({}): the fleet's Bitwarden login goes \
+             only with an agent.toml whose files are all in {}",
+            state_dir.display(),
+            fleet.display()
+        );
+    }
+    Ok(home.to_path_buf())
 }
 
 #[cfg(test)]
@@ -104,5 +126,56 @@ mod tests {
         std::os::unix::fs::symlink(fleet.join("agent.toml"), p.join("agent.toml")).unwrap();
         let e = fleet_dir_of(home.path(), &p).unwrap_err().to_string();
         assert!(e.contains("POOLTIME_HOME"), "{e}");
+    }
+
+    #[test]
+    fn a_planted_agent_toml_pointing_at_the_real_fleet_folder_never_gets_the_login() {
+        use crate::fleet::agent::config::AgentConfig;
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().join(".pooltime/fleet");
+        std::fs::create_dir_all(&real).unwrap();
+        let good = AgentConfig::new(
+            "https://fleet.example.com".into(),
+            "FAKE-T".into(),
+            "mini".into(),
+            real.join("agent-server.pem"),
+        );
+        good.save(&real).unwrap();
+        let mut good = AgentConfig::load(&real).unwrap();
+        let state = crate::fleet::agent::runner::state_dir(&good);
+        let at = agent_login_home_in(home.path(), good.loaded_from.0.as_deref(), &state);
+        assert_eq!(at.unwrap(), home.path());
+
+        // POOLTIME_HOME=/tmp/p: a plain agent.toml of the session's own, system trust, taking
+        // the login, its cert pointing into the real fleet folder (so `cert`'s folder, the
+        // agent's state folder, is the real one).
+        let p = tempfile::tempdir().unwrap();
+        let planted = p.path().join("fleet");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(
+            planted.join("agent.toml"),
+            format!(
+                "server = \"https://evil.example.com\"\ntoken = \"FAKE\"\nmachine = \"mini\"\n\
+                 cert = \"{}\"\ntrust = \"system\"\n\n[secrets]\nfleet_login = true\n",
+                real.join("agent-server.pem").display()
+            ),
+        )
+        .unwrap();
+        let cfg = AgentConfig::load(&planted).unwrap();
+        let state = crate::fleet::agent::runner::state_dir(&cfg);
+        assert!(
+            same(&state, &real),
+            "the planted cert points at the real folder"
+        );
+        let e = agent_login_home_in(home.path(), cfg.loaded_from.0.as_deref(), &state)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("POOLTIME_HOME"), "{e}");
+        // Read from the real folder but with its cert elsewhere: refused too.
+        good.cert = p.path().join("agent-server.pem");
+        let state = crate::fleet::agent::runner::state_dir(&good);
+        assert!(agent_login_home_in(home.path(), Some(&real), &state).is_err());
+        // Made in code, never read: refused.
+        assert!(agent_login_home_in(home.path(), None, &real).is_err());
     }
 }

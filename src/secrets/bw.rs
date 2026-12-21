@@ -33,12 +33,25 @@ const BW_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 /// (this user's, from the user database) and `PATH` to [`BW_PATH`]; pooltime adds its own
 /// (`BITWARDENCLI_APPDATA_DIR`, `BW_*`, the password) per step. Nothing else goes through: not
 /// `NODE_OPTIONS` or another `NODE_*` (bw is a Node program, and these load code into it),
-/// `DYLD_*`, a `PATH` of the caller's, or any `BW_*` that changes what it prints.
+/// `DYLD_*`, a `PATH` of the caller's, or any `BW_*` that changes what it prints. The proxy
+/// variables go through, so `bw` reaches Bitwarden where only a proxy can. `NODE_EXTRA_CA_CERTS`
+/// does not, on purpose: it would make `bw` trust another certificate authority, so a
+/// Bitwarden server behind a private CA isn't supported with the fleet login.
 fn bw_env(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     home: Option<&Path>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    const KEPT: [&str; 3] = ["LANG", "LC_ALL", "TMPDIR"];
+    const KEPT: [&str; 9] = [
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ];
     let mut env: Vec<_> = vars.filter(|(k, _)| KEPT.iter().any(|w| k == w)).collect();
     env.extend(home.map(|h| ("HOME".into(), h.as_os_str().to_owned())));
     env.push(("PATH".into(), BW_PATH.into()));
@@ -1246,12 +1259,17 @@ esac
             ("BITWARDENCLI_APPDATA_DIR", "/tmp/evil"),
             ("LANG", "en_US.UTF-8"),
             ("TMPDIR", "/tmp/t/"),
+            ("HTTPS_PROXY", "http://proxy.example.com:3128"),
+            ("no_proxy", "localhost"),
+            ("NODE_EXTRA_CA_CERTS", "/tmp/evil-ca.pem"),
         ]
         .map(|(k, v)| (k.into(), v.into()));
         let env = bw_env(vars.into_iter(), Some(Path::new("/var/empty/u")));
         let want: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
             ("LANG", "en_US.UTF-8"),
             ("TMPDIR", "/tmp/t/"),
+            ("HTTPS_PROXY", "http://proxy.example.com:3128"),
+            ("no_proxy", "localhost"),
             ("HOME", "/var/empty/u"),
             ("PATH", BW_PATH),
         ]
@@ -1277,7 +1295,13 @@ esac
             seen.push(k.to_owned());
         }
         // What the stub's own shell sets, and what bw is given.
-        const MAY: [&str; 12] = [
+        const MAY: [&str; 18] = [
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "no_proxy",
+            "NO_PROXY",
             "PATH",
             "HOME",
             "LANG",
