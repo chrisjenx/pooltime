@@ -1704,7 +1704,6 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                             head: code.head.clone(),
                             kept,
                             index_tree: Some(index_tree),
-                            ahead_ok: false,
                         },
                         carried: carried.files,
                         picked_at: carried.at,

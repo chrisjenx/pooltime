@@ -2336,7 +2336,6 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
                 head: head.clone(),
                 kept: head.clone(),
                 index_tree: None,
-                ahead_ok: false,
             },
             carried: vec!["notes/plan.md".into(), "notes/written.md".into()],
             picked_at: Some(picked),
@@ -2421,74 +2420,149 @@ async fn a_session_from_a_main_checkout_goes_into_the_targets_clean_main_checkou
     lock::clear_moving(&w.sid);
 }
 
-#[tokio::test]
-async fn a_main_checkout_ahead_of_the_session_takes_its_work_on_top() {
-    let w = World::new(false, false, Duration::from_secs(20)).await;
-    // The mini has the session's commit, then one more of its own.
+/// The session's `main` on the laptop tracks `origin/main`.
+fn track_origin(w: &World) {
+    git(
+        &w.repo,
+        &["branch", "-q", "--set-upstream-to=origin/main", "main"],
+    );
+}
+
+/// The mini's main checkout fast-forwarded to the session's commit, then (with `more`) one
+/// commit of its own on top. Returns the main checkout's HEAD.
+fn mini_main_at_the_sessions_commit(w: &World, more: bool) -> String {
     let theirs = git(&w.folder, &["rev-parse", "HEAD"]);
     git(
         &w.tgt_repo,
         &["fetch", "-q", &w.folder.display().to_string(), &theirs],
     );
     git(&w.tgt_repo, &["merge", "-q", "--ff-only", &theirs]);
-    // The mini's main moved on since (a file the session never touched).
-    write(&w.tgt_repo.join("later.txt"), "newer\n");
-    git(&w.tgt_repo, &["add", "later.txt"]);
-    git(&w.tgt_repo, &["commit", "-qm", "newer on the mini"]);
-    let ahead = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    if more {
+        write(&w.tgt_repo.join("later.txt"), "newer\n");
+        git(&w.tgt_repo, &["add", "later.txt"]);
+        git(&w.tgt_repo, &["commit", "-qm", "newer on the mini"]);
+    }
+    git(&w.tgt_repo, &["rev-parse", "HEAD"])
+}
+
+/// The session went beside the mini's main checkout (left as it was, at `main_head`, README as
+/// `readme`), in `.claude/worktrees/<folder>` on branch `branch` at its commit, tracking
+/// `origin/main`, with its work unstaged.
+fn assert_aside(
+    w: &World,
+    rec: &AgentMove,
+    why: git::MainAside,
+    folder: &str,
+    branch: &str,
+    main_head: &str,
+    readme: &str,
+) {
+    assert!(!rec.adopted);
+    assert!(rec.home.is_none());
+    assert_eq!(rec.main_aside, Some(why));
+    let wt = rec.workdir.clone().unwrap();
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees").join(folder));
+    assert_eq!(rec.ref_name.as_deref(), Some(branch));
+    assert_eq!(git(&wt, &["symbolic-ref", "--short", "HEAD"]), branch);
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        git(&w.folder, &["rev-parse", "HEAD"]),
+        "at the session's commit"
+    );
+    assert_eq!(
+        git(&wt, &["rev-parse", "--abbrev-ref", "@{u}"]),
+        "origin/main",
+        "upstream kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert_eq!(git(&wt, &["diff", "--cached", "--name-only"]), "");
+    // The main checkout is untouched.
+    assert_eq!(
+        git(&w.tgt_repo, &["symbolic-ref", "--short", "HEAD"]),
+        "main"
+    );
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), main_head);
+    assert_eq!(
+        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
+        readme
+    );
+}
+
+#[tokio::test]
+async fn a_main_checkout_at_the_sessions_commit_takes_it() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    let at = mini_main_at_the_sessions_commit(&w, false);
     let rec = w.prepared().await;
     assert!(rec.adopted, "{:?}", rec.detail);
+    assert_eq!(rec.main_aside, None);
     assert_eq!(rec.workdir.as_deref(), Some(w.tgt_repo.as_path()));
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), at);
     assert_eq!(
-        git(&w.tgt_repo, &["rev-parse", "HEAD"]),
-        ahead,
-        "the branch stays"
+        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
+        "hello, moved\n"
     );
-    let read = |rel: &str| std::fs::read_to_string(w.tgt_repo.join(rel)).ok();
-    assert_eq!(read("README.md").as_deref(), Some("hello, moved\n"));
-    assert_eq!(read("later.txt").as_deref(), Some("newer\n"));
     assert!(!w.tgt_repo.join(".claude/worktrees").exists());
-    // An abort puts it back as it was found.
-    let id = w.move_id();
-    abort(&w.tgt.ctx, &id).unwrap();
-    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
-    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
-    assert_eq!(read("README.md").as_deref(), Some("hello\n"));
-    assert_eq!(git(&w.tgt_repo, &["status", "--porcelain"]), "");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_main_checkout_ahead_of_the_session_gets_a_worktree_named_after_the_branch() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    let rec = w.prepared().await;
+    assert_aside(
+        &w,
+        &rec,
+        git::MainAside::Ahead,
+        "main",
+        "main-moved-1",
+        &ahead,
+        "hello\n",
+    );
     assert_eq!(
-        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
-        ""
+        git(&w.tgt_repo, &["status", "--porcelain"]),
+        "",
+        "nothing merged into the main checkout"
+    );
+    // The session is told where it is and why.
+    let id = w.move_id();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    let calls = w.tgt.calls();
+    let resume = &calls[index_of(&calls, "--bg --resume")];
+    assert!(
+        resume.contains("main checkout of the repo, on your branch, is on a newer commit than yours, so it was left as it is"),
+        "{resume}"
+    );
+    assert!(
+        resume.contains("branch `main-moved-1` at your commit, tracking `origin/main`"),
+        "{resume}"
     );
     lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
-async fn a_main_checkout_ahead_whose_change_conflicts_gets_a_worktree() {
+async fn a_main_checkout_that_went_another_way_gets_a_worktree() {
     let w = World::new(false, false, Duration::from_secs(20)).await;
-    // The mini has the session's commit, then one more of its own.
-    let theirs = git(&w.folder, &["rev-parse", "HEAD"]);
-    git(
-        &w.tgt_repo,
-        &["fetch", "-q", &w.folder.display().to_string(), &theirs],
-    );
-    git(&w.tgt_repo, &["merge", "-q", "--ff-only", &theirs]);
-    // The mini changed the very line the session changed.
+    track_origin(&w);
+    // The mini's main has a commit of its own the session lacks (and lacks the session's).
     write(&w.tgt_repo.join("README.md"), "hello from the mini\n");
     git(&w.tgt_repo, &["commit", "-qam", "the mini's own readme"]);
-    let ahead = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
+    let apart = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
     let rec = w.prepared().await;
-    assert!(!rec.adopted);
-    assert!(rec.home.is_none());
-    let wt = rec.workdir.unwrap();
-    assert!(
-        wt.starts_with(w.tgt_repo.join(".claude/worktrees")),
-        "{}",
-        wt.display()
-    );
-    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
-    assert_eq!(
-        std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
-        "hello from the mini\n"
+    assert_aside(
+        &w,
+        &rec,
+        git::MainAside::Apart,
+        "main",
+        "main-moved-1",
+        &apart,
+        "hello from the mini\n",
     );
     lock::clear_moving(&w.sid);
 }
@@ -2496,19 +2570,199 @@ async fn a_main_checkout_ahead_whose_change_conflicts_gets_a_worktree() {
 #[tokio::test]
 async fn a_dirty_main_checkout_on_the_target_is_left_alone() {
     let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
     write(&w.tgt_repo.join("README.md"), "someone's edit\n");
     let rec = w.prepared().await;
-    assert!(!rec.adopted);
-    assert!(rec.home.is_none());
-    let wt = rec.workdir.unwrap();
-    assert!(
-        wt.starts_with(w.tgt_repo.join(".claude/worktrees")),
-        "{}",
-        wt.display()
+    assert_aside(
+        &w,
+        &rec,
+        git::MainAside::Busy,
+        "main",
+        "main-moved-1",
+        &head,
+        "someone's edit\n",
     );
+    // An abort removes the worktree and its branch; the main checkout keeps its edit.
+    let id = w.move_id();
+    abort(&w.tgt.ctx, &id).unwrap();
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
+    assert!(!w.tgt_repo.join(".claude/worktrees/main").exists());
+    assert_eq!(git(&w.tgt_repo, &["branch", "--list", "main-moved-*"]), "");
     assert_eq!(
         std::fs::read_to_string(w.tgt_repo.join("README.md")).unwrap(),
         "someone's edit\n"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_taken_main_folder_gives_folder_and_branch_the_same_moved_name() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    // `.claude/worktrees/main` is taken, and so is the folder `main-moved-1` (its branch is not).
+    let wts = w.tgt_repo.join(".claude/worktrees");
+    std::fs::create_dir_all(wts.join("main")).unwrap();
+    std::fs::create_dir_all(wts.join("main-moved-1")).unwrap();
+    let rec = w.prepared().await;
+    assert_aside(
+        &w,
+        &rec,
+        git::MainAside::Ahead,
+        "main-moved-2",
+        "main-moved-2",
+        &ahead,
+        "hello\n",
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_second_move_beside_the_main_checkout_that_fails_leaves_the_first_alone() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    let first = w.prepared().await;
+    assert_aside(
+        &w,
+        &first,
+        git::MainAside::Ahead,
+        "main",
+        "main-moved-1",
+        &ahead,
+        "hello\n",
+    );
+    let wt = first.workdir.clone().unwrap();
+    // The first one's session works there meanwhile.
+    write(&wt.join("mine.txt"), "the first session's\n");
+    let refs_before = git(&w.tgt_repo, &["for-each-ref"]);
+    // A second move of the same kind into the same repo, whose bundle turns out bad once its
+    // folder is picked.
+    let (id, id2) = (w.move_id(), "m2ndmoveaa".to_owned());
+    let ctx = &w.tgt.ctx;
+    std::fs::copy(
+        ctx.file(&id, "manifest.json"),
+        ctx.file(&id2, "manifest.json"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(ctx.file(&id2, "d")).unwrap();
+    std::fs::write(ctx.file(&id2, "d").join("code.bundle"), "not a bundle").unwrap();
+    let mut cmd = w.unpack_cmd(PackRef::default());
+    cmd.move_id = id2.clone();
+    target::unpack(ctx, cmd).unwrap();
+    let second = w.tgt.settle(&id2).await;
+    assert_eq!(second.step, MoveStep::Failed);
+    // It picked a folder of its own (not the first's), and its undo removed only that.
+    let wts = w.tgt_repo.join(".claude/worktrees");
+    let err = second.error.clone().unwrap_or_default();
+    assert!(err.contains("bundle"), "it failed at its bundle: {err}");
+    assert!(
+        !wts.join("main-moved-2").exists(),
+        "its own folder, removed"
+    );
+    assert_eq!(second.workdir, None, "the record no longer names it");
+    assert_eq!(
+        git(&w.tgt_repo, &["branch", "--list", "main-moved-2"]),
+        "",
+        "{:?}",
+        second.error
+    );
+    // The first one's worktree, work and branch are all there.
+    assert_eq!(
+        git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+        "main-moved-1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("mine.txt")).unwrap(),
+        "the first session's\n"
+    );
+    assert!(git(&w.tgt_repo, &["worktree", "list"]).contains("main-moved-1"));
+    assert_eq!(git(&w.tgt_repo, &["for-each-ref"]), refs_before);
+    assert_eq!(w.tgt.rec(&id).step, MoveStep::Prepared);
+    // Another move claims the freed folder and works there; then the server aborts the
+    // failed move: its second undo must not touch that folder.
+    let third = wts.join("main-moved-2").display().to_string();
+    git(
+        &w.tgt_repo,
+        &["worktree", "add", "-q", "-b", "third-move", &third],
+    );
+    write(&wts.join("main-moved-2/third.txt"), "the third session's\n");
+    abort(&w.tgt.ctx, &id2).unwrap();
+    assert_eq!(w.tgt.settle(&id2).await.step, MoveStep::Aborted);
+    assert_eq!(
+        std::fs::read_to_string(wts.join("main-moved-2/third.txt")).unwrap(),
+        "the third session's\n"
+    );
+    assert_eq!(
+        git(&w.tgt_repo, &["branch", "--list", "third-move"]),
+        "+ third-move"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn the_note_names_an_upstream_only_when_the_new_branch_has_one() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    // The session's `main` tracks a remote the mini doesn't have.
+    let origin = w.root.join("origin.git").display().to_string();
+    git(&w.repo, &["remote", "add", "up", &origin]);
+    git(&w.repo, &["fetch", "-q", "up"]);
+    git(
+        &w.repo,
+        &["branch", "-q", "--set-upstream-to=up/main", "main"],
+    );
+    mini_main_at_the_sessions_commit(&w, true);
+    let rec = w.prepared().await;
+    assert_eq!(rec.main_aside, Some(git::MainAside::Ahead));
+    let wt = rec.workdir.unwrap();
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees/main"));
+    let id = w.move_id();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    let calls = w.tgt.calls();
+    let resume = &calls[index_of(&calls, "--bg --resume")];
+    assert!(
+        resume.contains("You are on branch `main-moved-1` at your commit; all changes"),
+        "{resume}"
+    );
+    assert!(!resume.contains("tracking"), "{resume}");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn beside_a_main_checkout_with_the_same_upstream_folder_and_branch_agree() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    // The mini's main checkout is on `trunk`, tracking the session's upstream, and ahead; its
+    // `main` is behind the session's commit and checked out nowhere (reusable).
+    git(
+        &w.tgt_repo,
+        &["checkout", "-q", "-b", "trunk", "--track", "origin/main"],
+    );
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    let main_before = git(&w.tgt_repo, &["rev-parse", "main"]);
+    // Its folder `main` is taken: folder and branch both `main-moved-1`, never `main` reused.
+    std::fs::create_dir_all(w.tgt_repo.join(".claude/worktrees/main")).unwrap();
+    let rec = w.prepared().await;
+    assert_eq!(rec.main_aside, Some(git::MainAside::Ahead));
+    let wt = rec.workdir.clone().unwrap();
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees/main-moved-1"));
+    assert_eq!(rec.ref_name.as_deref(), Some("main-moved-1"));
+    assert_eq!(
+        git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+        "main-moved-1"
+    );
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "main"]), main_before);
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
+    assert_eq!(
+        git(&w.tgt_repo, &["symbolic-ref", "--short", "HEAD"]),
+        "trunk"
     );
     lock::clear_moving(&w.sid);
 }
@@ -2529,7 +2783,6 @@ async fn a_changed_home_gets_a_new_worktree() {
                 head: head.clone(),
                 kept: head,
                 index_tree: None,
-                ahead_ok: false,
             },
             carried: vec![],
             picked_at: None,

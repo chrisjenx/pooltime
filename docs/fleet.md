@@ -1173,12 +1173,12 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    it uses, and the repo's size for a clone). Then the target checks, changing nothing: that the
    repo is there or can be cloned (and the folder a clone goes in can be written); where the
    session would go (back to its old checkout, the main checkout when it is on the session's
-   branch and clean, or a new worktree `.claude/worktrees/<name>`, the name it had on the source
-   unless that is taken here) and, for a new worktree, that `.claude/worktrees` can be written;
+   branch and clean, or a new worktree `.claude/worktrees/<name>`: named after the branch when
+   the main checkout is on it, else the name it had on the source unless that is taken here) and,
+   for a new worktree, that `.claude/worktrees` can be written;
    that the volumes have room: the checkout's for the files and a clone, the home folder's for
    the conversation and the home folders that would go (those a pack would leave out don't
-   count), each with 512 MiB to spare (one volume counts them together); git 2.31 or newer (older than 2.40 is said, not
-   refused: a main checkout ahead of the session's commit can't take its uncommitted changes);
+   count), each with 512 MiB to spare (one volume counts them together); git 2.31 or newer;
    `claude --version` in the range moving is tested on; that the session's profile is served
    there; and the move's size against the pack's 200 MiB limit when its files would go as a pack
    (no rsync, or over rsync's 10 GiB): the estimate is rough, so only twice the limit blocks,
@@ -1293,10 +1293,13 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    to go back to, a session on a branch goes into the target's main checkout the same way when
    that is on the same branch (or one with its upstream), clean, with nothing staged or in
    progress, and at or behind the session's commit; so a session on `main` stays on `main`
-   instead of getting `main-moved-1`. When the checkout is ahead of the session's commit (it
-   pulled since), it stays at its newer commit and the session's uncommitted changes are merged
-   onto it, unstaged; if they don't merge cleanly the session gets a worktree instead. An abort
-   before the start puts it back as it was found. The transcript goes into the target
+   instead of getting `main-moved-1`. Nothing is ever merged into it: when the checkout is ahead
+   of the session's commit (it pulled since), went another way, or has changes of its own, it is
+   left exactly as it is and the session gets a worktree named after the branch,
+   `.claude/worktrees/main` (`main-moved-<n>` when that folder is taken), on a new branch
+   `main-moved-<n>` at the session's commit with the same upstream, its work put back as
+   uncommitted changes. The session's first message there says where it is and why. An abort
+   before the start puts the main checkout back as it was found. The transcript goes into the target
    profile, the ignored files into the new worktree with their own modes, less group/other write
    (back home, an ignored file the session took along that nobody changed since is replaced by its
    newer copy; any other file already there stays), and the folder is trusted for the profile.
@@ -1304,8 +1307,7 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    **Verify.** Before anything else is written in the checkout and before it reports `prepared`,
    the target checks the checkout holds exactly what the source captured: its work tree (tracked
    and untracked files, hashed as git hashes them) must be the tree of the WIP commit (else of
-   the session's commit when it had no uncommitted work; back home or in the main checkout ahead,
-   the tree the move put there), and every ignored file received must be in the checkout at the
+   the session's commit when it had no uncommitted work), and every ignored file received must be in the checkout at the
    size it arrived at (one of the target's own that was there already and kept only has to be
    there). The pack is checked against its SHA-256 and rsync checks what it copies, so what
    arrived is what was sent. The paths
