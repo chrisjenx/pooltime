@@ -121,6 +121,116 @@ pub struct Sources<'a> {
     /// Only these repos' servers (`--all`: the repos config sync tracks and the current one);
     /// `None`: every project `.claude.json` knows.
     pub repos: Option<&'a [String]>,
+    /// The machine's managed policy ([`Managed::read`]).
+    pub managed: &'a Managed,
+}
+
+/// The machine's managed Claude Code policy: `managed-settings.json` and whether a
+/// `managed-mcp.json` takes exclusive control of MCP servers (in `/Library/Application
+/// Support/ClaudeCode/` on macOS, `/etc/claude-code/` on Linux). It outranks every other file.
+#[derive(Clone, Debug, Default)]
+pub struct Managed {
+    pub settings: Value,
+    /// A `managed-mcp.json` exists: only its servers load, none of the user's.
+    pub exclusive: bool,
+}
+
+impl Managed {
+    /// Where the managed files are on this platform.
+    pub fn dir() -> PathBuf {
+        if cfg!(target_os = "macos") {
+            PathBuf::from("/Library/Application Support/ClaudeCode")
+        } else {
+            PathBuf::from("/etc/claude-code")
+        }
+    }
+
+    pub fn read(dir: &Path) -> Managed {
+        Managed {
+            settings: read_json(&dir.join("managed-settings.json")),
+            exclusive: dir.join("managed-mcp.json").exists(),
+        }
+    }
+}
+
+/// `pattern` with `*` matching anything (Claude Code's `serverUrl` patterns).
+fn glob(pattern: &str, s: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == s;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !s.starts_with(first) || s.len() < first.len() + last.len() || !s.ends_with(last) {
+        return false;
+    }
+    let mut rest = &s[first.len()..s.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether an `allowedMcpServers` / `deniedMcpServers` entry names the server `name` at `url`.
+fn list_matches(entry: &Value, name: &str, url: &str) -> bool {
+    if let Some(n) = entry.get("serverName").and_then(Value::as_str) {
+        return n == name;
+    }
+    if let Some(p) = entry.get("serverUrl").and_then(Value::as_str) {
+        return glob(p, url);
+    }
+    false
+}
+
+/// Why the policy keeps the server `name` at `url` from loading, if it does: a
+/// `managed-mcp.json`, a `deniedMcpServers` entry in any of `files` (the managed settings come
+/// first), or an allowlist it isn't on (the managed one alone with
+/// `allowManagedMcpServersOnly`, else every file's merged).
+fn policy_refuses(managed: &Managed, files: &[&Value], name: &str, url: &str) -> Option<String> {
+    if managed.exclusive {
+        return Some("managed-mcp.json controls the MCP servers on this machine".into());
+    }
+    let list = |f: &Value, key: &str| -> Vec<Value> {
+        f.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let all = std::iter::once(&managed.settings).chain(files.iter().copied());
+    if all.clone().any(|f| {
+        list(f, "deniedMcpServers")
+            .iter()
+            .any(|e| list_matches(e, name, url))
+    }) {
+        return Some("denied by deniedMcpServers".into());
+    }
+    let managed_only =
+        managed.settings.get("allowManagedMcpServersOnly") == Some(&Value::Bool(true));
+    let lists: Vec<&Value> = if managed_only {
+        vec![&managed.settings]
+    } else {
+        all.collect()
+    };
+    let has_list = lists.iter().any(|f| f.get("allowedMcpServers").is_some());
+    if has_list
+        && !lists.iter().any(|f| {
+            list(f, "allowedMcpServers")
+                .iter()
+                .any(|e| list_matches(e, name, url))
+        })
+    {
+        return Some("not on the allowedMcpServers list".into());
+    }
+    None
+}
+
+/// Whether git tracks `rel` in `folder`.
+fn tracked(folder: &Path, rel: &str) -> bool {
+    crate::fleet::git::git(folder, &["ls-files", "--error-unmatch", "--", rel])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn read_json(p: &Path) -> Value {
@@ -136,41 +246,54 @@ fn names_in(v: &Value, key: &str, name: &str) -> bool {
         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(name)))
 }
 
-/// Whether Claude Code connects the `.mcp.json` server `name` of `folder`, from the approvals
-/// in the folder's `.claude/settings.local.json` and `.claude/settings.json`, its
-/// `.claude.json` entry (`project`) and the user's `settings.json`: `disabledMcpjsonServers` in
-/// any of them rejects it; else `enabledMcpjsonServers` in any, or `enableAllProjectMcpServers`,
-/// approves it. In a trusted folder the most specific file that sets
-/// `enableAllProjectMcpServers` decides (local, shared, `.claude.json`, user); in one not
-/// trusted the shared file's is ignored and a `true` in any other is enough. Else it waits for
-/// approval, and isn't used. `Err`: why not.
+/// Whether Claude Code connects the `.mcp.json` server `name` of `folder`.
+///
+/// A rejection counts from every file: `disabledMcpjsonServers` in the managed settings, the
+/// folder's `.claude/settings.local.json` and `.claude/settings.json`, its `.claude.json` entry
+/// (`project`) or the user's `settings.json`. Approvals (`enabledMcpjsonServers` naming it, or
+/// `enableAllProjectMcpServers`) count only from files the folder's trust allows: the folder's
+/// own `hasTrustDialogAccepted` (a trusted parent doesn't count). Untrusted: the managed and
+/// user settings and the `.claude.json` entry. Trusted: also the repo's shared settings, and its
+/// local settings when git doesn't track them (a tracked one is the repo's, not the user's).
+/// For `enableAllProjectMcpServers`, the most specific of those files that sets it decides, the
+/// managed settings above all; when untrusted a `true` in any is enough, but a managed `false`.
+/// Else it waits for approval, and isn't used. `Err`: why not.
 fn mcpjson_approved(
     name: &str,
     folder: &Path,
     project: &Value,
     user: &Value,
+    managed: &Value,
 ) -> Result<(), String> {
     let local = read_json(&folder.join(".claude/settings.local.json"));
     let shared = read_json(&folder.join(".claude/settings.json"));
-    let files = [&local, &shared, project, user];
-    if files
+    if [managed, &local, &shared, project, user]
         .iter()
         .any(|f| names_in(f, "disabledMcpjsonServers", name))
     {
         return Err("rejected in Claude Code (disabledMcpjsonServers)".into());
     }
-    if files
+    let trusted = project.get("hasTrustDialogAccepted") == Some(&Value::Bool(true));
+    let mut honoured: Vec<&Value> = vec![managed];
+    if trusted {
+        if !tracked(folder, ".claude/settings.local.json") {
+            honoured.push(&local);
+        }
+        honoured.push(&shared);
+    }
+    honoured.push(project);
+    honoured.push(user);
+    if honoured
         .iter()
         .any(|f| names_in(f, "enabledMcpjsonServers", name))
     {
         return Ok(());
     }
     let all = |f: &Value| f.get("enableAllProjectMcpServers").and_then(Value::as_bool);
-    let trusted = project.get("hasTrustDialogAccepted") == Some(&Value::Bool(true));
-    let approved = if trusted {
-        files.iter().find_map(|f| all(f)).unwrap_or(false)
-    } else {
-        [&local, project, user].iter().any(|f| all(f) == Some(true))
+    let approved = match all(managed) {
+        Some(v) => v,
+        None if trusted => honoured.iter().find_map(|f| all(f)).unwrap_or(false),
+        None => honoured.iter().any(|f| all(f) == Some(true)),
     };
     if approved {
         Ok(())
@@ -231,12 +354,10 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
             .find(|o| o.name == t.name && o.repo == t.repo)
         {
             None => out.push(t),
-            Some(o) if same_url(&o.url, &t.url) => {
-                // A checkout (or a turned-on plugin) where it is used wins.
-                if o.off.is_some() && t.off.is_none() && o.tier == t.tier {
-                    *o = t;
-                }
-            }
+            // One Claude Code uses wins over one it doesn't (another checkout's, a turned-on
+            // plugin), whatever their tiers.
+            Some(o) if o.off.is_some() && t.off.is_none() => *o = t,
+            Some(o) if same_url(&o.url, &t.url) => {}
             Some(o) => {
                 let why = format!(
                     "another server of the same name ({}) is used: {}",
@@ -285,6 +406,10 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
             continue;
         }
         let Some(repo) = (s.repo_key)(folder) else {
+            // --all reads only tracked repos and the current one: say so only for that.
+            if s.repos.is_some() && !s.extra_folders.contains(folder) {
+                continue;
+            }
             for (tier, n, _) in found {
                 let why = format!(
                     "configured for {}, which config sync can't key (no git origin there?)",
@@ -303,12 +428,23 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
         if s.repos.is_some_and(|r| !r.contains(&repo)) {
             continue;
         }
+        let local_settings = read_json(&folder.join(".claude/settings.local.json"));
+        let shared_settings = read_json(&folder.join(".claude/settings.json"));
         for (tier, name, def) in found {
             let (client_id, callback_port) = oauth_block(&def);
-            let off = if names_in(&entry, "disabledMcpServers", &name) {
+            let url = oauth_url(&def).unwrap_or_default();
+            let policy = policy_refuses(
+                s.managed,
+                &[&local_settings, &shared_settings, s.user_settings],
+                &name,
+                url,
+            );
+            let off = if let Some(why) = policy {
+                Some(why)
+            } else if names_in(&entry, "disabledMcpServers", &name) {
                 Some("turned off in Claude Code for this project (/mcp)".to_owned())
             } else if tier == Tier::Project {
-                mcpjson_approved(&name, folder, &entry, s.user_settings).err()
+                mcpjson_approved(&name, folder, &entry, s.user_settings, &s.managed.settings).err()
             } else {
                 None
             };
@@ -338,14 +474,14 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
         };
         let (client_id, callback_port) = oauth_block(&def);
         let t = Target {
-            name,
+            name: name.clone(),
             url: url.to_owned(),
             tier: Tier::User,
             repo: None,
             path: None,
             client_id,
             callback_port,
-            off: None,
+            off: policy_refuses(s.managed, &[s.user_settings], &name, url),
         };
         add(t, &mut out, &mut notes);
     }
@@ -364,7 +500,9 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
             path: None,
             client_id: p.client_id.clone(),
             callback_port: p.callback_port,
-            off: (!p.enabled).then(|| "its plugin is installed but not turned on".to_owned()),
+            off: policy_refuses(s.managed, &[s.user_settings], &p.name, &p.url).or_else(|| {
+                (!p.enabled).then(|| "its plugin is installed but not turned on".to_owned())
+            }),
         };
         add(t, &mut out, &mut notes);
     }
@@ -382,6 +520,9 @@ pub struct Resolved {
     pub tier: Option<Tier>,
     /// Whether the `oauth` block of that config gave the client id or port.
     pub from_config: bool,
+    /// Why Claude Code doesn't use that config here ([`Target::off`]), when the sign-in is for
+    /// it: signing it in hands it to every machine, so the owner is asked first.
+    pub off: Option<String>,
 }
 
 impl Resolved {
@@ -493,6 +634,9 @@ pub fn resolve(
         }
         (None, _) => None,
     };
+    let off = target
+        .filter(|t| same_url(&t.url, &url))
+        .and_then(|t| t.off.clone());
     Ok(Resolved {
         url,
         repo,
@@ -500,6 +644,7 @@ pub fn resolve(
         callback_port,
         tier: target.map(|t| t.tier.clone()),
         from_config,
+        off,
     })
 }
 
@@ -597,7 +742,7 @@ pub fn bind(port: u16) -> anyhow::Result<BoundCallback> {
                 anyhow!(
                     "port {port} is in use on this machine (a Claude Code sign-in to the same \
                      server waiting for its browser, say): close it and try again, or run with \
-                     --no-listen and finish with `pooltime agent mcp finish` (it asks for the \
+                     --no-listen and finish with `pbpaste | pooltime agent mcp finish` (the \
                      address the browser ends on)"
                 )
             } else {
@@ -652,8 +797,8 @@ pub async fn catch(
             let got = relay(req).await.map_err(|e| {
                 e.context(
                     "handing the sign-in to the fleet server failed; the browser's address bar \
-                     still holds it: within 10 minutes, run `pooltime agent mcp finish` and paste \
-                     that whole address",
+                     still holds it: within 10 minutes, copy that whole address and run \
+                     `pbpaste | pooltime agent mcp finish`",
                 )
             });
             let (status, msg) = match &got {
@@ -873,8 +1018,11 @@ mod tests {
             repo_key: key,
             user_settings: &Value::Null,
             repos,
+            managed: &NO_POLICY,
         }
     }
+
+    static NO_POLICY: std::sync::LazyLock<Managed> = std::sync::LazyLock::new(Managed::default);
 
     fn find<'a>(t: &'a [Target], name: &str, repo: Option<&str>) -> &'a Target {
         t.iter()
@@ -978,6 +1126,151 @@ mod tests {
     }
 
     #[test]
+    fn a_repo_approves_its_own_servers_only_once_trusted() {
+        let l = laptop();
+        let key = key_of(&l);
+        let pending = |l: &Laptop, json: &Value, repo: &str| {
+            let (t, _) = targets(&Sources {
+                claude_json: json,
+                ..sources(l, &key, &[], None)
+            });
+            find(&t, "pending", Some(repo)).off.clone()
+        };
+        // app-a isn't trusted: its shared settings can't approve its own server by name, nor
+        // its local settings approve them all.
+        write(
+            &l.app_a.join(".claude/settings.json"),
+            json!({"enabledMcpjsonServers": ["pending"]}),
+        );
+        assert!(pending(&l, &l.json, A).is_some());
+        write(
+            &l.app_a.join(".claude/settings.local.json"),
+            json!({"enableAllProjectMcpServers": true}),
+        );
+        assert!(pending(&l, &l.json, A).is_some());
+        // A trusted parent folder doesn't trust it either.
+        let mut json = l.json.clone();
+        json["projects"][l.app_a.parent().unwrap().to_string_lossy().as_ref()] =
+            json!({"hasTrustDialogAccepted": true});
+        assert!(pending(&l, &json, A).is_some());
+        // Its own trust does.
+        json["projects"][l.app_a.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] =
+            json!(true);
+        assert_eq!(pending(&l, &json, A), None);
+        // app-b is trusted and approves everything in its local settings, but once git tracks
+        // that file it is the repo's, not the owner's: not counted.
+        assert_eq!(pending(&l, &l.json, B), None);
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&l.app_b)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["add", ".claude/settings.local.json"]);
+        assert!(pending(&l, &l.json, B).is_some());
+    }
+
+    #[test]
+    fn the_managed_policy_outranks_everything() {
+        let l = laptop();
+        let key = key_of(&l);
+        let with = |m: Value, exclusive: bool| {
+            let managed = Managed {
+                settings: m,
+                exclusive,
+            };
+            let (t, _) = targets(&Sources {
+                managed: &managed,
+                ..sources(&l, &key, &[], None)
+            });
+            t
+        };
+        // A managed rejection, and a managed `enableAllProjectMcpServers: false` over app-b's
+        // local `true`.
+        let t = with(
+            json!({"disabledMcpjsonServers": ["sentry"], "enableAllProjectMcpServers": false}),
+            false,
+        );
+        assert!(find(&t, "sentry", Some(A))
+            .off
+            .as_deref()
+            .unwrap()
+            .contains("rejected"));
+        assert!(find(&t, "pending", Some(B)).off.is_some());
+        // A denylist by URL pattern, any tier.
+        let t = with(
+            json!({"deniedMcpServers": [{"serverUrl": "https://mcp.linear.example/*"}]}),
+            false,
+        );
+        assert!(find(&t, "linear", None)
+            .off
+            .as_deref()
+            .unwrap()
+            .contains("denied"));
+        // The managed allowlist alone: what isn't on it is off, even if the user allows it.
+        let t = with(
+            json!({"allowManagedMcpServersOnly": true,
+                   "allowedMcpServers": [{"serverName": "linear"}]}),
+            false,
+        );
+        assert_eq!(find(&t, "linear", None).off, None);
+        assert!(find(&t, "slack", None).off.is_some());
+        // managed-mcp.json: none of the owner's servers load.
+        let t = with(Value::Null, true);
+        assert!(t.iter().all(|x| x.off.is_some()), "{t:?}");
+        let (todo, _) = plan_everything(&t, &[], &[]);
+        assert!(todo.is_empty());
+        assert!(glob("https://*.example.com/*", "https://a.example.com/mcp"));
+        assert!(!glob("https://*.example.com/*", "https://example.org/mcp"));
+    }
+
+    #[test]
+    fn a_turned_off_server_never_hides_a_usable_one_and_login_says_so() {
+        let l = laptop();
+        let key = key_of(&l);
+        // The worktree has its own local-scope sentry, turned off there with /mcp: app-a's
+        // approved .mcp.json one is still the one used.
+        let mut json = l.json.clone();
+        let wt = l.app_a.with_file_name("app-a-wt");
+        json["projects"][wt.to_string_lossy().as_ref()] = json!({
+            "disabledMcpServers": ["sentry"],
+            "mcpServers": {"sentry": {"type": "http", "url": "https://mcp.sentry.example/off"}},
+        });
+        let (t, _) = targets(&Sources {
+            claude_json: &json,
+            ..sources(&l, &key, &[], None)
+        });
+        let s = find(&t, "sentry", Some(A));
+        assert_eq!(
+            (s.tier.clone(), s.url.as_str(), s.off.clone()),
+            (Tier::Project, "https://mcp.sentry.example/org-a", None)
+        );
+        // login NAME on one Claude Code doesn't use: resolved with the reason, so it asks.
+        let r = resolve("pending", &Flags::default(), Some(A), &[], &t).unwrap();
+        assert!(r.off.as_deref().unwrap().contains("not approved"), "{r:?}");
+        let r = resolve("sentry", &Flags::default(), Some(A), &[], &t).unwrap();
+        assert_eq!(r.off, None);
+    }
+
+    #[test]
+    fn all_says_nothing_about_folders_it_doesnt_read() {
+        let l = laptop();
+        let none = |_: &Path| None;
+        let only_b = [B.to_owned()];
+        let (_, notes) = targets(&sources(&l, &none, &[], Some(&only_b)));
+        assert!(
+            notes.iter().all(|n| !n.why.contains("can't key")),
+            "{notes:?}"
+        );
+        let (_, notes) = targets(&sources(&l, &none, &[], None));
+        assert!(notes.iter().any(|n| n.why.contains("can't key")));
+    }
+
+    #[test]
     fn all_reads_only_tracked_repos_and_local_scope_wins_in_every_checkout() {
         let l = laptop();
         let key = key_of(&l);
@@ -1050,6 +1343,7 @@ mod tests {
             repo_key: &|_| None,
             user_settings: &Value::Null,
             repos: None,
+            managed: &NO_POLICY,
         });
         let r = resolve("slack", &Flags::default(), None, &[], &t).unwrap();
         assert_eq!(

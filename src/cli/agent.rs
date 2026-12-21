@@ -649,6 +649,10 @@ pub enum AgentMcpCmd {
         /// browser comes back to the fleet server's public URL.
         #[arg(long)]
         no_listen: bool,
+        /// Sign in a server Claude Code doesn't use here (a rejected or unapproved `.mcp.json`
+        /// server, one turned off) without asking; without a terminal, it is refused otherwise.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Finish a sign-in whose browser came back to a localhost address nothing listened on:
     /// asks for the whole address the browser ended on (`http://localhost:PORT/callback?code=…`;
@@ -1002,6 +1006,70 @@ async fn agent_credentials(dir: &std::path::Path, cmd: AgentCredentialsCmd) -> a
     }
 }
 
+/// Ask `question` [y/N] at a terminal; `false` without one.
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
+}
+
+/// The address a browser ended on, for `mcp finish`: piped in (`pbpaste | pooltime agent mcp
+/// finish`), or pasted at a terminal with nothing echoed, read in raw mode (a terminal's line
+/// editing cuts a line at about 1 KiB; an address can be longer).
+pub(crate) fn read_pasted_address() -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read, Write};
+    let mut stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        let mut v = String::new();
+        stdin.read_to_string(&mut v)?;
+        let v = v.trim().to_owned();
+        anyhow::ensure!(!v.is_empty(), "nothing on stdin");
+        return Ok(v);
+    }
+    eprint!("the address the browser ended on (hidden; or pipe it: pbpaste | pooltime agent mcp finish): ");
+    std::io::stderr().flush()?;
+    struct Raw;
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    crossterm::terminal::enable_raw_mode()?;
+    let raw = Raw;
+    let mut out = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        if stdin.read(&mut b)? == 0 {
+            break;
+        }
+        match b[0] {
+            b'\r' | b'\n' => break,
+            // Ctrl-C, Ctrl-D: stop.
+            3 | 4 => {
+                drop(raw);
+                eprintln!();
+                anyhow::bail!("cancelled");
+            }
+            // Backspace.
+            8 | 127 => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    drop(raw);
+    eprintln!();
+    let v = String::from_utf8(out)?.trim().to_owned();
+    anyhow::ensure!(!v.is_empty(), "nothing pasted");
+    Ok(v)
+}
+
 /// How one `agent mcp login` sign-in ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoginOutcome {
@@ -1076,8 +1144,8 @@ async fn broker_login(
         );
         println!(
             "The browser then ends on {want}?code=… (a page that doesn't load): within 10 \
-             minutes, run `pooltime agent mcp finish` (or `pooltime server mcp finish` on the \
-             fleet server) and paste that whole address when it asks."
+             minutes, copy that whole address and run `pbpaste | pooltime agent mcp finish` (or \
+             `pooltime server mcp finish` on the fleet server, the same way)."
         );
         return Ok(LoginOutcome::LinkPrinted);
     };
@@ -1156,6 +1224,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             scope,
             callback_port,
             no_listen,
+            yes,
         } => {
             use agent::mcp_login;
             // Over SSH (or with no display) the browser isn't on this machine: its localhost
@@ -1228,6 +1297,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 keys
             });
             let extra: Vec<std::path::PathBuf> = here_dir.into_iter().collect();
+            let managed = mcp_login::Managed::read(&mcp_login::Managed::dir());
             let (targets, notes) = mcp_login::targets(&mcp_login::Sources {
                 claude_json: &json,
                 plugins: &plugins,
@@ -1235,6 +1305,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 repo_key: &key,
                 user_settings: &user_settings,
                 repos: allowed.as_deref(),
+                managed: &managed,
             });
             let body = fleet_call(
                 &cfg,
@@ -1274,6 +1345,19 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 } else {
                     None
                 };
+                if let Some(why) = &r.off {
+                    // The broker would hand it to every machine (into that repo's local scope,
+                    // which Claude Code connects without asking): the owner's call.
+                    eprintln!(
+                        "{} isn't used by Claude Code here: {why}. Signed in, every machine using \
+                         the broker gets it, and Claude Code there connects it without asking.",
+                        r.label(&name)
+                    );
+                    anyhow::ensure!(
+                        yes || confirm("sign it in anyway?")?,
+                        "not signed in (--yes signs it in without asking)"
+                    );
+                }
                 println!("signing the fleet server in to {}", r.label(&name));
                 let req = req_for(&r, client_secret);
                 let out = broker_login(&cfg, &profile, &name, req, &r, no_listen, local_ok).await?;
@@ -1367,7 +1451,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
         AgentMcpCmd::Finish { url } => {
             let pasted = match url {
                 Some(u) => u,
-                None => super::server::read_secret_value("the address the browser ended on")?,
+                None => read_pasted_address()?,
             };
             let req = agent::mcp_login::finish_request(&pasted)?;
             let body = fleet_call(

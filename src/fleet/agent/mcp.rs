@@ -1520,7 +1520,10 @@ pub fn plugin_servers(config_dir: &Path, here: Option<&Path>) -> Vec<PluginServe
                 let Some(root) = i.get("installPath").and_then(Value::as_str) else {
                     continue;
                 };
-                if i.get("scope").and_then(Value::as_str) != Some("user") {
+                // A project's (or local) install only inside that project; the user's and a
+                // managed one everywhere.
+                let scope = i.get("scope").and_then(Value::as_str).unwrap_or("user");
+                if matches!(scope, "project" | "local") {
                     let Some(project) = i.get("projectPath").and_then(Value::as_str) else {
                         continue;
                     };

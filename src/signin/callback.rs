@@ -91,17 +91,29 @@ fn bind_port(port: u16, path: &'static str) -> io::Result<BoundCallback> {
 }
 
 /// [`bind_first`] for one port (`0`: any free one) on `127.0.0.1`, and on `[::1]` at the same
-/// port where that can be bound too: a redirect to `http://localhost:PORT/…` then lands
-/// whichever address the browser resolves `localhost` to. Errors only when `127.0.0.1` can't
-/// be bound. Must be called inside a tokio runtime.
+/// port: a redirect to `http://localhost:PORT/…` then lands whichever address the browser
+/// resolves `localhost` to. `[::1]` is left out only where the machine has no IPv6 loopback;
+/// taken there (another program would get the browser) is an error, as on `127.0.0.1`. Must
+/// be called inside a tokio runtime.
 pub fn bind_loopback(port: u16, path: &'static str) -> io::Result<BoundCallback> {
+    bind_loopback_with(port, path, |p| std::net::TcpListener::bind(("::1", p)))
+}
+
+fn bind_loopback_with(
+    port: u16,
+    path: &'static str,
+    v6: impl Fn(u16) -> io::Result<std::net::TcpListener>,
+) -> io::Result<BoundCallback> {
     let mut b = bind_port(port, path)?;
-    b.v6 = std::net::TcpListener::bind(("::1", b.port))
-        .and_then(|l| {
+    b.v6 = match v6(b.port) {
+        Ok(l) => {
             l.set_nonblocking(true)?;
-            TcpListener::from_std(l)
-        })
-        .ok();
+            Some(TcpListener::from_std(l)?)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(e),
+        // No IPv6 here (address not available, family not supported): 127.0.0.1 alone.
+        Err(_) => None,
+    };
     Ok(b)
 }
 
@@ -340,6 +352,29 @@ mod tests {
                 on_hold: true
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_taken_is_an_error_and_missing_is_not() {
+        let taken = |_| Err(io::Error::from(io::ErrorKind::AddrInUse));
+        let e = bind_loopback_with(0, "/callback", taken)
+            .err()
+            .expect("busy");
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        let missing = |_| Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
+        let b = bind_loopback_with(0, "/callback", missing).unwrap();
+        assert!(b.v6.is_none());
+        // A real [::1] listener on the port the 127.0.0.1 one got: busy too.
+        if let Ok(l) = std::net::TcpListener::bind(("::1", 0)) {
+            let port = l.local_addr().unwrap().port();
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                // (dropped at once: the port is free on 127.0.0.1)
+                let e = bind_loopback(port, "/callback")
+                    .err()
+                    .expect("busy on [::1]");
+                assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+            }
+        }
     }
 
     #[tokio::test]

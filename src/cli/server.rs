@@ -806,8 +806,8 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                 );
                 println!(
                     "The browser then ends on {redirect}?code=… (a page that doesn't load here): \
-                     copy that whole address, run pooltime server mcp finish and paste it when it \
-                     asks (within 10 minutes).\n\
+                     copy that whole address and run `pbpaste | pooltime server mcp finish` (or \
+                     paste it when it asks), within 10 minutes.\n\
                      (On a machine with the browser, `pooltime agent mcp login {name}` does all \
                      of this in one step.)"
                 );
@@ -819,7 +819,7 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
         McpCmd::Finish { url } => {
             let pasted = match url {
                 Some(u) => u,
-                None => read_secret_value("the address the browser ended on")?,
+                None => super::agent::read_pasted_address()?,
             };
             let p = broker::parse_callback(&pasted)?;
             let b = broker::Broker::open(dir)?;

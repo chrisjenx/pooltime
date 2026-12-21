@@ -3042,13 +3042,24 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   a project only inside it), on or off as `enabledPlugins` says in the user's settings and, inside
   a repo, its `.claude/settings.json` and `.claude/settings.local.json`.
 - **Only what Claude Code uses.** A `.mcp.json` server counts only when Claude Code would connect
-  it: not rejected (`disabledMcpjsonServers` in any of the repo's `.claude/settings.local.json`,
-  its `.claude/settings.json`, its `.claude.json` entry or the user's `settings.json`), and
-  approved (`enabledMcpjsonServers` naming it, or `enableAllProjectMcpServers`: in a trusted
-  folder the most specific file that sets it decides, in one not trusted the repo's shared
-  settings don't count). A server turned off for a project with `/mcp` (`disabledMcpServers`)
-  doesn't count either. `--all` leaves these, and says why; `login NAME` still signs one in when
-  asked by name.
+  it. A rejection counts from any file: `disabledMcpjsonServers` in the managed settings, the
+  repo's `.claude/settings.local.json` or `.claude/settings.json`, its `.claude.json` entry or the
+  user's `settings.json`. An approval (`enabledMcpjsonServers` naming it, or
+  `enableAllProjectMcpServers`) counts only from files the folder's own trust allows (its
+  `hasTrustDialogAccepted`; a trusted parent folder doesn't count): not trusted, the managed and
+  user settings and its `.claude.json` entry alone, so a cloned repo can't approve its own
+  servers; trusted, also its shared settings, and its local settings unless git tracks them. For
+  `enableAllProjectMcpServers` the most specific of those that sets it decides, the managed
+  settings above all. A server turned off for a project with `/mcp` (`disabledMcpServers`)
+  doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
+  `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
+  any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
+  `allowManagedMcpServersOnly`). The managed files are in `/Library/Application
+  Support/ClaudeCode/` on macOS and `/etc/claude-code/` on Linux. `--all` leaves these, and says
+  why. `login NAME` says why too and asks before signing one in (the broker would hand it to
+  every machine, where Claude Code connects it without asking); without a terminal it refuses
+  unless `--yes`. A turned-off server never hides a usable one of the same name in another
+  checkout.
 - **Which client.** A server whose config has an `oauth` block (`"oauth": {"clientId": "…",
   "callbackPort": 3118}`, as Slack's plugin ships: Slack's MCP server registers no clients
   dynamically and takes only that client, with only `http://localhost:3118/callback`) is signed
@@ -3068,7 +3079,7 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   (`POST /fleet/v1/mcp-broker/finish`, with the machine's own token; the server exchanges the
   code as for its public callback). Any other request gets a 400 and the wait goes on; after 5
   minutes it gives up. Should the relay fail (the fleet server out of reach), the code is still
-  unused in the browser's address bar: `pooltime agent mcp finish` takes it. A fleet server too
+  unused in the browser's address bar: copy it and run `pbpaste | pooltime agent mcp finish`. A fleet server too
   old for localhost callbacks (its broker list doesn't say `local_callbacks`) is caught before
   anything is sent to it, so it never registers a client for nothing.
 - **Who may.** Signing a name the broker has in again (after `needs_login`, at the same URL) takes
@@ -3100,15 +3111,16 @@ and paste the address the browser ended on (a page that doesn't load,
 
 ```sh
 pooltime agent mcp login slack --no-listen     # prints the link only
-pooltime agent mcp finish                      # paste the address when it asks (not shown)
+pbpaste | pooltime agent mcp finish            # the address the browser ended on, copied
 
 # Or all on the fleet server, with the plugin's client id and port given by hand:
 pooltime server mcp login slack --url https://mcp.slack.com/mcp --client-id ID --callback-port 3118
-pooltime server mcp finish
+pbpaste | pooltime server mcp finish           # (on Linux: xclip -o, or paste it when it asks)
 ```
 
-`finish` asks for the address with a hidden prompt (piped in, it reads stdin), so the code never
-lands in the shell's history; the address can also be given as its argument. A public client's
+`finish` reads the address from stdin, so the code never lands in the shell's history; at a
+terminal with nothing piped in it asks for it (hidden, read whole however long it is). The
+address can also be given as its argument. A public client's
 refresh sends the client id and no secret. Slack answers every token error with HTTP 200 and
 `"ok": false`; the broker reads any of them as a refusal (`needs_login`), but a rate limit and
 Slack's own trouble (`ratelimited`, `internal_error`, `service_unavailable` and the like), which
