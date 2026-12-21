@@ -84,6 +84,10 @@ pub struct AgentMove {
     /// (why): its worktree is named after the branch, and its note says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_aside: Option<super::git::MainAside>,
+    /// Target: the branch the move makes for its worktree when it must be a new one named as
+    /// the folder ([`super::git::aside_folder`]), kept so a try cut off makes the same again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
     /// Target: the worktree's branch (`ref_name`) was made by the move.
     #[serde(default)]
     pub created_branch: bool,
@@ -235,6 +239,7 @@ impl AgentMove {
             home_applied: None,
             adopted: false,
             main_aside: None,
+            new_branch: None,
             created_branch: false,
             applied: false,
             branches_before: Vec::new(),

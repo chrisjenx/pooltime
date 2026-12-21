@@ -1756,6 +1756,9 @@ pub struct MoveSurvey {
     /// The checked-out branch; `None` when HEAD is detached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// That branch's upstream (`origin/main`), when it has one. Unset by older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
     /// The name of the Claude Code worktree (`.claude/worktrees/<name>`) the session is in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,

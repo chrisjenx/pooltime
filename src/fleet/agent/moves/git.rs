@@ -478,15 +478,9 @@ fn checked_out(repo: &Path, branch: &str) -> Result<bool> {
 /// The branch the new worktree goes on: the session's own when the target lacks it, or has it
 /// checked out nowhere at HEAD or behind it (then fast-forwarded to HEAD, which loses nothing:
 /// a session moved there and back keeps its branch, its push and its PR); else the first free
-/// `<branch>-moved-<n>` whose folder ([`folder_name`]) in `worktree_root` is free too, so a
-/// worktree named after it ([`aside_folder`]) gets the same name. A branch checked out anywhere,
-/// or with commits HEAD lacks, is never moved. Also returns the tip a fast-forwarded branch had.
-fn pick_branch(
-    repo: &Path,
-    b: &str,
-    head: &str,
-    worktree_root: &Path,
-) -> Result<(String, Option<String>)> {
+/// `<branch>-moved-<n>`. A branch checked out anywhere, or with commits HEAD lacks, is never
+/// moved. Also returns the tip a fast-forwarded branch had.
+fn pick_branch(repo: &Path, b: &str, head: &str) -> Result<(String, Option<String>)> {
     let full = format!("refs/heads/{b}");
     match out(repo, &["rev-parse", "--verify", "--quiet", &full]) {
         None => return Ok((b.to_owned(), None)),
@@ -500,7 +494,7 @@ fn pick_branch(
     }
     for n in 1..=1000 {
         let cand = format!("{b}-moved-{n}");
-        if branch_free(repo, &cand) && folder_free(worktree_root, &cand) {
+        if branch_free(repo, &cand) {
             return Ok((cand, None));
         }
     }
@@ -542,18 +536,52 @@ fn folder_name(b: &str) -> Option<String> {
 }
 
 /// The folder in `worktree_root` for a session on branch `b` that the repo's main checkout
-/// (on that branch) can't take: the branch's own name (`.claude/worktrees/main`), else, when
-/// that is taken, the `<b>-moved-<n>` that [`apply`] then gives the new branch too. `None`: the
-/// branch has no plain folder name.
-pub fn aside_folder(repo: &Path, worktree_root: &Path, b: &str) -> Option<String> {
+/// (on its line) can't take, and the branch the move must then make for it (`None`: as
+/// [`pick_branch`] picks it). The branch's own name (`.claude/worktrees/main`) when that folder
+/// is free; else the first `<b>-moved-<n>` free as both a branch and a folder, for both, so the
+/// two never disagree. `None`: the branch has no plain folder name. Only a guess until the
+/// folder is claimed: a concurrent move may take it first.
+pub fn aside_folder(
+    repo: &Path,
+    worktree_root: &Path,
+    b: &str,
+) -> Option<(String, Option<String>)> {
     let own = folder_name(b)?;
     if std::fs::symlink_metadata(worktree_root.join(&own)).is_err() {
-        return Some(own);
+        return Some((own, None));
     }
     (1..=1000)
         .map(|n| format!("{b}-moved-{n}"))
         .find(|c| branch_free(repo, c) && folder_free(worktree_root, c))
-        .and_then(|c| folder_name(&c))
+        .and_then(|c| Some((folder_name(&c)?, Some(c))))
+}
+
+/// The repo's main checkout `repo`: its branch, HEAD and upstream (`None`: detached, or no
+/// commit yet).
+pub fn main_line(repo: &Path) -> Option<(String, String, Option<String>)> {
+    let branch = out(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let head = out(repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    Some((branch, head, upstream_of(repo)))
+}
+
+/// Whether a session on `branch` (with `upstream`) is on the line of a checkout on `on` (with
+/// `on_upstream`): the same branch, or one with the same upstream.
+pub fn same_line(
+    branch: Option<&str>,
+    upstream: Option<&str>,
+    on: Option<&str>,
+    on_upstream: Option<&str>,
+) -> bool {
+    (branch.is_some() && branch == on)
+        || (on.is_some() && upstream.is_some() && upstream == on_upstream)
+}
+
+/// The upstream of the branch checked out in `dir`, if it has one.
+pub fn upstream_of(dir: &Path) -> Option<String> {
+    out(
+        dir,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
 }
 
 /// Why the repo's main checkout, on the session's branch, didn't take the session.
@@ -632,6 +660,7 @@ fn fetch_bundle(repo: &Path, bundle: &Path, state: &CodeState, name: &str) -> Re
 /// checked out elsewhere or has other commits), and put the
 /// WIP tree in it as unstaged changes. Nothing else in `repo` changes; a failure after the
 /// worktree is made removes it again.
+#[cfg(test)]
 pub fn apply(
     repo: &Path,
     bundle: &Path,
@@ -639,22 +668,50 @@ pub fn apply(
     worktree_root: &Path,
     name: &str,
 ) -> Result<PathBuf> {
+    apply_with(repo, bundle, state, worktree_root, name, name, None)
+}
+
+/// [`apply`] with the bundle's refs under `refs/pooltime/incoming/<incoming>/` (the move's id,
+/// so two moves never share them), into the folder `<worktree_root>/<name>` when that is absent
+/// or an empty folder (the move claimed it), on the new branch `new_branch` when given (it must
+/// not exist yet).
+pub fn apply_with(
+    repo: &Path,
+    bundle: &Path,
+    state: &CodeState,
+    worktree_root: &Path,
+    name: &str,
+    incoming: &str,
+    new_branch: Option<&str>,
+) -> Result<PathBuf> {
     if !valid_id(name) {
         bail!("not a worktree name");
     }
     let wt = worktree_root.join(name);
-    if std::fs::symlink_metadata(&wt).is_ok() {
+    let claimed = std::fs::symlink_metadata(&wt).is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(&wt).is_ok_and(|mut d| d.next().is_none());
+    if !claimed && std::fs::symlink_metadata(&wt).is_ok() {
         bail!("the folder for the new worktree exists already");
     }
-    fetch_bundle(repo, bundle, state, name)?;
+    fetch_bundle(repo, bundle, state, incoming)?;
 
     let wt_str = wt.to_str().context("a worktree path that isn't UTF-8")?;
     // Whether the worktree's branch is made here (so a failure deletes it again).
     // A branch fast-forwarded for it goes back if what follows fails.
     let mut moved_from: Option<String> = None;
-    let (branch, created) = match &state.branch {
-        Some(b) => {
-            let (nb, from) = pick_branch(repo, b, &state.head, worktree_root)?;
+    let (branch, created) = match (&state.branch, new_branch) {
+        (Some(_), Some(nb)) => {
+            if !branch_free(repo, nb) {
+                bail!("the branch {nb} exists already");
+            }
+            run(
+                repo,
+                &["worktree", "add", "-q", "-b", nb, wt_str, &state.head],
+            )?;
+            (Some(nb.to_owned()), true)
+        }
+        (Some(b), None) => {
+            let (nb, from) = pick_branch(repo, b, &state.head)?;
             moved_from = from;
             let exists = out(
                 repo,
@@ -682,7 +739,7 @@ pub fn apply(
             }
             (Some(nb), !exists)
         }
-        None => {
+        (None, _) => {
             run(
                 repo,
                 &["worktree", "add", "-q", "--detach", wt_str, &state.head],
@@ -1917,26 +1974,89 @@ mod tests {
     fn a_worktree_beside_the_main_checkout_is_named_after_the_branch() {
         let w = World::new();
         let root = w.root.join("wts");
+        let named = |b: &str| aside_folder(&w.src, &root, b);
         assert_eq!(folder_name("main").as_deref(), Some("main"));
         assert_eq!(folder_name("feat/x.y").as_deref(), Some("feat-x-y"));
         assert_eq!(folder_name("/x"), None);
-        assert_eq!(aside_folder(&w.src, &root, "main").as_deref(), Some("main"));
+        // Its own folder free: that, the branch as the move picks it.
+        assert_eq!(named("main"), Some(("main".into(), None)));
         std::fs::create_dir_all(root.join("main")).unwrap();
+        // Taken: folder and branch alike `<b>-moved-<n>`, the branch made new.
         assert_eq!(
-            aside_folder(&w.src, &root, "main").as_deref(),
-            Some("main-moved-1")
+            named("main"),
+            Some(("main-moved-1".into(), Some("main-moved-1".into())))
         );
         // A taken branch or folder moves both names on together.
         git(&w.src, &["branch", "main-moved-1"]);
         std::fs::create_dir_all(root.join("main-moved-2")).unwrap();
         assert_eq!(
-            aside_folder(&w.src, &root, "main").as_deref(),
-            Some("main-moved-3")
+            named("main"),
+            Some(("main-moved-3".into(), Some("main-moved-3".into())))
         );
-        let head = git(&w.src, &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(root.join("feat-x")).unwrap();
         assert_eq!(
-            pick_branch(&w.src, "main", &head, &root).unwrap().0,
-            "main-moved-3"
+            named("feat/x"),
+            Some(("feat-x-moved-1".into(), Some("feat/x-moved-1".into())))
+        );
+    }
+
+    #[test]
+    fn a_claimed_empty_folder_takes_the_worktree_on_the_branch_it_was_given() {
+        let w = World::new();
+        write(&w.src, "a.txt", "wip\n");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let b = w.root.join("one.bundle");
+        bundle(&st, &b).unwrap();
+        let target = w.target("dst");
+        let root = target.join(".claude/worktrees");
+        std::fs::create_dir_all(root.join("main-moved-1")).unwrap();
+        let wt = apply_with(
+            &target,
+            &b,
+            &st,
+            &root,
+            "main-moved-1",
+            "move-1",
+            Some("main-moved-1"),
+        )
+        .unwrap();
+        assert_eq!(
+            git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+            "main-moved-1"
+        );
+        assert_eq!(upstream_of(&wt).as_deref(), Some("origin/main"));
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "wip\n");
+        // The bundle's refs under the move's id, not the folder's name.
+        assert_ne!(
+            git(&target, &["for-each-ref", "refs/pooltime/incoming/move-1/"]),
+            ""
+        );
+        assert_eq!(
+            git(
+                &target,
+                &["for-each-ref", "refs/pooltime/incoming/main-moved-1/"]
+            ),
+            ""
+        );
+        // A folder with something in it, or a branch that exists, is never taken.
+        std::fs::create_dir_all(root.join("full")).unwrap();
+        write(&root, "full/x", "x\n");
+        assert!(apply_with(&target, &b, &st, &root, "full", "move-2", None).is_err());
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        assert!(apply_with(
+            &target,
+            &b,
+            &st,
+            &root,
+            "other",
+            "move-3",
+            Some("main-moved-1")
+        )
+        .is_err());
+        assert_eq!(
+            git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+            "main-moved-1",
+            "the first is untouched"
         );
     }
 

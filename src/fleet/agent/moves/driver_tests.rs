@@ -2619,6 +2619,136 @@ async fn a_taken_main_folder_gives_folder_and_branch_the_same_moved_name() {
 }
 
 #[tokio::test]
+async fn a_second_move_beside_the_main_checkout_that_fails_leaves_the_first_alone() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    let first = w.prepared().await;
+    assert_aside(
+        &w,
+        &first,
+        git::MainAside::Ahead,
+        "main",
+        "main-moved-1",
+        &ahead,
+        "hello\n",
+    );
+    let wt = first.workdir.clone().unwrap();
+    // The first one's session works there meanwhile.
+    write(&wt.join("mine.txt"), "the first session's\n");
+    let refs_before = git(&w.tgt_repo, &["for-each-ref"]);
+    // A second move of the same kind into the same repo, whose bundle turns out bad once its
+    // folder is picked.
+    let (id, id2) = (w.move_id(), "m2ndmoveaa".to_owned());
+    let ctx = &w.tgt.ctx;
+    std::fs::copy(
+        ctx.file(&id, "manifest.json"),
+        ctx.file(&id2, "manifest.json"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(ctx.file(&id2, "d")).unwrap();
+    std::fs::write(ctx.file(&id2, "d").join("code.bundle"), "not a bundle").unwrap();
+    let mut cmd = w.unpack_cmd(PackRef::default());
+    cmd.move_id = id2.clone();
+    target::unpack(ctx, cmd).unwrap();
+    let second = w.tgt.settle(&id2).await;
+    assert_eq!(second.step, MoveStep::Failed);
+    // It picked a folder of its own (not the first's), and its undo removed only that.
+    let wts = w.tgt_repo.join(".claude/worktrees");
+    let err = second.error.clone().unwrap_or_default();
+    assert!(err.contains("bundle"), "it failed at its bundle: {err}");
+    assert!(
+        !wts.join("main-moved-2").exists(),
+        "its own folder, removed"
+    );
+    assert_eq!(
+        git(&w.tgt_repo, &["branch", "--list", "main-moved-2"]),
+        "",
+        "{:?}",
+        second.error
+    );
+    // The first one's worktree, work and branch are all there.
+    assert_eq!(
+        git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+        "main-moved-1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("mine.txt")).unwrap(),
+        "the first session's\n"
+    );
+    assert!(git(&w.tgt_repo, &["worktree", "list"]).contains("main-moved-1"));
+    assert_eq!(git(&w.tgt_repo, &["for-each-ref"]), refs_before);
+    assert_eq!(w.tgt.rec(&id).step, MoveStep::Prepared);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn the_note_names_an_upstream_only_when_the_new_branch_has_one() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    // The session's `main` tracks a remote the mini doesn't have.
+    let origin = w.root.join("origin.git").display().to_string();
+    git(&w.repo, &["remote", "add", "up", &origin]);
+    git(&w.repo, &["fetch", "-q", "up"]);
+    git(
+        &w.repo,
+        &["branch", "-q", "--set-upstream-to=up/main", "main"],
+    );
+    mini_main_at_the_sessions_commit(&w, true);
+    let rec = w.prepared().await;
+    assert_eq!(rec.main_aside, Some(git::MainAside::Ahead));
+    let wt = rec.workdir.unwrap();
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees/main"));
+    let id = w.move_id();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    let calls = w.tgt.calls();
+    let resume = &calls[index_of(&calls, "--bg --resume")];
+    assert!(
+        resume.contains("You are on branch `main-moved-1` at your commit; all changes"),
+        "{resume}"
+    );
+    assert!(!resume.contains("tracking"), "{resume}");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn beside_a_main_checkout_with_the_same_upstream_folder_and_branch_agree() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    track_origin(&w);
+    // The mini's main checkout is on `trunk`, tracking the session's upstream, and ahead; its
+    // `main` is behind the session's commit and checked out nowhere (reusable).
+    git(
+        &w.tgt_repo,
+        &["checkout", "-q", "-b", "trunk", "--track", "origin/main"],
+    );
+    let ahead = mini_main_at_the_sessions_commit(&w, true);
+    let main_before = git(&w.tgt_repo, &["rev-parse", "main"]);
+    // Its folder `main` is taken: folder and branch both `main-moved-1`, never `main` reused.
+    std::fs::create_dir_all(w.tgt_repo.join(".claude/worktrees/main")).unwrap();
+    let rec = w.prepared().await;
+    assert_eq!(rec.main_aside, Some(git::MainAside::Ahead));
+    let wt = rec.workdir.clone().unwrap();
+    assert_eq!(wt, w.tgt_repo.join(".claude/worktrees/main-moved-1"));
+    assert_eq!(rec.ref_name.as_deref(), Some("main-moved-1"));
+    assert_eq!(
+        git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+        "main-moved-1"
+    );
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "main"]), main_before);
+    assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), ahead);
+    assert_eq!(
+        git(&w.tgt_repo, &["symbolic-ref", "--short", "HEAD"]),
+        "trunk"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
 async fn a_changed_home_gets_a_new_worktree() {
     let w = World::new(false, false, Duration::from_secs(20)).await;
     let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
