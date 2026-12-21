@@ -302,7 +302,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
-| `--project-color DIR=COLOR` | the colour new sessions in a folder, or anywhere under it, get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by folder](#default-colours-by-folder) |
+| `--project-color PROJECT=COLOR` | the colour new sessions in a repo (its folder, or its remote like `github.com/acme/app`) or in any other folder get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by project](#default-colours-by-project) |
 
 A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
 `pooltime agent trust NAME ...` (or `--all` for every `--repo`) accepts it for each repo in every
@@ -874,26 +874,30 @@ machine that has it (the hint line says `any machine (laptop lacks the repo)`). 
 session would go to doesn't serve the profile the view shows, the hint line says so in amber
 before you press `Enter`. The session is selected in the list once its machine reports it.
 
-### Default colours by folder
+### Default colours by project
 
 Claude Code colours a session with `/color NAME`, and agent view tints its name with it. The agent can
-give every session in a project folder a colour of its own, without anyone typing `/color`:
+give every session in a project a colour of its own, without anyone typing `/color`:
 
 ```sh
 pooltime agent set --project-color ~/git/example-app=green --project-color ~/git/example-tool=blue
 ```
 
-That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
+That is `[colors]` in `agent.toml`. A repo is kept by its git remote, so it is the same project on
+every machine, wherever each keeps it; a folder that isn't a repo's top folder is kept by its path
+(`~`-expanded and resolved). A remote works on the command line too
+(`--project-color github.com/acme/example-app=green`):
 
 ```toml
 [colors]
-"/Users/me/git/example-app" = "green"
-"/Users/me/git/example-tool" = "blue"
+"github.com/acme/example-app" = "green"
+"/Users/me/notes" = "blue"
 ```
 
-- A session matches when its working folder or project folder is the folder or anywhere under it,
-  so git worktrees inside the repo (`.claude/worktrees/x`) match too. Folders are compared whole:
-  `example-app-2` is not under `example-app`. The deepest matching folder wins.
+- A session matches a repo when its working folder or project folder is in a checkout of it, git
+  worktrees included, and a folder when it is that folder or anywhere under it (compared whole:
+  `example-app-2` is not under `example-app`). The deepest match wins, so a folder inside a repo can
+  have a colour of its own.
 - The colour is set once, the first time the agent sees a session without one, in every profile the
   agent serves (each in its own settings folder). It is stored where `/color` stores it (`color` in
   the session's `jobs/<id>/state.json`), so agent view, the session's prompt bar and pooltime's own
@@ -901,13 +905,13 @@ That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
 - A colour a session already has is never replaced, and a session whose colour you reset
   (`/color default`) is not coloured again: the agent remembers which sessions it has handled in
   `fleet/session-colors.json` (the newest 5,000).
-- A running agent picks up changed folders within seconds, no restart needed.
-- With [config sync through the fleet server](#through-the-fleet-server) on, the folders are the
-  same on every machine: set them on any machine and the others follow, so a session gets its
-  colour wherever it starts. Home paths are swapped for each machine's own home
-  (`~/git/example-app` on the laptop is `~/git/example-app` on a mini whatever its user is called);
-  a folder outside home is shared as it is. Folders set on different machines merge, and a
-  machine that first syncs keeps its own folders too (the fleet's colour wins where both name one).
+- A running agent picks up a change within seconds, no restart needed.
+- With [config sync through the fleet server](#through-the-fleet-server) on, the colours are the same
+  on every machine: set them on any machine and the others follow, so a session gets its colour
+  wherever it starts. Folders under home are fitted to each machine's own home, but a machine that
+  keeps such a folder somewhere else doesn't match it (a repo it does). Projects set on different
+  machines merge, and a machine that first syncs keeps its own too (the fleet's colour wins where
+  both name one).
 
 ### Quick reply, pins, order, removal
 
@@ -3196,7 +3200,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 | Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) unless `[share] repo_permissions = true`, and pooltime's own `statusLine` there (`pooltime statusline --project`) always does: each machine puts its own in |
 | The status line inside pooltime's | the command the pooltime status line runs before its own part, so every machine shows the same line |
 | Scripts the status line or a hook runs | the same files in the config dir: a file at its top with a script extension (`statusline-command.sh`, `notify.sh`, `.py`, `.js`…) or under `scripts/` or `bin/`, named by the `statusLine` command, its inner one or a hook command; the executable bit kept |
-| [Default colours by folder](#default-colours-by-folder) | `[colors]` in the agent's `agent.toml`, home paths fitted to each machine |
+| [Default colours by project](#default-colours-by-project) | `[colors]` in the agent's `agent.toml`, home paths fitted to each machine |
 | Plugins | enabled plugins this machine lacks are installed, for the user or for a repo; a marketplace it doesn't know is added first |
 | Whether Claude Code's diff panel is closed | `plugins/store/cc-plugin-diff_builtin-*.json`, the built-in diff mod's own store: Claude Code opens the panel by itself once Claude edits a file in a terminal 144 columns wide or more, until you close it, so a panel you closed on one machine stays closed in sessions on the others (and one you open again with `/diff` opens there too). Other mods' stores stay on each machine |
 
