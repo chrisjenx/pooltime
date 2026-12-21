@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.45.0](https://github.com/chrisjenx/pooltime/compare/v1.44.1...v1.45.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a move's commits go over pooltime ssh, then the pack, then the git remote ([#279](https://github.com/chrisjenx/pooltime/issues/279)) ([291340a](https://github.com/chrisjenx/pooltime/commit/291340a497ca1adf1457fbdddae2b349187ed000))
+
+
+### Bug Fixes
+
+* **view:** remote images, audio and video load, and media opens in the Mac's own apps ([#273](https://github.com/chrisjenx/pooltime/issues/273)) ([8b7238c](https://github.com/chrisjenx/pooltime/commit/8b7238c13b058e49f39dd5359e7365063ad1af6d))
+
 ## [1.44.1](https://github.com/chrisjenx/pooltime/compare/v1.44.0...v1.44.1) (2026-12-21)
 
 
