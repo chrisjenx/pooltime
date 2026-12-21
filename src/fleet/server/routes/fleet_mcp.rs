@@ -1544,6 +1544,26 @@ mod tests {
                 "{r}"
             );
         }
+        // Both minis answer the survey and the check (nothing blocks), so the move starts.
+        {
+            use crate::fleet::proto::{Command, CommandResult, MoveSurvey};
+            answer_commands(&state, "mini-1", |c| match c {
+                Command::MoveSurvey { .. } => CommandResult {
+                    ok: true,
+                    move_survey: Some(MoveSurvey::default()),
+                    ..Default::default()
+                },
+                _ => CommandResult {
+                    ok: true,
+                    ..Default::default()
+                },
+            });
+            answer_commands(&state, "mini-2", |_| CommandResult {
+                ok: true,
+                move_check: Some(vec![]),
+                ..Default::default()
+            });
+        }
         let r = move_call(
             &state,
             &laptop,
