@@ -593,25 +593,43 @@ pub enum AgentCredentialsCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentMcpCmd {
-    /// Sign the fleet server in again to NAME, an MCP server it already brokers, at the same
-    /// URL (e.g. after `needs_login`): prints a link to open on any device (a phone works).
-    /// Adding a server, or pointing a name at another URL, is done on the fleet server
-    /// (`pooltime server mcp login`).
+    /// Sign the fleet server in to NAME, as Claude Code signs in to it here: run it on the
+    /// machine with the browser. Any remote MCP server this profile uses: a plugin's, the user
+    /// scope's, a project's `.mcp.json` or local scope (bound to that repo: inside a repo that
+    /// defines NAME, that repo's). The browser comes back to this machine
+    /// (`http://localhost:PORT/callback`), which hands the sign-in to the fleet server: a
+    /// server's `oauth` block (Slack's plugin) gives the client id and port, so no app of yours;
+    /// any other registers a client dynamically, on a free port. A name the broker has is signed
+    /// in again at its URL; a new one needs this machine allowed to add names
+    /// (`pooltime server secret allow-adopt MACHINE`). Pointing a name at another URL is done on
+    /// the fleet server (`pooltime server mcp login`).
     Login {
-        name: String,
-        /// The URL it is brokered at (default: the one the fleet server has for NAME); another
-        /// URL is refused.
+        #[arg(required_unless_present = "all")]
+        name: Option<String>,
+        /// Every remote server this profile and its projects use, one browser sign-in at a
+        /// time, except ones the broker has and that work, and names kept here
+        /// (`agent mcp use --skip`).
+        #[arg(long, conflicts_with_all = ["name", "url", "repo", "client_id", "client_secret", "callback_port"])]
+        all: bool,
+        /// With --all: only list what would be signed in, and what is left and why.
+        #[arg(long, requires = "all")]
+        dry_run: bool,
+        /// The URL (default: the broker's for NAME, else the configured one); another URL than
+        /// the broker's is refused.
         #[arg(long)]
         url: Option<String>,
         /// The profile id it is brokered for (default: this agent's default profile).
         #[arg(long)]
         profile: Option<String>,
-        /// The repo a repo-bound sign-in is for (its git remote, `github.com/OWNER/REPO`, or
-        /// its config sync key), as `pooltime server mcp login --repo` bound it.
+        /// The repo a project's sign-in is bound to (its git remote, `github.com/OWNER/REPO`,
+        /// or its config sync key). Default: the current repo, when it defines NAME (or the
+        /// broker has NAME for it).
         #[arg(long, value_name = "REPO")]
         repo: Option<String>,
         /// A client id registered with the server, for servers without dynamic client
-        /// registration (its redirect URL: `pooltime server mcp callback-url`).
+        /// registration (its redirect URL: `http://localhost:PORT/callback` with
+        /// --callback-port, else `pooltime server mcp callback-url`). Default: the server's
+        /// `oauth.clientId` in its config (a plugin's .mcp.json).
         #[arg(long)]
         client_id: Option<String>,
         /// Also read a client secret for --client-id from stdin (a terminal gets a hidden
@@ -621,7 +639,21 @@ pub enum AgentMcpCmd {
         /// OAuth scopes to ask for (space-separated); default: what the server advertises.
         #[arg(long)]
         scope: Option<String>,
+        /// The localhost port the browser comes back to (default: the config's
+        /// `oauth.callbackPort`, else a free one).
+        #[arg(long, value_name = "PORT")]
+        callback_port: Option<u16>,
+        /// Don't wait for the browser here, only print the link (to open on another device;
+        /// the default in an SSH session): with a config's localhost callback, finish with
+        /// `pooltime agent mcp finish` and the address the browser ended on; without one, the
+        /// browser comes back to the fleet server's public URL.
+        #[arg(long)]
+        no_listen: bool,
     },
+    /// Finish a sign-in whose browser came back to a localhost address nothing listened on:
+    /// give the whole address the browser ended on (`http://localhost:PORT/callback?code=…`),
+    /// or nothing to paste it (hidden).
+    Finish { url: Option<String> },
     /// List the fleet server's brokered MCP servers and which this machine uses.
     List,
     /// Whether this machine uses brokered servers: `auto` (every role but `light`), `on` or
@@ -970,8 +1002,103 @@ async fn agent_credentials(dir: &std::path::Path, cmd: AgentCredentialsCmd) -> a
     }
 }
 
+/// One broker sign-in from this machine (`agent mcp login`): with a localhost callback (the
+/// config's port, else a free one), bind it, have the fleet server start the sign-in, open the
+/// browser and relay what comes back; with `no_listen`, only print the link. Whether it signed
+/// in (a printed link counts).
+async fn broker_login(
+    cfg: &AgentConfig,
+    profile: &str,
+    name: &str,
+    mut req: crate::fleet::proto::McpLoginRequest,
+    r: &agent::mcp_login::Resolved,
+    no_listen: bool,
+) -> anyhow::Result<bool> {
+    use crate::fleet::proto::{McpFinishAnswer, McpLoginAnswer};
+    use agent::mcp_login;
+    if r.from_config {
+        println!(
+            "  with its config's own client (oauth.clientId{}): no app of yours needed",
+            r.callback_port
+                .map(|p| format!(", callback port {p}"))
+                .unwrap_or_default()
+        );
+    }
+    // Bound before the sign-in starts: a busy port stops it before anything happens. With no
+    // port of the config's, a free one (the client is registered dynamically with it).
+    let bound = if no_listen {
+        None
+    } else {
+        let b = mcp_login::bind(r.callback_port.unwrap_or(0))?;
+        req.callback_port = Some(b.port());
+        Some(b)
+    };
+    let body = fleet_call(
+        cfg,
+        reqwest::Method::POST,
+        &format!("/fleet/v1/mcp-broker/{profile}/{name}/login"),
+        Some(serde_json::to_value(&req)?),
+    )
+    .await?;
+    let a: McpLoginAnswer = serde_json::from_slice(&body)?;
+    let Some(port) = req.callback_port else {
+        super::server::print_login_link(name, &a.authorize_url, a.expires_ms);
+        return Ok(true);
+    };
+    let want = crate::fleet::server::mcp::local_redirect_uri(port);
+    anyhow::ensure!(
+        a.redirect_uri.as_deref() == Some(want.as_str()),
+        "the fleet server is too old to sign in with a localhost callback (it would send the \
+         browser to itself): update pooltime there (pooltime fleet update)"
+    );
+    let Some(bound) = bound else {
+        println!(
+            "Open this link in a browser to sign the fleet server in to {name}:\n\n{}\n",
+            a.authorize_url
+        );
+        println!(
+            "The browser then ends on {want}?code=… (a page that doesn't load): copy that whole \
+             address and run pooltime agent mcp finish (or pooltime server mcp finish) with it, \
+             within 10 minutes."
+        );
+        return Ok(true);
+    };
+    let state = mcp_login::state_of(&a.authorize_url)?;
+    println!(
+        "Sign in in the browser (opening it now; or open this link on this machine):\n\n{}\n",
+        a.authorize_url
+    );
+    let _ = super::client::open_browser(&a.authorize_url);
+    println!(
+        "waiting for the browser on {want} (up to {} minutes)…",
+        mcp_login::LOCAL_WAIT.as_secs() / 60
+    );
+    let rcfg = std::sync::Arc::new(cfg.clone());
+    let relay: mcp_login::Relay = std::sync::Arc::new(move |req| {
+        let cfg = rcfg.clone();
+        Box::pin(async move {
+            let body = fleet_call(
+                &cfg,
+                reqwest::Method::POST,
+                "/fleet/v1/mcp-broker/finish",
+                Some(serde_json::to_value(&req)?),
+            )
+            .await?;
+            Ok(serde_json::from_slice::<McpFinishAnswer>(&body)?)
+        })
+    });
+    let a = mcp_login::catch(bound, state, relay, mcp_login::LOCAL_WAIT).await?;
+    let (ok, msg) = mcp_login::describe(&a, name);
+    if ok {
+        println!("{msg}");
+    } else {
+        eprintln!("{msg}");
+    }
+    Ok(ok)
+}
+
 async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i32> {
-    use crate::fleet::proto::{McpBrokerList, McpLoginAnswer, McpLoginRequest};
+    use crate::fleet::proto::{McpBrokerList, McpFinishAnswer, McpLoginRequest};
     if let AgentMcpCmd::Header { fleet_dir } = cmd {
         use std::io::IsTerminal;
         anyhow::ensure!(
@@ -1000,67 +1127,200 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
         AgentMcpCmd::Header { .. } => unreachable!("answered above"),
         AgentMcpCmd::Login {
             name,
+            all,
+            dry_run,
             url,
             profile,
             repo,
             client_id,
             client_secret,
             scope,
+            callback_port,
+            no_listen,
         } => {
+            use agent::mcp_login;
+            // Over SSH (or with no display) the browser isn't on this machine: its localhost
+            // never sees the callback, so only print the link, as with --no-listen.
+            let no_listen = no_listen || {
+                let far = super::client::headless();
+                if far {
+                    println!(
+                        "no browser on this machine (an SSH session): printing the link only; run \
+                         this on the machine with the browser to have it caught there"
+                    );
+                }
+                far
+            };
             let repo = repo
                 .as_deref()
                 .map(crate::fleet::server::mcp::repo_key_arg)
                 .transpose()?;
-            let profile = match profile {
-                Some(p) => p,
-                None => default_profile_id(&cfg)?,
+            let home = crate::config::home_dir().unwrap_or_default();
+            let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
+            let prof = match &profile {
+                Some(p) => set.get(p).unwrap_or(set.default()),
+                None => set.default(),
             };
-            let client_secret = if client_secret {
-                Some(super::server::read_secret_value("the client secret")?)
-            } else {
-                None
+            let profile = profile.unwrap_or_else(|| prof.id.clone());
+            let cj = crate::claude_code::Profile::from_dir(&prof.dir, &home).claude_json;
+            let json = match std::fs::read(&cj) {
+                Ok(b) => serde_json::from_slice(&b)
+                    .with_context(|| format!("{} isn't JSON", cj.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", cj.display())),
             };
-            let url = match url {
-                Some(u) => u,
-                None => {
-                    let body = fleet_call(
-                        &cfg,
-                        reqwest::Method::GET,
-                        &format!("/fleet/v1/mcp-broker?profile={profile}&repos=1"),
-                        None,
-                    )
-                    .await?;
-                    let l: McpBrokerList = serde_json::from_slice(&body)?;
-                    match l
-                        .servers
-                        .into_iter()
-                        .find(|s| s.name == name && s.repo == repo)
-                    {
-                        Some(s) => s.url,
-                        None => anyhow::bail!(
-                            "{name} isn't brokered for {profile}: add it on the fleet server \
-                             (pooltime server mcp login {name} --url URL)"
-                        ),
-                    }
+            let plugins = agent::mcp::plugin_servers(&prof.dir);
+            // The repo this runs in: its `.mcp.json` is read too, and its servers are meant.
+            let roots = cfg.sync_folders().1;
+            let here_dir = std::env::current_dir().ok().and_then(|d| {
+                let o = crate::fleet::git::git(&d, &["rev-parse", "--show-toplevel"]).ok()?;
+                o.status
+                    .success()
+                    .then(|| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            });
+            let here = here_dir
+                .as_deref()
+                .and_then(|d| agent::sync::repo_key(d, &roots));
+            let key = |d: &std::path::Path| agent::sync::repo_key(d, &roots);
+            let extra: Vec<std::path::PathBuf> = here_dir.into_iter().collect();
+            let (targets, notes) = mcp_login::targets(&mcp_login::Sources {
+                claude_json: &json,
+                plugins: &plugins,
+                extra_folders: &extra,
+                repo_key: &key,
+            });
+            let body = fleet_call(
+                &cfg,
+                reqwest::Method::GET,
+                &format!("/fleet/v1/mcp-broker?profile={profile}&repos=1"),
+                None,
+            )
+            .await?;
+            let on_broker: Vec<_> = serde_json::from_slice::<McpBrokerList>(&body)?.servers;
+            let req_for =
+                |r: &mcp_login::Resolved, client_secret: Option<String>| McpLoginRequest {
+                    url: r.url.clone(),
+                    client_id: r.client_id.clone(),
+                    client_secret,
+                    scope: scope.clone(),
+                    repo: r.repo.clone(),
+                    callback_port: r.callback_port,
+                };
+            if !all {
+                let name = name.context("a server name, or --all")?;
+                let r = mcp_login::resolve(
+                    &name,
+                    &mcp_login::Flags {
+                        url,
+                        client_id,
+                        callback_port,
+                        client_secret,
+                        repo,
+                    },
+                    here.as_deref(),
+                    &on_broker,
+                    &targets,
+                )?;
+                let client_secret = if client_secret {
+                    Some(super::server::read_secret_value("the client secret")?)
+                } else {
+                    None
+                };
+                println!("signing the fleet server in to {}", r.label(&name));
+                let req = req_for(&r, client_secret);
+                let ok = broker_login(&cfg, &profile, &name, req, &r, no_listen).await?;
+                return Ok(if ok { 0 } else { 1 });
+            }
+            let mut todo = Vec::new();
+            for t in &targets {
+                match mcp_login::plan_all(t, &on_broker, &cfg.mcp_broker.skip) {
+                    mcp_login::Plan::SignIn => todo.push(t.clone()),
+                    mcp_login::Plan::Skip(why) => println!("  skip {}: {why}", t.label()),
                 }
+            }
+            for n in &notes {
+                println!("  skip {}: {}", n.label, n.why);
+            }
+            if todo.is_empty() {
+                println!("nothing to sign in: the broker has every server this profile uses");
+                return Ok(0);
+            }
+            println!(
+                "{} to sign in, one browser sign-in each: {}",
+                todo.len(),
+                todo.iter()
+                    .map(mcp_login::Target::label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if dry_run {
+                return Ok(0);
+            }
+            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            for (i, t) in todo.iter().enumerate() {
+                println!("\n[{}/{}] {}  {}", i + 1, todo.len(), t.label(), t.url);
+                let r = mcp_login::resolve(
+                    &t.name,
+                    &mcp_login::Flags {
+                        repo: t.repo.clone(),
+                        ..Default::default()
+                    },
+                    None,
+                    &on_broker,
+                    &targets,
+                );
+                let ok = match r {
+                    Ok(r) => {
+                        broker_login(&cfg, &profile, &t.name, req_for(&r, None), &r, no_listen)
+                            .await
+                            .unwrap_or_else(|e| {
+                                eprintln!("{e:#}");
+                                false
+                            })
+                    }
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        false
+                    }
+                };
+                if ok { &mut done } else { &mut failed }.push(t.label());
+            }
+            println!(
+                "\nsigned in: {}",
+                if done.is_empty() {
+                    "none".into()
+                } else {
+                    done.join(", ")
+                }
+            );
+            if !failed.is_empty() {
+                println!("not signed in: {}", failed.join(", "));
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        AgentMcpCmd::Finish { url } => {
+            let pasted = match url {
+                Some(u) => u,
+                None => super::server::read_secret_value("the address the browser ended on")?,
             };
-            let req = McpLoginRequest {
-                url,
-                client_id,
-                client_secret,
-                scope,
-                repo,
-            };
+            let req = agent::mcp_login::finish_request(&pasted)?;
             let body = fleet_call(
                 &cfg,
                 reqwest::Method::POST,
-                &format!("/fleet/v1/mcp-broker/{profile}/{name}/login"),
+                "/fleet/v1/mcp-broker/finish",
                 Some(serde_json::to_value(&req)?),
             )
             .await?;
-            let a: McpLoginAnswer = serde_json::from_slice(&body)?;
-            super::server::print_login_link(&name, &a.authorize_url, a.expires_ms);
-            Ok(0)
+            let a: McpFinishAnswer = serde_json::from_slice(&body)?;
+            let (ok, msg) = agent::mcp_login::describe(&a, "the server");
+            if ok {
+                println!("{msg}");
+                Ok(0)
+            } else {
+                eprintln!("{msg}");
+                Ok(1)
+            }
         }
         AgentMcpCmd::List => {
             let body = fleet_call(

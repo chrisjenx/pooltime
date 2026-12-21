@@ -9,8 +9,9 @@
 //!   tools [`pool_tool_allowed`] lets through (`tools/list` filtered, `tools/call` refused).
 //! - `GET /fleet/v1/mcp-callback`: where the browser comes back after a sign-in (no token, no
 //!   protocol header: a browser). Takes only a `state` it issued, once.
-//! - `/fleet/v1/mcp-broker…`: list, start a sign-in, sign out, adopt a machine's own sign-in
-//!   (protocol header, machine or admin tokens).
+//! - `/fleet/v1/mcp-broker…`: list, start a sign-in, sign out, adopt a machine's own sign-in,
+//!   finish a sign-in whose browser came back to a machine's localhost (protocol header, machine
+//!   or admin tokens).
 //!
 //! Bodies, tokens, codes and states are never logged.
 
@@ -27,7 +28,8 @@ use serde::Deserialize;
 
 use super::{authenticate, internal, json_body, ApiError, Shared};
 use crate::fleet::proto::{
-    McpAdoptAnswer, McpAdoptRequest, McpBrokerList, McpLoginAnswer, McpLoginRequest, POOL_MCP_PATH,
+    McpAdoptAnswer, McpAdoptRequest, McpBrokerList, McpFinishAnswer, McpFinishRequest,
+    McpLoginAnswer, McpLoginRequest, POOL_MCP_PATH,
 };
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::mcp::{self, Broker, Callback, TokenError, CALLBACK_PATH};
@@ -60,6 +62,7 @@ const FORWARD_RESPONSE: &[&str] = &[
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
         .route("/fleet/v1/mcp-broker", get(list))
+        .route("/fleet/v1/mcp-broker/finish", post(finish))
         .route(
             "/fleet/v1/mcp-broker/{profile}/{name}",
             axum::routing::delete(logout),
@@ -193,8 +196,48 @@ fn at_repo(repo: &str) -> String {
     }
 }
 
+/// Whether `machine` may add names of `profile` to the broker: `(named, signs_in)`, named with
+/// `pooltime server mcp allow-adopt` for the profile, or the machine the owner signs in on
+/// (`pooltime server secret allow-adopt`) for a profile it reports serving. Never the work
+/// profile (the caller checks [`refused_profile`]).
+async fn machine_may_add(
+    state: &FleetState,
+    b: &Broker,
+    machine: &str,
+    profile: &str,
+) -> Result<(bool, bool), ApiError> {
+    let serves = state
+        .reported_profiles(machine)
+        .iter()
+        .any(|x| x == profile);
+    let (store, n, pr) = (b.store.clone(), machine.to_owned(), profile.to_owned());
+    let sync = state.sync.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
+        let named = store.may_adopt(&n, &pr)?;
+        let signs_in = serves && sync.is_some_and(|s| s.may_adopt_secrets(&n).unwrap_or(false));
+        Ok((named, signs_in))
+    })
+    .await
+    .map_err(|e| internal(e.into()))?
+    .map_err(internal)
+}
+
+/// A work profile, whose sign-ins belong to another account: no machine adds to it.
+fn refused_profile(state: &FleetState, profile: &str) -> bool {
+    profile == mcp::WORK_PROFILE
+        || state
+            .settings
+            .adopt_refused_profiles
+            .iter()
+            .any(|x| x == profile)
+}
+
 /// `POST /fleet/v1/mcp-broker/{profile}/{name}/login`: discover, register and answer the link
-/// to open. Admins: any name and URL; machines: an existing name, at its URL, again. Nothing is stored for the server itself until the callback succeeds.
+/// to open. Admins: any name and URL. Machines: an existing name, at its URL, again; and a new
+/// name when the owner lets that machine add names of the profile (the same grant `adopt`
+/// takes: a machine that may hand the broker its own sign-in to a new server may as well sign
+/// the broker in to it), never in the work profile nor at a private address. Nothing is stored
+/// for the server itself until the callback succeeds.
 async fn login(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -213,12 +256,28 @@ async fn login(
         .map_err(|e| internal(e.into()))?
         .map_err(internal)?;
     // What machines run and where their MCP traffic goes is the owner's call: a machine token
-    // may only sign an existing name in again at the same URL (after `needs_login`). A new name,
-    // or another URL, takes an admin token or `pooltime server mcp login` on the server.
+    // may sign an existing name in again at the same URL (after `needs_login`), and add a new
+    // name only with the owner's grant to add names (`allow-adopt`). Another URL takes an admin
+    // token or `pooltime server mcp login` on the server.
     if p.role != Role::Admin {
         let at = at_repo(&repo);
         let refused = match &existing {
-            None => Some(format!("{name}{at} isn't brokered yet: add it on the fleet server (pooltime server mcp login {name} --url URL) or with an admin token")),
+            None if refused_profile(&state, &profile) => Some(format!(
+                "{profile}: a work profile's servers are added on the fleet server only (pooltime server mcp login {name} --url URL)"
+            )),
+            None => {
+                let (named, signs_in) = machine_may_add(&state, b, &p.name, &profile).await?;
+                let private = mcp::check_url(&req.url)
+                    .map(|u| mcp::private_target(&u))
+                    .unwrap_or(false);
+                if !(named || signs_in) {
+                    Some(format!("{name}{at} isn't brokered yet: add it on the fleet server (pooltime server mcp login {name} --url URL), or let this machine add names there once (pooltime server secret allow-adopt {}, or server mcp allow-adopt {} --profile {profile})", p.name, p.name))
+                } else if private && !b.machines_reach_private() {
+                    Some(format!("{name}: a server on the fleet server's own machine or a private address is added by an admin only"))
+                } else {
+                    None
+                }
+            }
             Some(g) if !mcp::same_url(&g.url, &req.url) => Some(format!("{name}{at} is signed in to another URL: only an admin (or pooltime server mcp login on the server) may change it")),
             Some(_) => None,
         };
@@ -226,14 +285,71 @@ async fn login(
             return Err(ApiError::new(StatusCode::FORBIDDEN, why));
         }
     }
-    let redirect = mcp::redirect_uri(&public_base(&state)?);
+    // A localhost callback comes back to the machine with the browser, not to this server.
+    let redirect = match req.callback_port {
+        Some(port) => mcp::local_redirect_uri(port),
+        None => mcp::redirect_uri(&public_base(&state)?),
+    };
     let (authorize_url, expires_ms) = mcp::start_login(b, &profile, &name, &req, &redirect)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    tracing::info!(by = %p.name, profile = %profile, server = %name, repo = %repo, "mcp broker: sign-in started");
+    tracing::info!(by = %p.name, profile = %profile, server = %name, repo = %repo, local = req.callback_port.is_some(), "mcp broker: sign-in started");
     Ok(Json(McpLoginAnswer {
         authorize_url,
         expires_ms,
+        redirect_uri: Some(redirect),
+    }))
+}
+
+/// `POST /fleet/v1/mcp-broker/finish`: finish a sign-in whose browser came back to a machine's
+/// localhost (`pooltime agent mcp login`, which caught it, or `agent mcp finish URL`). The
+/// `state` is the capability, as on the public callback (issued once, one-shot, expiring); the
+/// caller must still hold a machine or admin token. Runs as its own task, so a machine that
+/// stops waiting never stops it between the code exchange and the save. The body holds the
+/// code: never logged.
+async fn finish(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<McpFinishAnswer>, ApiError> {
+    let p = machine_or_admin(&state, &headers)?;
+    let b = broker(&state)?.clone();
+    let req: McpFinishRequest = json_body(&body, r#"{"state": "…", "code": "…"}"#)?;
+    if req.state.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "no sign-in state: relay the address the browser came back to",
+        ));
+    }
+    let done = tokio::spawn(async move {
+        mcp::finish_login(&b, &req.state, req.code.as_deref(), req.error.as_deref()).await
+    })
+    .await
+    .map_err(|e| internal(anyhow::anyhow!("the sign-in task failed: {e}")))?;
+    Ok(Json(match done {
+        Callback::SignedIn {
+            profile,
+            name,
+            repo,
+        } => {
+            tracing::info!(by = %p.name, profile = %profile, server = %name, "mcp broker: a localhost sign-in was relayed");
+            McpFinishAnswer {
+                outcome: "signed-in".into(),
+                profile: Some(profile),
+                name: Some(name),
+                repo: Some(repo).filter(|r| !r.is_empty()),
+                error: None,
+            }
+        }
+        Callback::UnknownState => McpFinishAnswer {
+            outcome: "unknown-state".into(),
+            ..Default::default()
+        },
+        Callback::Failed(why) => McpFinishAnswer {
+            outcome: "failed".into(),
+            error: Some(why),
+            ..Default::default()
+        },
     }))
 }
 
@@ -330,10 +446,7 @@ async fn adopt_inner(
     )?;
     let admin = p.role == Role::Admin;
     // A work profile's sign-ins belong to another account: never a machine's to hand over.
-    if !admin
-        && (profile == mcp::WORK_PROFILE
-            || state.settings.adopt_refused_profiles.contains(&profile))
-    {
+    if !admin && refused_profile(&state, &profile) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!("{profile}: a work profile's sign-ins are never adopted from a machine"),
@@ -341,23 +454,10 @@ async fn adopt_inner(
     }
     // The sign-in machine's grant covers only the profiles it serves itself (as it reports
     // them), so it never adds names to another account's profile.
-    let serves = state
-        .reported_profiles(&p.name)
-        .iter()
-        .any(|x| x == &profile);
     let (allowed, sign_in_machine) = if admin {
         (true, false)
     } else {
-        let (store, n, pr) = (b.store.clone(), p.name.clone(), profile.clone());
-        let sync = state.sync.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
-            let named = store.may_adopt(&n, &pr)?;
-            let signs_in = serves && sync.is_some_and(|s| s.may_adopt_secrets(&n).unwrap_or(false));
-            Ok((named, signs_in))
-        })
-        .await
-        .map_err(|e| internal(e.into()))?
-        .map_err(internal)?
+        machine_may_add(&state, b, &p.name, &profile).await?
     };
     let may_add = allowed || sign_in_machine;
     let by_grant = sign_in_machine && !allowed;

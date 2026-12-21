@@ -1385,6 +1385,54 @@ pub fn self_test(entry: &Value) -> std::result::Result<(), String> {
 /// warning: its deny entry may not catch the server meant.
 pub fn plugin_urls(config_dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    for s in plugin_servers(config_dir) {
+        if let Some(u) = deny_url(&s.url) {
+            let pair = (s.plugin, u);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
+/// A server definition's `oauth` block (Claude Code's, in any scope's config or a plugin's
+/// `.mcp.json`): the pre-registered client id it signs in with and the localhost port that
+/// client's redirect is registered for (`http://localhost:PORT/callback`).
+pub fn oauth_block(def: &Value) -> (Option<String>, Option<u16>) {
+    let oauth = def.get("oauth");
+    let client_id = oauth
+        .and_then(|o| o.get("clientId"))
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned);
+    let callback_port = oauth
+        .and_then(|o| o.get("callbackPort"))
+        .and_then(|p| p.as_u64().or_else(|| p.as_str()?.parse().ok()))
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0);
+    (client_id, callback_port)
+}
+
+/// An installed plugin's remote MCP server, as its `.mcp.json` defines it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginServer {
+    pub plugin: String,
+    /// Whether the profile's settings turn the plugin on (`enabledPlugins["<plugin>@<market>"]`).
+    pub enabled: bool,
+    /// The server's name (Claude Code shows it as `plugin:<plugin>:<name>`; brokered as `<name>`).
+    pub name: String,
+    pub url: String,
+    /// Its `oauth` block: the public client id it signs in with (Slack's plugin ships one: the
+    /// server offers no dynamic registration) and the localhost port that client's redirect is
+    /// registered for (`http://localhost:PORT/callback`).
+    pub client_id: Option<String>,
+    pub callback_port: Option<u16>,
+}
+
+/// Every installed plugin's remote MCP server (`plugins/cache/<market>/<plugin>/<version>/
+/// .mcp.json`), the most recently installed version first.
+pub fn plugin_servers(config_dir: &Path) -> Vec<PluginServer> {
     let cache = config_dir.join("plugins").join("cache");
     let dirs = |p: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(p)
@@ -1395,29 +1443,63 @@ pub fn plugin_urls(config_dir: &Path) -> Vec<(String, String)> {
             .filter(|p| p.is_dir())
             .collect()
     };
+    let enabled_plugins = std::fs::read(config_dir.join("settings.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("enabledPlugins").cloned())
+        .unwrap_or(Value::Null);
+    let mut found: Vec<(std::time::SystemTime, PluginServer)> = Vec::new();
     for market in dirs(&cache) {
+        let market_name = market
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         for plugin in dirs(&market) {
             let name = plugin
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let enabled = enabled_plugins
+                .get(format!("{name}@{market_name}"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             for version in dirs(&plugin) {
-                let Ok(b) = std::fs::read(version.join(".mcp.json")) else {
+                let file = version.join(".mcp.json");
+                let Ok(b) = std::fs::read(&file) else {
                     continue;
                 };
                 let Ok(v) = serde_json::from_slice::<Value>(&b) else {
                     continue;
                 };
+                let at = std::fs::metadata(&file)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
                 let servers = v.get("mcpServers").unwrap_or(&v);
-                for s in servers.as_object().into_iter().flat_map(|o| o.values()) {
-                    if let Some(u) = s.get("url").and_then(Value::as_str).and_then(deny_url) {
-                        let pair = (name.clone(), u);
-                        if !out.contains(&pair) {
-                            out.push(pair);
-                        }
-                    }
+                for (server, def) in servers.as_object().into_iter().flatten() {
+                    let Some(url) = def.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let (client_id, callback_port) = oauth_block(def);
+                    found.push((
+                        at,
+                        PluginServer {
+                            plugin: name.clone(),
+                            enabled,
+                            name: server.clone(),
+                            url: url.to_owned(),
+                            client_id,
+                            callback_port,
+                        },
+                    ));
                 }
             }
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut out: Vec<PluginServer> = Vec::new();
+    for (_, s) in found {
+        if !out.contains(&s) {
+            out.push(s);
         }
     }
     out
@@ -1844,6 +1926,55 @@ mod tests {
         assert_eq!(self_test(&ok), Ok(()));
         let bad = json!({"url": "https://f.example/x", "headersHelper": "echo nope >&2; exit 1"});
         assert_eq!(self_test(&bad), Err("it failed: nope".into()));
+    }
+
+    #[test]
+    fn a_plugins_oauth_block_gives_its_client_id_and_callback_port() {
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join("plugins/cache/market/slack/1.0.0");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(
+            v.join(".mcp.json"),
+            r#"{"mcpServers": {"slack": {"type": "http", "url": "https://mcp.slack.example/mcp",
+                "oauth": {"clientId": "1111.2222", "callbackPort": 3118}}}}"#,
+        )
+        .unwrap();
+        let v = d.path().join("plugins/cache/market/linear/abc");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(
+            v.join(".mcp.json"),
+            r#"{"linear": {"type": "http", "url": "https://mcp.linear.example/mcp"},
+                "local": {"command": "run-me"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"enabledPlugins": {"slack@market": true, "linear@market": false}}"#,
+        )
+        .unwrap();
+        let mut got = plugin_servers(d.path());
+        got.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            got,
+            vec![
+                PluginServer {
+                    plugin: "linear".into(),
+                    enabled: false,
+                    name: "linear".into(),
+                    url: "https://mcp.linear.example/mcp".into(),
+                    client_id: None,
+                    callback_port: None,
+                },
+                PluginServer {
+                    plugin: "slack".into(),
+                    enabled: true,
+                    name: "slack".into(),
+                    url: "https://mcp.slack.example/mcp".into(),
+                    client_id: Some("1111.2222".into()),
+                    callback_port: Some(3118),
+                },
+            ]
+        );
     }
 
     #[test]

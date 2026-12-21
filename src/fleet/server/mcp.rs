@@ -14,6 +14,13 @@
 //! ([`CALLBACK_PATH`]); the callback takes only a `state` it issued, once, within
 //! [`LOGIN_TTL_MS`].
 //!
+//! A server with no dynamic registration whose Claude Code plugin ships a public client id
+//! (Slack's: `oauth.clientId` and `callbackPort` in its `.mcp.json`) is signed in the way Claude
+//! Code signs that plugin in: that client id, no secret, PKCE, and the localhost redirect it is
+//! registered with ([`local_redirect_uri`]). The browser then comes back to the machine it runs
+//! on, whose agent relays the code (`POST /fleet/v1/mcp-broker/finish`, or
+//! `pooltime server mcp finish URL` with the address the browser ended on).
+//!
 //! Tokens, client secrets, codes and states never reach a log, an answer or CLI output: logs
 //! carry the profile, the server's name and an OAuth error code at most.
 
@@ -1372,6 +1379,79 @@ pub fn redirect_uri(base: &str) -> String {
     format!("{}{CALLBACK_PATH}", base.trim_end_matches('/'))
 }
 
+/// The path of a localhost callback ([`local_redirect_uri`]).
+pub const LOCAL_CALLBACK_PATH: &str = "/callback";
+
+/// The redirect of a sign-in with a localhost callback on `port`: exactly what Claude Code
+/// sends for a server configured with `callbackPort` (`http://localhost:PORT/callback`; its
+/// docs: servers match a registered redirect exactly, `127.0.0.1` is not the same).
+pub fn local_redirect_uri(port: u16) -> String {
+    format!("http://localhost:{port}{LOCAL_CALLBACK_PATH}")
+}
+
+/// What the browser came back with, from the address it ended on.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallbackParams {
+    pub state: String,
+    pub code: Option<String>,
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for CallbackParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackParams")
+            .field("code", &self.code.as_ref().map(|_| "…"))
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The `state`, `code` and `error` of the address a browser ended on after a sign-in
+/// (`http://localhost:3118/callback?code=…&state=…`, or just its query): for finishing a
+/// sign-in whose localhost callback nothing listened on (`pooltime server mcp finish`).
+pub fn parse_callback(pasted: &str) -> anyhow::Result<CallbackParams> {
+    let t = pasted.trim();
+    let u = reqwest::Url::parse(t)
+        .or_else(|_| {
+            reqwest::Url::parse(&format!("http://localhost/?{}", t.trim_start_matches('?')))
+        })
+        .map_err(|_| anyhow!("not the address the browser ended on"))?;
+    let mut p = CallbackParams {
+        state: String::new(),
+        code: None,
+        error: None,
+    };
+    for (k, v) in u.query_pairs() {
+        match k.as_ref() {
+            "state" => p.state = v.into_owned(),
+            "code" => p.code = Some(v.into_owned()).filter(|c| !c.is_empty()),
+            "error" => p.error = Some(v.into_owned()).filter(|e| !e.is_empty()),
+            _ => {}
+        }
+    }
+    anyhow::ensure!(
+        !p.state.is_empty(),
+        "that address carries no sign-in state: paste the whole address the browser ended on \
+         (http://localhost:PORT/callback?code=…&state=…)"
+    );
+    anyhow::ensure!(
+        p.code.is_some() || p.error.is_some(),
+        "that address carries no code: paste the whole address the browser ended on"
+    );
+    Ok(p)
+}
+
+/// Whether `u` is on loopback or a private address: only the owner (an admin) makes the broker
+/// reach those.
+pub fn private_target(u: &reqwest::Url) -> bool {
+    let private_ip = u
+        .host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| !allowed_ip(ip, false));
+    is_loopback_url(u) || private_ip
+}
+
 /// What discovery found: where to send the browser and get tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Discovered {
@@ -1408,6 +1488,14 @@ pub async fn start_login(
     );
     check_url(&req.url)?;
     check_url(redirect_uri).context("the callback URL")?;
+    if let Some(port) = req.callback_port {
+        anyhow::ensure!(port != 0, "--callback-port must be a port number (1-65535)");
+        anyhow::ensure!(
+            redirect_uri == local_redirect_uri(port),
+            "a sign-in with a localhost callback comes back to {}",
+            local_redirect_uri(port)
+        );
+    }
     let net = b.net_for(&req.url);
     let found = discover(net, &req.url, req.scope.clone()).await?;
     let client = match &req.client_id {
@@ -1425,8 +1513,11 @@ pub async fn start_login(
         },
         None => {
             let reg = found.registration_endpoint.as_deref().context(
-                "the server offers no dynamic client registration: register an OAuth app with it \
-                 (redirect URL as printed by `pooltime server mcp callback-url`) and pass --client-id",
+                "the server offers no dynamic client registration: pass the client id its Claude \
+                 Code plugin uses (`oauth.clientId` in the plugin's .mcp.json) with --client-id and \
+                 --callback-port (its `callbackPort`; `pooltime agent mcp login NAME` on the machine \
+                 with the plugin finds both), or register an OAuth app with it (redirect URL as \
+                 printed by `pooltime server mcp callback-url`) and pass --client-id",
             )?;
             register(net, reg, redirect_uri, &found).await?
         }
@@ -1723,18 +1814,11 @@ pub async fn adopt(
     }
     let u = check_url(&req.url).map_err(|e| invalid(format!("{e:#}")))?;
     // Only the owner may make the broker reach its own machine or a private address.
-    if !who.may_reach_private {
-        let private_ip = u
-            .host_str()
-            .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
-            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| !allowed_ip(ip, false));
-        if is_loopback_url(&u) || private_ip {
-            return Err(AdoptError::Forbidden(format!(
-                "{name}: a server on the fleet server's own machine or a private address is added \
-                 by an admin only"
-            )));
-        }
+    if !who.may_reach_private && private_target(&u) {
+        return Err(AdoptError::Forbidden(format!(
+            "{name}: a server on the fleet server's own machine or a private address is added \
+             by an admin only"
+        )));
     }
     let k = key(profile, name, &repo);
     let failed = |e: anyhow::Error| AdoptError::Failed(format!("{e:#}"));
@@ -2394,6 +2478,28 @@ async fn token_request(
                 OAuthError::Refused(code)
             } else {
                 OAuthError::Other(format!("HTTP {} {code}", status.as_u16()))
+            },
+        );
+    }
+    // Slack's token endpoint answers every error with a 200 `{"ok": false, "error": …}`.
+    if v.get("ok") == Some(&Value::Bool(false)) && v.get("access_token").is_none() {
+        let code = short(v.get("error").and_then(Value::as_str).unwrap_or(""));
+        return Err(
+            if matches!(
+                code.as_str(),
+                "invalid_grant"
+                    | "invalid_client"
+                    | "unauthorized_client"
+                    | "invalid_refresh_token"
+                    | "invalid_code"
+                    | "invalid_client_id"
+                    | "bad_client_secret"
+                    | "token_revoked"
+                    | "token_expired"
+            ) {
+                OAuthError::Refused(code)
+            } else {
+                OAuthError::Other(format!("error {code}"))
             },
         );
     }

@@ -50,6 +50,12 @@ struct Fake {
     refresh_delay: Mutex<Duration>,
     /// Run when a refresh is granted (to break the broker's store meanwhile).
     on_refresh: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Every token request's form.
+    forms: Mutex<Vec<std::collections::HashMap<String, String>>>,
+    /// Refuse a refresh as Slack does: HTTP 200, `{"ok": false, "error": …}`.
+    slack_errors: Mutex<bool>,
+    /// The redirect of every client registered.
+    registered: Mutex<Vec<String>>,
 }
 
 type F = Arc<Fake>;
@@ -88,9 +94,14 @@ async fn as_meta(State(f): State<F>) -> Response {
     .into_response()
 }
 
-async fn register(body: Bytes) -> Response {
+async fn register(State(f): State<F>, body: Bytes) -> Response {
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["redirect_uris"][0], format!("{PUBLIC}{CALLBACK_PATH}"));
+    let redirect = v["redirect_uris"][0].as_str().unwrap().to_owned();
+    assert!(
+        redirect == format!("{PUBLIC}{CALLBACK_PATH}") || redirect.starts_with("http://localhost:"),
+        "{redirect}"
+    );
+    f.registered.lock().unwrap().push(redirect);
     assert_eq!(v["token_endpoint_auth_method"], "none");
     (
         StatusCode::CREATED,
@@ -109,6 +120,7 @@ fn form(body: &[u8]) -> std::collections::HashMap<String, String> {
 
 async fn token(State(f): State<F>, body: Bytes) -> Response {
     let q = form(&body);
+    f.forms.lock().unwrap().push(q.clone());
     assert_eq!(q["client_id"], "cid-1");
     let base = f.base.lock().unwrap().clone();
     assert_eq!(q["resource"], format!("{base}/mcp"));
@@ -130,6 +142,10 @@ async fn token(State(f): State<F>, body: Bytes) -> Response {
             let wait = *f.refresh_delay.lock().unwrap();
             tokio::time::sleep(wait).await;
             if q["refresh_token"] != *f.refresh.lock().unwrap() {
+                if *f.slack_errors.lock().unwrap() {
+                    return axum::Json(json!({"ok": false, "error": "invalid_refresh_token"}))
+                        .into_response();
+                }
                 return (
                     StatusCode::BAD_REQUEST,
                     axum::Json(json!({"error": "invalid_grant", "error_description": "rotated"})),
@@ -2016,4 +2032,433 @@ fn an_adoption_a_stopped_server_left_halfway_is_undone_at_the_next_start() {
         "a finished one is kept"
     );
     assert!(b.store.unfinished_adoptions().unwrap().is_empty());
+}
+
+// --- Localhost callbacks (a plugin's public client, e.g. Slack's) -----------------------------
+
+impl Fx {
+    /// Start a sign-in with a pre-registered public client and a localhost callback, as
+    /// `pooltime agent mcp login` does for a plugin's server.
+    async fn start_local(&self, token: &str, f: &Fake, name: &str) -> Response {
+        self.call(
+            "POST",
+            &format!("/fleet/v1/mcp-broker/claude-personal/{name}/login"),
+            Some(token),
+            true,
+            &[],
+            Some(json!({
+                "url": format!("{}/mcp", f.base.lock().unwrap()),
+                "client_id": "cid-1",
+                "callback_port": 3118,
+            })),
+        )
+        .await
+    }
+
+    async fn finish(&self, token: &str, body: Value) -> Response {
+        self.call(
+            "POST",
+            "/fleet/v1/mcp-broker/finish",
+            Some(token),
+            true,
+            &[],
+            Some(body),
+        )
+        .await
+    }
+}
+
+#[test]
+fn a_localhost_redirect_is_the_one_claude_code_registers_and_a_pasted_address_is_read() {
+    assert_eq!(local_redirect_uri(3118), "http://localhost:3118/callback");
+    let p = parse_callback("http://localhost:3118/callback?code=c-1&state=s-1").unwrap();
+    assert_eq!(
+        (p.state.as_str(), p.code.as_deref(), p.error.as_deref()),
+        ("s-1", Some("c-1"), None)
+    );
+    assert!(
+        !format!("{p:?}").contains("c-1"),
+        "the code is never in Debug"
+    );
+    let p = parse_callback("state=s-2&error=access_denied").unwrap();
+    assert_eq!(p.error.as_deref(), Some("access_denied"));
+    assert!(parse_callback("http://localhost:3118/callback").is_err());
+    assert!(parse_callback("http://localhost:3118/callback?code=c").is_err());
+}
+
+#[tokio::test]
+async fn a_sign_in_with_a_plugin_client_and_a_localhost_callback_is_relayed_and_refreshed_without_a_secret(
+) {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    // A port of 0 is no port.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-personal/linear/login",
+            Some(&fx.admin),
+            true,
+            &[],
+            Some(json!({
+                "url": format!("{}/mcp", f.base.lock().unwrap()),
+                "client_id": "cid-1",
+                "callback_port": 0,
+            })),
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+    // No registration (the fake's would refuse this redirect): the plugin's client id.
+    let r = fx.start_local(&fx.admin, &f, "linear").await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["redirect_uri"], "http://localhost:3118/callback");
+    let link = reqwest::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+    let q: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+    assert_eq!(q["redirect_uri"], "http://localhost:3118/callback");
+    assert_eq!(q["client_id"], "cid-1");
+    assert_eq!(q["code_challenge_method"], "S256");
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    let state = q["state"].clone();
+
+    // The relay takes a machine or admin token, and a state it issued.
+    let r = fx
+        .finish(&fx.view, json!({"state": state, "code": "code-1"}))
+        .await;
+    assert_eq!(r.status(), 403);
+    let r = fx
+        .finish(&fx.machine, json!({"state": "made-up", "code": "code-1"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(v["outcome"], "unknown-state");
+    let r = fx
+        .finish(&fx.machine, json!({"state": state, "code": "code-1"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(v["outcome"], "signed-in");
+    assert_eq!(v["name"], "linear");
+    assert_eq!(v["profile"], "claude-personal");
+    // Used once.
+    let r = fx
+        .finish(&fx.machine, json!({"state": state, "code": "code-1"}))
+        .await;
+    let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(v["outcome"], "unknown-state");
+
+    // The code went with the localhost redirect, as a public client: no secret.
+    let exchange = f.forms.lock().unwrap()[0].clone();
+    assert_eq!(exchange["grant_type"], "authorization_code");
+    assert_eq!(exchange["redirect_uri"], "http://localhost:3118/callback");
+    assert!(!exchange.contains_key("client_secret"));
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.client.auth_method, "none");
+    assert_eq!(g.client.client_secret, None);
+
+    // A refresh: the client id alone.
+    let mut g = g;
+    g.expires_ms = 1;
+    b.store.save(&g).unwrap();
+    assert_eq!(fx.proxy_post(1).await.status(), 200);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+    let refresh = f.forms.lock().unwrap().last().unwrap().clone();
+    assert_eq!(refresh["grant_type"], "refresh_token");
+    assert_eq!(refresh["client_id"], "cid-1");
+    assert!(!refresh.contains_key("client_secret"));
+
+    // Slack refuses a refresh with a 200 and `ok: false`: a new sign-in, not a passing error.
+    *f.slack_errors.lock().unwrap() = true;
+    *f.refresh.lock().unwrap() = "something else".into();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.expires_ms = 1;
+    b.store.save(&g).unwrap();
+    assert_eq!(fx.proxy_post(2).await.status(), 503);
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.status, Status::NeedsLogin);
+    assert_eq!(g.error.as_deref(), Some("invalid_refresh_token"));
+}
+
+#[tokio::test]
+async fn a_pending_localhost_sign_in_keeps_its_redirect_and_finishes_from_a_pasted_address() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    let req = McpLoginRequest {
+        url: format!("{}/mcp", f.base.lock().unwrap()),
+        client_id: Some("cid-1".into()),
+        callback_port: Some(3118),
+        ..McpLoginRequest::default()
+    };
+    // The redirect must be the port's.
+    assert!(
+        start_login(b, "claude-personal", "linear", &req, &redirect_uri(PUBLIC))
+            .await
+            .is_err()
+    );
+    let (link, _) = start_login(
+        b,
+        "claude-personal",
+        "linear",
+        &req,
+        &local_redirect_uri(3118),
+    )
+    .await
+    .unwrap();
+    let q: std::collections::HashMap<_, _> = reqwest::Url::parse(&link)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    // What `pooltime server mcp finish` reads: the address the browser ended on.
+    let pasted = format!(
+        "http://localhost:3118/callback?code=code-1&state={}",
+        q["state"]
+    );
+    let p = parse_callback(&pasted).unwrap();
+    // The pending sign-in holds the localhost redirect (peeked at, then put back).
+    let pending = b
+        .store
+        .take_pending(&p.state, crate::util::now_ms())
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.redirect_uri, "http://localhost:3118/callback");
+    assert_eq!(pending.client.auth_method, "none");
+    b.store
+        .put_pending(&p.state, &pending, crate::util::now_ms())
+        .unwrap();
+    assert_eq!(
+        finish_login(b, &p.state, p.code.as_deref(), p.error.as_deref()).await,
+        Callback::SignedIn {
+            profile: "claude-personal".into(),
+            name: "linear".into(),
+            repo: String::new(),
+        }
+    );
+    assert_eq!(
+        f.forms.lock().unwrap()[0]["redirect_uri"],
+        "http://localhost:3118/callback"
+    );
+}
+
+#[tokio::test]
+async fn a_machine_adds_a_name_by_signing_in_only_with_the_owners_grant() {
+    let f = fake_upstream().await;
+    let fx = fleet_with(true);
+    let b = fx.state.mcp.as_ref().unwrap();
+    // The fake upstream is on loopback, which only admins may name outside tests.
+    b.loopback_for_machines.store(true, Ordering::SeqCst);
+    let r = fx.start_local(&fx.machine, &f, "slack").await;
+    assert_eq!(r.status(), 403);
+    let msg = String::from_utf8_lossy(&text(r).await).into_owned();
+    assert!(msg.contains("allow-adopt mini-1"), "{msg}");
+    // The machine the owner signs in on, for a profile it serves.
+    fx.serves("mini-1", &["claude-personal"]);
+    let sync = fx.state.sync.as_ref().unwrap();
+    assert!(sync.allow_secret_adopter("mini-1", true, 1).unwrap());
+    assert_eq!(fx.start_local(&fx.machine, &f, "slack").await.status(), 200);
+    // Never the work profile.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-work/slack/login",
+            Some(&fx.machine),
+            true,
+            &[],
+            Some(json!({"url": format!("{}/mcp", f.base.lock().unwrap()), "client_id": "cid-1", "callback_port": 3118})),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    // Nor (outside tests) a private address.
+    b.loopback_for_machines.store(false, Ordering::SeqCst);
+    let r = fx.start_local(&fx.machine, &f, "slack").await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("private address"));
+}
+
+#[tokio::test]
+async fn same_named_servers_of_two_repos_sign_in_refresh_and_proxy_apart() {
+    // Two repos' own `sentry` (another org, another account each), signed in from the laptop
+    // with a localhost callback and a dynamically registered client: two sign-ins, each bound
+    // to its repo, refreshed and proxied apart.
+    let (fa, fb) = (fake_upstream().await, fake_upstream().await);
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    let (ra, rb) = (
+        "git__example.com__acme__app-a",
+        "git__example.com__acme__app-b",
+    );
+    for (f, repo, port) in [(&fa, ra, 4101u16), (&fb, rb, 4102u16)] {
+        let r = fx
+            .call(
+                "POST",
+                "/fleet/v1/mcp-broker/claude-personal/sentry/login",
+                Some(&fx.admin),
+                true,
+                &[],
+                Some(json!({
+                    "url": format!("{}/mcp", f.base.lock().unwrap()),
+                    "repo": repo,
+                    "callback_port": port,
+                })),
+            )
+            .await;
+        assert_eq!(r.status(), 200);
+        let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+        let local = format!("http://localhost:{port}/callback");
+        assert_eq!(a["redirect_uri"], local.as_str());
+        // Registered dynamically with the localhost redirect, as Claude Code does.
+        assert_eq!(*f.registered.lock().unwrap(), vec![local.clone()]);
+        let link = reqwest::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+        let q: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+        assert_eq!(q["redirect_uri"], local);
+        *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+        let r = fx
+            .finish(&fx.machine, json!({"state": q["state"], "code": "code-1"}))
+            .await;
+        let v: Value = serde_json::from_slice(&text(r).await).unwrap();
+        assert_eq!(v["outcome"], "signed-in");
+        assert_eq!(v["name"], "sentry");
+        assert_eq!(v["repo"], repo);
+        assert_eq!(f.forms.lock().unwrap()[0]["redirect_uri"], local);
+    }
+    let ga = b
+        .store
+        .grant_at("claude-personal", "sentry", ra)
+        .unwrap()
+        .unwrap();
+    let gb = b
+        .store
+        .grant_at("claude-personal", "sentry", rb)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ga.url, format!("{}/mcp", fa.base.lock().unwrap()));
+    assert_eq!(gb.url, format!("{}/mcp", fb.base.lock().unwrap()));
+    assert!(
+        b.store
+            .grant("claude-personal", "sentry")
+            .unwrap()
+            .is_none(),
+        "no sign-in for every repo"
+    );
+    let rows = b.store.list(Some("claude-personal"), true).unwrap();
+    let mut repos: Vec<_> = rows.iter().map(|r| r.repo.clone()).collect();
+    repos.sort();
+    assert_eq!(repos, vec![Some(ra.to_owned()), Some(rb.to_owned())]);
+
+    let proxy = |repo: &'static str| {
+        let fx = &fx;
+        async move {
+            fx.call(
+                "POST",
+                &format!("/fleet/v1/mcp/claude-personal/sentry/repo/{repo}"),
+                Some(&fx.machine),
+                false,
+                &[("accept", "application/json, text/event-stream")],
+                Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(proxy(ra).await, 200);
+    assert_eq!(fa.seen_auth.lock().unwrap().len(), 1);
+    assert!(
+        fb.seen_auth.lock().unwrap().is_empty(),
+        "app-a's goes to its own org only"
+    );
+    assert_eq!(proxy(rb).await, 200);
+    assert_eq!(fb.seen_auth.lock().unwrap().len(), 1);
+    // The unbound name isn't signed in.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp/claude-personal/sentry",
+            Some(&fx.machine),
+            false,
+            &[],
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+        )
+        .await;
+    assert_eq!(r.status(), 404);
+
+    // app-a's token expires: only it is refreshed, at its own server; app-b's stays as it was.
+    let mut ga = ga;
+    ga.expires_ms = 1;
+    b.store.save(&ga).unwrap();
+    assert_eq!(proxy(ra).await, 200);
+    assert_eq!(fa.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(fb.refreshes.load(Ordering::SeqCst), 0);
+    let ga2 = b
+        .store
+        .grant_at("claude-personal", "sentry", ra)
+        .unwrap()
+        .unwrap();
+    let gb2 = b
+        .store
+        .grant_at("claude-personal", "sentry", rb)
+        .unwrap()
+        .unwrap();
+    assert_ne!(ga2.refresh_token, ga.refresh_token);
+    assert_eq!(gb2.refresh_token, gb.refresh_token);
+    assert_eq!(gb2.updated_ms, gb.updated_ms);
+}
+
+#[tokio::test]
+async fn a_machine_signs_a_repos_name_in_again_without_a_grant_but_adds_one_only_with_it() {
+    let f = fake_upstream().await;
+    let fx = fleet_with(true);
+    let b = fx.state.mcp.as_ref().unwrap();
+    b.loopback_for_machines.store(true, Ordering::SeqCst);
+    let url = format!("{}/mcp", f.base.lock().unwrap());
+    let start = |repo: &'static str| {
+        let (fx, url) = (&fx, url.clone());
+        async move {
+            fx.call(
+                "POST",
+                "/fleet/v1/mcp-broker/claude-personal/sentry/login",
+                Some(&fx.machine),
+                true,
+                &[],
+                Some(json!({"url": url, "repo": repo, "callback_port": 4101})),
+            )
+            .await
+            .status()
+        }
+    };
+    // Not brokered for app-a: a new name, refused without the grant.
+    assert_eq!(start("git__example.com__acme__app-a").await, 403);
+    // Brokered for app-b (signed in by the owner, now refused upstream): signed in again.
+    let mut g = Grant {
+        profile: "claude-personal".into(),
+        name: "sentry".into(),
+        repo: "git__example.com__acme__app-b".into(),
+        url: url.clone(),
+        client: Client {
+            client_id: "cid-1".into(),
+            client_secret: None,
+            auth_method: "none".into(),
+            token_endpoint: format!("{}/as/token", f.base.lock().unwrap()),
+            resource: url.clone(),
+            scope: None,
+        },
+        access_token: "old".into(),
+        refresh_token: None,
+        expires_ms: 0,
+        status: Status::NeedsLogin,
+        error: Some("invalid_grant".into()),
+        updated_ms: 1,
+    };
+    b.store.save(&g).unwrap();
+    assert_eq!(start("git__example.com__acme__app-b").await, 200);
+    // That doesn't let it add app-a's.
+    assert_eq!(start("git__example.com__acme__app-a").await, 403);
+    g.repo = String::new();
+    b.store.save(&g).unwrap();
+    assert_eq!(
+        start("git__example.com__acme__app-a").await,
+        403,
+        "the unbound name doesn't stand for a repo's"
+    );
 }
