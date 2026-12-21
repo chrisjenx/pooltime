@@ -1522,6 +1522,33 @@ pub struct JudgeVerdict {
     pub brief: ItemBrief,
 }
 
+/// One past stall and how the owner settled it, for the judge ([`Command::Judge`]`.examples`).
+/// The text fields are the session's and the owner's words: the judge reads them fenced, as
+/// data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeExample {
+    #[serde(default)]
+    pub project: String,
+    /// The kind of stall, as [`StallKind`] names it (text, so a kind an agent doesn't know
+    /// can't fail the whole command).
+    #[serde(default)]
+    pub stall: String,
+    #[serde(default)]
+    pub days_ago: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_have_said: Option<String>,
+    /// `answered`, `agreed`, `dismissed`, `wrong` or `undone`.
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_text: Option<String>,
+    /// What the owner said was wrong, for one marked wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// The owner's brief of a stall, as the judge writes it: what is going on, what the owner has to
 /// decide, and what it would do in their place. Every field may be missing (an older agent, or a
 /// judge that left it out); a view then shows its rule of thumb. Free text the server tidies
@@ -2344,6 +2371,10 @@ pub enum Command {
         /// when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u32>,
+        /// How the owner settled past like stalls, from the same profile's record (a newer
+        /// server; an older agent ignores them). They show habit, never permission.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        examples: Vec<JudgeExample>,
     },
     /// Whether what the assistant would have said matches what the owner said.
     Compare {
@@ -2801,6 +2832,23 @@ mod tests {
     }
 
     #[test]
+    fn a_judge_without_examples_is_as_before() {
+        let j = Command::Judge {
+            session_id: "s1".into(),
+            stall: StallKind::Offer,
+            rules: "r".into(),
+            care: Care::Strict,
+            model: None,
+            timeout_secs: None,
+            examples: Vec::new(),
+        };
+        let v = serde_json::to_value(&j).unwrap();
+        assert!(!v.to_string().contains("examples"), "{v}");
+        let back: Command = serde_json::from_value(v).unwrap();
+        assert_eq!(back, j);
+    }
+
+    #[test]
     fn judge_and_compare_round_trip_and_need_judge() {
         let j = Command::Judge {
             session_id: "s1".into(),
@@ -2809,6 +2857,13 @@ mod tests {
             care: Care::Strict,
             model: None,
             timeout_secs: Some(900),
+            examples: vec![JudgeExample {
+                project: "o/shop".into(),
+                stall: "offer".into(),
+                days_ago: 3,
+                owner: "agreed".into(),
+                ..JudgeExample::default()
+            }],
         };
         let c = Command::Compare {
             session_id: "s1".into(),

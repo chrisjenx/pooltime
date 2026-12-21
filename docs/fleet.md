@@ -2474,6 +2474,19 @@ brief, and the card shows the rule of thumb; a shadow reply from one is still th
 Sending a shadow reply as it was (`tab` then `enter`) counts as "I'd have been right", as `k` does,
 and runs no compare.
 
+Where the rule of thumb has no lean, **your habit** can be one, at any level and without a model:
+each open item carries what you did with the last 5 like items (same profile, project, kind of
+stall and to-check flag, within 60 days). When you sent the same reply at least 3 times, the card
+says it (`I'd say "Merge it once the checks pass"`, `Why: you said this the last 3 times a pooltime
+PR was left open.`); when you took at least 3 off the list, it would take this one off too (`tab`
+does). A question's habit counts only when the reply is one of its answers now. One marked wrong or
+undone among the five, a permission prompt, or an item you always decide: no habit. The judge sees
+your record too: each run gets up to 6 past stalls of the same profile only (one marked wrong
+first, with your note; then the same project; then the same kind of stall in its other projects),
+each text cut to 240 characters and read as data, never as a rule. They make its suggestion
+better; they never widen what the assistant sends by itself, which the hard limits, the keyword
+screen and the level's rules still decide.
+
 Under the brief, **Or**: the other answers, numbered (the session's options, the assistant's
 suggested answers, or ready-made replies: "Merge it once the checks pass", "Close it" for an open PR,
 none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Carry on" when it

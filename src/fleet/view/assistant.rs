@@ -115,6 +115,25 @@ pub struct AItem {
     /// Boxed: most items have none.
     #[serde(default)]
     pub brief: Option<Box<crate::fleet::proto::ItemBrief>>,
+    /// What the owner did with the last like items (a newer server; open items only).
+    #[serde(default)]
+    pub habit: Option<Habit>,
+}
+
+/// What the owner did with the last like items: same profile, project, kind of stall and
+/// to-check flag, within 60 days.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Habit {
+    #[serde(default)]
+    pub of: u32,
+    #[serde(default)]
+    pub dismissed: u32,
+    #[serde(default)]
+    pub answered: u32,
+    #[serde(default)]
+    pub top_reply: Option<String>,
+    #[serde(default)]
+    pub top_count: u32,
 }
 
 fn yes() -> bool {
@@ -1760,9 +1779,11 @@ impl App {
         let detail = self
             .assistant_session_of(i)
             .and_then(|s| s.info.detail.as_deref());
+        let list = picks(i, peek, open.as_ref()).0;
         brief::brief(
             i,
             &BriefIn {
+                picks: &list,
                 open: open.as_ref(),
                 peek,
                 said: said.as_deref(),

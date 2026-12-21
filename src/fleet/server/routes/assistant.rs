@@ -27,14 +27,14 @@ use time::OffsetDateTime;
 
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
-use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot};
+use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot, StallKind};
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::run::{figures_since, own_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
-    ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Reopen, Resolution, Scope,
-    Setting,
+    answer_key, ActivityEntry, AssistantStore, Figures, Habit, Item, ItemKind, Outcome, Reopen,
+    Resolution, Scope, Setting,
 };
 use crate::fleet::server::assistant::{repo_project, Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -310,8 +310,8 @@ struct OverviewQuery {
 struct Overview {
     enabled: bool,
     paused: bool,
-    needs_you: Vec<Item>,
-    to_check: Vec<Item>,
+    needs_you: Vec<Listed>,
+    to_check: Vec<Listed>,
     handled: Vec<Item>,
     judging: Vec<String>,
     budgets: Vec<BudgetView>,
@@ -321,6 +321,19 @@ struct Overview {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     sessions: BTreeMap<String, SessionLevels>,
 }
+
+/// An open item as the overview lists it: the item, and what the owner did with the last like
+/// ones (absent when there were none, for a permission prompt and for an always-ask item).
+#[derive(Serialize)]
+struct Listed {
+    #[serde(flatten)]
+    item: Item,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    habit: Option<Habit>,
+}
+
+/// How far back a habit looks.
+const HABIT_DAYS_MS: u64 = 60 * DAY_MS;
 
 /// A session's level in effect, its own stored level (absent when it inherits) and the cap of
 /// its profile.
@@ -345,10 +358,26 @@ async fn overview(
     let filter = filter_of(q.profile);
     let since = q.since.unwrap_or_else(|| now_ms().saturating_sub(DAY_MS));
     let snap = state.snapshot();
-    let (paused, open, handled) = db(&a, move |st| {
-        Ok((st.paused()?, st.open_items()?, st.handled_since(since)?))
+    let habit_since = now_ms().saturating_sub(HABIT_DAYS_MS);
+    let (paused, open, handled, habits) = db(&a, move |st| {
+        let open = st.open_items()?;
+        let mut habits = HashMap::new();
+        for i in &open {
+            let owners = matches!(
+                i.kind,
+                ItemKind::Held | ItemKind::WouldHold | ItemKind::WouldReply
+            ) && i.stall != StallKind::Permission
+                && !i.always_ask;
+            if owners {
+                if let Some(h) = st.habit(i, habit_since)? {
+                    habits.insert(i.id, h);
+                }
+            }
+        }
+        Ok((st.paused()?, open, st.handled_since(since)?, habits))
     })
     .await?;
+    let mut habits = habits;
     let mut needs_you = Vec::new();
     let mut to_check = Vec::new();
     let open: Vec<Item> = open
@@ -373,11 +402,16 @@ async fn overview(
     let needing: HashSet<i64> = best.values().map(|&(_, id)| id).collect();
     for i in open {
         let i = shown(&a, i);
+        let listed = Listed {
+            habit: habits.remove(&i.id),
+            item: i,
+        };
+        let i = &listed.item;
         if i.waits() {
             if needing.contains(&i.id) {
-                needs_you.push(i);
+                needs_you.push(listed);
             } else {
-                to_check.push(i);
+                to_check.push(listed);
             }
             continue;
         }
@@ -385,7 +419,7 @@ async fn overview(
             // A guess the owner kept is reviewed.
             ItemKind::Guessed if i.outcome == Some(Outcome::Kept) => {}
             ItemKind::Handled => {}
-            _ => to_check.push(i),
+            _ => to_check.push(listed),
         }
     }
     let handled = handled
@@ -658,16 +692,6 @@ async fn deliver_answer(
         ));
     }
     load(&a, id).await
-}
-
-/// The words of a reply, as two replies are compared: one line, any case, without Claude Code's
-/// "(Recommended)" mark.
-fn answer_key(text: &str) -> String {
-    text.replace("(Recommended)", "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 /// An answer to a would-reply in its own words (the owner agreed to it, `tab` on the card): the
@@ -2266,6 +2290,50 @@ mod tests {
     }
 
     /// The figures count from when the level was set: a care change keeps the window.
+    #[tokio::test]
+    async fn an_open_item_carries_the_owners_habit() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let st = a(&state).store().clone();
+        for n in 0..3 {
+            let id = insert(
+                &state,
+                &item("default", &format!("old{n}"), ItemKind::Held, None, true),
+            );
+            st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+            st.set_owner_text(id, "Region B").unwrap();
+        }
+        let open = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let permission = insert(
+            &state,
+            &Item {
+                stall: StallKind::Permission,
+                ..item("default", "s2", ItemKind::Held, None, true)
+            },
+        );
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let listed = |id: i64| {
+            v["needs_you"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let h = &listed(open)["habit"];
+        assert_eq!(h["of"], 3);
+        assert_eq!(h["answered"], 3);
+        assert_eq!(h["top_reply"], "Region B");
+        assert_eq!(h["top_count"], 3);
+        // The item's own fields are where they were.
+        assert_eq!(listed(open)["question"], "Which region?");
+        // Never for a permission prompt.
+        assert!(listed(permission).get("habit").is_none());
+    }
+
     #[tokio::test]
     async fn only_a_level_change_restarts_the_figures_window() {
         let d = tempfile::tempdir().unwrap();

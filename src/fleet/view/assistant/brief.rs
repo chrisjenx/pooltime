@@ -7,7 +7,7 @@ use pooltime_plugin::{Peek, ToolStatus};
 
 use super::{
     asked, has_question, is_draft, one_line, plain_reason, plural, sent_and_open, sentence,
-    stall_label, strip_question, AItem, Open, NOT_KEPT, SENT_KINDS,
+    stall_label, strip_question, AItem, Habit, Open, NOT_KEPT, SENT_KINDS,
 };
 use crate::config::Level;
 use crate::fleet::proto::ItemBrief;
@@ -92,6 +92,8 @@ pub(super) struct BriefIn<'a> {
     pub waits: Option<&'a (String, &'static str)>,
     /// What a waiting session waits on.
     pub waits_on: Option<&'static str>,
+    /// The numbered answers the card offers.
+    pub picks: &'a [String],
     pub now_ms: u64,
 }
 
@@ -118,8 +120,104 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
         if let Some(jb) = &i.brief {
             from_judge(&mut b, i, jb);
         }
+        if b.rule {
+            if let Some(h) = &i.habit {
+                from_habit(&mut b, i, f, h);
+            }
+        }
     }
     b
+}
+
+/// How many times the owner must have done the same for it to be the recommendation.
+const HABIT_AT: u32 = 3;
+
+/// Lay the owner's habit `h` over a rule of thumb that has no lean (or only says to leave it):
+/// the reply they gave the last like items, or taking it off the list as they did. Never for a
+/// permission prompt or an item they always decide, and for a question only a reply that is one
+/// of its answers now.
+fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
+    if i.stall == "permission" || i.always_ask {
+        return;
+    }
+    let open_to = match &b.rec {
+        Rec::NoLean(_) => true,
+        Rec::Leave(_) => false,
+        _ => return,
+    };
+    let like = like_phrase(i, f.open);
+    let reply = h
+        .top_reply
+        .as_deref()
+        .map(one_line)
+        .filter(|r| !r.is_empty() && h.top_count >= HABIT_AT);
+    let asks = !matches!(
+        i.stall.as_str(),
+        "loose_ends" | "waiting" | "offer" | "silent_end"
+    );
+    // In the answer's own words where it is one of them (its number then picks it too).
+    let reply = reply.and_then(|r| {
+        match f
+            .picks
+            .iter()
+            .find(|p| super::answer_key(p) == super::answer_key(&r))
+        {
+            Some(p) => Some(one_line(p)),
+            None if asks => None,
+            None => Some(r),
+        }
+    });
+    if let (true, Some(r)) = (open_to, reply) {
+        let times = times(h.top_count, h.of);
+        b.rec = Rec::Say(r);
+        b.why = Some(format!("you said this {times} {like}."));
+    } else if h.dismissed >= HABIT_AT {
+        b.rec = Rec::TakeOff;
+        b.why = Some(if h.dismissed == h.of {
+            format!("you took the last {} like this off the list.", h.of)
+        } else {
+            format!(
+                "you took {} of the last {} like this off the list.",
+                h.dismissed, h.of
+            )
+        });
+    } else {
+        return;
+    }
+    b.rule = false;
+    b.why_is_reason = false;
+    b.basis = Some("habit".into());
+}
+
+/// "the last 3 times", "3 of the last 5 times".
+fn times(n: u32, of: u32) -> String {
+    if n == of {
+        format!("the last {n} times")
+    } else {
+        format!("{n} of the last {of} times")
+    }
+}
+
+/// The like items, in words: "a pooltime PR was left open".
+fn like_phrase(i: &AItem, open: Option<&Open>) -> String {
+    let p = if i.project.is_empty() {
+        "the"
+    } else {
+        i.project.as_str()
+    };
+    match i.stall.as_str() {
+        "loose_ends" if open.is_some_and(|o| !o.prs.is_empty()) => {
+            format!("a {p} PR was left open")
+        }
+        "loose_ends" if open.is_some_and(|o| o.running.is_some()) => {
+            format!("{p} work was left running")
+        }
+        "loose_ends" => format!("a {p} session left something open"),
+        "waiting" => format!("a {p} session waited like this"),
+        "offer" => format!("a {p} session offered more"),
+        "silent_end" => format!("a {p} session stopped partway"),
+        _ => format!("a {p} session asked like this"),
+    }
 }
 
 /// One line of the judge's text, as the view shows it: no control characters, at most `max`

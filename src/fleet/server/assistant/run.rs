@@ -1038,6 +1038,9 @@ impl Drop for Judging<'_> {
     }
 }
 
+/// How far back the judge's examples look.
+const EXAMPLES_DAYS_MS: u64 = 60 * 24 * 3600 * 1000;
+
 /// Run the judge in the session's own profile: its budget, rules and model.
 async fn judge<'a>(
     state: &'a FleetState,
@@ -1057,6 +1060,24 @@ async fn judge<'a>(
                 return Err(Fail::Why("the rules file is unreadable".into()));
             }
         };
+    // How the owner settled like stalls, from this profile's record only. A store that can't
+    // say gives none: the judge runs as before.
+    let (profile, project) = (
+        job.policy.profile.clone(),
+        super::repo_project(&job.session.info.project),
+    );
+    let now = now_ms();
+    let examples = db(a, move |st| {
+        st.judge_examples(
+            &profile,
+            &project,
+            stall,
+            now.saturating_sub(EXAMPLES_DAYS_MS),
+            now,
+        )
+    })
+    .await
+    .unwrap_or_default();
     let timeout = a.cfg.judge_timeout;
     let command = Command::Judge {
         session_id: job.sid().to_string(),
@@ -1065,6 +1086,7 @@ async fn judge<'a>(
         care: job.care,
         model: job.policy.model_for(job.care).map(str::to_owned),
         timeout_secs: Some(u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX)),
+        examples,
     };
     // Checked and counted in one step, so jobs running side by side cannot both take the last
     // run.
@@ -2129,6 +2151,52 @@ mod tests {
         assert_eq!(b.recommend_action.as_deref(), Some("reply"));
         assert_eq!(b.recommend_reply, None, "not one of its answers");
         assert_eq!(b.recommend_basis.as_deref(), Some("precedent"));
+    }
+
+    #[tokio::test]
+    async fn the_judge_is_shown_how_the_owner_settled_like_stalls_of_this_profile_only() {
+        use crate::fleet::server::assistant::store::{Item, Resolution};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let st = a(&state).store().clone();
+        let past = |profile: &str, sid: &str, answer: &str| {
+            let id = st
+                .insert_item(&Item {
+                    profile: profile.into(),
+                    project: "o/shop".into(),
+                    created_at: now_ms() - 2 * 24 * 3600 * 1000,
+                    ..crate::fleet::server::assistant::store::tests::held(sid, sid)
+                })
+                .unwrap();
+            st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+            st.set_owner_text(id, answer).unwrap();
+        };
+        past("default", "old1", "Use region B");
+        past("claude-work", "old2", "WORK-PROFILE-ANSWER");
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Hold, Confidence::High, None)),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let judges = f.judges();
+        let Some(Command::Judge { examples, .. }) = judges.first() else {
+            panic!("judged");
+        };
+        assert_eq!(examples.len(), 1, "{examples:?}");
+        assert_eq!(examples[0].owner, "answered");
+        assert_eq!(examples[0].owner_text.as_deref(), Some("Use region B"));
+        assert_eq!(examples[0].days_ago, 2);
+        assert_eq!(examples[0].stall, "question");
     }
 
     #[tokio::test]

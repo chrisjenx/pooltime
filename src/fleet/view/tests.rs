@@ -6788,6 +6788,106 @@ mod assistant {
         let going = row_with(&lines, "Going on ");
         assert!(lines[going + 1].trim().ends_with('…') || lines[going].trim().ends_with('…'));
     }
+    // ---- the owner's habit ----
+
+    #[test]
+    fn the_owners_habit_is_the_lean_where_the_rule_has_none() {
+        let with_habit = |habit: Value, stall: &str| {
+            let mut v = stall_item(1, "s-l", stall);
+            v["habit"] = habit;
+            if stall == "permission" {
+                v["question"] = json!("Claude wants to run: npm publish");
+            }
+            let mut a = open_app(
+                vec![done_session(
+                    "s-l",
+                    vec![open_pr(412, "open", 14, 0, 0)],
+                    None,
+                )],
+                vec![],
+                vec![v],
+            );
+            press(&mut a, KeyCode::Enter);
+            a
+        };
+        let merge = json!({"of": 3, "dismissed": 0, "answered": 3,
+                           "top_reply": "Merge it once the checks pass", "top_count": 3});
+        let a = with_habit(merge.clone(), "loose_ends");
+        let lines = lines_of(&a, 140, 45);
+        let say = row_with(&lines, "I'd say     \"Merge it once the checks pass\"");
+        assert_eq!(
+            lines[say + 1].trim(),
+            "Why: you said this the last 3 times a shop-app PR was left open."
+        );
+        row_with(&lines, "1  Merge it once the checks pass  ← I'd pick");
+        let text = lines_of(&a, 140, 80).join("\n");
+        assert!(text.contains("It rests on your past answers."), "{text}");
+        assert!(!text.contains("rule of thumb"), "{text}");
+        // Under three times: still no lean.
+        let a = with_habit(
+            json!({"of": 5, "dismissed": 0, "answered": 5,
+                   "top_reply": "Merge it once the checks pass", "top_count": 2}),
+            "loose_ends",
+        );
+        assert!(lines_of(&a, 140, 45)
+            .join("\n")
+            .contains("No lean yet: merging is yours"));
+        // Taken off the list each time: tab takes it off.
+        let mut a = with_habit(
+            json!({"of": 4, "dismissed": 4, "answered": 0, "top_count": 0}),
+            "loose_ends",
+        );
+        let lines = lines_of(&a, 140, 45);
+        let lean = row_with(&lines, "I'd do      Take it off the list.");
+        assert_eq!(
+            lines[lean + 1].trim(),
+            "Why: you took the last 4 like this off the list."
+        );
+        assert_eq!(tab(&mut a), Action::AssistantDismiss(1));
+        // Never for a permission prompt.
+        let a = with_habit(merge, "permission");
+        let text = lines_of(&a, 140, 45).join("\n");
+        assert!(
+            text.contains("I'd do      Open the session and answer there."),
+            "{text}"
+        );
+        assert!(!text.contains("you said this"), "{text}");
+    }
+
+    #[test]
+    fn a_habit_for_a_question_must_be_one_of_its_answers() {
+        let card = |reply: &str| {
+            let a = plan_card(plan_item(1, "held", "watch", |v| {
+                v["habit"] = json!({"of": 3, "dismissed": 0, "answered": 3,
+                                    "top_reply": reply, "top_count": 3});
+            }));
+            brief_rows_text(&a)
+        };
+        // The session's own pick comes first; the habit doesn't replace a lean.
+        assert!(card("Whole-worktree first").contains("I'd say     1  \"All 4 PRs\""));
+        let mut peek = plan_peek();
+        for q in &mut peek.question.as_mut().unwrap().questions {
+            for o in &mut q.options {
+                o.label = o.label.replace(" (Recommended)", "");
+            }
+        }
+        let open = |reply: &str| {
+            let item = plan_item(1, "held", "watch", |v| {
+                v["habit"] = json!({"of": 3, "dismissed": 0, "answered": 3,
+                                    "top_reply": reply, "top_count": 3});
+            });
+            let mut a = card_app_with(vec![item], vec![], vec![]);
+            press(&mut a, KeyCode::Enter);
+            a.assistant_card_peek(1, Some(peek.clone()));
+            brief_rows_text(&a)
+        };
+        assert!(open("whole-worktree first").contains("I'd say     3  \"Whole-worktree first\""));
+        assert!(open("Ship it all").contains("No lean: this one is yours to pick."));
+    }
+
+    fn brief_rows_text(a: &App) -> String {
+        lines_of(a, 140, 45).join("\n")
+    }
 }
 
 #[test]
