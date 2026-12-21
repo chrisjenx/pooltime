@@ -5,46 +5,62 @@ const NOW: &str = "2.1.400";
 const OLD: &str = "2.1.399";
 const IDLE: Option<Duration> = Some(Duration::from_secs(600));
 
-/// A fake `claude` with one running session: `respawn` logs, fails with `$FAKE_DIR/fail` there,
-/// and else moves the session to the version in `$FAKE_DIR/installed`.
+/// A fake `claude` with running sessions, each a row in `rows/<job>`. `respawn` logs, then does
+/// what a file in `$FAKE_DIR` says: `slow` (takes that many seconds), `fail` (exits 1), `keep`
+/// (stays on its version), `die` (comes back, then is gone), else runs the version in
+/// `installed`.
 struct Fake {
     dir: tempfile::TempDir,
-    sid: String,
-    job: String,
-    pid: u32,
+    /// Session id, job id and pid of each.
+    s: Vec<(String, String, u32)>,
 }
 
 impl Fake {
-    /// `n` makes the ids unique: what was asked and tried is kept by session, process-wide.
+    /// `n` makes the ids unique: what was asked is kept by session, process-wide.
     fn new(n: u32) -> Fake {
+        Fake::with(n, 1)
+    }
+
+    fn with(n: u32, count: u32) -> Fake {
         let dir = tempfile::tempdir().unwrap();
-        let f = Fake {
-            sid: format!("{n:08x}-0000-4000-8000-000000000000"),
-            job: format!("{n:08x}"),
-            pid: 4_100_000 + n,
-            dir,
-        };
+        let s = (0..count)
+            .map(|i| {
+                let job = format!("{:08x}", n * 16 + i);
+                let sid = format!("{job}-0000-4000-8000-000000000000");
+                (sid, job, 4_100_000 + n * 16 + i)
+            })
+            .collect();
+        let f = Fake { dir, s };
         std::fs::write(
             f.path("claude.sh"),
-            r#"case "$1" in
-  agents) cat "$FAKE_DIR/agents.json" ;;
+            r#"cd "$FAKE_DIR"
+case "$1" in
+  agents)
+    [ -f nolist ] && exit 1
+    printf '['; sep=; for r in rows/*; do printf '%s' "$sep"; cat "$r"; sep=,; done; printf ']' ;;
   respawn)
-    echo "$*" >> "$FAKE_DIR/calls.log"
-    [ -f "$FAKE_DIR/fail" ] && { echo "no good" >&2; exit 1; }
-    for f in "$FAKE_DIR"/cfg/sessions/*.json; do
-      printf '{"jobId":"%s","version":"%s"}' "$2" "$(cat "$FAKE_DIR/installed")" > "$f"
-    done ;;
+    echo "$2" >> calls.log
+    [ -f slow ] && sleep "$(cat slow)"
+    [ -f fail ] && { echo "no good" >&2; exit 1; }
+    [ -f keep ] && exit 0
+    [ -f die ] && { sed 's/,"pid":[0-9]*//' "rows/$2" > r; mv r "rows/$2"; exit 0; }
+    printf '{"jobId":"%s","version":"%s"}' "$2" "$(cat installed)" > "cfg/sessions/$(cat "pids/$2").json" ;;
 esac
 "#,
         )
         .unwrap();
-        for d in [format!("cfg/jobs/{}", f.job), "cfg/sessions".into()] {
-            std::fs::create_dir_all(f.path(&d)).unwrap();
+        for d in ["cfg/sessions", "rows", "pids"] {
+            std::fs::create_dir_all(f.path(d)).unwrap();
         }
         std::fs::write(f.path("installed"), NOW).unwrap();
-        f.running(OLD);
-        f.job_file(json!({}));
-        f.row("done", "idle", true);
+        for i in 0..f.s.len() {
+            let (_, job, pid) = &f.s[i];
+            std::fs::create_dir_all(f.path(&format!("cfg/jobs/{job}"))).unwrap();
+            std::fs::write(f.path(&format!("pids/{job}")), pid.to_string()).unwrap();
+            f.running(i, OLD);
+            f.job_file(i, json!({}));
+            f.row(i, "done", "idle", true);
+        }
         f
     }
 
@@ -52,33 +68,43 @@ esac
         self.dir.path().join(rel)
     }
 
-    fn running(&self, version: &str) {
-        let v = json!({"jobId": self.job, "version": version});
-        let file = self.path(&format!("cfg/sessions/{}.json", self.pid));
-        std::fs::write(file, v.to_string()).unwrap();
+    fn sid(&self) -> &str {
+        &self.s[0].0
+    }
+
+    fn running(&self, i: usize, version: &str) {
+        let (_, job, pid) = &self.s[i];
+        let v = json!({"jobId": job, "version": version});
+        std::fs::write(
+            self.path(&format!("cfg/sessions/{pid}.json")),
+            v.to_string(),
+        )
+        .unwrap();
     }
 
     /// Last active long ago, plus `more`.
-    fn job_file(&self, more: Value) {
+    fn job_file(&self, i: usize, more: Value) {
+        let (sid, job, _) = &self.s[i];
         let mut v = json!({
-            "sessionId": self.sid, "state": "done", "cliVersion": OLD,
+            "sessionId": sid, "state": "done", "cliVersion": OLD,
             "updatedAt": "2026-01-01T00:00:00.000Z",
         });
         let o = v.as_object_mut().unwrap();
         o.extend(more.as_object().unwrap().clone());
-        let file = self.path(&format!("cfg/jobs/{}/state.json", self.job));
+        let file = self.path(&format!("cfg/jobs/{job}/state.json"));
         std::fs::write(file, v.to_string()).unwrap();
     }
 
-    fn row(&self, state: &str, status: &str, up: bool) {
+    fn row(&self, i: usize, state: &str, status: &str, up: bool) {
+        let (sid, job, pid) = &self.s[i];
         let mut row = json!({
-            "id": self.job, "sessionId": self.sid, "name": "n", "cwd": self.dir.path(),
+            "id": job, "sessionId": sid, "name": "n", "cwd": self.dir.path(),
             "kind": "background", "state": state, "status": status,
         });
         if up {
-            row["pid"] = json!(self.pid);
+            row["pid"] = json!(pid);
         }
-        std::fs::write(self.path("agents.json"), json!([row]).to_string()).unwrap();
+        std::fs::write(self.path(&format!("rows/{job}")), row.to_string()).unwrap();
     }
 
     fn cli(&self) -> ClaudeCli {
@@ -97,37 +123,45 @@ esac
             .count()
     }
 
-    /// A pass over a fresh listing; what it says of the session.
-    async fn pass(&self, installed: &str, idle: Option<Duration>) -> ClaudeInfo {
+    /// A pass over a fresh listing; what it says of each session.
+    async fn pass(&self, installed: &str, idle: Option<Duration>) -> Vec<ClaudeInfo> {
         let cli = self.cli();
         let mut l = cli.list().await.unwrap();
-        cli.respawn_pass(&mut l, Some(installed), idle);
-        l[0].claude.clone().unwrap_or_default()
+        cli.respawn_pass(&mut l, Some(installed), idle, || ());
+        l.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        l.into_iter()
+            .map(|s| s.claude.unwrap_or_default())
+            .collect()
     }
 
     /// Passes until `done` (other tests' respawns may hold the one slot for a moment).
     async fn until(
         &self,
+        installed: &str,
         idle: Option<Duration>,
-        done: impl Fn(&ClaudeInfo) -> bool,
-    ) -> ClaudeInfo {
-        for _ in 0..200 {
-            let i = self.pass(NOW, idle).await;
+        done: impl Fn(&[ClaudeInfo]) -> bool,
+    ) -> Vec<ClaudeInfo> {
+        for _ in 0..400 {
+            let i = self.pass(installed, idle).await;
             if done(&i) {
                 return i;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("never happened: {:?}", self.pass(NOW, idle).await);
+        panic!("never happened: {:?}", self.pass(installed, idle).await);
     }
 
-    /// Several passes, with time for a respawn between them.
+    /// Passes for longer than a trial takes.
     async fn settle(&self, idle: Option<Duration>) {
-        for _ in 0..6 {
+        for _ in 0..12 {
             self.pass(NOW, idle).await;
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
+}
+
+fn halted(i: &[ClaudeInfo]) -> bool {
+    i.iter().any(|c| c.error.is_some())
 }
 
 #[test]
@@ -140,11 +174,11 @@ fn only_an_older_version_is_outdated() {
 
 #[tokio::test]
 async fn an_idle_outdated_session_is_respawned_once() {
-    let f = Fake::new(0xa1);
-    let i = f.pass(NOW, None).await;
+    let f = Fake::new(1);
+    let i = &f.pass(NOW, None).await[0];
     assert_eq!((i.version.as_str(), i.update.as_deref()), (OLD, Some(NOW)));
-    let i = f.until(IDLE, |i| i.version == NOW).await;
-    assert_eq!(i.update, None);
+    let i = f.until(NOW, IDLE, |i| i[0].version == NOW).await;
+    assert_eq!(i[0].update, None);
     // Its job file still names the old version, as Claude Code leaves it until the next turn.
     f.settle(IDLE).await;
     assert_eq!(f.calls(), 1);
@@ -152,74 +186,162 @@ async fn an_idle_outdated_session_is_respawned_once() {
 
 #[tokio::test]
 async fn a_schedule_does_not_hold_it_back() {
-    let f = Fake::new(0xa2);
-    f.job_file(json!({"inFlight": {"tasks": 1, "queued": 0, "kinds": ["session_cron"]}}));
-    f.until(IDLE, |i| i.version == NOW).await;
+    let f = Fake::new(2);
+    let cron = json!({"inFlight": {"tasks": 1, "queued": 0, "kinds": ["session_cron"]}});
+    f.job_file(0, cron);
+    f.until(NOW, IDLE, |i| i[0].version == NOW).await;
 }
 
 #[tokio::test]
 async fn a_session_with_something_to_lose_is_left_alone() {
-    let f = Fake::new(0xa3);
+    let f = Fake::new(3);
     // Off.
     f.settle(None).await;
     // Subagents or shells still running.
-    f.job_file(json!({"inFlight": {"tasks": 1, "queued": 0, "kinds": ["local_bash"]}}));
+    let shell = json!({"inFlight": {"tasks": 1, "queued": 0, "kinds": ["local_bash"]}});
+    f.job_file(0, shell);
     f.settle(IDLE).await;
-    // Mid-turn, and waiting for an answer.
-    f.job_file(json!({}));
-    f.row("working", "busy", true);
-    f.settle(IDLE).await;
-    f.row("blocked", "waiting", true);
-    f.settle(IDLE).await;
+    f.job_file(0, json!({}));
+    // Mid-turn or waiting for an answer, whatever state is listed with it.
+    for (state, status) in [
+        ("working", "busy"),
+        ("blocked", "waiting"),
+        ("done", "busy"),
+        ("done", "waiting"),
+    ] {
+        f.row(0, state, status, true);
+        f.settle(IDLE).await;
+    }
+    f.row(0, "done", "idle", true);
     // Active a moment ago.
-    f.row("done", "idle", true);
     let t = f.path("t.jsonl");
     std::fs::write(&t, "{}\n").unwrap();
-    f.job_file(json!({"linkScanPath": t}));
+    f.job_file(0, json!({"linkScanPath": t}));
     f.settle(IDLE).await;
     assert_eq!(f.calls(), 0);
 }
 
 #[tokio::test]
-async fn a_failed_respawn_stops_the_automatic_ones_until_a_newer_version() {
-    let f = Fake::new(0xa4);
-    std::fs::write(f.path("fail"), "").unwrap();
-    let i = f.until(IDLE, |i| i.error.is_some()).await;
-    assert!(i.error.unwrap().contains("no good"));
+async fn a_moving_or_restarting_session_is_left_alone_and_stops_nothing() {
+    let f = Fake::new(4);
+    super::super::lock::set_moving(f.sid(), "mini-2");
     f.settle(IDLE).await;
-    assert_eq!(f.calls(), 1);
-    // A newer one is installed: tried again.
-    std::fs::remove_file(f.path("fail")).unwrap();
-    std::fs::write(f.path("installed"), "2.1.401").unwrap();
-    for _ in 0..200 {
-        if f.pass("2.1.401", IDLE).await.version == "2.1.401" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    // Marked between the listing and the lock.
+    let due = Due {
+        installed: NOW.into(),
+        idle: Duration::from_secs(600),
+    };
+    f.cli()
+        .respawn_auto(&f.path("cfg"), f.sid(), due.clone())
+        .await;
+    super::super::lock::clear_moving(f.sid());
+    let mark = super::super::lock::restarting(f.sid());
+    f.settle(IDLE).await;
+    let tried = f.cli().try_respawn(f.sid(), None).await.unwrap();
+    assert!(matches!(tried, Tried::NotNow));
+    drop(mark);
+    // Nor does a listing that fails.
+    std::fs::write(f.path("nolist"), "").unwrap();
+    f.cli().respawn_auto(&f.path("cfg"), f.sid(), due).await;
+    std::fs::remove_file(f.path("nolist")).unwrap();
+    assert!(!halted(&f.pass(NOW, None).await));
+    assert_eq!(f.calls(), 0);
+}
+
+#[tokio::test]
+async fn what_changed_before_its_turn_came_is_seen() {
+    let f = Fake::new(5);
+    let due = Due {
+        installed: NOW.into(),
+        idle: Duration::from_secs(600),
+    };
+    // Someone else's restart brought it to the new version meanwhile.
+    f.running(0, NOW);
+    let tried = f.cli().try_respawn(f.sid(), Some(due)).await.unwrap();
+    assert!(matches!(tried, Tried::NotNow));
+    assert_eq!(f.calls(), 0);
+}
+
+/// A release that can't restart sessions, leaves them on the old version, or dies costs one
+/// session, not all of them; a newer one is tried again.
+#[tokio::test]
+async fn a_broken_release_stops_at_the_first_session() {
+    for (n, how) in [(6, "fail"), (7, "keep"), (8, "die")] {
+        let f = Fake::with(n, 3);
+        std::fs::write(f.path(how), "").unwrap();
+        let i = f.until(NOW, IDLE, halted).await;
+        let why = i.iter().find_map(|c| c.error.clone()).unwrap();
+        let want = match how {
+            "fail" => "no good",
+            "keep" => "on its old version",
+            _ => "not running",
+        };
+        assert!(why.contains(want), "{how}: {why}");
+        f.settle(IDLE).await;
+        assert_eq!(f.calls(), 1, "{how}");
+        std::fs::remove_file(f.path(how)).unwrap();
+        std::fs::write(f.path("installed"), "2.1.401").unwrap();
+        let up = |i: &[ClaudeInfo]| i.iter().filter(|c| c.version == "2.1.401").count();
+        let all = if how == "die" { 2 } else { 3 };
+        f.until("2.1.401", IDLE, |i| up(i) == all).await;
     }
+}
+
+#[tokio::test]
+async fn the_next_session_waits_until_the_first_proved_good() {
+    let f = Fake::with(9, 2);
+    let new = |i: &[ClaudeInfo]| i.iter().filter(|c| c.version == NOW).count();
+    f.until(NOW, IDLE, |i| new(i) == 1).await;
+    let t0 = std::time::Instant::now();
+    f.until(NOW, IDLE, |i| new(i) == 2).await;
+    assert!(t0.elapsed() >= Duration::from_millis(SETTLE_MS / 2));
     assert_eq!(f.calls(), 2);
 }
 
 #[tokio::test]
 async fn asked_for_it_happens_now_or_when_the_work_ends() {
-    let f = Fake::new(0xa5);
-    f.running(NOW);
+    let f = Fake::new(10);
+    f.running(0, NOW);
     // Whatever version it runs.
-    let got = f.cli().respawn_session(&f.sid).await.unwrap();
+    let got = f.cli().respawn_session(f.sid()).await.unwrap();
     assert_eq!((got, f.calls()), (model_change::APPLIED, 1));
     // Busy: later, with the automatic ones off.
-    f.row("working", "busy", true);
-    let got = f.cli().respawn_session(&f.sid).await.unwrap();
+    f.row(0, "working", "busy", true);
+    let got = f.cli().respawn_session(f.sid()).await.unwrap();
     assert_eq!(got, model_change::AFTER_TURN);
-    assert!(f.pass(NOW, None).await.pending);
+    assert!(f.pass(NOW, None).await[0].pending);
     f.settle(None).await;
     assert_eq!(f.calls(), 1);
-    f.row("done", "idle", true);
-    f.until(None, |i| !i.pending).await;
+    f.row(0, "done", "idle", true);
+    f.until(NOW, None, |i| !i[0].pending).await;
     assert_eq!(f.calls(), 2);
-    // Stopped: nothing to do.
-    f.row("done", "idle", false);
-    let got = f.cli().respawn_session(&f.sid).await.unwrap();
-    assert_eq!((got, f.calls()), (model_change::NEXT_START, 2));
+    // One that stops while it waits needs none: not restarted again when it is back.
+    f.row(0, "working", "busy", true);
+    f.cli().respawn_session(f.sid()).await.unwrap();
+    f.row(0, "done", "idle", false);
+    f.pass(NOW, None).await;
+    let got = f.cli().respawn_session(f.sid()).await.unwrap();
+    assert_eq!(got, model_change::NEXT_START);
+    f.row(0, "done", "idle", true);
+    f.settle(None).await;
+    assert_eq!(f.calls(), 2);
     assert!(f.cli().respawn_session("unknown").await.is_err());
+}
+
+/// A reply meanwhile must not find a job that is just starting: the lock is held to the end,
+/// also after the answer went out.
+#[tokio::test]
+async fn a_long_restart_answers_early_and_keeps_the_lock_to_its_end() {
+    let f = Fake::new(11);
+    let wait = super::super::actions::RESTART_WAIT;
+    let secs = wait.as_secs_f32() + 1.0;
+    std::fs::write(f.path("slow"), secs.to_string()).unwrap();
+    std::fs::write(f.path("fail"), "").unwrap();
+    let got = f.cli().respawn_session(f.sid()).await.unwrap();
+    assert_eq!(got, model_change::APPLIED);
+    assert!(super::super::lock::take(f.sid()).is_err());
+    assert!(super::super::lock::is_restarting(f.sid()));
+    // Its failure shows once it ends.
+    f.until(NOW, None, halted).await;
+    assert!(super::super::lock::take(f.sid()).is_ok());
 }

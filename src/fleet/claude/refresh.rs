@@ -4,9 +4,10 @@
 //!
 //! [`ClaudeCli::respawn_pass`] runs with every listing. It respawns the sessions someone asked for
 //! ([`ClaudeCli::respawn_session`]) once their work ends, and by itself those on an older version
-//! once they are idle, one at a time per machine. Each session is tried once per installed
-//! version, and the first automatic respawn that fails stops the others on that profile until a
-//! newer version is installed, so a broken release can't take every session down.
+//! once they are idle. The automatic ones go one by one: each is a [`Trial`], and the profile's
+//! next waits until that session has been seen on the new version for [`SETTLE_MS`]. One that
+//! can't be restarted, dies or stays on its old version stops them until a newer version is
+//! installed, so a broken release costs one session at most.
 //!
 //! `claude respawn` alone, with no `claude stop` first: when it can't restart a session it leaves
 //! it running. Session crons and `/loop` wake-ups survive it.
@@ -23,7 +24,7 @@ use serde_json::Value;
 use super::jobfiles::valid_job_id;
 use super::model::{busy, Busy};
 use super::{state, ClaudeCli};
-use crate::fleet::proto::{model_change, ClaudeInfo, SessionInfo};
+use crate::fleet::proto::{model_change, ClaudeInfo, SessionInfo, SessionStatus};
 use crate::version::Version;
 
 /// How long an asked-for respawn may wait for its session's work to end before it fails.
@@ -32,8 +33,8 @@ const ASKED_KEPT_MS: u64 = 24 * 60 * 60 * 1000;
 const FAILED_KEPT_MS: u64 = 15 * 60 * 1000;
 /// A session found busy or attached when its automatic respawn was due is left this long.
 const LOOK_AGAIN_MS: u64 = 60_000;
-/// A session still on its old version this long after its respawn did not take the new one.
-const SETTLE_MS: u64 = 2 * 60_000;
+/// How long an automatically respawned session must run the new version before the next one is.
+const SETTLE_MS: u64 = if cfg!(test) { 400 } else { 60_000 };
 
 /// A respawn someone asked for, waiting for the session's work to end, or failed.
 #[derive(Clone, Debug)]
@@ -43,15 +44,24 @@ struct Asked {
     failed: Option<(String, u64)>,
 }
 
-/// Automatic respawns: what was tried and what stopped them.
+/// The last automatic respawn of a profile, watched until it proved good.
+#[derive(Clone, Debug)]
+struct Trial {
+    session: String,
+    /// The installed version it should run now.
+    version: String,
+    /// When its respawn ended.
+    since: u64,
+}
+
+/// Automatic respawns, by profile folder but for `later`.
 #[derive(Default)]
 struct Auto {
-    /// Session → the installed version its respawn was tried for, and when.
-    tried: HashMap<String, (String, u64)>,
+    trials: HashMap<PathBuf, Trial>,
+    /// The installed version they stopped at, and why.
+    halted: HashMap<PathBuf, (String, String)>,
     /// Session → not looked at before this time.
     later: HashMap<String, u64>,
-    /// Profile folder → the installed version its respawns stopped at, and why.
-    halted: HashMap<PathBuf, (String, String)>,
 }
 
 static ASKED: LazyLock<Mutex<HashMap<String, Asked>>> = LazyLock::new(Default::default);
@@ -82,14 +92,22 @@ impl Drop for Slot {
     }
 }
 
-/// How a respawn went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Went {
-    Restarted,
+/// What came of trying to respawn a session. An `Err` beside it is something that kept it from
+/// being tried (a move, a listing that failed) and says nothing about the installed version.
+enum Tried {
+    /// `claude respawn` runs, holding the session's lock to its end; its result.
+    Respawning(tokio::task::JoinHandle<Result<()>>),
     /// It doesn't run: its next start is on the installed version anyway.
     Stopped,
-    /// Busy again, or a terminal has it open (an automatic one leaves it): nothing done.
+    /// Something would be cut off, or (for an automatic one) it isn't due after all.
     NotNow,
+}
+
+/// What an automatic respawn needs beyond a free session, checked again under its lock.
+#[derive(Clone, Debug)]
+struct Due {
+    installed: String,
+    idle: Duration,
 }
 
 /// The Claude Code version process `pid` of job `job` runs, by Claude Code's own
@@ -124,41 +142,74 @@ fn last_active(config_dir: &Path, job: &str) -> Option<u64> {
     written.max(j.updated_at)
 }
 
-/// Whether nothing runs that a respawn would cut off (a schedule survives it).
-fn free(b: Busy) -> bool {
-    matches!(b, Busy::No | Busy::Wake)
+/// Whether nothing runs in the (running) session that a respawn would cut off; a schedule
+/// survives it. Claude Code's own word that it is busy or asks something counts too, whatever
+/// state it lists.
+fn free(dir: &Path, row: &SessionInfo, keys: &[&str]) -> bool {
+    !matches!(
+        row.status,
+        Some(SessionStatus::Busy | SessionStatus::Waiting)
+    ) && matches!(busy(dir, row, true, keys), Busy::No | Busy::Wake)
+}
+
+impl Due {
+    /// Whether the session still runs an older version and has done nothing for long enough.
+    fn holds(&self, dir: &Path, row: &SessionInfo) -> bool {
+        let old = |c: &ClaudeInfo| is_older(&c.version, &self.installed);
+        let quiet =
+            |t: u64| u128::from(crate::util::now_ms().saturating_sub(t)) >= self.idle.as_millis();
+        row.claude.as_ref().is_some_and(old)
+            && row.needs.is_none()
+            // Its folder gone, `claude respawn` refuses it.
+            && Path::new(&row.cwd).is_dir()
+            && last_active(dir, &row.job_id).is_some_and(quiet)
+    }
 }
 
 impl ClaudeCli {
     /// Respawn session `session_id` on the installed Claude Code, whatever version it runs: a
-    /// [`model_change`] value saying when.
+    /// [`model_change`] value saying when. A long restart carries on in the background; one that
+    /// fails then shows in the session's [`ClaudeInfo::error`].
     pub async fn respawn_session(&self, session_id: &str) -> Result<&'static str> {
         let (row, _) = self.session_row(session_id).await?;
-        Ok(match self.respawn_now(&row.session_id, false).await? {
-            Went::Restarted => {
-                asked().remove(&row.session_id);
-                model_change::APPLIED
-            }
-            Went::Stopped => model_change::NEXT_START,
-            Went::NotNow => {
+        let id = row.session_id;
+        match self.try_respawn(&id, None).await? {
+            Tried::Stopped => Ok(model_change::NEXT_START),
+            Tried::NotNow => {
                 let wait = Asked {
                     since: crate::util::now_ms(),
                     failed: None,
                 };
-                asked().insert(row.session_id, wait);
-                model_change::AFTER_TURN
+                asked().insert(id, wait);
+                Ok(model_change::AFTER_TURN)
             }
-        })
+            Tried::Respawning(mut task) => {
+                asked().remove(&id);
+                match tokio::time::timeout(super::actions::RESTART_WAIT, &mut task).await {
+                    Ok(done) => done??,
+                    Err(_) => {
+                        tokio::spawn(async move {
+                            if let Err(e) = task.await.map_err(Into::into).and_then(|r| r) {
+                                asked_failed(&id, &e);
+                            }
+                        });
+                    }
+                }
+                Ok(model_change::APPLIED)
+            }
+        }
     }
 
-    /// Say in `sessions` (this profile's) which run an older Claude Code than `installed`, and
-    /// start at most one respawn that is due, in the background: one asked for whose session's
-    /// work has ended, else (with `idle`) an outdated session idle for that long.
-    pub fn respawn_pass<'a>(
+    /// Say in `sessions` (all of this profile's) which run an older Claude Code than `installed`,
+    /// and start at most one respawn that is due, in the background: one asked for whose
+    /// session's work has ended, else (with `idle`) an outdated session idle for that long. What
+    /// `hold` gives is kept until it ends.
+    pub fn respawn_pass<'a, G: Send + 'static>(
         &self,
         sessions: impl IntoIterator<Item = &'a mut SessionInfo>,
         installed: Option<&str>,
         idle: Option<Duration>,
+        hold: impl FnOnce() -> G,
     ) {
         let dir = self.resolved_config_dir();
         let now = crate::util::now_ms();
@@ -171,47 +222,49 @@ impl ClaudeCli {
                 true
             }
         });
+        let sessions: Vec<&mut SessionInfo> = sessions.into_iter().collect();
+        // Not known now (its `--version` failed): nothing is judged or started by itself.
+        let halted = installed.and_then(|v| judge(&dir, v, &sessions, now));
+        let watching = auto().trials.contains_key(&dir);
+        let auto_due = idle
+            .filter(|_| halted.is_none() && !watching)
+            .zip(installed)
+            .map(|(idle, v)| Due {
+                idle,
+                installed: v.to_owned(),
+            });
         let (mut by_hand, mut by_itself) = (None, None);
         for s in sessions {
+            let id = s.session_id.clone();
+            if s.pid.is_none() {
+                // Stopped: its next start is on the installed version, nothing left to do.
+                asked().retain(|k, a| *k != id || a.failed.is_some());
+                continue;
+            }
             let Some(info) = s.claude.as_mut() else {
                 continue;
             };
-            let (running, id) = (info.version.clone(), s.session_id.clone());
-            let newer = installed.filter(|i| is_older(&running, i));
-            info.update = newer.map(str::to_owned);
             let want = asked().get(&id).cloned();
+            info.update = installed
+                .filter(|i| is_older(&info.version, i))
+                .map(str::to_owned);
             info.pending = want.as_ref().is_some_and(|a| a.failed.is_none());
-            info.error = want.as_ref().and_then(|a| Some(a.failed.clone()?.0));
-            let waiting = info.pending;
-            if waiting {
-                if by_hand.is_none() && free(busy(&dir, s, true, &[&id])) {
+            info.error = want
+                .and_then(|a| Some(a.failed?.0))
+                .or_else(|| halted.clone().filter(|_| info.update.is_some()));
+            let pending = info.pending;
+            if super::lock::moving_to(&id).is_some() || super::lock::is_restarting(&id) {
+                continue;
+            }
+            if pending {
+                if by_hand.is_none() && free(&dir, s, &[&id]) {
                     by_hand = Some(id);
                 }
-                continue;
-            }
-            let Some(newer) = newer else {
-                auto().tried.remove(&id);
-                continue;
-            };
-            let why = self.auto_halted(&dir, &id, newer, now);
-            if let Some(info) = s.claude.as_mut().filter(|i| i.error.is_none()) {
-                info.error = why.clone();
-            }
-            let Some(idle) = idle.filter(|_| why.is_none() && by_itself.is_none()) else {
-                continue;
-            };
-            let due = {
-                let a = auto();
-                !a.tried.contains_key(&id) && a.later.get(&id).is_none_or(|at| now >= *at)
-            };
-            if due
-                && s.moving.is_none()
-                && Path::new(&s.cwd).is_dir()
-                && last_active(&dir, &s.job_id)
-                    .is_some_and(|t| u128::from(now.saturating_sub(t)) >= idle.as_millis())
-                && free(busy(&dir, s, true, &[&id]))
-            {
-                by_itself = Some((id, newer.to_owned()));
+            } else if let Some(due) = auto_due.as_ref().filter(|_| by_itself.is_none()) {
+                let wait = auto().later.get(&id).is_some_and(|at| now < *at);
+                if !wait && due.holds(&dir, s) && free(&dir, s, &[&id]) {
+                    by_itself = Some((id, due.clone()));
+                }
             }
         }
         if by_hand.is_none() && by_itself.is_none() {
@@ -220,121 +273,161 @@ impl ClaudeCli {
         let Some(slot) = Slot::take() else {
             return;
         };
-        let cli = self.clone();
+        let (cli, held) = (self.clone(), hold());
         tokio::spawn(async move {
-            let _slot = slot;
+            let _held = (slot, held);
             match (by_hand, by_itself) {
                 (Some(id), _) => cli.respawn_asked(&id).await,
-                (None, Some((id, newer))) => cli.respawn_auto(&dir, &id, &newer).await,
+                (None, Some((id, due))) => cli.respawn_auto(&dir, &id, due).await,
                 (None, None) => {}
             }
         });
     }
 
-    /// Why automatic respawns to `newer` stopped in this profile, if they did: one failed, or
-    /// session `id`, still on its old version, was respawned a while ago.
-    fn auto_halted(&self, dir: &Path, id: &str, newer: &str, now: u64) -> Option<String> {
-        let mut a = auto();
-        // A version installed since: start over.
-        if a.halted.get(dir).is_some_and(|(v, _)| v != newer) {
-            a.halted.remove(dir);
-        }
-        if a.tried.get(id).is_some_and(|(v, _)| v != newer) {
-            a.tried.remove(id);
-        }
-        let stuck = a
-            .tried
-            .get(id)
-            .is_some_and(|(_, at)| now.saturating_sub(*at) > SETTLE_MS);
-        if stuck && !a.halted.contains_key(dir) {
-            let why = format!("a respawn did not bring a session to Claude Code {newer}");
-            tracing::warn!(session = %id, "{why}: no more automatic respawns to it");
-            a.halted.insert(dir.to_owned(), (newer.to_owned(), why));
-        }
-        a.halted.get(dir).map(|(_, why)| why.clone())
-    }
-
     async fn respawn_asked(&self, id: &str) {
-        match self.respawn_now(id, false).await {
-            Ok(Went::NotNow) => {}
-            Ok(_) => {
+        let res = match self.try_respawn(id, None).await {
+            Ok(Tried::NotNow) => return,
+            Ok(Tried::Stopped) => Ok(()),
+            Ok(Tried::Respawning(task)) => task.await.map_err(Into::into).and_then(|r| r),
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(()) => {
                 asked().remove(id);
                 tracing::info!(session = %id, "session respawned after its work");
             }
-            Err(e) => {
-                let why = format!("{e:#}");
-                tracing::warn!(session = %id, error = %why, "respawn after the session's work failed");
-                if let Some(a) = asked().get_mut(id) {
-                    a.failed = Some((why, crate::util::now_ms()));
+            Err(e) => asked_failed(id, &e),
+        }
+    }
+
+    async fn respawn_auto(&self, dir: &Path, id: &str, due: Due) {
+        let version = due.installed.clone();
+        let task = match self.try_respawn(id, Some(due)).await {
+            Ok(Tried::Respawning(task)) => task,
+            Ok(Tried::Stopped) => return,
+            other => {
+                if let Err(e) = other {
+                    tracing::debug!(session = %id, error = %format!("{e:#}"), "automatic respawn not tried now");
                 }
-            }
-        }
-    }
-
-    async fn respawn_auto(&self, dir: &Path, id: &str, newer: &str) {
-        let went = self.respawn_now(id, true).await;
-        let now = crate::util::now_ms();
-        let mut a = auto();
-        a.later.retain(|_, at| *at > now);
-        match went {
-            Ok(Went::NotNow) => {
+                let now = crate::util::now_ms();
+                let mut a = auto();
+                a.later.retain(|_, at| *at > now);
                 a.later.insert(id.to_owned(), now + LOOK_AGAIN_MS);
+                return;
             }
-            Ok(Went::Stopped) => {}
-            Ok(Went::Restarted) => {
-                tracing::info!(session = %id, version = %newer, "idle session respawned on the installed Claude Code");
-                a.tried.insert(id.to_owned(), (newer.to_owned(), now));
+        };
+        match task.await.map_err(Into::into).and_then(|r| r) {
+            Ok(()) => {
+                tracing::info!(session = %id, %version, "idle session respawned on the installed Claude Code");
+                let trial = Trial {
+                    session: id.to_owned(),
+                    version,
+                    since: crate::util::now_ms(),
+                };
+                auto().trials.insert(dir.to_owned(), trial);
             }
-            Err(e) => {
-                let why = format!("a respawn to Claude Code {newer} failed: {e:#}");
-                tracing::warn!(session = %id, "{why}: no more automatic respawns to it");
-                a.tried.insert(id.to_owned(), (newer.to_owned(), now));
-                a.halted.insert(dir.to_owned(), (newer.to_owned(), why));
-            }
+            Err(e) => halt(
+                &mut auto(),
+                dir,
+                &version,
+                format!("a respawn to Claude Code {version} failed: {e:#}"),
+            ),
         }
     }
 
-    /// `claude respawn` the session unless something would be cut off; with `unasked`, neither
-    /// while a terminal has it open. The session's lock is let go after
-    /// [`super::actions::RESTART_WAIT`] so replies are not held up by a long restart; it stays
-    /// marked as restarting to the end, so a move waits for it.
-    async fn respawn_now(&self, session_id: &str, unasked: bool) -> Result<Went> {
+    /// `claude respawn` the session unless something would be cut off or, for an automatic one,
+    /// `due` no longer holds or a terminal has it open. It runs in a task of its own, which holds
+    /// the session's lock to the end: a reply meanwhile waits for it (or is refused) rather than
+    /// being queued on a job that is just starting, which can lose it.
+    async fn try_respawn(&self, session_id: &str, due: Option<Due>) -> Result<Tried> {
         let key = self.canonical_id(session_id).await;
         super::lock::refuse_if_moving(&[session_id, &key])?;
         let turn = super::lock::wait(&key).await?;
         // Again with the lock: a move may have started while this waited its turn.
         super::lock::refuse_if_moving(&[session_id, &key])?;
+        // A reply or a model change is still bringing it back.
+        if super::lock::is_restarting(&key) {
+            return Ok(Tried::NotNow);
+        }
         let (row, running) = self.session_row(session_id).await?;
         if !running {
-            return Ok(Went::Stopped);
+            return Ok(Tried::Stopped);
         }
         let dir = self.resolved_config_dir();
-        if !free(busy(&dir, &row, true, &[session_id, &key, &row.session_id])) {
-            return Ok(Went::NotNow);
-        }
-        let job = row.job_id;
+        let job = row.job_id.clone();
         if !valid_job_id(&job) {
             bail!("invalid job id");
         }
-        if unasked && super::peek::attached(&dir, &job, &row.session_id).await {
-            return Ok(Went::NotNow);
+        if !free(&dir, &row, &[session_id, &key, &row.session_id]) {
+            return Ok(Tried::NotNow);
         }
-        let marked = super::lock::restarting(&key);
-        let args = ["respawn", job.as_str()];
-        let restart = self.run_for(&args, None, super::actions::RESTART_TIMEOUT);
-        tokio::pin!(restart);
-        let done = tokio::time::timeout(super::actions::RESTART_WAIT, &mut restart).await;
-        drop(turn);
-        match done {
-            Ok(r) => r?,
-            Err(_) => restart.await?,
-        };
-        drop(marked);
-        if !self.session_row(session_id).await?.1 {
-            bail!("the session did not come back; it starts with its next message");
+        if let Some(due) = &due {
+            // Not known whether one has it open: as if one had.
+            if !due.holds(&dir, &row)
+                || super::peek::attached_known(&dir, &job, &row.session_id).await != Some(false)
+            {
+                return Ok(Tried::NotNow);
+            }
         }
-        Ok(Went::Restarted)
+        let (cli, marked) = (self.clone(), super::lock::restarting(&key));
+        Ok(Tried::Respawning(tokio::spawn(async move {
+            let _held = (turn, marked);
+            let args = ["respawn", job.as_str()];
+            cli.run_for(&args, None, super::actions::RESTART_TIMEOUT)
+                .await
+                .map(drop)
+        })))
     }
+}
+
+/// Watch the profile's trial (in `sessions`, all of its), and say why automatic respawns to
+/// `installed` are stopped there, if they are.
+fn judge(dir: &Path, installed: &str, sessions: &[&mut SessionInfo], now: u64) -> Option<String> {
+    let mut a = auto();
+    // Another version is installed since: start over.
+    if a.halted.get(dir).is_some_and(|(v, _)| v != installed) {
+        a.halted.remove(dir);
+    }
+    let settled = a
+        .trials
+        .get(dir)
+        .filter(|t| now.saturating_sub(t.since) >= SETTLE_MS)
+        .cloned();
+    if let Some(t) = settled {
+        a.trials.remove(dir);
+        // Not listed any more: removed since, which says nothing.
+        if let Some(s) = sessions.iter().find(|s| s.session_id == t.session) {
+            let why = match &s.claude {
+                Some(c) if !is_older(&c.version, &t.version) => None,
+                Some(_) => Some("left a session on its old version"),
+                None => Some("left a session not running"),
+            };
+            if let Some(why) = why.filter(|_| t.version == installed) {
+                let why = format!("a respawn to Claude Code {installed} {why}");
+                halt(&mut a, dir, installed, why);
+            }
+        }
+    }
+    a.halted.get(dir).map(|(_, why)| why.clone())
+}
+
+fn halt(a: &mut Auto, dir: &Path, version: &str, why: String) {
+    tracing::warn!("{why}: no more automatic respawns to it");
+    a.halted.insert(dir.to_owned(), (version.to_owned(), why));
+}
+
+/// Keep why an asked-for respawn of session `id` failed, to show it.
+fn asked_failed(id: &str, e: &anyhow::Error) {
+    let why = format!("{e:#}");
+    tracing::warn!(session = %id, error = %why, "respawn failed");
+    let now = crate::util::now_ms();
+    asked().insert(
+        id.to_owned(),
+        Asked {
+            since: now,
+            failed: Some((why, now)),
+        },
+    );
 }
 
 /// The session's [`ClaudeInfo`] from its process; `None` for one that doesn't run.

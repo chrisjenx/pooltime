@@ -33,9 +33,13 @@ downgrades, interactive (terminal) sessions, restarting pooltime itself.
   `pooltime agent set --auto-respawn on|off`). A session is respawned when it runs an older version
   than the installed one, no turn or background work runs, it is not waiting for an answer, nothing
   was written for `idle_minutes`, no terminal is attached, its folder is there and it isn't moving.
-- One at a time per machine. A session is tried once per installed version. A failed respawn, or one
-  that leaves the session on its old version, stops the automatic ones on that profile until a newer
-  version is installed (or the agent restarts), so a broken release can't take every session down.
+- One at a time. The next one in a profile waits until the last has been seen on the new version for a
+  minute. A respawn that fails, or a session not running or still on its old version by then, stops
+  the automatic ones on that profile until a newer version is installed (or the agent restarts), so
+  a broken release costs one session at most. Anything that only kept a respawn from being tried (a
+  move, a listing that failed) stops nothing.
+- The session's lock is held until `claude respawn` ends, so a reply meanwhile waits. Everything that
+  made it due is checked again under that lock.
 - **By hand:** `pooltime fleet respawn <session>` (whatever its version), `--all` (every outdated
   one), `Ctrl+L` in the view, `POST /fleet/v1/sessions/{id}/respawn`. A busy session is respawned
   when its work ends; a stopped one already starts on the new version.

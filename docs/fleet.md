@@ -3049,17 +3049,19 @@ monitor runs, while it waits for your answer, while a terminal has it open, whil
 its folder is gone. Session crons and `/loop` wake-ups carry on after a respawn; MCP servers
 reconnect, and the next message may have to fill the prompt cache again.
 
-One session at a time is respawned on a machine, once per installed version. When an automatic
-respawn fails, or leaves the session on its old version, the agent stops respawning that profile's
-sessions by itself until a newer version is installed or the agent restarts, and says why in its log
-and on the outdated sessions.
+Sessions are respawned one at a time: the next one in a profile waits until the last has run the new
+version for a minute. When a respawn fails, or the session is not running or still on its old version
+after that minute, the agent stops respawning that profile's sessions by itself until a newer version
+is installed or the agent restarts, and says why in its log and on the outdated sessions. So a broken
+release costs one session at most. A message sent to a session during its respawn waits for it.
 
 `[respawn]` in `agent.toml` sets the idle time and turns this off, as does
 `pooltime agent set --auto-respawn off`. To respawn sooner, whatever the setting:
 
 ```sh
 pooltime fleet respawn my-session    # its id, the start of its id, or its name
-pooltime fleet respawn --all         # every running session on an older version
+pooltime fleet respawn --all         # every running session on an older version; it names the
+                                     # machines it can't tell for
 ```
 
 `Ctrl+L` in the view does it for the selected session, and

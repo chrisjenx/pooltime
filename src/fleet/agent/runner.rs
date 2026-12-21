@@ -868,6 +868,7 @@ async fn report_loop(
                             .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
                         by_id.get(&p.id).cloned().flatten().as_deref(),
                         cfg.respawn.idle(),
+                        || updates.command(),
                     );
                 }
                 refs.apply(&mut sessions);
