@@ -5687,7 +5687,7 @@ mod assistant {
             Some(Peek {
                 tools: vec![ToolCall {
                     name: "Monitor".into(),
-                    summary: "ping 10.0.40.1".into(),
+                    summary: "ping 192.0.2.1".into(),
                     status: ToolStatus::Running,
                 }],
                 transcript: true,
@@ -5699,7 +5699,7 @@ mod assistant {
         assert_eq!(lines[head + 2].trim(), "1 monitor");
         assert_eq!(
             lines[head + 3].trim(),
-            "last started   Monitor · ping 10.0.40.1"
+            "last started   Monitor · ping 192.0.2.1"
         );
         assert!(lines
             .join(" ")
