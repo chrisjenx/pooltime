@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.44.0](https://github.com/chrisjenx/pooltime/compare/v1.43.0...v1.44.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** sessions keep scratch files in their checkout's .scratch/, and the audit moves strays there ([#272](https://github.com/chrisjenx/pooltime/issues/272)) ([b372053](https://github.com/chrisjenx/pooltime/commit/b3720535ab16e506b3c00bfd603364fd2add889b))
+
+
+### Bug Fixes
+
+* **fleet:** a stopping pool takes no new relayed inference, and a restarting agent keeps its profiles on the relay ([#267](https://github.com/chrisjenx/pooltime/issues/267)) ([24f8565](https://github.com/chrisjenx/pooltime/commit/24f8565d482e80c6a619203cebac506d6a8ddea4))
+
 ## [1.43.0](https://github.com/chrisjenx/pooltime/compare/v1.42.0...v1.43.0) (2026-12-21)
 
 
