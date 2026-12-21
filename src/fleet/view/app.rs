@@ -405,8 +405,9 @@ pub struct App {
     pub cleared: bool,
     /// A session being opened (name, machine), shown while it starts.
     pub opening: Option<(String, String)>,
-    /// Base of links to remote files ([`super::links::serve`]); none when it could not start.
-    pub links: Option<String>,
+    /// The link server for remote sessions' files ([`super::links::serve`]); none when it could
+    /// not start.
+    pub links: Option<super::links::Links>,
     /// Where new sessions go (ctrl+o); `None` lets the server place them.
     pub place: Option<String>,
     /// The GitHub project (and folder in it) the view was started in: where new sessions go
@@ -535,13 +536,9 @@ impl App {
         if self.local_machine() == Some(s.machine.as_str()) {
             return Some(super::links::Target::local(&s.info.cwd));
         }
-        let served = self.links.as_deref()?;
-        Some(super::links::Target::remote(
-            served,
-            &s.machine,
-            &s.info.session_id,
-            &s.info.cwd,
-        ))
+        self.links
+            .as_ref()?
+            .target(&s.machine, &s.info.session_id, &s.info.cwd)
     }
 
     /// Claude Code's version here: the local machine's report (for the filter's profile when
@@ -751,6 +748,16 @@ impl App {
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
+        if let Some(links) = &self.links {
+            links.keep(
+                self.snap
+                    .sessions
+                    .iter()
+                    .map(|s| (s.machine.as_str(), s.info.session_id.as_str())),
+                self.snap.machines.iter().map(|m| m.name.as_str()),
+                Instant::now(),
+            );
+        }
         if self.mode == ViewMode::Assistant && !self.assistant_on() {
             // The server turned the assistant off: the mode goes with it.
             self.mode = ViewMode::State;
@@ -3883,7 +3890,9 @@ mod tests {
     #[test]
     fn files_the_peek_box_names_are_links_to_where_the_session_is() {
         let (mut a, now) = (app(), Instant::now());
-        a.links = Some("http://127.0.0.1:9/tok".into());
+        a.links = Some(crate::fleet::view::links::Links::fixed(
+            "http://127.0.0.1:9/tok",
+        ));
         // The `:3` is drawn plain: the link paints only the code span, yet opens line 3.
         let text = "wrote `docs/summary.md`:3 and /tmp/x.png";
         for s in &mut a.snap.sessions {
