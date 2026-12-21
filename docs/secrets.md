@@ -283,8 +283,9 @@ pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app
   `BW_SESSION` set, it uses that session. Without, it runs `bw unlock --raw` itself: Touch ID
   through the Bitwarden desktop app when you have turned on biometric unlock for the CLI, else
   your master password at the terminal (even when the values came on stdin). It keeps that
-  session in memory only and runs `bw lock` when done, also when adding fails or a Ctrl-C comes
-  meanwhile (that is ignored until the lock). Locking locks your `bw` everywhere: a `BW_SESSION`
+  session in memory only and runs `bw lock` when done, also when adding fails. A Ctrl-C after
+  the unlock doesn't stop it before the lock: pooltime ignores it, and runs the `bw` steps in a
+  process group of their own, which the terminal's Ctrl-C doesn't reach. Locking locks your `bw` everywhere: a `BW_SESSION`
   exported in another shell stops working then, so unlock there again. With no terminal (no
   `BW_SESSION`, stdin not a terminal and no terminal to ask on, as in a Claude session), `add`
   stops at once, before asking anything: run it in your own terminal, or set `BW_SESSION` first.

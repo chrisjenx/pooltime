@@ -252,9 +252,11 @@ pub fn unlock(bw: &Path, private_state: &Path, tty: Stdio) -> Result<Secret> {
     Ok(key)
 }
 
-/// `SIGINT` ignored (here and in the `bw` steps started meanwhile), the previous action
-/// restored on drop: a Ctrl-C can't stop `add` between unlocking and locking again. Holds
-/// `run`'s lock on the process-wide signal actions meanwhile.
+/// `SIGINT` ignored in this process, the previous action restored on drop: a Ctrl-C can't stop
+/// `add` between unlocking and locking again. (`bw` is a Node script, and Node resets SIGINT to
+/// the default, so the `bw` steps meanwhile run in their own process group instead, out of the
+/// terminal's reach: see [`OwnerBw::run`].) Holds `run`'s lock on the process-wide signal
+/// actions meanwhile.
 struct NoInterrupt {
     old: Option<libc::sigaction>,
     _held: std::sync::MutexGuard<'static, ()>,
@@ -302,7 +304,7 @@ impl Drop for LockOnDrop<'_> {
 
 /// Runs `f` with the owner's `bw`: with the owner's session as it is, or unlocked here by
 /// [`unlock`] and locked again afterwards, whether `f` worked, failed or panicked (a Ctrl-C
-/// meanwhile is ignored).
+/// meanwhile stops neither this process nor its `bw` steps).
 pub fn with_owner<T>(
     bw: PathBuf,
     private_state: PathBuf,
@@ -347,6 +349,14 @@ impl OwnerBw {
             .stderr(Stdio::piped());
         cmd.env("BW_SESSION", self.session.expose())
             .env("BW_NOINTERACTION", "true");
+        if !self.given {
+            // After `add`'s own unlock: in a process group of its own, so a Ctrl-C at the
+            // terminal (sent to the foreground group) can't kill a step before the lock. It
+            // never reads the terminal (stdin is piped or null); `bw unlock` stays in the
+            // foreground group to ask for the password.
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let mut child =
             crate::util::spawn_retrying(&mut cmd).with_context(|| format!("run bw {step}"))?;
@@ -717,6 +727,7 @@ mod tests {
     const STUB: &str = r#"#!/bin/sh
 d="$(dirname "$0")"
 { printf 'argv:'; for a in "$@"; do printf ' %s' "$a"; done; printf ' | session=%s\n' "$BW_SESSION"; } >> "$d/log"
+ps -o pgid= -p $$ | tr -d ' ' >> "$d/pgids"
 case "$1 $2" in
   "sync "*) echo "Syncing complete." ;;
   "list collections") cat "$d/collections.json" ;;
@@ -1093,6 +1104,22 @@ esac
         assert!(out.contains("added NEW_KEY to Deploy"), "{out}");
         assert!(out.ends_with("locked your Bitwarden again\n"), "{out}");
         assert!(!out.contains("UNLOCKED-SESSION-FAKE"), "{out}");
+        // `bw unlock` in this process group (the terminal's), every later step in its own.
+        let ours = pgids(&t);
+        // SAFETY: getpgrp(2) can't fail.
+        let here = unsafe { libc::getpgrp() }.to_string();
+        assert_eq!(ours[0], here);
+        assert_eq!(ours.len(), lines.len());
+        assert!(ours[1..].iter().all(|g| *g != here), "{ours:?}");
+    }
+
+    /// Each stub run's process group, in order.
+    fn pgids(t: &tempfile::TempDir) -> Vec<String> {
+        std::fs::read_to_string(t.path().join("pgids"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     #[test]
@@ -1122,6 +1149,9 @@ esac
             "{log}"
         );
         assert!(!out.contains("locked"), "{out}");
+        // SAFETY: getpgrp(2) can't fail.
+        let here = unsafe { libc::getpgrp() }.to_string();
+        assert!(pgids(&t).iter().all(|g| *g == here));
     }
 
     #[test]
@@ -1214,7 +1244,13 @@ esac
                 cur.sa_sigaction
             }
         };
-        let before = sigint();
+        // Read under run's lock, as below: every change to it is undone before that is let go.
+        let before = {
+            let _held = super::super::run::RUNNING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sigint()
+        };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_owner(
                 owner.bw.clone(),

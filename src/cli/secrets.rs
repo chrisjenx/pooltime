@@ -53,8 +53,9 @@ pub enum SecretsCmd {
     /// Run a command with a collection's keys in its environment, its output masked.
     Run(RunArgs),
     /// Add keys (typed in, or from env files) and small files (a key file, up to 2 KiB) to a
-    /// collection with your own Bitwarden: BW_SESSION when set, else it unlocks Bitwarden
-    /// itself (Touch ID or your master password) and locks it again when done; the session is
+    /// collection with your own Bitwarden: BW_SESSION when set, else, only at a terminal, it
+    /// unlocks Bitwarden itself (Touch ID or your master password) and locks it again when done;
+    /// with no terminal (a script, a Claude session), set BW_SESSION first. The session is
     /// never stored. What a move that found secrets missing from Deploy asks you to run. Values
     /// reach bw only on its stdin; an item already there is left as it is.
     Add(AddArgs),
