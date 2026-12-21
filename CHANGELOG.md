@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.42.0](https://github.com/chrisjenx/pooltime/compare/v1.41.1...v1.42.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** inference to the pool goes over the fleet server's TLS, plain text only on loopback ([#261](https://github.com/chrisjenx/pooltime/issues/261)) ([b57e0bf](https://github.com/chrisjenx/pooltime/commit/b57e0bfa2329fa253de71770a849aceec35cc8ce))
+* **plugin:** /pooltime:audit cleans up a project's Claude setup for the fleet ([#252](https://github.com/chrisjenx/pooltime/issues/252)) ([88fd144](https://github.com/chrisjenx/pooltime/commit/88fd144871d933c95028b0bff4f7a900b59c443c))
+
+
+### Bug Fixes
+
+* **fleet:** the fleet rule says ssh reaches every machine, the laptop too, through the fleet server ([#264](https://github.com/chrisjenx/pooltime/issues/264)) ([ead80c2](https://github.com/chrisjenx/pooltime/commit/ead80c23f30ed49b27483e9ca3bc90623c75b735))
+
 ## [1.41.1](https://github.com/chrisjenx/pooltime/compare/v1.41.0...v1.41.1) (2026-12-21)
 
 
