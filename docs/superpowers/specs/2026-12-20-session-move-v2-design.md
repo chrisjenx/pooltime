@@ -51,10 +51,11 @@ Anti-goals:
    (`.pooltime/move` `-` lines). Long term, a per-project pooltime config (yaml-style) describes the
    project: build dirs, clean command, what to exclude.
 3. **Git.** The target fetches the session's commits straight from the source machine's repo over
-   `pooltime ssh` (`git fetch` with an `ext::`/ssh URL through the fleet tunnel), into
+   `pooltime ssh` (`git fetch` through the fleet tunnel), into
    `refs/pooltime/incoming/<move>/`. If that fails, the fallback is the git remote: the source
-   pushes a temporary branch `pooltime/move/<session-id>` (commits only; the WIP stays out of git)
-   and the target fetches it, then the branch is deleted.
+   pushes a temporary branch (commits only; the WIP stays out of git) and the target fetches it,
+   then the branch is deleted. The transport, the order and the branch name were settled later:
+   see "Settled after review".
 4. **A session on `main` whose target main is ahead** gets a same-name worktree at its own commit.
    It joins the target's main checkout only on a clean fast-forward. The merge added in PR 218 is
    dropped.
@@ -203,34 +204,35 @@ The review found gaps; these are the builder's calls, settled here.
 
 ### PRs, re-cut
 
-1a. `move_check`, the `Checking` step, `--check`. The check enforces today's caps and refusals up
-    front and returns typed findings, so later checks need no protocol change.
-1b. Verify before the switch (WIP tree), the error text in notes, bounded cleanup retries, closing
-    the inbound record.
-1c. The main-ahead rule: drop merge-on-ahead and `Home.ahead_ok`.
-1d. Stale home folders on the source (from a live report, 12-21: a session started on the old
-    machine would use an outdated state folder, such as a crawl's politeness ledger). Rule agreed
-    with the move-dependencies owner:
-    - The source copy of a carried home folder is never deleted at move time.
-    - Once the target has confirmed the restore, and no other session on the source machine (in
-      any profile) uses that folder, it is renamed to `<dir>.moved-<YYYYMMDD>`. A
-      `.pooltime-moved` marker says where it went and when.
-    - If another session uses it, the folder stays in place and gets only the marker.
-    - Renamed copies are cleaned up after 14 days, like the transferred and superseded folders.
-    - The source's note says what was renamed.
+- **1a.** `move_check`, the `Checking` step, `--check`. The check enforces today's caps and
+  refusals up front and returns typed findings, so later checks need no protocol change.
+- **1b.** Verify before the switch (WIP tree), the error text in notes, bounded cleanup retries,
+  closing the inbound record.
+- **1c.** The main-ahead rule: drop merge-on-ahead and `Home.ahead_ok`.
+- **1d.** Stale home folders on the source (from a live report, 12-21: a session started on the old
+  machine would use an outdated state folder, such as a crawl's politeness ledger). Rule agreed
+  with the move-dependencies owner:
 
-    Also: the shared fleet rule (#235) says that files outside the worktree come with a move only
-    as the move's note lists, and everything else stays on the old machine.
-2.  The end-to-end harness.
-3.  `move_tree`: the whole-tree gather, the clean ask, git over ssh with the remote fallback, home
-    records for Claude-made worktrees (so a removed one is recreated), `git worktree remove`
-    cleanup, and the size, rsync and ssh-back checks.
-4.  Removal of the selector, its caps and `.left/` once the fleet has `move_tree`.
+  - The source copy of a carried home folder is never deleted at move time.
+  - Once the target has confirmed the restore, and no other session on the source machine (in
+    any profile) uses that folder, it is renamed to `<dir>.moved-<YYYYMMDD>`. A
+    `.pooltime-moved` marker says where it went and when.
+  - If another session uses it, the folder stays in place and gets only the marker.
+  - Renamed copies are cleaned up after 14 days, like the transferred and superseded folders.
+  - The source's note says what was renamed.
+
+  Also: the shared fleet rule (#235) says that files outside the worktree come with a move only
+  as the move's note lists, and everything else stays on the old machine.
+- **2.** The end-to-end harness.
+- **3.** `move_tree`: the whole-tree gather, the clean ask, git over ssh with the remote fallback,
+  home records for Claude-made worktrees (so a removed one is recreated), `git worktree remove`
+  cleanup, and the size, rsync and ssh-back checks.
+- **4.** Removal of the selector, its caps and `.left/` once the fleet has `move_tree`.
 
 ## Left to the builder
 
 The exact exclude list per ecosystem; how the end-to-end harness gets two `claude` profiles on one
-machine; the rsync flags (`-a --delete` into a fresh folder, `--partial`); the check's disk margin.
+machine; the rsync flags (`-a` into a fresh folder, `--partial`; no `--delete`, see "Settled after review"); the check's disk margin.
 
 ## Open
 
