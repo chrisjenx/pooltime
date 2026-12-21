@@ -130,7 +130,9 @@ a remote-pointed profile reads `pool 5/6 · remote`, `⚠ remote pool unreachabl
 restarting`, or `remote pool ?` (not checked in the last two minutes). The status line itself
 still makes no network call: every 30 seconds at most it starts a background
 `pooltime statusline --probe-remote` that checks the pool's `/health` and updates
-`~/.pooltime/run/remote-health.json`.
+`~/.pooltime/run/remote-health.json`. The pool it reports is the one in the profile's own
+`settings.json` (`ANTHROPIC_BASE_URL`), the address Claude Code uses, so it follows any change of
+address by itself.
 
 ## Keeping profiles in sync
 
