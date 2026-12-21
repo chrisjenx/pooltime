@@ -756,8 +756,8 @@ fn path_start(t: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// `path` without the home folder `home` it starts with (as a whole: `/Users/me` is not in
-/// `/Users/meg`).
+/// `path` without the home folder `home` it starts with (as a whole: `/Users/user` is not in
+/// `/Users/username`).
 fn under_home<'a>(path: &'a str, home: &str) -> Option<&'a str> {
     if home.len() < 2 {
         return None;
@@ -864,7 +864,7 @@ mod tests {
             "reading `<path>` (in \"<path>\") and more"
         );
         assert_eq!(
-            note("kept in ~/notes and /Users/me. Also /Users/meg/x."),
+            note("kept in ~/notes and /Users/me. Also /Users/meg/x."), // pooltime-allow-private: a sibling of the placeholder home
             "kept in ~/notes and ~. Also <path>."
         );
         // Inside a word: after `=`, `:` and in a `file://` URL.
