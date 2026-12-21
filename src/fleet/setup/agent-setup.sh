@@ -297,9 +297,14 @@ main() {
     if [ "${pt%/*}" = "$HOME/.local/bin" ] || [ "${claude_bin%/*}" = "$HOME/.local/bin" ]; then
         local_bin_on_path
     fi
+    # The Bitwarden CLI for pooltime secrets, on a Mac that takes the fleet server's Bitwarden
+    # login (every one but a light one): its agent saves the login, bw reads the keys with it.
+    want_bw=''
+    if [ "$os" = Darwin ] && [ "$P_ROLE" != light ] && ! has bw; then want_bw=1; fi
     if brew_ok; then
         missing=''
         for t in gh jq; do has "$t" || missing="$missing $t"; done
+        if [ -n "$want_bw" ]; then missing="$missing bitwarden-cli"; fi
         if [ -n "$missing" ]; then
             doing "brew install$missing"
             # shellcheck disable=SC2086
@@ -309,6 +314,9 @@ main() {
         for t in gh jq; do
             has "$t" || left "$t isn't installed (optional: gh lets sessions open PRs and views show them)"
         done
+        if [ -n "$want_bw" ]; then
+            left "the Bitwarden CLI (bw) isn't installed: pooltime secrets needs it (brew install bitwarden-cli)"
+        fi
     fi
 
     step "[3/6] Join the fleet"

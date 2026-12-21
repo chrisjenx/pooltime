@@ -169,6 +169,12 @@ file instead, and `--code-file -` from stdin, so it stays out of the process lis
 
 `pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
 
+`pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
+login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
+`pooltime secrets share` from a machine that has it), every macOS machine's agent but a `light`
+one's saves it within a minute, and the setup script installs `bw`. See
+[Deploying from any machine](#deploying-from-any-machine-pooltime-secrets).
+
 | Flag | Meaning |
 |---|---|
 | `--repo NAME=PATH` | a repo sessions can start in (repeatable; replaces the list). Only these repos are cleaned up automatically |
@@ -397,6 +403,10 @@ enabled = true                    # false: take no shells here and open none fro
 allow_from = []                   # who may open one here ("NAME", "view:NAME"); empty: every fleet machine
 max_sessions = 8                  # SSH connections at once
 idle_minutes = 60                 # close one with no data for this long; 0: never
+
+[secrets]                         # see "Deploying from any machine"
+# fleet_login = false             # keep the Bitwarden login typed here; unset: every Mac but a
+                                  # light one takes the fleet server's (true: a light one too)
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -1545,7 +1555,8 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   ```
 
   Then move the session again. A target without a `pooltime secrets` login fails the same way,
-  saying to run `pooltime secrets setup` there.
+  saying to run `pooltime secrets setup` there (a fleet Mac gets the fleet server's login on its
+  own once the server has one: `pooltime server secrets-login set`).
 - **Build output and toolchains** are not carried. The resume note lists the build output in the
   checkout the session ran (`build/install/app/bin/app`) that is not on the target, to rebuild,
   and the toolchains its commands need (JDK, python3, rsync, node) that the target lacks.
@@ -3719,9 +3730,24 @@ yours (as for the pool's entry).
 
 A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
 read-only "fleet" account can see, even with the laptop off:
-`pooltime secrets run Deploy -- ./deploy.sh`. Set it up once per machine with
-`pooltime secrets setup`, and keep Claude sessions away from its login with
-`pooltime secrets guard` (or `pooltime agent doctor --fix`). See [Deploy keys](secrets.md).
+`pooltime secrets run Deploy -- ./deploy.sh`. Give the fleet server the fleet account's login
+once, and every Mac it serves takes it, with no setup step there:
+
+```sh
+pooltime server secrets-login set              # on the fleet server (hidden prompts, or --stdin)
+pooltime server secret allow-adopt mini-1      # or let mini-1 send the login it has...
+pooltime secrets share                         # ...on mini-1
+```
+
+Each minute the agent of every macOS machine but a `light` one fetches it
+(`GET /fleet/v1/secrets/login`, machine tokens only) and saves it in
+`~/.pooltime/secrets/creds` as `pooltime secrets setup` would; the server's login wins over one
+typed on the machine, and `[secrets] fleet_login = false` in `agent.toml` keeps the machine's
+own. `pooltime server secrets-login rm` (or revoking the machine) makes each agent delete the copy
+it saved. `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
+shows it per machine. A machine outside the fleet still uses `pooltime secrets setup`. Keep
+Claude sessions away from the login with `pooltime secrets guard` (or
+`pooltime agent doctor --fix`). See [Deploy keys](secrets.md).
 
 ### Peers: trust and limits
 

@@ -1044,6 +1044,20 @@ fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<
 }
 
 /// A machine's shared Claude files in a line, and whether it needs a look.
+/// A machine's Bitwarden login for `pooltime secrets`, in words, and whether it needs a look.
+fn secrets_login_text(l: &crate::fleet::proto::SecretsLoginStatus) -> (String, bool) {
+    let has = match l.state.as_str() {
+        "fleet" => "the fleet's Bitwarden login",
+        "own" if l.takes => "a Bitwarden login typed here (the fleet's replaces it)",
+        "own" => "its own Bitwarden login",
+        _ => "no Bitwarden login",
+    };
+    match &l.problem {
+        Some(p) => (format!("deploy keys: {has} · {p}"), true),
+        None => (format!("deploy keys: {has}"), false),
+    }
+}
+
 fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
     let role = if sh.seed { "seed" } else { "shared" };
     if sh.server {
@@ -1237,6 +1251,13 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
         }
         if let Some(sh) = &r.share {
             let (text, warn) = share_text(sh);
+            out.push(Line::styled(
+                format!("{indent}{text}"),
+                if warn { Style::new().fg(AMBER) } else { grey() },
+            ));
+        }
+        if let Some(l) = &r.secrets_login {
+            let (text, warn) = secrets_login_text(l);
             out.push(Line::styled(
                 format!("{indent}{text}"),
                 if warn { Style::new().fg(AMBER) } else { grey() },
@@ -1774,6 +1795,27 @@ pub fn render_opening(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machines_bitwarden_login_is_one_line() {
+        use crate::fleet::proto::SecretsLoginStatus;
+        let st = |state: &str, takes, problem: Option<&str>| SecretsLoginStatus {
+            state: state.into(),
+            takes,
+            problem: problem.map(str::to_owned),
+        };
+        assert_eq!(
+            secrets_login_text(&st("fleet", true, None)),
+            ("deploy keys: the fleet's Bitwarden login".into(), false)
+        );
+        assert_eq!(
+            secrets_login_text(&st("own", false, None)).0,
+            "deploy keys: its own Bitwarden login"
+        );
+        let (text, warn) = secrets_login_text(&st("none", true, Some("no bw")));
+        assert_eq!(text, "deploy keys: no Bitwarden login · no bw");
+        assert!(warn);
+    }
 
     #[test]
     fn a_long_prompt_wraps_at_spaces_and_the_cursor_follows() {

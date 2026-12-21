@@ -876,6 +876,8 @@ async fn share_loop(
     let mut fleet_mcp_on: Option<bool> = None;
     let mut next_trust = Instant::now();
     let mut next_repo_lines = Instant::now();
+    let mut next_login = Instant::now();
+    let mut login_said: Option<super::secrets_login::Said> = None;
     // The settings as last read: repos added since the agent started count at once.
     let mut fresh = cfg.clone();
     loop {
@@ -962,6 +964,39 @@ async fn share_loop(
                     secret_names = super::sync::written_secrets(&state_dir, &profile);
                 }
                 Err(_) => secret_names = super::sync::written_secrets(&state_dir, &profile),
+            }
+        }
+        // The fleet server's Bitwarden login for `pooltime secrets` (macOS only), whether this
+        // machine takes it or not: the report says where its login comes from.
+        if let (Some(link), "macos", false) =
+            (link, std::env::consts::OS, home.as_os_str().is_empty())
+        {
+            if Instant::now() >= next_login {
+                next_login = Instant::now() + SECRETS_EVERY;
+                use super::secrets_login::{self as login, Fetched, Said};
+                let takes = fresh.takes_secrets_login(std::env::consts::OS);
+                let fetched = if takes {
+                    login::fetch(link).await
+                } else {
+                    Fetched::Failed
+                };
+                let h = home.clone();
+                if let Ok((st, said)) = tokio::task::spawn_blocking(move || {
+                    let bw = crate::secrets::bw::find_bw().is_some();
+                    login::settle(&h, takes, fetched, bw)
+                })
+                .await
+                {
+                    if said != login_said {
+                        match &said {
+                            Some(Said::Info(l)) => tracing::info!("{l}"),
+                            Some(Said::Warn(l)) => tracing::warn!("{l}"),
+                            None => {}
+                        }
+                    }
+                    login_said = said;
+                    lock(tracker).set_secrets_login(Some(st));
+                }
             }
         }
         // An adopt pass that finished: what it did, once per distinct line; a name it moved

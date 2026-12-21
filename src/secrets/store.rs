@@ -68,6 +68,92 @@ impl FileStore {
             .unwrap_or("creds")
     }
 
+    /// The marker beside the login file that says the fleet agent saved it from the fleet
+    /// server (`creds.from-server`, empty): only such a login is taken out again when the server
+    /// no longer has one. A login typed here never has it.
+    fn marker(&self) -> PathBuf {
+        self.path
+            .with_file_name(format!("{}.from-server", self.name()))
+    }
+
+    /// The login here was saved from the fleet server (and not typed here since).
+    pub fn from_server(&self) -> bool {
+        std::fs::symlink_metadata(self.marker()).is_ok_and(|m| m.is_file())
+    }
+
+    /// Saves `c` as the fleet server's login: the file, then the marker. A crash between the
+    /// two leaves a login that counts as typed here, which is never taken out on its own.
+    pub fn save_from_server(&self, c: &Creds) -> Result<()> {
+        self.write(c)?;
+        if let Err(e) = write_private(&self.marker(), b"", sync_dir) {
+            return Err(e).with_context(|| format!("mark {}", self.path.display()));
+        }
+        Ok(())
+    }
+
+    /// Whether the agent may replace the login file: missing, or a plain file of this user's.
+    /// A symlink, anything but a file, or another user's file is left for the owner, the error
+    /// says what it is (never its content).
+    pub fn replaceable(&self) -> Result<()> {
+        let p = self.path.display();
+        refuse_links(self.folder())?;
+        match std::fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("check {p}")),
+            Ok(m) if m.file_type().is_symlink() => {
+                bail!("{p} is a symlink, which pooltime refuses: remove it")
+            }
+            Ok(m) if !m.is_file() => bail!("{p} is not a file: remove it"),
+            Ok(m) if m.uid() != crate::fsutil::uid() => bail!("{p} isn't owned by you: remove it"),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Removes the login file and its marker (never through a link). Whether a login was there.
+    pub fn remove(&self) -> Result<bool> {
+        refuse_links(self.folder())?;
+        let gone = |r: io::Result<()>| match r {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        // The marker first: a crash in between leaves a login that counts as typed here.
+        gone(std::fs::remove_file(self.marker()))
+            .with_context(|| format!("remove {}", self.marker().display()))?;
+        let had = gone(std::fs::remove_file(&self.path))
+            .with_context(|| format!("remove {}", self.path.display()))?;
+        if had {
+            let _ = sync_dir(self.folder());
+        }
+        Ok(had)
+    }
+
+    /// Writes the login file (atomically, 0600, in a private folder).
+    fn write(&self, c: &Creds) -> Result<()> {
+        let dir = self.folder();
+        private_folder(dir)?;
+        remove_stale_temps(dir, self.name());
+        let json = Secret::new(
+            serde_json::json!({
+                "client_id": c.client_id.expose(),
+                "client_secret": c.client_secret.expose(),
+                "password": c.password.expose(),
+            })
+            .to_string(),
+        );
+        let unsynced = write_private(&self.path, json.expose().as_bytes(), sync_dir)
+            .with_context(|| format!("save the Bitwarden login to {}", self.path.display()))?;
+        if let Some(e) = unsynced {
+            // The file was replaced: the save worked, only its folder's sync didn't.
+            eprintln!(
+                "pooltime: warning: saved {}, but couldn't sync its folder ({e}): after a crash \
+                 it may need pooltime secrets setup again",
+                self.path.display()
+            );
+        }
+        Ok(())
+    }
+
     /// What to do about a file that isn't right: remove it and set up again.
     fn redo(&self) -> String {
         format!(
@@ -129,29 +215,17 @@ impl CredStore for FileStore {
         Ok(Some(c))
     }
 
+    /// A login typed here: no longer the fleet server's (the marker goes first, so a crash
+    /// never leaves this login marked as the server's).
     fn save(&self, c: &Creds) -> Result<()> {
-        let dir = self.folder();
-        private_folder(dir)?;
-        remove_stale_temps(dir, self.name());
-        let json = Secret::new(
-            serde_json::json!({
-                "client_id": c.client_id.expose(),
-                "client_secret": c.client_secret.expose(),
-                "password": c.password.expose(),
-            })
-            .to_string(),
-        );
-        let unsynced = write_private(&self.path, json.expose().as_bytes(), sync_dir)
-            .with_context(|| format!("save the Bitwarden login to {}", self.path.display()))?;
-        if let Some(e) = unsynced {
-            // The file was replaced: the save worked, only its folder's sync didn't.
-            eprintln!(
-                "pooltime: warning: saved {}, but couldn't sync its folder ({e}): after a crash \
-                 it may need pooltime secrets setup again",
-                self.path.display()
-            );
+        private_folder(self.folder())?;
+        match std::fs::remove_file(self.marker()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("remove {}", self.marker().display()))
+            }
+            _ => {}
         }
-        Ok(())
+        self.write(c)
     }
 }
 

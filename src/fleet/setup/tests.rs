@@ -259,6 +259,7 @@ install)
         case "$f" in
         chrisjenx/tap/pooltime) cp "$F/pooltime-stub" "$bin/pooltime"; chmod +x "$bin/pooltime"; touch "$F/brewed-pooltime" ;;
         gh) printf '#!/bin/sh\n[ "$1 $2" = "auth status" ] && [ -f "$HOME/.fake/gh-auth" ]\n' > "$bin/gh"; chmod +x "$bin/gh" ;;
+        bitwarden-cli) printf '#!/bin/sh\n' > "$bin/bw"; chmod +x "$bin/bw" ;;
         *) printf '#!/bin/sh\n' > "$bin/$f"; chmod +x "$bin/$f" ;;
         esac
     done
@@ -272,6 +273,7 @@ esac
 /// runner's `gh`, `jq`, `sudo` or `systemctl` can't change what the script sees.
 const HOST_HIDDEN: &[&str] = &[
     "brew",
+    "bw",
     "claude",
     "curl",
     "gh",
@@ -680,7 +682,7 @@ fn a_fresh_mac_with_homebrew_is_set_up_and_a_second_run_changes_nothing() {
     let order = [
         "brew install chrisjenx/tap/pooltime",
         "curl -fsSL https://claude.ai/install.sh",
-        "brew install gh jq",
+        "brew install gh jq bitwarden-cli",
         "pooltime agent join --code-file -",
         "git clone https://github.com/example/app.git",
         "git clone https://github.com/example/web.git",
@@ -1313,6 +1315,8 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(!out.contains("config sync"), "{out}");
+    // A light machine doesn't take the fleet's Bitwarden login: no bw for it either.
+    assert!(!sb.log().contains("bitwarden-cli"), "{}", sb.log());
 
     // Chosen with the code.
     let off = SetupOptions {

@@ -138,7 +138,13 @@ pub fn lock_state_within(dir: &Path, wait: Duration) -> Result<StateLock> {
 /// Starts `bw` afresh in the state folder `dir`: empties it (keeping it, mode 0700), so the next
 /// read logs in with the login saved now, not whatever `bw` kept from an older one.
 pub fn reset_state(dir: &Path) -> Result<()> {
-    let _lock = lock_state(dir)?;
+    let lock = lock_state(dir)?;
+    clear_state(dir, &lock)
+}
+
+/// [`reset_state`] with the lock already held (`_held`, taken on `dir`): for a caller that
+/// changes the login under the same lock (the fleet agent).
+pub fn clear_state(dir: &Path, _held: &StateLock) -> Result<()> {
     // Above `dir`, a link would make the removal reach outside pooltime's folder.
     if let Some(parent) = dir.parent() {
         super::store::refuse_links(parent)?;

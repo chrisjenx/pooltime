@@ -92,6 +92,10 @@ pub enum ServerCmd {
     /// MCP plugin. Values are read from stdin and never printed.
     #[command(subcommand)]
     Secret(SecretCmd),
+    /// The fleet account's Bitwarden login for `pooltime secrets`: every macOS machine but a
+    /// light one saves it on its own within a minute (docs/secrets.md). Never printed.
+    #[command(subcommand)]
+    SecretsLogin(SecretsLoginCmd),
     /// Claude Code config the machines sync through this server (`pooltime agent share
     /// --server`): each profile's files and the conflict copies kept.
     Sync {
@@ -232,15 +236,32 @@ pub enum SecretCmd {
     /// Remove NAME; agents take it out of their settings within a minute.
     Rm { name: String },
     /// Let MACHINE publish its own command-line sign-ins (gh, and the tools its agent.toml
-    /// names) as secrets for every machine (`pooltime agent credentials adopt` there), and hand
+    /// names) as secrets for every machine (`pooltime agent credentials adopt` there), hand
     /// its own MCP sign-ins of the profiles it serves (never the work profile) to the broker
-    /// (`pooltime agent mcp adopt` there): the machine you sign in on.
+    /// (`pooltime agent mcp adopt` there), and share its Bitwarden login (`pooltime secrets
+    /// share` there): the machine you sign in on.
     AllowAdopt {
         machine: String,
         /// Take the permission back (what it published stays; `secret rm` removes it).
         #[arg(long)]
         off: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretsLoginCmd {
+    /// Set the login: client_id, client_secret and master password, from hidden prompts on a
+    /// terminal or three lines on stdin (--stdin). Never taken as arguments.
+    Set {
+        /// Read client_id, client_secret and the master password from stdin, one per line.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Whether the server holds a login, when it was set and by whom (never a value).
+    Status,
+    /// Remove the login; each machine takes out the copy its agent saved within a minute (a
+    /// login typed on a machine stays).
+    Rm,
 }
 
 #[derive(Debug, Subcommand)]
@@ -591,6 +612,7 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             }
         }
         ServerCmd::Secret(cmd) => secret(&dir, cmd),
+        ServerCmd::SecretsLogin(cmd) => secrets_login(&dir, cmd),
         ServerCmd::Mcp(cmd) => mcp(&dir, cmd).await,
         ServerCmd::Sync { cmd: None } => sync_status(&dir),
         ServerCmd::Sync {
@@ -708,8 +730,9 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
             } else {
                 println!(
                     "{machine} may publish its own command-line sign-ins as secrets for every \
-                     machine (pooltime agent credentials adopt there) and hand its MCP sign-ins to \
-                     the broker (pooltime agent mcp adopt there); revoking it takes this away"
+                     machine (pooltime agent credentials adopt there), hand its MCP sign-ins to \
+                     the broker (pooltime agent mcp adopt there) and share its Bitwarden login \
+                     (pooltime secrets share there); revoking it takes this away"
                 );
             }
             Ok(0)
@@ -720,6 +743,76 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
                 Ok(0)
             } else {
                 eprintln!("no secret named {name}");
+                Ok(1)
+            }
+        }
+    }
+}
+
+/// `pooltime server secrets-login …`: works on `sync.db` directly; the running server hands the
+/// login out.
+fn secrets_login(dir: &std::path::Path, cmd: SecretsLoginCmd) -> anyhow::Result<i32> {
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    match cmd {
+        SecretsLoginCmd::Set { stdin } => {
+            use std::io::IsTerminal;
+            let creds = if stdin {
+                super::secrets::read_lines(&mut std::io::stdin().lock())?
+            } else if std::io::stdin().is_terminal() {
+                println!(
+                    "The fleet account's Bitwarden API key and master password (nothing is shown \
+                     as you type):"
+                );
+                super::secrets::prompt()?
+            } else {
+                anyhow::bail!(
+                    "pooltime server secrets-login set asks for the login on a terminal; without \
+                     one, pass --stdin and give three lines: client_id, client_secret, master \
+                     password"
+                );
+            };
+            let login = crate::fleet::proto::SecretsLogin {
+                client_id: creds.client_id.into_inner(),
+                client_secret: creds.client_secret.into_inner(),
+                password: creds.password.into_inner(),
+            };
+            if store.set_secrets_login(&login, "", crate::util::now_ms())? {
+                println!(
+                    "Bitwarden login set; every machine that takes it saves it within a minute"
+                );
+            } else {
+                println!("the server already has this Bitwarden login");
+            }
+            Ok(0)
+        }
+        SecretsLoginCmd::Status => {
+            match store.secrets_login_info()? {
+                None => println!(
+                    "no Bitwarden login: pooltime server secrets-login set, or pooltime secrets \
+                     share on a machine that has one"
+                ),
+                Some((ms, source)) if source.is_empty() => {
+                    println!("Bitwarden login set {} (here)", when(ms))
+                }
+                Some((ms, source)) => {
+                    println!("Bitwarden login set {} (shared by {source})", when(ms))
+                }
+            }
+            let adopters = store.secret_adopters()?;
+            if !adopters.is_empty() {
+                println!("may share theirs: {}", adopters.join(", "));
+            }
+            Ok(0)
+        }
+        SecretsLoginCmd::Rm => {
+            if store.remove_secrets_login()? {
+                println!(
+                    "Bitwarden login removed; machines take out the copy their agent saved within \
+                     a minute"
+                );
+                Ok(0)
+            } else {
+                eprintln!("no Bitwarden login to remove");
                 Ok(1)
             }
         }

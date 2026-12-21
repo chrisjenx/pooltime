@@ -7,6 +7,7 @@
 pub mod add;
 pub mod bw;
 pub mod envfile;
+pub mod fleet_login;
 pub mod guard;
 pub mod mask;
 pub mod run;

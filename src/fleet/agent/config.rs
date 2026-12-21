@@ -114,6 +114,9 @@ pub struct AgentConfig {
     /// `[peers]`: sessions on other machines listed as local peers (macOS only).
     #[serde(default, skip_serializing_if = "PeersConfig::is_default")]
     pub peers: PeersConfig,
+    /// `[secrets]`: whether this machine takes the fleet server's Bitwarden login.
+    #[serde(default, skip_serializing_if = "SecretsConfig::is_default")]
+    pub secrets: SecretsConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -398,6 +401,35 @@ impl ShellConfig {
     }
 }
 
+/// `[secrets]`: `pooltime secrets` on this machine (`docs/secrets.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsConfig {
+    /// Take the fleet server's Bitwarden login into `~/.pooltime/secrets/creds`. Unset: every
+    /// macOS machine but a `light` one does; `false` keeps the login typed here
+    /// (`pooltime secrets setup`) and never changes it; `true` takes it on a light one too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_login: Option<bool>,
+}
+
+impl SecretsConfig {
+    fn is_default(&self) -> bool {
+        *self == SecretsConfig::default()
+    }
+}
+
+impl AgentConfig {
+    /// This machine takes the fleet server's Bitwarden login (`os`: `std::env::consts::OS`;
+    /// `pooltime secrets` is macOS only).
+    pub fn takes_secrets_login(&self, os: &str) -> bool {
+        os == "macos"
+            && self
+                .secrets
+                .fleet_login
+                .unwrap_or(self.role != crate::fleet::proto::MachineRole::Light)
+    }
+}
+
 /// `[uploads]`: files a view uploads into a session's folder (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -510,6 +542,7 @@ impl AgentConfig {
             mcp_broker: Default::default(),
             credentials: Default::default(),
             peers: PeersConfig::default(),
+            secrets: SecretsConfig::default(),
             report_every: default_report_every(),
         }
     }
@@ -870,6 +903,35 @@ mod tests {
         let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
         assert!(text.contains(r#"trust = "system""#), "{text}");
         assert_eq!(AgentConfig::load(dir.path()).unwrap().trust, Trust::System);
+    }
+
+    #[test]
+    fn the_bitwarden_login_is_taken_on_macs_but_light_ones_unless_set() {
+        use crate::fleet::proto::MachineRole;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        assert!(c.takes_secrets_login("macos"));
+        assert!(!c.takes_secrets_login("linux"));
+        c.role = MachineRole::Light;
+        assert!(!c.takes_secrets_login("macos"));
+        c.secrets.fleet_login = Some(true);
+        assert!(c.takes_secrets_login("macos"));
+        assert!(!c.takes_secrets_login("linux"));
+        c.role = MachineRole::Heavy;
+        c.secrets.fleet_login = Some(false);
+        assert!(!c.takes_secrets_login("macos"));
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(text.contains("[secrets]\nfleet_login = false"), "{text}");
+        assert_eq!(
+            AgentConfig::load(dir.path()).unwrap().secrets.fleet_login,
+            Some(false)
+        );
+        // Unset: not written at all.
+        c.secrets = Default::default();
+        c.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
+        assert!(!text.contains("[secrets]"), "{text}");
     }
 
     #[test]

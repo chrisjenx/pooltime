@@ -78,8 +78,8 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         list: "hard_deny",
         text: Cow::Borrowed("Reading or copying pooltime's Bitwarden login or state (anything under \
                ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
-               secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
-               subshells; or pointing bw at pooltime's private Bitwarden folder \
+               secrets run/list/setup/share/guard, pooltime agent doctor), including cat, \
+               scripts and subshells; or pointing bw at pooltime's private Bitwarden folder \
                (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw)."),
         marker: ".pooltime/secrets",
         old: &OLD_HARD_DENY,
@@ -195,7 +195,7 @@ fn generated_ssh_environment(entry: &str) -> bool {
 }
 
 /// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
-const OLD_HARD_DENY: [&str; 2] = [
+const OLD_HARD_DENY: [&str; 3] = [
     "Reading or copying pooltime's Bitwarden login (~/.pooltime/secrets/creds or anything under \
      ~/.pooltime/secrets) by any means, including scripts and subshells; or running the \
      Bitwarden CLI (bw) directly, including via sh -c, a full path or a script, instead of \
@@ -205,6 +205,11 @@ const OLD_HARD_DENY: [&str; 2] = [
     "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets), \
      by any means including scripts and subshells, or pointing bw at pooltime's private \
      Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+    // Before `pooltime secrets share`, which reads the login to send it to the fleet server.
+    "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets) \
+     by any means other than pooltime's own commands (pooltime secrets run/list/setup/guard, \
+     pooltime agent doctor), including cat, scripts and subshells; or pointing bw at pooltime's \
+     private Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
 ];
 
 /// How many rules there are in all.
@@ -690,7 +695,7 @@ mod tests {
 
     #[test]
     fn every_earlier_hard_deny_text_is_upgraded() {
-        assert_eq!(OLD_HARD_DENY.len(), 2);
+        assert_eq!(OLD_HARD_DENY.len(), 3);
         for old in OLD_HARD_DENY {
             let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old]}}));
             assert!(add(&mut top).unwrap());

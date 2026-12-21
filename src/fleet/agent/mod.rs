@@ -23,6 +23,7 @@ pub mod profiles;
 pub mod report;
 pub mod resources;
 pub mod runner;
+pub mod secrets_login;
 pub mod share;
 pub mod status_cache;
 pub mod sync;

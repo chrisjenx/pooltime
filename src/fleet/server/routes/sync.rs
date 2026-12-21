@@ -1,4 +1,5 @@
-//! `/fleet/v1/sync/{profile}` and `/fleet/v1/secrets`: config bundles and secrets for agents
+//! `/fleet/v1/sync/{profile}` and `/fleet/v1/secrets`: config bundles and secrets for agents,
+//! and `/fleet/v1/secrets/login`, the fleet account's Bitwarden login for `pooltime secrets`
 //! ([`super::super::sync`]). Machine tokens only; a revoked machine's token fails, so it gets
 //! neither. Bodies and secret values are never logged.
 
@@ -11,8 +12,8 @@ use serde::Deserialize;
 
 use super::{authorize, internal, json_body, ApiError, Shared};
 use crate::fleet::proto::{
-    SecretAdoptAnswer, SecretAdoptRequest, SecretsAnswer, SyncIndex, SyncOutcome, SyncPush,
-    SyncPushAnswer,
+    SecretAdoptAnswer, SecretAdoptRequest, SecretsAnswer, SecretsLogin, SecretsLoginAnswer,
+    SecretsLoginShareAnswer, SyncIndex, SyncOutcome, SyncPush, SyncPushAnswer,
 };
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::sync::SyncStore;
@@ -38,6 +39,12 @@ pub(super) fn routes() -> Router<Shared> {
         .route(
             "/fleet/v1/secrets/adopt",
             post(adopt).layer(axum::extract::DefaultBodyLimit::max(ADOPT_LIMIT)),
+        )
+        .route(
+            "/fleet/v1/secrets/login",
+            get(login)
+                .put(share_login)
+                .layer(axum::extract::DefaultBodyLimit::max(ADOPT_LIMIT)),
         )
 }
 
@@ -210,4 +217,71 @@ async fn adopt(
         unchanged: done.unchanged,
         kept: done.kept,
     }))
+}
+
+/// `GET /fleet/v1/secrets/login`: the fleet account's Bitwarden login, which the machine's agent
+/// saves for `pooltime secrets` (`login: null` when the server holds none, and the agent takes
+/// out the copy it saved). Machine tokens only. Never logged.
+async fn login(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<SecretsLoginAnswer>, ApiError> {
+    authorize(&state, &headers, Role::Machine)?;
+    let store = store(&state)?.clone();
+    let got = tokio::task::spawn_blocking(move || store.secrets_login())
+        .await
+        .map_err(|e| internal(e.into()))?
+        .map_err(internal)?;
+    Ok(Json(match got {
+        Some((login, updated_ms)) => SecretsLoginAnswer {
+            login: Some(login),
+            updated_ms,
+        },
+        None => SecretsLoginAnswer::default(),
+    }))
+}
+
+/// `PUT /fleet/v1/secrets/login`: a machine shares the login it has (`pooltime secrets share`),
+/// so the owner seeds the server without typing it again. Only a machine the owner allowed to
+/// publish its sign-ins (`pooltime server secret allow-adopt`) may: whoever sets this login
+/// chooses what every machine's deploys read. The body holds credentials: never logged.
+async fn share_login(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<SecretsLoginShareAnswer>, ApiError> {
+    let p = authorize(&state, &headers, Role::Machine)?;
+    let store = store(&state)?.clone();
+    let req: SecretsLogin = json_body(
+        &body,
+        r#"{"client_id": "…", "client_secret": "…", "password": "…"}"#,
+    )?;
+    crate::fleet::server::sync::check_login(&req)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (s2, machine) = (store.clone(), p.name.clone());
+    let allowed = tokio::task::spawn_blocking(move || s2.may_adopt_secrets(&machine))
+        .await
+        .map_err(|e| internal(e.into()))?
+        .map_err(internal)?;
+    if !allowed {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} may not share the Bitwarden login: on the fleet server, pooltime server \
+                 secret allow-adopt {} (or set it there: pooltime server secrets-login set)",
+                p.name, p.name
+            ),
+        ));
+    }
+    let machine = p.name.clone();
+    let changed = tokio::task::spawn_blocking(move || {
+        store.set_secrets_login(&req, &machine, crate::util::now_ms())
+    })
+    .await
+    .map_err(|e| internal(e.into()))?
+    .map_err(internal)?;
+    if changed {
+        tracing::info!(machine = %p.name, "secrets: Bitwarden login shared");
+    }
+    Ok(Json(SecretsLoginShareAnswer { changed }))
 }

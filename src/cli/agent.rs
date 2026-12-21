@@ -1744,9 +1744,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             report.lines.extend(sync_checks(&cfg, &dir));
             // `bw` runs (and may wait for another secrets command): off the async workers.
             report.lines.extend(
-                tokio::task::spawn_blocking(super::secrets::doctor_checks)
-                    .await
-                    .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
+                tokio::task::spawn_blocking({
+                    let takes = cfg.takes_secrets_login(std::env::consts::OS);
+                    move || super::secrets::doctor_checks(takes)
+                })
+                .await
+                .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
             );
             let home = crate::config::home_dir();
             // As the service resolves them, not from this shell's CLAUDE_CONFIG_DIR.

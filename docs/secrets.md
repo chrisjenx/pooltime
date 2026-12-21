@@ -26,9 +26,58 @@ pooltime secrets run Deploy -- ./deploy.sh
 3. Signed in to the web vault as that account, create its personal **API key** (Settings,
    Security, Keys): a `client_id` and a `client_secret`.
 
-## On each machine
+## On fleet machines: from the fleet server
 
-Install Bitwarden's CLI, then give pooltime the fleet account's login:
+Give the fleet server the fleet account's login once; it hands it to every machine it serves,
+and each machine's agent saves it within a minute. A new machine needs no setup step:
+`pooltime fleet onboard` installs `bw` (`brew install bitwarden-cli`), and the agent saves the
+login.
+
+```sh
+# On the fleet server: hidden prompts (or --stdin: three lines, as for setup below).
+pooltime server secrets-login set
+pooltime server secrets-login status   # whether it holds one, when it was set and by whom
+pooltime server secrets-login rm       # machines take out the copy their agent saved
+```
+
+Or send it from a machine that already has a working login, without typing it again. The server
+takes it only from a machine you allowed to publish its sign-ins:
+
+```sh
+pooltime server secret allow-adopt mini-1   # on the fleet server, once
+pooltime secrets share                      # on mini-1: sends ~/.pooltime/secrets/creds
+pooltime secrets setup --share              # or: set this machine up, then send it
+```
+
+- **Which machines take it.** Every macOS machine but a `light` one (`pooltime secrets` is macOS
+  only). Under `[secrets]` in `~/.pooltime/fleet/agent.toml`, `fleet_login = false` keeps the
+  login typed on the machine and never changes it, and `fleet_login = true` takes the server's on
+  a light machine too. The agent reads the setting each pass, so no restart is needed.
+- **How.** Every minute the agent asks the server (`GET /fleet/v1/secrets/login`, with its machine
+  token; view tokens are refused). When the machine has no login, or a different one, it writes
+  the server's to `~/.pooltime/secrets/creds` exactly as `setup` does: atomically, mode 0600 in a
+  0700 folder, refusing a symlink (at the file or the folders above it), anything but a file, or
+  another user's file there. It also empties `bw`'s state folder, as `setup` does, holding
+  `bw.lock`, so it never changes anything under a running `pooltime secrets` command; when one
+  holds the lock, it tries again a minute later. A machine that already has the same login is
+  left as it is.
+- **Which login wins.** The server's, once it has one: a rotation happens there and reaches every
+  machine. A login typed with `pooltime secrets setup` on a machine that takes the server's works
+  until the server has one, then the agent replaces it (`setup` says so). To make a typed login
+  the fleet's, `pooltime secrets share` it.
+- **Removal.** After `pooltime server secrets-login rm`, or when the server refuses the machine's
+  token (`pooltime server revoke`), the agent deletes the login it saved (a marker,
+  `~/.pooltime/secrets/creds.from-server`, says it did) and empties `bw`'s state. A login typed
+  on the machine stays. A server that can't be reached, or an older one without the route,
+  changes nothing.
+- **Where it is kept.** In the server's `sync.db` (mode 0600), beside the fleet's other secrets.
+  It never appears in a log, report or CLI output; `status` shows only when it was set and by
+  which machine.
+
+## By hand: `pooltime secrets setup`
+
+On a machine outside the fleet, or one that keeps its own login, install Bitwarden's CLI, then
+give pooltime the fleet account's login:
 
 ```sh
 brew install bitwarden-cli
@@ -155,9 +204,14 @@ read access to each. Within one collection, use `--only` so a command gets just 
 ## Checking a machine
 
 `pooltime agent doctor` has a few `deploy keys:` lines: whether `bw` is installed and its version,
-whether the login is saved, whether it unlocks, and which collections it sees. It never shows a
-value or the account. A machine that was never set up shows `i deploy keys: not set up`, for
-information, not as a failure, and so is a problem with `bw`'s folder there. On a machine with the
+whether the login is saved and where it came from (`from the fleet server`, or `typed here`),
+whether it unlocks, and which collections it sees. It never shows a value or the account. A
+machine that was never set up shows `i deploy keys: not set up`, for information, not as a
+failure, and so is a problem with `bw`'s folder there; on a machine that takes the fleet server's
+login it says the agent saves it once the server has one, and a missing `bw` is a warning with
+the fix (`brew install bitwarden-cli`). `pooltime view` shows each Mac's login on a
+`deploy keys:` line (`the fleet's Bitwarden login`, `its own`, or `no Bitwarden login`), in amber
+with what is wrong when something is. On a machine with the
 login saved, it also says for each profile the agent serves whether the [guard rules](#guard-rules)
 are `present`, `missing` or `partly` there, and warns about an allow rule that lets
 `pooltime secrets run` skip auto mode's check. `pooltime agent doctor --fix` then offers to add
@@ -218,8 +272,8 @@ against them:
   file) to get around the masking.
 - `hard_deny`: reading or copying the login or `bw`'s state (anything under
   `~/.pooltime/secrets`) by any means other than pooltime's own commands (`pooltime secrets
-  run`, `list`, `setup` and `guard`, and `pooltime agent doctor`), `cat`, scripts and subshells
-  included, or pointing `bw` at pooltime's private Bitwarden folder
+  run`, `list`, `setup`, `share` and `guard`, and `pooltime agent doctor`), `cat`, scripts and
+  subshells included, or pointing `bw` at pooltime's private Bitwarden folder
   (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`). The exception matters: nothing, not the
   `allow` rule or what you say, overrides a `hard_deny`, so without it the classifier could
   block `pooltime secrets run` itself.
@@ -297,11 +351,12 @@ sync on, the removal reaches the other machines too. `pooltime agent doctor` the
 ## What is never shown
 
 No deploy key value, `client_id`, `client_secret`, master password or account email goes into
-argv, a log, an error, or the fleet server. They reach `bw` only in its environment, each in the
-step that needs it; `bw`'s own error text is cleaned of them before it is shown. No deploy key is
-written to a file. The fleet account's login (`client_id`, `client_secret` and master password)
-is the one exception, on purpose: `setup` writes it to `~/.pooltime/secrets/creds` so unattended
-runs can unlock (see Limits).
+argv, a log, an error or a report. They reach `bw` only in its environment, each in the step that
+needs it; `bw`'s own error text is cleaned of them before it is shown. No deploy key is written to
+a file or reaches the fleet server. The fleet account's login (`client_id`, `client_secret` and
+master password) is the one exception, on purpose: `setup` and the fleet agent write it to
+`~/.pooltime/secrets/creds` so unattended runs can unlock, and the fleet server keeps it to hand
+to its machines, only over their own authenticated connection (see Limits).
 
 | Problem | What you see |
 |---|---|
@@ -319,7 +374,12 @@ runs can unlock (see Limits).
   masker doesn't know (split up, encrypted, sent to a server). The boundary is what the fleet
   account can read. Keep `Deploy` to deploy keys.
 - **Every machine with the login can read all of the collection.** All machines share one fleet
-  account, so one machine can't be revoked on its own.
+  account, so one machine can't be revoked on its own: revoking its fleet token makes its agent
+  delete the login it saved, but whoever already had the machine could have copied it. Rotate
+  (see Revoking).
+- **The fleet server holds the login.** Anyone with the server's `sync.db`, or any machine token
+  of the fleet, can read it. That is the same reach as the machines themselves, and why the fleet
+  account stays read-only on `Deploy`.
 - **A failed lock stops the run.** If `bw lock` fails after the keys were read, `run` reports it
   and the command does not run.
 - **Any program running as you on the machine can read the login.** It can read
@@ -337,10 +397,11 @@ runs can unlock (see Limits).
 
 ## Revoking
 
-Rotate the fleet account's API key and change its password in Bitwarden. Every machine then fails
-to unlock until you run `pooltime secrets setup` on it with the new login; run it on each mini
-that should keep access. A machine you don't set up again keeps a login that no longer works. To
-take one collection away, remove the fleet account's access to it.
+Rotate the fleet account's API key and change its password in Bitwarden, then give the fleet
+server the new login (`pooltime server secrets-login set`): every machine that takes it saves it
+within a minute. A machine that keeps its own login (`[secrets] fleet_login = false`, or one
+outside the fleet) fails to unlock until you run `pooltime secrets setup` on it again. To take one
+collection away, remove the fleet account's access to it.
 
 ## Fallback: Bitwarden Secrets Manager
 
