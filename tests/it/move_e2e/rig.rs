@@ -8,7 +8,9 @@
 //!   `CLAUDE_CONFIG_DIR`; no real profile is named.
 //! - Each agent's home folder is `<tmp>/<machine>/home`: every thread of its runtime answers it
 //!   for [`pooltime::config::home_dir`], so what a move reads or writes under the home folder (its
-//!   dependencies and their restore, Deploy's login, `~/.pooltime`) is the temporary one. The
+//!   dependencies and their restore, Deploy's login) is the temporary one. Pooltime's own state
+//!   lives in the rig's temporary fleet folder; `Paths::resolve` still reads the real `HOME`,
+//!   but nothing a move does writes there (it only names `~/.pooltime` as protected). The
 //!   processes the agents and the rig run (`claude`, `git`) keep the real `HOME`, as
 //!   `claude_compat` does: on macOS the user's keychain is found through it, and a temporary
 //!   `HOME` can make macOS ask to create one. Claude Code's own files go to the temporary
