@@ -240,7 +240,7 @@ pub async fn run(
     }
     let mut app = App::new(AgentConfig::load(fleet_dir).ok().map(|c| c.machine));
     app.profile = profile.filter;
-    app.links = links::serve(client.clone()).await.ok();
+    app.links = links::serve(client.clone()).ok();
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
     app.assistant.since = state
@@ -1402,7 +1402,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         .links
         .as_ref()
         .filter(|_| !local)
-        .map(|base| links::Target::remote(base, &m.name, &s.info.session_id, &s.info.cwd));
+        .and_then(|l| l.target(&m.name, &s.info.session_id, &s.info.cwd));
     relay::debug_log(&format!(
         "open {} on {} local={local}",
         s.info.job_id, m.name

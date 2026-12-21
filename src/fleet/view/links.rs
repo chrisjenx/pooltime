@@ -1,15 +1,17 @@
 //! Clickable files from remote sessions. A session shows paths on its own machine; while it is
 //! open, [`Rewrite`] points its `file://` links, its links to relative paths and the file paths
 //! it prints (absolute, `~/…`, or relative to the session's folder, with an optional `:LINE`) at
-//! a loopback server in the view ([`serve`]), which fetches the file through the fleet server and
-//! hands it to the browser. Any terminal opens an `http://` link, so no custom URL scheme is
-//! needed. The peek box links the paths it shows the same way ([`refs`]).
+//! a loopback server in the view ([`Links`]: one port per session, each its own origin), which
+//! fetches the file through the fleet server and hands it to the browser. Any terminal opens an
+//! `http://` link, so no custom URL scheme is needed. The peek box links the paths it shows the
+//! same way ([`refs`]).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -37,7 +39,7 @@ const TAIL_MAX: usize = 1024;
 /// Where a session's file references point.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Target {
-    /// The view's link server for the session's machine and the session ([`base`]); none for a
+    /// The session's links' base on the view's link server ([`Links::base`]); none for a
     /// session on the view's own machine, whose links are plain `file://` ones.
     pub base: Option<String>,
     /// The session's folder, which relative paths are joined to; empty leaves them alone.
@@ -45,14 +47,6 @@ pub struct Target {
 }
 
 impl Target {
-    /// A session on another machine: links go to the view's server (`served`, [`serve`]'s base).
-    pub fn remote(served: &str, machine: &str, session: &str, cwd: &str) -> Target {
-        Target {
-            base: Some(base(served, machine, session)),
-            cwd: cwd.to_owned(),
-        }
-    }
-
     /// A session on the view's own machine.
     pub fn local(cwd: &str) -> Target {
         Target {
@@ -92,61 +86,159 @@ impl Target {
     }
 }
 
-/// Serve fetched files on `127.0.0.1` until the runtime ends. Returns the links' base,
-/// `http://127.0.0.1:<port>/<token>`; a link is `<base>/<machine>/<session><absolute path>`
-/// ([`base`]), the session being the one shown (`-` for none), whose transcript's references the
-/// agent opens too. `?line=N` shows a text file with numbered lines, at line N. The token is new
-/// each run and only requests naming `127.0.0.1:<port>` as their host are answered, so other
-/// users, web pages and names rebound to the loopback address can't read through it.
-pub async fn serve(client: Client) -> std::io::Result<String> {
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
-    let port = listener.local_addr()?.port();
-    let token = crate::util::random_hex(16);
-    let host = format!("127.0.0.1:{port}");
-    let app = Router::new()
-        .route(
-            &format!("/{token}/{{machine}}/{{session}}/{{*path}}"),
-            get(fetch),
-        )
-        .with_state(Served {
-            client,
-            token: token.clone(),
-            host: host.clone(),
-        });
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    Ok(format!("http://{host}/{token}"))
-}
-
+/// The view's link server: one loopback listener per remote session (machine and session), so
+/// each session's files are their own origin (`http://127.0.0.1:<port>`) with their own token.
+/// A page from a session then runs as it would opened locally (its scripts, sibling files,
+/// `fetch()`, `localStorage`), and the browser keeps it from reading another session's files:
+/// those are other origins, behind tokens it never sees. A session's listener starts the first
+/// time its links are made ([`Links::target`]) and serves until the view exits, so a link left
+/// in the terminal still opens.
 #[derive(Clone)]
-struct Served {
-    client: Client,
-    token: String,
-    /// `127.0.0.1:<port>`, the only `Host` answered.
-    host: String,
+pub struct Links {
+    inner: Arc<LinksInner>,
 }
 
-/// The links' base for `session` on `machine` ([`serve`]'s base given).
-pub fn base(served: &str, machine: &str, session: &str) -> String {
-    let session = if session.is_empty() { "-" } else { session };
+struct LinksInner {
+    how: How,
+    /// Each (machine, session)'s links' base, once its listener runs.
+    origins: Mutex<HashMap<(String, String), String>>,
+}
+
+enum How {
+    Serve {
+        client: Client,
+        rt: tokio::runtime::Handle,
+    },
+    /// Bases under one fixed prefix, nothing served (the view's own tests).
+    #[cfg(test)]
+    Fixed(String),
+}
+
+/// The view's link server, serving on the current runtime. Nothing listens until a session's
+/// links are first made.
+pub fn serve(client: Client) -> std::io::Result<Links> {
+    let rt = tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?;
+    Ok(Links::with(How::Serve { client, rt }))
+}
+
+impl Links {
+    fn with(how: How) -> Links {
+        Links {
+            inner: Arc::new(LinksInner {
+                how,
+                origins: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Links whose bases are `<prefix>/<machine>/<session>`, with nothing behind them.
+    #[cfg(test)]
+    pub fn fixed(prefix: &str) -> Links {
+        Links::with(How::Fixed(prefix.to_owned()))
+    }
+
+    /// Where a remote `session`'s files on `machine` link to, its relative paths joined to
+    /// `cwd`; none when its listener could not start.
+    pub fn target(&self, machine: &str, session: &str, cwd: &str) -> Option<Target> {
+        Some(Target {
+            base: Some(self.base(machine, session)?),
+            cwd: cwd.to_owned(),
+        })
+    }
+
+    /// The links' base for `session` (`-` for none) on `machine`,
+    /// `http://127.0.0.1:<port>/<token>/<machine>/<session>`, starting its listener the first
+    /// time. A link is the base and an absolute path (or `/~/…` for the machine's home).
+    pub fn base(&self, machine: &str, session: &str) -> Option<String> {
+        let session = if session.is_empty() { "-" } else { session };
+        let key = (machine.to_owned(), session.to_owned());
+        let mut origins = self.inner.origins.lock().ok()?;
+        if let Some(base) = origins.get(&key) {
+            return Some(base.clone());
+        }
+        let base = match &self.inner.how {
+            How::Serve { client, rt } => listen(client.clone(), rt, machine, session).ok()?,
+            #[cfg(test)]
+            How::Fixed(prefix) => format!("{prefix}/{}", path_base(machine, session)),
+        };
+        origins.insert(key, base.clone());
+        Some(base)
+    }
+}
+
+/// `<machine>/<session>`, each percent-encoded.
+fn path_base(machine: &str, session: &str) -> String {
     format!(
-        "{served}/{}/{}",
+        "{}/{}",
         crate::cli::client::seg(machine),
         crate::cli::client::seg(session)
     )
 }
 
+/// Start serving `session`'s files on `machine` on a new loopback port with a new token;
+/// returns the links' base. `?line=N` shows a text file with numbered lines, at line N. Only
+/// requests under the token naming this port on `127.0.0.1` or `localhost` as their host, for
+/// this machine and session, are answered, so other users, other sessions' pages, web pages and
+/// names rebound to the loopback address can't read through it.
+fn listen(
+    client: Client,
+    rt: &tokio::runtime::Handle,
+    machine: &str,
+    session: &str,
+) -> std::io::Result<String> {
+    let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let token = crate::util::random_hex(16);
+    let app = Router::new()
+        .route(
+            &format!("/{token}/{{machine}}/{{session}}/{{*path}}"),
+            get(fetch),
+        )
+        .with_state(Origin {
+            client,
+            token: token.clone(),
+            port,
+            machine: machine.to_owned(),
+            session: session.to_owned(),
+        });
+    rt.spawn(async move {
+        if let Ok(listener) = tokio::net::TcpListener::from_std(listener) {
+            let _ = axum::serve(listener, app).await;
+        }
+    });
+    Ok(format!(
+        "http://127.0.0.1:{port}/{token}/{}",
+        path_base(machine, session)
+    ))
+}
+
+/// One session's listener.
+#[derive(Clone)]
+struct Origin {
+    client: Client,
+    token: String,
+    port: u16,
+    machine: String,
+    /// The session, `-` for none.
+    session: String,
+}
+
 async fn fetch(
-    State(served): State<Served>,
+    State(origin): State<Origin>,
     headers: HeaderMap,
     Path((machine, session, path)): Path<(String, String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     // A page served under another name (DNS rebinding) cannot read these.
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    if host != Some(served.host.as_str()) {
+    let port = origin.port;
+    if host != Some(&format!("127.0.0.1:{port}")) && host != Some(&format!("localhost:{port}")) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    // This port serves its own session's files only.
+    if machine != origin.machine || session != origin.session {
+        return StatusCode::NOT_FOUND.into_response();
     }
     // `~/…` is the machine's home; anything else is absolute.
     let path = if path.starts_with("~/") {
@@ -159,15 +251,14 @@ async fn fetch(
         .and_then(|l| l.parse::<u32>().ok())
         .filter(|n| *n > 0);
     let sid = Some(session.as_str()).filter(|s| *s != "-");
-    match served.client.file(&machine, &path, sid).await {
+    match origin.client.file(&machine, &path, sid).await {
         // Found elsewhere (a name the session wrote in another folder): shown from where it is,
         // so a page's relative links resolve there.
         Ok((_, Some(at))) if at != path && at.starts_with('/') => {
             let mut to = format!(
-                "/{}/{}/{}{}",
-                served.token,
-                crate::cli::client::seg(&machine),
-                crate::cli::client::seg(&session),
+                "/{}/{}{}",
+                origin.token,
+                path_base(&machine, &session),
                 String::from_utf8_lossy(&encode(at.as_bytes()))
             );
             if let Some(n) = line {
@@ -185,7 +276,7 @@ async fn fetch(
         }
         Ok((bytes, _)) => match (content_type(&path, &bytes), line) {
             ("text/plain; charset=utf-8", Some(n)) => (
-                file_headers("text/html; charset=utf-8"),
+                numbered_headers(),
                 numbered(&path, &String::from_utf8_lossy(&bytes), n),
             )
                 .into_response(),
@@ -200,12 +291,11 @@ async fn fetch(
     }
 }
 
-/// Headers for a file from a machine. Every machine's files share this one origin, so a page
-/// must not run as it (its scripts could read other machines' files): `sandbox` gives HTML and
-/// SVG an opaque origin without scripts, and `nosniff` keeps text from being taken for HTML.
-/// PDFs are left unsandboxed because browsers refuse to show them so; their viewer runs in its
-/// own origin, not this one. No referrer leaves with a link a page follows (the URL holds the
-/// token), and nothing is cached.
+/// Headers for a file from a session. Its session's port is its own origin, so a page runs as
+/// it would from disk (no sandbox: its scripts run and read its sibling files). `nosniff` keeps
+/// text from being taken for HTML or a script, `Cross-Origin-Resource-Policy: same-origin` keeps
+/// another origin (another session's page) from loading it as a script, image or style, no
+/// referrer leaves with a link a page follows (the URL holds the token), and nothing is cached.
 fn file_headers(content_type: &'static str) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -218,12 +308,21 @@ fn file_headers(content_type: &'static str) -> HeaderMap {
         HeaderValue::from_static("no-referrer"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if content_type != "application/pdf" {
-        h.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("sandbox"),
-        );
-    }
+    h.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    h
+}
+
+/// Headers for pooltime's own page of numbered lines ([`numbered`]): it has no scripts and
+/// loads nothing, and its policy keeps it so.
+fn numbered_headers() -> HeaderMap {
+    let mut h = file_headers("text/html; charset=utf-8");
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
     h
 }
 
@@ -681,21 +780,40 @@ mod tests {
 
     #[test]
     fn a_links_base_names_the_machine_and_the_session() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
         assert_eq!(
-            base("http://127.0.0.1:9/t", "mini 1", "s-1"),
+            l.base("mini 1", "s-1").unwrap(),
             "http://127.0.0.1:9/t/mini%201/s-1"
         );
+        assert_eq!(l.base("mini", "").unwrap(), "http://127.0.0.1:9/t/mini/-");
         assert_eq!(
-            base("http://127.0.0.1:9/t", "mini", ""),
-            "http://127.0.0.1:9/t/mini/-"
-        );
-        assert_eq!(
-            Target::remote("http://127.0.0.1:9/t", "mini", "s-1", "/w"),
-            Target {
-                base: Some(at("")),
+            l.target("mini", "s-1", "/w"),
+            Some(Target {
+                base: Some("http://127.0.0.1:9/t/mini/s-1".into()),
                 cwd: "/w".into()
-            }
+            })
         );
+    }
+
+    /// A page's relative URLs (its scripts, styles, `fetch()`es) resolve beside it, under its
+    /// session's base, as they would opened from disk.
+    #[test]
+    fn a_pages_relative_urls_stay_under_its_sessions_base() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let t = l.target("mini", "s-1", "/w").unwrap();
+        let page = reqwest::Url::parse(&t.url(b"/Users/me/app/mock.html", None).unwrap()).unwrap();
+        for (rel, path) in [
+            ("app.js", "/Users/me/app/app.js"),
+            ("./data/x.json", "/Users/me/app/data/x.json"),
+            ("../style.css", "/Users/me/style.css"),
+            ("img/a%20b.png", "/Users/me/app/img/a%20b.png"),
+        ] {
+            assert_eq!(
+                page.join(rel).unwrap().as_str(),
+                format!("http://127.0.0.1:9/t/mini/s-1{path}"),
+                "{rel}"
+            );
+        }
     }
 
     #[test]
@@ -1003,23 +1121,33 @@ mod tests {
         );
     }
 
+    /// A session's files run as they would from disk (its port is its own origin), never
+    /// sniffed, loaded by no other origin, and sending no referrer; pooltime's own numbered page
+    /// runs nothing.
     #[test]
-    fn served_files_are_sandboxed_never_sniffed_and_send_no_referrer() {
+    fn served_files_run_in_their_origin_never_sniffed_and_send_no_referrer() {
         for ct in [
             "text/html; charset=utf-8",
             "image/svg+xml",
+            "text/javascript",
             "text/plain; charset=utf-8",
+            "application/pdf",
         ] {
             let h = file_headers(ct);
             assert_eq!(h[header::CONTENT_TYPE], ct);
-            assert_eq!(h[header::CONTENT_SECURITY_POLICY], "sandbox", "{ct}");
+            assert!(h.get(header::CONTENT_SECURITY_POLICY).is_none(), "{ct}");
             assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
             assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
             assert_eq!(h[header::CACHE_CONTROL], "no-store");
+            assert_eq!(h["cross-origin-resource-policy"], "same-origin");
         }
-        let pdf = file_headers("application/pdf");
-        assert!(pdf.get(header::CONTENT_SECURITY_POLICY).is_none());
-        assert_eq!(pdf[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let page = numbered_headers();
+        assert_eq!(page[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(
+            page[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        );
+        assert_eq!(page[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
     #[test]

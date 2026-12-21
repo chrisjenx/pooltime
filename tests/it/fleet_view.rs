@@ -366,10 +366,12 @@ async fn start_reply_peek_and_stop_from_the_command_line() {
 }
 
 /// The view's link server ([`pooltime::fleet::view::links`]) against the in-process fleet server
-/// and a fake remote machine: a click on a remote session's file gets the machine's file through
-/// the fleet (the agent decides what may be read), a text file with a line as numbered lines,
-/// `~/…` as the machine's home, a name found elsewhere as a redirect that keeps the line; a
-/// request naming another host or another token never reaches the machine.
+/// and a fake remote machine: each session is its own origin (port and token); a click on a remote
+/// session's file gets the machine's file through the fleet (the agent decides what may be read),
+/// an HTML page unsandboxed with its relative files beside it, a text file with a line as numbered
+/// lines, `~/…` as the machine's home, a name found elsewhere as a redirect that keeps the line; a
+/// request naming another host, another token, or another session's files never reaches the
+/// machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     use base64::Engine as _;
@@ -395,10 +397,27 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     let cfg = pooltime::fleet::view::join(home.path(), &code)
         .await
         .unwrap();
-    let served = links::serve(Client::new(&cfg).unwrap()).await.unwrap();
-    let rest = served.strip_prefix("http://127.0.0.1:").unwrap();
-    let (port, token) = rest.split_once('/').unwrap();
+    let links = links::serve(Client::new(&cfg).unwrap()).unwrap();
+    // `http://127.0.0.1:<port>/<token>/<machine>/<session>`, made once per session.
+    let parts = |base: &str| -> (String, String) {
+        let rest = base.strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, rest) = rest.split_once('/').unwrap();
+        (port.to_owned(), rest.split('/').next().unwrap().to_owned())
+    };
+    let served = links.base("mini", "s-1").unwrap();
+    assert_eq!(links.base("mini", "s-1").unwrap(), served, "kept");
+    let (port, token) = parts(&served);
     assert_eq!(token.len(), 32, "a 128-bit token");
+    assert!(served.ends_with("/mini/s-1"), "{served}");
+    let other = links.base("mini", "s-2").unwrap();
+    let elsewhere = links.base("mini-2", "s-1").unwrap();
+    let no_session = links.base("mini", "").unwrap();
+    for b in [&other, &elsewhere, &no_session] {
+        let (p, t) = parts(b);
+        assert_ne!(p, port, "its own origin: {b}");
+        assert_ne!(t, token, "its own token: {b}");
+    }
+    assert!(no_session.ends_with("/mini/-"), "{no_session}");
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -415,7 +434,7 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         tokio::spawn(async move { http.get(url).send().await.unwrap() })
     };
 
-    let target = links::Target::remote(&served, "mini", "s-1", "/Users/me/app");
+    let target = links.target("mini", "s-1", "/Users/me/app").unwrap();
     let shown = links::Rewrite::new(target).apply(b"see docs/notes.md:2 and profile-compare.html");
     let shown = String::from_utf8(shown).unwrap();
     let urls: Vec<&str> = shown
@@ -426,8 +445,8 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     assert_eq!(
         urls,
         [
-            format!("{served}/mini/s-1/Users/me/app/docs/notes.md?line=2#L2"),
-            format!("{served}/mini/s-1/Users/me/app/profile-compare.html"),
+            format!("{served}/Users/me/app/docs/notes.md?line=2#L2"),
+            format!("{served}/Users/me/app/profile-compare.html"),
         ]
     );
 
@@ -445,7 +464,10 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     assert_eq!(r.status(), 200);
     let h = r.headers().clone();
     assert_eq!(h["content-type"], "text/html; charset=utf-8");
-    assert_eq!(h["content-security-policy"], "sandbox");
+    assert_eq!(
+        h["content-security-policy"], "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        "pooltime's own page runs nothing"
+    );
     assert_eq!(h["referrer-policy"], "no-referrer");
     let page = r.text().await.unwrap();
     assert!(
@@ -453,16 +475,34 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         "{page}"
     );
 
-    // An HTML page as itself, sandboxed.
+    // An HTML page as itself, not sandboxed: its session's port is its own origin.
     let req = open(urls[1].to_owned());
     answer_next(&f, &m, ok(b"<h1>Profile compare</h1>", None)).await;
     let r = req.await.unwrap();
-    assert_eq!(r.headers()["content-type"], "text/html; charset=utf-8");
-    assert_eq!(r.headers()["content-security-policy"], "sandbox");
+    let h = r.headers().clone();
+    assert_eq!(h["content-type"], "text/html; charset=utf-8");
+    assert!(h.get("content-security-policy").is_none(), "{h:?}");
+    assert_eq!(h["cross-origin-resource-policy"], "same-origin");
+    assert_eq!(h["x-content-type-options"], "nosniff");
     assert_eq!(r.text().await.unwrap(), "<h1>Profile compare</h1>");
 
+    // Its script, by a relative URL: the file beside it, for the same session.
+    let page = reqwest::Url::parse(urls[1]).unwrap();
+    let req = open(page.join("app.js").unwrap().to_string());
+    let cmd = answer_next(&f, &m, ok(b"document.title = 'x'", None)).await;
+    assert_eq!(
+        cmd,
+        FleetCommand::ReadFile {
+            path: "/Users/me/app/app.js".into(),
+            session_id: Some("s-1".into()),
+        }
+    );
+    let r = req.await.unwrap();
+    assert_eq!(r.headers()["content-type"], "text/javascript");
+    assert!(r.headers().get("content-security-policy").is_none());
+
     // `~/…` is the machine's home; no session asks without one.
-    let req = open(format!("{served}/mini/-/~/notes/x.md"));
+    let req = open(format!("{no_session}/~/notes/x.md"));
     let cmd = answer_next(&f, &m, ok(b"x", None)).await;
     assert_eq!(
         cmd,
@@ -474,7 +514,7 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     assert_eq!(req.await.unwrap().text().await.unwrap(), "x");
 
     // Found elsewhere: shown from there, still at its line.
-    let req = open(format!("{served}/mini/s-1/Users/me/app/notes.md?line=7"));
+    let req = open(format!("{served}/Users/me/app/notes.md?line=7"));
     answer_next(&f, &m, ok(b"x", Some("/Users/me/out dir/notes.md"))).await;
     let r = req.await.unwrap();
     assert_eq!(r.status(), 307);
@@ -484,7 +524,7 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     );
 
     // A file the machine refuses says why.
-    let req = open(format!("{served}/mini/s-1/Users/me/.ssh/id_ed25519.pub"));
+    let req = open(format!("{served}/Users/me/.ssh/id_ed25519.pub"));
     answer_next(
         &f,
         &m,
@@ -495,24 +535,39 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     assert_eq!(r.status(), 404);
     assert!(r.text().await.unwrap().contains("refused: sensitive file"));
 
-    // Another host name (a page rebound to 127.0.0.1) or token: answered here, never asked of
-    // the machine.
+    // `localhost:<port>` names the same listener.
+    let req = {
+        let (http, url) = (http.clone(), format!("{served}/Users/me/app/a.md"));
+        let host = format!("localhost:{port}");
+        tokio::spawn(async move { http.get(url).header("host", host).send().await.unwrap() })
+    };
+    answer_next(&f, &m, ok(b"a", None)).await;
+    assert_eq!(req.await.unwrap().status(), 200);
+
+    // Another host name (a page rebound to 127.0.0.1), another token, or another session's or
+    // machine's files on this session's port (even with that session's own token): answered
+    // here, never asked of the machine.
     let r = http
-        .get(format!("{served}/mini/s-1/Users/me/app/a.md"))
+        .get(format!("{served}/Users/me/app/a.md"))
         .header("host", format!("attacker.example:{port}"))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
-    let r = http
-        .get(format!(
+    let (_, other_token) = parts(&other);
+    for url in [
+        format!(
             "http://127.0.0.1:{port}/{}/mini/s-1/Users/me/app/a.md",
             "0".repeat(32)
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 404);
+        ),
+        format!("http://127.0.0.1:{port}/{token}/mini/s-2/Users/me/app/a.md"),
+        format!("http://127.0.0.1:{port}/{token}/mini-2/s-1/Users/me/app/a.md"),
+        format!("http://127.0.0.1:{port}/{token}/mini/-/Users/me/app/a.md"),
+        format!("http://127.0.0.1:{port}/{other_token}/mini/s-2/Users/me/app/a.md"),
+    ] {
+        let r = http.get(&url).send().await.unwrap();
+        assert_eq!(r.status(), 404, "{url}");
+    }
     let queued: Vec<QueuedCommand> = f
         .req("GET", "/fleet/v1/commands?wait=1", Some(&m), None)
         .await

@@ -782,7 +782,8 @@ That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
 ## Files from remote sessions
 
 A session on another machine shows paths on that machine, which don't exist where you sit. While
-you have it open in the view, the view points them at a small server it runs on `127.0.0.1`:
+you have it open in the view, the view points them at a small server it runs on `127.0.0.1`,
+on a port of that session's own:
 
 - `file://` links, and links to a path (Claude Code links a markdown link `[x](docs/x.md)` to
   `docs/x.md` when it thinks your terminal shows links);
@@ -796,15 +797,30 @@ you have it open in the view, the view points them at a small server it runs on 
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
 the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
-images, HTML mocks (with their relative assets), PDFs and text show in place. A path Claude Code
-wraps onto two lines (a narrow pane) is not linked. Every machine's files share the one loopback
-address, so they are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy:
-no-referrer` (the link's token stays out of any page a mock links to), `Cache-Control: no-store`
-and, except PDFs (browsers show those in their own viewer and refuse them sandboxed),
-`Content-Security-Policy: sandbox`: an HTML mock's scripts don't run, so one machine's page can't
-read another's files. The server answers only requests for `127.0.0.1:<its port>` (a web page
-under another name rebound to the loopback address gets 403) under that run's token. The view
-fetches it through the fleet server from that machine's
+images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto two lines (a narrow
+pane) is not linked.
+
+An HTML page works as it would opened from disk: its scripts run, and it loads its scripts,
+styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.json')`), which
+resolve beside it in its session's folder, and it can keep things in `localStorage`. Each remote
+session (each machine and session pair, and each machine's links outside a session) gets its own
+port, started the first time the view links its files and kept until the view exits, so its pages
+are an origin of their own, with a token of their own in the link
+(`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`). A page then can't read another
+session's or machine's files: the browser keeps it out of other origins, and it never sees their
+tokens. A port answers only under its token, only for its own machine and session (anything else
+is a 404 that never reaches the machine), and only requests naming `127.0.0.1:<its port>` or
+`localhost:<its port>` as their host (a web page under another name rebound to the loopback
+address gets 403). Files are served with `X-Content-Type-Options: nosniff`,
+`Cross-Origin-Resource-Policy: same-origin` (another origin can't load them as a script, image or
+style), `Referrer-Policy: no-referrer` (the link's token stays out of any page a mock links to)
+and `Cache-Control: no-store`. The numbered-lines page for a `:LINE` link is pooltime's own and
+runs nothing (`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`).
+Browsers keep cookies per host, not per port, and a port may come back in a later view run with
+whatever that origin's `localStorage` held, so don't keep secrets in a mock's storage. A page
+still only gets the files the machine's agent sends (below): a file a script fetches opens when
+it is under a root or named by the session, since the agent finds a page's assets in its markup,
+not in its scripts. The view fetches each file through the fleet server from that machine's
 agent, which only sends files under its repos, repo roots and temp folders, under the job folder
 (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of each
 session it reports right now, and under the git work tree (its top level, per `git rev-parse
@@ -831,7 +847,7 @@ credentials are never sent or listed: anything in `.ssh`, `.gnupg`, `.aws`, `.az
 `.git/config` (case ignored); they answer
 `refused: sensitive file PATH`. Any other refused file answers `PATH is not under this machine's
 repos, temp folders or session job folders`. Each
-view run uses a new random token in its links. Sessions on the view's own machine keep their
+view run uses new random ports and tokens in its links. Sessions on the view's own machine keep their
 paths as they are.
 
 **Files a session names.** A view that says which session it opens a file from
