@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.41.0](https://github.com/chrisjenx/pooltime/compare/v1.40.0...v1.41.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a shorter fleet rule that covers sessions and lasting work, and shorter guard rules ([#250](https://github.com/chrisjenx/pooltime/issues/250)) ([eba9239](https://github.com/chrisjenx/pooltime/commit/eba92391b90de71dc553c2de2426f456cd483d0d))
+* **fleet:** the broker signs in like Claude Code's plugins, with their client id and a localhost callback ([#248](https://github.com/chrisjenx/pooltime/issues/248)) ([1e8b347](https://github.com/chrisjenx/pooltime/commit/1e8b3472d785e2450c35d0a58b2e6ad4f38df61e))
+* **view:** Assistant cards say what is open and what you can do ([#254](https://github.com/chrisjenx/pooltime/issues/254)) ([883abff](https://github.com/chrisjenx/pooltime/commit/883abff029c9568a17f8d286842671a4594a6cf7))
+
 ## [1.40.0](https://github.com/chrisjenx/pooltime/compare/v1.39.0...v1.40.0) (2026-12-21)
 
 
