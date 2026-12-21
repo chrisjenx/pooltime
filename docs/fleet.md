@@ -1385,18 +1385,21 @@ record on each agent, so a restart of either carries on or aborts cleanly.
 
 1. **Request.** `POST /fleet/v1/sessions/{id}/move` answers `202` with a move id. It is refused
    (`409`, with the reason) when the target is the session's own machine, is offline, doesn't serve
-   the session's Claude profile, or has an agent without the `move` capability; when either machine's
+   the session's Claude profile, or has an agent without the `move` capability; when either
+   machine's agent is too old to move with (it lacks `move_check`, `move_tree` or
+   `move_git_ssh`): "<machine> needs a newer pooltime (update the fleet)", which is also the
+   answer when no machine can take it (no target, `@remote` or `@local`) but such older ones
+   could; when either machine's
    Claude Code is outside rewind's tested range (2.1.346 up to, not including, 2.2.0), or the
    target's is older than the source's; when the session's folder is in no repo; and when the
    target has no copy of the repo and can't clone it (the repo needs a GitHub remote). A move back
    to a machine the session left is refused until that machine has cleaned up after the last move
    (its stopped job is still there; it may be asleep). A Claude Code update on either machine
    while a move runs doesn't stop that move: an agent keeps taking its commands until it ends.
-2. **Check.** When the target's agent can check (the `move_check` capability), the move starts
-   at **checking**, and nothing is said to the session or stopped yet. The source checks its side
-   first (when its agent can too): the checkout's refusals (see **What is refused** below), the
+2. **Check.** The move starts at **checking**, and nothing is said to the session or stopped
+   yet. The source checks its side first: the checkout's refusals (see **What is refused** below), the
    session's folder and transcript, where the repo comes from, and an estimate of what the move
-   writes (the conversation, the ignored files carried, the work tree's changes, the home folders
+   writes (the conversation, the work tree's git-ignored files, its changes, the home folders
    it uses, and the repo's size for a clone). Then the target checks, changing nothing: that the
    repo is there or can be cloned (and the folder a clone goes in can be written); where the
    session would go (back to its old checkout, the main checkout when it is on the session's
@@ -1408,8 +1411,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    count), each with 512 MiB to spare (one volume counts them together); git 2.31 or newer;
    `claude --version` in the range moving is tested on; that the session's profile is served
    there; and the move's size against the pack's 200 MiB limit when its files would go as a pack
-   (no rsync, or over rsync's 10 GiB): the estimate is rough, so only twice the limit blocks,
-   and just over it is a note. Each finding is a line with a kind; a blocking one ends the move as
+   (no rsync, or over rsync's 10 GiB): over it blocks (the whole work tree is measured, so the
+   estimate is close). Each finding is a line with a kind; a blocking one ends the move as
    **failed** with the findings as its error, the session untouched (no wind-down, no stop, no
    abort to undo), and the failure is pushed as any other. The others are kept with the move
    (`GET /fleet/v1/moves/{id}`'s `findings`). Each machine has 45 seconds from when it is
@@ -1417,12 +1420,11 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    while its check still runs answers with that one, never starting a second), and each part of
    an agent's check is limited (20 seconds, 15 for finding the session, 10 for `claude
    --version` and `git --version`), so a slow part is said as such before the server's deadline.
-   A machine that doesn't answer, one too old to check, or a part that takes too long, is **not
-   checked**: a note, never blocking, and a real move goes on as it did before checks (the
-   record's `not_checked` names the machines). An agent that refuses the check (it can't find
-   the session's profile, say) blocks the move like a finding; its words go to the fleet
-   server's log, not the record. An older target means no check (the move starts at wind-down, as before); an
-   older source only skips the source's part. The fleet server ticks a move that is checking
+   A machine that doesn't answer, or a part that takes too long, is **not checked**: a note,
+   never blocking, and a real move goes on (the record's `not_checked` names the machines). An
+   agent that refuses the check (it can't find the session's profile, say) blocks the move like
+   a finding; its words go to the fleet server's log, not the record. An agent too old to check
+   blocks it too: "<machine> needs a newer pooltime (update the fleet)". The fleet server ticks a move that is checking
    every second, so these deadlines hold whether or not anyone waits on it. `pooltime fleet
    move` prints the findings before it says the move started, and stops there when the check
    blocks it. If it gives up waiting (after 95 seconds), it aborts the move only if it is still
@@ -1436,12 +1438,11 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    this step and prints the findings, one per line (`ok` or `blocks`), then whether the move
    could go ahead; it exits 1 when it couldn't. Nothing is moved, the session's row never shows
    it, and no push is sent. A machine that didn't answer is said ("not fully checked") and
-   exits 1 too. Against a fleet server or target too old to check, it says the check "needs a
-   newer pooltime on <machine>" and exits 1; it never passes without checking.
+   exits 1 too. Against a fleet server or machine too old to move with, it says "<machine> needs
+   a newer pooltime (update the fleet)" and exits 1; it never passes without checking.
    Over HTTP it is `POST /fleet/v1/sessions/{id}/move` with `"check": true`, answered `200` with
    the record once the check has ended (`state` `done` or `failed`).
-3. **Wind down.** The source checks the checkout again (the check may be a while ago, or not have
-   run): one that can't move fails the move at once, before the session is told anything. Then
+3. **Wind down.** The source checks the checkout again (the check may be a while ago): one that can't move fails the move at once, before the session is told anything. Then
    it marks the session as moving: stop, remove and rewind of it are refused ("the session is
    being moved to mini-1"), and so is opening it (attach) from a view or the app ("the session is
    moving"); a view or app that has it open already is closed with "the session is moving to
@@ -1458,8 +1459,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
 4. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
-   Claude Code keeps under the session's id in the profile), the code, the schedules, the ignored
-   files, and the session's pin, colour and place in its group. From here a failure restarts the
+   Claude Code keeps under the session's id in the profile), the code, the schedules, the
+   git-ignored files, and the session's pin, colour and place in its group. From here a failure restarts the
    session on the source. From the stop until the session runs on the target, replies to it are
    refused ("the session is stopped while it moves to mini-1"): one would start it again on the
    source. The stop waits for a reply already under way to finish, and a reply that was waiting
@@ -1572,14 +1573,21 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    worktree changed after the move (new commits, say), the source keeps the job and its row says
    "remove it by hand"; so does a worktree with another checkout inside it (a nested clone or
    worktree, which nothing carries). A main checkout or another worktree is left exactly as it
-   was, uncommitted changes included, so the same changes may sit in two places. The source
-   remembers it as the session's home (for 30 days), so a move back can return there.
+   was, uncommitted changes included, so the same changes may sit in two places. A worktree
+   that still holds files the move did not carry and the target can't get back (secrets other
+   than env files, whose keys come back from Deploy, notes in build output, and what a `-` line
+   of `.pooltime/move` leaves) is kept too, with its job: "the session's worktree holds files
+   the move did not carry (N: secrets, notes in build output, or what .pooltime/move leaves)";
+   keep what you need of them, then remove it by hand. So is the worktree of a move an older
+   pooltime made (what that move left there is not known). The rest of the build output and
+   git-ignored links go with the worktree. The source remembers it as the session's home (for 30 days), so a move back can return there.
 
    A cleanup that fails (a busy background service, a file in use) or finds something to keep is
    tried three times, about a minute in all (after 20 seconds, then 40), each try checking again
    that the worktree still holds only what the move carried. Meanwhile the row says `cleaning up
    here failed (try 1 of 3; trying again in 20 s): <why>`. What no other try can change (the
-   worktree changed after the move, or holds another checkout) gives up at once. Then the move is
+   worktree changed after the move, holds another checkout or files the move did not carry)
+   gives up at once. Then the move is
    done, the old copy (its stopped job, its worktree) stays, and the row says "the session's old
    copy here is kept: <why>; remove it by hand (claude rm <job> on <machine>)". When the worktree
    changed after the move, it says first that the old folder has changes since the move, to
@@ -1595,14 +1603,6 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    source reports without that move any more (its agent's state was wiped) or leaves the fleet
    (its token revoked).
 
-   Before a worktree goes, the ignored files the pack did not carry (over a size limit, left by a
-   `-` line of `.pooltime/move`, symlinks, or changed after packing) are copied to
-   `<agent folder>/moves/<move id>.left/` on the source (`~/.pooltime/fleet/moves/…` by default),
-   at their paths, private to you. Build output isn't. The move's last step says "N ignored files
-   not carried were kept in this machine's pooltime agent folder, moves/<move id>.left" (the
-   agent's log has the whole path). If that copy fails, the worktree stays and the row says
-   so. Pooltime never deletes that folder: look through it and delete it yourself.
-
 **Failure notes.** Every failure says what failed and why, with the words of the command that
 failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
 error output or else its output, trimmed). What the fleet server, the views and pushes see names
@@ -1615,22 +1615,20 @@ has spaces in it; the note is one line of at most 600 characters. The session's 
 **Packing and the pack's size.** The code goes as git objects: a WIP commit of the whole work tree
 (tracked and untracked files that git doesn't ignore, built in a temporary index, so the checkout's
 own index and files are untouched), and the commits: with git (below), with a `git bundle` of
-the commits the target can't fetch from the remote as the safety net (as an older agent on either
-end sends alone). A branch that is
+the commits the target can't fetch from the remote as the safety net. A branch that is
 already pushed makes a tiny bundle. Uncommitted work never goes to the git remote. The pack is
 limited to 200 MiB on the server; a pack over it fails the move at the packing step, and the error
 names its biggest parts (often untracked build output missing from `.gitignore`).
 
-**How the commits travel.** When both agents can (the `move_git_ssh` capability, in every
-current pooltime), the commits go with git over ssh first. The fleet carries them itself whenever
+**How the commits travel.** The commits go with git over ssh first. The fleet carries them itself whenever
 it can, and the git remote is the fallback only when it can't: nothing the session hasn't pushed
 is published to a shared remote while ssh or the pack can carry it. The work in progress always
 goes in the pack (or with rsync), as a bundle of the WIP commit alone, never through the git
 remote. The source pins the session's commit, its WIP commit or else HEAD, in
 `refs/pooltime/moving/<session>/<move id>` (removed at its cleanup or when the move is given
 up). Unless `git ls-remote` shows the session's commit on the git remote (under one of its
-branches, as the remote says now, not as the last fetch saw it), the pack also carries the bundle
-of the commits an older agent would send, unless it would make the pack too big. Then, first way
+branches, as the remote says now, not as the last fetch saw it), the pack also carries a bundle
+of the commits the target can't fetch from the remote, unless it would make the pack too big. Then, first way
 that works:
 
 1. **The target fetches from the source over [fleet SSH](#ssh-to-any-fleet-machine).** It
@@ -1677,12 +1675,11 @@ The check (step 2) says which way the move will take, as a `git_path` finding: t
 ssh to the source, the source ssh to the target, whether its commit is on the remote (`git
 ls-remote`), and else `git push --dry-run` of the temporary branch (which pushes nothing). It
 never blocks the move: when no way works, it says the commits will go in the pack. Without the
-check's answer the move tries ssh, then the bundle in the pack, then the git remote. An agent
-without `move_git_ssh` on either end means the bundle, as before.
+check's answer the move tries ssh, then the bundle in the pack, then the git remote.
 
-**With rsync, the limit is 10 GiB in all** (the code bundle, the conversation, the ignored files,
-the home folders, memory and rules, before compression), and none of the pack's smaller caps
-apply: no 5 MiB or 50 MiB for ignored files, no 1 GiB for home folders, no 20 MiB for memory or
+**With rsync, the limit is 10 GiB in all** (the code bundle, the conversation, the git-ignored
+files, the home folders, memory and rules, before compression), and none of the pack's smaller
+caps apply: no 1 GiB for home folders, no 20 MiB for memory or
 rules, and no home folder left out to fit 200 MiB. Past 10 GiB the biggest home folders are left
 out (and said) until the rest fits; still over, the move sends the pack instead.
 
@@ -1692,46 +1689,10 @@ middle of a rebase, merge, cherry-pick or revert (finish or abort it first), whe
 commits on none of its remotes, or when files Git LFS tracks have changes or unpushed commits (LFS
 isn't carried: push them first). The move fails at once and the session is left as it was.
 
-**Ignored files.** Plans, design notes, QA output and local config are often git-ignored, so every
-ignored file in the checkout is carried unless it is build output. In this order:
-
-1. The repo's `.pooltime/move` file (below).
-2. Left behind: files in build, dependency or cache folders at any depth (`target`, `node_modules`,
-   `build`, `dist`, `out`, `.gradle`, `.kotlin`, `DerivedData`, `Pods`, `.next`, `.nuxt`, `.turbo`,
-   `.cache`, `.venv`, `venv`, `__pycache__`, `.build`, `.swiftpm`, `.idea`, and the folders agent
-   cleanup treats as build output), `.DS_Store` and `*.log`. The target rebuilds them.
-3. Always carried, whatever their size: files the session wrote or edited (from its transcript),
-   and `.env*` and `*.local*` files.
-4. Everything else, each file up to 5 MiB, smallest first until 50 MiB in all. With rsync there
-   is no such limit: everything else goes too, smallest first, within the move's 10 GiB.
-
-Files over a limit are skipped, and so are ignored symlinks. The move lists what it skipped and why,
-biggest first (50 at most), so a missing file shows up; the source keeps them when it cleans up
-(above). The names of carried files are never logged.
-
-To change that for one repo, add `.pooltime/move` at the checkout's top. One pattern per line, with
-a `+` (always carry, past the size limits and even inside a build folder) or a `-` (never carry).
-The last line that matches wins. Blank lines and `#` comments are ignored, and so is a line with
-neither prefix.
-
-```
-# .pooltime/move
-+qa-output/
--notes/scratch/
-+**/*.sqlite
-```
-
-Patterns are a subset of gitignore's: `*` and `?` stop at `/`, `**` as a whole segment matches any
-number of folders, a trailing `/` matches folders only, a pattern with a `/` at its start or middle
-is anchored at the checkout's top, and one without matches that name at any depth. A pattern that
-matches a folder matches everything in it. There is no `!`, no character class and no escape. A
-folder a `-` line leaves isn't looked into, so a later `+` for a file in it can't bring it back.
-
-**The whole work tree.** When both machines' agents can (the `move_tree` capability; an older
-agent on either side means the ignored files above, as before), the move takes the whole work
-tree instead: git carries what it sees (tracked and untracked files, in the bundle and the WIP
-commit), and every git-ignored file goes beside it, with no size caps. Left out of the
-git-ignored files:
+**The whole work tree.** The move takes the whole work tree: git carries what it sees (tracked
+and untracked files, in the bundle and the WIP commit), and every git-ignored file goes beside it
+(plans, design notes, QA output and local config are often git-ignored), with no size caps. Left
+out of the git-ignored files:
 
 - build output: a folder git ignores as a whole whose name is a build, dependency or cache
   folder's, at any depth: `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`,
@@ -1745,14 +1706,13 @@ git-ignored files:
   `composer.json` or `Gemfile`, `dist`, `out` and `coverage` beside `package.json`, `build`
   beside `build.gradle`, `build.gradle.kts`, `CMakeLists.txt` or `package.json`. (The list is in
   `src/fleet/agent/moves/tree.rs`.) A folder with tracked files in it, or one git ignores only
-  file by file, is not build output: its ignored files go. Notes and secrets in build output
-  (`*.md`, `*.txt`, `.env*`, keys) are kept on the source when it cleans up, and listed;
-  dependency folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like) are not looked
-  into for them;
-- what a `-` line of `.pooltime/move` leaves, git-ignored or not (kept on the source when it
-  cleans up; an untracked file it leaves stays out of the WIP commit too). A `+` line
-  that names a path from the top (`+node_modules/.patches/`) carries the files under it even in
-  build output; only those paths are looked into;
+  file by file, is not build output: its ignored files go. Build output is not carried: the
+  target rebuilds it. Notes and secrets in it (`*.md`, a `*.txt` directly in the build folder
+  other than `CMakeCache.txt`, `.env*`, keys) are listed and keep the source's worktree when it cleans up, so they are never lost with it; dependency
+  folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like), `CMakeFiles` and
+  `*.egg-info` are not looked into for them, and the rest of the build output goes with the worktree;
+- what a `-` line of `.pooltime/move` (below) leaves, git-ignored or not (it keeps the source's
+  worktree when it cleans up; an untracked file it leaves stays out of the WIP commit too);
 - `.DS_Store`;
 - secrets: any file git does not track (ignored or not) that is named like one (`.env*`,
   `secrets.yml`, `*.pem`, a name with `token`, `secret`, `password` and the like; untracked
@@ -1763,10 +1723,26 @@ git-ignored files:
   an empty one, a boolean, a whole placeholder such as `${VAR}`, `$VAR` or `{{ var }}` (one
   with a default, `${VAR:-dev}`, counts as real), or exactly a stand-in word such as
   `changeme` or `xxxx`; for a token or key, a non-number of 12 characters or more. They are
-  listed, kept on the source and never sent; an
+  listed, never sent, and keep the source's worktree when it cleans up; an
   untracked one is left out of the WIP commit, and out of the commit kept for a move back, so a
   return home leaves it where it is;
-- symlinks git ignores, listed and kept on the source.
+- symlinks git ignores, listed and not sent.
+
+To leave more out for one repo, add `.pooltime/move` at the checkout's top: one pattern per line
+with a `-` (never carry). The last line that matches wins. Blank lines and `#` comments are
+ignored, and so is any other line: a `+` line (from older pooltime, which carried ignored files
+by rule) is ignored, never an error, and the check says so.
+
+```
+# .pooltime/move
+-notes/scratch/
+-**/*.sqlite
+```
+
+Patterns are a subset of gitignore's: `*` and `?` stop at `/`, `**` as a whole segment matches any
+number of folders, a trailing `/` matches folders only, a pattern with a `/` at its start or middle
+is anchored at the checkout's top, and one without matches that name at any depth. A pattern that
+matches a folder matches everything in it. There is no `!`, no character class and no escape.
 
 An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
 file in the checkout. Deploy's keys are shared by name, so before the session is told anything
@@ -1783,7 +1759,7 @@ than other sessions' worktrees under `.claude/worktrees/` and checkouts inside b
 file name that isn't UTF-8 is refused before anything happens. The files go with rsync, or in
 the pack when rsync can't, from the same list.
 
-Before such a move, the wind-down message also asks the session to clean its build output if
+Before a move, the wind-down message also asks the session to clean its build output if
 that is quick and safe, with its own build tool's clean command (`cargo clean`, `./gradlew
 clean`, `swift package clean`). Any other clean script it must read first and run only if it
 removes build output and nothing else. Never `git clean -x`, never deleting `.env` files, notes,
@@ -1796,9 +1772,9 @@ files over it (nothing is deleted), and checks before the switch that its work t
 commit's tree (as for any move) and that every git-ignored file is there at its size (a `*.log`
 only has to be there). Into a checkout that was there already (back home, or a main checkout), a
 file it overwrites is kept in the move's folder first, so an abort puts it back. At cleanup the
-source keeps what was left (above) in `moves/<move id>.left/`, with the sent files that changed
-since, checks the worktree against the captured tree again (its untracked secrets aside) and
-removes it with `git worktree remove --force` (a main checkout stays as it is), then the job with
+source keeps the worktree, with its job, while it holds files the move did not carry and the
+target can't get back (above); otherwise it checks the worktree against the captured tree again
+(its untracked secrets aside) and removes it with `git worktree remove --force` (a main checkout stays as it is), then the job with
 `claude rm`. A worktree holding another checkout is kept instead, with its job, and the move
 says so: any checkout outside build output (another session's worktree under
 `.claude/worktrees/`, a nested clone), and one in build output that holds work (changes,

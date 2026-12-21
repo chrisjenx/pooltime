@@ -242,6 +242,11 @@ async fn unpack_steps(
         .code
         .clone()
         .context("the pack has no git checkout")?;
+    // From a source that moves the whole work tree and sends the commits with git: an older one
+    // packs the session the old way.
+    let (Some(whole), Some(way)) = (manifest.extra.tree.clone(), manifest.extra.git) else {
+        bail!("{}", super::source::newer_needed(&cmd.from));
+    };
     // The session's secrets first: one missing from Deploy fails the move before anything is
     // made here (the values stay in memory until they are written, below).
     let deps = manifest.extra.deps.clone().unwrap_or_default();
@@ -274,7 +279,7 @@ async fn unpack_steps(
     };
 
     let repo = find_repo(ctx, rec, cmd, code.github.as_deref()).await?;
-    if let Some(way) = manifest.extra.git {
+    {
         // The commits come with git ([`super::gitssh`]): here before anything uses them.
         rec.step = MoveStep::Unpacking;
         rec.detail = Some("bringing the session's commits".into());
@@ -437,44 +442,29 @@ async fn unpack_steps(
         }
     };
 
-    let whole = manifest.extra.tree.clone();
-    let sent = match whole.clone() {
-        Some(t) => {
-            // The whole work tree, over what git put there: in a checkout that was here before
-            // (home, the main checkout) what it overwrites is kept for an abort. An earlier
-            // try's copy (cut off by a restart) is undone first.
-            if !undo_tree(ctx, &id) {
-                bail!(
-                    "a file an earlier try overwrote could not be put back (its old copy is kept \
-                     in this machine's pooltime agent folder)"
-                );
-            }
-            rec.detail = Some("copying the session's files into the checkout".into());
-            ctx.save(rec)?;
-            let (src, to, existing) = (dir.join("ignored"), wt.clone(), rec.home.is_some());
-            let (journal, backup) = (ctx.file(&id, TREE_JOURNAL), ctx.file(&id, OVERWRITTEN));
-            let tt = t.clone();
-            let sent = tokio::task::spawn_blocking(move || {
-                let keep = existing.then_some(super::tree::Keep {
-                    journal: &journal,
-                    backup: &backup,
-                });
-                super::tree::place(&src, &to, &tt, keep.as_ref())
-            })
-            .await??;
-            sent
-        }
-        None => {
-            // Back home, an ignored file the session took along and nobody changed since is
-            // replaced by the session's newer copy.
-            let replace: Option<(Vec<PathBuf>, std::time::SystemTime)> =
-                rec.home.as_ref().and_then(|_| {
-                    home::get(&ctx.state_dir, &sid, rec.profile.as_deref())
-                        .and_then(|h| h.picked_at.map(|at| (h.carried, at)))
-                });
-            let (src, to) = (dir.join("ignored"), wt.clone());
-            tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref())).await??
-        }
+    // The whole work tree, over what git put there: in a checkout that was here before (home,
+    // the main checkout) what it overwrites is kept for an abort. An earlier try's copy (cut
+    // off by a restart) is undone first.
+    if !undo_tree(ctx, &id) {
+        bail!(
+            "a file an earlier try overwrote could not be put back (its old copy is kept in this \
+             machine's pooltime agent folder)"
+        );
+    }
+    rec.detail = Some("copying the session's files into the checkout".into());
+    ctx.save(rec)?;
+    let sent = {
+        let (src, to, existing) = (dir.join("ignored"), wt.clone(), rec.home.is_some());
+        let (journal, backup) = (ctx.file(&id, TREE_JOURNAL), ctx.file(&id, OVERWRITTEN));
+        let t = whole.clone();
+        tokio::task::spawn_blocking(move || {
+            let keep = existing.then_some(super::tree::Keep {
+                journal: &journal,
+                backup: &backup,
+            });
+            super::tree::place(&src, &to, &t, keep.as_ref())
+        })
+        .await??
     };
     // git's part (tracked and untracked files) against the tree the source captured, the
     // ignored files by the sizes it sent.
@@ -507,7 +497,7 @@ async fn unpack_steps(
     }
     // The keys of the checkout's env files (never copied with it) from Deploy: one it lacks
     // fails the move here, before the switch.
-    let checkout_env = match whole.as_ref().filter(|t| !t.env_files.is_empty()) {
+    let checkout_env = match Some(&whole).filter(|t| !t.env_files.is_empty()) {
         Some(t) => {
             rec.detail = Some("checking the checkout's env keys in Bitwarden".into());
             ctx.save(rec)?;
@@ -959,73 +949,6 @@ fn branches(repo: &Path) -> BTreeSet<String> {
     )
     .map(|o| o.lines().map(str::to_owned).collect())
     .unwrap_or_default()
-}
-
-/// Put the carried ignored files (unpacked under `src`) in the worktree `wt` at their paths
-/// with the mode they were unpacked with, leaving any file already there alone, except one of
-/// `replace`'s files (relative paths) not modified after its time. Every file sent, with its
-/// size, for the verify.
-fn copy_ignored(
-    src: &Path,
-    wt: &Path,
-    replace: Option<&(Vec<PathBuf>, std::time::SystemTime)>,
-) -> Result<Vec<super::verify::Sent>> {
-    fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            let r = rel.join(e.file_name());
-            if t.is_dir() {
-                walk(root, &r, out);
-            } else if t.is_file() {
-                out.push(r);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    walk(src, Path::new(""), &mut files);
-    let mut sent = Vec::new();
-    for rel in files {
-        if !clean_rel(&rel) || rel.components().any(|c| c.as_os_str() == ".git") {
-            bail!("an ignored file has a bad path");
-        }
-        let from = src.join(&rel);
-        let size = std::fs::metadata(&from)
-            .context("reading an unpacked file")?
-            .len();
-        let to = wt.join(&rel);
-        if let Ok(meta) = std::fs::symlink_metadata(&to) {
-            let unchanged_since_left = replace.is_some_and(|(files, at)| {
-                meta.is_file() && files.contains(&rel) && meta.modified().is_ok_and(|m| m <= *at)
-            });
-            if !unchanged_since_left {
-                sent.push(super::verify::Sent {
-                    rel,
-                    size,
-                    kept_theirs: true,
-                });
-                continue;
-            }
-        }
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).context("making an ignored file's folder")?;
-        }
-        let bytes = std::fs::read(&from).context("reading an unpacked file")?;
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&from).map_or(0o600, |m| m.permissions().mode())
-        };
-        crate::fsutil::atomic_write(&to, &bytes, super::pack::carried_mode(mode))
-            .context("writing an ignored file")?;
-        sent.push(super::verify::Sent {
-            rel,
-            size,
-            kept_theirs: false,
-        });
-    }
-    Ok(sent)
 }
 
 /// The journal of what copying the whole work tree over a checkout that was here did
@@ -1699,12 +1622,10 @@ fn resume_note(
             s.push('.');
         }
     }
-    if m.extra.tree.is_some() {
-        s.push_str(
-            " Your whole work tree came with you, less its git-ignored build output, secrets and \
-             links.",
-        );
-    }
+    s.push_str(
+        " Your whole work tree came with you, less its git-ignored build output, secrets and \
+         links.",
+    );
     if let Some(w) = rec
         .deps_written
         .as_ref()
@@ -1730,7 +1651,7 @@ fn resume_note(
             .collect();
         let more = m.skipped.len().saturating_sub(shown.len());
         s.push_str(&format!(
-            " Ignored files left behind on {}: {}{}.",
+            " Files left behind on {}: {}{}.",
             m.from_machine,
             shown.join(", "),
             if more > 0 {

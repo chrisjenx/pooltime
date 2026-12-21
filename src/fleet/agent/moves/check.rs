@@ -15,9 +15,7 @@ use std::time::Duration;
 use anyhow::Context;
 use tokio::sync::watch;
 
-use super::{
-    conversation, deps, git, gitssh, home, ignored, pack, ship, source, target, tree, MoveCtx,
-};
+use super::{conversation, deps, git, gitssh, home, pack, ship, source, target, tree, MoveCtx};
 use crate::fleet::claude::rewind::{checkout_top, parse_version, TESTED_BELOW, TESTED_FROM};
 use crate::fleet::proto::{
     valid_github_project, CheckFinding, CheckKind, GitRoutes, GitSurvey, MoveEstimate, MoveSurvey,
@@ -127,9 +125,11 @@ pub struct SurveyCmd {
     pub deps: bool,
     /// The files would go with rsync.
     pub rsync: bool,
-    /// The whole work tree would go ([`super::tree`]).
+    /// The server asks for the whole work tree ([`super::tree`]); an older one doesn't, and is
+    /// refused.
     pub tree: bool,
-    /// The commits would go with git over these routes ([`super::gitssh`]).
+    /// The commits would go with git over these routes ([`super::gitssh`]); `None` from an
+    /// older server, refused.
     pub git: Option<GitRoutes>,
 }
 
@@ -142,12 +142,21 @@ pub struct CheckCmd {
     pub profile: Option<String>,
     pub repo: Option<String>,
     pub clone: Option<String>,
+    /// What the source found; `None` from a source too old to check: refused.
     pub survey: Option<MoveSurvey>,
     pub rsync: bool,
-    /// The whole work tree would go ([`super::tree`]).
+    /// The server asks for the whole work tree ([`super::tree`]); an older one doesn't, and is
+    /// refused.
     pub tree: bool,
-    /// The commits would go with git over these routes ([`super::gitssh`]).
+    /// The commits would go with git over these routes ([`super::gitssh`]); `None` from an
+    /// older server, refused.
     pub git: Option<GitRoutes>,
+}
+
+/// The blocking finding of a move one end of which needs a newer pooltime: `machine`, or the
+/// fleet server.
+fn newer_finding(machine: &str) -> CheckFinding {
+    CheckFinding::block(CheckKind::Agent, source::newer_needed(machine))
 }
 
 fn only(f: CheckFinding) -> MoveSurvey {
@@ -208,6 +217,9 @@ pub async fn check_once(ctx: &MoveCtx, move_id: &str, cmd: CheckCmd) -> Vec<Chec
 /// `MoveSurvey`: what the source finds of the session (in `profile`) before it is told
 /// anything. `hold` is kept until its blocking part ends.
 pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold>) -> MoveSurvey {
+    if !cmd.tree || cmd.git.is_none() {
+        return only(newer_finding("the fleet server"));
+    }
     let Ok(prof) = ctx.profile(Some(profile)).cloned() else {
         return blocked(
             CheckKind::Agent,
@@ -404,40 +416,43 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
     (s.branch, s.github) = (branch, github);
     s.upstream = s.branch.as_ref().and_then(|_| git::upstream_of(&top));
     s.worktree = worktree_name(&top);
-    let Some(transcript) = conversation::find(p.cfg, &cmd.session_id) else {
+    if conversation::find(p.cfg, &cmd.session_id).is_none() {
         s.findings.push(CheckFinding::block(
             CheckKind::Session,
             "the session's transcript is not on this machine",
         ));
         return s;
-    };
+    }
     // The whole work tree: measured as it would go (its git-ignored files beside git's part),
     // refused with another checkout in it or env keys Deploy can't give back as they are here.
-    let whole = if cmd.tree {
-        match tree::gather(&top) {
-            Ok(g) => {
-                if let Some(why) = g.refusal() {
-                    s.findings
-                        .push(CheckFinding::block(CheckKind::Checkout, why));
-                }
-                if let Some(f) = env_finding(p, &top, &g.env_files) {
-                    s.findings.push(f);
-                }
-                Some(g.bytes + git::changed_bytes(&top))
+    let whole = match tree::gather(&top) {
+        Ok(g) => {
+            if let Some(why) = g.refusal() {
+                s.findings
+                    .push(CheckFinding::block(CheckKind::Checkout, why));
             }
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "move check: gathering the work tree");
-                s.findings.push(CheckFinding::block(
+            if let Some(f) = env_finding(p, &top, &g.env_files) {
+                s.findings.push(f);
+            }
+            if g.plus_lines > 0 {
+                s.findings.push(CheckFinding::note(
                     CheckKind::Checkout,
-                    "pooltime could not read the session's work tree (the agent's log says why)",
+                    "the `+` lines in the checkout's .pooltime/move are ignored: the whole work \
+                     tree moves (only `-` lines, the project's excludes, still count)",
                 ));
-                return s;
             }
+            g.bytes + git::changed_bytes(&top)
         }
-    } else {
-        None
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "move check: gathering the work tree");
+            s.findings.push(CheckFinding::block(
+                CheckKind::Checkout,
+                "pooltime could not read the session's work tree (the agent's log says why)",
+            ));
+            return s;
+        }
     };
-    s.estimate = Some(estimate(p, cmd, &top, cwd, &transcript, whole));
+    s.estimate = Some(estimate(p, cmd, &top, cwd, whole));
     s
 }
 
@@ -477,32 +492,16 @@ fn env_finding(p: &SurveyPlaces<'_>, top: &Path, envs: &[deps::EnvNeed]) -> Opti
 }
 
 /// About how much moving the session in the checkout `top` writes (see [`MoveEstimate`]);
-/// `whole`: the whole work tree's bytes, when it goes whole ([`tree`]).
+/// `files_bytes`: the whole work tree's ([`tree`]).
 fn estimate(
     p: &SurveyPlaces<'_>,
     cmd: &SurveyCmd,
     top: &Path,
     cwd: &Path,
-    transcript: &Path,
-    whole: Option<u64>,
+    files_bytes: u64,
 ) -> MoveEstimate {
     let conv = conversation::files(p.cfg, &cmd.session_id);
     let conversation_bytes: u64 = conv.iter().map(|(f, _)| size(f)).sum();
-    let files_bytes = match whole {
-        Some(b) => b,
-        None => {
-            let canon_top = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
-            let written = conversation::written_paths(transcript, &canon_top);
-            let limits = if cmd.rsync {
-                ignored::Limits::RSYNC
-            } else {
-                ignored::Limits::PACK
-            };
-            let sel = ignored::select_with(top, &written, limits);
-            let ignored_bytes: u64 = sel.files.iter().map(|r| size(&top.join(r))).sum();
-            ignored_bytes + git::changed_bytes(top)
-        }
-    };
     let deps_bytes = if cmd.deps {
         let caps = if cmd.rsync {
             deps::Caps::RSYNC
@@ -571,6 +570,13 @@ pub enum Probe {
 /// `MoveCheck`: what this machine (the target) finds of a session coming from `cmd.from`.
 pub async fn check(ctx: &MoveCtx, cmd: CheckCmd, hold: Arc<Hold>) -> Vec<CheckFinding> {
     let mut out = Vec::new();
+    // Both ends and the server must move it the current way: an older one is named.
+    if cmd.survey.is_none() {
+        return vec![newer_finding(&cmd.from)];
+    }
+    if !cmd.tree || cmd.git.is_none() {
+        return vec![newer_finding("the fleet server")];
+    }
     match ctx.profile(cmd.profile.as_deref()) {
         Ok(p) => {
             let probe = match p.cli.run_for(&["--version"], None, VERSION_TIMEOUT).await {
@@ -784,7 +790,7 @@ pub fn check_here(h: &Here<'_>, cmd: &CheckCmd) -> Vec<CheckFinding> {
             (h.home.to_path_buf(), e.conversation_bytes + e.deps_bytes),
         ];
         out.extend(disk_findings(h, &places));
-        out.extend(size_finding(e, cmd.rsync, cmd.tree));
+        out.extend(size_finding(e, cmd.rsync));
     }
     out
 }
@@ -914,10 +920,9 @@ pub fn disk_finding(machine: &str, free: Option<u64>, need: u64) -> Option<Check
 }
 
 /// The estimate against the pack's limit (when the files go as a pack: no rsync, or over
-/// rsync's limit). The estimate is rough, so only one clearly over (twice the limit) blocks; one
-/// just over is a note. A whole-tree move (`tree`), whose session is asked to clean first,
-/// blocks at the limit itself: it must not clean for a move that can't go.
-pub fn size_finding(e: &MoveEstimate, rsync: bool, tree: bool) -> Option<CheckFinding> {
+/// rsync's limit). It blocks at the limit itself: the session, asked to clean first, must not
+/// clean for a move that can't go.
+pub fn size_finding(e: &MoveEstimate, rsync: bool) -> Option<CheckFinding> {
     let as_pack = !rsync || e.files_bytes + e.conversation_bytes > ship::RSYNC_MAX;
     if !as_pack || e.pack_bytes <= pack::PACK_MAX {
         return None;
@@ -935,11 +940,7 @@ pub fn size_finding(e: &MoveEstimate, rsync: bool, tree: bool) -> Option<CheckFi
         ship::size_word(e.pack_bytes),
         ship::size_word(pack::PACK_MAX)
     );
-    Some(if tree || e.pack_bytes > 2 * pack::PACK_MAX {
-        CheckFinding::block(CheckKind::Size, text)
-    } else {
-        CheckFinding::note(CheckKind::Size, text)
-    })
+    Some(CheckFinding::block(CheckKind::Size, text))
 }
 
 /// `p`, else its nearest folder above that exists.
@@ -1346,37 +1347,24 @@ mod tests {
     }
 
     #[test]
-    fn only_a_pack_clearly_over_its_limit_blocks() {
+    fn a_pack_over_its_limit_blocks() {
         let est = |files: u64, pack: u64| MoveEstimate {
             files_bytes: files,
             pack_bytes: pack,
             ..MoveEstimate::default()
         };
-        assert_eq!(size_finding(&est(10 * MIB, 5 * MIB), false, false), None);
-        // Just over (the estimate is rough): a note.
-        let f = size_finding(&est(300 * MIB, 250 * MIB), false, false).unwrap();
-        assert!(!f.blocking);
+        assert_eq!(size_finding(&est(10 * MIB, 5 * MIB), false), None);
+        // Over: blocks (before the session is asked to clean).
+        let f = size_finding(&est(300 * MIB, 250 * MIB), false).unwrap();
+        assert!(f.blocking);
         assert!(f.text.contains("its limit is 200.0 MiB"), "{}", f.text);
-        // Clearly over: blocks.
-        assert!(
-            size_finding(&est(500 * MIB, 450 * MIB), false, false)
-                .unwrap()
-                .blocking
-        );
         // With rsync it goes, up to rsync's limit.
-        assert_eq!(size_finding(&est(500 * MIB, 450 * MIB), true, false), None);
+        assert_eq!(size_finding(&est(500 * MIB, 450 * MIB), true), None);
         assert!(
-            size_finding(&est(11 << 30, 11 << 30), true, false)
+            size_finding(&est(11 << 30, 11 << 30), true)
                 .unwrap()
                 .blocking
         );
-        // A whole-tree move going as a pack blocks at the limit itself (before the clean).
-        assert!(
-            size_finding(&est(300 * MIB, 250 * MIB), false, true)
-                .unwrap()
-                .blocking
-        );
-        assert_eq!(size_finding(&est(10 * MIB, 5 * MIB), false, true), None);
     }
 
     #[test]

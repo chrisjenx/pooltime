@@ -1,26 +1,28 @@
-//! The whole work tree a move carries when both ends move it whole
-//! ([`crate::fleet::proto::capability::MOVE_TREE`]). git carries what it sees (tracked and
-//! untracked, not-ignored files: the bundle and the WIP commit, checked on the target against
-//! the WIP tree); the git-ignored files go as files beside it (in the pack's or inbox's
-//! `ignored/` part, checked on the target by the sizes the manifest declares), less
+//! The whole work tree a move carries. git carries what it sees (tracked and untracked,
+//! not-ignored files: the commits and the WIP commit, checked on the target against the WIP
+//! tree); the git-ignored files go as files beside it (in the pack's or inbox's `ignored/`
+//! part, checked on the target by the sizes the manifest declares), less
 //! - `/.git` (another checkout inside the checkout, a nested repo or a submodule's, refuses the
 //!   move, unless it is in an excluded folder; other sessions' worktrees under
 //!   `.claude/worktrees/` are left alone),
 //! - build output: only folders git ignores whole, by name ([`BUILD_DIRS`], [`BUILD_PREFIXES`],
 //!   [`BUILD_SUFFIXES`]), the generic names ([`MARKED`]) only beside their ecosystem's marker
-//!   file. A `+pattern` line of `.pooltime/move` naming a path from the top carries files in one
-//!   after all (only the paths it names are looked into); notes-like files and secrets in one
-//!   (`*.md`, `*.txt`, `.env*`, [`crate::fleet::agent::files::sensitive`]) are kept on the source
-//!   when it cleans up, never lost with the worktree (dependency stores, [`DEP_STORES`], are not
-//!   looked into),
-//! - the project's own `.pooltime/move` `-pattern` lines (kept on the source too),
+//!   file. Not carried: the target rebuilds it. Notes-like files and secrets in one (`*.md`,
+//!   `*.txt` at its top but `CMakeCache.txt`, `.env*`,
+//!   [`crate::fleet::agent::files::sensitive`]) are listed and stay on the source, with its
+//!   worktree ([`Gathered::stays`]), never lost with it; dependency stores ([`DEP_STORES`]),
+//!   `CMakeFiles` and `*.egg-info` are not looked into, and the rest goes with the worktree,
+//! - the project's own exclude list, the `-pattern` lines of `.pooltime/move` at the checkout's
+//!   top ([`Leaves`]): what they name stays on the source, and so does the source's worktree
+//!   while it is there ([`Gathered::stays`]). `+pattern` lines of older versions are ignored
+//!   (counted in [`Gathered::plus_lines`], so the check can say so),
 //! - `.DS_Store` and Claude Code's schedule files (the move writes those itself),
 //! - secrets: any file git does not track that [`super::deps::checkout_secret`] calls a secret
-//!   or maybe one is listed, kept on the source and never sent, and an untracked one is left out
-//!   of the WIP commit too ([`Gathered::unsent`]); an env file's keys, once the source found
-//!   them in Bitwarden's Deploy collection with the same values ([`deploy_refusal`]), are
-//!   restored there on the target,
-//! - links git ignores: listed and kept on the source, never sent.
+//!   or maybe one is listed and never sent, and an untracked one is left out of the WIP commit
+//!   too ([`Gathered::unsent`]). An env file's keys, once the source found them in Bitwarden's
+//!   Deploy collection with the same values ([`deploy_refusal`]), are restored there on the
+//!   target; any other secret stays on the source, with its worktree,
+//! - links git ignores: listed, never sent.
 //!
 //! There are no size caps: the check measures the whole (after excludes) against the target's
 //! disk and the transport's limit.
@@ -40,7 +42,6 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::deps::EnvNeed;
-use super::ignored::{Rule, Rules};
 use super::verify;
 use crate::fleet::proto::Skipped;
 
@@ -132,8 +133,136 @@ pub const MARKED: &[(&str, &[&str])] = &[
         ],
     ),
 ];
-/// Excluded folders that hold other people's code or caches, never looked into for notes
-/// (only for the paths a `+pattern` names).
+/// The `-pattern` lines of the checkout's `.pooltime/move`: the project's own exclude list.
+///
+/// A subset of gitignore's pattern syntax, one pattern per line after its `-`: blank lines and
+/// `#` comments are ignored, and so are lines with any other start (a `+pattern` line of older
+/// versions included: the whole work tree moves now).
+/// - `*` matches any run of characters but `/`, `?` any one character but `/`;
+/// - `**` as a whole segment matches any number of folders (`**/x`, `x/**`, `a/**/b`);
+/// - a trailing `/` matches folders only (and so everything in them);
+/// - a pattern with a `/` at its start or in its middle is anchored at the checkout's top (a
+///   leading `/` is dropped); one without matches a file or folder of that name at any depth;
+/// - a pattern matching a folder matches everything in it.
+///
+/// No `!` negation, character classes or escapes.
+#[derive(Default)]
+pub(super) struct Leaves {
+    patterns: Vec<Pattern>,
+    /// `+pattern` lines, ignored.
+    pub(super) plus_lines: usize,
+}
+
+struct Pattern {
+    /// Segments; `**` stands for any number of them.
+    segs: Vec<String>,
+    anchored: bool,
+    dir_only: bool,
+}
+
+impl Leaves {
+    pub(super) fn load(top: &Path) -> Leaves {
+        std::fs::read_to_string(top.join(".pooltime").join("move"))
+            .map(|s| Leaves::parse(&s))
+            .unwrap_or_default()
+    }
+
+    fn parse(text: &str) -> Leaves {
+        let mut out = Leaves::default();
+        for line in text.lines() {
+            let line = line.trim();
+            let pat = match line.as_bytes().first() {
+                Some(b'-') => &line[1..],
+                Some(b'+') => {
+                    out.plus_lines += 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            let pat = pat.trim();
+            let dir_only = pat.ends_with('/');
+            let pat = pat.trim_end_matches('/');
+            let anchored = pat.contains('/');
+            let segs: Vec<String> = pat
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if segs.is_empty() {
+                continue;
+            }
+            out.patterns.push(Pattern {
+                segs,
+                anchored,
+                dir_only,
+            });
+        }
+        out
+    }
+
+    /// Whether a line leaves `rel` (a folder when `is_dir`) or a folder it is in.
+    pub(super) fn leaves(&self, rel: &Path, is_dir: bool) -> bool {
+        let segs: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        self.patterns.iter().any(|p| {
+            (1..=segs.len()).any(|n| {
+                let whole = n == segs.len();
+                let dir = !whole || is_dir;
+                if p.dir_only && !dir {
+                    return false;
+                }
+                let path = &segs[..n];
+                if p.anchored {
+                    segs_match(&p.segs, path)
+                } else {
+                    glob(&p.segs[0], &path[n - 1])
+                }
+            })
+        })
+    }
+}
+
+/// Pattern segments against path segments, `**` matching any number of them.
+fn segs_match(pat: &[String], path: &[String]) -> bool {
+    match pat.split_first() {
+        None => path.is_empty(),
+        Some((p, rest)) if p == "**" => (0..=path.len()).any(|i| segs_match(rest, &path[i..])),
+        Some((p, rest)) => !path.is_empty() && glob(p, &path[0]) && segs_match(rest, &path[1..]),
+    }
+}
+
+/// One segment against a glob with `*` and `?`.
+fn glob(pat: &str, name: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// Why a file a `-` line of `.pooltime/move` names is left.
+const LEFT_BY_RULE: &str = "left by .pooltime/move";
+/// Why a notes-like file or a secret in build output is left.
+const LEFT_IN_BUILD: &str = "in a build folder: kept on this machine, not moved";
+/// Build folders that hold other people's code or caches, never looked into for notes.
 pub const DEP_STORES: &[&str] = &[
     "node_modules",
     "Pods",
@@ -165,6 +294,17 @@ pub const DEP_STORES: &[&str] = &[
     "zig-cache",
     ".zig-cache",
 ];
+
+/// Whether the build folder named `name` is never looked into for notes: a dependency store
+/// ([`DEP_STORES`]), or one whose files are all generated, text included (CMake's
+/// `CMakeFiles`, Python's `*.egg-info`: `TargetDirectories.txt`, `SOURCES.txt`).
+fn never_scanned(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|n| {
+        DEP_STORES.contains(&n)
+            || n == "CMakeFiles"
+            || (n.ends_with(".egg-info") && n.len() > ".egg-info".len())
+    })
+}
 /// The most files left behind the manifest names (past it, the last entry counts the rest).
 const LEFT_MAX: usize = 50;
 /// The biggest env file whose keys are read.
@@ -201,15 +341,19 @@ pub fn build_folder(top: &Path, rel: &Path) -> bool {
     }
 }
 
-/// Whether a file in an excluded folder is kept on the source when it cleans up: notes
-/// (`*.md`, `*.txt`), env files (`.env*`) and secrets by name.
-fn notes_like(rel: &Path) -> bool {
+/// Whether the file `rel` in the build folder `dir` stays on the source rather than going with
+/// the worktree: notes (`*.md` anywhere in it, `*.txt` at its top), env files (`.env*`) and
+/// secrets by name.
+fn notes_like(dir: &Path, rel: &Path) -> bool {
     let n = rel
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    // A `*.txt` is a note only at the build folder's top: deeper, and `CMakeCache.txt`, it is
+    // generated (Gradle's `R.txt`, reports, `CMakeFiles/`).
+    let top_txt = n.ends_with(".txt") && rel.parent() == Some(dir) && n != "cmakecache.txt";
     n.ends_with(".md")
-        || n.ends_with(".txt")
+        || top_txt
         || n.starts_with(".env")
         || crate::fleet::agent::files::sensitive(rel)
 }
@@ -249,9 +393,10 @@ pub struct Gathered {
     pub files: Vec<TreeFile>,
     /// Left on the source, and why (at most [`LEFT_MAX`]).
     pub left: Vec<Skipped>,
-    /// Every file or folder (relative) the source keeps when it cleans up: what is left, not
-    /// build output.
-    pub keep: Vec<PathBuf>,
+    /// The files and folders (relative) left on the source that the target can't get back:
+    /// secrets other than env files (whose keys come from Deploy), and what a `-` line of
+    /// `.pooltime/move` leaves. While any is there, the source's cleanup keeps the worktree.
+    pub stays: Vec<PathBuf>,
     /// Untracked, not-ignored files left out of the WIP commit (secrets).
     pub unsent: Vec<PathBuf>,
     pub env_files: Vec<EnvNeed>,
@@ -261,6 +406,8 @@ pub struct Gathered {
     pub odd_names: usize,
     /// The copied files' bytes in all.
     pub bytes: u64,
+    /// `+pattern` lines in `.pooltime/move`, which no longer do anything (the whole tree moves).
+    pub plus_lines: usize,
 }
 
 impl Gathered {
@@ -312,9 +459,7 @@ fn rel_of(bytes: &[u8]) -> PathBuf {
 /// The gather's state.
 struct Walk<'a> {
     top: &'a Path,
-    rules: Rules,
-    /// The paths `+pattern` lines name from the top.
-    roots: Vec<PathBuf>,
+    rules: Leaves,
     g: Gathered,
     left: Vec<Skipped>,
     /// Every git-ignored file taken (listed or walked), once.
@@ -328,24 +473,62 @@ impl Walk<'_> {
         }
     }
 
-    fn leave(&mut self, rel: &Path, bytes: u64, why: &str) {
+    /// The build folder `dir`: not carried, but unless it is never looked into
+    /// ([`never_scanned`]), its notes and secrets stay on the source ([`notes_like`]). Another
+    /// checkout in it, and a folder never looked into, are passed over (the cleanup looks at
+    /// checkouts).
+    fn build_output(&mut self, dir: &Path) {
+        if dir.file_name().is_some_and(never_scanned) {
+            return;
+        }
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            let abs = self.top.join(&at);
+            let Ok(m) = std::fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if m.is_dir() {
+                if at != dir
+                    && (std::fs::symlink_metadata(abs.join(".git")).is_ok()
+                        || at.file_name().is_some_and(never_scanned))
+                {
+                    continue;
+                }
+                let Ok(rd) = std::fs::read_dir(&abs) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    stack.push(at.join(e.file_name()));
+                }
+                continue;
+            }
+            if m.is_file() && notes_like(dir, &at) && self.seen.insert(at.clone()) {
+                self.leave(&at, m.len(), LEFT_IN_BUILD, true);
+            }
+        }
+    }
+
+    /// `rel` stays on the source (`why`); `stays`: the target can't get it back.
+    fn leave(&mut self, rel: &Path, bytes: u64, why: &str, stays: bool) {
         self.left.push(Skipped {
             path: rel.to_string_lossy().into_owned(),
             bytes,
             why: why.to_owned(),
         });
-        self.g.keep.push(rel.to_path_buf());
+        if stays {
+            self.g.stays.push(rel.to_path_buf());
+        }
     }
 
     /// A file git does not track (`ignored`: git ignores it), not a link: one a `-` line of
     /// `.pooltime/move` leaves, or a secret, is left (an env file's keys noted, unless a `-`
     /// line leaves it); `true` for a plain file.
     fn plain(&mut self, rel: &Path, m: &std::fs::Metadata, ignored: bool) -> bool {
-        if self.rules.check(rel, false) == Some(Rule::Leave) {
+        if self.rules.leaves(rel, false) {
             if !ignored {
                 self.g.unsent.push(rel.to_path_buf());
             }
-            self.leave(rel, m.len(), "left by .pooltime/move");
+            self.leave(rel, m.len(), LEFT_BY_RULE, true);
             return false;
         }
         let abs = self.top.join(rel);
@@ -373,10 +556,11 @@ impl Walk<'_> {
                     rel,
                     m.len(),
                     "an env file: never copied; its keys come from Bitwarden's Deploy collection",
+                    false,
                 )
             }
-            None if secret => self.leave(rel, m.len(), "a secret: never copied"),
-            None => self.leave(rel, m.len(), "may hold a secret: never copied"),
+            None if secret => self.leave(rel, m.len(), "a secret: never copied", true),
+            None => self.leave(rel, m.len(), "may hold a secret: never copied", true),
         }
         false
     }
@@ -397,11 +581,11 @@ impl Walk<'_> {
             self.g.odd_names += 1;
             return;
         }
-        if self.rules.check(&rel, false) == Some(Rule::Leave) {
-            return self.leave(&rel, m.len(), "left by .pooltime/move");
+        if self.rules.leaves(&rel, false) {
+            return self.leave(&rel, m.len(), LEFT_BY_RULE, true);
         }
         if m.is_symlink() {
-            return self.leave(&rel, m.len(), "a link: never copied");
+            return self.leave(&rel, m.len(), "a link: never copied", false);
         }
         if !m.is_file() {
             return;
@@ -437,12 +621,12 @@ impl Walk<'_> {
                 self.g.odd_names += 1;
                 continue;
             }
-            if self.rules.check(&dir, true) == Some(Rule::Leave) {
-                self.leave(&dir, 0, "left by .pooltime/move");
+            if self.rules.leaves(&dir, true) {
+                self.leave(&dir, 0, LEFT_BY_RULE, true);
                 continue;
             }
             if build_folder(self.top, &dir) {
-                self.excluded(&dir);
+                self.build_output(&dir);
                 continue;
             }
             let Ok(rd) = std::fs::read_dir(&abs) else {
@@ -458,76 +642,25 @@ impl Walk<'_> {
             }
         }
     }
-
-    /// The build folder `dir`: looked into once, for the files under a path a `+pattern` names
-    /// (copied) and, unless it is a dependency store, notes and secrets (kept on the source).
-    /// Another checkout in it is passed over.
-    fn excluded(&mut self, dir: &Path) {
-        let store = dir
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|n| DEP_STORES.contains(&n));
-        // `+node_modules/`: the folder itself is carried.
-        let whole = self.rules.check(dir, true) == Some(Rule::Carry);
-        let starts: Vec<PathBuf> = if store && !whole {
-            self.roots
-                .iter()
-                .filter(|r| r.starts_with(dir))
-                .cloned()
-                .collect()
-        } else {
-            vec![dir.to_path_buf()]
-        };
-        let mut stack = starts;
-        let mut done: BTreeSet<PathBuf> = BTreeSet::new();
-        while let Some(at) = stack.pop() {
-            if !done.insert(at.clone()) {
-                continue;
-            }
-            let abs = self.top.join(&at);
-            let Ok(m) = std::fs::symlink_metadata(&abs) else {
-                continue;
-            };
-            if m.is_dir() {
-                if at != dir && std::fs::symlink_metadata(abs.join(".git")).is_ok() {
-                    continue;
-                }
-                let Ok(rd) = std::fs::read_dir(&abs) else {
-                    continue;
-                };
-                for e in rd.flatten() {
-                    stack.push(at.join(e.file_name()));
-                }
-                continue;
-            }
-            if at.to_str().is_none() || !self.seen.insert(at.clone()) {
-                continue;
-            }
-            let carry = (whole || self.roots.iter().any(|r| at.starts_with(r)))
-                && self.rules.check(&at, false) == Some(Rule::Carry);
-            if carry {
-                self.seen.remove(&at);
-                self.ignored_file(at);
-            } else if !store && m.is_file() && notes_like(&at) {
-                self.leave(
-                    &at,
-                    m.len(),
-                    "in a build folder: kept on this machine, not moved",
-                );
-            }
-        }
-    }
 }
 
 /// Gather the whole work tree of the checkout `top` (a blocking call; reads only).
 pub fn gather(top: &Path) -> Result<Gathered> {
-    let rules = Rules::load(top);
-    let roots = rules.carry_roots();
+    let rules = Leaves::load(top);
+    if rules.plus_lines > 0 {
+        tracing::info!(
+            lines = rules.plus_lines,
+            "`+` lines in .pooltime/move are ignored: the whole work tree moves"
+        );
+    }
+    let g = Gathered {
+        plus_lines: rules.plus_lines,
+        ..Gathered::default()
+    };
     let mut w = Walk {
         top,
         rules,
-        roots,
-        g: Gathered::default(),
+        g,
         left: Vec::new(),
         seen: BTreeSet::new(),
     };
@@ -615,8 +748,8 @@ pub fn gather(top: &Path) -> Result<Gathered> {
     g.files.dedup_by(|a, b| a.path == b.path);
     g.nested.sort();
     g.nested.dedup();
-    g.keep.sort();
-    g.keep.dedup();
+    g.stays.sort();
+    g.stays.dedup();
     g.unsent.sort();
     g.unsent.dedup();
     g.env_files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1046,8 +1179,9 @@ mod tests {
         );
         assert_eq!(g.refusal(), None);
         assert_eq!(g.bytes, g.files.iter().map(|f| f.size).sum::<u64>());
-        // A note in build output is kept on the source and said; a dependency's is not.
-        assert_eq!(g.keep, [PathBuf::from("target/notes.md")]);
+        // A note in build output is listed and stays on the source, keeping its worktree; a
+        // dependency store's readme is not looked for.
+        assert_eq!(g.stays, [PathBuf::from("target/notes.md")]);
         assert_eq!(
             left(&g),
             [(
@@ -1061,12 +1195,53 @@ mod tests {
     }
 
     #[test]
-    fn the_projects_own_rules_leave_and_carry_and_a_build_folder_never_refuses() {
+    fn only_notes_stay_from_build_output_never_what_a_build_generates() {
+        // `build/` at the top holds a tracked file ([`repo`]): an Android module's is output.
+        let (_t, top) = repo("build/\ntarget/\n*.egg-info/\nCMakeFiles/\n");
+        put(&top, "android/build.gradle", "// the marker beside build/");
+        git(&top, &["add", "android/build.gradle"]);
+        git(&top, &["commit", "-qm", "android"]);
+        put(&top, "android/build/intermediates/x/R.txt", "int id 1");
+        put(&top, "android/build/CMakeFiles/a.txt", "generated");
+        put(
+            &top,
+            "android/build/CMakeCache.txt",
+            "CMAKE_BUILD_TYPE:STRING=Debug",
+        );
+        put(&top, "android/build/deep/notes.md", "a note");
+        put(&top, "target/notes.txt", "a note at the top");
+        // Folders whose files are all generated, at the top of their own: never looked into.
+        put(&top, "pkg.egg-info/SOURCES.txt", "setup.py");
+        put(
+            &top,
+            "CMakeFiles/TargetDirectories.txt",
+            "/r/app/CMakeFiles/x.dir",
+        );
+        put(
+            &top,
+            "android/build/CMakeFiles/TargetDirectories.txt",
+            "generated",
+        );
+        put(&top, "target/debug/out.txt", "generated deeper");
+        let g = gather(&top).unwrap();
+        let mut stays = g.stays.clone();
+        stays.sort();
+        assert_eq!(
+            stays,
+            [
+                PathBuf::from("android/build/deep/notes.md"),
+                PathBuf::from("target/notes.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_projects_own_rules_leave_a_plus_line_is_ignored_and_a_build_folder_never_refuses() {
         let (_t, top) = repo("node_modules/\nscratch/\n.build/\n");
         put(
             &top,
             ".pooltime/move",
-            "-scratch/big/\n+node_modules/.patches/\n",
+            "# the project's excludes\n-scratch/big/\n+node_modules/.patches/\n+scratch/big/\n",
         );
         put(&top, "scratch/big/blob.bin", "x");
         put(&top, "scratch/small.txt", "y");
@@ -1079,12 +1254,31 @@ mod tests {
         }
         let g = gather(&top).unwrap();
         assert_eq!(g.refusal(), None, "{:?}", g.nested);
-        assert_eq!(
-            paths(&g),
-            ["node_modules/.patches/fix.patch", "scratch/small.txt"]
-        );
-        // What a `-` line leaves is kept on the source, folder and all.
-        assert_eq!(g.keep, [PathBuf::from("scratch/big")]);
+        // A `+` line of older versions carries nothing more and leaves nothing out: counted,
+        // never an error.
+        assert_eq!(paths(&g), ["scratch/small.txt"]);
+        assert_eq!(g.plus_lines, 2);
+        // What a `-` line leaves stays on the source, folder and all.
+        assert_eq!(g.stays, [PathBuf::from("scratch/big")]);
+    }
+
+    #[test]
+    fn patterns() {
+        let r = Leaves::parse("-*.md\n-/top.txt\n-a/**/z\n-d/\n+keep.md\nnothing\n");
+        let c = |p: &str, dir| r.leaves(Path::new(p), dir);
+        assert!(c("x/y/readme.md", false));
+        assert!(c("keep.md", false), "a `+` line changes nothing");
+        assert_eq!(r.plus_lines, 1);
+        assert!(c("top.txt", false));
+        assert!(!c("x/top.txt", false));
+        assert!(c("a/z", false));
+        assert!(c("a/b/c/z", false));
+        assert!(c("a/b/c/z/in", false));
+        assert!(c("x/d/f", false));
+        assert!(!c("x/d", false), "a file named d is no folder");
+        assert!(glob("a*b?c", "aXXbYc"));
+        assert!(!glob("a*b", "acbx"));
+        assert!(!glob("*.md", "md"));
     }
 
     #[test]
@@ -1170,7 +1364,9 @@ mod tests {
                 "{p}: {:?}",
                 left(&g)
             );
-            assert!(g.keep.contains(&PathBuf::from(p)), "{p}");
+            // Env files (their keys come from Deploy) and links don't hold the worktree.
+            let stays = !matches!(why, "Deploy" | "link");
+            assert_eq!(g.stays.contains(&PathBuf::from(p)), stays, "{p}");
         }
         assert_eq!(
             g.unsent,
@@ -1213,7 +1409,7 @@ mod tests {
                 "{p}: {:?}",
                 left(&g)
             );
-            assert!(g.keep.contains(&PathBuf::from(p)));
+            assert!(g.stays.contains(&PathBuf::from(p)));
         }
         // So Deploy is never asked.
         assert_eq!(

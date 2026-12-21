@@ -577,8 +577,8 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
             .any(|c| c == server_capability::MOVE_CHECK)
         {
             println!(
-                "can't check moving {name}: checking a move needs a newer pooltime on the fleet \
-                 server"
+                "can't check moving {name}: the fleet server needs a newer pooltime (update the \
+                 fleet)"
             );
             return Ok(1);
         }

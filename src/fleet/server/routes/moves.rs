@@ -154,24 +154,35 @@ pub(crate) fn start_move(
                             .as_deref()
                             .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
                 };
-                let with_deps = [capability::MOVE, capability::MOVE_DEPS];
+                let movers = [&[capability::MOVE][..], &V2].concat();
+                let with_deps = [&movers[..], &[capability::MOVE_DEPS]].concat();
                 match reg.place_move(&repo, &with_deps, now, &allowed) {
                     Ok(p) => p.machine,
-                    Err(_) => {
-                        reg.place_move(&repo, &[capability::MOVE], now, &allowed)?
-                            .machine
-                    }
+                    Err(_) => match reg.place_move(&repo, &movers, now, &allowed) {
+                        Ok(p) => p.machine,
+                        Err(e) => return Err(too_old_among(&reg, None, now, &allowed, e.into())),
+                    },
                 }
             }
             requested => {
                 let profile = session.profile.clone();
-                reg.place_among(&repo, requested, &[capability::MOVE], now, &|r| {
+                let movers = [&[capability::MOVE][..], &V2].concat();
+                let allowed = |r: &crate::fleet::proto::MachineReport| {
                     r.machine != from
                         && profile
                             .as_deref()
                             .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
-                })?
-                .machine
+                };
+                match reg.place_among(&repo, requested, &movers, now, &allowed) {
+                    Ok(p) => p.machine,
+                    Err(e) => {
+                        let at = match requested {
+                            Target::Location(l) => Some(l),
+                            _ => None,
+                        };
+                        return Err(too_old_among(&reg, at, now, &allowed, e.into()));
+                    }
+                }
             }
         };
         if to == from {
@@ -190,6 +201,12 @@ pub(crate) fn start_move(
                 )));
             }
         }
+        // A move is checked first, takes the whole work tree and sends the commits with git:
+        // an agent that can't is too old, and there is no other way.
+        let older = [&from, &to]
+            .into_iter()
+            .find(|m| !V2.iter().all(|c| reg.has_capability(m, c)))
+            .cloned();
         if let Some(p) = session.profile.as_deref() {
             if !target.profiles.iter().any(|x| x.id == p) {
                 return Err(conflict(format!(
@@ -247,48 +264,36 @@ pub(crate) fn start_move(
         );
         rec.deps = deps;
         rec.rsync = rsync;
-        // The whole work tree goes when both ends can; otherwise the selected ignored files.
-        rec.tree = [&rec.from, &rec.to]
-            .iter()
-            .all(|m| reg.has_capability(m, capability::MOVE_TREE));
-        // The commits go with git when both ends can. The routes trust allows are what the
-        // check probes (the target fetching from the source, the source pushing into the
-        // target when it has the repo); the way is what the check found, never trust alone.
-        if [&rec.from, &rec.to]
-            .iter()
-            .all(|m| reg.has_capability(m, capability::MOVE_GIT_SSH))
-        {
-            let label = crate::fleet::ssh::machine_label;
-            rec.git = Some(GitRoutes {
-                fetch: reg
-                    .ssh_allowed(&rec.from, Some(&rec.to), &label(&rec.to), now)
+        rec.tree = true;
+        // The commits go with git. The routes trust allows are what the check probes (the
+        // target fetching from the source, the source pushing into the target when it has the
+        // repo); the way is what the check found, never trust alone.
+        let label = crate::fleet::ssh::machine_label;
+        rec.git = Some(GitRoutes {
+            fetch: reg
+                .ssh_allowed(&rec.from, Some(&rec.to), &label(&rec.to), now)
+                .is_ok(),
+            push: has_repo
+                && reg
+                    .ssh_allowed(&rec.to, Some(&rec.from), &label(&rec.from), now)
                     .is_ok(),
-                push: has_repo
-                    && reg
-                        .ssh_allowed(&rec.to, Some(&rec.from), &label(&rec.from), now)
-                        .is_ok(),
-            });
-        }
-        // Checked before the session is told anything, when the target can.
-        rec.check = reg.has_capability(&rec.to, capability::MOVE_CHECK);
+        });
+        // Checked before the session is told anything, both sides.
+        rec.check = true;
+        rec.survey_source = true;
         rec.close_target = reg.has_capability(&rec.to, capability::MOVE_CLOSE);
-        if check_only && !rec.check {
-            return Err(conflict(newer_needed(&rec.to)));
-        }
-        if rec.check {
-            rec.state = MoveStep::Checking;
-            rec.check_only = check_only;
-            rec.survey_source = reg.has_capability(&rec.from, capability::MOVE_CHECK);
-            if !rec.survey_source {
-                rec.findings.push(CheckFinding::note(
-                    CheckKind::Agent,
-                    format!(
-                        "{}'s side is not checked ({}); it is when the move starts",
-                        rec.from,
-                        newer_needed(&rec.from)
-                    ),
-                ));
+        rec.state = MoveStep::Checking;
+        rec.check_only = check_only;
+        if let Some(m) = older {
+            // Refused up front, nothing asked of anyone: a dry run hears it as its check's
+            // finding, a move as the refusal.
+            let why = newer_needed(&m);
+            if !check_only {
+                return Err(conflict(why));
             }
+            rec.findings
+                .push(CheckFinding::block(CheckKind::Agent, why));
+            crate::fleet::server::moves::end_check_now(&mut rec);
         }
         rec
     };
@@ -297,9 +302,47 @@ pub(crate) fn start_move(
     Ok((id, to))
 }
 
-/// What a check says of a machine whose agent can't check.
+/// The capabilities both ends of a move need besides [`capability::MOVE`]: the check, the whole
+/// work tree and the commits by git. Older agents moved without them; that way is gone.
+const V2: [&str; 3] = [
+    capability::MOVE_CHECK,
+    capability::MOVE_TREE,
+    capability::MOVE_GIT_SSH,
+];
+
+/// No machine could take a move (`err`): when online machines (at `at`, any location when
+/// `None`) that `allowed` lets take it can move sessions but are too old for today's moves,
+/// that says why, naming them; else `err`.
+fn too_old_among(
+    reg: &crate::fleet::server::registry::Registry,
+    at: Option<crate::fleet::proto::MachineLocation>,
+    now: std::time::Instant,
+    allowed: &dyn Fn(&crate::fleet::proto::MachineReport) -> bool,
+    err: ApiError,
+) -> ApiError {
+    let has =
+        |r: &crate::fleet::proto::MachineReport, c: &str| r.capabilities.iter().any(|x| x == c);
+    let older: Vec<&str> = reg
+        .online_reports(now)
+        .into_iter()
+        .filter(|r| allowed(r))
+        .filter(|r| at.is_none_or(|l| crate::fleet::proto::effective_location(r) == l))
+        .filter(|r| has(r, capability::MOVE) && !V2.iter().all(|c| has(r, c)))
+        .map(|r| r.machine.as_str())
+        .collect();
+    match older.as_slice() {
+        [] => err,
+        [one] => conflict(newer_needed(one)),
+        [rest @ .., last] => conflict(format!(
+            "{} and {last} need a newer pooltime (update the fleet)",
+            rest.join(", ")
+        )),
+    }
+}
+
+/// What a move says of a machine whose agent is too old for it.
 fn newer_needed(machine: &str) -> String {
-    format!("checking a move needs a newer pooltime on {machine}")
+    format!("{machine} needs a newer pooltime (update the fleet)")
 }
 
 fn record(state: &Shared, id: &str) -> Result<MoveRecord, ApiError> {

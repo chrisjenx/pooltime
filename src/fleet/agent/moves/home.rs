@@ -22,12 +22,6 @@ const MAX: usize = 100;
 pub struct HomeRecord {
     pub profile: Option<String>,
     pub home: Home,
-    /// The ignored files the pack carried (relative to the checkout's top) and when they were
-    /// picked: one not changed since may be replaced by the session's newer copy.
-    #[serde(default)]
-    pub carried: Vec<PathBuf>,
-    #[serde(default)]
-    pub picked_at: Option<SystemTime>,
     pub left_at: SystemTime,
 }
 
@@ -103,8 +97,6 @@ mod tests {
                 index_tree: None,
                 leave: Vec::new(),
             },
-            carried: vec![PathBuf::from("docs/plan.md")],
-            picked_at: Some(left_at),
             left_at,
         }
     }
