@@ -93,7 +93,8 @@ Decide wording and other edits to instruction files yourself and say what you de
 - **Secrets the user said yes to:** add them for the user, never printing a value or reading one
   into the conversation. They approve Touch ID on their laptop, so not while they're away.
   - Keys of an env file on their laptop (`local` in `fleet_machines`), run there:
-    `pooltime secrets add <collection> --env '<file>:NAME,...'`.
+    `pooltime secrets add <collection> --env '<file>:NAME,...'`. It reads one line per key: ask
+    the user first whether any value spans several lines, and leave those to them.
   - Anything else (a file on another machine, a key file, a value of several lines): never copy it
     between machines. List the file and names for the user to add in Bitwarden themselves.
 
@@ -120,8 +121,9 @@ Decide wording and other edits to instruction files yourself and say what you de
   `.scratch/<tool>/`; when worktrees share that state or it must outlive one, first set up saving
   it to and restoring it from lasting storage (next point), and check a restore. Clones of other
   repos stay outside (one inside the checkout blocks a move). Then do with each file what the user
-  agreed: copy, check the copy, then remove the original. Leave alone, or ask again about, a file open in a process (`lsof <file>`), changed
-  in the last day, or under a running session's job folder.
+  agreed: copy, check the copy, then remove the original. Leave alone, or ask again about, a file
+  open in a process (`lsof <file>`), changed in the last day, or under a running session's job
+  folder.
 - **State with no lasting copy:** give it a home the project already uses (git, its PR or issue,
   project storage) and have the instructions or the tool save to it periodically while it works,
   not only at the end, and say how to restore it: a session can be killed or its worktree deleted
@@ -130,8 +132,9 @@ Decide wording and other edits to instruction files yourself and say what you de
   ask each to keep every new file in its worktree's `.scratch/` from now on; to list the files it
   made outside its worktree; to ask its user (AskUserQuestion) before it moves or deletes any of
   them or saves them anywhere others can see; to save what couldn't be remade to lasting storage
-  once agreed; and to reply with what it moved where and what it left. Include these limits: leave alone files open in a process or used by another
-  session, and list secret files by path and key names only.
+  once agreed; and to reply with what it moved where and what it left. Include these limits: leave
+  alone files open in a process or used by another session, and list secret files by path and key
+  names only.
 - **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first
   (one still holding a secret value waits, above).
   Merge memory folders doctor listed with `pooltime agent share --adopt-memory <slug> <repo>`
