@@ -2661,6 +2661,7 @@ async fn a_second_move_beside_the_main_checkout_that_fails_leaves_the_first_alon
         !wts.join("main-moved-2").exists(),
         "its own folder, removed"
     );
+    assert_eq!(second.workdir, None, "the record no longer names it");
     assert_eq!(
         git(&w.tgt_repo, &["branch", "--list", "main-moved-2"]),
         "",
@@ -2683,6 +2684,24 @@ async fn a_second_move_beside_the_main_checkout_that_fails_leaves_the_first_alon
     assert!(git(&w.tgt_repo, &["worktree", "list"]).contains("main-moved-1"));
     assert_eq!(git(&w.tgt_repo, &["for-each-ref"]), refs_before);
     assert_eq!(w.tgt.rec(&id).step, MoveStep::Prepared);
+    // Another move claims the freed folder and works there; then the server aborts the
+    // failed move: its second undo must not touch that folder.
+    let third = wts.join("main-moved-2").display().to_string();
+    git(
+        &w.tgt_repo,
+        &["worktree", "add", "-q", "-b", "third-move", &third],
+    );
+    write(&wts.join("main-moved-2/third.txt"), "the third session's\n");
+    abort(&w.tgt.ctx, &id2).unwrap();
+    assert_eq!(w.tgt.settle(&id2).await.step, MoveStep::Aborted);
+    assert_eq!(
+        std::fs::read_to_string(wts.join("main-moved-2/third.txt")).unwrap(),
+        "the third session's\n"
+    );
+    assert_eq!(
+        git(&w.tgt_repo, &["branch", "--list", "third-move"]),
+        "+ third-move"
+    );
     lock::clear_moving(&w.sid);
 }
 

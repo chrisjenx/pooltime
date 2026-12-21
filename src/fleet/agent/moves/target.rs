@@ -1062,9 +1062,16 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
                 }
             }
         }
+        // What it made is gone: a second undo (an abort after the failure) must not find the
+        // folder again, which another move may have claimed since.
+        rec.workdir = None;
         rec.created_branch = false;
         rec.new_branch = None;
         rec.applied = false;
+        rec.branches_before = Vec::new();
+        if let Err(e) = ctx.save(rec) {
+            tracing::warn!(move_id = %rec.id, "{e:#}");
+        }
     }
     undo_deps(ctx, rec);
     if let Ok(p) = ctx.profile(rec.profile.as_deref()) {
