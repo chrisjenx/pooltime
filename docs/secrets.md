@@ -273,7 +273,8 @@ pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app
   Login item per key (named as the key, the value as its password) and one Secure Note per file
   (`file:~/<path>`), in the collection's organization. An item already there under the same name
   is left as it is; when its value differs from yours, that is said by name (the two are
-  compared by hash, in memory). To change one, edit it in Bitwarden.
+  compared by hash, in memory). To change one, edit it in Bitwarden. When one fails partway,
+  the keys it said it added are in the collection: run it again to add the rest.
 - Each `NAME` (a variable name, such as `LINODE_TOKEN`) is asked for at a `NAME: ` prompt that
   doesn't echo. When stdin is not a terminal, the values are read from it instead: one line per
   name, in order (the line ending taken off; an empty line, a missing one or an extra one adds
@@ -282,7 +283,12 @@ pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app
   `BW_SESSION` set, it uses that session. Without, it runs `bw unlock --raw` itself: Touch ID
   through the Bitwarden desktop app when you have turned on biometric unlock for the CLI, else
   your master password at the terminal (even when the values came on stdin). It keeps that
-  session in memory only and runs `bw lock` when done. pooltime never stores a session. Values
+  session in memory only and runs `bw lock` when done, also when adding fails or a Ctrl-C comes
+  meanwhile (that is ignored until the lock). Locking locks your `bw` everywhere: a `BW_SESSION`
+  exported in another shell stops working then, so unlock there again. With no terminal (no
+  `BW_SESSION`, stdin not a terminal and no terminal to ask on, as in a Claude session), `add`
+  stops at once, before asking anything: run it in your own terminal, or set `BW_SESSION` first.
+  pooltime never stores a session. Values
   reach `bw` only on its stdin, never on argv, the environment, a file or a message, and what
   `bw` prints back (the new item) is never shown.
 
@@ -315,8 +321,8 @@ Every Claude session on a machine with the login could otherwise read
 it could read the fleet agent's token in `~/.pooltime/fleet/agent.toml` (or a view's, in
 `view.toml`) and call the fleet server's API with it itself, `/fleet/v1/secrets/login`
 included, without ever naming `~/.pooltime/secrets`. The guard rules tell Claude Code to keep
-sessions away from those files, and to run `pooltime secrets run` only for a deploy you asked
-for. Of pooltime's checks, these are the ones that keep a session out (within their limits,
+sessions away from those files, to run `pooltime secrets run` only for a deploy you asked for,
+and `pooltime secrets add` only for a key you named. Of pooltime's checks, these are the ones that keep a session out (within their limits,
 below): the others (`share`'s question on the terminal, the server answering only machines that
 take the login) slow a session down or narrow what a token gets, but don't stop a session that
 has a token or a terminal. They go into each profile's
@@ -381,6 +387,8 @@ against them:
 - `soft_deny`, too: `pooltime secrets share` from a session at all, even when you ask for it
   (it sends the fleet's login to the fleet server; you run it, at your own terminal), and
   `pooltime secrets setup` (which replaces that login) unless you asked for that exact action.
+- `soft_deny`, too: `pooltime secrets add` (writing keys to your own Bitwarden) unless you asked
+  to add that exact key.
 - `hard_deny`: reading or copying the login or `bw`'s state (`~/.pooltime/secrets`) other than through
   pooltime's own commands (`pooltime secrets run`, `list`, `setup` and `guard`, and `pooltime
   agent doctor`), or pointing `bw` at it (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`).

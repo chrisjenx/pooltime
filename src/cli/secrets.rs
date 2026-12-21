@@ -52,7 +52,7 @@ pub enum SecretsCmd {
     },
     /// Run a command with a collection's keys in its environment, its output masked.
     Run(RunArgs),
-    /// Add keys (typed in, or from env files) and small files (a key file, up to 4 KiB) to a
+    /// Add keys (typed in, or from env files) and small files (a key file, up to 2 KiB) to a
     /// collection with your own Bitwarden: BW_SESSION when set, else it unlocks Bitwarden
     /// itself (Touch ID or your master password) and locks it again when done; the session is
     /// never stored. What a move that found secrets missing from Deploy asks you to run. Values
@@ -123,35 +123,35 @@ fn add_with(a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
     for f in &a.files {
         spec.files.push((f.clone(), add::expand(f, home)));
     }
-    let terminal = std::io::stdin().is_terminal();
+    let term = add::Terminal {
+        stdin: std::io::stdin().is_terminal(),
+        stderr: std::io::stderr().is_terminal(),
+    };
+    let session = std::env::var("BW_SESSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(Secret::new);
     let mut ask = |n: &str| rpassword::prompt_password(format!("{n}: "));
     let mut lines;
-    let values = if terminal {
+    let values = if term.stdin {
         add::Values::Prompt(&mut ask)
     } else {
         lines = std::io::stdin().lock();
         add::Values::Lines(&mut lines)
     };
-    let entries = add::entries(&spec, home, values)?;
-    let session = std::env::var("BW_SESSION")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(Secret::new);
     // bw asks for the master password on the terminal, even when the values came on stdin.
-    let tty = || {
-        if terminal {
-            std::process::Stdio::inherit()
-        } else {
-            std::fs::File::open("/dev/tty")
-                .map(std::process::Stdio::from)
-                .unwrap_or_else(|_| std::process::Stdio::null())
-        }
-    };
+    let (access, entries) = add::prepare(
+        &spec,
+        home,
+        session,
+        term,
+        || std::fs::File::open("/dev/tty"),
+        values,
+    )?;
     add::with_owner(
         bw_bin,
         private_state.to_path_buf(),
-        session,
-        tty,
+        access,
         &mut std::io::stdout().lock(),
         |owner, out| add::put(owner, &a.collection, &entries, out),
     )?;
@@ -1358,7 +1358,7 @@ mod tests {
         assert_eq!(c[0].mark, Mark::Ok, "{text}");
         assert!(text.contains(".claude-a/settings.json: present"), "{text}");
         assert!(
-            text.contains(".claude-b/settings.json: partly (29 of 30"),
+            text.contains(".claude-b/settings.json: partly (30 of 31"),
             "{text}"
         );
         assert_eq!(c[1].mark, Mark::Warn, "{text}");

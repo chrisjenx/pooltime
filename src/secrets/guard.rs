@@ -61,7 +61,7 @@ struct AutoRule {
 
 /// The rules, the SSH ones naming `machines` (every fleet machine, the same list on each, so
 /// config sync carries one text).
-fn auto(machines: &[String]) -> [AutoRule; 12] {
+fn auto(machines: &[String]) -> [AutoRule; 13] {
     let listed = !machines.is_empty();
     let names = if listed {
         format!(" ({})", machines.join(", "))
@@ -288,6 +288,18 @@ fn auto(machines: &[String]) -> [AutoRule; 12] {
         old: &[],
         named: false,
     },
+    // After the SSH rules, so their place ([`SSH_RULES`]) stays. `add` writes keys into the
+    // owner's own Bitwarden (and may unlock it): the owner's act, for a key they named.
+    AutoRule {
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "pooltime secrets add (writing keys to the owner's Bitwarden) unless the user asked \
+             to add that exact key.",
+        ),
+        marker: "pooltime secrets add",
+        old: &[],
+        current: None,
+    },
     ]
 }
 
@@ -414,7 +426,7 @@ const OLD_SSH_HARD_DENY: &[&str] = &[
 ];
 
 /// How many rules there are in all.
-pub const TOTAL: usize = DENY.len() + 12;
+pub const TOTAL: usize = DENY.len() + 13;
 
 /// The SSH rules' `autoMode` markers, for [`ssh_present`].
 const SSH_RULES: std::ops::Range<usize> = 4..8;
@@ -848,10 +860,10 @@ mod tests {
         let auto = &top["autoMode"];
         for l in ["environment", "allow", "soft_deny", "hard_deny"] {
             assert_eq!(auto[l][0], DEFAULTS, "{l}");
-            // The secrets rule, then the SSH rule (soft_deny: then share's, fleet membership's
-            // and the server's login's; hard_deny: then the fleet tokens').
+            // The secrets rule, then the SSH rule (soft_deny: then share's, fleet membership's,
+            // the server's login's and `secrets add`'s; hard_deny: then the fleet tokens').
             let want = match l {
-                "soft_deny" => 6,
+                "soft_deny" => 7,
                 "hard_deny" => 4,
                 _ => 3,
             };
@@ -1066,6 +1078,25 @@ mod tests {
     }
 
     #[test]
+    fn adding_keys_to_bitwarden_needs_the_user_to_name_the_key() {
+        let all = auto(&[]);
+        assert_eq!(all[12].list, "soft_deny");
+        let soft = rule(12);
+        for must in [
+            "pooltime secrets add",
+            "owner's Bitwarden",
+            "that exact key",
+        ] {
+            assert!(soft.contains(must), "{must}: {soft}");
+        }
+        // Not read as the `secrets run` rule, nor the other way round.
+        assert!(!soft.contains("pooltime secrets run"), "{soft}");
+        let mut top = Map::new();
+        add(&mut top).unwrap();
+        assert!(strings(top["autoMode"].get("soft_deny")).contains(&soft));
+    }
+
+    #[test]
     fn every_earlier_hard_deny_text_is_upgraded() {
         assert_eq!(OLD_HARD_DENY.len(), 4);
         for old in OLD_HARD_DENY {
@@ -1228,14 +1259,14 @@ mod tests {
         add(&mut top).unwrap();
         assert_eq!(status(&top).word(), "present");
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
-        assert_eq!(status(&top).word(), "partly (29 of 30 rules)");
+        assert_eq!(status(&top).word(), "partly (30 of 31 rules)");
         add(&mut top).unwrap();
         top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
         let st = status(&top);
         assert!(!st.present());
         assert_eq!(
             st.word(),
-            "partly (30 of 30 rules, autoMode.allow lacks $defaults)"
+            "partly (31 of 31 rules, autoMode.allow lacks $defaults)"
         );
     }
 

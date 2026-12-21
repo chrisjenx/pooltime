@@ -128,6 +128,8 @@ pub struct OwnerBw {
     pub session: Secret,
     /// pooltime's private `bw` state folder: never pointed at.
     pub private_state: PathBuf,
+    /// The session is the owner's `BW_SESSION`, not one `add` unlocked itself.
+    pub given: bool,
 }
 
 /// The owner's `bw` with its own data folder (never pooltime's private one) and no `BW_*` from
@@ -151,13 +153,68 @@ fn owner_cmd(bw: &Path, private_state: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
+/// What `add` says when it would have to unlock Bitwarden with nobody at a terminal (a Claude
+/// session, a script): it never starts `bw unlock` (a Touch ID prompt, a wait) then.
+pub const NO_TERMINAL: &str = "pooltime secrets add unlocks your Bitwarden only at a terminal, \
+     and there is none here: run this in your own terminal, or set BW_SESSION first";
+
+/// How `add` gets at the owner's Bitwarden.
+pub enum Access {
+    /// The owner's `BW_SESSION`: used as it is, never locked.
+    Session(Secret),
+    /// `bw unlock` here, with the master password asked on this input; locked when done.
+    Unlock(Stdio),
+}
+
+/// Whether stdin and stderr are terminals.
+#[derive(Clone, Copy, Debug)]
+pub struct Terminal {
+    pub stdin: bool,
+    pub stderr: bool,
+}
+
+/// [`Access::Session`] with `session`; else [`Access::Unlock`] when someone is at a terminal:
+/// stdin is one, or (values piped in) stderr is one and `open_tty` opens it. Otherwise
+/// [`NO_TERMINAL`].
+pub fn access(
+    session: Option<Secret>,
+    term: Terminal,
+    open_tty: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> Result<Access> {
+    if let Some(s) = session {
+        return Ok(Access::Session(s));
+    }
+    if term.stdin {
+        return Ok(Access::Unlock(Stdio::inherit()));
+    }
+    if term.stderr {
+        if let Ok(tty) = open_tty() {
+            return Ok(Access::Unlock(Stdio::from(tty)));
+        }
+    }
+    bail!(NO_TERMINAL)
+}
+
+/// How to get at Bitwarden ([`access`], checked first, so nothing is asked when it can't be
+/// had), then every value ([`entries`]).
+pub fn prepare(
+    spec: &Spec,
+    home: &Path,
+    session: Option<Secret>,
+    term: Terminal,
+    open_tty: impl FnOnce() -> std::io::Result<std::fs::File>,
+    values: Values,
+) -> Result<(Access, Vec<Entry>)> {
+    let access = access(session, term, open_tty)?;
+    Ok((access, entries(spec, home, values)?))
+}
+
 /// `bw unlock --raw` on the owner's own `bw`: Touch ID through the desktop app, or the master
 /// password asked on `tty` (bw asks on stderr, which is the terminal's). The session key it
 /// prints is kept in memory only.
 pub fn unlock(bw: &Path, private_state: &Path, tty: Stdio) -> Result<Secret> {
-    const FAILED: &str = "bw unlock failed (bw says why above): log in with bw login if you \
-         never have, or unlock it yourself (export BW_SESSION=\"$(bw unlock --raw)\") and run \
-         this again";
+    const HOW: &str = "log in with bw login if you never have, or unlock it yourself (export \
+         BW_SESSION=\"$(bw unlock --raw)\") and run this again";
     let mut cmd = owner_cmd(bw, private_state)?;
     cmd.args(["unlock", "--raw"])
         .stdin(tty)
@@ -185,43 +242,94 @@ pub fn unlock(bw: &Path, private_state: &Path, tty: Stdio) -> Result<Secret> {
             "bw unlock did not finish within {}s",
             UNLOCK_TIMEOUT.as_secs()
         ),
-        Some(s) if !s.success() => bail!(FAILED),
+        Some(s) if !s.success() => bail!("bw unlock failed (bw says why above): {HOW}"),
         Some(_) => {}
     }
     let k = key.expose();
     if k.is_empty() || k.chars().any(char::is_whitespace) {
-        bail!("bw unlock printed no session key: {FAILED}");
+        bail!("bw unlock ended without giving pooltime a session to use: {HOW}");
     }
     Ok(key)
 }
 
-/// Runs `f` with the owner's `bw`: with `session` (the owner's `BW_SESSION`) when given, else
-/// unlocked here by [`unlock`] (asking on `tty()`) and locked again afterwards, whether `f`
-/// worked or not.
+/// `SIGINT` ignored (here and in the `bw` steps started meanwhile), the previous action
+/// restored on drop: a Ctrl-C can't stop `add` between unlocking and locking again. Holds
+/// `run`'s lock on the process-wide signal actions meanwhile.
+struct NoInterrupt {
+    old: Option<libc::sigaction>,
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+impl NoInterrupt {
+    fn install() -> NoInterrupt {
+        let held = super::run::RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: SIG_IGN runs no code; `old` receives the previous action, restored on drop.
+        let old = unsafe {
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = libc::SIG_IGN;
+            libc::sigemptyset(&mut new.sa_mask);
+            let mut old: libc::sigaction = std::mem::zeroed();
+            (libc::sigaction(libc::SIGINT, &new, &mut old) == 0).then_some(old)
+        };
+        NoInterrupt { old, _held: held }
+    }
+}
+
+impl Drop for NoInterrupt {
+    fn drop(&mut self) {
+        if let Some(old) = self.old.take() {
+            // SAFETY: restores the action `install` replaced.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// Runs `bw lock` on drop unless taken first: the vault `add` unlocked is locked again even
+/// when it panics.
+struct LockOnDrop<'a>(Option<&'a OwnerBw>);
+
+impl Drop for LockOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(o) = self.0.take() {
+            let _ = o.step(&["lock"], None, &[]);
+        }
+    }
+}
+
+/// Runs `f` with the owner's `bw`: with the owner's session as it is, or unlocked here by
+/// [`unlock`] and locked again afterwards, whether `f` worked, failed or panicked (a Ctrl-C
+/// meanwhile is ignored).
 pub fn with_owner<T>(
     bw: PathBuf,
     private_state: PathBuf,
-    session: Option<Secret>,
-    tty: impl FnOnce() -> Stdio,
+    access: Access,
     out: &mut dyn Write,
     f: impl FnOnce(&OwnerBw, &mut dyn Write) -> Result<T>,
 ) -> Result<T> {
-    let unlocked = session.is_none();
-    let session = match session {
-        Some(s) => s,
-        None => unlock(&bw, &private_state, tty())?,
+    let (session, given) = match access {
+        Access::Session(s) => (s, true),
+        Access::Unlock(tty) => (unlock(&bw, &private_state, tty)?, false),
     };
     let owner = OwnerBw {
         bw,
         session,
         private_state,
+        given,
     };
+    // Declared first, so dropped last: SIGINT stays ignored until the lock is done.
+    let _quiet = (!given).then(NoInterrupt::install);
+    let mut lock = LockOnDrop((!given).then_some(&owner));
     let r = f(&owner, out);
-    if unlocked {
-        match owner.step(&["lock"], None, &[]) {
-            Ok(_) => writeln!(out, "locked your Bitwarden again")?,
-            Err(e) => writeln!(out, "{e:#}; run bw lock yourself")?,
-        }
+    if let Some(o) = lock.0.take() {
+        // What is said here never hides `r`.
+        let _ = match o.step(&["lock"], None, &[]) {
+            Ok(_) => writeln!(out, "locked your Bitwarden again"),
+            Err(e) => writeln!(out, "{e:#}; run bw lock yourself"),
+        };
     }
     r
 }
@@ -308,7 +416,13 @@ impl OwnerBw {
             bail!("bw {step} failed");
         }
         if line.to_ascii_lowercase().contains("locked") {
-            bail!("bw {step} failed ({line}): {UNLOCK_FIRST}");
+            if self.given {
+                bail!("bw {step} failed ({line}): {UNLOCK_FIRST}");
+            }
+            bail!(
+                "bw {step} failed ({line}): your Bitwarden locked again while adding; run this \
+                 again"
+            );
         }
         bail!("bw {step} failed ({line})")
     }
@@ -568,7 +682,17 @@ pub fn put(
                 Some(encoded.as_bytes()),
                 &[e.value.expose(), &encoded],
             )
-            .with_context(|| format!("adding {}", e.shown))?;
+            .with_context(|| {
+                if added == 0 {
+                    format!("adding {} (nothing was added)", e.shown)
+                } else {
+                    format!(
+                        "adding {} (the keys listed above as added are in {collection} now; run \
+                         this again to add the rest, and those are left as they are)",
+                        e.shown
+                    )
+                }
+            })?;
         writeln!(out, "added {} to {collection}", e.shown)?;
         added += 1;
     }
@@ -596,8 +720,8 @@ d="$(dirname "$0")"
 case "$1 $2" in
   "sync "*) echo "Syncing complete." ;;
   "list collections") cat "$d/collections.json" ;;
-  "list items") cat "$d/items.json" ;;
-  "create item") n=$(ls "$d" | grep -c '^created'); cat > "$d/created-$n"; echo '{"id":"new"}' ;;
+  "list items") if [ -e "$d/locked" ]; then echo "Vault is locked." >&2; exit 1; fi; cat "$d/items.json" ;;
+  "create item") n=$(ls "$d" | grep -c '^created'); if [ -e "$d/create-fails-at-$n" ]; then cat > /dev/null; echo "Something went wrong." >&2; exit 1; fi; cat > "$d/created-$n"; echo '{"id":"new"}' ;;
   "unlock --raw") if [ -e "$d/unlock-fails" ]; then echo "Invalid master password." >&2; exit 1; fi; printf 'UNLOCKED-SESSION-FAKE' ;;
   "lock "*) echo "Your vault is locked." ;;
   *) echo "unknown" >&2; exit 2 ;;
@@ -623,6 +747,7 @@ esac
             bw,
             session: Secret::new("OWNER-SESSION-FAKE"),
             private_state: t.path().join("private"),
+            given: true,
         };
         (t, owner)
     }
@@ -926,11 +1051,14 @@ esac
         let mut ask = |_: &str| Ok("VALUE-FAKE".to_owned());
         let e = entries(&typed(&["NEW_KEY"]), t.path(), Values::Prompt(&mut ask)).unwrap();
         let mut out = Vec::new();
+        let access = match session {
+            Some(s) => Access::Session(s),
+            None => Access::Unlock(Stdio::null()),
+        };
         let r = with_owner(
             owner.bw.clone(),
             owner.private_state.clone(),
-            session,
-            Stdio::null,
+            access,
             &mut out,
             |o, out| {
                 put(o, "Deploy", &e, out)?;
@@ -1004,5 +1132,212 @@ esac
         let err = r.unwrap_err().to_string();
         assert!(err.starts_with("bw unlock failed"), "{err}");
         assert_eq!(log, "argv: unlock --raw | session=\n");
+    }
+
+    fn no_tty() -> std::io::Result<std::fs::File> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    #[test]
+    fn with_no_terminal_it_refuses_at_once_without_asking() {
+        let (t, _) = stub();
+        let none = Terminal {
+            stdin: false,
+            stderr: false,
+        };
+        let mut ask = |_: &str| -> std::io::Result<String> { panic!("asked for a value") };
+        for (term, tty_opens) in [
+            (none, true),
+            (
+                Terminal {
+                    stdin: false,
+                    stderr: true,
+                },
+                false,
+            ),
+        ] {
+            let open = || {
+                if tty_opens {
+                    std::fs::File::open("/dev/null")
+                } else {
+                    no_tty()
+                }
+            };
+            let err = prepare(
+                &typed(&["A"]),
+                t.path(),
+                None,
+                term,
+                open,
+                Values::Prompt(&mut ask),
+            )
+            .err()
+            .expect("refused");
+            assert_eq!(err.to_string(), NO_TERMINAL);
+            assert!(NO_TERMINAL.contains("in your own terminal"));
+            assert!(NO_TERMINAL.contains("set BW_SESSION first"));
+        }
+        assert!(!t.path().join("log").exists(), "bw never ran");
+        // A BW_SESSION needs no terminal.
+        let mut lines = std::io::Cursor::new(b"VALUE-FAKE\n".to_vec());
+        let (a, e) = prepare(
+            &typed(&["A"]),
+            t.path(),
+            Some(Secret::new("OWNER-SESSION-FAKE")),
+            none,
+            || panic!("opened the terminal"),
+            Values::Lines(&mut lines),
+        )
+        .unwrap();
+        assert!(matches!(a, Access::Session(_)));
+        assert_eq!(e.len(), 1);
+        // At a terminal, or with values piped in and the terminal there, it unlocks.
+        let at = |stdin, stderr| Terminal { stdin, stderr };
+        assert!(matches!(
+            access(None, at(true, false), || panic!("stdin is the terminal")),
+            Ok(Access::Unlock(_))
+        ));
+        assert!(matches!(
+            access(None, at(false, true), || std::fs::File::open("/dev/null")),
+            Ok(Access::Unlock(_))
+        ));
+    }
+
+    #[test]
+    fn it_locks_again_after_a_panic_and_ignores_ctrl_c_meanwhile() {
+        let (t, owner) = stub();
+        let sigint = || {
+            // SAFETY: reads the current action only.
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGINT, std::ptr::null(), &mut cur);
+                cur.sa_sigaction
+            }
+        };
+        let before = sigint();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_owner(
+                owner.bw.clone(),
+                owner.private_state.clone(),
+                Access::Unlock(Stdio::null()),
+                &mut Vec::new(),
+                |_, _| -> Result<()> {
+                    assert_eq!(sigint(), libc::SIG_IGN, "Ctrl-C ignored after the unlock");
+                    panic!("a bug while adding")
+                },
+            )
+        }));
+        assert!(r.is_err());
+        let log = std::fs::read_to_string(t.path().join("log")).unwrap();
+        assert!(
+            log.ends_with("argv: lock | session=UNLOCKED-SESSION-FAKE\n"),
+            "{log}"
+        );
+        // Restored afterwards (under run's lock, so no other test is changing it meanwhile).
+        let _held = super::super::run::RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sigint(), before);
+    }
+
+    /// A writer that always fails.
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_locked_line_never_hides_the_result() {
+        let (t, owner) = stub();
+        let r = with_owner(
+            owner.bw.clone(),
+            owner.private_state.clone(),
+            Access::Unlock(Stdio::null()),
+            &mut Broken,
+            |_, _| Ok(7),
+        );
+        assert_eq!(r.unwrap(), 7);
+        let r = with_owner(
+            owner.bw.clone(),
+            owner.private_state.clone(),
+            Access::Unlock(Stdio::null()),
+            &mut Broken,
+            |_, _| -> Result<()> { bail!("the real failure") },
+        );
+        assert_eq!(r.unwrap_err().to_string(), "the real failure");
+        let log = std::fs::read_to_string(t.path().join("log")).unwrap();
+        assert_eq!(log.matches("argv: lock").count(), 2, "{log}");
+    }
+
+    #[test]
+    fn a_create_that_fails_partway_says_what_is_in_and_to_run_again() {
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("create-fails-at-1"), "").unwrap();
+        let mut lines = std::io::Cursor::new(b"VALUE-A-FAKE\nVALUE-B-FAKE\n".to_vec());
+        let mut out = Vec::new();
+        let err = add(
+            &owner,
+            &typed(&["A_TOKEN", "B_TOKEN"]),
+            t.path(),
+            Values::Lines(&mut lines),
+            &mut out,
+        )
+        .unwrap_err();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("added A_TOKEN to Deploy"), "{out}");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with(
+                "adding B_TOKEN (the keys listed above as added are in Deploy now; run this \
+                 again to add the rest"
+            ),
+            "{msg}"
+        );
+        assert!(!msg.contains("VALUE-"), "{msg}");
+        // Failing at the first one: nothing was added.
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("create-fails-at-0"), "").unwrap();
+        let mut lines = std::io::Cursor::new(b"VALUE-A-FAKE\n".to_vec());
+        let err = add(
+            &owner,
+            &typed(&["A_TOKEN"]),
+            t.path(),
+            Values::Lines(&mut lines),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("adding A_TOKEN (nothing was added)"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_locked_vault_says_unset_bw_session_only_for_a_given_session() {
+        let (t, mut owner) = stub();
+        std::fs::write(t.path().join("locked"), "").unwrap();
+        let mut ask = |_: &str| Ok("VALUE-FAKE".to_owned());
+        let e = entries(&typed(&["A"]), t.path(), Values::Prompt(&mut ask)).unwrap();
+        let err = format!(
+            "{:#}",
+            put(&owner, "Deploy", &e, &mut Vec::new()).unwrap_err()
+        );
+        assert!(err.ends_with(UNLOCK_FIRST), "{err}");
+        owner.given = false;
+        let err = format!(
+            "{:#}",
+            put(&owner, "Deploy", &e, &mut Vec::new()).unwrap_err()
+        );
+        assert!(!err.contains("BW_SESSION"), "{err}");
+        assert!(
+            err.contains("locked again while adding; run this again"),
+            "{err}"
+        );
     }
 }
