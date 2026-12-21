@@ -161,6 +161,22 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   squash-merged PR title becomes the changelog line, see Releasing), one commit per change; never
   commit tokens, credentials or real account emails (the leak check above enforces this).
 
+## What sessions are told (keep it current)
+
+pooltime puts text into every Claude Code session it serves. When a change alters what sessions
+can do or should do, update the text that describes it in the same PR, and keep each piece short:
+it is read by every session, in every project.
+
+| Text | Where | Notes |
+|---|---|---|
+| Fleet rule (`rules/pooltime-fleet.md`) | `FLEET_RULE_TEXT`, `src/fleet/agent/share.rs` | add the old text's sha256 to `FLEET_RULE_PAST` whenever it changes, or installed copies stop updating |
+| Paths rule (`rules/portable-paths.md`) | `PATHS_RULE_TEXT`, same file | written once; never updated |
+| Auto mode guard rules | `auto()`, `src/secrets/guard.rs` | put the old text in the rule's `old` list (or a v1 template for the SSH environment rule) so it is replaced in place |
+| Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` | |
+| Pool MCP instructions | `src/mcp/mod.rs` | |
+| Plugin skills (`/pooltime:*`) | `plugins/pooltime/skills/` | `audit` checks projects against the fleet rule: keep its checks in step |
+| Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) | |
+
 ## Releasing
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please)

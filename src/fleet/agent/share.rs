@@ -60,9 +60,13 @@ login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh
 
 **Sessions.** `fleet_start` starts a session on another machine; `fleet_move` (or `/pooltime:move`)
 moves this one with its conversation, uncommitted work and schedules; `fleet_stop` and
-`fleet_remove` end the sessions you started once their work is done. To ask another session for
-something or hand it work, on any machine, `SendMessage` it by the name `ListAgents` prints; it
-can answer the same way.
+`fleet_remove` end sessions. To ask another session for something or hand it work, on any
+machine, `SendMessage` it by the name `ListAgents` prints; it can answer the same way.
+
+**Clean up after yourself.** When a piece of work is done or merged, first keep what should last
+(above), then remove what you made: your worktrees and branches, build output, scratch files,
+background processes, emulators and dev servers, and the sessions you started (`fleet_remove`).
+pooltime's own cleanup is only a backstop: you know what was worth keeping, it doesn't.
 
 **Run headless where nobody watches.** On a machine the user isn't at (a `remote` one in
 `fleet_machines`), start emulators, simulators and browsers without a window
