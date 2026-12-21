@@ -107,6 +107,11 @@ pub struct Extra {
     /// manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Sent>,
+    /// The whole work tree goes ([`crate::fleet::proto::capability::MOVE_TREE`]): its
+    /// git-ignored files are in the `ignored/` part, and the target checks them by the sizes
+    /// this declares ([`super::tree`]). Only for a target that takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<super::tree::Tree>,
 }
 
 /// What a source copied into the target's inbox with rsync, checked there before it is used.
@@ -248,7 +253,16 @@ pub fn write(
     conv: &[(PathBuf, PathBuf)],
     out: &Path,
 ) -> Result<u64> {
-    write_capped(manifest, bundle, top, conv, &[], out, PACK_MAX)
+    write_capped(
+        manifest,
+        bundle,
+        top,
+        &manifest.ignored,
+        conv,
+        &[],
+        out,
+        PACK_MAX,
+    )
 }
 
 /// [`write`] with the session's dependencies' files `deps` too (where they are, their name in
@@ -261,13 +275,47 @@ pub fn write_with(
     deps: &[(PathBuf, PathBuf)],
     out: &Path,
 ) -> Result<u64> {
-    write_capped(manifest, bundle, top, conv, deps, out, PACK_MAX)
+    write_capped(
+        manifest,
+        bundle,
+        top,
+        &manifest.ignored,
+        conv,
+        deps,
+        out,
+        PACK_MAX,
+    )
 }
 
+/// [`write_with`], the checkout's files `files` (relative to `top`) in its `ignored/` part
+/// instead of the manifest's ignored files (the whole work tree: [`super::tree`]).
+pub fn write_files(
+    manifest: &Manifest,
+    bundle: Option<&Path>,
+    top: &Path,
+    files: &[PathBuf],
+    conv: &[(PathBuf, PathBuf)],
+    deps: &[(PathBuf, PathBuf)],
+    out: &Path,
+) -> Result<u64> {
+    write_capped(
+        manifest,
+        bundle,
+        Some(top),
+        files,
+        conv,
+        deps,
+        out,
+        PACK_MAX,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_capped(
     manifest: &Manifest,
     bundle: Option<&Path>,
     top: Option<&Path>,
+    files: &[PathBuf],
     conv: &[(PathBuf, PathBuf)],
     deps: &[(PathBuf, PathBuf)],
     out: &Path,
@@ -299,9 +347,9 @@ fn write_capped(
                 .context("the code bundle is missing")?;
             *parts.entry("code bundle").or_default() += n;
         }
-        if !manifest.ignored.is_empty() {
+        if !files.is_empty() {
             let top = top.context("ignored files without a checkout")?;
-            for rel in &manifest.ignored {
+            for rel in files {
                 if !clean_rel(rel) {
                     bail!("an ignored file's path is not inside the checkout");
                 }
@@ -505,12 +553,19 @@ fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
             m.version
         );
     }
-    if !m
-        .ignored
+    let tree_files = m.extra.tree.iter().flat_map(|t| {
+        t.files
+            .iter()
+            .map(|f| &f.path)
+            .chain(t.env_files.iter().map(|e| &e.path))
+    });
+    let checkout: Vec<&PathBuf> = m.ignored.iter().chain(tree_files).collect();
+    if !checkout
         .iter()
+        .copied()
         .chain(&m.conversation)
         .all(|p| clean_rel(p))
-        || m.ignored.iter().any(|p| has_git_dir(p))
+        || checkout.iter().any(|p| has_git_dir(p))
     {
         bail!("the pack's manifest names a path outside the pack");
     }
@@ -844,9 +899,18 @@ mod tests {
         let mut m = manifest();
         m.ignored = vec!["data.bin".into()];
         let out = tmp.path().join("p.tar.zst");
-        let err = write_capped(&m, Some(&bundle), Some(&top), &conv, &[], &out, 400_000)
-            .unwrap_err()
-            .to_string();
+        let err = write_capped(
+            &m,
+            Some(&bundle),
+            Some(&top),
+            &m.ignored,
+            &conv,
+            &[],
+            &out,
+            400_000,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("over the"), "{err}");
         let at = |s: &str| err.find(s).unwrap_or_else(|| panic!("{s} in {err}"));
         assert!(at("ignored files") < at("code bundle"));
@@ -854,6 +918,16 @@ mod tests {
         assert!(!err.contains("transcript"), "only three: {err}");
         assert!(!err.contains("data.bin"), "no file names: {err}");
         assert!(!out.exists(), "an over-cap pack is deleted");
-        assert!(write_capped(&m, Some(&bundle), Some(&top), &conv, &[], &out, 1 << 30).is_ok());
+        assert!(write_capped(
+            &m,
+            Some(&bundle),
+            Some(&top),
+            &m.ignored,
+            &conv,
+            &[],
+            &out,
+            1 << 30
+        )
+        .is_ok());
     }
 }

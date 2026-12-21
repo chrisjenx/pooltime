@@ -195,6 +195,7 @@ async fn move_returns_202_with_id() {
             force: false,
             deps: false,
             rsync: false,
+            tree: false,
         }]
     );
     let (code, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
@@ -249,6 +250,7 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
             force: false,
             deps: true,
             rsync: false,
+            tree: false,
         }]
     );
     // No `to` at all works the same.
@@ -310,6 +312,29 @@ async fn files_go_with_rsync_only_when_both_ends_can_and_the_target_takes_shells
     f.report(&mini, &old).await;
     let start = start_of(&f, &laptop, &view).await;
     assert!(serde_json::to_value(&start).unwrap().get("rsync").is_none());
+}
+
+#[tokio::test]
+async fn the_whole_tree_goes_only_when_both_ends_can() {
+    let tree_mover = |name: &str| {
+        let mut r = rsync_mover(name, &[]);
+        r.capabilities.push("move_tree".into());
+        r
+    };
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &tree_mover("laptop")).await;
+    f.report(&mini, &tree_mover("mini-1")).await;
+    let FleetCommand::MoveStart { tree, .. } = start_of(&f, &laptop, &view).await else {
+        panic!("not a start");
+    };
+    assert!(tree);
+
+    // An older target: today's path, and the field is left out for older agents.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &tree_mover("laptop")).await;
+    f.report(&mini, &rsync_mover("mini-1", &[])).await;
+    let start = start_of(&f, &laptop, &view).await;
+    assert!(serde_json::to_value(&start).unwrap().get("tree").is_none());
 }
 
 #[tokio::test]

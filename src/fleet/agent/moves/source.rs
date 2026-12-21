@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use super::record::{HeldCron, Snapshot};
 use super::{
-    conversation, crons, deps, git, home, ignored, pack, ship, stale, transfer, AgentMove, MoveCtx,
-    MoveProfile,
+    conversation, crons, deps, git, home, ignored, pack, ship, stale, transfer, tree, AgentMove,
+    MoveCtx, MoveProfile,
 };
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
@@ -30,12 +30,45 @@ use crate::fleet::proto::{
     ActivityKind, MoveSide, MoveStep, SessionInfo, SessionState, SessionStatus,
 };
 
+/// The wind-down message, with `$clean` (a sentence and a space, or nothing) before the
+/// handover is asked for.
+macro_rules! wind_down {
+    ($clean:literal) => {
+        concat!(
+            "This session is about to move to another machine. Finish or stop the current \
+             step. Stop the background shells, dev servers and subagents you started. Leave your \
+             schedules and loops (CronCreate, /loop) alone: they move with you. ",
+            $clean,
+            "Then reply with a short handover: what was running, and what you need to start \
+             again on the new machine to carry on (for example 'watch CI run 123 for PR 45', \
+             'dev server on :3000')."
+        )
+    };
+}
+
 /// What the session is told before it moves (the spec's wording).
-pub const WIND_DOWN: &str = "This session is about to move to another machine. Finish or stop \
-the current step. Stop the background shells, dev servers and subagents you started. Leave your \
-schedules and loops (CronCreate, /loop) alone: they move with you. Then reply with a short \
-handover: what was running, and what you need to start again on the new machine to carry on \
-(for example 'watch CI run 123 for PR 45', 'dev server on :3000').";
+pub const WIND_DOWN: &str = wind_down!("");
+
+/// [`WIND_DOWN`] when the whole work tree moves ([`super::tree`]): the session is asked first to
+/// clean its build output with the project's own tool, so less has to move.
+pub const WIND_DOWN_TREE: &str = wind_down!(
+    "Your whole work tree moves with you, so first, if it is quick and safe, clean this \
+     project's build output with its own build tool's clean command, such as `cargo clean`, \
+     `./gradlew clean` or `swift package clean`. Before you run any other clean script (an \
+     npm script, a make target), read what it does, and run it only if it removes build output \
+     and nothing else. Never run `git clean -x`, and never delete `.env` files, notes, local \
+     settings or untracked project files. If the clean would take more than about 2 minutes \
+     or needs downloads, or you are not sure what is safe to remove, skip the cleaning. "
+);
+
+/// The wind-down message for a move of the whole work tree (`tree`) or not.
+pub fn wind_down_text(tree: bool) -> &'static str {
+    if tree {
+        WIND_DOWN_TREE
+    } else {
+        WIND_DOWN
+    }
+}
 
 /// How the wind-down message starts: its user row in the transcript is found by it.
 const WIND_DOWN_START: &str = "This session is about to move to another machine.";
@@ -75,6 +108,8 @@ pub struct StartCmd {
     pub deps: bool,
     /// Copy the files with rsync over fleet SSH ([`super::ship`]), the pack the fallback.
     pub rsync: bool,
+    /// Move the whole work tree ([`super::tree`]) and ask the session to clean first.
+    pub tree: bool,
 }
 
 /// The source's steps up to the upload.
@@ -114,6 +149,7 @@ pub fn start(ctx: &Arc<MoveCtx>, profile: &str, cmd: StartCmd) -> Result<()> {
             rec.force = cmd.force;
             rec.carry_deps = cmd.deps;
             rec.rsync = cmd.rsync;
+            rec.tree = cmd.tree;
             ctx.save(&mut rec)?;
             carry_on(ctx, &cmd.move_id)
         }
@@ -170,6 +206,22 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 // move fails the move with the session untouched (packing checks again).
                 let c = cwd.clone();
                 let top = tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
+                if rec.tree && rec.step == MoveStep::Requested {
+                    // The whole tree can't go with another checkout inside it, nor with env
+                    // keys Deploy can't give back as they are here.
+                    let (t, read) = (top.clone(), ctx.deploy.clone());
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        let g = tree::gather(&t)?;
+                        if let Some(why) = g.refusal() {
+                            bail!("{why}");
+                        }
+                        if let Some(why) = tree::deploy_refusal(&t, &g.env_files, &|| read()) {
+                            bail!("{why}");
+                        }
+                        Ok(())
+                    })
+                    .await??;
+                }
                 if rec.carry_deps && rec.step == MoveStep::Requested {
                     // Before the session is told: the home folders that would make the pack
                     // too big for the server are left out (the biggest first), and the env
@@ -281,6 +333,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 rec.rsync_done = false;
                 let (cfg, r, home) = (prof.dir.clone(), rec.clone(), ctx.home.clone());
                 let profiles = ctx.profile_dirs();
+                let deploy = Some(ctx.deploy.clone());
                 let (machine, out, bundle, carried) = (
                     ctx.machine.clone(),
                     ctx.file(&rec.id, "pack"),
@@ -293,6 +346,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     let places = PackPlaces {
                         cfg: &cfg,
                         home: &home,
+                        deploy,
                         profiles: &profiles,
                     };
                     make_pack(
@@ -560,7 +614,7 @@ async fn wind_down(
         rec.wind_down_mark = mark;
         ctx.save(rec)?;
         prof.cli
-            .reply_session(sid, WIND_DOWN)
+            .reply_session(sid, wind_down_text(rec.tree))
             .await
             .context("telling the session to wind down")?;
     }
@@ -824,6 +878,13 @@ const LEFT: &str = "left";
 struct Carried {
     at: Option<SystemTime>,
     files: Vec<PathBuf>,
+    /// A whole-tree move ([`tree`]): every file or folder kept here when it cleans up (what was
+    /// left, not build output), instead of looking through the ignored files again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep: Option<Vec<PathBuf>>,
+    /// A whole-tree move: the untracked files left out of the WIP commit (secrets).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsent: Vec<PathBuf>,
 }
 
 /// The owner's warning about other local branches with unpushed commits, which stay here.
@@ -985,6 +1046,8 @@ fn deploy_differs(
 struct PackPlaces<'a> {
     cfg: &'a Path,
     home: &'a Path,
+    /// Bitwarden's Deploy collection here: a whole-tree move's env keys are checked against it.
+    deploy: Option<super::DeployRead>,
     /// The profile folders here (never carried as home folders).
     profiles: &'a [PathBuf],
 }
@@ -1011,7 +1074,30 @@ fn make_pack(
         .clone()
         .context("the session's folder is not known")?;
     let top = checkout_refusal(&cwd)?;
-    let code = git::capture(&top, &cwd, &rec.id, sid)?;
+    // The whole work tree ([`tree`]): gathered first, its untracked secrets left out of the WIP
+    // commit.
+    let gathered = match rec.tree {
+        true => {
+            let g = tree::gather(&top)?;
+            if let Some(why) = g.refusal() {
+                bail!("{why}");
+            }
+            let read = places
+                .deploy
+                .clone()
+                .context("Bitwarden's Deploy collection can't be read here")?;
+            if let Some(why) = tree::deploy_refusal(&top, &g.env_files, &|| read()) {
+                bail!("{why}");
+            }
+            Some(g)
+        }
+        false => None,
+    };
+    let unsent = gathered
+        .as_ref()
+        .map(|g| g.unsent.clone())
+        .unwrap_or_default();
+    let code = git::capture_leaving(&top, &cwd, &rec.id, sid, &unsent)?;
     let transcript =
         conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
     let canon_top = top.canonicalize().unwrap_or_else(|_| top.clone());
@@ -1022,15 +1108,34 @@ fn make_pack(
         written.dedup();
     }
     let picked_at = SystemTime::now();
-    let limits = if farm.is_some() {
-        ignored::Limits::RSYNC
-    } else {
-        ignored::Limits::PACK
+    // The whole work tree's git-ignored files ([`tree`]), else the ignored files the selector
+    // picks.
+    let (sel, whole, keep) = match gathered {
+        Some(g) => {
+            let sel = ignored::Selection {
+                files: g.files.iter().map(|f| f.path.clone()).collect(),
+                skipped: g.left.clone(),
+            };
+            let whole = tree::Tree {
+                files: g.files,
+                env_files: g.env_files,
+            };
+            (sel, Some(whole), Some(g.keep))
+        }
+        None => {
+            let limits = if farm.is_some() {
+                ignored::Limits::RSYNC
+            } else {
+                ignored::Limits::PACK
+            };
+            (ignored::select_with(&top, &written, limits), None, None)
+        }
     };
-    let sel = ignored::select_with(&top, &written, limits);
     let list = Carried {
         at: Some(picked_at),
         files: sel.files.clone(),
+        keep,
+        unsent,
     };
     crate::fsutil::atomic_write(carried, &serde_json::to_vec(&list)?, 0o600)
         .context("keeping the list of carried files")?;
@@ -1141,7 +1246,13 @@ fn make_pack(
         from_machine: machine.to_owned(),
         old_cwd: cwd.clone(),
         code: Some(code.clone()),
-        ignored: sel.files.clone(),
+        // The whole work tree's files are listed in `extra.tree` (only a target that takes it
+        // gets one).
+        ignored: if whole.is_some() {
+            Vec::new()
+        } else {
+            sel.files.clone()
+        },
         skipped: sel.skipped.clone(),
         conversation: conv.iter().map(|(_, n)| n.clone()).collect(),
         durable_crons: durable.iter().map(|(_, t)| t.clone()).collect(),
@@ -1162,6 +1273,7 @@ fn make_pack(
             order,
             deps: found.as_ref().map(|f| f.deps.clone()),
             sent: None,
+            tree: whole,
         },
     };
     if let Some(farm) = farm {
@@ -1193,7 +1305,15 @@ fn make_pack(
     // Over the server's limit with home folders in it: the biggest goes, and it is made again.
     let written = loop {
         let entries = found.as_ref().map(|f| f.entries.as_slice()).unwrap_or(&[]);
-        let w = pack::write_with(&manifest, Some(bundle), Some(&top), &conv, entries, out);
+        let w = pack::write_files(
+            &manifest,
+            Some(bundle),
+            &top,
+            &sel.files,
+            &conv,
+            entries,
+            out,
+        );
         let over = matches!(&w, Err(e) if e.downcast_ref::<pack::OverCap>().is_some());
         match found.as_mut() {
             Some(f) if over => {
@@ -1346,15 +1466,22 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
     }
 }
 
-/// What a session told to wind down is told when its move is called off.
-fn called_off_text(to: &str, reason: &str, machine: &str) -> String {
+/// What a session told to wind down is told when its move is called off; `cleaned`: it was
+/// asked to clean its build output first ([`WIND_DOWN_TREE`]), which no abort can undo.
+fn called_off_text(to: &str, reason: &str, machine: &str, cleaned: bool) -> String {
     let mut reason: String = reason.trim().chars().take(REASON_MAX).collect();
     if reason.chars().count() == REASON_MAX {
         reason.push('…');
     }
+    let rebuild = if cleaned {
+        " You were asked to clean your build output before the move, so it may be gone: \
+         rebuild what you need."
+    } else {
+        ""
+    };
     format!(
         "[pooltime] The move to {to} was cancelled ({reason}). You are still on {machine} in \
-         the same folder. Start again what you stopped and carry on."
+         the same folder.{rebuild} Start again what you stopped and carry on."
     )
 }
 
@@ -1365,7 +1492,7 @@ async fn tell_called_off(ctx: &MoveCtx, prof: &MoveProfile, rec: &AgentMove, rea
     if !rec.wind_down_sent {
         return;
     }
-    let text = called_off_text(&rec.peer, reason, &ctx.machine);
+    let text = called_off_text(&rec.peer, reason, &ctx.machine, rec.tree);
     if let Err(e) = prof.cli.reply_session(&rec.session_id, &text).await {
         tracing::warn!(move_id = %rec.id, "telling the session its move was called off: {e:#}");
     }
@@ -1620,8 +1747,16 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     }
     // Looked at before anything here changes it. `None`: the
     // folder is gone (nothing in it to lose) or is not one Claude Code made (rm leaves it).
+    // A whole-tree move's untracked secrets never went in the WIP commit: not a change.
+    let unsent = if rec.tree {
+        read_carried(&ctx.file(&rec.id, CARRIED))
+            .map(|c| c.unsent)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let worktree = match (&top, &rec.code) {
-        (Some(top), Some(code)) => match removable_worktree(top, code) {
+        (Some(top), Some(code)) => match removable_worktree(top, code, &unsent) {
             Removable::Yes(main) => Some(main),
             Removable::NotClaudes => None,
             Removable::Changed(why) => return Ok(Cleaned::Kept(format!("{CHANGED} ({why})"))),
@@ -1631,9 +1766,19 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     // The checkout stays here (a main checkout, or a worktree Claude Code did not make).
     let stays = worktree.is_none() && top.is_some();
     if let (Some(_), Some(top)) = (&worktree, &top) {
-        // Another clone or worktree inside it would go too, unpushed work and all.
-        let t = top.clone();
-        let nested = tokio::task::spawn_blocking(move || ignored::nested_checkouts(&t)).await?;
+        // Another clone or worktree inside it would go too, unpushed work and all. A whole-tree
+        // move goes with `git worktree remove --force`, which takes build folders too (its
+        // gather passed over checkouts in them and in `.claude/worktrees/`): looked for there.
+        // In build output, a clean dependency checkout on its remote goes; one with work stays.
+        let (t, whole) = (top.clone(), rec.tree);
+        let nested = tokio::task::spawn_blocking(move || {
+            if whole {
+                tree::cleanup_blockers(&t).len()
+            } else {
+                ignored::nested_checkouts(&t)
+            }
+        })
+        .await?;
         if nested > 0 {
             return Ok(Cleaned::Kept(format!(
                 "the session's worktree holds another checkout ({nested})"
@@ -1662,6 +1807,32 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             }
         }
     }
+    if rec.tree {
+        // The whole work tree moved and was verified there: the worktree goes with git, once
+        // it is looked at again as it is now (the job's record goes after, with `claude rm`).
+        if let (Some(main), Some(top), Some(code)) = (
+            worktree.clone(),
+            top.clone().filter(|t| t.is_dir()),
+            rec.code.clone(),
+        ) {
+            if ctx.moves.came_back(&rec.id) {
+                return Ok(Cleaned::CameBack);
+            }
+            let changed = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                if let Removable::Changed(why) = removable_worktree(&top, &code, &unsent) {
+                    return Ok(Some(why));
+                }
+                let t = top.to_string_lossy().into_owned();
+                super::git_out(&main, &["worktree", "remove", "--force", &t])?;
+                Ok(None)
+            })
+            .await?
+            .context("removing the session's worktree")?;
+            if let Some(why) = changed {
+                return Ok(Cleaned::Kept(format!("{CHANGED} ({why})")));
+            }
+        }
+    }
     if let Some(job) = rec.job_id.clone() {
         let here =
             crate::fleet::claude::jobfiles::job_path(&prof.dir, &job).is_some_and(|p| p.is_dir());
@@ -1687,10 +1858,11 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             // and the session's moved work is just that. The moved ref holds all of it (checked
             // above, and again here, as time has passed): the worktree is put back to its HEAD
             // first, its ignored files staying.
-            if let (Some(_), Some(top), Some(code)) = (&worktree, &top, &rec.code) {
+            if let (Some(_), Some(top), Some(code), false) = (&worktree, &top, &rec.code, rec.tree)
+            {
                 let (t, c) = (top.clone(), code.clone());
                 let cleaned = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
-                    if let Removable::Changed(why) = removable_worktree(&t, &c) {
+                    if let Removable::Changed(why) = removable_worktree(&t, &c, &[]) {
                         return Ok(Some(why));
                     }
                     if c.wip.is_some() {
@@ -1734,8 +1906,15 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
-            let (t, s) = (top.clone(), sid.clone());
-            match tokio::task::spawn_blocking(move || git::home_snapshot(&t, &s)).await? {
+            // A whole-tree move's untracked secrets never go in a commit, the home's either: a
+            // return home leaves them as they are.
+            let leave: Vec<String> = carried
+                .unsent
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let (t, s, l) = (top.clone(), sid.clone(), leave.clone());
+            match tokio::task::spawn_blocking(move || git::home_snapshot(&t, &s, &l)).await? {
                 Ok((kept, index_tree)) => {
                     let record = home::HomeRecord {
                         profile: rec.profile.clone(),
@@ -1746,6 +1925,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                             head: code.head.clone(),
                             kept,
                             index_tree: Some(index_tree),
+                            leave,
                         },
                         carried: carried.files,
                         picked_at: carried.at,
@@ -1765,44 +1945,85 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     Ok(Cleaned::Done)
 }
 
+/// The list of what a pack carried (`None`: none written).
+fn read_carried(list: &Path) -> Result<Carried> {
+    match std::fs::read(list) {
+        Ok(b) => serde_json::from_slice(&b).context("reading the list of carried files"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Carried::default()),
+        Err(e) => Err(anyhow::Error::from(e).context("reading the list of carried files")),
+    }
+}
+
 /// Copy the ignored files of the checkout `top` that the pack did not carry (per the list at
 /// `list`; none listed: all of them), or that changed after it was made, into `to` (private,
-/// files 0600, at their paths); build output is left. How many were kept.
+/// files 0600, at their paths); build output is left. A whole-tree move ([`tree`]) keeps what
+/// its list says (what was left, secrets and notes in build output too, and folders a
+/// `.pooltime/move` line left, whole) and the carried files that changed since, without looking
+/// through the checkout again. How many were kept.
 fn keep_left(top: &Path, list: &Path, to: &Path) -> Result<usize> {
-    let carried: Carried = match std::fs::read(list) {
-        Ok(b) => serde_json::from_slice(&b).context("reading the list of carried files")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Carried::default(),
-        Err(e) => return Err(anyhow::Error::from(e).context("reading the list of carried files")),
-    };
+    let carried = read_carried(list)?;
     let carried_set: std::collections::BTreeSet<&Path> =
         carried.files.iter().map(PathBuf::as_path).collect();
+    let changed = |m: Option<SystemTime>| match (carried.at, m) {
+        (Some(at), Some(m)) => m > at,
+        _ => true,
+    };
     let mut n = 0;
-    for f in ignored::not_build(top) {
-        let src = top.join(&f.path);
-        let changed = match (carried.at, f.modified) {
-            (Some(at), Some(m)) => m > at,
-            _ => true,
-        };
-        if f.link.is_none() && carried_set.contains(f.path.as_path()) && !changed {
-            continue;
+    let mut keep_one = |rel: &Path, link: Option<&Path>| -> Result<()> {
+        if !super::clean_rel(rel) {
+            return Ok(());
         }
-        if !super::clean_rel(&f.path) {
-            continue;
-        }
-        let dest = to.join(&f.path);
+        let dest = to.join(rel);
         // Never the folder's name in the error: it may be an ignored one.
         crate::fsutil::create_private_dir(dest.parent().unwrap_or(to))
             .map_err(|e| anyhow::anyhow!("making a folder in {}: {e}", to.display()))?;
-        match &f.link {
+        match link {
             Some(target) => {
                 let _ = std::fs::remove_file(&dest);
                 std::os::unix::fs::symlink(target, &dest)
                     .with_context(|| format!("keeping a link in {}", to.display()))?;
             }
-            None => copy_private(&src, &dest)
+            None => copy_private(&top.join(rel), &dest)
                 .with_context(|| format!("keeping a file in {}", to.display()))?,
         }
         n += 1;
+        Ok(())
+    };
+    if let Some(keep) = &carried.keep {
+        let mut stack: Vec<PathBuf> = keep.clone();
+        stack.extend(
+            carried
+                .files
+                .iter()
+                .filter(|f| {
+                    let m = std::fs::metadata(top.join(f)).and_then(|m| m.modified());
+                    changed(m.ok())
+                })
+                .cloned(),
+        );
+        while let Some(rel) = stack.pop() {
+            let Ok(m) = std::fs::symlink_metadata(top.join(&rel)) else {
+                continue;
+            };
+            if m.is_dir() {
+                let Ok(rd) = std::fs::read_dir(top.join(&rel)) else {
+                    continue;
+                };
+                stack.extend(rd.flatten().map(|e| rel.join(e.file_name())));
+            } else if m.is_symlink() {
+                let target = std::fs::read_link(top.join(&rel))?;
+                keep_one(&rel, Some(&target))?;
+            } else if m.is_file() {
+                keep_one(&rel, None)?;
+            }
+        }
+        return Ok(n);
+    }
+    for f in ignored::not_build(top) {
+        if f.link.is_none() && carried_set.contains(f.path.as_path()) && !changed(f.modified) {
+            continue;
+        }
+        keep_one(&f.path, f.link.as_deref())?;
     }
     Ok(n)
 }
@@ -1844,7 +2065,8 @@ enum Removable {
 /// Whether the folder `top` may go with the session's job: a worktree Claude Code made (under
 /// `<main>/.claude/worktrees/`) whose HEAD and work tree are as packed (or its work tree clean,
 /// as the cleanup leaves it before `claude rm`).
-fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
+/// `leave`: untracked files the WIP commit left out (a whole-tree move's secrets), not counted.
+fn removable_worktree(top: &Path, code: &git::CodeState, leave: &[PathBuf]) -> Removable {
     let Ok(common) = super::git_out(
         top,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1877,7 +2099,7 @@ fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
             ],
         )?;
         // As packed, or put back to its commit by an earlier try (the moved ref holds the rest).
-        let now = work_tree(top)?;
+        let now = work_tree(top, leave)?;
         if now != want && now != super::git_out(top, &["rev-parse", "HEAD^{tree}"])? {
             return Ok(Err("its files changed".into()));
         }
@@ -1890,9 +2112,9 @@ fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
     }
 }
 
-/// The tree of `top`'s work tree now (tracked and untracked, not-ignored files), built in a
-/// temporary index.
-fn work_tree(top: &Path) -> Result<String> {
+/// The tree of `top`'s work tree now (tracked and untracked, not-ignored files, less the
+/// untracked ones in `leave`), built in a temporary index.
+fn work_tree(top: &Path, leave: &[PathBuf]) -> Result<String> {
     let tmp = tempfile::tempdir().context("a temporary folder")?;
     let index = tmp.path().join("index");
     let run = |args: &[&str]| -> Result<String> {
@@ -1915,6 +2137,19 @@ fn work_tree(top: &Path) -> Result<String> {
     };
     run(&["read-tree", "HEAD"])?;
     run(&["add", "-A"])?;
+    for chunk in leave.chunks(100) {
+        let mut args = vec![
+            "rm".to_owned(),
+            "--cached".into(),
+            "-q".into(),
+            "--ignore-unmatch".into(),
+            "--".into(),
+        ];
+        // As written: a name is not a pattern.
+        args.extend(chunk.iter().map(|p| format!(":(literal){}", p.display())));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(&args)?;
+    }
     run(&["write-tree"])
 }
 
@@ -2259,6 +2494,7 @@ mod tests {
             "mini-1",
             "uploading failed: the server answered 409",
             "laptop",
+            false,
         );
         assert_eq!(
             t,
@@ -2266,11 +2502,52 @@ mod tests {
              409). You are still on laptop in the same folder. Start again what you stopped and \
              carry on."
         );
-        let long = called_off_text("mini-1", &"x".repeat(500), "laptop");
+        let long = called_off_text("mini-1", &"x".repeat(500), "laptop", false);
         assert!(
             long.contains(&format!("({}…)", "x".repeat(REASON_MAX))),
             "{long}"
         );
+        // Asked to clean first: its build output may be gone.
+        let cleaned = called_off_text("mini-1", "the target refused", "laptop", true);
+        assert!(
+            cleaned.contains(
+                "in the same folder. You were asked to clean your build output \
+                              before the move, so it may be gone: rebuild what you need. Start \
+                              again"
+            ),
+            "{cleaned}"
+        );
+    }
+
+    #[test]
+    fn a_whole_tree_move_asks_the_session_to_clean_with_its_own_tool() {
+        assert_eq!(wind_down_text(false), WIND_DOWN);
+        let t = wind_down_text(true);
+        assert!(t.starts_with(WIND_DOWN_START), "{t}");
+        // The clean comes before the handover, which is still asked for.
+        let clean = t.find("clean this project's build output").unwrap();
+        assert!(clean < t.find("Then reply with a short handover").unwrap());
+        for must in [
+            "its own build tool's clean command",
+            "`cargo clean`",
+            "`./gradlew clean`",
+            "read what it does, and run it only if it removes build output and nothing else",
+            "Never run `git clean -x`",
+            "never delete `.env` files, notes, local settings or untracked project files",
+            "more than about 2 minutes or needs downloads",
+            "skip the cleaning",
+        ] {
+            assert!(t.contains(must), "{must}: {t}");
+        }
+        // Scripts that may delete more are not offered as safe.
+        for never in ["npm run clean", "make clean"] {
+            assert!(!t.contains(never), "{never}: {t}");
+        }
+        assert!(!WIND_DOWN.contains("clean"), "{WIND_DOWN}");
+        // Both read as the wind-down in a transcript.
+        assert!(is_wind_down(
+            &serde_json::json!({"type": "user", "message": {"content": t}})
+        ));
     }
 
     #[test]

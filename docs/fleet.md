@@ -1604,6 +1604,86 @@ is anchored at the checkout's top, and one without matches that name at any dept
 matches a folder matches everything in it. There is no `!`, no character class and no escape. A
 folder a `-` line leaves isn't looked into, so a later `+` for a file in it can't bring it back.
 
+**The whole work tree.** When both machines' agents can (the `move_tree` capability; an older
+agent on either side means the ignored files above, as before), the move takes the whole work
+tree instead: git carries what it sees (tracked and untracked files, in the bundle and the WIP
+commit), and every git-ignored file goes beside it, with no size caps. Left out of the
+git-ignored files:
+
+- build output: a folder git ignores as a whole whose name is a build, dependency or cache
+  folder's, at any depth: `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`,
+  `.parcel-cache`, `.vite`, `.angular`, `.expo`, `.cache`, `target`, `.gradle`, `.kotlin`,
+  `.cxx`, `.externalNativeBuild`, `DerivedData`, `Pods`, `Carthage`, `.build`, `.swiftpm`,
+  `__pycache__`, `.venv`, `venv`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`,
+  `.eggs`, `.ipynb_checkpoints`, `htmlcov`, `_build`, `.dart_tool`, `.terraform`, `.stack-work`,
+  `dist-newstyle`, `zig-cache`, `.zig-cache`, `zig-out`, `CMakeFiles`, and folders named
+  `bazel-*`, `cmake-build-*` or `*.egg-info`. The generic names count only beside their
+  ecosystem's file: `deps` beside `mix.exs` or `rebar.config`, `vendor` beside `go.mod`,
+  `composer.json` or `Gemfile`, `dist`, `out` and `coverage` beside `package.json`, `build`
+  beside `build.gradle`, `build.gradle.kts`, `CMakeLists.txt` or `package.json`. (The list is in
+  `src/fleet/agent/moves/tree.rs`.) A folder with tracked files in it, or one git ignores only
+  file by file, is not build output: its ignored files go. Notes and secrets in build output
+  (`*.md`, `*.txt`, `.env*`, keys) are kept on the source when it cleans up, and listed;
+  dependency folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like) are not looked
+  into for them;
+- what a `-` line of `.pooltime/move` leaves, git-ignored or not (kept on the source when it
+  cleans up; an untracked file it leaves stays out of the WIP commit too). A `+` line
+  that names a path from the top (`+node_modules/.patches/`) carries the files under it even in
+  build output; only those paths are looked into;
+- `.DS_Store`;
+- secrets: any file git does not track (ignored or not) that is named like one (`.env*`,
+  `secrets.yml`, `*.pem`, a name with `token`, `secret`, `password` and the like; untracked
+  source code that git does not ignore, such as a new `auth.ts`, goes unless it holds a
+  credential), holds key material or a credential anywhere (`ghp_…`, `-----BEGIN`), or, in a
+  config file, has a line whose key names a credential (`storePassword`, `api_token`, not
+  `max_tokens`) set to a real value: for a password, secret or PIN any value, numbers too, but
+  an empty one, a boolean, a whole placeholder such as `${VAR}`, `$VAR` or `{{ var }}` (one
+  with a default, `${VAR:-dev}`, counts as real), or exactly a stand-in word such as
+  `changeme` or `xxxx`; for a token or key, a non-number of 12 characters or more. They are
+  listed, kept on the source and never sent; an
+  untracked one is left out of the WIP commit, and out of the commit kept for a move back, so a
+  return home leaves it where it is;
+- symlinks git ignores, listed and kept on the source.
+
+An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
+file in the checkout. Deploy's keys are shared by name, so before the session is told anything
+the source reads Deploy itself: every key of every such env file must be there with the same
+value as here. A key that is missing or different refuses the move up front, naming the files
+and keys (never a value): save them in Deploy as they are here (`pooltime secrets add Deploy
+--env <file>:<keys>` in the session's checkout), or add a line `-<file>` to `.pooltime/move`
+at the checkout's top to move without it (it stays on the source, listed). `--check` lists those env files and keys.
+
+The check measures what would go against the target's free disk and the transport's limit; when
+the files must go as a pack, a tree over the pack's limit is refused before the session is asked
+to clean. A checkout holding another checkout (a nested repo or a submodule's own `.git`, other
+than other sessions' worktrees under `.claude/worktrees/` and checkouts inside build output) or a
+file name that isn't UTF-8 is refused before anything happens. The files go with rsync, or in
+the pack when rsync can't, from the same list.
+
+Before such a move, the wind-down message also asks the session to clean its build output if
+that is quick and safe, with its own build tool's clean command (`cargo clean`, `./gradlew
+clean`, `swift package clean`). Any other clean script it must read first and run only if it
+removes build output and nothing else. Never `git clean -x`, never deleting `.env` files, notes,
+local settings or untracked project files; it skips the cleaning when it would take more than
+about 2 minutes, needs downloads, or it is unsure. When the move is then cancelled, its note says
+the build output may be gone.
+
+The manifest declares each git-ignored file's size. The target writes git's part first, then the
+files over it (nothing is deleted), and checks before the switch that its work tree is the WIP
+commit's tree (as for any move) and that every git-ignored file is there at its size (a `*.log`
+only has to be there). Into a checkout that was there already (back home, or a main checkout), a
+file it overwrites is kept in the move's folder first, so an abort puts it back. At cleanup the
+source keeps what was left (above) in `moves/<move id>.left/`, with the sent files that changed
+since, checks the worktree against the captured tree again (its untracked secrets aside) and
+removes it with `git worktree remove --force` (a main checkout stays as it is), then the job with
+`claude rm`. A worktree holding another checkout is kept instead, with its job, and the move
+says so: any checkout outside build output (another session's worktree under
+`.claude/worktrees/`, a nested clone), and one in build output that holds work (changes,
+untracked files, a commit on no remote under any branch, tag or the stash, any commit when it
+has no remote, or linked worktrees of its repo elsewhere). A clean
+dependency checkout on its remote (SwiftPM's `.build/checkouts/…`) goes with the worktree. When
+the check fails, the worktree stays.
+
 **Schedules.** Crons and loops made with `CronCreate` or `/loop` live in the session's transcript,
 so Claude Code arms them again by itself on the resume; slots missed while the session was moving
 are not caught up. A project's durable schedules in `.claude/scheduled_tasks.json` that the session

@@ -51,6 +51,10 @@ pub struct Written {
     /// Env files whose keys were not restored here, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_skipped: Vec<(PathBuf, String)>,
+    /// Env files in the session's checkout (relative to it) whose keys were restored, when its
+    /// whole work tree moved ([`super::tree`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkout_env: Vec<(PathBuf, Vec<String>)>,
 }
 
 /// One change a restore makes, journaled before it is made.
@@ -251,7 +255,7 @@ impl Run<'_> {
     }
 
     /// Make the file `to` (none is there) as a copy of `from`, mode `mode`.
-    fn create_copy(&mut self, from: &Path, to: &Path, mode: u32) -> Result<()> {
+    pub(super) fn create_copy(&mut self, from: &Path, to: &Path, mode: u32) -> Result<()> {
         if let Some(parent) = to.parent() {
             self.make_dirs(parent)?;
         }
@@ -263,7 +267,13 @@ impl Run<'_> {
 
     /// Replace the file `to` (its metadata `tm`) with a copy of `from` (mode `mode`), its old
     /// copy kept with its own mode and time.
-    fn replace(&mut self, from: &Path, to: &Path, tm: &std::fs::Metadata, mode: u32) -> Result<()> {
+    pub(super) fn replace(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        tm: &std::fs::Metadata,
+        mode: u32,
+    ) -> Result<()> {
         crate::fsutil::create_private_dir(self.backup).context("keeping a replaced file")?;
         let keep = self.backup.join(self.written.replaced.to_string());
         self.written.replaced += 1;
@@ -845,6 +855,139 @@ pub fn plan_secrets(
         bail!("{}", missing_message(&miss_files, &miss_keys, from));
     }
     Ok(plan)
+}
+
+/// The env files of a moved checkout to write ([`plan_checkout_env`]).
+#[derive(Default)]
+pub struct CheckoutEnv {
+    /// Relative to the checkout, where it is, the keys to merge in.
+    env: Vec<(PathBuf, PathBuf, BTreeMap<String, Secret>)>,
+    /// Env files to make, empty (this machine's copy has every key, or none was named).
+    empty: Vec<PathBuf>,
+}
+
+impl CheckoutEnv {
+    pub fn is_empty(&self) -> bool {
+        self.env.is_empty() && self.empty.is_empty()
+    }
+}
+
+/// Plan the env files of the session's checkout `wt` (`envs`, relative to it; never copied
+/// with its work tree): the keys each lacks here, read from Deploy (with `read`, only when one
+/// is lacking). A key Deploy doesn't have fails the move, naming it and the one command that adds
+/// it from the source machine `from`; nothing is written here.
+pub fn plan_checkout_env(
+    wt: &Path,
+    envs: &[EnvNeed],
+    from: &str,
+    read: &dyn Fn() -> Result<Entries>,
+) -> Result<CheckoutEnv> {
+    let mut plan = CheckoutEnv::default();
+    let mut need = Vec::new();
+    for e in envs {
+        if let Some(k) = e.keys.iter().find(|k| !valid_name(k)) {
+            tracing::warn!(key = %k, "an env file's key is not a variable name; its keys are not restored");
+            continue;
+        }
+        let to = safe_dest(wt, &e.path)
+            .context("an env file of the session's checkout has no place here")?;
+        let have = std::fs::read_to_string(&to)
+            .map(|t| envfile::names(&t))
+            .unwrap_or_default();
+        let lacking: Vec<String> = e
+            .keys
+            .iter()
+            .filter(|k| !have.contains(k))
+            .cloned()
+            .collect();
+        if !lacking.is_empty() {
+            need.push((e.path.clone(), to, lacking));
+        } else if std::fs::symlink_metadata(&to).is_err() {
+            plan.empty.push(to);
+        }
+    }
+    if need.is_empty() {
+        return Ok(plan);
+    }
+    let entries = read().map_err(|e| {
+        anyhow!(
+            "the session's checkout has env files whose keys come from Bitwarden's {DEPLOY} \
+             collection, and reading it here failed: {e:#}. Nothing was kept, and the session \
+             stays on {from}"
+        )
+    })?;
+    let mut missing = Vec::new();
+    for (rel, to, names) in need {
+        let (got, lack): (Vec<String>, Vec<String>) = names
+            .into_iter()
+            .partition(|n| entries.keys.get(n).is_some());
+        if !lack.is_empty() {
+            missing.push((rel.clone(), lack));
+        }
+        let values: BTreeMap<String, Secret> = got
+            .into_iter()
+            .filter_map(|n| entries.keys.get(&n).cloned().map(|v| (n, v)))
+            .collect();
+        plan.env.push((rel, to, values));
+    }
+    if !missing.is_empty() {
+        let mut what = Vec::new();
+        let mut cmd = format!("pooltime secrets add {DEPLOY}");
+        for (rel, names) in &missing {
+            what.push(format!(
+                "{} (from {} in its checkout)",
+                names.join(", "),
+                rel.display()
+            ));
+            cmd.push_str(&format!(
+                " --env {}",
+                shell_word(&format!("{}:{}", rel.display(), names.join(",")))
+            ));
+        }
+        bail!(
+            "the session's checkout needs keys that are not in Bitwarden's {DEPLOY} collection: \
+             {}. Nothing was kept, and the session stays on {from}. On {from}, unlock your \
+             Bitwarden (export BW_SESSION=\"$(bw unlock --raw)\") and run, in the session's \
+             checkout: {cmd} ; then move the session again",
+            what.join("; ")
+        );
+    }
+    Ok(plan)
+}
+
+/// Write the planned env files of the checkout (keys merged in, 0600; or made empty), each
+/// change journaled first. No value is ever logged.
+pub fn write_checkout_env(plan: CheckoutEnv, tag: &str, run: &mut Run<'_>) -> Result<()> {
+    for (rel, to, values) in plan.env {
+        run.go_on()?;
+        let existing = std::fs::read_to_string(&to).ok();
+        let (added, text) = envfile::merge(existing.as_deref(), &values, tag);
+        let Some(text) = text else { continue };
+        match existing {
+            Some(_) => {
+                let mode = std::fs::metadata(&to)
+                    .map(|m| m.permissions().mode() & 0o7777)
+                    .unwrap_or(0o600);
+                run.journal.log(&Step::EnvMerged {
+                    path: to.clone(),
+                    mode,
+                })?;
+                write_file(&to, text.as_bytes(), 0o600)
+                    .with_context(|| format!("restoring keys into {}", rel.display()))?;
+            }
+            None => run
+                .create_with(&to, text.as_bytes(), 0o600)
+                .with_context(|| format!("restoring keys into {}", rel.display()))?,
+        }
+        run.written.checkout_env.push((rel, added));
+    }
+    for to in plan.empty {
+        if std::fs::symlink_metadata(&to).is_err() {
+            run.create_with(&to, b"", 0o600)
+                .context("making an env file")?;
+        }
+    }
+    Ok(())
 }
 
 /// Write the planned secrets (files 0600, env keys merged into their file, 0600), each change

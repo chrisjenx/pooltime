@@ -131,6 +131,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         caps.push(capability::MOVE_DEPS.into());
         caps.push(capability::MOVE_CHECK.into());
         caps.push(capability::MOVE_CLOSE.into());
+        caps.push(capability::MOVE_TREE.into());
         if cfg.shell.enabled && super::moves::ship::tools_found() {
             caps.push(capability::MOVE_RSYNC.into());
         }

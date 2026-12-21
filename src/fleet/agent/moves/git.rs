@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::record::valid_id;
 use crate::fleet::claude::jobfiles::valid_job_id;
 use crate::fleet::claude::prs::parse_remote;
-use crate::fleet::claude::rewind::{snapshot_ref, utc_stamp};
+use crate::fleet::claude::rewind::{snapshot_ref_leaving, utc_stamp};
 use crate::fleet::proto::valid_github_project;
 
 /// What the source's checkout holds for a moved session.
@@ -300,6 +300,18 @@ fn moving_ref(session_id: &str, move_id: &str) -> String {
 /// `refs/pooltime/moving/<session>/<move>`. The checkout's index and files are not touched.
 /// A WIP ref left by an earlier try of the same move is replaced.
 pub fn capture(top: &Path, cwd: &Path, move_id: &str, session_id: &str) -> Result<CodeState> {
+    capture_leaving(top, cwd, move_id, session_id, &[])
+}
+
+/// [`capture`] leaving the untracked files `leave` (relative to `top`) out of the WIP commit: a
+/// whole-tree move's secrets ([`super::tree::Gathered::unsent`]).
+pub fn capture_leaving(
+    top: &Path,
+    cwd: &Path,
+    move_id: &str,
+    session_id: &str,
+    leave: &[PathBuf],
+) -> Result<CodeState> {
     if !valid_id(move_id) {
         bail!("not a move id");
     }
@@ -338,7 +350,11 @@ pub fn capture(top: &Path, cwd: &Path, move_id: &str, session_id: &str) -> Resul
         run(top, &["update-ref", "-d", &name, &old])?;
     }
     let msg = format!("pooltime: work tree of session {session_id} moving to another machine");
-    let (wip_ref, wip) = snapshot_ref(top, cwd, &name, &msg, &[])?.unzip();
+    let leave: Vec<String> = leave
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let (wip_ref, wip) = snapshot_ref_leaving(top, cwd, &name, &msg, &[], &leave)?.unzip();
 
     let mut other_unpushed = Vec::new();
     let heads = run(
@@ -797,13 +813,18 @@ pub struct Home {
     /// The tree its index held as left (staged changes included); `None`: HEAD's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_tree: Option<String>,
+    /// Untracked files left out of `kept` (a whole-tree move's secrets, which never go in a
+    /// commit): not looked at, never touched by a return home.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leave: Vec<String>,
 }
 
-/// The tree of the checkout `top`'s work tree now (tracked and untracked, not-ignored files),
-/// built in a commit at a temporary ref under `refs/pooltime/home-check/<tag>/`, dropped again.
-fn tree_now(top: &Path, tag: &str) -> Result<String> {
+/// The tree of the checkout `top`'s work tree now (tracked and untracked, not-ignored files,
+/// less the untracked ones in `leave`), built in a commit at a temporary ref under
+/// `refs/pooltime/home-check/<tag>/`, dropped again.
+fn tree_now(top: &Path, tag: &str, leave: &[String]) -> Result<String> {
     let name = format!("refs/pooltime/home-check/{tag}/{}", utc_stamp());
-    match snapshot_ref(top, top, &name, "pooltime: home check", &[])? {
+    match snapshot_ref_leaving(top, top, &name, "pooltime: home check", &[], leave)? {
         Some((r, c)) => {
             let t = tree_of(top, &c);
             let _ = run(top, &["update-ref", "-d", &r, &c]);
@@ -848,8 +869,9 @@ fn index_tree(top: &Path) -> Result<String> {
 
 /// Keep the checkout `top` as a session leaves it, for a move back: its work tree in a commit
 /// at `refs/pooltime/home/<session>` (replacing an older one; HEAD itself when clean) and its
-/// index's tree. Its files and index are not touched.
-pub fn home_snapshot(top: &Path, session_id: &str) -> Result<(String, String)> {
+/// index's tree, less the untracked files `leave` (relative to `top`: a whole-tree move's
+/// secrets, which never go in a commit). Its files and index are not touched.
+pub fn home_snapshot(top: &Path, session_id: &str, leave: &[String]) -> Result<(String, String)> {
     if !valid_job_id(session_id) {
         bail!("not a session id");
     }
@@ -858,7 +880,7 @@ pub fn home_snapshot(top: &Path, session_id: &str) -> Result<(String, String)> {
         run(top, &["update-ref", "-d", &name, &old])?;
     }
     let msg = format!("pooltime: the checkout session {session_id} left");
-    let kept = match snapshot_ref(top, top, &name, &msg, &[])? {
+    let kept = match snapshot_ref_leaving(top, top, &name, &msg, &[], leave)? {
         Some((_, c)) => c,
         None => run(top, &["rev-parse", "--verify", "HEAD^{commit}"])?,
     };
@@ -922,6 +944,9 @@ pub struct HomeApplied {
     /// The branch (or the detached HEAD) went from `old_head` to `new_head`.
     pub old_head: String,
     pub new_head: String,
+    /// The home's untracked files left out of its kept tree ([`Home::leave`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leave: Vec<String>,
 }
 
 fn tree_of(dir: &Path, commit: &str) -> Result<String> {
@@ -981,7 +1006,7 @@ pub fn home_misfit(
     if known && state.head != home.head && !ancestor(repo, &home.head, &state.head) {
         return Ok(Some("the session's branch went another way".into()));
     }
-    if tree_now(top, session_id)? != tree_of(top, &home.kept)? {
+    if tree_now(top, session_id, &home.leave)? != tree_of(top, &home.kept)? {
         return Ok(Some("its old checkout has changed since it left".into()));
     }
     let staged = match &home.index_tree {
@@ -1089,6 +1114,7 @@ pub fn planned_home(state: &CodeState, home: &Home) -> HomeApplied {
         to: state.wip.clone().unwrap_or_else(|| state.head.clone()),
         old_head: home.head.clone(),
         new_head: state.head.clone(),
+        leave: home.leave.clone(),
     }
 }
 
@@ -1116,7 +1142,7 @@ pub fn undo_home(top: &Path, branch: Option<&str>, a: &HomeApplied) -> Option<St
     }
     // Cut off before its files changed: nothing to put back.
     if at.as_deref() == Some(a.old_head.as_str())
-        && tree_now(top, "undo")
+        && tree_now(top, "undo", &a.leave)
             .ok()
             .is_some_and(|t| tree_of(top, &a.from).ok() == Some(t))
     {
@@ -1773,7 +1799,7 @@ mod tests {
         let b1 = w.root.join("one.bundle");
         bundle(&st1, &b1).unwrap();
         keep_source(&w.src, &st1, SID).unwrap();
-        let (kept, index_tree) = home_snapshot(&w.src, SID).unwrap();
+        let (kept, index_tree) = home_snapshot(&w.src, SID, &[]).unwrap();
         let home = Home {
             top: w.src.clone(),
             branch: st1.branch.clone(),
@@ -1781,6 +1807,7 @@ mod tests {
             head: st1.head.clone(),
             kept,
             index_tree: Some(index_tree),
+            leave: Vec::new(),
         };
         let target = w.target("dst");
         let wt = apply(&target, &b1, &st1, &target.join(".claude/worktrees"), "m1").unwrap();
@@ -1799,6 +1826,60 @@ mod tests {
         let b2 = w.root.join("two.bundle");
         bundle(&st2, &b2).unwrap();
         (home, st2, b2)
+    }
+
+    #[test]
+    fn an_untracked_secret_left_out_stays_home_and_in_no_commit() {
+        let w = World::new();
+        write(&w.src, "a.txt", "left\n");
+        write(&w.src, "config/secrets.yml", "key: VALUE-S-FAKE\n");
+        let leave = vec!["config/secrets.yml".to_owned()];
+        let left = [PathBuf::from("config/secrets.yml")];
+        let st1 = capture_leaving(&w.src, &w.src, "mv-1", SID, &left).unwrap();
+        let b1 = w.root.join("one.bundle");
+        bundle(&st1, &b1).unwrap();
+        keep_source(&w.src, &st1, SID).unwrap();
+        let (kept, index_tree) = home_snapshot(&w.src, SID, &leave).unwrap();
+        let home = Home {
+            top: w.src.clone(),
+            branch: st1.branch.clone(),
+            upstream: st1.upstream.clone(),
+            head: st1.head.clone(),
+            kept: kept.clone(),
+            index_tree: Some(index_tree),
+            leave,
+        };
+        let in_tree = |c: &str| git(&w.src, &["ls-tree", "-r", "--name-only", c]);
+        assert!(!in_tree(&kept).contains("secrets.yml"));
+        assert!(!in_tree(st1.wip.as_deref().unwrap()).contains("secrets.yml"));
+        // Away and back: the session's work comes back without it.
+        let target = w.target("dst");
+        let wt = apply(&target, &b1, &st1, &target.join(".claude/worktrees"), "m1").unwrap();
+        assert!(!wt.join("config/secrets.yml").exists());
+        write(&wt, "a.txt", "changed there\n");
+        let st2 = capture(&wt, &wt, "mv-2", SID).unwrap();
+        let b2 = w.root.join("two.bundle");
+        bundle(&st2, &b2).unwrap();
+        // The secret left at home is not a change there, and the return leaves it.
+        assert_eq!(home_misfit(&w.src, &home, &st2, SID).unwrap(), None);
+        let a = apply_home(&w.src, &b2, &st2, &home, "back-1", &|| true)
+            .unwrap()
+            .unwrap();
+        let read = |rel: &str| std::fs::read_to_string(w.src.join(rel)).ok();
+        assert_eq!(read("a.txt").as_deref(), Some("changed there\n"));
+        assert_eq!(
+            read("config/secrets.yml").as_deref(),
+            Some("key: VALUE-S-FAKE\n")
+        );
+        // An undo leaves it too.
+        assert_eq!(undo_home(&w.src, Some("main"), &a), None);
+        assert_eq!(
+            read("config/secrets.yml").as_deref(),
+            Some("key: VALUE-S-FAKE\n")
+        );
+        // In no commit anywhere in the repo.
+        let all = git(&w.src, &["log", "--all", "--name-only", "--format="]);
+        assert!(!all.contains("secrets.yml"), "{all}");
     }
 
     #[test]
@@ -1954,6 +2035,7 @@ mod tests {
             head: head.clone(),
             kept: head.clone(),
             index_tree: None,
+            leave: Vec::new(),
         };
         assert_eq!(
             home_misfit(&target, &as_is, &st, SID).unwrap().as_deref(),

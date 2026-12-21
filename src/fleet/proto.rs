@@ -99,6 +99,12 @@ pub mod capability {
     /// confirms the session runs there ([`super::Command::MoveFinish`] to the target); older
     /// agents leave it at `running`.
     pub const MOVE_CLOSE: &str = "move_close";
+    /// Moves a session's whole work tree (tracked, untracked and ignored files) minus build
+    /// output, secrets and links, checks it against the source's file list and tree hash before
+    /// the switch, and asks the session to clean its build output first; the source removes the
+    /// verified worktree with `git worktree remove` ([`super::Command::MoveStart`]'s `tree`).
+    /// Used only when both ends list it; otherwise a move carries the selected ignored files.
+    pub const MOVE_TREE: &str = "move_tree";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -1865,7 +1871,8 @@ impl CheckFinding {
 #[serde(default)]
 pub struct MoveEstimate {
     /// The checkout's files written on the target, before compression: the ignored files
-    /// carried and the work tree's changes.
+    /// carried and the work tree's changes (the whole work tree after its excludes, when it
+    /// goes whole: [`capability::MOVE_TREE`]).
     pub files_bytes: u64,
     /// The conversation's files (written in the profile's folder, in the home folder).
     pub conversation_bytes: u64,
@@ -2173,6 +2180,10 @@ pub enum Command {
         /// the source.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rsync: bool,
+        /// Move the whole work tree, and ask the session to clean its build output first: both
+        /// ends list [`capability::MOVE_TREE`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tree: bool,
     },
     /// Source: check, changing nothing, whether the session can move to `to`, and estimate
     /// its size; answered in the result's `move_survey`. Only sent to agents listing
@@ -2187,6 +2198,9 @@ pub enum Command {
         /// The files would go with rsync ([`capability::MOVE_RSYNC`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rsync: bool,
+        /// The whole work tree would go ([`capability::MOVE_TREE`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tree: bool,
     },
     /// Target: check, changing nothing, whether the session of machine `from` can come here;
     /// answered in the result's `move_check`. Only sent to agents listing
@@ -2209,6 +2223,9 @@ pub enum Command {
         /// The files would go with rsync, the pack the fallback.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rsync: bool,
+        /// The whole work tree would go ([`capability::MOVE_TREE`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tree: bool,
     },
     /// Target: fetch `pack` (from machine `from`), unpack it for `session_id` and get the
     /// session ready to resume, without starting it.
@@ -2525,6 +2542,7 @@ mod tests {
                 force: true,
                 deps: true,
                 rsync: true,
+                tree: true,
             },
             Command::MoveUnpack {
                 move_id: "m0123456789abcdef".into(),
@@ -2587,7 +2605,11 @@ mod tests {
             assert!(v.get(key).is_none(), "{key}");
         }
         let Command::MoveStart {
-            force, deps, rsync, ..
+            force,
+            deps,
+            rsync,
+            tree,
+            ..
         } = serde_json::from_value(
             json!({"kind": "move_start", "move_id": "m0123456789abcdef", "session_id": "s1", "to": "mini-1"}),
         )
@@ -2595,7 +2617,7 @@ mod tests {
             panic!("not a move_start");
         };
         assert!(
-            !force && !deps && !rsync,
+            !force && !deps && !rsync && !tree,
             "an older server's start carries nothing more"
         );
     }

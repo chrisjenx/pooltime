@@ -12,7 +12,8 @@
 //! The matrix (the session-move v2 spec, PR 2), one test each: a linked worktree, the main
 //! checkout, a detached HEAD, a branch with no upstream, a dirty main checkout on the target, a
 //! target main checkout ahead, a repo the target lacks, a round trip home, and a handover asking
-//! to wait for instructions.
+//! to wait for instructions. Both agents are this build, so every one moves the whole work
+//! tree (`move_tree`); `e2e_whole_tree` looks at what that carries, leaves and cleans up.
 
 mod rig;
 
@@ -322,4 +323,86 @@ async fn e2e_handover_waits_for_instructions() {
     rig.has_wip(&there);
     laptop_worktree_gone(&rig, &s, &wt);
     rig.records_closed(&id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_whole_tree() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let wt = worktree(&rig, "feat");
+    git(&wt, &["push", "-qu", "origin", "feat"]);
+    let s = rig.start_session(&wt).await;
+    // An ignored note (carried), build output (left: `target/` git ignores whole), a note in
+    // that build output (kept on the laptop) and an ignored secret with an ordinary name (kept
+    // on the laptop and listed, never sent).
+    rig.add_wip(&s);
+    write(&wt.join("target/notes.md"), "a note in build output\n");
+    write(
+        &wt.join("notes/deploy.local.sh"),
+        "#!/bin/sh\nexport GITHUB_TOKEN=ghp_placeholderplaceholder\n",
+    );
+
+    let id = move_done(&rig, &s, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    assert_eq!(there, rig.mini.repo().join(".claude/worktrees/feat"));
+    rig.has_wip(&there);
+    assert!(!there.join("notes/deploy.local.sh").exists());
+    assert!(!there.join("target").exists());
+    let src = rig.laptop.record(&id).expect("the laptop's record");
+    let skipped = src["skipped"].to_string();
+    assert!(skipped.contains("notes/deploy.local.sh"), "{skipped}");
+    assert!(!skipped.contains("ghp_"), "{skipped}");
+    let tgt = rig.mini.record(&id).expect("the mini's record");
+    assert!(!tgt.to_string().contains("ghp_"), "{tgt}");
+
+    // The laptop's worktree went with `git worktree remove`, then its job with real Claude
+    // Code's `claude rm`; what was left is kept in the agent's folder.
+    laptop_worktree_gone(&rig, &s, &wt);
+    rig.records_closed(&id).await;
+    let src = rig.laptop.record(&id).expect("the laptop's record");
+    assert_ne!(src["kept"], true, "{src}");
+    assert!(src["kept_job"].is_null(), "{src}");
+    assert!(rig.laptop.row(&s.sid).await.unwrap().is_none());
+    assert!(!git(rig.laptop.repo(), &["worktree", "list"]).contains(".claude/worktrees/feat"));
+    let left = rig.laptop.fleet.join(format!("moves/{id}.left"));
+    assert_eq!(
+        read(&left.join("notes/deploy.local.sh")),
+        "#!/bin/sh\nexport GITHUB_TOKEN=ghp_placeholderplaceholder\n"
+    );
+    assert_eq!(
+        read(&left.join("target/notes.md")),
+        "a note in build output\n"
+    );
+    assert!(!left.join("target/out.bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_whole_tree_round_trip_keeps_an_untracked_secret_home() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let repo = rig.laptop.repo().to_path_buf();
+    let s = rig.start_session(&repo).await;
+    rig.add_wip(&s);
+    // Untracked and not ignored, named like a secret: never sent, never in a commit.
+    let secret = "key: VALUE-S-FAKE-123456\n";
+    write(&repo.join("config/secrets.yml"), secret);
+
+    let id = move_done(&rig, &s, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    assert_eq!(there, rig.mini.repo());
+    assert!(!there.join("config/secrets.yml").exists());
+    assert_eq!(read(&repo.join("config/secrets.yml")), secret);
+    rig.records_closed(&id).await;
+
+    // And home again: the laptop's main checkout takes the session back, the secret as it was.
+    let back = move_done(&rig, &s, "laptop").await;
+    let home = rig.runs_on(&s.sid, &rig.laptop, &rig.mini).await;
+    assert_eq!(home, repo, "the session did not come back to its folder");
+    assert_eq!(read(&home.join("README.md")), "hello, moved\n");
+    assert_eq!(read(&home.join("config/secrets.yml")), secret);
+    rig.records_closed(&back).await;
+    for r in [&repo, &rig.mini.repo().to_path_buf()] {
+        let all = git(r, &["log", "--all", "--name-only", "--format="]);
+        assert!(!all.contains("secrets.yml"), "{all}");
+    }
 }

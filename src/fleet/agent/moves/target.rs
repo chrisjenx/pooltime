@@ -276,6 +276,12 @@ async fn unpack_steps(
     let root = repo.join(".claude").join("worktrees");
     if let (Some(h), Some(a), false) = (rec.home.clone(), rec.home_applied.clone(), rec.applied) {
         // A return home cut off (an agent restart): undone, then tried again.
+        if !undo_tree(ctx, &id) {
+            bail!(
+                "a file an earlier try overwrote could not be put back (its old copy is kept in \
+                 this machine's pooltime agent folder)"
+            );
+        }
         let (t, b, ap) = (h.top.clone(), h.branch.clone(), a);
         let why =
             tokio::task::spawn_blocking(move || git::undo_home(&t, b.as_deref(), &ap)).await?;
@@ -389,30 +395,66 @@ async fn unpack_steps(
         }
     };
 
-    // Back home, an ignored file the session took along and nobody changed since is replaced
-    // by the session's newer copy.
-    let replace: Option<(Vec<PathBuf>, std::time::SystemTime)> = rec.home.as_ref().and_then(|_| {
-        home::get(&ctx.state_dir, &sid, rec.profile.as_deref())
-            .and_then(|h| h.picked_at.map(|at| (h.carried, at)))
-    });
-    let (src, to) = (dir.join("ignored"), wt.clone());
-    let sent =
-        tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref())).await??;
-    // Before anything else is written there, and before the session can start here: the
-    // checkout must hold exactly what the source captured.
+    let whole = manifest.extra.tree.clone();
+    let sent = match whole.clone() {
+        Some(t) => {
+            // The whole work tree, over what git put there: in a checkout that was here before
+            // (home, the main checkout) what it overwrites is kept for an abort. An earlier
+            // try's copy (cut off by a restart) is undone first.
+            if !undo_tree(ctx, &id) {
+                bail!(
+                    "a file an earlier try overwrote could not be put back (its old copy is kept \
+                     in this machine's pooltime agent folder)"
+                );
+            }
+            rec.detail = Some("copying the session's files into the checkout".into());
+            ctx.save(rec)?;
+            let (src, to, existing) = (dir.join("ignored"), wt.clone(), rec.home.is_some());
+            let (journal, backup) = (ctx.file(&id, TREE_JOURNAL), ctx.file(&id, OVERWRITTEN));
+            let tt = t.clone();
+            let sent = tokio::task::spawn_blocking(move || {
+                let keep = existing.then_some(super::tree::Keep {
+                    journal: &journal,
+                    backup: &backup,
+                });
+                super::tree::place(&src, &to, &tt, keep.as_ref())
+            })
+            .await??;
+            sent
+        }
+        None => {
+            // Back home, an ignored file the session took along and nobody changed since is
+            // replaced by the session's newer copy.
+            let replace: Option<(Vec<PathBuf>, std::time::SystemTime)> =
+                rec.home.as_ref().and_then(|_| {
+                    home::get(&ctx.state_dir, &sid, rec.profile.as_deref())
+                        .and_then(|h| h.picked_at.map(|at| (h.carried, at)))
+                });
+            let (src, to) = (dir.join("ignored"), wt.clone());
+            tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref())).await??
+        }
+    };
+    // git's part (tracked and untracked files) against the tree the source captured, the
+    // ignored files by the sizes it sent.
     let expected = match &rec.home_applied {
         Some(a) => a.to.clone(),
         None => code.wip.clone().unwrap_or_else(|| code.head.clone()),
     };
+    // Before anything else is written there, and before the session can start here: the
+    // checkout must hold exactly what the source captured.
     rec.detail = Some("checking the checkout against the session's".into());
     ctx.save(rec)?;
     // The schedules files the move writes below (an earlier try may have written them).
-    let own: Vec<PathBuf> = if manifest.durable_crons.is_empty() {
+    let mut own: Vec<PathBuf> = if manifest.durable_crons.is_empty() {
         Vec::new()
     } else {
         let sched = Path::new(".claude").join("scheduled_tasks.json");
         vec![code.rel_cwd.join(&sched), sched]
     };
+    // Back home: the untracked secrets it left there (never in a commit) are its own.
+    if let Some(a) = &rec.home_applied {
+        own.extend(a.leave.iter().map(PathBuf::from));
+    }
     let w = wt.clone();
     let found =
         tokio::task::spawn_blocking(move || super::verify::check(&w, &expected, &sent, &own))
@@ -421,6 +463,25 @@ async fn unpack_steps(
         tracing::warn!(move_id = %id, differs = %found.detail(), "the moved checkout does not match the session's");
         return Err(super::verify::Mismatched(found).into());
     }
+    // The keys of the checkout's env files (never copied with it) from Deploy: one it lacks
+    // fails the move here, before the switch.
+    let checkout_env = match whole.as_ref().filter(|t| !t.env_files.is_empty()) {
+        Some(t) => {
+            rec.detail = Some("checking the checkout's env keys in Bitwarden".into());
+            ctx.save(rec)?;
+            let (w, envs, from, read) = (
+                wt.clone(),
+                t.env_files.clone(),
+                cmd.from.clone(),
+                ctx.deploy.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                restore::plan_checkout_env(&w, &envs, &from, &|| read())
+            })
+            .await??
+        }
+        None => restore::CheckoutEnv::default(),
+    };
     rec.detail = None;
     let new_cwd = folder_in(&wt, &code.rel_cwd);
     std::fs::create_dir_all(&new_cwd).context("making the session's folder")?;
@@ -444,8 +505,9 @@ async fn unpack_steps(
             }
         }
     }
-    if !deps.is_empty() {
-        restore_deps(ctx, prof, rec, &deps, &dir, &wt, &cmd.from, secrets).await?;
+    if !deps.is_empty() || !checkout_env.is_empty() {
+        let plans = (secrets, checkout_env);
+        restore_deps(ctx, prof, rec, &deps, &dir, &wt, &cmd.from, plans).await?;
     }
     let file = trust::claude_json(&prof.dir, &ctx.home);
     trust::grant(&file, &ctx.state_dir, &prof.id, std::slice::from_ref(&wt))
@@ -489,7 +551,7 @@ async fn restore_deps(
     dir: &Path,
     wt: &Path,
     from: &str,
-    secrets: restore::SecretPlan,
+    (secrets, checkout_env): (restore::SecretPlan, restore::CheckoutEnv),
 ) -> Result<()> {
     rec.detail = Some("putting back what the session uses outside its checkout".into());
     ctx.save(rec)?;
@@ -531,7 +593,8 @@ async fn restore_deps(
                 backup: &backup,
             };
             restore::merge_carried(&d, &dir, &to, &from, &mut run)?;
-            restore::write_secrets(secrets, &tag, &mut run)
+            restore::write_secrets(secrets, &tag, &mut run)?;
+            restore::write_checkout_env(checkout_env, &tag, &mut run)
         })();
         (w, res)
     })
@@ -605,6 +668,7 @@ async fn adopt_main(
         kept: head.clone(),
         head: head.clone(),
         index_tree: None,
+        leave: Vec::new(),
     };
     if let Some(w) = enter_checkout(ctx, rec, repo, dir, code, as_is, true).await? {
         return Ok(Main::In(w));
@@ -920,6 +984,21 @@ fn copy_ignored(
     Ok(sent)
 }
 
+/// The journal of what copying the whole work tree over a checkout that was here did
+/// ([`super::tree::place`]), and the folder its overwritten files are kept in, beside the record.
+pub(super) const TREE_JOURNAL: &str = "tree.journal";
+pub(super) const OVERWRITTEN: &str = "overwritten";
+
+/// Undo the whole work tree's copy over a checkout that was here (its journal), the files it
+/// overwrote put back: `false` when one could not be (the journal and the copies are kept).
+fn undo_tree(ctx: &MoveCtx, id: &str) -> bool {
+    let ok = restore::undo_journal(&ctx.file(id, TREE_JOURNAL), id);
+    if ok {
+        let _ = std::fs::remove_dir_all(ctx.file(id, OVERWRITTEN));
+    }
+    ok
+}
+
 /// Remove the worktree `wt` of `repo` (by git, else its folder and git's note of it).
 fn remove_worktree(repo: &Path, wt: &Path) {
     // A main checkout (its `.git` a folder, not a linked worktree's file) is never removed.
@@ -1022,6 +1101,10 @@ fn claim_folder(
 /// Undo what unpacking made here: the worktree (and its branch, when the move made it), the
 /// bundle's refs, the conversation files written, and the move's files.
 fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
+    // The whole work tree's copy over a checkout that was here: what it overwrote goes back.
+    if !undo_tree(ctx, &rec.id) {
+        tracing::warn!(move_id = %rec.id, "a file the move overwrote could not be put back; its old copy is kept");
+    }
     if let (Some(h), Some(a)) = (rec.home.take(), rec.home_applied.take()) {
         // Back home: the checkout goes back as it was left (its replaced ignored files keep the
         // session's newer copies).
@@ -1561,6 +1644,28 @@ fn resume_note(
         if !h.ends_with(['.', '!', '?']) {
             s.push('.');
         }
+    }
+    if m.extra.tree.is_some() {
+        s.push_str(
+            " Your whole work tree came with you, less its git-ignored build output, secrets and \
+             links.",
+        );
+    }
+    if let Some(w) = rec
+        .deps_written
+        .as_ref()
+        .filter(|w| !w.checkout_env.is_empty())
+    {
+        let list: Vec<String> = w
+            .checkout_env
+            .iter()
+            .map(|(rel, keys)| format!("`{}` ({})", rel.display(), keys.join(", ")))
+            .collect();
+        s.push_str(&format!(
+            " Keys restored from Bitwarden's Deploy collection into your checkout's env files: \
+             {}.",
+            list.join("; ")
+        ));
     }
     if !m.skipped.is_empty() {
         let shown: Vec<String> = m

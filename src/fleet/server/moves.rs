@@ -137,6 +137,10 @@ pub struct MoveRecord {
     /// asked to (it falls back to the whole pack by itself).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rsync: bool,
+    /// Both machines move the whole work tree ([`crate::fleet::proto::capability::MOVE_TREE`]):
+    /// the source is asked to (and the check measures the whole tree).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
     /// The target checks the move before the session is told anything
     /// ([`crate::fleet::proto::capability::MOVE_CHECK`]): the move starts at
     /// [`MoveStep::Checking`].
@@ -312,6 +316,7 @@ impl MoveRecord {
             force,
             deps: false,
             rsync: false,
+            tree: false,
             check: false,
             close_target: false,
             kept: false,
@@ -370,6 +375,7 @@ impl MoveRecord {
             force: self.force,
             deps: self.deps,
             rsync: self.rsync,
+            tree: self.tree,
         }
     }
 
@@ -400,6 +406,7 @@ impl MoveRecord {
             to: self.to.clone(),
             deps: self.deps,
             rsync: self.rsync,
+            tree: self.tree,
         }
     }
 
@@ -413,6 +420,7 @@ impl MoveRecord {
             clone: self.clone.clone(),
             survey: self.survey.clone(),
             rsync: self.rsync,
+            tree: self.tree,
         }
     }
 

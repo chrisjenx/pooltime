@@ -3015,6 +3015,7 @@ async fn run_move_step(
             session_id,
             deps,
             rsync,
+            tree,
             ..
         } => {
             let p = profiles.route(session_id).await?;
@@ -3022,6 +3023,7 @@ async fn run_move_step(
                 session_id: session_id.clone(),
                 deps: *deps,
                 rsync: *rsync,
+                tree: *tree,
             };
             let survey = check::survey_once(ctx, &p.id, move_id, cmd).await;
             return Ok(CommandResult {
@@ -3040,6 +3042,7 @@ async fn run_move_step(
             clone,
             survey,
             rsync,
+            tree,
             ..
         } => {
             let cmd = check::CheckCmd {
@@ -3050,6 +3053,7 @@ async fn run_move_step(
                 clone: clone.clone(),
                 survey: survey.clone(),
                 rsync: *rsync,
+                tree: *tree,
             };
             return Ok(CommandResult {
                 ok: true,
@@ -3064,6 +3068,7 @@ async fn run_move_step(
             force,
             deps,
             rsync,
+            tree,
         } => {
             let p = profiles.route(session_id).await?;
             let cmd = source::StartCmd {
@@ -3073,6 +3078,7 @@ async fn run_move_step(
                 force: *force,
                 deps: *deps,
                 rsync: *rsync,
+                tree: *tree,
             };
             source::start(ctx, &p.id, cmd)?;
             Some(session_id.clone())
@@ -4608,6 +4614,7 @@ esac
                 force: false,
                 deps: false,
                 rsync: false,
+                tree: false,
             };
             assert_eq!(session_of(&start), Some("s1"));
             assert_eq!((kind_of(&start), target_of(&start)), ("move_start", "s1"));
@@ -4679,6 +4686,7 @@ esac
                 force: false,
                 deps: false,
                 rsync: false,
+                tree: false,
             };
             assert!(run_move(&t.set, &ctx, &start).await.is_err());
             // An abort is kept, so a late start is refused.

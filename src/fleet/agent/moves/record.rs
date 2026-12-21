@@ -149,6 +149,10 @@ pub struct AgentMove {
     /// and the target takes shells from here: [`crate::fleet::proto::capability::MOVE_RSYNC`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rsync: bool,
+    /// Source: move the whole work tree, the session asked to clean its build output first
+    /// ([`crate::fleet::proto::capability::MOVE_TREE`] on both ends: [`super::tree`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
     /// Source: why they went as the whole pack instead (rsync failed, …), said with the upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rsync_skipped: Option<String>,
@@ -260,6 +264,7 @@ impl AgentMove {
             deps_not_compared: false,
             deps_written: None,
             rsync: false,
+            tree: false,
             rsync_skipped: None,
             sent: None,
             rsync_done: false,
@@ -345,11 +350,13 @@ pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
     };
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
+    let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::target::TREE_JOURNAL)));
     // A source's list of the home folders it carried, should the move have ended without it.
     let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::stale::HOMES)));
     vec![
         // A target's copies of the files the move replaced, kept until the record goes.
         dir.join(format!("{id}.replaced")),
+        dir.join(format!("{id}.{}", super::target::OVERWRITTEN)),
         // Files a source sent with rsync that the move never took.
         dir.join(format!("{id}.{}", super::inbox::EXT)),
     ]

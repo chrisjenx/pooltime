@@ -101,6 +101,7 @@ mod tests {
                 head: "a".repeat(40),
                 kept: "b".repeat(40),
                 index_tree: None,
+                leave: Vec::new(),
             },
             carried: vec![PathBuf::from("docs/plan.md")],
             picked_at: Some(left_at),

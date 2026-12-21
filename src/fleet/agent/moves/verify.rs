@@ -100,7 +100,8 @@ impl std::error::Error for Mismatched {}
 pub struct Sent {
     pub rel: PathBuf,
     pub size: u64,
-    /// A file of the target's own was there already and left as it is: only its presence counts.
+    /// Only its presence counts: a file of the target's own was there already and left as it
+    /// is, or a log a process may still write to ([`super::tree::any_size`]).
     pub kept_theirs: bool,
 }
 
@@ -134,7 +135,12 @@ pub fn check(top: &Path, expected: &str, sent: &[Sent], own: &[PathBuf]) -> Resu
 
 /// `git -C top args…` with `GIT_INDEX_FILE=index` (when given), `input` on its stdin: its
 /// stdout, or an error with what it said.
-fn git(top: &Path, index: Option<&Path>, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(super) fn git(
+    top: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let mut cmd = crate::fleet::git::command();
     cmd.arg("-C")
         .arg(top)
@@ -173,7 +179,7 @@ fn git(top: &Path, index: Option<&Path>, args: &[&str], input: Option<&[u8]>) ->
     Ok(out.stdout)
 }
 
-fn nul_split(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn nul_split(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split(|b| *b == 0).filter(|p| !p.is_empty())
 }
 
