@@ -273,7 +273,8 @@ pooltime secrets add Deploy --env '.env:API_TOKEN,DB_URL'
 ```
 
 - `add <collection> [NAME…] [--env FILE:NAME,…]… [--file PATH]…` reads every value first (a
-  name the env file lacks, a file over 2 KiB, or an empty value adds nothing), then makes one
+  name the env file lacks, an env value that goes on past its line, a file over 2 KiB, or an
+  empty value adds nothing), then makes one
   Login item per key (named as the key, the value as its password) and one Secure Note per file
   (`file:~/<path>`), in the collection's organization. An item already there under the same name
   is left as it is; when its value differs from yours, that is said by name (the two are

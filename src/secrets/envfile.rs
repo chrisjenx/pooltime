@@ -4,7 +4,7 @@
 //! owner's machine ([`values`]). Names are never secret; values are only ever held as
 //! [`Secret`]s and never shown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{valid_name, Secret};
 
@@ -48,24 +48,32 @@ pub fn names(text: &str) -> Vec<String> {
 
 /// A value as a shell reads it: quoted parts joined (`'…'` literally, `"…"` with `\"`, `\\`,
 /// `\$` and `` \` `` unescaped, a backslash outside quotes taking the next character as it is),
-/// up to unquoted white space (and a ` #` comment after it).
-fn unquote(raw: &str) -> String {
+/// up to unquoted white space (and a ` #` comment after it). Whether it ends on this line too:
+/// `false` when a quote is still open, or a last backslash joins the next line to it.
+fn unquote(raw: &str) -> (String, bool) {
     let mut out = String::new();
+    let mut ends = true;
     let mut chars = raw.trim().chars();
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
+                ends = false;
                 for n in chars.by_ref() {
                     if n == '\'' {
+                        ends = true;
                         break;
                     }
                     out.push(n);
                 }
             }
             '"' => {
+                ends = false;
                 while let Some(n) = chars.next() {
                     match n {
-                        '"' => break,
+                        '"' => {
+                            ends = true;
+                            break;
+                        }
                         '\\' => match chars.next() {
                             Some(e @ ('"' | '\\' | '$' | '`')) => out.push(e),
                             Some(e) => {
@@ -78,24 +86,34 @@ fn unquote(raw: &str) -> String {
                     }
                 }
             }
-            '\\' => {
-                if let Some(n) = chars.next() {
-                    out.push(n);
-                }
-            }
+            '\\' => match chars.next() {
+                Some(n) => out.push(n),
+                None => ends = false,
+            },
             c if c.is_whitespace() => break,
             c => out.push(c),
         }
     }
-    out
+    (out, ends)
 }
 
-/// Every name's value (the last line wins, as when the file is sourced).
+/// The names with a value that goes on past its line (a key in quotes, say), of which
+/// [`values`] reads the first line only.
+pub fn unfinished(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(name_of)
+        .filter(|(_, rest)| !unquote(rest).1)
+        .map(|(n, _)| n.to_owned())
+        .collect()
+}
+
+/// Every name's value (the last line wins, as when the file is sourced). One line each: see
+/// [`unfinished`].
 pub fn values(text: &str) -> BTreeMap<String, Secret> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
         if let Some((n, rest)) = name_of(line) {
-            out.insert(n.to_owned(), Secret::new(unquote(rest)));
+            out.insert(n.to_owned(), Secret::new(unquote(rest).0));
         }
     }
     out
@@ -218,6 +236,14 @@ mod tests {
     use super::*;
 
     const FILE: &str = "# infra\nexport A_TOKEN=abc123\nB_KEY='a b'\nC_URL=\"x \\\"y\\\" $z\" \n\nD=plain # note\nnot a line\n";
+
+    #[test]
+    fn a_value_that_goes_on_past_its_line_is_unfinished() {
+        let text = "KEY=\"first\nsecond\"\nexport ONE='a\nb'\nJOIN=a\\\nb\nPLAIN=x\n\
+                    QUOTED=\"it's\" # don't\nESC=\"a\\\"b\"\nJOINED='a'\"b\"\nEMPTY=\n";
+        let got: Vec<String> = unfinished(text).into_iter().collect();
+        assert_eq!(got, ["JOIN", "KEY", "ONE"]);
+    }
 
     #[test]
     fn names_and_values() {

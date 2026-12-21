@@ -807,6 +807,19 @@ pub fn entries(spec: &Spec, home: &Path, values: Values) -> Result<Vec<Entry>> {
         if !missing.is_empty() {
             bail!("{shown} has no {}", missing.join(", "));
         }
+        let unfinished = envfile::unfinished(&text);
+        let long: Vec<&str> = names
+            .iter()
+            .filter(|n| unfinished.contains(*n))
+            .map(String::as_str)
+            .collect();
+        if !long.is_empty() {
+            bail!(
+                "{} in {shown} goes on past one line (or its quote never closes), and only one \
+                 line can be added this way: add it in Bitwarden yourself; nothing added",
+                long.join(", ")
+            );
+        }
         for n in names {
             let value = values.remove(n).expect("checked above");
             if value.expose().is_empty() {
@@ -1144,6 +1157,34 @@ esac
             !t.path().join("created-2").exists(),
             "HAVE_IT was not added"
         );
+    }
+
+    #[test]
+    fn an_env_value_past_its_line_adds_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".x.env"),
+            "A=1\nKEY=\"first\nsecond\"\nB=2\n",
+        )
+        .unwrap();
+        let read = |names: &str| {
+            let spec = Spec {
+                env: vec![(
+                    "~/.x.env".into(),
+                    home.path().join(".x.env"),
+                    names.split(',').map(String::from).collect(),
+                )],
+                ..Default::default()
+            };
+            entries(&spec, home.path(), Values::Lines(&mut no_input()))
+        };
+        let err = read("A,KEY").err().expect("refused").to_string();
+        assert!(
+            err.starts_with("KEY in ~/.x.env goes on past one line"),
+            "{err}"
+        );
+        assert!(!err.contains("first"), "{err}");
+        assert_eq!(read("A,B").unwrap().len(), 2);
     }
 
     #[test]
