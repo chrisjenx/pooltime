@@ -37,7 +37,7 @@ use ratatui::Terminal;
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
 use self::model::RowId;
-use crate::config::Paths;
+use crate::config::{Care, Level, Paths};
 use crate::fleet::agent::AgentConfig;
 use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo, Snapshot};
 use crate::util::now_ms;
@@ -101,10 +101,18 @@ enum Msg {
         peek: Option<Box<pooltime_plugin::Peek>>,
     },
     /// A level or care change was stored: the view fetches again to show it.
-    AssistantSettingStored(assistant::Scope),
-    /// A level or care change did not go through: nothing was stored, so what was sent for
-    /// `scope` is shown no longer.
-    AssistantSettingFailed(assistant::Scope),
+    AssistantSettingStored {
+        scope: assistant::Scope,
+        level: Option<Level>,
+        care: Option<Care>,
+    },
+    /// A level or care change did not go through: nothing was stored, so what was sent is
+    /// shown no longer.
+    AssistantSettingFailed {
+        scope: assistant::Scope,
+        level: Option<Level>,
+        care: Option<Care>,
+    },
     /// The server wants the owner's say before sending this answer anyway.
     AssistantConflict {
         id: i64,
@@ -653,7 +661,11 @@ fn ui_loop(
                     };
                     let msg = match set {
                         Ok(v) => {
-                            let _ = tx.send(Msg::AssistantSettingStored(scope.clone()));
+                            let _ = tx.send(Msg::AssistantSettingStored {
+                                scope: scope.clone(),
+                                level,
+                                care,
+                            });
                             Msg::Done {
                                 text: assistant::setting_words(name, &v),
                                 error: false,
@@ -663,7 +675,7 @@ fn ui_loop(
                         Err(e) => {
                             // Nothing was stored: what was sent must not show, or be stepped
                             // from.
-                            let _ = tx.send(Msg::AssistantSettingFailed(scope));
+                            let _ = tx.send(Msg::AssistantSettingFailed { scope, level, care });
                             Msg::Done {
                                 text: format!("could not change the setting: {e:#}"),
                                 error: true,
@@ -1183,8 +1195,12 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
             Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
-            Msg::AssistantSettingStored(scope) => app.assistant_setting_stored(&scope),
-            Msg::AssistantSettingFailed(scope) => app.assistant_setting_failed(&scope),
+            Msg::AssistantSettingStored { scope, level, care } => {
+                app.assistant_setting_stored(&scope, level, care);
+            }
+            Msg::AssistantSettingFailed { scope, level, care } => {
+                app.assistant_setting_failed(&scope, level, care);
+            }
             Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {
                 app.assistant_conflict(id, text, reason, now);

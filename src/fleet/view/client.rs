@@ -1211,7 +1211,8 @@ pub(super) mod tests {
     /// A client of the server at `server` (`http://host:port`) with `token`, as the view has one.
     pub(crate) fn at(server: String, token: String) -> Client {
         Client {
-            http: reqwest::Client::new(),
+            // Loopback: never through a proxy the environment names.
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             server,
             token,
         }

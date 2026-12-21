@@ -2176,8 +2176,8 @@ mod assistant {
             profile: "default".into(),
             project: "shop-app".into(),
         };
-        a.assistant_setting_stored(&scope);
-        a.assistant_setting_stored(&scope);
+        a.assistant_setting_stored(&scope, Some(Level::Safe), None);
+        a.assistant_setting_stored(&scope, Some(Level::Autopilot), None);
         with_brief(&mut a, |b| b.version += 1);
         let ov = a.assistant.overview.clone().unwrap();
         load(
@@ -2197,10 +2197,10 @@ mod assistant {
         };
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
         // The PUT failed: nothing was stored and no version will bump.
-        a.assistant_setting_failed(&scope);
+        a.assistant_setting_failed(&scope, Some(Level::Safe), None);
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
         // Another scope's failure leaves this one's step alone.
-        a.assistant_setting_failed(&Scope::Session("other".into()));
+        a.assistant_setting_failed(&Scope::Session("other".into()), Some(Level::Safe), None);
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
     }
 
@@ -2272,7 +2272,7 @@ mod assistant {
         // A fetch asked before the server stored it still has the old level: the row keeps the
         // one sent.
         let asked = a.assistant_wanted(Instant::now());
-        a.assistant_setting_stored(&shop_app());
+        a.assistant_setting_stored(&shop_app(), Some(Level::Safe), None);
         let old = capped("shop-app", "shadow", Some("shadow"), "autopilot");
         fetched(&mut a, asked.map_or(0, |r| r.seq), vec![old.clone()]);
         assert_eq!(shown_setting(&a, "shop-app").0, "safe");
@@ -2317,8 +2317,8 @@ mod assistant {
         let header = screen(&a, 140, 30);
         assert!(header.contains("shadow · strict ·"), "{header}");
         // Both stored, and a fetch asked after that has it: the server's word again.
-        a.assistant_setting_stored(&shop_app());
-        a.assistant_setting_stored(&shop_app());
+        a.assistant_setting_stored(&shop_app(), None, Some(Care::Relaxed));
+        a.assistant_setting_stored(&shop_app(), None, Some(Care::Strict));
         let req = a.assistant_wanted(Instant::now()).expect("a fetch");
         let mut row = capped("shop-app", "shadow", Some("shadow"), "autopilot");
         row.care = Care::Strict;
@@ -2346,10 +2346,108 @@ mod assistant {
         pick(&mut a, 'c');
         assert_eq!(shown_setting(&a, "shop-app").1, "relaxed");
         assert!(a.assistant_wanted(Instant::now()).is_none());
-        a.assistant_setting_failed(&shop_app());
+        a.assistant_setting_failed(&shop_app(), None, Some(Care::Relaxed));
         assert_eq!(shown_setting(&a, "shop-app").1, "normal");
         // And it reads the server again.
         assert!(a.assistant_wanted(Instant::now()).is_some());
+    }
+
+    #[test]
+    fn a_failed_level_leaves_a_care_sent_for_the_same_project_alone() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        to_project(&mut a, "shop-app");
+        pick(&mut a, 'c');
+        pick(&mut a, 'l');
+        assert_eq!(
+            shown_setting(&a, "shop-app"),
+            ("safe".into(), "relaxed".into())
+        );
+        // The level's PUT failed; the care's is still out.
+        a.assistant_setting_failed(&shop_app(), Some(Level::Safe), None);
+        assert_eq!(
+            shown_setting(&a, "shop-app"),
+            ("shadow".into(), "relaxed".into())
+        );
+        // A late answer for a PUT no longer listed marks nothing: the care's own answer, not
+        // this one, decides when a fetch replaces it.
+        a.assistant_setting_stored(&shop_app(), Some(Level::Safe), None);
+        let req = a.assistant_wanted(Instant::now()).expect("a fetch");
+        fetched(
+            &mut a,
+            req.seq,
+            vec![capped("shop-app", "shadow", Some("shadow"), "autopilot")],
+        );
+        assert_eq!(
+            shown_setting(&a, "shop-app"),
+            ("shadow".into(), "relaxed".into())
+        );
+        a.assistant_setting_stored(&shop_app(), None, Some(Care::Relaxed));
+        let req = a.assistant_wanted(Instant::now()).expect("a fetch");
+        let mut row = capped("shop-app", "shadow", Some("shadow"), "autopilot");
+        row.care = Care::Relaxed;
+        fetched(&mut a, req.seq, vec![row]);
+        assert_eq!(
+            shown_setting(&a, "shop-app"),
+            ("shadow".into(), "relaxed".into())
+        );
+        assert!(
+            a.assistant_wanted(Instant::now()).is_none(),
+            "nothing left to show"
+        );
+    }
+
+    #[test]
+    fn a_failed_refetch_after_a_stored_setting_is_asked_again() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        to_project(&mut a, "shop-app");
+        pick(&mut a, 'l');
+        a.assistant_setting_stored(&shop_app(), Some(Level::Safe), None);
+        let now = Instant::now();
+        assert!(a.assistant_wanted(now).is_some());
+        // That fetch fails, and the stream brings no newer version.
+        a.assistant_failed("could not reach the server".into(), now);
+        assert!(
+            a.assistant_wanted(now).is_none(),
+            "it waits before trying again"
+        );
+        let later = now + Duration::from_secs(60);
+        let req = a
+            .assistant_wanted(later)
+            .expect("asked again after the wait");
+        assert_eq!(shown_setting(&a, "shop-app").0, "safe");
+        fetched(
+            &mut a,
+            req.seq,
+            vec![capped("shop-app", "safe", Some("safe"), "autopilot")],
+        );
+        assert!(a.assistant_wanted(later).is_none());
+    }
+
+    #[test]
+    fn only_a_fetch_with_the_projects_shows_what_was_stored() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        to_project(&mut a, "shop-app");
+        pick(&mut a, 'l');
+        a.assistant_setting_stored(&shop_app(), Some(Level::Safe), None);
+        // A header-only fetch (a list mode's) has no rows to show it: the sent level stays.
+        let ov = a.assistant.overview.clone().unwrap();
+        a.assistant_loaded(Fetched {
+            version: a.snap.assistant.as_ref().unwrap().version,
+            seq: u64::MAX,
+            profile: None,
+            overview: ov,
+            projects: None,
+        });
+        assert_eq!(shown_setting(&a, "shop-app").0, "safe");
+    }
+
+    #[test]
+    fn request_numbers_keep_growing_across_a_reset() {
+        let mut a = on_app();
+        let first = a.assistant_wanted(Instant::now()).expect("a fetch").seq;
+        a.assistant.reset();
+        let next = a.assistant_wanted(Instant::now()).expect("a fetch").seq;
+        assert!(next > first, "{first} then {next}");
     }
 
     /// `mode_app()` with the overview's per-session levels set to `sessions`.
@@ -5883,7 +5981,10 @@ mod assistant_settings {
                 .collect(),
             ..MachineReport::default()
         };
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(format!("{base}/fleet/v1/report"))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
             .bearer_auth(&machine)
@@ -5929,7 +6030,7 @@ mod assistant_settings {
             )
             .await;
         match set {
-            Ok(_) => app.assistant_setting_stored(&scope),
+            Ok(_) => app.assistant_setting_stored(&scope, level, care),
             Err(e) => panic!("the PUT failed: {e:#}"),
         }
     }

@@ -409,8 +409,9 @@ pub struct State {
     driving: HashSet<String>,
     /// The item card that is open (it reuses [`State::draft`] as its reply line).
     card: Option<Card>,
-    /// Settings sent from the picker that no fetch has shown yet: the Projects rows, an open
-    /// card and the next `l`, `L` or `c` show them in place of what was last fetched.
+    /// Settings sent from the picker that no fetch has shown yet, one per PUT, oldest first:
+    /// the Projects rows, an open card and the next `l`, `L` or `c` show them in place of what
+    /// was last fetched.
     sent: Vec<Sent>,
     /// Requests handed out so far ([`Request::seq`]).
     asked: u64,
@@ -422,16 +423,27 @@ pub struct State {
     dismissed: Option<i64>,
 }
 
-/// A level or care sent for a scope (see [`State::sent`]).
+/// One PUT of a level or care for a scope (see [`State::sent`]).
 #[derive(Clone, Debug, PartialEq)]
 struct Sent {
     scope: Scope,
     level: Option<Level>,
     care: Option<Care>,
-    /// Its PUTs not answered yet.
-    out: u32,
-    /// The server stored it all: the first fetch numbered this or later shows it.
+    /// The server stored it: the first fetch with projects numbered this or later shows it.
+    /// `None` while the PUT is out.
     shown_from: Option<u64>,
+}
+
+impl Sent {
+    /// Whether this is the PUT out for `scope` with `level` and `care`. Its answer is matched
+    /// by what it sent: one from a PUT whose entry is gone finds nothing, or an identical PUT,
+    /// where marking either is the same.
+    fn is_out(&self, scope: &Scope, level: Option<Level>, care: Option<Care>) -> bool {
+        self.shown_from.is_none()
+            && self.scope == *scope
+            && self.level == level
+            && self.care == care
+    }
 }
 
 /// An open item card: which item, and what its own fetch brought.
@@ -473,37 +485,32 @@ impl Card {
 }
 
 impl State {
-    fn sent_to(&self, scope: &Scope) -> Option<&Sent> {
-        self.sent.iter().find(|s| s.scope == *scope)
-    }
-
-    /// The level sent for `scope` that no fetch has shown yet.
+    /// The level last sent for `scope` that no fetch has shown yet.
     fn sent_level(&self, scope: &Scope) -> Option<Level> {
-        self.sent_to(scope).and_then(|s| s.level)
+        self.sent
+            .iter()
+            .rev()
+            .filter(|s| s.scope == *scope)
+            .find_map(|s| s.level)
     }
 
-    /// The care sent for `scope` that no fetch has shown yet.
+    /// The care last sent for `scope` that no fetch has shown yet.
     fn sent_care(&self, scope: &Scope) -> Option<Care> {
-        self.sent_to(scope).and_then(|s| s.care)
+        self.sent
+            .iter()
+            .rev()
+            .filter(|s| s.scope == *scope)
+            .find_map(|s| s.care)
     }
 
     /// Note a setting being sent, and show it in its project's row at once.
     fn send(&mut self, scope: Scope, level: Option<Level>, care: Option<Care>) {
-        match self.sent.iter_mut().find(|s| s.scope == scope) {
-            Some(s) => {
-                s.level = level.or(s.level);
-                s.care = care.or(s.care);
-                s.out += 1;
-                s.shown_from = None;
-            }
-            None => self.sent.push(Sent {
-                scope,
-                level,
-                care,
-                out: 1,
-                shown_from: None,
-            }),
-        }
+        self.sent.push(Sent {
+            scope,
+            level,
+            care,
+            shown_from: None,
+        });
         self.show_sent();
     }
 
@@ -537,6 +544,9 @@ impl State {
         *self = State {
             since: self.since,
             seen: self.seen,
+            // Request numbers only grow: an answer to one asked before is never taken for one
+            // asked after.
+            asked: self.asked,
             ..State::default()
         };
     }
@@ -1351,9 +1361,12 @@ impl App {
         let st = &mut self.assistant;
         st.in_flight = false;
         st.retry_at = None;
-        // What the server stored before this fetch was asked, it shows now.
-        st.sent
-            .retain(|s| s.shown_from.is_none_or(|from| f.seq < from));
+        // What the server stored before this fetch was asked, its projects show now (a fetch
+        // for a list mode's header has none).
+        if f.projects.is_some() {
+            st.sent
+                .retain(|s| s.shown_from.is_none_or(|from| f.seq < from));
+        }
         st.fetched = Some((f.version, f.profile, f.projects.is_some()));
         st.overview = Some(f.overview);
         if let Some(projects) = f.projects {
@@ -1364,25 +1377,35 @@ impl App {
         self.assistant_fix();
     }
 
-    /// The server stored the setting sent for `scope`: the next fetch shows it, so one is
-    /// asked for now, whether or not the brief's version reaches the view.
-    pub fn assistant_setting_stored(&mut self, scope: &Scope) {
+    /// The server stored the `level` and `care` sent for `scope`: the next fetch shows them,
+    /// so one is asked for now, whether or not the brief's version reaches the view.
+    pub fn assistant_setting_stored(
+        &mut self,
+        scope: &Scope,
+        level: Option<Level>,
+        care: Option<Care>,
+    ) {
         let st = &mut self.assistant;
         let next = st.asked + 1;
-        if let Some(s) = st.sent.iter_mut().find(|s| s.scope == *scope) {
-            s.out = s.out.saturating_sub(1);
-            if s.out == 0 {
-                s.shown_from = Some(next);
-            }
+        if let Some(s) = st.sent.iter_mut().find(|s| s.is_out(scope, level, care)) {
+            s.shown_from = Some(next);
         }
         st.refetch = true;
     }
 
-    /// A setting failed, so nothing newer was stored: the rows go back to what the server has
-    /// (a fetch is asked for), and the next `l`, `L` or `c` on `scope` starts from there.
-    pub fn assistant_setting_failed(&mut self, scope: &Scope) {
+    /// The `level` and `care` sent for `scope` failed, so they were not stored: they show no
+    /// longer (what else was sent for it still does) and a fetch is asked for, so the next
+    /// `l`, `L` or `c` on `scope` starts from what the server has.
+    pub fn assistant_setting_failed(
+        &mut self,
+        scope: &Scope,
+        level: Option<Level>,
+        care: Option<Care>,
+    ) {
         let st = &mut self.assistant;
-        st.sent.retain(|s| s.scope != *scope);
+        if let Some(at) = st.sent.iter().position(|s| s.is_out(scope, level, care)) {
+            st.sent.remove(at);
+        }
         st.show_sent();
         st.refetch = true;
     }
@@ -1392,6 +1415,11 @@ impl App {
         let st = &mut self.assistant;
         st.in_flight = false;
         st.retry_at = Some(now + if shown { RETRY_SHOWN } else { RETRY_QUIET });
+        // A stored setting still waits for a fetch to show it: ask again when the wait is over,
+        // whether or not the brief's version moves meanwhile.
+        if st.sent.iter().any(|s| s.shown_from.is_some()) {
+            st.refetch = true;
+        }
         if shown {
             self.set_status(text, true, now);
         }
