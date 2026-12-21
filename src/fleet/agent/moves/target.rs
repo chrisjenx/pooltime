@@ -396,7 +396,7 @@ async fn unpack_steps(
     };
 
     let whole = manifest.extra.tree.clone();
-    let (sent, listed, expected) = match whole.clone() {
+    let sent = match whole.clone() {
         Some(t) => {
             // The whole work tree, over what git put there: in a checkout that was here before
             // (home, the main checkout) what it overwrites is kept for an abort. An earlier
@@ -420,7 +420,7 @@ async fn unpack_steps(
                 super::tree::place(&src, &to, &tt, keep.as_ref())
             })
             .await??;
-            (sent, Some(t.paths), t.hash)
+            sent
         }
         None => {
             // Back home, an ignored file the session took along and nobody changed since is
@@ -431,15 +431,14 @@ async fn unpack_steps(
                         .and_then(|h| h.picked_at.map(|at| (h.carried, at)))
                 });
             let (src, to) = (dir.join("ignored"), wt.clone());
-            let sent =
-                tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref()))
-                    .await??;
-            let expected = match &rec.home_applied {
-                Some(a) => a.to.clone(),
-                None => code.wip.clone().unwrap_or_else(|| code.head.clone()),
-            };
-            (sent, None, expected)
+            tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref())).await??
         }
+    };
+    // git's part (tracked and untracked files) against the tree the source captured, the
+    // ignored files by the sizes it sent.
+    let expected = match &rec.home_applied {
+        Some(a) => a.to.clone(),
+        None => code.wip.clone().unwrap_or_else(|| code.head.clone()),
     };
     // Before anything else is written there, and before the session can start here: the
     // checkout must hold exactly what the source captured.
@@ -453,11 +452,9 @@ async fn unpack_steps(
         vec![code.rel_cwd.join(&sched), sched]
     };
     let w = wt.clone();
-    let found = tokio::task::spawn_blocking(move || match listed {
-        Some(paths) => super::verify::check_listed(&w, &expected, &paths, &sent, &own),
-        None => super::verify::check(&w, &expected, &sent, &own),
-    })
-    .await??;
+    let found =
+        tokio::task::spawn_blocking(move || super::verify::check(&w, &expected, &sent, &own))
+            .await??;
     if !found.is_empty() {
         tracing::warn!(move_id = %id, differs = %found.detail(), "the moved checkout does not match the session's");
         return Err(super::verify::Mismatched(found).into());

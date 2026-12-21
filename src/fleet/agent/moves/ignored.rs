@@ -167,8 +167,22 @@ impl Rules {
         Rules(out)
     }
 
-    pub(super) fn has_carry(&self) -> bool {
+    fn has_carry(&self) -> bool {
         self.0.iter().any(|p| p.rule == Rule::Carry)
+    }
+
+    /// The paths `+pattern` lines name from the checkout's top: an anchored pattern's leading
+    /// segments up to its first wildcard (`+node_modules/.patches/` names
+    /// `node_modules/.patches`, `+web/dist/*.map` names `web/dist`). A pattern without a `/`, or
+    /// starting with a wildcard, names none.
+    pub(super) fn carry_roots(&self) -> Vec<PathBuf> {
+        let wild = |s: &str| s == "**" || s.contains(['*', '?']);
+        self.0
+            .iter()
+            .filter(|p| p.rule == Rule::Carry && p.anchored)
+            .map(|p| p.segs.iter().take_while(|s| !wild(s)).collect::<PathBuf>())
+            .filter(|r| !r.as_os_str().is_empty())
+            .collect()
     }
 
     /// The last rule matching `rel` (a folder when `is_dir`) or a folder it is in.
@@ -232,7 +246,7 @@ fn glob(pat: &str, name: &str) -> bool {
     p[pi..].iter().all(|c| *c == '*')
 }
 
-pub(super) fn is_skip_dir(name: &OsStr) -> bool {
+fn is_skip_dir(name: &OsStr) -> bool {
     SKIP_DIRS
         .iter()
         .chain(BUILD_DIR_NAMES.iter())
@@ -332,20 +346,16 @@ pub struct Found {
 /// [`is_skip_dir`] folders, `.DS_Store`, `.git` and other checkouts. The `.pooltime/move`
 /// rules don't apply: this is what the source keeps when it removes the checkout.
 pub fn not_build(top: &Path) -> Vec<Found> {
-    not_build_with(top, &is_skip_dir)
-}
-
-/// [`not_build`], with `build` saying which folders are build output (by name).
-pub fn not_build_with(top: &Path, build: &dyn Fn(&OsStr) -> bool) -> Vec<Found> {
     walk(top, |rel| {
-        rel.file_name().is_some_and(|n| n == ".git" || build(n))
+        rel.file_name()
+            .is_some_and(|n| n == ".git" || is_skip_dir(n))
     })
     .into_iter()
     .filter(|(rel, _)| {
         rel.file_name().is_some_and(|n| n != ".DS_Store")
             && !rel
                 .parent()
-                .is_some_and(|p| p.components().any(|c| build(c.as_os_str())))
+                .is_some_and(|p| p.components().any(|c| is_skip_dir(c.as_os_str())))
     })
     .map(|(rel, m)| Found {
         link: m

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::record::valid_id;
 use crate::fleet::claude::jobfiles::valid_job_id;
 use crate::fleet::claude::prs::parse_remote;
-use crate::fleet::claude::rewind::{snapshot_ref, utc_stamp};
+use crate::fleet::claude::rewind::{snapshot_ref, snapshot_ref_leaving, utc_stamp};
 use crate::fleet::proto::valid_github_project;
 
 /// What the source's checkout holds for a moved session.
@@ -300,6 +300,18 @@ fn moving_ref(session_id: &str, move_id: &str) -> String {
 /// `refs/pooltime/moving/<session>/<move>`. The checkout's index and files are not touched.
 /// A WIP ref left by an earlier try of the same move is replaced.
 pub fn capture(top: &Path, cwd: &Path, move_id: &str, session_id: &str) -> Result<CodeState> {
+    capture_leaving(top, cwd, move_id, session_id, &[])
+}
+
+/// [`capture`] leaving the untracked files `leave` (relative to `top`) out of the WIP commit: a
+/// whole-tree move's secrets ([`super::tree::Gathered::unsent`]).
+pub fn capture_leaving(
+    top: &Path,
+    cwd: &Path,
+    move_id: &str,
+    session_id: &str,
+    leave: &[PathBuf],
+) -> Result<CodeState> {
     if !valid_id(move_id) {
         bail!("not a move id");
     }
@@ -338,7 +350,11 @@ pub fn capture(top: &Path, cwd: &Path, move_id: &str, session_id: &str) -> Resul
         run(top, &["update-ref", "-d", &name, &old])?;
     }
     let msg = format!("pooltime: work tree of session {session_id} moving to another machine");
-    let (wip_ref, wip) = snapshot_ref(top, cwd, &name, &msg, &[])?.unzip();
+    let leave: Vec<String> = leave
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let (wip_ref, wip) = snapshot_ref_leaving(top, cwd, &name, &msg, &[], &leave)?.unzip();
 
     let mut other_unpushed = Vec::new();
     let heads = run(

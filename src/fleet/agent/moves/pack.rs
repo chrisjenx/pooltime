@@ -107,9 +107,9 @@ pub struct Extra {
     /// manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Sent>,
-    /// The whole work tree goes ([`crate::fleet::proto::capability::MOVE_TREE`]): its files are
-    /// in the `ignored/` part whatever git calls them, and the target checks them against
-    /// this ([`super::tree`]). Only for a target that takes it.
+    /// The whole work tree goes ([`crate::fleet::proto::capability::MOVE_TREE`]): its
+    /// git-ignored files are in the `ignored/` part, and the target checks them by the sizes
+    /// this declares ([`super::tree`]). Only for a target that takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<super::tree::Tree>,
 }
@@ -557,7 +557,6 @@ fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
         t.files
             .iter()
             .map(|f| &f.path)
-            .chain(&t.paths)
             .chain(t.env_files.iter().map(|e| &e.path))
     });
     let checkout: Vec<&PathBuf> = m.ignored.iter().chain(tree_files).collect();

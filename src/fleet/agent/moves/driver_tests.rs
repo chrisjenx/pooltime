@@ -3654,6 +3654,11 @@ async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old
     // in the ignored notes) stays.
     write(&w.folder.join("build/keep.txt"), "not ignored\n");
     write(&w.folder.join("notes/node_modules/x.js"), "built\n");
+    // A note in build output stays on the source and is kept there.
+    write(
+        &w.folder.join("target/notes.md"),
+        "a note in build output\n",
+    );
     let rec = w.prepared().await;
     let id = w.move_id();
     let wt = rec.workdir.clone().unwrap();
@@ -3673,8 +3678,12 @@ async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old
     assert!(t
         .files
         .iter()
-        .any(|f| f.path == Path::new("notes/plan.md") && f.ignored && f.size == 9));
-    assert!(t.paths.contains(&PathBuf::from("README.md")));
+        .any(|f| f.path == Path::new("notes/plan.md") && f.size == 9));
+    // git carries what it sees: only ignored files go as files.
+    assert!(!t
+        .files
+        .iter()
+        .any(|f| f.path == Path::new("build/keep.txt")));
 
     // The old worktree goes with `git worktree remove`, the job with `claude rm`.
     std::fs::write(
@@ -3685,9 +3694,18 @@ async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old
     source::finish(&w.src.ctx, &id).unwrap();
     let done = w.src.settle(&id).await;
     assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
-    assert_eq!(done.detail, None);
+    assert!(
+        done.detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("1 ignored file not carried was kept")),
+        "{:?}",
+        done.detail
+    );
     assert!(!w.folder.exists());
     assert!(!git(&w.repo, &["worktree", "list"]).contains(".claude/worktrees/feat"));
+    let left = w.src.ctx.file(&id, "left");
+    assert!(left.join("target/notes.md").is_file());
+    assert!(!left.join("target/big.bin").exists());
     assert!(w.src.calls().iter().any(|c| *c == format!("rm {}", w.job)));
     lock::clear_moving(&w.sid);
 }
@@ -3719,9 +3737,9 @@ async fn an_older_peer_gets_todays_ignored_files() {
     lock::clear_moving(&w.sid);
 }
 
-/// A whole-tree world whose checkout has a git-ignored `.env`, its target reading a Deploy that
-/// has `API_KEY` and (with `both`) `OTHER_KEY`.
-async fn tree_world_with_env(both: bool) -> World {
+/// A whole-tree world whose checkout has a git-ignored `.env` and an untracked, not-ignored
+/// secret, both machines reading a Deploy that has `deploy`.
+async fn tree_world_with_env(deploy: &[(&str, &str)]) -> World {
     use crate::secrets::{Entries, Keys, Secret};
     let mut w = World::new(true, false, Duration::from_secs(20)).await;
     w.whole_tree();
@@ -3733,26 +3751,42 @@ async fn tree_world_with_env(both: bool) -> World {
         &w.folder.join(".env"),
         "API_KEY=VALUE-A-FAKE\nOTHER_KEY=VALUE-B-FAKE\n",
     );
-    let deploy: DeployRead = Arc::new(move || {
-        let mut keys = BTreeMap::from([("API_KEY".to_owned(), Secret::new("VALUE-A-FAKE"))]);
-        if both {
-            keys.insert("OTHER_KEY".to_owned(), Secret::new("VALUE-B-FAKE"));
-        }
+    write(
+        &w.folder.join("config/release.properties"),
+        "keyPassword=VALUE-K-FAKE\n",
+    );
+    let keys: BTreeMap<String, Secret> = deploy
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), Secret::new(*v)))
+        .collect();
+    let read: DeployRead = Arc::new(move || {
         Ok(Entries {
-            keys: Keys::from(keys),
+            keys: Keys::from(keys.clone()),
             files: BTreeMap::new(),
         })
     });
+    let transcript = w.transcript();
+    w.src = machine_in(
+        &w.root,
+        "laptop",
+        &w.link,
+        &transcript,
+        &w.repo,
+        BTreeMap::new(),
+        Duration::from_secs(20),
+        &w.root.join("home"),
+        Some(read.clone()),
+    );
     w.tgt = machine_in(
         &w.root,
         "mini-1",
         &w.link,
-        &w.transcript(),
+        &transcript,
         &w.tgt_repo,
         BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
         Duration::from_secs(20),
         &w.root.join("home2"),
-        Some(deploy),
+        Some(read),
     );
     std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
     w
@@ -3760,7 +3794,8 @@ async fn tree_world_with_env(both: bool) -> World {
 
 #[tokio::test]
 async fn a_checkout_env_file_never_travels_and_its_keys_come_from_deploy() {
-    let w = tree_world_with_env(true).await;
+    let w =
+        tree_world_with_env(&[("API_KEY", "VALUE-A-FAKE"), ("OTHER_KEY", "VALUE-B-FAKE")]).await;
     let up = w.uploaded().await;
     let pack = up.pack.clone().unwrap();
     let bytes = w.store.lock().unwrap().uploads[&pack.upload_id].bytes();
@@ -3775,33 +3810,81 @@ async fn a_checkout_env_file_never_travels_and_its_keys_come_from_deploy() {
     assert_eq!(t.env_files.len(), 1);
     assert_eq!(t.env_files[0].path, PathBuf::from(".env"));
     assert!(up.skipped.iter().any(|s| s.path == ".env"));
+    assert!(up
+        .skipped
+        .iter()
+        .any(|s| s.path == "config/release.properties"));
+    // The untracked secret is not in the WIP commit either.
+    let wip = up.code.clone().unwrap().wip.unwrap();
+    let listed = git(&w.repo, &["ls-tree", "-r", "--name-only", &wip]);
+    assert!(listed.contains("new.txt"), "{listed}");
+    assert!(!listed.contains("release.properties"), "{listed}");
 
     target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
     let rec = w.tgt.settle(&w.move_id()).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
-    let env = std::fs::read_to_string(rec.workdir.unwrap().join(".env")).unwrap();
+    let wt = rec.workdir.unwrap();
+    let env = std::fs::read_to_string(wt.join(".env")).unwrap();
     assert!(
         env.contains("VALUE-A-FAKE") && env.contains("VALUE-B-FAKE"),
         "{}",
         env.len()
     );
+    assert!(!wt.join("config/release.properties").exists());
+
+    // The source keeps both secrets, and its worktree (its secrets aside, as captured) goes.
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let done = w.src.settle(&id).await;
+    assert_eq!(
+        done.step,
+        MoveStep::Done,
+        "{:?} {:?}",
+        done.error,
+        done.detail
+    );
+    assert!(!w.folder.exists());
+    let left = w.src.ctx.file(&id, "left");
+    assert!(left.join(".env").is_file());
+    assert!(left.join("config/release.properties").is_file());
     lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
-async fn a_checkout_env_key_missing_from_deploy_fails_before_the_switch() {
-    let w = tree_world_with_env(false).await;
-    let up = w.uploaded().await;
-    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.unwrap())).unwrap();
-    let failed = w.tgt.settle(&w.move_id()).await;
-    assert_eq!(failed.step, MoveStep::Failed);
-    let err = failed.error.unwrap();
-    assert!(
-        err.contains("pooltime secrets add Deploy --env .env:OTHER_KEY ;"),
-        "{err}"
-    );
-    assert!(!err.contains("VALUE-") && !err.contains("API_KEY"), "{err}");
-    lock::clear_moving(&w.sid);
+async fn a_checkout_env_key_missing_or_different_in_deploy_refuses_before_the_wind_down() {
+    for (deploy, said) in [
+        (
+            [("API_KEY", "VALUE-A-FAKE"), ("UNRELATED", "VALUE-U-FAKE")],
+            ".env: OTHER_KEY (missing)",
+        ),
+        (
+            [("API_KEY", "VALUE-A-FAKE"), ("OTHER_KEY", "VALUE-X-FAKE")],
+            ".env: OTHER_KEY (different)",
+        ),
+    ] {
+        let w = tree_world_with_env(&deploy).await;
+        std::fs::write(
+            w.src.fake.join("agents.json"),
+            std::fs::read_to_string(w.src.fake.join("agents-idle.json")).unwrap(),
+        )
+        .unwrap();
+        w.start(false);
+        let rec = w.src.settle(&w.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Failed);
+        let err = rec.error.unwrap();
+        assert!(err.contains(said), "{err}");
+        assert!(err.contains("Bitwarden's Deploy"), "{err}");
+        assert!(!err.contains("VALUE-") && !err.contains("API_KEY"), "{err}");
+        // Nothing was said to the session, nothing stopped.
+        let calls = w.src.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("respawn") || c.starts_with("stop")),
+            "{calls:?}"
+        );
+        lock::clear_moving(&w.sid);
+    }
 }
 
 #[tokio::test]

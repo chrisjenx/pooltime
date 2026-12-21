@@ -987,26 +987,121 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, scan: bool) -> Kind {
     }
 }
 
-/// What a git-ignored file in a moved session's checkout is, for the whole-tree gather
-/// ([`super::tree`]): [`kind`] without the scan of the whole file and without the name alone
-/// (a checkout's `auth.ts` is code): a [`sensitive`] name, or a private file holding key
-/// material or named like a key and shaped like a raw one, is a secret; any other file holding
-/// key material (a credential marker in its first bytes), or shaped and named like a key, may
-/// be one. Neither is ever copied. `None`: a plain file.
+/// What a file of a moved session's checkout that git does not track is, for the whole-tree
+/// gather ([`super::tree`]): [`kind`] in full (the name alone, key material, a raw key, and a
+/// credential anywhere in it), and besides, in a config-shaped file ([`config_shaped`]), a line
+/// that sets a password, secret, token or key (`storePassword=…`). `Some(true)`: a secret,
+/// `Some(false)`: maybe one; neither is ever copied. `None`: a plain file.
+///
+/// One exception: source code named like a key (`auth.ts`, `token_count.rs`) is code a session
+/// writes; it goes unless it holds key material or a credential.
 pub(super) fn checkout_secret(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Option<bool> {
-    if sensitive(rel) {
-        return Some(true);
+    match kind(abs, rel, meta, true) {
+        Kind::Secret => Some(true),
+        Kind::Private if source_code(rel) && !holds_key(abs, meta) => None,
+        Kind::Private => Some(false),
+        Kind::Data if config_shaped(rel) && sets_credential(abs) => Some(false),
+        Kind::Data => None,
     }
+}
+
+/// Whether `rel` is a source file by its extension.
+fn source_code(rel: &Path) -> bool {
+    const EXT: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "kt", "kts", "java", "swift",
+        "m", "mm", "c", "cc", "cpp", "h", "hpp", "cs", "rb", "php", "ex", "exs", "erl", "dart",
+        "scala", "clj", "hs", "zig", "lua", "vue", "svelte",
+    ];
+    rel.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| EXT.contains(&e))
+}
+
+/// Whether the file `abs` holds key material in its first bytes, looks like a raw key while
+/// private, or holds a credential anywhere: what makes a file a secret besides its name.
+fn holds_key(abs: &Path, meta: &std::fs::Metadata) -> bool {
     let h = head(abs);
     let material = KEY_MATERIAL
         .iter()
         .any(|k| String::from_utf8_lossy(&h).contains(k));
-    let shaped = key_like(rel) && raw_key(&h, meta.len());
     let private = meta.permissions().mode() & 0o077 == 0;
-    if material || shaped {
-        return Some(private);
+    material || (private && raw_key(&h, meta.len())) || holds_credentials(abs)
+}
+
+/// Whether `rel` is named like a config or script file whose `NAME=value` lines may set a
+/// credential: `*.properties`, `*.ini`, `*.cfg`, `*.conf`, `*.toml`, `*.yml`, `*.yaml`, a shell
+/// script, or a file without an extension (`.secrets`).
+fn config_shaped(rel: &Path) -> bool {
+    let n = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext = n.trim_start_matches('.').rsplit_once('.').map(|(_, e)| e);
+    match ext {
+        None => true,
+        Some(e) => matches!(
+            e,
+            "properties"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "toml"
+                | "yml"
+                | "yaml"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "env"
+                | "local"
+        ),
     }
-    None
+}
+
+/// The most of a config file [`sets_credential`] reads.
+const CONFIG_READ: u64 = 1 << 20;
+
+/// Whether the file `abs` has a line `NAME=value` or `NAME: value` (after an optional `export`)
+/// whose name holds `password`, `passwd`, `pwd`, `secret`, `token`, `apikey`, `api_key`,
+/// `private_key` or `credential` and whose value is not empty. A file too big or not text
+/// counts as not.
+fn sets_credential(abs: &Path) -> bool {
+    const WORDS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "apikey",
+        "api_key",
+        "api-key",
+        "private_key",
+        "privatekey",
+        "credential",
+    ];
+    let Ok(f) = std::fs::File::open(abs) else {
+        return false;
+    };
+    let mut text = String::new();
+    if f.take(CONFIG_READ).read_to_string(&mut text).is_err() {
+        return false;
+    }
+    text.lines().any(|line| {
+        let l = line.trim();
+        let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
+        let Some(at) = l.find(['=', ':']) else {
+            return false;
+        };
+        let (name, value) = (l[..at].trim(), l[at + 1..].trim());
+        let ident = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+        let low = name.to_ascii_lowercase();
+        ident
+            && WORDS.iter().any(|w| low.contains(w))
+            && !value.is_empty()
+            && !matches!(value, "\"\"" | "''" | "~" | "null")
+    })
 }
 
 /// The files of a store that only works whole, in a carried folder `fabs` (home-relative

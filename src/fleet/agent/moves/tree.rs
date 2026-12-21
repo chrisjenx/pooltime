@@ -1,31 +1,36 @@
 //! The whole work tree a move carries when both ends move it whole
-//! ([`crate::fleet::proto::capability::MOVE_TREE`]): every file of the checkout (tracked,
-//! untracked and git-ignored) less
-//! - `/.git` (another checkout inside it, a nested repo or a submodule's, refuses the move;
-//!   other sessions' worktrees under `.claude/worktrees/` are left alone),
-//! - excludes, which apply **only to git-ignored paths** (a tracked or untracked file under
-//!   `build/` always goes): the known build and cache folders ([`BUILD_DIRS`],
-//!   [`BUILD_PREFIXES`], [`BUILD_SUFFIXES`]) at any depth, the project's own `.pooltime/move`
-//!   `-pattern` lines (a `+pattern` line carries a file in a build folder after all; the syntax
-//!   is [`super::ignored`]'s), `.DS_Store` and Claude Code's schedule files (the move writes
-//!   those itself),
-//! - secrets: git-ignored files [`super::deps::checkout_secret`] calls a secret or maybe one
-//!   (`.env*`, keys, credential markers) are listed, never copied; an env file's key names go
-//!   in the manifest and the target restores its keys from Bitwarden's Deploy collection,
-//! - links: listed, never copied (an inbox refuses them; git carries the tracked ones).
+//! ([`crate::fleet::proto::capability::MOVE_TREE`]). git carries what it sees (tracked and
+//! untracked, not-ignored files: the bundle and the WIP commit, checked on the target against
+//! the WIP tree); the git-ignored files go as files beside it (in the pack's or inbox's
+//! `ignored/` part, checked on the target by the sizes the manifest declares), less
+//! - `/.git` (another checkout inside the checkout, a nested repo or a submodule's, refuses the
+//!   move, unless it is in an excluded folder; other sessions' worktrees under
+//!   `.claude/worktrees/` are left alone),
+//! - build output: only folders git ignores whole, by name ([`BUILD_DIRS`], [`BUILD_PREFIXES`],
+//!   [`BUILD_SUFFIXES`]), the generic names ([`MARKED`]) only beside their ecosystem's marker
+//!   file. A `+pattern` line of `.pooltime/move` naming a path from the top carries files in one
+//!   after all (only the paths it names are looked into); notes-like files and secrets in one
+//!   (`*.md`, `*.txt`, `.env*`, [`crate::fleet::agent::files::sensitive`]) are kept on the source
+//!   when it cleans up, never lost with the worktree (dependency stores, [`DEP_STORES`], are not
+//!   looked into),
+//! - the project's own `.pooltime/move` `-pattern` lines (kept on the source too),
+//! - `.DS_Store` and Claude Code's schedule files (the move writes those itself),
+//! - secrets: any file git does not track that [`super::deps::checkout_secret`] calls a secret
+//!   or maybe one is listed, kept on the source and never sent, and an untracked one is left out
+//!   of the WIP commit too ([`Gathered::unsent`]); an env file's keys, once the source found
+//!   them in Bitwarden's Deploy collection with the same values ([`deploy_refusal`]), are
+//!   restored there on the target,
+//! - links git ignores: listed and kept on the source, never sent.
 //!
-//! The files go in the pack's `ignored/` part (or the inbox's, with rsync) under their path in
-//! the checkout, whatever git calls them. There are no size caps: the check measures the whole
-//! (after excludes) against the target's disk and the transport's limit.
+//! There are no size caps: the check measures the whole (after excludes) against the target's
+//! disk and the transport's limit.
 //!
-//! The target ([`place`]) copies them over the checkout the session's commit was put in: git
-//! first, then the files; nothing is deleted. In a checkout that was there already (the one the
-//! session left, or the main checkout), an ignored file it overwrites, or makes, is journaled
-//! and its old copy kept beside the move's record, so an abort puts it back. Then the verify
-//! ([`super::verify::check_listed`]) hashes exactly the source's list of the paths git sees
-//! ([`Tree::paths`]) against its tree hash, and finds every ignored file at its size.
+//! The target ([`place`]) copies the files over the checkout the session's commit was put in:
+//! git first, then the files; nothing is deleted. In a checkout that was there already (the one
+//! the session left, or the main checkout), a file it overwrites, or makes, is journaled and its
+//! old copy kept beside the move's record, so an abort puts it back.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -39,20 +44,22 @@ use super::ignored::{Rule, Rules};
 use super::verify;
 use crate::fleet::proto::Skipped;
 
-/// Build output, dependency and cache folders a move never copies when git ignores them, by
-/// name at any depth. One list for every ecosystem:
+/// Build output, dependency and cache folders a move never copies when git ignores them whole,
+/// by name at any depth. One list for every ecosystem:
 /// - node and the web: `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache`,
 ///   `.vite`, `.angular`, `.expo`, `dist`, `out`, `coverage`, `.cache`;
 /// - rust: `target`;
 /// - gradle, java, kotlin and android: `build`, `.gradle`, `.kotlin`, `.cxx`,
 ///   `.externalNativeBuild`;
 /// - iOS, Xcode and swift: `DerivedData`, `Pods`, `Carthage`, `.build`, `.swiftpm`;
-/// - go and php: `vendor`;
+/// - go, php and ruby: `vendor`;
 /// - python: `__pycache__`, `.venv`, `venv`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`,
 ///   `.tox`, `.nox`, `.eggs`, `.ipynb_checkpoints`, `htmlcov`;
-/// - elixir: `_build`, `deps`; dart and flutter: `.dart_tool`; terraform: `.terraform`;
-///   haskell: `.stack-work`, `dist-newstyle`; zig: `zig-cache`, `.zig-cache`, `zig-out`;
-///   cmake: `CMakeFiles`.
+/// - elixir and erlang: `_build`, `deps`; dart and flutter: `.dart_tool`; terraform:
+///   `.terraform`; haskell: `.stack-work`, `dist-newstyle`; zig: `zig-cache`, `.zig-cache`,
+///   `zig-out`; cmake: `CMakeFiles`.
+///
+/// The generic names count only beside their marker ([`MARKED`]).
 pub const BUILD_DIRS: &[&str] = &[
     "node_modules",
     ".next",
@@ -106,13 +113,65 @@ pub const BUILD_DIRS: &[&str] = &[
 pub const BUILD_PREFIXES: &[&str] = &["bazel-", "cmake-build-"];
 /// Ignored build folders by the end of their name: python's package metadata.
 pub const BUILD_SUFFIXES: &[&str] = &[".egg-info"];
+/// Generic names that are build output only beside one of their ecosystem's files (in the
+/// folder that holds them): `deps` (elixir, erlang), `vendor` (go, php, ruby), `dist`, `out` and
+/// `coverage` (node), `build` (gradle, cmake, node).
+pub const MARKED: &[(&str, &[&str])] = &[
+    ("deps", &["mix.exs", "rebar.config"]),
+    ("vendor", &["go.mod", "composer.json", "Gemfile"]),
+    ("dist", &["package.json"]),
+    ("out", &["package.json"]),
+    ("coverage", &["package.json"]),
+    (
+        "build",
+        &[
+            "build.gradle",
+            "build.gradle.kts",
+            "CMakeLists.txt",
+            "package.json",
+        ],
+    ),
+];
+/// Excluded folders that hold other people's code or caches, never looked into for notes
+/// (only for the paths a `+pattern` names).
+pub const DEP_STORES: &[&str] = &[
+    "node_modules",
+    "Pods",
+    "Carthage",
+    "vendor",
+    "deps",
+    ".venv",
+    "venv",
+    ".tox",
+    ".nox",
+    ".eggs",
+    ".terraform",
+    ".dart_tool",
+    ".gradle",
+    ".stack-work",
+    ".build",
+    ".swiftpm",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".parcel-cache",
+    ".turbo",
+    ".angular",
+    ".expo",
+    ".vite",
+    ".ipynb_checkpoints",
+    "zig-cache",
+    ".zig-cache",
+];
 /// The most files left behind the manifest names (past it, the last entry counts the rest).
 const LEFT_MAX: usize = 50;
-/// The biggest env file whose key names are read.
+/// The biggest env file whose keys are read.
 const ENV_READ_MAX: u64 = 256 << 10;
 
 /// Whether `name` is a build or cache folder's ([`BUILD_DIRS`], [`BUILD_PREFIXES`],
-/// [`BUILD_SUFFIXES`]).
+/// [`BUILD_SUFFIXES`]), by its name alone.
 pub fn is_build_dir(name: &OsStr) -> bool {
     let Some(n) = name.to_str() else {
         return false;
@@ -124,30 +183,61 @@ pub fn is_build_dir(name: &OsStr) -> bool {
             .any(|s| n.ends_with(s) && n.len() > s.len())
 }
 
-/// A file the move copies.
+/// Whether the folder `rel` of `top` (one git ignores whole) is build output: named so
+/// ([`is_build_dir`]), and a generic name ([`MARKED`]) beside its marker.
+pub fn build_folder(top: &Path, rel: &Path) -> bool {
+    let Some(name) = rel.file_name() else {
+        return false;
+    };
+    if !is_build_dir(name) {
+        return false;
+    }
+    match MARKED.iter().find(|(n, _)| name == *n) {
+        None => true,
+        Some((_, markers)) => {
+            let beside = top.join(rel.parent().unwrap_or(Path::new("")));
+            markers.iter().any(|m| beside.join(m).is_file())
+        }
+    }
+}
+
+/// Whether a file in an excluded folder is kept on the source when it cleans up: notes
+/// (`*.md`, `*.txt`), env files (`.env*`) and secrets by name.
+fn notes_like(rel: &Path) -> bool {
+    let n = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    n.ends_with(".md")
+        || n.ends_with(".txt")
+        || n.starts_with(".env")
+        || crate::fleet::agent::files::sensitive(rel)
+}
+
+/// Whether the target checks only that `rel` is there, not its size: a log, which a process
+/// may still be writing to.
+pub fn any_size(rel: &Path) -> bool {
+    rel.extension().is_some_and(|e| e == "log")
+}
+
+/// A git-ignored file the move copies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeFile {
     /// Relative to the checkout's top.
     pub path: PathBuf,
-    /// Its size when it was gathered (the session was stopped).
+    /// Its size when it was gathered (the session was stopped): the target must have it at
+    /// this size (a log only there: [`any_size`]).
     pub size: u64,
-    /// git ignores it: the target must have it at this size (git's own are checked by hash).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ignored: bool,
 }
 
-/// What the manifest says of the work tree a move carries whole ([`super::pack::Extra::tree`]).
+/// What the manifest says of the work tree a move carries whole ([`super::pack::Extra::tree`]):
+/// git's part is the bundle and WIP commit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tree {
-    /// Every file copied (in the pack's or inbox's `ignored/` part).
+    /// The git-ignored files copied (in the pack's or inbox's `ignored/` part).
     pub files: Vec<TreeFile>,
-    /// The paths git sees on the source (tracked and untracked, not ignored; submodules
-    /// aside), relative to the checkout: the target hashes exactly these.
-    pub paths: Vec<PathBuf>,
-    /// Their tree on the source (the WIP commit's, else HEAD's).
-    pub hash: String,
-    /// Env files the session's checkout has (git-ignored, never copied), with their key names:
-    /// the target restores the keys from Bitwarden's Deploy collection.
+    /// Env files of the checkout (never copied), with the keys the source found in Bitwarden's
+    /// Deploy collection with its values: the target restores those.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_files: Vec<EnvNeed>,
 }
@@ -155,15 +245,21 @@ pub struct Tree {
 /// What [`gather`] found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Gathered {
+    /// The git-ignored files to copy.
     pub files: Vec<TreeFile>,
-    /// Left on the source, and why: secrets, links, odd names (at most [`LEFT_MAX`]).
+    /// Left on the source, and why (at most [`LEFT_MAX`]).
     pub left: Vec<Skipped>,
+    /// Every file or folder (relative) the source keeps when it cleans up: what is left, not
+    /// build output.
+    pub keep: Vec<PathBuf>,
+    /// Untracked, not-ignored files left out of the WIP commit (secrets).
+    pub unsent: Vec<PathBuf>,
     pub env_files: Vec<EnvNeed>,
     /// Other checkouts inside it (a nested repo, a submodule's): the move is refused.
     pub nested: Vec<PathBuf>,
-    /// Paths git sees whose name is not UTF-8 (a manifest can't name them): refused.
+    /// Paths whose name is not UTF-8 (a manifest can't name them): refused.
     pub odd_names: usize,
-    /// The files' bytes in all.
+    /// The copied files' bytes in all.
     pub bytes: u64,
 }
 
@@ -213,20 +309,222 @@ fn rel_of(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(bytes.strip_suffix(b"/").unwrap_or(bytes)))
 }
 
+/// The gather's state.
+struct Walk<'a> {
+    top: &'a Path,
+    rules: Rules,
+    /// The paths `+pattern` lines name from the top.
+    roots: Vec<PathBuf>,
+    g: Gathered,
+    left: Vec<Skipped>,
+    /// Every git-ignored file taken (listed or walked), once.
+    seen: BTreeSet<PathBuf>,
+}
+
+impl Walk<'_> {
+    fn nested(&mut self, rel: PathBuf) {
+        if !in_worktrees(&rel) {
+            self.g.nested.push(rel);
+        }
+    }
+
+    fn leave(&mut self, rel: &Path, bytes: u64, why: &str) {
+        self.left.push(Skipped {
+            path: rel.to_string_lossy().into_owned(),
+            bytes,
+            why: why.to_owned(),
+        });
+        self.g.keep.push(rel.to_path_buf());
+    }
+
+    /// A file git does not track (`ignored`: git ignores it), not a link: a secret is left
+    /// (an env file's keys noted); `true` for a plain file.
+    fn plain(&mut self, rel: &Path, m: &std::fs::Metadata, ignored: bool) -> bool {
+        let abs = self.top.join(rel);
+        let Some(secret) = super::deps::checkout_secret(&abs, rel, m) else {
+            return true;
+        };
+        if !ignored {
+            self.g.unsent.push(rel.to_path_buf());
+        }
+        let name = rel.file_name().unwrap_or_default();
+        let env = secret
+            && name.to_str().is_some_and(crate::secrets::envfile::env_name)
+            && m.len() <= ENV_READ_MAX;
+        let text = env
+            .then(|| std::fs::read_to_string(&abs).ok())
+            .flatten()
+            .filter(|t| crate::secrets::envfile::is_env_file(t));
+        match text {
+            Some(t) => {
+                self.g.env_files.push(EnvNeed {
+                    path: rel.to_path_buf(),
+                    keys: crate::secrets::envfile::names(&t),
+                });
+                self.leave(
+                    rel,
+                    m.len(),
+                    "an env file: never copied; its keys come from Bitwarden's Deploy collection",
+                )
+            }
+            None if secret => self.leave(rel, m.len(), "a secret: never copied"),
+            None => self.leave(rel, m.len(), "may hold a secret: never copied"),
+        }
+        false
+    }
+
+    /// The git-ignored file `rel`, not in an excluded folder.
+    fn ignored_file(&mut self, rel: PathBuf) {
+        if !self.seen.insert(rel.clone()) {
+            return;
+        }
+        let Ok(m) = std::fs::symlink_metadata(self.top.join(&rel)) else {
+            return;
+        };
+        let name = rel.file_name().unwrap_or_default();
+        if name == ".DS_Store" || schedule_file(&rel) {
+            return;
+        }
+        if rel.to_str().is_none() {
+            self.g.odd_names += 1;
+            return;
+        }
+        if self.rules.check(&rel, false) == Some(Rule::Leave) {
+            return self.leave(&rel, m.len(), "left by .pooltime/move");
+        }
+        if m.is_symlink() {
+            return self.leave(&rel, m.len(), "a link: never copied");
+        }
+        if !m.is_file() {
+            return;
+        }
+        if self.plain(&rel, &m, true) {
+            self.g.bytes += m.len();
+            self.g.files.push(TreeFile {
+                path: rel,
+                size: m.len(),
+            });
+        }
+    }
+
+    /// The folder `dir` git ignores whole (or one in it), walked.
+    fn ignored_dir(&mut self, dir: PathBuf) {
+        let mut stack = vec![dir];
+        while let Some(dir) = stack.pop() {
+            let abs = self.top.join(&dir);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => {
+                    self.ignored_file(dir);
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            if std::fs::symlink_metadata(abs.join(".git")).is_ok() {
+                // Another checkout (another session's worktree is left alone).
+                self.nested(dir);
+                continue;
+            }
+            if dir.to_str().is_none() {
+                self.g.odd_names += 1;
+                continue;
+            }
+            if self.rules.check(&dir, true) == Some(Rule::Leave) {
+                self.leave(&dir, 0, "left by .pooltime/move");
+                continue;
+            }
+            if build_folder(self.top, &dir) {
+                self.excluded(&dir);
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&abs) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let rel = dir.join(e.file_name());
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(rel),
+                    Ok(_) => self.ignored_file(rel),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    /// The build folder `dir`: looked into once, for the files under a path a `+pattern` names
+    /// (copied) and, unless it is a dependency store, notes and secrets (kept on the source).
+    /// Another checkout in it is passed over.
+    fn excluded(&mut self, dir: &Path) {
+        let store = dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|n| DEP_STORES.contains(&n));
+        // `+node_modules/`: the folder itself is carried.
+        let whole = self.rules.check(dir, true) == Some(Rule::Carry);
+        let starts: Vec<PathBuf> = if store && !whole {
+            self.roots
+                .iter()
+                .filter(|r| r.starts_with(dir))
+                .cloned()
+                .collect()
+        } else {
+            vec![dir.to_path_buf()]
+        };
+        let mut stack = starts;
+        let mut done: BTreeSet<PathBuf> = BTreeSet::new();
+        while let Some(at) = stack.pop() {
+            if !done.insert(at.clone()) {
+                continue;
+            }
+            let abs = self.top.join(&at);
+            let Ok(m) = std::fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if m.is_dir() {
+                if at != dir && std::fs::symlink_metadata(abs.join(".git")).is_ok() {
+                    continue;
+                }
+                let Ok(rd) = std::fs::read_dir(&abs) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    stack.push(at.join(e.file_name()));
+                }
+                continue;
+            }
+            if at.to_str().is_none() || !self.seen.insert(at.clone()) {
+                continue;
+            }
+            let carry = (whole || self.roots.iter().any(|r| at.starts_with(r)))
+                && self.rules.check(&at, false) == Some(Rule::Carry);
+            if carry {
+                self.seen.remove(&at);
+                self.ignored_file(at);
+            } else if !store && m.is_file() && notes_like(&at) {
+                self.leave(
+                    &at,
+                    m.len(),
+                    "in a build folder: kept on this machine, not moved",
+                );
+            }
+        }
+    }
+}
+
 /// Gather the whole work tree of the checkout `top` (a blocking call; reads only).
 pub fn gather(top: &Path) -> Result<Gathered> {
     let rules = Rules::load(top);
-    let mut g = Gathered::default();
-    let mut left: Vec<Skipped> = Vec::new();
-    let nested = |g: &mut Gathered, rel: PathBuf| {
-        if !in_worktrees(&rel) {
-            g.nested.push(rel);
-        }
+    let roots = rules.carry_roots();
+    let mut w = Walk {
+        top,
+        rules,
+        roots,
+        g: Gathered::default(),
+        left: Vec::new(),
+        seen: BTreeSet::new(),
     };
 
-    // What git sees: tracked (a submodule as a gitlink), then untracked and not ignored (a
-    // nested repo as `dir/`).
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    // Tracked: git carries them; a submodule (a gitlink) with a checkout refuses.
     let cached = verify::git(top, None, &["ls-files", "-z", "-s"], None)
         .context("listing the checkout's files")?;
     for entry in verify::nul_split(&cached) {
@@ -234,14 +532,16 @@ pub fn gather(top: &Path) -> Result<Gathered> {
             continue;
         };
         let rel = rel_of(&entry[tab + 1..]);
-        if entry.starts_with(b"160000 ") {
-            if std::fs::symlink_metadata(top.join(&rel).join(".git")).is_ok() {
-                nested(&mut g, rel);
-            }
-            continue;
+        if entry.starts_with(b"160000 ")
+            && std::fs::symlink_metadata(top.join(&rel).join(".git")).is_ok()
+        {
+            w.nested(rel);
+        } else if rel.to_str().is_none() {
+            w.g.odd_names += 1;
         }
-        seen.insert(rel);
     }
+    // Untracked, not ignored: git carries them in the WIP commit, but for secrets (a nested
+    // repo shows as `dir/`).
     let others = verify::git(
         top,
         None,
@@ -252,32 +552,22 @@ pub fn gather(top: &Path) -> Result<Gathered> {
     for entry in verify::nul_split(&others) {
         let rel = rel_of(entry);
         if entry.ends_with(b"/") {
-            nested(&mut g, rel);
-        } else {
-            seen.insert(rel);
-        }
-    }
-    for rel in seen {
-        let Ok(m) = std::fs::symlink_metadata(top.join(&rel)) else {
-            continue;
-        };
-        // git carries a link it sees; a submodule's folder or the like is not a file.
-        if !m.is_file() || schedule_file(&rel) {
+            w.nested(rel);
             continue;
         }
         if rel.to_str().is_none() {
-            g.odd_names += 1;
+            w.g.odd_names += 1;
             continue;
         }
-        g.bytes += m.len();
-        g.files.push(TreeFile {
-            path: rel,
-            size: m.len(),
-            ignored: false,
-        });
+        match std::fs::symlink_metadata(top.join(&rel)) {
+            Ok(m) if m.is_file() && !schedule_file(&rel) => {
+                w.plain(&rel, &m, false);
+            }
+            _ => {}
+        }
     }
 
-    // What git ignores: whole folders, walked here, and files.
+    // Ignored: folders git ignores whole, walked, and files.
     let ignored = verify::git(
         top,
         None,
@@ -288,61 +578,42 @@ pub fn gather(top: &Path) -> Result<Gathered> {
             "--ignored",
             "--exclude-standard",
             "--directory",
+            "--no-empty-directory",
         ],
         None,
     )
     .context("listing the checkout's ignored files")?;
-    let excluded_dir = |rel: &Path| {
-        rules.check(rel, true) == Some(Rule::Leave)
-            || (!rules.has_carry() && rel.file_name().is_some_and(is_build_dir))
-    };
-    let mut stack: Vec<PathBuf> = Vec::new();
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs = BTreeSet::new();
+    let mut files = BTreeSet::new();
     for entry in verify::nul_split(&ignored) {
         let rel = rel_of(entry);
         if entry.ends_with(b"/") {
-            stack.push(rel);
+            dirs.insert(rel);
         } else {
-            files.push(rel);
+            files.insert(rel);
         }
     }
-    while let Some(dir) = stack.pop() {
-        let abs = top.join(&dir);
-        match std::fs::symlink_metadata(&abs) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => {
-                files.push(dir);
-                continue;
-            }
-            Err(_) => continue,
-        }
-        // Another checkout (another session's worktree is left alone).
-        if std::fs::symlink_metadata(abs.join(".git")).is_ok() {
-            nested(&mut g, dir);
-            continue;
-        }
-        if excluded_dir(&dir) {
-            continue;
-        }
-        let Ok(rd) = std::fs::read_dir(&abs) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let rel = dir.join(e.file_name());
-            match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(rel),
-                Ok(_) => files.push(rel),
-                Err(_) => {}
-            }
-        }
+    for d in dirs {
+        w.ignored_dir(d);
     }
-    for rel in files {
-        ignored_file(top, &rel, &rules, &mut g, &mut left);
+    for f in files {
+        w.ignored_file(f);
     }
 
+    let Walk {
+        mut g, mut left, ..
+    } = w;
     g.files.sort_by(|a, b| a.path.cmp(&b.path));
+    g.files.dedup_by(|a, b| a.path == b.path);
     g.nested.sort();
+    g.nested.dedup();
+    g.keep.sort();
+    g.keep.dedup();
+    g.unsent.sort();
+    g.unsent.dedup();
+    g.env_files.sort_by(|a, b| a.path.cmp(&b.path));
     left.sort_by(|a, b| a.path.cmp(&b.path));
+    left.dedup_by(|a, b| a.path == b.path);
     if left.len() > LEFT_MAX {
         let rest = left.split_off(LEFT_MAX - 1);
         left.push(Skipped {
@@ -355,94 +626,59 @@ pub fn gather(top: &Path) -> Result<Gathered> {
     Ok(g)
 }
 
-/// Take the git-ignored file `rel` of `top` into `g`: copied, listed in `left`, or neither (an
-/// excluded one).
-fn ignored_file(top: &Path, rel: &Path, rules: &Rules, g: &mut Gathered, left: &mut Vec<Skipped>) {
-    let abs = top.join(rel);
-    let Ok(m) = std::fs::symlink_metadata(&abs) else {
-        return;
+/// Why the env files `envs` of the checkout `top` can't have their keys restored from Deploy
+/// (`read`) on the target: a key Deploy lacks, or holds with another value than the file here,
+/// names the files and keys (never a value). `None`: every key is there as it is here.
+pub fn deploy_refusal(
+    top: &Path,
+    envs: &[EnvNeed],
+    read: &dyn Fn() -> Result<crate::secrets::Entries>,
+) -> Option<String> {
+    if envs.iter().all(|e| e.keys.is_empty()) {
+        return None;
+    }
+    let without = "or add a `-` line for the file to the checkout's `.pooltime/move` to move \
+                   without it";
+    let entries = match read() {
+        Ok(e) => e,
+        Err(e) => {
+            return Some(format!(
+                "the session's checkout has env files whose keys must be in Bitwarden's Deploy \
+                 collection, and reading it here failed: {e:#}. Make it readable here, \
+                 {without}"
+            ))
+        }
     };
-    let name = rel.file_name().unwrap_or_default();
-    if name == ".DS_Store" || schedule_file(rel) {
-        return;
-    }
-    let rule = rules.check(rel, false);
-    if rule == Some(Rule::Leave) {
-        return;
-    }
-    let in_build = rel
-        .parent()
-        .is_some_and(|p| p.components().any(|c| is_build_dir(c.as_os_str())));
-    if in_build && rule != Some(Rule::Carry) {
-        return;
-    }
-    let shown = rel.to_string_lossy().into_owned();
-    let mut leave = |why: &str| {
-        left.push(Skipped {
-            path: shown.clone(),
-            bytes: m.len(),
-            why: why.to_owned(),
-        })
-    };
-    if m.is_symlink() {
-        return leave("a link: never copied");
-    }
-    if !m.is_file() {
-        return;
-    }
-    if rel.to_str().is_none() {
-        return leave("its name is not UTF-8");
-    }
-    match super::deps::checkout_secret(&abs, rel, &m) {
-        Some(true) => {
-            let env = name.to_str().is_some_and(crate::secrets::envfile::env_name);
-            let text = (env && m.len() <= ENV_READ_MAX)
-                .then(|| std::fs::read_to_string(&abs).ok())
-                .flatten()
-                .filter(|t| crate::secrets::envfile::is_env_file(t));
-            match text {
-                Some(t) => {
-                    g.env_files.push(EnvNeed {
-                        path: rel.to_path_buf(),
-                        keys: crate::secrets::envfile::names(&t),
-                    });
-                    leave("an env file: never copied; its keys come from Bitwarden's Deploy collection")
-                }
-                None => leave("a secret: never copied"),
-            }
-        }
-        Some(false) => leave("may hold a secret: never copied"),
-        None => {
-            g.bytes += m.len();
-            g.files.push(TreeFile {
-                path: rel.to_path_buf(),
-                size: m.len(),
-                ignored: true,
-            });
+    let mut bad: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for e in envs {
+        let text = std::fs::read_to_string(top.join(&e.path)).unwrap_or_default();
+        let values = crate::secrets::envfile::values(&text);
+        for k in &e.keys {
+            let here = values.get(k).map(crate::secrets::Secret::expose);
+            let there = entries.keys.get(k).map(crate::secrets::Secret::expose);
+            let why = match (here, there) {
+                (_, None) => "missing",
+                (Some(a), Some(b)) if a.trim() == b.trim() => continue,
+                _ => "different",
+            };
+            bad.entry(e.path.display().to_string())
+                .or_default()
+                .push(format!("{k} ({why})"));
         }
     }
-}
-
-/// The paths of the tree `tree` (a commit or tree) of the repo at `top`, submodules aside: what
-/// the target hashes.
-pub fn paths_of(top: &Path, tree: &str) -> Result<Vec<PathBuf>> {
-    let listed = verify::git(
-        top,
-        None,
-        &["ls-tree", "-r", "-z", "--full-tree", tree],
-        None,
-    )
-    .context("listing the session's captured tree")?;
-    let mut out = Vec::new();
-    for entry in verify::nul_split(&listed) {
-        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
-            continue;
-        };
-        if !entry.starts_with(b"160000 ") {
-            out.push(rel_of(&entry[tab + 1..]));
-        }
+    if bad.is_empty() {
+        return None;
     }
-    Ok(out)
+    let list: Vec<String> = bad
+        .iter()
+        .map(|(f, ks)| format!("{f}: {}", ks.join(", ")))
+        .collect();
+    Some(format!(
+        "the session's checkout has env files whose keys are not in Bitwarden's Deploy \
+         collection as they are here ({}). Save them there as they are here, in the session's \
+         checkout (`pooltime secrets add Deploy --env <file>:<keys>`), {without}",
+        list.join("; ")
+    ))
 }
 
 /// Where [`place`] journals what it does to a checkout that was there already.
@@ -500,9 +736,10 @@ fn copy_into(from: &Path, to: &Path, mode: u32) -> Result<()> {
 /// Put the files of `tree` (unpacked under `src`, at their paths) in the checkout `wt`, git's
 /// part of it put there already: a file the same there is left (its mode set), any other
 /// written with the mode it came with. With `keep` (a checkout that was there before the move),
-/// each ignored file written is journaled first and an overwritten one kept. Nothing is ever
-/// written through a link or into `.git`. The ignored files, with the size the source sent, for
-/// the verify. A file that did not arrive is left to the verify to name.
+/// each file written is journaled first and an overwritten one kept. Nothing is ever written
+/// through a link or into `.git`. The files, with the size the source sent, for the verify (a
+/// log's only by its presence: [`any_size`]). A file that did not arrive is left to the verify
+/// to name.
 pub fn place(
     src: &Path,
     wt: &Path,
@@ -521,13 +758,11 @@ pub fn place(
         if !super::clean_rel(&f.path) || f.path.components().any(|c| c.as_os_str() == ".git") {
             bail!("a file of the session's has a bad path");
         }
-        if f.ignored {
-            sent.push(verify::Sent {
-                rel: f.path.clone(),
-                size: f.size,
-                kept_theirs: false,
-            });
-        }
+        sent.push(verify::Sent {
+            rel: f.path.clone(),
+            size: f.size,
+            kept_theirs: any_size(&f.path),
+        });
         let from = src.join(&f.path);
         let Ok(fm) = std::fs::symlink_metadata(&from) else {
             continue;
@@ -554,8 +789,8 @@ pub fn place(
                 continue;
             }
         }
-        match (journal.as_mut(), keep, f.ignored) {
-            (Some(j), Some(k), true) => {
+        match (journal.as_mut(), keep) {
+            (Some(j), Some(k)) => {
                 let mut run = super::restore::Run {
                     journal: j,
                     cancel: &cancel,
@@ -592,6 +827,8 @@ mod tests {
                 "init.defaultBranch=main",
                 "-c",
                 "commit.gpgsign=false",
+                "-c",
+                "core.excludesFile=/dev/null",
             ])
             .args(args)
             .output()
@@ -610,60 +847,95 @@ mod tests {
         std::fs::write(p, body).unwrap();
     }
 
-    /// A checkout ignoring `ignore`, with a tracked file under `build/`.
+    /// A checkout ignoring `ignore` (and nothing from the machine's own excludes), with a
+    /// tracked file under `build/` and a node project in `web/`.
     fn repo(ignore: &str) -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let top = tmp.path().canonicalize().unwrap().join("app");
         std::fs::create_dir_all(&top).unwrap();
         git(&top, &["init", "-q"]);
+        git(&top, &["config", "core.excludesFile", "/dev/null"]);
         put(&top, ".gitignore", ignore);
         put(&top, "src/main.rs", "fn main() {}\n");
         put(&top, "build/keep.txt", "tracked under build\n");
+        put(&top, "web/package.json", "{}\n");
         git(&top, &["add", "-A", "-f"]);
         git(&top, &["commit", "-qm", "one"]);
         (tmp, top)
     }
 
-    fn paths(g: &Gathered) -> Vec<(String, bool)> {
+    fn paths(g: &Gathered) -> Vec<String> {
         g.files
             .iter()
-            .map(|f| (f.path.to_string_lossy().into_owned(), f.ignored))
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn left(g: &Gathered) -> Vec<(String, String)> {
+        g.left
+            .iter()
+            .map(|s| (s.path.clone(), s.why.clone()))
             .collect()
     }
 
     #[test]
-    fn excludes_apply_only_to_ignored_paths() {
-        let (_t, top) = repo("build/\ntarget/\nnode_modules/\nnotes/\n*.o\n.DS_Store\n");
-        put(&top, "build/out.bin", "built");
+    fn only_ignored_files_go_and_build_output_only_where_git_ignores_it_whole() {
+        let (_t, top) =
+            repo("build/\ntarget/\nnode_modules/\nnotes/\n*.o\n.DS_Store\ndist/\n*.local\n*.log\n");
+        put(&top, "build/out.bin", "beside a tracked file");
         put(&top, "target/debug/app", "built");
+        put(&top, "target/notes.md", "a note in build output");
         put(&top, "node_modules/x/index.js", "dep");
+        put(&top, "node_modules/x/README.md", "a dependency's readme");
         put(&top, "notes/plan.md", "the plan");
         put(&top, "src/gen.o", "object");
-        put(&top, "lib/build/x.o", "object in a build folder");
+        put(
+            &top,
+            "lib/build/x.o",
+            "object in a folder named build, no marker",
+        );
+        put(&top, "web/dist/app.js", "built beside package.json");
+        put(&top, "tools/dist/howto.txt", "no package.json here");
+        put(
+            &top,
+            "conf/x.local",
+            "only a pattern-ignored file in its folder",
+        );
+        put(&top, "logs/run.log", "a log");
         put(&top, ".DS_Store", "noise");
-        put(&top, "new.txt", "untracked");
-        // An untracked (not ignored) folder named like build output still goes.
-        put(&top, "web/dist/app.js", "not ignored");
+        put(&top, "new.txt", "untracked: git carries it");
         let g = gather(&top).unwrap();
         assert_eq!(
             paths(&g),
             [
-                (".gitignore".into(), false),
-                ("build/keep.txt".into(), false),
-                ("new.txt".into(), false),
-                ("notes/plan.md".into(), true),
-                ("src/gen.o".into(), true),
-                ("src/main.rs".into(), false),
-                ("web/dist/app.js".into(), false),
+                "build/out.bin",
+                "conf/x.local",
+                "lib/build/x.o",
+                "logs/run.log",
+                "notes/plan.md",
+                "src/gen.o",
+                "tools/dist/howto.txt",
             ]
         );
         assert_eq!(g.refusal(), None);
         assert_eq!(g.bytes, g.files.iter().map(|f| f.size).sum::<u64>());
+        // A note in build output is kept on the source and said; a dependency's is not.
+        assert_eq!(g.keep, [PathBuf::from("target/notes.md")]);
+        assert_eq!(
+            left(&g),
+            [(
+                "target/notes.md".to_owned(),
+                "in a build folder: kept on this machine, not moved".to_owned()
+            )]
+        );
+        assert!(g.unsent.is_empty());
+        assert!(any_size(Path::new("logs/run.log")));
+        assert!(!any_size(Path::new("notes/plan.md")));
     }
 
     #[test]
-    fn the_projects_own_rules_leave_and_carry() {
-        let (_t, top) = repo("node_modules/\nscratch/\n");
+    fn the_projects_own_rules_leave_and_carry_and_a_build_folder_never_refuses() {
+        let (_t, top) = repo("node_modules/\nscratch/\n.build/\n");
         put(
             &top,
             ".pooltime/move",
@@ -673,20 +945,27 @@ mod tests {
         put(&top, "scratch/small.txt", "y");
         put(&top, "node_modules/.patches/fix.patch", "p");
         put(&top, "node_modules/x/index.js", "dep");
-        let got: Vec<String> = paths(&gather(&top).unwrap())
-            .into_iter()
-            .filter(|(_, i)| *i)
-            .map(|(p, _)| p)
-            .collect();
+        // Checkouts inside build folders (swift's, a git dependency's): never a refusal.
+        for d in ["node_modules/gitdep", ".build/checkouts/pkg"] {
+            std::fs::create_dir_all(top.join(d)).unwrap();
+            git(&top.join(d), &["init", "-q"]);
+        }
+        let g = gather(&top).unwrap();
+        assert_eq!(g.refusal(), None, "{:?}", g.nested);
         assert_eq!(
-            got,
+            paths(&g),
             ["node_modules/.patches/fix.patch", "scratch/small.txt"]
         );
+        // What a `-` line leaves is kept on the source, folder and all.
+        assert_eq!(g.keep, [PathBuf::from("scratch/big")]);
     }
 
     #[test]
-    fn secrets_and_links_are_listed_not_copied() {
-        let (_t, top) = repo(".env\n*.pem\nlinks/\nkeys/\n");
+    fn secrets_with_ordinary_names_and_links_are_listed_not_copied() {
+        let (_t, top) = repo(
+            ".env\n*.pem\nlinks/\nkeys/\n.streamlit/\nconfig/\nkeystore.properties\n.secrets\n\
+             *.local.sh\n",
+        );
         put(
             &top,
             ".env",
@@ -698,35 +977,79 @@ mod tests {
             "keys/notes.txt",
             "-----BEGIN OPENSSH PRIVATE KEY-----\n",
         );
+        put(&top, ".streamlit/secrets.toml", "db = \"placeholder\"\n");
+        put(&top, "config/secrets.yml", "key: placeholder\n");
+        put(
+            &top,
+            "keystore.properties",
+            "storeFile=app.jks\nstorePassword=placeholder\n",
+        );
+        put(&top, ".secrets", "A=placeholder\nB=placeholder\n");
+        put(
+            &top,
+            "deploy.local.sh",
+            "#!/bin/sh\nexport GITHUB_TOKEN=ghp_placeholderplaceholder\n",
+        );
         std::fs::create_dir_all(top.join("links")).unwrap();
         std::os::unix::fs::symlink(top.join("src/main.rs"), top.join("links/main")).unwrap();
-        let g = gather(&top).unwrap();
-        assert!(paths(&g).iter().all(|(_, i)| !i), "{:?}", paths(&g));
-        let left: Vec<(&str, &str)> = g
-            .left
-            .iter()
-            .map(|s| (s.path.as_str(), s.why.as_str()))
-            .collect();
-        assert_eq!(left.len(), 4, "{left:?}");
-        assert!(
-            left[0].0 == ".env" && left[0].1.contains("Deploy"),
-            "{left:?}"
+        // Untracked, not ignored: kept out of the WIP commit too.
+        put(
+            &top,
+            "creds/release.properties",
+            "keyPassword=placeholder\n",
         );
-        assert!(left
-            .iter()
-            .any(|(p, w)| *p == "links/main" && w.contains("link")));
-        assert!(left
-            .iter()
-            .any(|(p, w)| *p == "server.pem" && w.contains("secret")));
-        assert!(left
-            .iter()
-            .any(|(p, w)| *p == "keys/notes.txt" && w.contains("secret")));
+        put(&top, "web/.env.local", "WEB_KEY=placeholder\n");
+        // Code and config that only look like it go (untracked code with git).
+        put(&top, "config/app.yml", "port: 8080\n");
+        put(&top, "src/token_count.rs", "fn count() {}\n");
+        put(
+            &top,
+            "src/auth.ts",
+            "const t = \"ghp_placeholderplaceholder\";\n",
+        );
+        let g = gather(&top).unwrap();
+        assert_eq!(paths(&g), ["config/app.yml"], "{:?}", left(&g));
+        for (p, why) in [
+            (".env", "Deploy"),
+            (".secrets", "secret"),
+            (".streamlit/secrets.toml", "secret"),
+            ("config/secrets.yml", "secret"),
+            ("creds/release.properties", "secret"),
+            ("deploy.local.sh", "secret"),
+            ("keys/notes.txt", "secret"),
+            ("keystore.properties", "secret"),
+            ("links/main", "link"),
+            ("server.pem", "secret"),
+            ("src/auth.ts", "secret"),
+            ("web/.env.local", "Deploy"),
+        ] {
+            assert!(
+                left(&g).iter().any(|(l, w)| l == p && w.contains(why)),
+                "{p}: {:?}",
+                left(&g)
+            );
+            assert!(g.keep.contains(&PathBuf::from(p)), "{p}");
+        }
+        assert_eq!(
+            g.unsent,
+            [
+                PathBuf::from("creds/release.properties"),
+                PathBuf::from("src/auth.ts"),
+                PathBuf::from("web/.env.local")
+            ]
+        );
         assert_eq!(
             g.env_files,
-            [EnvNeed {
-                path: ".env".into(),
-                keys: vec!["API_TOKEN".into(), "DB_URL".into()],
-            }]
+            [
+                EnvNeed {
+                    path: ".env".into(),
+                    keys: vec!["API_TOKEN".into(), "DB_URL".into()],
+                },
+                EnvNeed {
+                    path: "web/.env.local".into(),
+                    keys: vec!["WEB_KEY".into()],
+                }
+            ]
         );
     }
 
@@ -741,7 +1064,7 @@ mod tests {
         put(&top, ".claude/worktrees/w/inside.txt", "another session's");
         let g = gather(&top).unwrap();
         assert_eq!(g.refusal(), None);
-        assert!(!paths(&g).iter().any(|(p, _)| p.contains("inside")));
+        assert!(!paths(&g).iter().any(|p| p.contains("inside")));
         // An untracked nested clone refuses.
         let inner = top.join("lib/inner");
         std::fs::create_dir_all(&inner).unwrap();
@@ -751,7 +1074,7 @@ mod tests {
         assert_eq!(g.nested, [PathBuf::from("lib/inner")]);
         assert!(g.refusal().unwrap().contains("1 other checkout"));
         std::fs::remove_dir_all(&inner).unwrap();
-        // So does one in an ignored folder.
+        // So does one in an ignored folder that is not build output.
         let inner = top.join("vendor-ignored/dep");
         std::fs::create_dir_all(&inner).unwrap();
         git(&inner, &["init", "-q"]);
@@ -763,26 +1086,15 @@ mod tests {
 
     #[test]
     fn schedule_files_never_go() {
-        let (_t, top) = repo(".claude/*.lock\n");
-        put(&top, ".claude/scheduled_tasks.json", "{}");
+        let (_t, top) = repo(".claude/*.lock\n.claude/settings.local.json\n");
         put(&top, ".claude/scheduled_tasks.lock", "1");
         put(&top, ".claude/settings.local.json", "{}");
-        let got: Vec<String> = paths(&gather(&top).unwrap())
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
-        assert!(
-            got.contains(&".claude/settings.local.json".to_owned()),
-            "{got:?}"
-        );
-        assert!(
-            !got.iter().any(|p| p.contains("scheduled_tasks")),
-            "{got:?}"
-        );
+        let got = paths(&gather(&top).unwrap());
+        assert_eq!(got, [".claude/settings.local.json"]);
     }
 
     #[test]
-    fn build_names() {
+    fn build_names_and_markers() {
         for n in [
             "node_modules",
             "target",
@@ -795,6 +1107,101 @@ mod tests {
         for n in ["src", "notes", ".egg-info", "builds"] {
             assert!(!is_build_dir(OsStr::new(n)), "{n}");
         }
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        put(top, "ex/mix.exs", "");
+        put(top, "go/go.mod", "");
+        put(top, "android/build.gradle.kts", "");
+        for (rel, want) in [
+            ("ex/deps", true),
+            ("deps", false),
+            ("go/vendor", true),
+            ("vendor", false),
+            ("android/build", true),
+            ("docs/build", false),
+            ("docs/out", false),
+            ("target", true),
+            ("x/node_modules", true),
+        ] {
+            assert_eq!(build_folder(top, Path::new(rel)), want, "{rel}");
+        }
+    }
+
+    #[test]
+    fn deploy_must_hold_every_env_key_as_it_is_here() {
+        use crate::secrets::{Entries, Keys, Secret};
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        put(
+            top,
+            ".env.production",
+            "DATABASE_URL=VALUE-P-FAKE\nA=VALUE-A-FAKE\n",
+        );
+        put(top, ".env.development", "DATABASE_URL=VALUE-D-FAKE\n");
+        let envs = vec![
+            EnvNeed {
+                path: ".env.production".into(),
+                keys: vec!["DATABASE_URL".into(), "A".into()],
+            },
+            EnvNeed {
+                path: ".env.development".into(),
+                keys: vec!["DATABASE_URL".into()],
+            },
+        ];
+        let deploy = |keys: &[(&str, &str)]| {
+            let keys: BTreeMap<String, Secret> = keys
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), Secret::new(*v)))
+                .collect();
+            move || {
+                Ok(Entries {
+                    keys: Keys::from(keys.clone()),
+                    files: BTreeMap::new(),
+                })
+            }
+        };
+        // One name, two values here: Deploy can't hold both.
+        let why = deploy_refusal(
+            top,
+            &envs,
+            &deploy(&[("DATABASE_URL", "VALUE-P-FAKE"), ("A", "VALUE-A-FAKE")]),
+        )
+        .unwrap();
+        assert!(
+            why.contains(".env.development: DATABASE_URL (different)"),
+            "{why}"
+        );
+        assert!(!why.contains(".env.production"), "{why}");
+        assert!(
+            why.contains("Bitwarden's Deploy") && why.contains("`-` line"),
+            "{why}"
+        );
+        assert!(!why.contains("VALUE-"), "{why}");
+        let why = deploy_refusal(
+            top,
+            &envs[..1],
+            &deploy(&[("DATABASE_URL", "VALUE-P-FAKE")]),
+        )
+        .unwrap();
+        assert!(why.contains(".env.production: A (missing)"), "{why}");
+        assert_eq!(
+            deploy_refusal(
+                top,
+                &envs[..1],
+                &deploy(&[("DATABASE_URL", "VALUE-P-FAKE"), ("A", "VALUE-A-FAKE")])
+            ),
+            None
+        );
+        let why = deploy_refusal(top, &envs, &|| anyhow::bail!("no login here")).unwrap();
+        assert!(
+            why.contains("reading it here failed: no login here"),
+            "{why}"
+        );
+        // No keys, nothing read.
+        assert_eq!(
+            deploy_refusal(top, &[], &|| panic!("read with nothing to check")),
+            None
+        );
     }
 
     #[test]
@@ -805,27 +1212,21 @@ mod tests {
         put(&src, "notes/plan.md", "the session's plan");
         put(&src, "notes/new.md", "new");
         put(&src, "run.sh", "#!/bin/sh\n");
+        put(&src, "logs/run.log", "a log");
         std::fs::set_permissions(src.join("run.sh"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         put(&wt, "notes/plan.md", "the target's own plan");
         put(&wt, "run.sh", "#!/bin/sh\n");
+        let file = |p: &str, size| TreeFile {
+            path: p.into(),
+            size,
+        };
         let tree = Tree {
             files: vec![
-                TreeFile {
-                    path: "notes/new.md".into(),
-                    size: 3,
-                    ignored: true,
-                },
-                TreeFile {
-                    path: "notes/plan.md".into(),
-                    size: 18,
-                    ignored: true,
-                },
-                TreeFile {
-                    path: "run.sh".into(),
-                    size: 10,
-                    ignored: false,
-                },
+                file("logs/run.log", 5),
+                file("notes/new.md", 3),
+                file("notes/plan.md", 18),
+                file("run.sh", 10),
             ],
             ..Tree::default()
         };
@@ -835,7 +1236,11 @@ mod tests {
             backup: &backup,
         };
         let sent = place(&src, &wt, &tree, Some(&keep)).unwrap();
-        assert_eq!(sent.len(), 2);
+        assert_eq!(sent.len(), 4);
+        // A log counts by its presence only.
+        assert!(sent
+            .iter()
+            .all(|s| s.kept_theirs == (s.rel == Path::new("logs/run.log"))));
         let read = |r: &str| std::fs::read_to_string(wt.join(r)).unwrap();
         assert_eq!(read("notes/plan.md"), "the session's plan");
         assert_eq!(read("notes/new.md"), "new");

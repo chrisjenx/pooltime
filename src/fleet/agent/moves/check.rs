@@ -221,11 +221,13 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
         );
     };
     let (cfg, home, profiles) = (prof.dir.clone(), ctx.home.clone(), ctx.profile_dirs());
+    let deploy = ctx.deploy_compare.clone();
     let run = tokio::task::spawn_blocking(move || {
         let _hold = hold;
         let places = SurveyPlaces {
             cfg: &cfg,
             home: &home,
+            deploy: Some(&deploy),
             profiles: &profiles,
         };
         survey_checkout(&places, &cmd, &cwd)
@@ -249,6 +251,9 @@ pub struct SurveyPlaces<'a> {
     /// The session's profile folder.
     pub cfg: &'a Path,
     pub home: &'a Path,
+    /// Bitwarden's Deploy collection here, for a whole-tree move's env keys (`None`: not
+    /// compared).
+    pub deploy: Option<&'a super::DeployRead>,
     /// Every profile folder served here.
     pub profiles: &'a [PathBuf],
 }
@@ -297,7 +302,8 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
         ));
         return s;
     };
-    // The whole work tree: measured as it would go, and refused with another checkout in it.
+    // The whole work tree: measured as it would go (its git-ignored files beside git's part),
+    // refused with another checkout in it or env keys Deploy can't give back as they are here.
     let whole = if cmd.tree {
         match tree::gather(&top) {
             Ok(g) => {
@@ -305,7 +311,10 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
                     s.findings
                         .push(CheckFinding::block(CheckKind::Checkout, why));
                 }
-                Some(g.bytes)
+                if let Some(f) = env_finding(p, &top, &g.env_files) {
+                    s.findings.push(f);
+                }
+                Some(g.bytes + git::changed_bytes(&top))
             }
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "move check: gathering the work tree");
@@ -329,6 +338,33 @@ fn size(p: &Path) -> u64 {
         .ok()
         .filter(|m| m.is_file())
         .map_or(0, |m| m.len())
+}
+
+/// What the check says of the env files `envs` of a whole-tree move's checkout `top`: their
+/// keys come from Bitwarden's Deploy collection on the target (a note naming files and keys),
+/// or Deploy lacks one or holds another value (blocking; [`tree::deploy_refusal`]).
+fn env_finding(p: &SurveyPlaces<'_>, top: &Path, envs: &[deps::EnvNeed]) -> Option<CheckFinding> {
+    if envs.iter().all(|e| e.keys.is_empty()) {
+        return None;
+    }
+    if let Some(read) = p.deploy {
+        if let Some(why) = tree::deploy_refusal(top, envs, &|| read()) {
+            return Some(CheckFinding::block(CheckKind::Checkout, why));
+        }
+    }
+    let list: Vec<String> = envs
+        .iter()
+        .filter(|e| !e.keys.is_empty())
+        .map(|e| format!("{} ({})", e.path.display(), e.keys.join(", ")))
+        .collect();
+    Some(CheckFinding::note(
+        CheckKind::Checkout,
+        format!(
+            "env files whose keys come from Bitwarden's Deploy collection on the target, never \
+             copied: {}",
+            list.join("; ")
+        ),
+    ))
 }
 
 /// About how much moving the session in the checkout `top` writes (see [`MoveEstimate`]);
@@ -621,7 +657,7 @@ pub fn check_here(h: &Here<'_>, cmd: &CheckCmd) -> Vec<CheckFinding> {
             (h.home.to_path_buf(), e.conversation_bytes + e.deps_bytes),
         ];
         out.extend(disk_findings(h, &places));
-        out.extend(size_finding(e, cmd.rsync));
+        out.extend(size_finding(e, cmd.rsync, cmd.tree));
     }
     out
 }
@@ -752,8 +788,9 @@ pub fn disk_finding(machine: &str, free: Option<u64>, need: u64) -> Option<Check
 
 /// The estimate against the pack's limit (when the files go as a pack: no rsync, or over
 /// rsync's limit). The estimate is rough, so only one clearly over (twice the limit) blocks; one
-/// just over is a note.
-pub fn size_finding(e: &MoveEstimate, rsync: bool) -> Option<CheckFinding> {
+/// just over is a note. A whole-tree move (`tree`), whose session is asked to clean first,
+/// blocks at the limit itself: it must not clean for a move that can't go.
+pub fn size_finding(e: &MoveEstimate, rsync: bool, tree: bool) -> Option<CheckFinding> {
     let as_pack = !rsync || e.files_bytes + e.conversation_bytes > ship::RSYNC_MAX;
     if !as_pack || e.pack_bytes <= pack::PACK_MAX {
         return None;
@@ -771,7 +808,7 @@ pub fn size_finding(e: &MoveEstimate, rsync: bool) -> Option<CheckFinding> {
         ship::size_word(e.pack_bytes),
         ship::size_word(pack::PACK_MAX)
     );
-    Some(if e.pack_bytes > 2 * pack::PACK_MAX {
+    Some(if tree || e.pack_bytes > 2 * pack::PACK_MAX {
         CheckFinding::block(CheckKind::Size, text)
     } else {
         CheckFinding::note(CheckKind::Size, text)
@@ -1188,24 +1225,31 @@ mod tests {
             pack_bytes: pack,
             ..MoveEstimate::default()
         };
-        assert_eq!(size_finding(&est(10 * MIB, 5 * MIB), false), None);
+        assert_eq!(size_finding(&est(10 * MIB, 5 * MIB), false, false), None);
         // Just over (the estimate is rough): a note.
-        let f = size_finding(&est(300 * MIB, 250 * MIB), false).unwrap();
+        let f = size_finding(&est(300 * MIB, 250 * MIB), false, false).unwrap();
         assert!(!f.blocking);
         assert!(f.text.contains("its limit is 200.0 MiB"), "{}", f.text);
         // Clearly over: blocks.
         assert!(
-            size_finding(&est(500 * MIB, 450 * MIB), false)
+            size_finding(&est(500 * MIB, 450 * MIB), false, false)
                 .unwrap()
                 .blocking
         );
         // With rsync it goes, up to rsync's limit.
-        assert_eq!(size_finding(&est(500 * MIB, 450 * MIB), true), None);
+        assert_eq!(size_finding(&est(500 * MIB, 450 * MIB), true, false), None);
         assert!(
-            size_finding(&est(11 << 30, 11 << 30), true)
+            size_finding(&est(11 << 30, 11 << 30), true, false)
                 .unwrap()
                 .blocking
         );
+        // A whole-tree move going as a pack blocks at the limit itself (before the clean).
+        assert!(
+            size_finding(&est(300 * MIB, 250 * MIB), false, true)
+                .unwrap()
+                .blocking
+        );
+        assert_eq!(size_finding(&est(10 * MIB, 5 * MIB), false, true), None);
     }
 
     #[test]
@@ -1232,6 +1276,7 @@ mod tests {
         std::fs::write(wt.join("new.txt"), "12345").unwrap();
         let cfg = tmp.path().join("profile");
         let places = SurveyPlaces {
+            deploy: None,
             cfg: &cfg,
             home: tmp.path(),
             profiles: &[],
@@ -1306,6 +1351,7 @@ notes/
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(proj.join(format!("{SID}.jsonl")), "{}\n").unwrap();
         let places = SurveyPlaces {
+            deploy: None,
             cfg: &cfg,
             home: tmp.path(),
             profiles: &[],
@@ -1325,6 +1371,36 @@ notes/
             "{}",
             e.files_bytes
         );
+        // An env file: its keys from Deploy, said; refused when Deploy lacks one.
+        std::fs::write(app.join(".gitignore"), "target/\nnotes/\n.env\n").unwrap();
+        std::fs::write(app.join(".env"), "API_KEY=VALUE-A-FAKE\n").unwrap();
+        let s = survey_checkout(&places, &c, &app);
+        let note = s
+            .findings
+            .iter()
+            .find(|f| f.text.contains("env files"))
+            .unwrap();
+        assert!(!note.blocking);
+        assert!(note.text.contains(".env (API_KEY)"), "{}", note.text);
+        let empty: super::super::DeployRead = std::sync::Arc::new(|| {
+            Ok(crate::secrets::Entries {
+                keys: crate::secrets::Keys::default(),
+                files: Default::default(),
+            })
+        });
+        let with_deploy = SurveyPlaces {
+            deploy: Some(&empty),
+            ..places
+        };
+        let s = survey_checkout(&with_deploy, &c, &app);
+        let refusal = s.findings.iter().find(|f| f.blocking).unwrap();
+        assert!(
+            refusal.text.contains(".env: API_KEY (missing)"),
+            "{}",
+            refusal.text
+        );
+        assert!(!refusal.text.contains("VALUE-"), "{}", refusal.text);
+        std::fs::remove_file(app.join(".env")).unwrap();
         let inner = app.join("vendored");
         repo(&inner);
         let s = survey_checkout(&places, &c, &app);

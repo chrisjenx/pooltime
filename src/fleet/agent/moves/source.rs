@@ -52,12 +52,13 @@ pub const WIND_DOWN: &str = wind_down!("");
 /// [`WIND_DOWN`] when the whole work tree moves ([`super::tree`]): the session is asked first to
 /// clean its build output with the project's own tool, so less has to move.
 pub const WIND_DOWN_TREE: &str = wind_down!(
-    "Your whole work tree moves with you, so first clean this project's build output with \
-     the project's own tool, for example `cargo clean`, `./gradlew clean`, `npm run clean`, \
-     `make clean` or `swift package clean` (remove `node_modules` only if the project's own \
-     clean does). Never run `git clean -x`, and never delete `.env` files, notes, local \
-     settings or anything else the project needs. You decide how; if you are not sure what is \
-     safe to remove, skip the cleaning. "
+    "Your whole work tree moves with you, so first, if it is quick and safe, clean this \
+     project's build output with its own build tool's clean command, such as `cargo clean`, \
+     `./gradlew clean` or `swift package clean`. Before you run any other clean script (an \
+     npm script, a make target), read what it does, and run it only if it removes build output \
+     and nothing else. Never run `git clean -x`, and never delete `.env` files, notes, local \
+     settings or untracked project files. If the clean would take more than about 2 minutes \
+     or needs downloads, or you are not sure what is safe to remove, skip the cleaning. "
 );
 
 /// The wind-down message for a move of the whole work tree (`tree`) or not.
@@ -206,12 +207,20 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 let c = cwd.clone();
                 let top = tokio::task::spawn_blocking(move || checkout_refusal(&c)).await??;
                 if rec.tree && rec.step == MoveStep::Requested {
-                    // The whole tree can't go with another checkout inside it.
-                    let t = top.clone();
-                    let g = tokio::task::spawn_blocking(move || tree::gather(&t)).await??;
-                    if let Some(why) = g.refusal() {
-                        bail!("{why}");
-                    }
+                    // The whole tree can't go with another checkout inside it, nor with env
+                    // keys Deploy can't give back as they are here.
+                    let (t, read) = (top.clone(), ctx.deploy.clone());
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        let g = tree::gather(&t)?;
+                        if let Some(why) = g.refusal() {
+                            bail!("{why}");
+                        }
+                        if let Some(why) = tree::deploy_refusal(&t, &g.env_files, &|| read()) {
+                            bail!("{why}");
+                        }
+                        Ok(())
+                    })
+                    .await??;
                 }
                 if rec.carry_deps && rec.step == MoveStep::Requested {
                     // Before the session is told: the home folders that would make the pack
@@ -324,6 +333,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 rec.rsync_done = false;
                 let (cfg, r, home) = (prof.dir.clone(), rec.clone(), ctx.home.clone());
                 let profiles = ctx.profile_dirs();
+                let deploy = Some(ctx.deploy.clone());
                 let (machine, out, bundle, carried) = (
                     ctx.machine.clone(),
                     ctx.file(&rec.id, "pack"),
@@ -336,6 +346,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     let places = PackPlaces {
                         cfg: &cfg,
                         home: &home,
+                        deploy,
                         profiles: &profiles,
                     };
                     make_pack(
@@ -867,6 +878,13 @@ const LEFT: &str = "left";
 struct Carried {
     at: Option<SystemTime>,
     files: Vec<PathBuf>,
+    /// A whole-tree move ([`tree`]): every file or folder kept here when it cleans up (what was
+    /// left, not build output), instead of looking through the ignored files again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep: Option<Vec<PathBuf>>,
+    /// A whole-tree move: the untracked files left out of the WIP commit (secrets).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsent: Vec<PathBuf>,
 }
 
 /// The owner's warning about other local branches with unpushed commits, which stay here.
@@ -1028,6 +1046,8 @@ fn deploy_differs(
 struct PackPlaces<'a> {
     cfg: &'a Path,
     home: &'a Path,
+    /// Bitwarden's Deploy collection here: a whole-tree move's env keys are checked against it.
+    deploy: Option<super::DeployRead>,
     /// The profile folders here (never carried as home folders).
     profiles: &'a [PathBuf],
 }
@@ -1054,7 +1074,30 @@ fn make_pack(
         .clone()
         .context("the session's folder is not known")?;
     let top = checkout_refusal(&cwd)?;
-    let code = git::capture(&top, &cwd, &rec.id, sid)?;
+    // The whole work tree ([`tree`]): gathered first, its untracked secrets left out of the WIP
+    // commit.
+    let gathered = match rec.tree {
+        true => {
+            let g = tree::gather(&top)?;
+            if let Some(why) = g.refusal() {
+                bail!("{why}");
+            }
+            let read = places
+                .deploy
+                .clone()
+                .context("Bitwarden's Deploy collection can't be read here")?;
+            if let Some(why) = tree::deploy_refusal(&top, &g.env_files, &|| read()) {
+                bail!("{why}");
+            }
+            Some(g)
+        }
+        false => None,
+    };
+    let unsent = gathered
+        .as_ref()
+        .map(|g| g.unsent.clone())
+        .unwrap_or_default();
+    let code = git::capture_leaving(&top, &cwd, &rec.id, sid, &unsent)?;
     let transcript =
         conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
     let canon_top = top.canonicalize().unwrap_or_else(|_| top.clone());
@@ -1065,37 +1108,34 @@ fn make_pack(
         written.dedup();
     }
     let picked_at = SystemTime::now();
-    // The whole work tree ([`tree`]), else the ignored files the selector picks.
-    let (sel, whole) = if rec.tree {
-        let g = tree::gather(&top)?;
-        if let Some(why) = g.refusal() {
-            bail!("{why}");
+    // The whole work tree's git-ignored files ([`tree`]), else the ignored files the selector
+    // picks.
+    let (sel, whole, keep) = match gathered {
+        Some(g) => {
+            let sel = ignored::Selection {
+                files: g.files.iter().map(|f| f.path.clone()).collect(),
+                skipped: g.left.clone(),
+            };
+            let whole = tree::Tree {
+                files: g.files,
+                env_files: g.env_files,
+            };
+            (sel, Some(whole), Some(g.keep))
         }
-        let at = code.wip.as_deref().unwrap_or(&code.head);
-        let hash = super::git_out(&top, &["rev-parse", &format!("{at}^{{tree}}")])?;
-        let paths = tree::paths_of(&top, &hash)?;
-        let sel = ignored::Selection {
-            files: g.files.iter().map(|f| f.path.clone()).collect(),
-            skipped: g.left.clone(),
-        };
-        let whole = tree::Tree {
-            files: g.files,
-            paths,
-            hash,
-            env_files: g.env_files,
-        };
-        (sel, Some(whole))
-    } else {
-        let limits = if farm.is_some() {
-            ignored::Limits::RSYNC
-        } else {
-            ignored::Limits::PACK
-        };
-        (ignored::select_with(&top, &written, limits), None)
+        None => {
+            let limits = if farm.is_some() {
+                ignored::Limits::RSYNC
+            } else {
+                ignored::Limits::PACK
+            };
+            (ignored::select_with(&top, &written, limits), None, None)
+        }
     };
     let list = Carried {
         at: Some(picked_at),
         files: sel.files.clone(),
+        keep,
+        unsent,
     };
     crate::fsutil::atomic_write(carried, &serde_json::to_vec(&list)?, 0o600)
         .context("keeping the list of carried files")?;
@@ -1707,8 +1747,16 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     }
     // Looked at before anything here changes it. `None`: the
     // folder is gone (nothing in it to lose) or is not one Claude Code made (rm leaves it).
+    // A whole-tree move's untracked secrets never went in the WIP commit: not a change.
+    let unsent = if rec.tree {
+        read_carried(&ctx.file(&rec.id, CARRIED))
+            .map(|c| c.unsent)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let worktree = match (&top, &rec.code) {
-        (Some(top), Some(code)) => match removable_worktree(top, code) {
+        (Some(top), Some(code)) => match removable_worktree(top, code, &unsent) {
             Removable::Yes(main) => Some(main),
             Removable::NotClaudes => None,
             Removable::Changed(why) => return Ok(Cleaned::Kept(format!("{CHANGED} ({why})"))),
@@ -1718,22 +1766,29 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     // The checkout stays here (a main checkout, or a worktree Claude Code did not make).
     let stays = worktree.is_none() && top.is_some();
     if let (Some(_), Some(top)) = (&worktree, &top) {
-        // Another clone or worktree inside it would go too, unpushed work and all.
-        let t = top.clone();
-        let nested = tokio::task::spawn_blocking(move || ignored::nested_checkouts(&t)).await?;
+        // Another clone or worktree inside it would go too, unpushed work and all (a
+        // whole-tree move refused one when it packed, but in build output).
+        let (t, whole) = (top.clone(), rec.tree);
+        let nested = tokio::task::spawn_blocking(move || {
+            if whole {
+                0
+            } else {
+                ignored::nested_checkouts(&t)
+            }
+        })
+        .await?;
         if nested > 0 {
             return Ok(Cleaned::Kept(format!(
                 "the session's worktree holds another checkout ({nested})"
             )));
         }
         // The worktree goes with the job: what the pack did not carry is kept first.
-        let (t, list, to, whole) = (
+        let (t, list, to) = (
             top.clone(),
             ctx.file(&rec.id, CARRIED),
             ctx.file(&rec.id, LEFT),
-            rec.tree,
         );
-        let kept = tokio::task::spawn_blocking(move || keep_left(&t, &list, &to, whole)).await?;
+        let kept = tokio::task::spawn_blocking(move || keep_left(&t, &list, &to)).await?;
         match kept {
             Ok(n) => {
                 if n != rec.left_files {
@@ -1762,7 +1817,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 return Ok(Cleaned::CameBack);
             }
             let changed = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
-                if let Removable::Changed(why) = removable_worktree(&top, &code) {
+                if let Removable::Changed(why) = removable_worktree(&top, &code, &unsent) {
                     return Ok(Some(why));
                 }
                 let t = top.to_string_lossy().into_owned();
@@ -1805,7 +1860,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             {
                 let (t, c) = (top.clone(), code.clone());
                 let cleaned = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
-                    if let Removable::Changed(why) = removable_worktree(&t, &c) {
+                    if let Removable::Changed(why) = removable_worktree(&t, &c, &[]) {
                         return Ok(Some(why));
                     }
                     if c.wip.is_some() {
@@ -1880,47 +1935,85 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     Ok(Cleaned::Done)
 }
 
+/// The list of what a pack carried (`None`: none written).
+fn read_carried(list: &Path) -> Result<Carried> {
+    match std::fs::read(list) {
+        Ok(b) => serde_json::from_slice(&b).context("reading the list of carried files"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Carried::default()),
+        Err(e) => Err(anyhow::Error::from(e).context("reading the list of carried files")),
+    }
+}
+
 /// Copy the ignored files of the checkout `top` that the pack did not carry (per the list at
 /// `list`; none listed: all of them), or that changed after it was made, into `to` (private,
-/// files 0600, at their paths); build output is left (with `whole`, the whole work tree's
-/// excludes too: [`tree::is_build_dir`]). How many were kept: on a move of the whole work
-/// tree, only its secrets and links, never copied.
-fn keep_left(top: &Path, list: &Path, to: &Path, whole: bool) -> Result<usize> {
-    let carried: Carried = match std::fs::read(list) {
-        Ok(b) => serde_json::from_slice(&b).context("reading the list of carried files")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Carried::default(),
-        Err(e) => return Err(anyhow::Error::from(e).context("reading the list of carried files")),
-    };
+/// files 0600, at their paths); build output is left. A whole-tree move ([`tree`]) keeps what
+/// its list says (what was left, secrets and notes in build output too, and folders a
+/// `.pooltime/move` line left, whole) and the carried files that changed since, without looking
+/// through the checkout again. How many were kept.
+fn keep_left(top: &Path, list: &Path, to: &Path) -> Result<usize> {
+    let carried = read_carried(list)?;
     let carried_set: std::collections::BTreeSet<&Path> =
         carried.files.iter().map(PathBuf::as_path).collect();
+    let changed = |m: Option<SystemTime>| match (carried.at, m) {
+        (Some(at), Some(m)) => m > at,
+        _ => true,
+    };
     let mut n = 0;
-    let build = |n: &std::ffi::OsStr| ignored::is_skip_dir(n) || (whole && tree::is_build_dir(n));
-    for f in ignored::not_build_with(top, &build) {
-        let src = top.join(&f.path);
-        let changed = match (carried.at, f.modified) {
-            (Some(at), Some(m)) => m > at,
-            _ => true,
-        };
-        if f.link.is_none() && carried_set.contains(f.path.as_path()) && !changed {
-            continue;
+    let mut keep_one = |rel: &Path, link: Option<&Path>| -> Result<()> {
+        if !super::clean_rel(rel) {
+            return Ok(());
         }
-        if !super::clean_rel(&f.path) {
-            continue;
-        }
-        let dest = to.join(&f.path);
+        let dest = to.join(rel);
         // Never the folder's name in the error: it may be an ignored one.
         crate::fsutil::create_private_dir(dest.parent().unwrap_or(to))
             .map_err(|e| anyhow::anyhow!("making a folder in {}: {e}", to.display()))?;
-        match &f.link {
+        match link {
             Some(target) => {
                 let _ = std::fs::remove_file(&dest);
                 std::os::unix::fs::symlink(target, &dest)
                     .with_context(|| format!("keeping a link in {}", to.display()))?;
             }
-            None => copy_private(&src, &dest)
+            None => copy_private(&top.join(rel), &dest)
                 .with_context(|| format!("keeping a file in {}", to.display()))?,
         }
         n += 1;
+        Ok(())
+    };
+    if let Some(keep) = &carried.keep {
+        let mut stack: Vec<PathBuf> = keep.clone();
+        stack.extend(
+            carried
+                .files
+                .iter()
+                .filter(|f| {
+                    let m = std::fs::metadata(top.join(f)).and_then(|m| m.modified());
+                    changed(m.ok())
+                })
+                .cloned(),
+        );
+        while let Some(rel) = stack.pop() {
+            let Ok(m) = std::fs::symlink_metadata(top.join(&rel)) else {
+                continue;
+            };
+            if m.is_dir() {
+                let Ok(rd) = std::fs::read_dir(top.join(&rel)) else {
+                    continue;
+                };
+                stack.extend(rd.flatten().map(|e| rel.join(e.file_name())));
+            } else if m.is_symlink() {
+                let target = std::fs::read_link(top.join(&rel))?;
+                keep_one(&rel, Some(&target))?;
+            } else if m.is_file() {
+                keep_one(&rel, None)?;
+            }
+        }
+        return Ok(n);
+    }
+    for f in ignored::not_build(top) {
+        if f.link.is_none() && carried_set.contains(f.path.as_path()) && !changed(f.modified) {
+            continue;
+        }
+        keep_one(&f.path, f.link.as_deref())?;
     }
     Ok(n)
 }
@@ -1962,7 +2055,8 @@ enum Removable {
 /// Whether the folder `top` may go with the session's job: a worktree Claude Code made (under
 /// `<main>/.claude/worktrees/`) whose HEAD and work tree are as packed (or its work tree clean,
 /// as the cleanup leaves it before `claude rm`).
-fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
+/// `leave`: untracked files the WIP commit left out (a whole-tree move's secrets), not counted.
+fn removable_worktree(top: &Path, code: &git::CodeState, leave: &[PathBuf]) -> Removable {
     let Ok(common) = super::git_out(
         top,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1995,7 +2089,7 @@ fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
             ],
         )?;
         // As packed, or put back to its commit by an earlier try (the moved ref holds the rest).
-        let now = work_tree(top)?;
+        let now = work_tree(top, leave)?;
         if now != want && now != super::git_out(top, &["rev-parse", "HEAD^{tree}"])? {
             return Ok(Err("its files changed".into()));
         }
@@ -2008,9 +2102,9 @@ fn removable_worktree(top: &Path, code: &git::CodeState) -> Removable {
     }
 }
 
-/// The tree of `top`'s work tree now (tracked and untracked, not-ignored files), built in a
-/// temporary index.
-fn work_tree(top: &Path) -> Result<String> {
+/// The tree of `top`'s work tree now (tracked and untracked, not-ignored files, less the
+/// untracked ones in `leave`), built in a temporary index.
+fn work_tree(top: &Path, leave: &[PathBuf]) -> Result<String> {
     let tmp = tempfile::tempdir().context("a temporary folder")?;
     let index = tmp.path().join("index");
     let run = |args: &[&str]| -> Result<String> {
@@ -2033,6 +2127,19 @@ fn work_tree(top: &Path) -> Result<String> {
     };
     run(&["read-tree", "HEAD"])?;
     run(&["add", "-A"])?;
+    for chunk in leave.chunks(100) {
+        let mut args = vec![
+            "rm".to_owned(),
+            "--cached".into(),
+            "-q".into(),
+            "--ignore-unmatch".into(),
+            "--".into(),
+        ];
+        // As written: a name is not a pattern.
+        args.extend(chunk.iter().map(|p| format!(":(literal){}", p.display())));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(&args)?;
+    }
     run(&["write-tree"])
 }
 
@@ -2411,14 +2518,20 @@ mod tests {
         let clean = t.find("clean this project's build output").unwrap();
         assert!(clean < t.find("Then reply with a short handover").unwrap());
         for must in [
-            "the project's own tool",
+            "its own build tool's clean command",
             "`cargo clean`",
             "`./gradlew clean`",
+            "read what it does, and run it only if it removes build output and nothing else",
             "Never run `git clean -x`",
-            "never delete `.env` files, notes",
-            "if you are not sure what is safe to remove, skip the cleaning",
+            "never delete `.env` files, notes, local settings or untracked project files",
+            "more than about 2 minutes or needs downloads",
+            "skip the cleaning",
         ] {
             assert!(t.contains(must), "{must}: {t}");
+        }
+        // Scripts that may delete more are not offered as safe.
+        for never in ["npm run clean", "make clean"] {
+            assert!(!t.contains(never), "{never}: {t}");
         }
         assert!(!WIND_DOWN.contains("clean"), "{WIND_DOWN}");
         // Both read as the wind-down in a transcript.

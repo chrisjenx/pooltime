@@ -614,6 +614,19 @@ pub fn snapshot_ref(
     message: &str,
     files: &[String],
 ) -> Result<Option<(String, String)>> {
+    snapshot_ref_leaving(top, cwd, ref_name, message, files, &[])
+}
+
+/// [`snapshot_ref`] leaving out the untracked files `leave` (paths relative to `top`: a moved
+/// session's secrets, which never go in a commit).
+pub fn snapshot_ref_leaving(
+    top: &Path,
+    cwd: &Path,
+    ref_name: &str,
+    message: &str,
+    files: &[String],
+    leave: &[String],
+) -> Result<Option<(String, String)>> {
     use crate::fleet::git::{command, git_out};
     if !ref_name.starts_with("refs/pooltime/")
         || !crate::fleet::git::git(top, &["check-ref-format", ref_name])
@@ -690,6 +703,11 @@ pub fn snapshot_ref(
         };
     }
     run(&["add", "-A", "--", "."])?;
+    for chunk in leave.chunks(100) {
+        let mut args = vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        run_with(&args, true)?;
+    }
     // Ignored files the restore will overwrite or delete (`.env.local`, say) go in too.
     for chunk in forced.chunks(100) {
         let mut args = vec!["add", "-f", "--"];
