@@ -73,6 +73,115 @@ pub(crate) async fn start_in(settings: impl FnOnce(&std::path::Path) -> Settings
     }
 }
 
+/// A fleet server on a runtime of its own, as in a process of its own, that can be restarted
+/// on the same port, data and certificate: [`Restarting::restart`] ends every connection it
+/// has (attach streams included), as a server restarting onto an update does, and the new one
+/// knows no machine until it reports again.
+pub(crate) struct Restarting {
+    dir: PathBuf,
+    port: u16,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// [`start`], with the server [`Restarting`]. The [`Fleet`]'s `auth` is the first server's.
+pub(crate) async fn start_restarting() -> (Fleet, Restarting) {
+    let dir = tempfile::tempdir().unwrap();
+    let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
+    let port = procs::free_port();
+    let mut r = Restarting {
+        dir: dir.path().to_path_buf(),
+        port,
+        stop: None,
+        thread: None,
+    };
+    let state = r.launch();
+    let fleet = Fleet {
+        dir,
+        base: format!("https://127.0.0.1:{port}"),
+        client: tls::pinned_client(&material.cert_pem).unwrap(),
+        auth: state,
+        fingerprint: material.fingerprint,
+        server: tokio::spawn(async {}),
+    };
+    (fleet, r)
+}
+
+impl Restarting {
+    fn launch(&mut self) -> std::sync::Arc<FleetState> {
+        let (dir, port) = (self.dir.clone(), self.port);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let material = tls::load_or_create(&dir.join("tls"), None).unwrap();
+                let auth = FleetAuth::open(&dir.join("fleet.db")).unwrap();
+                let settings = Settings {
+                    join: Some(server::JoinTarget {
+                        url: format!("https://127.0.0.1:{port}"),
+                        system: false,
+                        fingerprint: material.fingerprint.clone(),
+                        spki: tls::spki_pin(&material).unwrap(),
+                        saved_in: None,
+                    }),
+                    ..Settings::default()
+                };
+                let state = FleetState::new(auth, settings);
+                tx.send(state.clone()).unwrap();
+                // The last one's port may take a moment to come free.
+                let listener = loop {
+                    match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                        Ok(l) => break l,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    }
+                };
+                let cfg = tls::server_config(&material).unwrap();
+                tokio::select! {
+                    _ = server::serve(listener, cfg, server::router(state)) => {}
+                    _ = stopped => {}
+                }
+            });
+            // Every connection it served ends with it.
+            rt.shutdown_timeout(Duration::from_secs(2));
+        });
+        self.stop = Some(stop);
+        self.thread = Some(thread);
+        rx.recv().unwrap()
+    }
+
+    /// Stop it, as its process ending would.
+    pub(crate) async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            tokio::task::spawn_blocking(move || t.join())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// Start it again (stopped first): a new server with the same data, on the same port.
+    pub(crate) async fn restart(&mut self) {
+        self.stop().await;
+        self.launch();
+    }
+}
+
+impl Drop for Restarting {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
 impl Fleet {
     /// A join code as `pooltime agent join` takes it (server URL and pin included).
     fn join_code(&self, role: Role, name: &str) -> String {

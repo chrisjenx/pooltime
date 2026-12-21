@@ -17,6 +17,7 @@ use super::escapes::{
     early_query, pieces, reply_kind, whole_len, without_screen_switches, Queries, Replies,
 };
 use super::links::{tail_len, Rewrite, Target};
+use super::marks::{Mark, Piece, Scanner};
 use crate::fleet::attach::pty::{cloexec_pipe, open_pty, spawn_in_pty, spawn_locked};
 use crate::util::shell_quote;
 
@@ -121,6 +122,9 @@ pub enum End {
     /// The child ended, leaving this last line on screen (for explaining an attach that ended
     /// at once: "No session matching …").
     Exited(String),
+    /// The attach helper ended saying why ([`super::marks::Mark::Fail`]): the link to the
+    /// session's machine could not be got back in time, or the machine said it can't go on.
+    Ended(String),
 }
 
 /// The words of a machine's reported Claude Code command, when each is plain
@@ -350,17 +354,31 @@ pub fn attach_argv(exe: &Path, machine: &str, session: Option<&str>) -> Vec<Stri
 pub struct Spawned {
     master: OwnedFd,
     child: Child,
+    /// The token of the attach helper's marks ([`super::marks`]); none for anything else.
+    marks: Option<String>,
 }
 
-/// Start `argv` in a fresh PTY of `size`.
+/// Start `argv` in a fresh PTY of `size`. The attach helper ([`attach_argv`]) is given a token
+/// for its marks.
 pub fn spawn_pty(
     argv: &[String],
     cwd: Option<&Path>,
     size: Option<libc::winsize>,
 ) -> io::Result<Spawned> {
     let (master, slave) = open_pty(size)?;
-    let child = spawn(argv, cwd, slave)?;
-    Ok(Spawned { master, child })
+    let marks = is_helper(argv).then(super::marks::new_token);
+    let child = spawn(argv, cwd, slave, marks.as_deref())?;
+    Ok(Spawned {
+        master,
+        child,
+        marks,
+    })
+}
+
+/// Whether `argv` runs the attach helper ([`attach_argv`]).
+fn is_helper(argv: &[String]) -> bool {
+    argv.get(1..3)
+        .is_some_and(|w| w[0] == "view" && w[1] == "attach-pty")
 }
 
 /// What a [`Spare`] is handed when a session is opened on it.
@@ -714,12 +732,21 @@ fn winsize(fd: RawFd) -> Option<libc::winsize> {
     (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut ws) } == 0).then_some(ws)
 }
 
-fn spawn(argv: &[String], cwd: Option<&Path>, slave: OwnedFd) -> io::Result<Child> {
+fn spawn(
+    argv: &[String],
+    cwd: Option<&Path>,
+    slave: OwnedFd,
+    marks: Option<&str>,
+) -> io::Result<Child> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::other("empty command"))?;
     let mut cmd = Command::new(prog);
     cmd.args(args);
+    match marks {
+        Some(token) => cmd.env(super::marks::ENV, token),
+        None => cmd.env_remove(super::marks::ENV),
+    };
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
@@ -948,7 +975,11 @@ fn relay(
     links: Option<&Target>,
     session: &str,
 ) -> io::Result<End> {
-    let Spawned { master, mut child } = run;
+    let Spawned {
+        master,
+        mut child,
+        marks,
+    } = run;
     // From here on nothing hangs the child up: should this process die first, the keeper
     // takes the PTY over and asks the child to leave.
     let mut keeper = Keeper::spawn(master.as_raw_fd(), child.id());
@@ -957,23 +988,32 @@ fn relay(
         .and_then(winsize)
         .map_or((24, 80), |w| (w.ws_row, w.ws_col));
     let mut screen = vt100::Parser::new(dim(rows, 24), dim(cols, 80), 0);
+    let mut notice = None;
     let res = pump(
         master.as_raw_fd(),
         io,
         hold,
         links,
+        marks.as_deref(),
         &mut screen,
         keeper.as_mut(),
+        &mut notice,
     );
     let (end, sent) = match res {
         Ok((end, sent)) => (Ok(end), sent),
         // Our terminal went away; the child still has to be asked out.
         Err(e) => (Err(e), false),
     };
-    let gone = matches!(end, Ok(End::Exited(_)));
+    // Left while the helper's link was down: there is no `claude attach` to ask out, so the
+    // helper is hung up (its terminal closed), which ends its stream.
+    let unlinked = notice.is_some_and(|n| !n.back);
+    let gone = matches!(end, Ok(End::Exited(_) | End::Ended(_)));
     let flags = Leaving::register(session);
     // Leaving must not hold up the screen: the child is asked out of the session in the
     // background and its output drained until it goes.
+    if unlinked {
+        flags.hangup.store(true, Ordering::Relaxed);
+    }
     std::thread::spawn(move || {
         let left = Instant::now();
         let mut leaver = Leaver::new(left, sent);
@@ -1307,14 +1347,20 @@ fn pasted_path(path: &str) -> Vec<u8> {
 }
 
 /// The relay loop: until the user leaves or the child ends. Returns how it ended and whether
-/// a leave key (the Esc that leaves agent view) was already sent.
+/// a leave key (the Esc that leaves agent view) was already sent. `marks`: the attach helper's
+/// token ([`super::marks`]). While the helper says its link is down, the session's screen
+/// stays with `notice` over it and nothing typed goes on but the ways out (`Ctrl+]`, `←` at
+/// an empty prompt); the attach it then gets back is held and shown afresh, as an opening is.
+#[allow(clippy::too_many_arguments)]
 fn pump(
     m: RawFd,
     io: PtyIo,
     hold: Option<Hold>,
     links: Option<&Target>,
+    marks: Option<&str>,
     screen: &mut vt100::Parser,
     mut keeper: Option<&mut Keeper>,
+    notice: &mut Option<Notice>,
 ) -> io::Result<(End, bool)> {
     let PtyIo {
         input,
@@ -1343,11 +1389,20 @@ fn pump(
     let mut queries = Queries::default();
     let mut replies = Replies::new();
     let mut gate = Gate::default();
+    let mut marks = marks.map(Scanner::new);
+    // The helper's last word, before it ends.
+    let mut ended: Option<String> = None;
+    // An attach got back after the link went is held until it is ready.
+    let mut reattach = false;
     loop {
         let now = Instant::now();
         if !out.waiting() {
             gate.shown(now);
+            // The opening screen is for the first hold only.
+            interstitial = None;
         }
+        shown_again(&out, &mut reattach, notice, &reveal, now);
+        let unlinked = notice.as_ref().is_some_and(|n| !n.back);
         // Judged as of now: keys typed at the opening screen and read in the pass that shows
         // the session are still the opening screen's.
         let waiting = out.waiting();
@@ -1380,6 +1435,9 @@ fn pump(
         ];
         let busy = reveal.busy() || nudge.busy();
         let mut wait = if busy { 10 } else { 200 };
+        if notice.is_some() {
+            wait = wait.min(NOTICE_EVERY.as_millis() as i32);
+        }
         for due in [replies.due(), out.word_due()].into_iter().flatten() {
             let ms = due.saturating_duration_since(Instant::now()).as_millis();
             wait = wait.min(ms.max(1) as i32);
@@ -1387,15 +1445,18 @@ fn pump(
         wait_readable(&mut fds, wait);
         let now = Instant::now();
         out.flush_word(Some(now))?;
-        // An unfinished sequence typed in that waited long enough (a lone Esc) goes on.
-        if let Some(keys) = replies.flush(now, &queries) {
-            match gate.judge(&keys, waiting || out.waiting(), now) {
+        // An unfinished sequence typed in that waited long enough (a lone Esc) goes on, unless
+        // the link is down.
+        if let Some(keys) = replies.flush(now, &queries).filter(|_| !unlinked) {
+            match soften(gate.judge(&keys, waiting || out.waiting(), now), reattach) {
                 Gated::Cancel => return Ok((End::Returned, false)),
                 Gated::Replies => write_all_fd(m, &only_replies(&keys))?,
                 Gated::Pass => write_all_fd(m, &keys)?,
             }
         }
-        if reveal.tick(now, screen.screen(), &nudge) {
+        // While the link is down a held frame stays held: what the attach that went drew is
+        // never shown half done.
+        if !unlinked && reveal.tick(now, screen.screen(), &nudge) {
             if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
                 // Drawn at another size: narrow by a column and put it back, all inside
                 // one synchronized frame, so it redraws at ours.
@@ -1406,7 +1467,9 @@ fn pump(
                 debug_log(&format!("attach resize nudge at {}ms", reveal.ms(now)));
             }
         }
-        reveal.timeouts(now);
+        if !unlinked {
+            reveal.timeouts(now);
+        }
         nudge.expire(now);
         // A partial sequence held back stays for the next read, after our marker.
         out.end_unless(reveal.hold_until.or(nudge.until))?;
@@ -1423,16 +1486,34 @@ fn pump(
                 gate.drew();
             }
         }
+        shown_again(&out, &mut reattach, notice, &reveal, now);
+        // Never over the opening screen: that session was not shown yet.
+        if let Some(n) = notice.as_mut().filter(|_| !out.waiting() || reattach) {
+            if n.due(now) {
+                let (rows, cols) = screen.screen().size();
+                out.overlay(&n.bytes(now, rows.get(), cols.get()))?;
+            }
+        }
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
             if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, false));
             }
-            let gated = gate.judge(&buf[..n], waiting || out.waiting(), now);
+            let gated = soften(
+                gate.judge(&buf[..n], waiting || out.waiting(), now),
+                reattach,
+            );
             if gated == Gated::Cancel {
                 // Esc at the opening screen (or just after it gave way) goes back to the list.
                 debug_log(&format!("attach cancelled at {}ms", reveal.ms(now)));
                 return Ok((End::Returned, false));
+            }
+            if unlinked {
+                // Nothing to send it to: dropped (the notice says so), never sent later.
+                if let Typed::Leave(end) = typed(buf[..n].to_vec(), screen.screen()) {
+                    return Ok((end, false));
+                }
+                continue;
             }
             let mut keys = replies.input(&buf[..n], now, &queries);
             if gated == Gated::Replies {
@@ -1463,28 +1544,178 @@ fn pump(
         if fds[1].revents != 0 {
             let n = match read_fd(m, &mut buf) {
                 Ok(n) if n > 0 => n,
-                _ => return Ok((End::Exited(last_line(screen.screen())), false)),
+                _ => {
+                    let last = last_line(screen.screen());
+                    let end = match ended.take() {
+                        Some(why) => End::Ended(why),
+                        // The attach got back ended before it was shown: say what it said.
+                        None if reattach && !last.is_empty() => End::Ended(last),
+                        None => End::Exited(last),
+                    };
+                    return Ok((end, false));
+                }
             };
-            let data = &buf[..n];
-            out.cap.child(data);
-            queries.saw(data, now);
-            replies.session_wrote(now, START_REPLIES);
-            screen.process(data);
-            if let Some(k) = keeper.as_deref_mut() {
-                k.hint(screen.screen());
-            }
-            if left.saw_agent_view(screen.screen(), Instant::now()) {
-                // Agent view is on screen, so the Esc lands there and leaves `claude attach`.
-                write_all_fd(m, ESC)?;
-                return Ok((End::Returned, true));
-            }
-            let holding_first = reveal.hold_until.is_some();
-            reveal.output(now, screen.screen());
-            out.pass(data)?;
-            if holding_first {
-                out.end_unless(reveal.hold_until.or(nudge.until))?;
+            let pieces = match marks.as_mut() {
+                Some(sc) => sc.scan(&buf[..n]),
+                None => vec![Piece::Data(buf[..n].to_vec())],
+            };
+            for piece in pieces {
+                let data = match piece {
+                    Piece::Data(d) => d,
+                    Piece::Mark(Mark::Lost { machine }) => {
+                        debug_log(&format!("attach link lost at {}ms", reveal.ms(now)));
+                        *notice = Some(Notice::new(now, machine));
+                        continue;
+                    }
+                    Piece::Mark(Mark::Back) => {
+                        debug_log(&format!("attach link back at {}ms", reveal.ms(now)));
+                        // Still opening: the opening goes on, with the new attach's output.
+                        let first = out.waiting() && !reattach;
+                        let (rows, cols) = screen.screen().size();
+                        *screen = vt100::Parser::new(rows, cols, 0);
+                        let hold = if first { hold_for } else { HOLD_MAX };
+                        reveal = Reveal::new(now, Some(now + hold));
+                        left = LeftWatch::default();
+                        queries = Queries::default();
+                        replies = Replies::new();
+                        match lead.filter(|_| first) {
+                            Some(lead) => out.rehold(lead),
+                            None => out.rehold(&[RESET_MODES, REATTACH_LEAD].concat()),
+                        }
+                        reattach = !first;
+                        match notice.as_mut().filter(|_| reattach) {
+                            Some(n) => n.reattaching(),
+                            None => *notice = None,
+                        }
+                        continue;
+                    }
+                    Piece::Mark(Mark::Fail { message }) => {
+                        ended = Some(message);
+                        continue;
+                    }
+                };
+                let data = &data[..];
+                out.cap.child(data);
+                queries.saw(data, now);
+                replies.session_wrote(now, START_REPLIES);
+                screen.process(data);
+                if let Some(k) = keeper.as_deref_mut() {
+                    k.hint(screen.screen());
+                }
+                if left.saw_agent_view(screen.screen(), Instant::now()) {
+                    // Agent view is on screen, so the Esc lands there and leaves `claude attach`.
+                    write_all_fd(m, ESC)?;
+                    return Ok((End::Returned, true));
+                }
+                let holding_first = reveal.hold_until.is_some();
+                reveal.output(now, screen.screen());
+                out.pass(data)?;
+                if holding_first {
+                    out.end_unless(reveal.hold_until.or(nudge.until))?;
+                }
             }
         }
+    }
+}
+
+/// Once an attach got back after a lost link is shown, the notice goes (the frame that showed
+/// it drew over it).
+fn shown_again(
+    out: &Shown,
+    reattach: &mut bool,
+    notice: &mut Option<Notice>,
+    reveal: &Reveal,
+    now: Instant,
+) {
+    if *reattach && !out.waiting() {
+        *reattach = false;
+        // A notice the link going again since put up stays.
+        if notice.as_ref().is_some_and(|n| n.back) {
+            *notice = None;
+        }
+        debug_log(&format!("reattached session shown at {}ms", reveal.ms(now)));
+    }
+}
+
+/// Esc while an attach got back after a lost link is held: dropped like other keys, never a
+/// way back to the list (it was likely meant for the session).
+fn soften(gated: Gated, reattach: bool) -> Gated {
+    if reattach && gated == Gated::Cancel {
+        Gated::Replies
+    } else {
+        gated
+    }
+}
+
+/// How often [`Notice`] is redrawn (its spinner and seconds).
+const NOTICE_EVERY: Duration = Duration::from_millis(100);
+/// What an attach got back after a lost link is drawn on, after [`RESET_MODES`] (the modes the
+/// attach that went had set; the new one sets its own): no scroll region, a clear screen.
+const REATTACH_LEAD: &[u8] = b"\x1b[r\x1b[H\x1b[2J";
+
+/// The line over a session's screen while its attach helper gets the link back, in the view's
+/// own words and colour for a lost connection: on the bottom row, which the session's redraw
+/// replaces.
+struct Notice {
+    since: Instant,
+    machine: String,
+    /// A new attach is drawing: it is about to be shown.
+    back: bool,
+    drawn: Option<Instant>,
+}
+
+impl Notice {
+    fn new(now: Instant, machine: String) -> Notice {
+        Notice {
+            since: now,
+            machine,
+            back: false,
+            drawn: None,
+        }
+    }
+
+    fn reattaching(&mut self) {
+        self.back = true;
+        self.drawn = None;
+    }
+
+    /// Whether it is to be drawn again now.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self
+            .drawn
+            .is_none_or(|t| now.duration_since(t) >= NOTICE_EVERY);
+        if due {
+            self.drawn = Some(now);
+        }
+        due
+    }
+
+    fn text(&self, now: Instant) -> String {
+        let since = now.duration_since(self.since);
+        let spin = super::model::spinner((since.as_millis() / 80) as u64);
+        let m = &self.machine;
+        if self.back {
+            return format!("{spin} reattaching on {m}…");
+        }
+        let secs = since.as_secs();
+        let secs = if secs >= 1 {
+            format!(" {secs}s")
+        } else {
+            String::new()
+        };
+        format!("{spin} reconnecting to {m}…{secs} · keys typed now are dropped · ctrl+] leaves")
+    }
+
+    /// It drawn on a screen of `rows` x `cols`, leaving the cursor and colours as they were.
+    fn bytes(&self, now: Instant, rows: u16, cols: u16) -> Vec<u8> {
+        let room = usize::from(cols).saturating_sub(2);
+        let text: String = self.text(now).chars().take(room).collect();
+        let (r, g, b) = match super::ui::AMBER {
+            ratatui::style::Color::Rgb(r, g, b) => (r, g, b),
+            _ => (255, 193, 7),
+        };
+        format!("\x1b7\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[38;2;{r};{g};{b}m  {text}\x1b[0m\x1b8")
+            .into_bytes()
     }
 }
 
@@ -1765,6 +1996,25 @@ impl Shown {
     /// Whether the session is not shown yet.
     fn waiting(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Hold the session back again, as at the start, to be shown after `lead`: a new attach is
+    /// drawing in place of one whose link went. What was held of the old one is dropped.
+    fn rehold(&mut self, lead: &[u8]) {
+        self.pending = Some([SYNC_BEGIN, lead].concat());
+        self.holding = true;
+        self.carry.clear();
+        self.word_since = None;
+    }
+
+    /// Draw `bytes` of our own over what is on the terminal now (not into a frame held back),
+    /// in a synchronized update of its own unless one of ours is open.
+    fn overlay(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.holding && self.pending.is_none() {
+            write_all_fd(self.fd, bytes)
+        } else {
+            write_all_fd(self.fd, &[SYNC_BEGIN, bytes, SYNC_END].concat())
+        }
     }
 
     fn pass(&mut self, out: &[u8]) -> io::Result<()> {
@@ -3355,6 +3605,243 @@ mod tests {
         assert!(got.starts_with(SYNC_BEGIN));
         assert_eq!(got.matches_bytes(SYNC_END), 1);
         assert!(got.ends_with(b"xxx\x1b[?2026ly"));
+    }
+
+    /// A child like the attach helper, given a token for its marks.
+    fn spawn_marked(script: &str) -> Spawned {
+        let token = crate::fleet::view::marks::new_token();
+        let (master, slave) = open_pty(None).unwrap();
+        let child = spawn(&sh(script), None, slave, Some(&token)).unwrap();
+        Spawned {
+            master,
+            child,
+            marks: Some(token),
+        }
+    }
+
+    /// The script's `printf` of mark `body` (`lost;mini-1`, `back`, `fail;why`).
+    fn mark_printf(body: &str) -> String {
+        format!("printf '\\033_pooltime-attach;%s;{body}\\033\\\\' \"$POOLTIME_ATTACH_MARKS\"")
+    }
+
+    /// Everything `fd` gets, as it comes.
+    fn collect(fd: OwnedFd) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = got.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = read_fd(fd.as_raw_fd(), &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        got
+    }
+
+    fn text_of(got: &std::sync::Mutex<Vec<u8>>) -> String {
+        String::from_utf8_lossy(&got.lock().unwrap()).into_owned()
+    }
+
+    /// The link goes while the session is shown: its screen stays with the notice over it,
+    /// keys typed meanwhile go nowhere, and the attach got back is shown afresh in one frame
+    /// (modes reset, screen cleared) once its prompt box is drawn; then keys reach it again.
+    /// No mark ever reaches the terminal.
+    #[test]
+    fn a_lost_link_keeps_the_screen_and_shows_the_attach_got_back_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (go, got) = (dir.path().join("go"), dir.path().join("got"));
+        let r = rule(80);
+        let script = format!(
+            "stty raw -echo; printf 'old screen\\r\\n'; {lost}; \
+             while [ ! -f {go} ]; do sleep 0.05; done; \
+             {back}; printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
+             head -c 3 > {got}; sleep 0.2",
+            lost = mark_printf("lost;mini-1"),
+            back = mark_printf("back"),
+            go = go.display(),
+            got = got.display(),
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = std::thread::spawn(move || relay(run, plain_io(i, o), None, None, ""));
+        let out = collect(output.r);
+        wait_until(|| text_of(&out).contains("reconnecting to mini-1…"));
+        let notice = text_of(&out);
+        assert!(notice.contains("keys typed now are dropped"), "{notice:?}");
+        assert!(notice.contains("\x1b[38;2;255;193;7m"), "{notice:?}");
+        // Typed at the lost link: never sent, not even once it is back.
+        write_all_fd(input.w.as_raw_fd(), b"xyz").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&go, "").unwrap();
+        wait_until(|| text_of(&out).contains("NEW"));
+        write_all_fd(input.w.as_raw_fd(), b"abc").unwrap();
+        assert_eq!(wait_for_file(&got), "abc");
+        assert!(matches!(joined(h).unwrap(), End::Exited(_)));
+        let all = text_of(&out);
+        assert!(!all.contains("pooltime-attach"), "{all:?}");
+        let new = all.find("NEW").unwrap();
+        let frame = all[..new].rfind("\x1b[?2026h").unwrap();
+        let lead = String::from_utf8([RESET_MODES, REATTACH_LEAD].concat()).unwrap();
+        assert!(
+            all[frame..new].starts_with(&format!("\x1b[?2026h{lead}")),
+            "{all:?}"
+        );
+        assert!(all[new..].contains("\x1b[?2026l"), "{all:?}");
+        // The old screen was not drawn again.
+        assert_eq!(all.matches("old screen").count(), 1, "{all:?}");
+    }
+
+    /// The link goes again while the attach got back is still held: that half-drawn frame is
+    /// never shown (not even after the usual hold), the notice stays, and keys still go
+    /// nowhere until an attach is shown.
+    #[test]
+    fn a_link_lost_again_while_reattaching_keeps_the_frame_held_and_the_notice_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (go, got) = (dir.path().join("go"), dir.path().join("got"));
+        let again = dir.path().join("again");
+        let r = rule(80);
+        let script = format!(
+            "stty raw -echo; printf 'old screen\\r\\n'; {lost}; sleep 0.2; \
+             {back}; printf 'PARTIAL'; \
+             while [ ! -f {again} ]; do sleep 0.05; done; {lost}; \
+             while [ ! -f {go} ]; do sleep 0.05; done; \
+             {back}; printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
+             head -c 3 > {got}; sleep 0.2",
+            lost = mark_printf("lost;mini-1"),
+            back = mark_printf("back"),
+            go = go.display(),
+            got = got.display(),
+            again = again.display(),
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = std::thread::spawn(move || relay(run, plain_io(i, o), None, None, ""));
+        let out = collect(output.r);
+        wait_until(|| text_of(&out).contains("reattaching on mini-1"));
+        std::fs::write(&again, "").unwrap();
+        wait_until(|| {
+            let t = text_of(&out);
+            t.rfind("reconnecting to mini-1") > t.rfind("reattaching on")
+        });
+        // Past the hold a reattach gets when its link stays up.
+        std::thread::sleep(HOLD_MAX + Duration::from_millis(700));
+        let mid = text_of(&out);
+        assert!(!mid.contains("PARTIAL"), "{mid:?}");
+        let last = mid.rfind("reconnecting to mini-1").unwrap();
+        assert!(mid.rfind("reattaching on").unwrap() < last, "{mid:?}");
+        write_all_fd(input.w.as_raw_fd(), b"xyz").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&go, "").unwrap();
+        wait_until(|| text_of(&out).contains("NEW"));
+        write_all_fd(input.w.as_raw_fd(), b"abc").unwrap();
+        assert_eq!(wait_for_file(&got), "abc");
+        assert!(matches!(joined(h).unwrap(), End::Exited(_)));
+        assert!(!text_of(&out).contains("PARTIAL"));
+    }
+
+    /// The helper gives up: its reason comes back as how the attach ended.
+    #[test]
+    fn a_helper_that_gives_up_says_why() {
+        let script = format!(
+            "printf 'screen\\r\\n'; {}; {}; printf 'gave up\\r\\n'",
+            mark_printf("lost;mini-1"),
+            mark_printf("fail;lost the connection to mini-1")
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = std::thread::spawn(move || relay(run, plain_io(i, o), None, None, ""));
+        let _out = collect(output.r);
+        assert_eq!(
+            joined(h).unwrap(),
+            End::Ended("lost the connection to mini-1".into())
+        );
+    }
+
+    /// Leaving while the link is down: nothing there to ask out, so the helper is hung up.
+    #[test]
+    fn leaving_while_the_link_is_down_hangs_the_helper_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let hup = dir.path().join("hup");
+        let script = format!(
+            "trap 'echo hup > {}; exit 1' HUP; stty raw -echo; printf 'screen\\r\\n'; {}; \
+             while :; do sleep 0.05; done",
+            hup.display(),
+            mark_printf("lost;mini-1")
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = std::thread::spawn(move || relay(run, plain_io(i, o), None, None, ""));
+        let out = collect(output.r);
+        wait_until(|| text_of(&out).contains("reconnecting to"));
+        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        assert_eq!(joined(h).unwrap(), End::Detached);
+        assert_eq!(wait_for_file(&hup), "hup");
+    }
+
+    /// The marks' APC strings are nothing to the screen model (the relay's leaving thread
+    /// feeds it what the helper still writes).
+    #[test]
+    fn a_mark_leaves_the_screen_model_alone() {
+        let mark = crate::fleet::view::marks::encode(
+            &crate::fleet::view::marks::new_token(),
+            &Mark::Lost {
+                machine: "m".into(),
+            },
+        );
+        let mut p = vt100::Parser::new(dim(5, 5), dim(20, 20), 0);
+        p.process(b"ab");
+        p.process(&mark);
+        p.process(b"cd");
+        assert_eq!(p.screen().contents(), "abcd");
+    }
+
+    #[test]
+    fn the_notice_fits_the_screen_and_says_what_happens() {
+        let t0 = Instant::now();
+        let mut n = Notice::new(t0, "mini-1".into());
+        let later = t0 + Duration::from_secs(12);
+        let text = n.text(later);
+        assert!(
+            text.ends_with(
+                "reconnecting to mini-1… 12s · keys typed now are dropped · ctrl+] leaves"
+            ),
+            "{text}"
+        );
+        let b = String::from_utf8(n.bytes(later, 30, 20)).unwrap();
+        assert!(b.starts_with("\x1b7\x1b[30;1H"), "{b:?}");
+        assert!(b.ends_with("\x1b[0m\x1b8"), "{b:?}");
+        let shown = b
+            .split("m  ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches("\x1b[0m\x1b8");
+        assert_eq!(shown.chars().count(), 18, "{shown:?}");
+        assert!(n.due(later) && !n.due(later + Duration::from_millis(50)));
+        n.reattaching();
+        assert!(n.text(later).ends_with("reattaching on mini-1…"));
+        assert!(n.due(later));
+    }
+
+    #[test]
+    fn only_the_attach_helper_gets_a_token() {
+        assert!(is_helper(&attach_argv(
+            Path::new("/bin/pooltime"),
+            "m",
+            Some("s")
+        )));
+        assert!(is_helper(&attach_argv(
+            Path::new("/bin/pooltime"),
+            "m",
+            None
+        )));
+        assert!(!is_helper(&sh("true")));
+        assert!(!is_helper(&["ssh".into(), "-t".into(), "host".into()]));
     }
 
     trait CountBytes {

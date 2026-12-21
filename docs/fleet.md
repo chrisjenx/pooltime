@@ -755,15 +755,29 @@ fleet server older than the relay (it doesn't list `attach` in its capabilities)
 `ssh -t <ssh target>` as before, so `--ssh` is only needed for those machines and for
 `pooltime fleet onboard`.
 
-If the link drops (a laptop asleep, a network change, a server or agent restart, or the machine
-failing to reach the server for a moment), the view reconnects by itself and the session's screen
-is redrawn; keys typed meanwhile are dropped, not replayed. It gives up after a minute, saying why;
-a machine that refuses the session (at its limit of attach streams, say) ends it at once with its
-reason. A lost link ends only the attach client, never the session: an agent updating itself
-closes its `claude attach` processes before it restarts, and the view opens the session again
-on the new agent. At most 64 attach streams are open per view token (shared by every view window
+If the link drops (a laptop asleep, a network change, the fleet server restarting onto an update,
+an agent restart, or the machine failing to reach the server for a moment), you stay in the
+session. Its screen stays up with a `reconnecting to <machine>…` line at the bottom, and the view
+reconnects by itself. Once the server and the machine are back, the session is opened again and
+redrawn from scratch, as when you open it. Keys typed while the link is down are dropped, never
+sent later: a key queued in the meantime could answer a question the session has asked since.
+`Ctrl+]`, and `←` on an empty prompt, still leave.
+
+The view returns to the list only when you leave, when the session ends (or its machine says
+why it can't go on, such as an unknown session or a move), or after 2 minutes without getting
+the link back, enough for a server update and a pool handover. The list then says why. A
+machine that refuses a session you are opening (at its limit of attach streams, say) ends it at
+once with its reason; one you already had open is asked again until the 2 minutes run out.
+
+A lost link ends only the attach client, never the session. An agent that hangs up its
+`claude attach` processes before it restarts onto an update doesn't report that as the
+session's end, and the view opens the session again on the new agent. A `claude attach` that
+ends by a hangup or kill signal (as one hung up by an older agent reports it) is opened again
+too, up to 3 times. At most 64 attach streams are open per view token (shared by every view window
 on that computer, each keeping a waiting connection per machine) and 32 per machine. The ssh
-details below apply to machines opened over ssh.
+details below apply to machines opened over ssh: a dropped ssh connection still ends the attach
+(the fleet server restarting doesn't affect it). Sessions on this machine run `claude attach`
+directly and have no link to lose.
 
 Opening and leaving are meant to feel like `claude agents`:
 

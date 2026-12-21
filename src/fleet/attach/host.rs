@@ -273,7 +273,7 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
     .context("starting claude attach")?;
     let pid = child.id() as libc::pid_t;
     let done = Arc::new(AtomicBool::new(false));
-    CHILDREN.add(pid, done.clone());
+    let guard = ChildGuard::track(pid, done.clone());
     let (exit_tx, exited) = oneshot::channel();
     {
         let done = done.clone();
@@ -306,7 +306,7 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
     });
     Ok(Spawned {
         master,
-        child: ChildGuard { pid, done },
+        child: guard,
         exited,
         output,
         input,
@@ -318,6 +318,10 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
 /// what it still wrote, then `exit`; the link's end (closed, silent for [`SILENT`], or taking
 /// nothing for as long) hangs the child up. So does a move marking the session (its `claude
 /// attach` could wake it here, or type into it while it winds down), telling the view why.
+/// A child this agent hung up itself ([`hang_up_children`], before it restarts) gets no
+/// `exit`: the session goes on, and the view opens it again on the new agent, as after any
+/// lost link. `exit` always means `claude attach` ended by itself (the session ended, or it
+/// was left).
 async fn relay<T, R, E>(mut s: Spawned, tx: &mut T, rx: &mut R)
 where
     T: futures_util::Sink<Message> + Unpin,
@@ -372,6 +376,10 @@ where
         s.child.hang_up(s.exited).await;
         return;
     };
+    if s.child.hung.load(Ordering::SeqCst) {
+        // Hung up for a restart: the link just closes.
+        return;
+    }
     // The child has ended: what it wrote last still goes out, for a little while.
     let stuck = output_open && {
         let drain = async {
@@ -418,38 +426,56 @@ pub(crate) fn signal_group(pid: libc::pid_t, reaped: &AtomicBool, sig: libc::c_i
 /// be hung up before the agent re-executes itself: their reapers are threads, which the exec
 /// ends, and the new program never waits for children it didn't start.
 #[derive(Default)]
-pub struct Children(std::sync::Mutex<Vec<(libc::pid_t, Arc<AtomicBool>)>>);
+pub struct Children(std::sync::Mutex<Vec<Kid>>);
+
+/// A child not yet reaped: its pid, set once it is reaped (`done`), set once
+/// [`Children::hang_up_all`] hung it up (`hung`).
+struct Kid {
+    pid: libc::pid_t,
+    done: Arc<AtomicBool>,
+    hung: Arc<AtomicBool>,
+}
 
 static CHILDREN: Children = Children(std::sync::Mutex::new(Vec::new()));
 
 impl Children {
-    fn add(&self, pid: libc::pid_t, done: Arc<AtomicBool>) {
+    fn add(&self, pid: libc::pid_t, done: Arc<AtomicBool>, hung: Arc<AtomicBool>) {
         let mut live = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        live.retain(|(_, d)| !d.load(Ordering::SeqCst));
-        live.push((pid, done));
+        live.retain(|k| !k.done.load(Ordering::SeqCst));
+        live.push(Kid { pid, done, hung });
     }
 
     /// Hang up every child not yet reaped: SIGHUP, SIGKILL to those still there after
     /// `grace`, then wait up to `grace` again for them to be reaped. How many there were.
     pub fn hang_up_all(&self, grace: Duration) -> usize {
-        let live: Vec<_> = {
+        self.hang_up(grace, |_| true)
+    }
+
+    /// [`Children::hang_up_all`] for the children whose pid is `which`.
+    fn hang_up(&self, grace: Duration, which: impl Fn(libc::pid_t) -> bool) -> usize {
+        let live: Vec<Kid> = {
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            g.drain(..)
-                .filter(|(_, d)| !d.load(Ordering::SeqCst))
-                .collect()
+            let (take, keep): (Vec<Kid>, Vec<Kid>) = g
+                .drain(..)
+                .filter(|k| !k.done.load(Ordering::SeqCst))
+                .partition(|k| which(k.pid));
+            *g = keep;
+            take
         };
         let reaped = |grace: Duration| {
             let t0 = Instant::now();
-            while t0.elapsed() < grace && !live.iter().all(|(_, d)| d.load(Ordering::SeqCst)) {
+            while t0.elapsed() < grace && !live.iter().all(|k| k.done.load(Ordering::SeqCst)) {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        for (pid, done) in &live {
-            signal_group(*pid, done, libc::SIGHUP);
+        for k in &live {
+            // Before the signal: whoever waits for the child knows its end is ours.
+            k.hung.store(true, Ordering::SeqCst);
+            signal_group(k.pid, &k.done, libc::SIGHUP);
         }
         reaped(grace);
-        for (pid, done) in &live {
-            signal_group(*pid, done, libc::SIGKILL);
+        for k in &live {
+            signal_group(k.pid, &k.done, libc::SIGKILL);
         }
         reaped(grace);
         live.len()
@@ -457,7 +483,8 @@ impl Children {
 }
 
 /// Hang up and reap every `claude attach` this agent runs (it is about to re-execute itself);
-/// how many there were. Their views reconnect to the new agent as after any lost link.
+/// how many there were. Their views get no `exit` ([`relay`]) and reconnect to the new agent
+/// as after any lost link.
 pub fn hang_up_children() -> usize {
     CHILDREN.hang_up_all(HANGUP_GRACE)
 }
@@ -468,14 +495,17 @@ pub(crate) struct ChildGuard {
     pub(crate) pid: libc::pid_t,
     /// Set once the child has been reaped.
     pub(crate) done: Arc<AtomicBool>,
+    /// Set once [`hang_up_children`] hung it up: its end is the agent's doing, not its own.
+    pub(crate) hung: Arc<AtomicBool>,
 }
 
 impl ChildGuard {
     /// Guard `pid` (reaped once `done` is set), and hang it up with the rest before the agent
     /// re-executes itself ([`hang_up_children`]). Used by the SSH server's children too.
     pub(crate) fn track(pid: libc::pid_t, done: Arc<AtomicBool>) -> ChildGuard {
-        CHILDREN.add(pid, done.clone());
-        ChildGuard { pid, done }
+        let hung = Arc::new(AtomicBool::new(false));
+        CHILDREN.add(pid, done.clone(), hung.clone());
+        ChildGuard { pid, done, hung }
     }
 
     /// SIGHUP, then SIGKILL after [`HANGUP_GRACE`]; returns once it is reaped.
@@ -527,7 +557,11 @@ mod tests {
         }
         let mut child = cmd.spawn().unwrap();
         let done = Arc::new(AtomicBool::new(false));
-        children.add(child.id() as libc::pid_t, done.clone());
+        children.add(
+            child.id() as libc::pid_t,
+            done.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
         let d = done.clone();
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -784,6 +818,81 @@ mod tests {
             .unwrap()
             .unwrap();
         crate::fleet::claude::lock::clear_moving(sid);
+    }
+
+    /// Before the agent restarts it hangs up every `claude attach`: those ends are its own
+    /// doing, so the view gets no `exit` (which it would take for the session's end) and the
+    /// link just closes, as any lost link does.
+    #[tokio::test]
+    async fn a_child_hung_up_for_a_restart_sends_no_exit() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        std::fs::write(fp.dir(0).join("attach-wait"), "").unwrap();
+        let cwd = fp.root().to_string_lossy().into_owned();
+        let sid = "a77ac403-0000-0000-0000-000000000001";
+        fp.sessions(0, &[("a77ac403", sid, &cwd)]);
+        let set = fp.set();
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let agent = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut view = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let served = tokio::spawn(async move { serve(agent, &set).await });
+        let start = Control::Start {
+            session: sid.into(),
+            cols: 80,
+            rows: 24,
+            term: "xterm".into(),
+            colorterm: None,
+            term_program: None,
+            term_program_version: None,
+        };
+        view.send(Message::Text(start.to_text().into()))
+            .await
+            .unwrap();
+        // The fake says `attached <its pid>.` once it is up.
+        let pid: libc::pid_t = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut out = Vec::new();
+            loop {
+                match view.next().await {
+                    Some(Ok(Message::Binary(b))) => out.extend_from_slice(&b),
+                    Some(Ok(_)) => {}
+                    other => panic!("the stream ended before the attach was up: {other:?}"),
+                }
+                let text = String::from_utf8_lossy(&out);
+                if let Some((pid, _)) = text
+                    .split("attached ")
+                    .nth(1)
+                    .and_then(|t| t.split_once('.'))
+                {
+                    break pid.trim().parse().unwrap();
+                }
+            }
+        })
+        .await
+        .expect("the attach is up");
+        // Only this test's child: the others in this process are other tests'.
+        let hung = tokio::task::spawn_blocking(move || {
+            CHILDREN.hang_up(Duration::from_secs(2), |p| p == pid)
+        })
+        .await
+        .unwrap();
+        assert_eq!(hung, 1);
+        let said = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut said = Vec::new();
+            loop {
+                match view.next().await {
+                    Some(Ok(Message::Text(t))) => said.push(t.to_string()),
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break said,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the link closes");
+        assert!(said.is_empty(), "{said:?}");
+        tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// What the fake `claude attach` reports of its `TERM_PROGRAM` when opened with `start`

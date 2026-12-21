@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::fleet_rig::pinned_cert;
-use crate::fleet_server::{machine, start, Fleet};
+use crate::fleet_server::{machine, start, start_restarting, Fleet};
 
 fn with_caps(caps: &[&str]) -> pooltime::fleet::proto::MachineReport {
     let mut m = machine("laptop", &["app"], 1);
@@ -212,7 +212,8 @@ async fn attach_grant_refuses_an_offline_machine() {
 }
 
 /// With a real agent and a fake Claude Code whose `attach` prints its argv, folder, `TERM`,
-/// size, `COLORTERM` and `TERM_PROGRAM` (with its version), echoes lines as `got:<line>`, prints its size again on `size`, and exits 3 on `q`.
+/// size, `COLORTERM` and `TERM_PROGRAM` (with its version), echoes lines as `got:<line>`, prints
+/// its size again on `size`, exits 3 on `q`, and on `h` as a hung-up `claude attach` does (129).
 mod e2e {
     use pooltime::fleet::attach::frame::Control;
     use pooltime::fleet::tunnel::client::Ws;
@@ -229,6 +230,7 @@ mod e2e {
     while IFS= read -r line; do
       case "$line" in
         q) exit 3 ;;
+        h) exit 129 ;;
         size) echo "size=$(stty size)" ;;
         *) echo "got:$line" ;;
       esac
@@ -264,7 +266,10 @@ esac
     }
 
     async fn rig_running(script: &str, enabled: bool) -> Rig {
-        let f = start(Settings::default()).await;
+        rig_on(start(Settings::default()).await, script, enabled).await
+    }
+
+    async fn rig_on(f: Fleet, script: &str, enabled: bool) -> Rig {
         let certs = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let sessions = json!([{
@@ -714,6 +719,135 @@ esac
         assert_eq!(h.exit_code().await, Some(3));
         let out = h.output();
         assert!(!out.contains("gone"), "{out}");
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The helper's mark `body` for the relay ([`pooltime::fleet::view::marks`]) with [`TOKEN`].
+    fn mark(body: &str) -> String {
+        format!("\x1b_pooltime-attach;{TOKEN};{body}\x1b\\")
+    }
+
+    /// [`helper`] for `--session SESSION`, as the view's relay starts it: with a token for its
+    /// marks.
+    async fn marked_helper(f: &Fleet, more: &[&str]) -> Helper {
+        let mut args = vec!["--session", SESSION];
+        args.extend_from_slice(more);
+        helper(f, &args, &[(pooltime::fleet::view::marks::ENV, TOKEN)]).await
+    }
+
+    /// The fleet server restarts (onto an update, say) while a session is open: the helper
+    /// tells the relay the link went, gets it back once the server and the machine's agent
+    /// are up again, says so before the new attach's first output, and the session goes on.
+    /// Keys typed meanwhile never reach it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_restart_reattaches_the_session() {
+        let (f, mut server) = start_restarting().await;
+        let r = rig_on(f, FAKE_CLAUDE, true).await;
+        let env = [
+            (pooltime::fleet::view::marks::ENV, TOKEN),
+            ("TERM_PROGRAM", "iTerm.app"),
+            ("TERM_PROGRAM_VERSION", "3.7.9"),
+        ];
+        let mut h = helper(&r.f, &["--session", SESSION], &env).await;
+        h.shows("size=30 100").await;
+        server.restart().await;
+        h.shows(&mark("lost;laptop")).await;
+        h.keys(b"gone1\r");
+        crate::support::until(
+            "a second attach",
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+            async || (h.output().matches("argv=attach").count() == 2).then_some(()),
+        )
+        .await;
+        h.keys(b"hi\r");
+        h.shows("got:hi").await;
+        h.keys(b"q\r");
+        assert_eq!(h.exit_code().await, Some(3));
+        let out = h.output();
+        assert!(!out.contains("gone"), "{out}");
+        let lost = out.find(&mark("lost;laptop")).unwrap();
+        let back = out.find(&mark("back")).expect("a back mark");
+        let second = out.rfind("argv=attach").unwrap();
+        assert!(lost < back && back < second, "{out:?}");
+        // Said once each.
+        assert_eq!(out.matches("\x1b_pooltime-attach;").count(), 2, "{out:?}");
+        // The new attach is told the terminal's name again: Shift+Enter still works there.
+        let again = &out[second..];
+        assert!(again.contains("term_program=iTerm.app/3.7.9"), "{again:?}");
+    }
+
+    /// An agent before this release reports its own hang-up of `claude attach` (before it
+    /// restarts onto an update) as an exit, 129: not the session's end, so it is opened again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attach_ended_by_a_hangup_is_opened_again() {
+        let r = rig(true).await;
+        let mut h = marked_helper(&r.f, &[]).await;
+        h.shows("size=30 100").await;
+        h.keys(b"h\r");
+        crate::support::until(
+            "a second attach",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            async || (h.output().matches("argv=attach").count() == 2).then_some(()),
+        )
+        .await;
+        h.keys(b"hi\r");
+        h.shows("got:hi").await;
+        h.keys(b"q\r");
+        assert_eq!(h.exit_code().await, Some(3));
+        let out = h.output();
+        assert!(out.contains(&mark("lost;laptop")), "{out:?}");
+        assert!(out.contains(&mark("back")), "{out:?}");
+    }
+
+    /// The link comes back but the session is gone (its machine no longer lists it): that is
+    /// its end, said to the relay with the machine's reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_gone_when_the_link_is_back_ends_saying_why() {
+        let mut r = rig(true).await;
+        let mut h = marked_helper(&r.f, &[]).await;
+        h.shows("size=30 100").await;
+        r.agent.stop().await;
+        h.shows(&mark("lost;laptop")).await;
+        std::fs::write(r.agent.fake_dir().join("agents.json"), "[]").unwrap();
+        r.agent.restart().await;
+        assert_eq!(h.exit_code().await, Some(1));
+        let out = h.output();
+        let fail = out
+            .split(&format!("\x1b_pooltime-attach;{TOKEN};fail;"))
+            .nth(1)
+            .and_then(|t| t.split_once("\x1b\\"))
+            .map(|(m, _)| m.to_owned())
+            .unwrap_or_default();
+        assert!(fail.contains("unknown session"), "{out:?}");
+        assert_eq!(out.matches("argv=attach").count(), 1, "{out:?}");
+    }
+
+    /// The link never comes back: after its budget the helper ends, telling the relay why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn helper_gives_up_when_the_link_never_comes_back() {
+        let mut r = rig(true).await;
+        let mut h = marked_helper(&r.f, &["--give-up-secs", "3"]).await;
+        h.shows("size=30 100").await;
+        let t0 = std::time::Instant::now();
+        r.agent.stop().await;
+        assert_eq!(h.exit_code().await, Some(1));
+        assert!(t0.elapsed() >= Duration::from_secs(3), "{:?}", t0.elapsed());
+        let out = h.output();
+        let lost = out.find(&mark("lost;laptop")).expect("a lost mark");
+        let fail = out
+            .find(&format!(
+                "\x1b_pooltime-attach;{TOKEN};fail;lost the connection to laptop"
+            ))
+            .expect("a fail mark");
+        assert!(lost < fail, "{out:?}");
+        let last = out.trim_end().lines().last().unwrap_or_default().to_owned();
+        assert!(
+            last.contains("tried for 3s, the session goes on there"),
+            "{out:?}"
+        );
     }
 
     /// A spare whose link goes while it waits (an agent restart, then grants refused for a
