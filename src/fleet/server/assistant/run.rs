@@ -214,6 +214,9 @@ pub(crate) struct Supervisor {
     scanned: HashMap<String, Instant>,
     /// Sessions with a grace clock running.
     tracked: HashSet<String>,
+    /// Each session's level at the last pass and whether everything was paused then: a level
+    /// that went up since has its open items looked at again ([`Supervisor::look_again`]).
+    levels: HashMap<String, (Level, bool)>,
     last_daily: Option<Instant>,
 }
 
@@ -228,6 +231,7 @@ impl Supervisor {
             done: HashMap::new(),
             scanned: HashMap::new(),
             tracked: HashSet::new(),
+            levels: HashMap::new(),
             last_daily: None,
         }
     }
@@ -248,6 +252,7 @@ impl Supervisor {
             budgets.refresh(state.pool.get()).await;
         }
         self.sync_push_claims(&survey);
+        self.look_again(&survey).await;
         let now = Instant::now();
         let mut sweeps = Vec::new();
         for row in &survey.rows {
@@ -370,6 +375,7 @@ impl Supervisor {
         }
         self.done.retain(|k, _| present.contains(k));
         self.scanned.retain(|k, _| present.contains(k));
+        self.levels.retain(|k, _| present.contains(k));
         self.a.retain_sessions(&present);
         if self
             .last_daily
@@ -379,6 +385,63 @@ impl Supervisor {
             self.daily(&survey).await;
         }
         self.publish(state, &survey, sweeps).await;
+    }
+
+    /// A session whose level went up since the last pass, to one that judges, has its open
+    /// items about a stall that were filed at a lower level looked at again, so they are judged
+    /// at the new level (within the budget, like any stall): their stall is no longer marked
+    /// seen, and the session is no longer settled. Lowering a level never does, nor the pause
+    /// being lifted (the levels it held down come back as they were); the first pass after a
+    /// start only notes the levels. A session with a job in flight is compared once it ends,
+    /// so a raise made while it was listed at the old level is not missed.
+    async fn look_again(&mut self, survey: &Survey) {
+        let paused = survey.lookup.paused();
+        let mut fps = Vec::new();
+        for row in &survey.rows {
+            let sid = &row.session.info.session_id;
+            if self.busy.contains(sid) {
+                continue;
+            }
+            let Some((was, was_paused)) = self.levels.insert(sid.clone(), (row.level, paused))
+            else {
+                continue;
+            };
+            if was_paused != paused || row.level <= was || !row.level.judges() || row.driving {
+                continue;
+            }
+            let below: Vec<String> = survey
+                .open
+                .iter()
+                .filter(|i| i.session_id == *sid && about_a_stall(i.kind) && i.level < row.level)
+                .map(|i| i.fingerprint.clone())
+                .collect();
+            if below.is_empty() {
+                continue;
+            }
+            tracing::info!(
+                session = %sid,
+                from = was.as_str(),
+                to = row.level.as_str(),
+                items = below.len(),
+                "assistant: level raised; looking again"
+            );
+            fps.extend(below);
+            self.done.remove(sid);
+            self.scanned.remove(sid);
+        }
+        if fps.is_empty() {
+            return;
+        }
+        let forgot = db(&self.a, move |st| {
+            for fp in &fps {
+                st.forget_seen(fp)?;
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(e) = forgot {
+            tracing::warn!(error = %e, "assistant: fingerprint store failed");
+        }
     }
 
     /// Claim the generic needs-input push of every session at `safe` or above, from the first
@@ -1959,6 +2022,96 @@ mod tests {
         assert_eq!(items[0].safe_would_send, Some(false));
         // The session still waits on the owner: it counts in Needs you.
         assert_eq!(a(&state).brief().needs_you, 1);
+    }
+
+    #[tokio::test]
+    async fn raising_a_level_looks_again_at_what_was_listed_and_lowering_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(
+                    Verdict::Reply,
+                    Confidence::High,
+                    Some("Use region B."),
+                )),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let listed = open(&state);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (listed[0].kind, listed[0].level),
+            (ItemKind::Held, Level::Watch)
+        );
+        assert!(f.judges().is_empty());
+        // Nothing changed: the listed stall stays settled.
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
+
+        // Raised to shadow: the same stall is judged now, and its suggestion replaces the item.
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        let items = open(&state);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].kind, ItemKind::WouldReply);
+        assert_eq!(items[0].level, Level::Shadow);
+        assert_eq!(items[0].reply.as_deref(), Some("Use region B."));
+        assert!(f.replies().is_empty(), "shadow sends nothing");
+        // Once: the next passes leave it.
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+
+        // Lowered: nothing is judged again, and the suggestion stays as it was.
+        level(&state, "default", "o/shop", Level::Watch, Care::Normal);
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        assert_eq!(open(&state)[0].kind, ItemKind::WouldReply);
+    }
+
+    #[tokio::test]
+    async fn a_level_found_raised_after_a_restart_or_the_pause_is_not_a_raise() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Reply, Confidence::High, Some("B"))),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state)[0].level, Level::Watch);
+        // Raised while the loop was down: a new loop only notes the level.
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
+        // Paused at shadow, then resumed at autopilot: the pause lifting is not a raise.
+        a(&state).store().set_paused(true).unwrap();
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        run(&mut sup, &state).await;
+        a(&state).store().set_paused(false).unwrap();
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
+        assert!(f.replies().is_empty());
     }
 
     #[tokio::test]
