@@ -2124,9 +2124,11 @@ pooltime view assistant level SESSION-ID off              # leave this one sessi
 Raising a level to `shadow` or above looks again at what is already listed for the sessions it
 covers: an item filed at a lower level (listed at `watch`, say) is judged at the new level on the
 next pass, within the budget, and what it comes to replaces the item (a would-reply at `shadow`;
-at `safe` or `autopilot` it may be sent). When the judge leaves it to you, the item stays (what it
-is about is still there), now at the new level and with the judge's reason, and it does not push
-your phone a second time. An item filed at `safe` or above is never looked at again: a reply may
+at `safe` or `autopilot` it may be sent). When the judge leaves it to you, an item held for you stays
+(what it is about is still there), now at the new level and with the judge's reason, and a "leave it"
+never pushes; a suggestion the new level leaves is closed. When the look again holds the item for
+you at `safe` or above, it pushes your phone only if this stall had no needs-input or held push yet
+(a finished session that only had its "finished" push gets its first). An item filed at `safe` or above is never looked at again: a reply may
 have gone for it. A session you are driving, or one the assistant is judging, is looked at once
 that ends. Lowering a level, or the pause being lifted, never does: those apply to what comes
 next. After a server restart (or a session back from offline) only items listed at `watch` under

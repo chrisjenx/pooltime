@@ -1366,28 +1366,38 @@ impl Recorder<'_> {
         End::Settled
     }
 
-    /// This stall's open items filed below `level`, left to the owner at it: they stand at
-    /// `level` now, with `reason`.
+    /// This stall's open items filed below `level`, left to the owner at it: one held for the
+    /// owner stands at `level` now, with `reason`; what it would have said at the lower level
+    /// no longer stands and is closed.
     async fn relevel(&self, level: Level, reason: &str) {
         let (sid, fp) = (self.job.sid().to_string(), self.fp.clone());
         let why = reason.to_string();
+        let store_text = self.job.policy.store_text;
+        let now = now_ms();
         let moved = db(self.a, move |st| {
-            let mut moved = Vec::new();
+            let (mut moved, mut closed) = (Vec::new(), false);
             for item in st.open_items_for_session(&sid)? {
-                if about_a_stall(item.kind)
-                    && item.fingerprint == fp
-                    && item.level < level
-                    && st.relevel(item.id, level, &why)?
-                {
-                    moved.push(item.id);
+                if item.fingerprint != fp || item.level >= level {
+                    continue;
+                }
+                match item.kind {
+                    ItemKind::Held | ItemKind::WouldHold => {
+                        if st.relevel(item.id, level, &why)? {
+                            moved.push(item.id);
+                        }
+                    }
+                    ItemKind::WouldReply => {
+                        closed |= resolve_without_you(st, &item, store_text, now)?;
+                    }
+                    _ => {}
                 }
             }
-            Ok(moved)
+            Ok((moved, closed))
         })
         .await;
         match moved {
-            Ok(ids) if ids.is_empty() => {}
-            Ok(ids) => {
+            Ok((ids, false)) if ids.is_empty() => {}
+            Ok((ids, _)) => {
                 // A profile that keeps no text has the reason in memory only.
                 for id in ids {
                     if let Some(mut t) = self.a.item_text(id) {
@@ -1538,12 +1548,9 @@ impl Recorder<'_> {
         let pushes = kind == ItemKind::Held && level.sends() && !item.to_check;
         let stored = db(self.a, move |st| {
             // The session's newest stall replaces what was held, or would have been said, for
-            // an earlier one: one item per session stands for where it is now. One for this
-            // same stall (looked at again after a raise) already had its push.
-            let mut again = false;
+            // an earlier one: one item per session stands for where it is now.
             for old in st.open_items_for_session(&item.session_id)? {
                 if about_a_stall(old.kind) {
-                    again |= old.fingerprint == item.fingerprint;
                     resolve_without_you(st, &old, store_text, now)?;
                 }
             }
@@ -1563,11 +1570,11 @@ impl Recorder<'_> {
                 by_owner: false,
                 text_stored: store_text,
             })?;
-            Ok((id, again))
+            Ok(id)
         })
         .await;
         match stored {
-            Ok((id, again)) => {
+            Ok(id) => {
                 if let Some(text) = text {
                     self.a.keep_text(id, text);
                 }
@@ -1584,9 +1591,9 @@ impl Recorder<'_> {
                 // Once: tied to the item just created, and not when the generic push already
                 // went for this stall. The claim on the session's generic push ends here; the
                 // push is sent off the job's path, so a slow FCM never holds the loop.
-                // Held again after a raise: the claim ends as held, but the owner had word of
-                // this stall the first time.
-                if pushes && self.a.note_held(self.job.sid()) && !again {
+                // Held again after a raise, the claim says whether this stall had its needs-input
+                // push already (the push path notes every one it sends).
+                if pushes && self.a.note_held(self.job.sid()) {
                     let state = self.state.clone();
                     let (sid, name) = (self.job.sid().to_string(), display_name(&self.job.session));
                     tokio::spawn(async move { push::held(&state, &sid, &name).await });
@@ -2342,6 +2349,8 @@ mod tests {
         let f = fake(&state, "m1", holds());
         let mut sup = Supervisor::new(a(&state).clone());
         run(&mut sup, &state).await;
+        // At shadow nothing claims the needs-input push: the push path sent it, and noted so.
+        a(&state).note_pushed("s1");
         level(&state, "default", "o/shop", Level::Safe, Care::Normal);
         run(&mut sup, &state).await;
         assert_eq!(f.judges().len(), 2);
@@ -2352,6 +2361,76 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(fcm.messages().is_empty(), "{:?}", fcm.messages());
+    }
+
+    #[tokio::test]
+    async fn a_finished_session_held_after_a_raise_gets_its_first_held_push() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = {
+            let push = fcm.cfg(d.path());
+            let state = fleet_with(d.path(), on(), |s| s.push = push);
+            crate::fleet::server::push::fake::register_phone(&state.auth);
+            state
+        };
+        // A finished session ending on an offer: listed at watch, with only the generic
+        // "finished" push (no needs-input push) behind it.
+        report_default(&state, vec![done("s1", "o/shop")]);
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                OFFERED,
+                judged(verdict(Verdict::Hold, Confidence::High, None)),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state)[0].level, Level::Watch);
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        let items = open(&state);
+        assert_eq!(
+            (items[0].kind, items[0].level),
+            (ItemKind::Held, Level::Safe)
+        );
+        fcm.wait_for(1).await;
+        assert_eq!(fcm.messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_suggestion_the_raised_level_leaves_is_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        // Shadow would reply; the second look, at safe, leaves it.
+        let n = Arc::new(AtomicUsize::new(0));
+        let seen = n.clone();
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { .. } => {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    judged(verdict(Verdict::Reply, Confidence::High, Some("B")))
+                } else {
+                    judged(verdict(Verdict::Leave, Confidence::High, None))
+                }
+            }
+            _ => ok(),
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state)[0].kind, ItemKind::WouldReply);
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 2);
+        assert!(open(&state).is_empty(), "{:?}", open(&state));
+        assert!(f.replies().is_empty());
     }
 
     #[tokio::test]
