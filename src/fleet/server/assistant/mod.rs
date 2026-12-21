@@ -490,8 +490,9 @@ impl Assistant {
             .released(session_id, key, now_ms());
     }
 
-    /// The push path sent a generic push for the session without waiting for the claim (the
-    /// stash was full): a held item for this stall must not push again.
+    /// The push path sent a generic needs-input push for the session without waiting for a
+    /// claim (none was asked for, or the stash was full): a held item for this stall must not
+    /// push again.
     pub(crate) fn note_pushed(&self, session_id: &str) {
         self.shared().push_claims.pushed(session_id, now_ms());
     }

@@ -647,7 +647,8 @@ pub(crate) mod fake {
 
     use super::{AgentConfig, ClaudeCli, ProfileSet};
 
-    /// Logs `dir|cwd|args` per run; `agents` lists `<dir>/agents.json`; `--bg` starts the job
+    /// Logs `dir|cwd|args` per run; `agents` lists `<dir>/agents.json`; `attach` prints its
+    /// `TERM_PROGRAM` when `<dir>/attach-env` exists; `--bg` starts the job
     /// named in `<dir>/bg-job` for the session in `<dir>/bg-session`, writing its state.json; `-p`
     /// prints `<dir>/judge-out.json`.
     const SCRIPT: &str = r#"#!/bin/sh
@@ -661,7 +662,9 @@ case "$1" in
     mkdir -p "$CLAUDE_CONFIG_DIR/jobs/$job"
     printf '{"sessionId":"%s","name":"new","state":"working","cwd":"%s"}' "$(cat "$CLAUDE_CONFIG_DIR/bg-session" 2>/dev/null || echo ffff6666-0000-0000-0000-00000000000f)" "$PWD" > "$CLAUDE_CONFIG_DIR/jobs/$job/state.json"
     printf 'backgrounded · %s · placed\n  claude agents ...\n' "$job" ;;
-  attach) [ -f "$CLAUDE_CONFIG_DIR/attach-wait" ] && { echo attached; sleep 20; } ;;
+  attach)
+    [ -f "$CLAUDE_CONFIG_DIR/attach-env" ] && printf 'env TERM_PROGRAM=%s TERM_PROGRAM_VERSION=%s|\n' "${TERM_PROGRAM-<unset>}" "${TERM_PROGRAM_VERSION-<unset>}"
+    [ -f "$CLAUDE_CONFIG_DIR/attach-wait" ] && { echo attached; sleep 20; } ;;
   *) true ;;
 esac
 "#;

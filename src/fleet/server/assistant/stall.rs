@@ -385,10 +385,22 @@ fn ends_on_offer(text: &str) -> bool {
 
 /// Some sentence both waits (or queues) and names CI, checks or a merge queue.
 fn says_waiting(text: &str) -> bool {
-    paragraphs(text).iter().flatten().any(|sentence| {
+    waiting_sentence(text).is_some()
+}
+
+/// The first sentence of `text` that [`says_waiting`] goes by, and what it waits on (`CI`,
+/// `the checks` or `the merge queue`), for the view to quote.
+pub fn waiting_sentence(text: &str) -> Option<(String, &'static str)> {
+    paragraphs(text).into_iter().flatten().find_map(|sentence| {
         let w = words(sentence);
         let waits = has_cue(&w, WAIT_VERBS) || (has_cue(&w, WAIT_WHEN) && has_cue(&w, WAIT_AHEAD));
-        waits && has_cue(&w, WAIT_TARGETS)
+        let on = WAIT_TARGETS.iter().copied().find(|&t| has_cue(&w, &[t]))?;
+        let on = match on {
+            "ci" => "CI",
+            "checks" => "the checks",
+            _ => "the merge queue",
+        };
+        waits.then(|| (sentence.to_owned(), on))
     })
 }
 

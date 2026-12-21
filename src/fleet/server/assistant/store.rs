@@ -677,6 +677,19 @@ impl AssistantStore {
         Ok(true)
     }
 
+    /// A look again at open item `id` at a raised `level` left it to the owner: it stands at
+    /// that level now, with the judge's `reason` (kept only for a profile that stores text).
+    /// Returns whether it was still open.
+    pub fn relevel(&self, id: i64, level: Level, reason: &str) -> anyhow::Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE assistant_items SET level = ?2, \
+             reason = CASE WHEN text_stored = 1 THEN ?3 ELSE reason END \
+             WHERE id = ?1 AND resolution IS NULL",
+            params![id, enc(&level)?, reason],
+        )?;
+        Ok(n == 1)
+    }
+
     /// What the owner said about item `id`. A no-op for an item whose text is not stored.
     pub fn set_owner_text(&self, id: i64, text: &str) -> anyhow::Result<()> {
         self.conn().execute(

@@ -1,7 +1,8 @@
 # Install
 
-pooltime is one binary for macOS (arm64, x86_64) and Linux (x86_64, arm64; static musl builds).
-There is no Windows build.
+pooltime is one binary for macOS on Apple silicon (arm64) and Linux (x86_64, arm64; static musl
+builds). There is no Intel Mac or Windows build: on an Intel Mac, build it
+[from source](#from-source); Homebrew, the install script and `pooltime update` refuse it.
 
 > These docs describe pooltime **v1.0.0** or later. v0.1.0 has the proxy, accounts,
 > profiles, import, service and dashboard, but not: the `expiring`/`erroring` states and

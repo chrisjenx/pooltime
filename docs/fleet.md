@@ -634,7 +634,10 @@ For a machine whose agent reports the `attach` capability, the view needs only i
 keys, `authorized_keys` or `~/.ssh/config`. The agent runs `claude attach <job>` in a PTY and the
 server relays the terminal between the two (one small frame per keystroke, no batching). The view
 names only the session; the agent picks the command, profile and folder from its own state, and
-nothing the view sends reaches a shell. `[attach] enabled = false` in the machine's `agent.toml`
+nothing the view sends reaches a shell. Of the view's environment only its terminal goes along:
+`TERM`, `COLORTERM=truecolor` when it says so, and `TERM_PROGRAM` with its version (Claude Code
+turns on the keys that tell Shift+Enter from Enter only in a terminal it knows by that name, such
+as iTerm2). `[attach] enabled = false` in the machine's `agent.toml`
 turns it off there (the machine stops reporting `attach` and the view then uses ssh if it has a
 target, else cannot open sessions on it). A machine on an older pooltime, or any machine behind a
 fleet server older than the relay (it doesn't list `attach` in its capabilities), is opened over
@@ -801,7 +804,8 @@ That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
 ## Files from remote sessions
 
 A session on another machine shows paths on that machine, which don't exist where you sit. While
-you have it open in the view, the view points them at a small server it runs on `127.0.0.1`:
+you have it open in the view, the view points them at a small server it runs on `127.0.0.1`,
+on a port of that session's own:
 
 - `file://` links, and links to a path (Claude Code links a markdown link `[x](docs/x.md)` to
   `docs/x.md` when it thinks your terminal shows links);
@@ -815,15 +819,52 @@ you have it open in the view, the view points them at a small server it runs on 
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
 the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
-images, HTML mocks (with their relative assets), PDFs and text show in place. A path Claude Code
-wraps onto two lines (a narrow pane) is not linked. Every machine's files share the one loopback
-address, so they are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy:
-no-referrer` (the link's token stays out of any page a mock links to), `Cache-Control: no-store`
-and, except PDFs (browsers show those in their own viewer and refuse them sandboxed),
-`Content-Security-Policy: sandbox`: an HTML mock's scripts don't run, so one machine's page can't
-read another's files. The server answers only requests for `127.0.0.1:<its port>` (a web page
-under another name rebound to the loopback address gets 403) under that run's token. The view
-fetches it through the fleet server from that machine's
+images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto two lines (a narrow
+pane) is not linked.
+
+An HTML page works as it would opened from disk: its scripts run, and it loads its scripts,
+styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.json')`), which
+resolve beside it in its session's folder, and it can keep things in `localStorage`. Each remote
+session (each machine and session pair, and each machine's links outside a session) gets its own
+port and its own token (`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`), so its
+pages are an origin of their own. A port is picked at random between 20000 and 60000, the first
+time the view links that session's files; another is picked if a program listens on it on
+`127.0.0.1` or on every IPv4 address (a program listening only on `::1`, or on an IPv6-only
+`[::]`, can share the port number with it). It closes 10 minutes after its session left the
+fleet's list and its pages stopped asking it for anything (its links then stop working), when 128 others were used since (the least recently used, by clicks and page requests, closes
+first), and when
+the view exits; a port that could not start is tried again after a wait that doubles up to a
+minute. A port answers only under its token, only for its own machine and session (anything else
+is a 404 that never reaches the machine), and only requests naming `127.0.0.1:<its port>` as
+their host (a web page under another name rebound to the loopback address, `localhost` included,
+gets 403). It refuses to install a service worker (403), which would outlive it. The first page
+it serves clears the browser's storage for `127.0.0.1:<that port>` (`Clear-Site-Data:
+"storage"`): what an earlier listener on the same port left, and also what any other local
+program served on that port left there. Files are served with `X-Content-Type-Options: nosniff`,
+`Cross-Origin-Resource-Policy: same-origin` (another origin can't load them as a script, image or
+style), `Referrer-Policy: no-referrer` (the link's token stays out of any page a mock links to)
+and `Cache-Control: no-store`. A `:LINE` link to source (text, Markdown, JS, CSS, JSON, XML)
+opens pooltime's own numbered-lines page, which runs nothing (`Content-Security-Policy:
+default-src 'none'; style-src 'unsafe-inline'; sandbox`).
+
+What a page can and can't do:
+
+- It can't read another machine's files, or files another session named outside that machine's
+  repos and temp folders: those are other origins, and it never sees their tokens.
+- It can read anything the agent sends for its own session (below): everything under that
+  machine's repos, repo roots, temp folders and running sessions' work trees, not only its own
+  session's files. Opening an HTML page runs it with that access, and with network access, so
+  open pages from sessions you trust.
+- Cookies are per host, not per port: a page on `127.0.0.1` shares cookies with other services on
+  `127.0.0.1` on your machine, can read those that aren't `HttpOnly`, and same-site rules don't
+  separate them. The view never clears cookies.
+- A file a script fetches opens only if the agent would send it anyway: the agent finds a page's
+  assets in its markup, not in its scripts.
+
+A possible follow-up is strict per-session file rules on the agent (a session's pages read only
+the files that session wrote or named).
+
+The view fetches each file through the fleet server from that machine's
 agent, which only sends files under its repos, repo roots and temp folders, under the job folder
 (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of each
 session it reports right now, and under the git work tree (its top level, per `git rev-parse
@@ -850,7 +891,7 @@ credentials are never sent or listed: anything in `.ssh`, `.gnupg`, `.aws`, `.az
 `.git/config` (case ignored); they answer
 `refused: sensitive file PATH`. Any other refused file answers `PATH is not under this machine's
 repos, temp folders or session job folders`. Each
-view run uses a new random token in its links. Sessions on the view's own machine keep their
+session's port in a view run is picked at random and has a new random token. Sessions on the view's own machine keep their
 paths as they are.
 
 **Files a session names.** A view that says which session it opens a file from
@@ -2037,7 +2078,13 @@ autopilot?" when the figures argue for it, and "capped at off by the profile (se
 profile's `max_level` holds a stored level down). An item you always decide is tagged in red, in plain words, with the
 hard limit it was held for ("deletes data", "spends money", "goes public", "contacts someone",
 "physical step", "secrets", "risky deploy", "your call"); a permission prompt, or a kind the server
-doesn't name, reads "always asked" in bold. Projects are grouped by profile when more than one is shown, and `p` still
+doesn't name, reads "always asked" in bold. A row says what is open in plain words: a session that
+finished with work left reads `Left open: #412 open · checks passed` (or `2 checks failed`, `checks
+running`, `3 PRs · 1 with failed checks`, `Still running: 1 monitor`, `Left something open` when
+nothing open can be named), one waiting with nothing to wake it reads `Waiting, but nothing will wake
+it` (`Waiting on CI, but …`, `on the merge queue`, `on the checks` once the session's status line, or a
+card's look at it, names what it waits on), a question ends with its session's open PR in grey (`· #431 open`), and a question the
+session asked and then kept working past ends with "asked earlier, it kept working" in grey. Projects are grouped by profile when more than one is shown, and `p` still
 switches the profile. Letters are commands there, as ctrl-keys are in the session list, and `space`
 starts a reply, as it does there:
 
@@ -2045,11 +2092,12 @@ starts a reply, as it does there:
 |---|---|
 | `space` | reply to the item under the cursor: its card opens with the reply line already being written (`r` does the same) |
 | `enter` on an item | open its card for reading (below) |
+| `b` | open the session's first open PR (else its draft) in the browser; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
 | `o` | open the session |
 | `t` | take the session over, or hand it back |
-| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked |
+| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. A second footer line says what the level under the cursor does and what is set now ("shadow: I read each one and show what I'd say. Nothing is sent. Now: watch."; the care picker does the same). It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked. While it is being stored the project's row shows `watch → shadow…`, and once stored the footer says what changed until the next key: "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless one is busy or yours." when the level went up to one that judges (counting items filed below `safe`, in sessions that are online and have no level of their own), else "It applies to what comes next"; outside the mode the status line says it, and a newer status line replaces it. The items' own rows and cards keep the old level until the server stored the new one |
 | `c` | set the care of the project the same way: strict, normal, relaxed |
-| `x` | dismiss an item (on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
+| `x` | take an item off the list ("off the list · u to bring it back"; on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
 | `u` / `w` | undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
 | `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
 | `enter` on the Handled line | open or close the handled items |
@@ -2059,16 +2107,38 @@ starts a reply, as it does there:
 | `esc` | close the help, else leave the mode |
 
 The footer shows the keys of the row under the cursor, and the input line says what `space` and `enter`
-do there.
+do there. The keys come in one order and under one name, on the list and on the card: `space write ·
+1-2 pick · b open PR · o open · t take over · l level · x off the list · esc back`, leaving out those
+that don't apply; a permission card leads with `o` (`o open · space write · t take over · x off the
+list · esc back`), since it is allowed or denied in the session. On a loose end `enter` comes first, since the card says what was left open: `enter
+card · space write · b open PR · o open · t take over · x off the list` (`b` only when the session has
+a PR).
 
-The **item card** shows one item in full: project, session, level, care and how long it has waited (or
-was held, or since it was answered); **The session said**, the session's latest message in full (the
+The **item card** shows one item in full: project, session, level, care and how long it has waited
+("waiting 2h" when it needs you, "open 25m" when it is to check, "answered 3m ago" once answered). A
+card about a stall without options leads with what happened, under a plain heading (amber when it needs
+you): "Left open" with each open PR (number, title, state and checks, in the session list's colours),
+"Still running" with the work left running and the tool started last, "Waiting, but nothing will wake
+it" with the sentence the session said it is waiting in, "Stopped partway" with the tool that failed
+last. **What you can do** lists the keys that act on it (`space` with words to try, `b` with the PR,
+`o`, `x`: "leave it: take it off the list" when it needs you, "nothing to do: take it off the list" when
+it is to check; a permission prompt leads with `o`, since it is allowed or denied in the session), and
+**Ready-made replies** offers numbered replies where they fit ("Merge it once the checks pass", "Close
+it" for an open PR, none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Yes, go ahead", "No, leave it" for an offer; "Carry on"
+after an error). Then, in grey, what happens if you leave it ("If you leave it: nothing happens. It
+leaves this list by itself once #412 is merged or closed.", or "If you don't answer: ..." when it waits
+on you), why it is here ("Why it's here: the session stopped with a pull request still open. It asked
+you nothing."), the assistant's own reason when it judged the item ("Why I left it to you: …"), and at
+`watch` "At watch I only list things. Raise the project to shadow (l) and I'll suggest a reply." An
+item listed before a raise, with no suggestion yet, says "Listed at watch, before the level went up.
+I look again after a raise; a reply shows here if I have one." (not on a permission prompt) until the look again replaces or updates
+it. Then **The session said**, the session's latest message in full (the
 findings or the plan its question follows, wrapped, with bold marks dropped and lists and paragraphs
 kept), read from its machine when the card opens (or, when that can't be read, the line the item is
-about from its transcript); the question with its answers; "If you don't
-answer" and why it is here in grey, in plain words ("Why it came to you", "Why I'd say that" for a
-shadow reply; at `watch`, "Watch level: I only list this. Raise the project to shadow (l) and I'll
-suggest a reply."); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
+about from its transcript; left out when it is short and holds the sentence already quoted); the
+question with its answers (a question card keeps this layout while the session is read, so nothing
+moves when its options come in); "If you don't answer" and why it is here in grey, in plain words
+("Why I left it to you", "Why I'd say that" for a shadow reply); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
 the answer's number when it is one); and **Recent**, the last
 lines of the session's conversation (`you`, `session`, and `assistant` for what the assistant sent), the
 line it is about marked with an amber `▸`. When the session's transcript can't be read (its machine is
@@ -2091,9 +2161,11 @@ or an older agent), the card shows the question as the server has it.
 The card opens for **reading**: nothing you type goes to the session. Letters are commands (`o` opens the
 session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as the
 list (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe` or `autopilot`, `k` / `w` for a shadow
-reply), and any other letter only says "press space to write". `space`
-starts **writing**, and `1`-`9` fill the reply line with that answer (it stands out in the list) and start
-writing too; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
+reply, `b` opens the PR, `x` takes the item off the list and goes back to it with the cursor on the
+next row (`u` right after brings it back; not with words of yours on the line), `←` with nothing typed
+goes back to the list), and any other letter only says "press space to write". `space`
+starts **writing**, and `1`-`9` fill the reply line with that answer, or with that ready-made reply
+(it stands out in the list), and start writing too; nothing is sent before `enter`; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
 an answer picked and left as it was is. While writing, every key is text and the footer names who it goes
 to (`writing to shop-app · checkout-v2 · enter send · esc stop writing`); `enter` sends what is on the
 line and closes the card, the cursor on the next item that needs you (if the session has moved on, or
@@ -2136,6 +2208,20 @@ pooltime view assistant level o/homelab safe --care relaxed
 pooltime view --profile claude-work assistant level o/shop-app safe --care strict
 pooltime view assistant level SESSION-ID off              # leave this one session alone
 ```
+
+Raising a level to `shadow` or above looks again at what is already listed for the sessions it
+covers: an item filed at a lower level (listed at `watch`, say) is judged at the new level on the
+next pass, within the budget, and what it comes to replaces the item (a would-reply at `shadow`;
+at `safe` or `autopilot` it may be sent). When the judge leaves it to you, an item held for you stays
+(what it is about is still there), now at the new level and with the judge's reason, and a "leave it"
+never pushes; a suggestion the new level leaves is closed. When the look again holds the item for
+you at `safe` or above, it pushes your phone only if this stall had no needs-input or held push yet
+(a finished session that only had its "finished" push gets its first). An item filed at `safe` or above is never looked at again: a reply may
+have gone for it. A session you are driving, or one the assistant is judging, is looked at once
+that ends. Lowering a level, or the pause being lifted, never does: those apply to what comes
+next. After a server restart (or a session back from offline) only items listed at `watch` under
+a level that judges are looked at again; a raise from `shadow` made while the server was down is
+not seen.
 
 A level above the profile's `max_level` is stored but has no effect beyond the cap. `pooltime view
 assistant pause` (or `P` in the view) is the global Pause: everything is capped at `shadow`, so the
@@ -3024,7 +3110,7 @@ keeps the only refresh token and refreshes it, and every machine reaches the ser
 # On the fleet server:
 pooltime server mcp login linear --url https://mcp.linear.app/mcp
 pooltime server mcp login home-assistant --url https://ha.example.com/mcp_server/sse
-pooltime server mcp list                # status, token expiry, last refresh; never a token
+pooltime server mcp list                # status, token expiry, last refresh; never a token, nor a URL's query
 pooltime server mcp logout linear       # machines take it out within a minute
 ```
 
@@ -3137,13 +3223,14 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
   `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
   any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
-  `allowManagedMcpServersOnly`). A URL pattern is matched part by part: the scheme; the host in
-  any case, a trailing dot aside, `*` within the host only (`https://*.example.com/*` never
-  matches `https://evil.net/a.example.com/x`); the port (none: the scheme's own, `:*`: any); the
-  path with `*`. Where it can't tell, a deny entry catches the server and an allow entry
-  doesn't: a deny pattern with no path covers every path, an allow pattern with no path the root
-  only. On an allowlist with `serverUrl` entries, a `serverName` entry doesn't let a remote
-  server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
+  `allowManagedMcpServersOnly`). A URL pattern is matched part by part, as Claude Code's
+  [managed MCP docs](https://code.claude.com/docs/en/managed-mcp) say: the scheme (`*`: any);
+  the host in any case, a trailing dot aside, `*` within the host only
+  (`https://*.example.com/*` never matches `https://evil.net/a.example.com/x`); the port (`:*`:
+  any; none given: every port for a host with a `*` in it, the scheme's default port only for a
+  hostname written out in full); the path with `*`, case-sensitive (none given: any path). A
+  pattern or URL that can't be read is denied, never allowed. On an allowlist with `serverUrl`
+  entries, a `serverName` entry doesn't let a remote server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
   `/etc/claude-code/` on Linux. `--all` leaves these, and says why. `login NAME` says why too and asks before signing one in (the broker would hand it to
   every machine, where Claude Code connects it without asking); without a terminal it refuses
   unless `--yes`. A turned-off server never hides a usable one of the same name in another
@@ -3193,14 +3280,15 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   printed (`--no-listen`, an SSH session) and what wasn't signed in.
 - **An organisation's policy.** Where an admin policy on the machine says anything about MCP
   servers or plugins (`allowedMcpServers`, `deniedMcpServers`, `allowManagedMcpServersOnly`,
-  `managedMcpServers`, `strictPluginOnlyCustomization`, `enabledPlugins`, the `.mcp.json`
-  approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
+  `managedMcpServers`, `strictPluginOnlyCustomization`, `strictKnownMarketplaces`,
+  `enabledPlugins`, a `policyHelper`, the `.mcp.json` approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
   servers one at a time (`login NAME`), which checks what it can of the policy and says so
   before signing in. The sources read: `managed-settings.json` and `managed-settings.d/*.json`,
   a `managed-mcp.json`, the managed preferences `com.anthropic.claudecode` on macOS (the
   device's and the user's, in `/Library/Managed Preferences/`), and the settings Claude Code
   keeps from an organisation's server-managed policy (`remote-settings.json` in the profile's
-  folder). One that can't be read counts as saying something.
+  folder). One that can't be read, or whose folder can't be looked in, counts as saying
+  something.
 - **The laptop's own sign-in** is a separate grant: the laptop keeps using its own unless it uses
   the broker (`pooltime agent mcp use on`, or move its sign-in with `agent mcp adopt`). Should a
   server sign one out when the other signs in (one grant per user and client), have the laptop
