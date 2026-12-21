@@ -97,43 +97,71 @@ pub fn settle(
         state: fleet_login::local_state(&store).to_owned(),
         takes,
         problem,
+        ..Default::default()
     };
     if !takes {
         return (status(None), None);
     }
-    let server = match fetched {
-        Fetched::Login(l) => l,
-        Fetched::Revoked => None,
+    let (server, revoked) = match fetched {
+        Fetched::Login(l) => (l, false),
+        Fetched::Revoked => (None, true),
         Fetched::Unsupported => {
             let p = "the fleet server can't hand out the Bitwarden login: update pooltime on it";
             return (status(Some(p.into())), None);
         }
         Fetched::Failed => return (status(None), None),
     };
-    let had_none = server.is_none();
-    let said = match fleet_login::apply(&store, &bw_state, server.as_ref(), fleet_login::LOCK_WAIT)
-    {
-        Ok(Applied::Saved) => Some(Said::Info(
-            "secrets: saved the fleet server's Bitwarden login in ~/.pooltime/secrets/creds".into(),
-        )),
-        Ok(Applied::Removed) => Some(Said::Info(
-            "secrets: took out the fleet server's Bitwarden login (the server no longer hands it out)"
-                .into(),
-        )),
-        Ok(Applied::Unchanged | Applied::Kept | Applied::Busy) => None,
-        Err(e) => {
-            let p = format!("couldn't save the fleet server's Bitwarden login: {e:#}");
-            return (status(Some(p.clone())), Some(Said::Warn(format!("secrets: {p}"))));
-        }
-    };
+    let offered = server.is_some();
+    let (said, done) =
+        match fleet_login::apply(&store, &bw_state, server.as_ref(), fleet_login::LOCK_WAIT) {
+            Ok(Applied::Saved) => (
+                Some(Said::Info(
+                    "secrets: saved the fleet server's Bitwarden login in \
+                     ~/.pooltime/secrets/creds"
+                        .into(),
+                )),
+                true,
+            ),
+            Ok(Applied::Removed) => (
+                Some(Said::Info(if revoked {
+                    "secrets: took out the fleet server's Bitwarden login (the server refused \
+                     this machine's token)"
+                        .into()
+                } else {
+                    "secrets: took out the fleet server's Bitwarden login (the server no longer \
+                     hands it out)"
+                        .into()
+                })),
+                true,
+            ),
+            Ok(Applied::Unchanged | Applied::Kept) => (None, true),
+            // Tried again on the next pass.
+            Ok(Applied::Busy) => (None, false),
+            Err(e) => {
+                let p = format!("couldn't save the fleet server's Bitwarden login: {e:#}");
+                let mut st = status(Some(p.clone()));
+                st.pending = offered;
+                return (st, Some(Said::Warn(format!("secrets: {p}"))));
+            }
+        };
     let mut st = status(None);
-    if st.state == "none" && had_none {
+    // The server's login differs from the one here and isn't saved yet.
+    st.pending = offered && !done;
+    if revoked {
         st.problem = Some(
-            "the fleet server has no Bitwarden login: pooltime server secrets-login set there, \
-             or pooltime secrets share on a machine that has it"
+            "the fleet server refused this machine's token (revoked?): pooltime server tokens \
+             there"
                 .into(),
         );
-    } else if st.state != "none" && !bw_found {
+    } else if !offered {
+        // Not a fault: the owner may not have set one (yet).
+        st.note = Some(
+            "the fleet server has no Bitwarden login (pooltime server secrets-login set there, or \
+             pooltime secrets share on a machine that has one)"
+                .into(),
+        );
+    }
+    if st.problem.is_none() && st.state != "none" && !bw_found {
         st.problem = Some(bw::INSTALL_HINT.into());
     }
     (st, said)
@@ -255,7 +283,7 @@ mod tests {
             SecretsLoginStatus {
                 state: "fleet".into(),
                 takes: true,
-                problem: None
+                ..Default::default()
             }
         );
         assert!(matches!(said, Some(Said::Info(_))));
@@ -271,11 +299,42 @@ mod tests {
         let (st, _) = settle(h, true, Fetched::Unsupported, true);
         assert!(st.problem.unwrap().contains("update pooltime"));
         assert!(FileStore::new(creds_path(h)).load().unwrap().is_some());
-        // A revoked token takes the saved copy out.
+        // A revoked token takes the saved copy out, and says so.
         let (st, said) = settle(h, true, Fetched::Revoked, true);
         assert_eq!(st.state, "none");
-        assert!(matches!(said, Some(Said::Info(_))));
-        assert!(st.problem.unwrap().contains("secrets-login set"));
+        assert!(matches!(said, Some(Said::Info(l)) if l.contains("refused")));
+        assert!(st.problem.unwrap().contains("revoked"));
+        assert_eq!(st.note, None);
+        // A server with no login is information, not a problem.
+        let (st, said) = settle(h, true, Fetched::Login(None), true);
+        assert_eq!((st.problem, said), (None, None));
+        assert!(st.note.unwrap().contains("secrets-login set"));
+    }
+
+    #[test]
+    fn a_login_held_back_by_a_running_command_is_pending() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        FileStore::new(creds_path(h))
+            .save(&creds_of(login("FAKE-MINE")))
+            .unwrap();
+        let held = bw::lock_state(&bw::state_dir(h)).unwrap();
+        let (st, _) = settle(
+            h,
+            true,
+            Fetched::Login(Some(creds_of(login("FAKE-PW")))),
+            true,
+        );
+        assert_eq!((st.state.as_str(), st.pending), ("own", true));
+        drop(held);
+        // The same login as the server's, typed here: nothing pending.
+        let (st, _) = settle(
+            h,
+            true,
+            Fetched::Login(Some(creds_of(login("FAKE-MINE")))),
+            true,
+        );
+        assert_eq!((st.state.as_str(), st.pending), ("own", false));
     }
 
     #[test]

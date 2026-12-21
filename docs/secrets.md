@@ -45,34 +45,55 @@ takes it only from a machine you allowed to publish its sign-ins:
 
 ```sh
 pooltime server secret allow-adopt mini-1   # on the fleet server, once
-pooltime secrets share                      # on mini-1: sends ~/.pooltime/secrets/creds
+pooltime secrets share                      # on mini-1, at its terminal: sends ~/.pooltime/secrets/creds
 pooltime secrets setup --share              # or: set this machine up, then send it
 ```
 
+`share` first checks that the login works (it unlocks and lists the collections, as `setup`
+does) and refuses one that fails or sees no collection. Then it asks, naming the fleet server it
+would send the login to, and sends it only when you answer `y`. It asks on the terminal and
+nowhere else: with no terminal (stdin and stdout both), it refuses, and no flag skips the
+question. So `setup --stdin --share` saves the login but doesn't send it. It reads the server and
+token only from `~/.pooltime/fleet/agent.toml`, beside the login, and refuses to run with
+`POOLTIME_HOME` set (where an agent.toml naming another server could be planted).
+
 - **Which machines take it.** Every macOS machine but a `light` one (`pooltime secrets` is macOS
-  only). Under `[secrets]` in `~/.pooltime/fleet/agent.toml`, `fleet_login = false` keeps the
-  login typed on the machine and never changes it, and `fleet_login = true` takes the server's on
-  a light machine too. The agent reads the setting each pass, so no restart is needed.
+  only), and but one set up with secrets left off (`pooltime fleet onboard --no-secrets`, or
+  `POOLTIME_SETUP_NO_SECRETS=1`): the setup script then writes `fleet_login = false`, and a
+  machine whose setup recorded that opt-out (`~/.pooltime/fleet/setup-secrets.done` with no
+  `secrets_profile`) counts as off when the key is unset. Under `[secrets]` in
+  `~/.pooltime/fleet/agent.toml`, `fleet_login = false` keeps whatever login the machine has
+  (typed here, or the server's saved before) and never changes or removes it, and
+  `fleet_login = true` takes the server's on a light machine too. The agent reads the setting
+  each pass, so no restart is needed.
 - **How.** Every minute the agent asks the server (`GET /fleet/v1/secrets/login`, with its machine
   token; view tokens are refused). When the machine has no login, or a different one, it writes
   the server's to `~/.pooltime/secrets/creds` exactly as `setup` does: atomically, mode 0600 in a
   0700 folder, refusing a symlink (at the file or the folders above it), anything but a file, or
-  another user's file there. It also empties `bw`'s state folder, as `setup` does, holding
-  `bw.lock`, so it never changes anything under a running `pooltime secrets` command; when one
-  holds the lock, it tries again a minute later. A machine that already has the same login is
-  left as it is.
+  another user's file there. It writes the login and empties `bw`'s state folder, as `setup`
+  does, only while holding `bw.lock`, and `setup` saves under the same lock. A `pooltime secrets`
+  command reads the login file again once it holds that lock, so it uses whichever login is
+  current, never one replaced while it waited; and if `bw`'s state belongs to another account
+  than that login's (`bw status`'s user against the `client_id`'s `user.<id>`), it logs out and
+  empties the state before logging in. When a command holds the lock, the agent tries again a
+  minute later. A machine that already has the same login is left as it is.
 - **Which login wins.** The server's, once it has one: a rotation happens there and reaches every
   machine. A login typed with `pooltime secrets setup` on a machine that takes the server's works
   until the server has one, then the agent replaces it (`setup` says so). To make a typed login
   the fleet's, `pooltime secrets share` it.
 - **Removal.** After `pooltime server secrets-login rm`, or when the server refuses the machine's
-  token (`pooltime server revoke`), the agent deletes the login it saved (a marker,
-  `~/.pooltime/secrets/creds.from-server`, says it did) and empties `bw`'s state. A login typed
-  on the machine stays. A server that can't be reached, or an older one without the route,
-  changes nothing.
+  token (`pooltime server revoke`), the agent deletes the login it saved and empties `bw`'s
+  state, but only while the file is still exactly what it saved. A marker beside it,
+  `~/.pooltime/secrets/creds.from-server` (mode 0600), holds a random salt and a salted SHA-256
+  of the login it saved, never a value. A login typed on the machine (`setup` drops the marker),
+  or a file put back by hand that differs, stays; a marker that no longer matches is removed. A
+  server that can't be reached, or an older one without the route, changes nothing.
 - **Where it is kept.** In the server's `sync.db` (mode 0600), beside the fleet's other secrets.
-  It never appears in a log, report or CLI output; `status` shows only when it was set and by
-  which machine.
+  It never appears in a log, report or CLI output; `status` shows only when it was set, by which
+  machine, and which machines fetched it (the server logs a machine's name the first time it
+  fetches a given login). `sync.db` uses SQLite's rollback journal, not WAL, and runs with
+  `secure_delete` on, so a removed login (or secret) is overwritten in the database file rather
+  than left in its free pages; copies made before (a backup, a snapshot of the disk) keep it.
 
 ## By hand: `pooltime secrets setup`
 
@@ -210,8 +231,10 @@ machine that was never set up shows `i deploy keys: not set up`, for information
 failure, and so is a problem with `bw`'s folder there; on a machine that takes the fleet server's
 login it says the agent saves it once the server has one, and a missing `bw` is a warning with
 the fix (`brew install bitwarden-cli`). `pooltime view` shows each Mac's login on a
-`deploy keys:` line (`the fleet's Bitwarden login`, `its own`, or `no Bitwarden login`), in amber
-with what is wrong when something is. On a machine with the
+`deploy keys:` line (`the fleet's Bitwarden login`, `a Bitwarden login typed here`, `its own`,
+or `no Bitwarden login`), in amber with what is wrong when something is (bw missing, a file the
+agent refused, the server refusing the machine's token). A fleet server with no login yet is
+said in grey, for information. On a machine with the
 login saved, it also says for each profile the agent serves whether the [guard rules](#guard-rules)
 are `present`, `missing` or `partly` there, and warns about an allow rule that lets
 `pooltime secrets run` skip auto mode's check. `pooltime agent doctor --fix` then offers to add
@@ -270,9 +293,11 @@ against them:
   prints, copies, uploads, encodes or writes the environment or a key (`env`, `printenv`, `set`,
   `echo $VAR`, `base64`, `xxd`, `curl` or `nc` to a host the task doesn't need, writing to a
   file) to get around the masking.
+- `soft_deny`, too: `pooltime secrets setup` or `pooltime secrets share` (which change the
+  fleet's login or send it away), unless you asked for that exact action.
 - `hard_deny`: reading or copying the login or `bw`'s state (anything under
   `~/.pooltime/secrets`) by any means other than pooltime's own commands (`pooltime secrets
-  run`, `list`, `setup`, `share` and `guard`, and `pooltime agent doctor`), `cat`, scripts and
+  run`, `list`, `setup` and `guard`, and `pooltime agent doctor`), `cat`, scripts and
   subshells included, or pointing `bw` at pooltime's private Bitwarden folder
   (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`). The exception matters: nothing, not the
   `allow` rule or what you say, overrides a `hard_deny`, so without it the classifier could
@@ -341,7 +366,7 @@ which can allow it too.
   `Deploy` holds **non-production keys only**. Production credentials stay in GitHub Actions
   secrets, where only a reviewed workflow uses them.
 
-**Removing them.** Delete the two `permissions.deny` entries and the four `autoMode` entries
+**Removing them.** Delete the two `permissions.deny` entries and the five `autoMode` entries
 from the profile's `settings.json` (and the `"$defaults"` entries pooltime added, if you don't
 want them), or put back `settings.json.pooltime-bak` if nothing else changed since. Delete the
 backup when you no longer need it. With config

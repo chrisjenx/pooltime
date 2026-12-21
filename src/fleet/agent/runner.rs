@@ -974,7 +974,7 @@ async fn share_loop(
             if Instant::now() >= next_login {
                 next_login = Instant::now() + SECRETS_EVERY;
                 use super::secrets_login::{self as login, Fetched, Said};
-                let takes = fresh.takes_secrets_login(std::env::consts::OS);
+                let takes = fresh.takes_secrets_login(std::env::consts::OS, &state_dir);
                 let fetched = if takes {
                     login::fetch(link).await
                 } else {

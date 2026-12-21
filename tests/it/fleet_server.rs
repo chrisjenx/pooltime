@@ -301,7 +301,7 @@ async fn resources_and_version_reach_the_snapshot() {
         secrets_login: Some(pooltime::fleet::proto::SecretsLoginStatus {
             state: "fleet".into(),
             takes: true,
-            problem: None,
+            ..Default::default()
         }),
     };
     assert_eq!(f.report(&m, &r).await.status(), 200);

@@ -226,12 +226,23 @@ async fn login(
     State(state): State<Shared>,
     headers: HeaderMap,
 ) -> Result<Json<SecretsLoginAnswer>, ApiError> {
-    authorize(&state, &headers, Role::Machine)?;
+    let p = authorize(&state, &headers, Role::Machine)?;
     let store = store(&state)?.clone();
-    let got = tokio::task::spawn_blocking(move || store.secrets_login())
-        .await
-        .map_err(|e| internal(e.into()))?
-        .map_err(internal)?;
+    let machine = p.name.clone();
+    let (got, first) = tokio::task::spawn_blocking(move || {
+        let got = store.secrets_login()?;
+        let first = match &got {
+            Some((_, at)) => store.note_login_fetch(&machine, *at)?,
+            None => false,
+        };
+        anyhow::Ok((got, first))
+    })
+    .await
+    .map_err(|e| internal(e.into()))?
+    .map_err(internal)?;
+    if first {
+        tracing::info!(machine = %p.name, "secrets: Bitwarden login handed out");
+    }
     Ok(Json(match got {
         Some((login, updated_ms)) => SecretsLoginAnswer {
             login: Some(login),

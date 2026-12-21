@@ -2,8 +2,9 @@
 //! hands out (`GET /fleet/v1/secrets/login`) in `~/.pooltime/secrets/creds`, with the same
 //! checks as `pooltime secrets setup` ([`FileStore`]), so a new machine runs `pooltime secrets`
 //! with no setup step. The server's login wins over one typed here (rotation happens there); a
-//! login typed here stays while the server has none. Only a login the agent saved (marked, see
-//! [`FileStore::from_server`]) is taken out again when the server no longer has one. Every
+//! login typed here stays while the server has none. Only a login the agent saved, and still as
+//! it saved it ([`FileStore::from_server`]), is taken out again when the server no longer has
+//! one. Every
 //! change empties `bw`'s state, under `bw.lock`, as setup does. Nothing here logs a value.
 
 use std::path::Path;
@@ -43,11 +44,20 @@ pub fn apply(
 ) -> Result<Applied> {
     let Some(want) = server else {
         if !store.from_server() {
+            // A login typed or put back by hand since: it stays, and so does nothing else claim
+            // it is the server's.
+            if store.has_marker() {
+                store.remove_marker()?;
+            }
             return Ok(Applied::Kept);
         }
         let Some(lock) = lock(bw_state, wait)? else {
             return Ok(Applied::Busy);
         };
+        // Checked again under the lock: `setup` saves under it too.
+        if !store.from_server() {
+            return Ok(Applied::Kept);
+        }
         let had = store.remove()?;
         bw::clear_state(bw_state, &lock)?;
         return Ok(if had { Applied::Removed } else { Applied::Kept });
@@ -259,6 +269,36 @@ mod tests {
         assert!(!m.store.from_server());
         assert_eq!(m.apply(None).unwrap(), Applied::Kept);
         assert_eq!(m.store.load().unwrap(), Some(login("FAKE-MINE")));
+        // A file put back by hand that differs from what the agent saved (the marker left
+        // behind) stays, and the stale marker goes.
+        let m = machine();
+        m.apply(Some(&login("FAKE-PW"))).unwrap();
+        let other = serde_json::json!({
+            "client_id": "user.FAKE-ID", "client_secret": "FAKE-SECRET", "password": "FAKE-BACKUP"
+        });
+        std::fs::write(m.store.path(), other.to_string()).unwrap();
+        assert!(m.store.has_marker() && !m.store.from_server());
+        assert_eq!(local_state(&m.store), "own");
+        assert_eq!(m.apply(None).unwrap(), Applied::Kept);
+        assert_eq!(m.store.load().unwrap(), Some(login("FAKE-BACKUP")));
+        assert!(!m.store.has_marker());
+    }
+
+    #[test]
+    fn the_marker_holds_no_value() {
+        let m = machine();
+        m.apply(Some(&login("FAKE-PW"))).unwrap();
+        let mark =
+            std::fs::read_to_string(m.home.join(".pooltime/secrets/creds.from-server")).unwrap();
+        assert!(mark.starts_with("v1 "), "{mark}");
+        assert!(!mark.contains("FAKE"), "{mark}");
+        assert_eq!(
+            m.mode(&m.home.join(".pooltime/secrets/creds.from-server")),
+            0o600
+        );
+        // Typing a login (setup) drops it.
+        m.store.save(&login("FAKE-MINE")).unwrap();
+        assert!(!m.store.has_marker());
     }
 
     #[test]

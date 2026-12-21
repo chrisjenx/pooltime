@@ -343,6 +343,12 @@ pub struct SecretsLoginStatus {
     /// What keeps it from having the fleet's login, in words (never a value).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Something to know that isn't a fault (the server has no login yet), in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The fleet server has a login that differs from the one here, not saved yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// How this machine's side of the shared Claude Code files stands.
@@ -2935,6 +2941,8 @@ mod tests {
                     state: "own".into(),
                     takes: false,
                     problem: Some("kept its own".into()),
+                    note: Some("a note".into()),
+                    pending: true,
                 }),
             },
             pooltime_version: Some("1.4.0".into()),

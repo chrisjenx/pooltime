@@ -107,7 +107,8 @@ space that keeps it out of shell history where the shell ignores such lines. The
 sets the machine's own `user@hostname`, and `add-machine` warns). On a machine that
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
-profile it set up; `--no-share` and `--no-secrets` leave either off, and `add-machine` says which
+profile it set up; `--no-share` and `--no-secrets` leave either off (`--no-secrets` also writes
+`fleet_login = false`, so the machine keeps its own [Bitwarden login](secrets.md)), and `add-machine` says which
 the script will do. Each is decided once per machine: running the script again never turns on
 what was left off then or turned off since (`agent share --off`). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
@@ -405,8 +406,9 @@ max_sessions = 8                  # SSH connections at once
 idle_minutes = 60                 # close one with no data for this long; 0: never
 
 [secrets]                         # see "Deploying from any machine"
-# fleet_login = false             # keep the Bitwarden login typed here; unset: every Mac but a
-                                  # light one takes the fleet server's (true: a light one too)
+# fleet_login = false             # keep whatever Bitwarden login is here; unset: every Mac but a
+                                  # light one (or one set up with --no-secrets) takes the fleet
+                                  # server's (true: a light one too)
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -3742,9 +3744,11 @@ pooltime secrets share                         # ...on mini-1
 Each minute the agent of every macOS machine but a `light` one fetches it
 (`GET /fleet/v1/secrets/login`, machine tokens only) and saves it in
 `~/.pooltime/secrets/creds` as `pooltime secrets setup` would; the server's login wins over one
-typed on the machine, and `[secrets] fleet_login = false` in `agent.toml` keeps the machine's
-own. `pooltime server secrets-login rm` (or revoking the machine) makes each agent delete the copy
-it saved. `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
+typed on the machine, and `[secrets] fleet_login = false` in `agent.toml` keeps whatever the
+machine has (so does `--no-secrets` at setup). `pooltime server secrets-login rm` (or revoking
+the machine) makes each agent delete the copy it saved, if the file is still that copy.
+`pooltime secrets share` checks the login works and asks on the terminal, naming the server,
+before it sends anything. `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
 shows it per machine. A machine outside the fleet still uses `pooltime secrets setup`. Keep
 Claude sessions away from the login with `pooltime secrets guard` (or
 `pooltime agent doctor --fix`). See [Deploy keys](secrets.md).

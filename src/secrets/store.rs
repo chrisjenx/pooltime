@@ -69,26 +69,69 @@ impl FileStore {
     }
 
     /// The marker beside the login file that says the fleet agent saved it from the fleet
-    /// server (`creds.from-server`, empty): only such a login is taken out again when the server
-    /// no longer has one. A login typed here never has it.
+    /// server (`creds.from-server`): a random salt and a salted SHA-256 of the login it saved,
+    /// never a value. Only a login that still matches it is taken out again when the server no
+    /// longer has one; a login typed or put back here by hand never is.
     fn marker(&self) -> PathBuf {
         self.path
             .with_file_name(format!("{}.from-server", self.name()))
     }
 
-    /// The login here was saved from the fleet server (and not typed here since).
+    /// The login here is the one the fleet agent saved from the fleet server: the marker is
+    /// there and matches the file as it is now.
     pub fn from_server(&self) -> bool {
-        std::fs::symlink_metadata(self.marker()).is_ok_and(|m| m.is_file())
+        let Some((salt, want)) = self.read_marker() else {
+            return false;
+        };
+        matches!(self.load(), Ok(Some(c)) if digest(&salt, &c) == want)
+    }
+
+    /// A marker is there (matching the file or not).
+    pub fn has_marker(&self) -> bool {
+        std::fs::symlink_metadata(self.marker()).is_ok()
+    }
+
+    /// The marker's salt and digest; `None` when it is missing, a link or not one of ours.
+    fn read_marker(&self) -> Option<(String, String)> {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.marker())
+            .ok()?;
+        let mut text = String::new();
+        f.take(256).read_to_string(&mut text).ok()?;
+        let mut parts = text.split_whitespace();
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("v1"), Some(salt), Some(d), None) => Some((salt.to_owned(), d.to_owned())),
+            _ => None,
+        }
     }
 
     /// Saves `c` as the fleet server's login: the file, then the marker. A crash between the
     /// two leaves a login that counts as typed here, which is never taken out on its own.
     pub fn save_from_server(&self, c: &Creds) -> Result<()> {
         self.write(c)?;
-        if let Err(e) = write_private(&self.marker(), b"", sync_dir) {
+        let salt = format!(
+            "{:016x}{:016x}",
+            rand::random::<u64>(),
+            rand::random::<u64>()
+        );
+        let mark = format!("v1 {salt} {}\n", digest(&salt, c));
+        if let Err(e) = write_private(&self.marker(), mark.as_bytes(), sync_dir) {
             return Err(e).with_context(|| format!("mark {}", self.path.display()));
         }
         Ok(())
+    }
+
+    /// Removes the marker only (the login stays, as typed here).
+    pub fn remove_marker(&self) -> Result<()> {
+        refuse_links(self.folder())?;
+        match std::fs::remove_file(self.marker()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", self.marker().display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether the agent may replace the login file: missing, or a plain file of this user's.
@@ -227,6 +270,19 @@ impl CredStore for FileStore {
         }
         self.write(c)
     }
+}
+
+/// A salted SHA-256 of the login, hex: tells the login the agent saved from any other, without
+/// keeping a value. Each field is length-prefixed, so no two logins hash the same input.
+fn digest(salt: &str, c: &Creds) -> String {
+    let mut buf = Secret::new(String::from(salt));
+    for v in [&c.client_id, &c.client_secret, &c.password] {
+        let mut s = buf.into_inner();
+        s.push_str(&format!("\0{}\0", v.expose().len()));
+        s.push_str(v.expose());
+        buf = Secret::new(s);
+    }
+    crate::fleet::sync::sha256_hex(buf.expose().as_bytes())
 }
 
 /// Creates `dir` (mode 0700) if missing, and refuses one others can use. A symlink at `dir` or

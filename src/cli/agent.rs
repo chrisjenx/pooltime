@@ -1745,7 +1745,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             // `bw` runs (and may wait for another secrets command): off the async workers.
             report.lines.extend(
                 tokio::task::spawn_blocking({
-                    let takes = cfg.takes_secrets_login(std::env::consts::OS);
+                    let takes = cfg.takes_secrets_login(std::env::consts::OS, &dir);
                     move || super::secrets::doctor_checks(takes)
                 })
                 .await

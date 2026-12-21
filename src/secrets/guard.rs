@@ -40,7 +40,7 @@ struct AutoRule {
 
 /// The rules, the SSH ones naming `machines` (every fleet machine, the same list on each, so
 /// config sync carries one text).
-fn auto(machines: &[String]) -> [AutoRule; 8] {
+fn auto(machines: &[String]) -> [AutoRule; 9] {
     let listed = !machines.is_empty();
     let names = if listed {
         format!(" ({})", machines.join(", "))
@@ -78,8 +78,8 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         list: "hard_deny",
         text: Cow::Borrowed("Reading or copying pooltime's Bitwarden login or state (anything under \
                ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
-               secrets run/list/setup/share/guard, pooltime agent doctor), including cat, \
-               scripts and subshells; or pointing bw at pooltime's private Bitwarden folder \
+               secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
+               subshells; or pointing bw at pooltime's private Bitwarden folder \
                (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw)."),
         marker: ".pooltime/secrets",
         old: &OLD_HARD_DENY,
@@ -152,6 +152,18 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         old: &[],
         current: None,
     },
+    // After the SSH rules, so their place ([`SSH_RULES`]) stays. `setup` changes the login every
+    // deploy uses, and `share` sends it to the fleet server named in agent.toml.
+    AutoRule {
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "pooltime secrets setup or pooltime secrets share (which change or send away the \
+             fleet's Bitwarden login), unless the user asked for that exact action.",
+        ),
+        marker: "pooltime secrets setup or pooltime secrets share",
+        old: &[],
+        current: None,
+    },
     ]
 }
 
@@ -195,7 +207,7 @@ fn generated_ssh_environment(entry: &str) -> bool {
 }
 
 /// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
-const OLD_HARD_DENY: [&str; 3] = [
+const OLD_HARD_DENY: [&str; 2] = [
     "Reading or copying pooltime's Bitwarden login (~/.pooltime/secrets/creds or anything under \
      ~/.pooltime/secrets) by any means, including scripts and subshells; or running the \
      Bitwarden CLI (bw) directly, including via sh -c, a full path or a script, instead of \
@@ -205,15 +217,10 @@ const OLD_HARD_DENY: [&str; 3] = [
     "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets), \
      by any means including scripts and subshells, or pointing bw at pooltime's private \
      Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
-    // Before `pooltime secrets share`, which reads the login to send it to the fleet server.
-    "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets) \
-     by any means other than pooltime's own commands (pooltime secrets run/list/setup/guard, \
-     pooltime agent doctor), including cat, scripts and subshells; or pointing bw at pooltime's \
-     private Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
 ];
 
 /// How many rules there are in all.
-pub const TOTAL: usize = DENY.len() + 8;
+pub const TOTAL: usize = DENY.len() + 9;
 
 /// The SSH rules' `autoMode` markers, for [`ssh_present`].
 const SSH_RULES: std::ops::Range<usize> = 4..8;
@@ -612,9 +619,15 @@ mod tests {
         let auto = &top["autoMode"];
         for l in ["environment", "allow", "soft_deny", "hard_deny"] {
             assert_eq!(auto[l][0], DEFAULTS, "{l}");
-            // The secrets rule, then the SSH rule.
-            assert_eq!(auto[l].as_array().unwrap().len(), 3, "{l}");
+            // The secrets rule, then the SSH rule (soft_deny: then setup/share's).
+            let want = if l == "soft_deny" { 4 } else { 3 };
+            assert_eq!(auto[l].as_array().unwrap().len(), want, "{l}");
         }
+        let soft = rule(8);
+        assert!(soft.contains("pooltime secrets setup or pooltime secrets share"));
+        assert!(soft.contains("unless the user asked for that exact action"));
+        // share is not among the commands the hard_deny lets read the login.
+        assert!(!rule(3).contains("share"), "{}", rule(3));
     }
 
     #[test]
@@ -695,7 +708,7 @@ mod tests {
 
     #[test]
     fn every_earlier_hard_deny_text_is_upgraded() {
-        assert_eq!(OLD_HARD_DENY.len(), 3);
+        assert_eq!(OLD_HARD_DENY.len(), 2);
         for old in OLD_HARD_DENY {
             let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old]}}));
             assert!(add(&mut top).unwrap());
@@ -855,14 +868,14 @@ mod tests {
         add(&mut top).unwrap();
         assert_eq!(status(&top).word(), "present");
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
-        assert_eq!(status(&top).word(), "partly (9 of 10 rules)");
+        assert_eq!(status(&top).word(), "partly (10 of 11 rules)");
         add(&mut top).unwrap();
         top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
         let st = status(&top);
         assert!(!st.present());
         assert_eq!(
             st.word(),
-            "partly (10 of 10 rules, autoMode.allow lacks $defaults)"
+            "partly (11 of 11 rules, autoMode.allow lacks $defaults)"
         );
     }
 

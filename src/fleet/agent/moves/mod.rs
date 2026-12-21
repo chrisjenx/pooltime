@@ -309,6 +309,7 @@ pub fn deploy_reader_with(home: &Path, lock_wait: Duration) -> DeployRead {
             "this machine has no Bitwarden login for the fleet: run pooltime secrets setup here"
         })?;
         BwSource::new(bw::state_dir(&home), creds)?
+            .reload_from(creds_path(&home))
             .with_lock_wait(lock_wait)
             .entries(crate::secrets::DEPLOY)
     })

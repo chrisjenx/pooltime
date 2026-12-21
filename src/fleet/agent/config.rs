@@ -420,15 +420,21 @@ impl SecretsConfig {
 
 impl AgentConfig {
     /// This machine takes the fleet server's Bitwarden login (`os`: `std::env::consts::OS`;
-    /// `pooltime secrets` is macOS only).
-    pub fn takes_secrets_login(&self, os: &str) -> bool {
+    /// `pooltime secrets` is macOS only; `fleet_dir`: where agent.toml is). Unset: every Mac but
+    /// a light one, and but one whose setup left secrets off (`--no-secrets`: its marker there
+    /// with no `secrets_profile`).
+    pub fn takes_secrets_login(&self, os: &str, fleet_dir: &std::path::Path) -> bool {
         os == "macos"
-            && self
-                .secrets
-                .fleet_login
-                .unwrap_or(self.role != crate::fleet::proto::MachineRole::Light)
+            && self.secrets.fleet_login.unwrap_or_else(|| {
+                let opted_out = self.share.secrets_profile.is_empty()
+                    && fleet_dir.join(SETUP_SECRETS_MARK).exists();
+                self.role != crate::fleet::proto::MachineRole::Light && !opted_out
+            })
     }
 }
+
+/// What the setup script leaves beside agent.toml once it decided about secrets for the machine.
+pub const SETUP_SECRETS_MARK: &str = "setup-secrets.done";
 
 /// `[uploads]`: files a view uploads into a session's folder (`docs/fleet.md`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -910,16 +916,27 @@ mod tests {
         use crate::fleet::proto::MachineRole;
         let dir = tempfile::tempdir().unwrap();
         let mut c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
-        assert!(c.takes_secrets_login("macos"));
-        assert!(!c.takes_secrets_login("linux"));
-        c.role = MachineRole::Light;
-        assert!(!c.takes_secrets_login("macos"));
+        let fd = dir.path();
+        assert!(c.takes_secrets_login("macos", fd));
+        // Setup left secrets off (its marker, no secrets profile): not by default.
+        std::fs::write(fd.join(SETUP_SECRETS_MARK), "").unwrap();
+        assert!(!c.takes_secrets_login("macos", fd));
+        c.share.secrets_profile = "claude-personal".into();
+        assert!(c.takes_secrets_login("macos", fd));
+        c.share.secrets_profile.clear();
         c.secrets.fleet_login = Some(true);
-        assert!(c.takes_secrets_login("macos"));
-        assert!(!c.takes_secrets_login("linux"));
+        assert!(c.takes_secrets_login("macos", fd));
+        c.secrets.fleet_login = None;
+        std::fs::remove_file(fd.join(SETUP_SECRETS_MARK)).unwrap();
+        assert!(!c.takes_secrets_login("linux", fd));
+        c.role = MachineRole::Light;
+        assert!(!c.takes_secrets_login("macos", fd));
+        c.secrets.fleet_login = Some(true);
+        assert!(c.takes_secrets_login("macos", fd));
+        assert!(!c.takes_secrets_login("linux", fd));
         c.role = MachineRole::Heavy;
         c.secrets.fleet_login = Some(false);
-        assert!(!c.takes_secrets_login("macos"));
+        assert!(!c.takes_secrets_login("macos", fd));
         c.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(AgentConfig::path(dir.path())).unwrap();
         assert!(text.contains("[secrets]\nfleet_login = false"), "{text}");

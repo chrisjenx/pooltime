@@ -352,7 +352,8 @@ pub struct SetupArgs {
     #[arg(long)]
     pub no_share: bool,
     /// Leave secrets delivery off. By default every machine but a `light` one gets this
-    /// server's secrets (`pooltime server secret`) in the profile it serves.
+    /// server's secrets (`pooltime server secret`) in the profile it serves, and its Bitwarden
+    /// login (`pooltime server secrets-login`); off, agent.toml gets `fleet_login = false`.
     #[arg(long)]
     pub no_secrets: bool,
 }
@@ -797,6 +798,10 @@ fn secrets_login(dir: &std::path::Path, cmd: SecretsLoginCmd) -> anyhow::Result<
                 Some((ms, source)) => {
                     println!("Bitwarden login set {} (shared by {source})", when(ms))
                 }
+            }
+            let fetched = store.login_fetched_by()?;
+            if !fetched.is_empty() {
+                println!("fetched by: {}", fetched.join(", "));
             }
             let adopters = store.secret_adopters()?;
             if !adopters.is_empty() {

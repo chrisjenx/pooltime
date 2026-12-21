@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
-use super::{valid_name, Creds, Keys, Secret, SecretSource};
+use super::{valid_name, CredStore, Creds, Keys, Secret, SecretSource};
 
 /// The variable `bw unlock --passwordenv` reads the master password from.
 pub const PASSWORD_ENV: &str = "POOLTIME_BW_PASSWORD";
@@ -223,7 +223,11 @@ fn run_bw(bw: &Path, dir: &Path, args: &[&str], env: &[(&str, &Secret)]) -> Resu
 pub struct BwSource {
     bw: PathBuf,
     dir: PathBuf,
-    creds: Creds,
+    /// The login used: the one given, or (with `reload`) the one in the file once the state lock
+    /// is held.
+    creds: std::sync::Mutex<Creds>,
+    /// The login file, read again under the state lock ([`BwSource::reload_from`]).
+    reload: Option<PathBuf>,
     /// How long a read waits for the state lock ([`LOCK_WAIT`] unless set).
     lock_wait: Duration,
 }
@@ -238,6 +242,9 @@ struct Out {
 #[derive(Deserialize)]
 struct Status {
     status: String,
+    /// The account `bw` is logged in as (absent when it isn't).
+    #[serde(default, rename = "userId")]
+    user_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -294,9 +301,21 @@ impl BwSource {
         BwSource {
             bw,
             dir,
-            creds,
+            creds: std::sync::Mutex::new(creds),
+            reload: None,
             lock_wait: LOCK_WAIT,
         }
+    }
+
+    /// Reads the login from the file at `path` again once the state lock is held, and uses that:
+    /// the fleet agent may have replaced it (under the same lock) since it was first read.
+    pub fn reload_from(mut self, path: PathBuf) -> Self {
+        self.reload = Some(path);
+        self
+    }
+
+    fn creds(&self) -> Creds {
+        self.creds.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Waits at most `wait` for the state lock, then fails with [`Busy`].
@@ -316,16 +335,13 @@ impl BwSource {
         if out.ok {
             return Ok(out.stdout);
         }
-        let mut known: Vec<&str> = [
-            &self.creds.client_id,
-            &self.creds.client_secret,
-            &self.creds.password,
-        ]
-        .iter()
-        .map(|s| s.expose())
-        .collect();
+        let creds = self.creds();
+        let mut known: Vec<&str> = [&creds.client_id, &creds.client_secret, &creds.password]
+            .iter()
+            .map(|s| s.expose())
+            .collect();
         // The API key's id is `user.<uuid>`: bw may say the uuid alone.
-        known.extend(self.creds.client_id.expose().strip_prefix("user."));
+        known.extend(creds.client_id.expose().strip_prefix("user."));
         known.extend(env.iter().map(|(_, v)| v.expose()));
         let detail = clean(&out.stderr, &known);
         let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
@@ -339,11 +355,29 @@ impl BwSource {
     /// [`lock_state`]. A vault found unlocked is locked first.
     fn unlocked<T>(&self, f: impl FnOnce(&Secret) -> Result<T>) -> Result<T> {
         // Held until this returns, after the lock below.
-        let _lock = lock_state_within(&self.dir, self.lock_wait)?;
+        let lock = lock_state_within(&self.dir, self.lock_wait)?;
+        // The login as it is now: the fleet agent changes it only under this lock.
+        if let Some(path) = &self.reload {
+            let now = super::store::FileStore::new(path.clone())
+                .load()?
+                .ok_or_else(|| anyhow!("no Bitwarden login on this machine: {SETUP_AGAIN}"))?;
+            *self.creds.lock().unwrap_or_else(|p| p.into_inner()) = now;
+        }
+        let creds = self.creds();
         private_state(&self.dir)?;
         let status = self.step(&["status"], &[], "is bw working?")?;
-        let status: Status =
+        let mut status: Status =
             parse_json(&status).context("bw status printed something unexpected")?;
+        // Logged in as another account than this login's (a login changed under a state that
+        // outlived it): start afresh, as setup does.
+        let ours = creds.client_id.expose().strip_prefix("user.");
+        if let (Some(ours), Some(theirs)) = (ours, status.user_id.as_deref()) {
+            if status.status != "unauthenticated" && !theirs.eq_ignore_ascii_case(ours) {
+                let _ = self.run(&["logout"], &[]);
+                clear_state(&self.dir, &lock)?;
+                status.status = "unauthenticated".into();
+            }
+        }
         if status.status == "unlocked" {
             // A safety net that rarely applies: real `bw` reports `unlocked` only with BW_SESSION
             // set, and pooltime removes it, so a pooltime killed before its lock ran usually
@@ -358,15 +392,15 @@ impl BwSource {
             self.step(
                 &["login", "--apikey"],
                 &[
-                    ("BW_CLIENTID", &self.creds.client_id),
-                    ("BW_CLIENTSECRET", &self.creds.client_secret),
+                    ("BW_CLIENTID", &creds.client_id),
+                    ("BW_CLIENTSECRET", &creds.client_secret),
                 ],
                 &format!("the fleet account's API key was refused: {SETUP_AGAIN}"),
             )?;
         }
         let session = self.step(
             &["unlock", "--raw", "--passwordenv", PASSWORD_ENV],
-            &[(PASSWORD_ENV, &self.creds.password)],
+            &[(PASSWORD_ENV, &creds.password)],
             &format!("couldn't unlock (has the fleet account's password changed?): {SETUP_AGAIN}"),
         )?;
         let session = Secret::new(session.trim());
@@ -642,6 +676,7 @@ case "$step" in
   list-collections) cat "$d/collections.json" ;;
   list-items) cat "$d/items.json" ;;
   lock) echo "Your vault is locked." ;;
+  logout) echo "You have logged out." ;;
   --version) echo "2025.12.0" ;;
   *) echo "unknown $step" >&2; exit 2 ;;
 esac
@@ -720,6 +755,62 @@ esac
 
     fn names(k: &Keys) -> Vec<&str> {
         k.names().collect()
+    }
+
+    #[test]
+    fn the_login_is_read_again_under_the_lock() {
+        use super::super::store::FileStore;
+        let s = Stub::new();
+        let file = s.tmp.path().join("home/.pooltime/secrets/creds");
+        let mut newer = creds();
+        newer.password = Secret::new("NEWER-PW-FAKE");
+        FileStore::new(file.clone()).save(&newer).unwrap();
+        s.source().reload_from(file.clone()).collections().unwrap();
+        let unlock = s
+            .log()
+            .into_iter()
+            .find(|l| l.starts_with("argv: unlock"))
+            .unwrap();
+        assert!(unlock.contains("pw=NEWER-PW-FAKE"), "{unlock}");
+        // Gone meanwhile: an error, not the old login.
+        std::fs::remove_file(&file).unwrap();
+        let e = format!(
+            "{:#}",
+            s.source().reload_from(file).collections().unwrap_err()
+        );
+        assert!(e.contains("no Bitwarden login"), "{e}");
+    }
+
+    #[test]
+    fn another_accounts_state_is_logged_out_first() {
+        let s = Stub::new();
+        std::fs::create_dir_all(s.state()).unwrap();
+        std::fs::write(s.state().join("data.json"), "{}").unwrap();
+        std::fs::write(s.state().join("old-vault"), "x").unwrap();
+        s.put(
+            "status.json",
+            r#"{"status":"locked","userId":"someone-else"}"#,
+        );
+        s.source().collections().unwrap();
+        assert_eq!(
+            s.steps()[..3],
+            ["argv: status", "argv: logout", "argv: login --apikey"]
+        );
+        assert!(!s.state().join("old-vault").exists());
+        // Its own account (the client_id's `user.<id>`): unlocked as it is.
+        let s = Stub::new();
+        s.put(
+            "status.json",
+            r#"{"status":"locked","userId":"client-id-fake"}"#,
+        );
+        s.source().collections().unwrap();
+        assert_eq!(
+            s.steps()[..2],
+            [
+                "argv: status",
+                "argv: unlock --raw --passwordenv POOLTIME_BW_PASSWORD"
+            ]
+        );
     }
 
     #[test]

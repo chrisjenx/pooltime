@@ -105,6 +105,8 @@ impl SyncStore {
             .with_context(|| format!("create {}", db.display()))?;
         let conn = Connection::open(&db).with_context(|| format!("open {}", db.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        // Removed secrets and logins are overwritten, not left in the file's free pages.
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_files (
                  profile TEXT NOT NULL,
@@ -155,6 +157,10 @@ impl SyncStore {
                  password TEXT NOT NULL,
                  updated_ms INTEGER NOT NULL,
                  source TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS secrets_login_fetches (
+                 machine TEXT PRIMARY KEY,
+                 updated_ms INTEGER NOT NULL
              );",
         )?;
         // A store made before secrets could be limited to machines.
@@ -1020,10 +1026,34 @@ impl SyncStore {
 
     /// Remove the login; agents take out the copies they saved. Whether there was one.
     pub fn remove_secrets_login(&self) -> anyhow::Result<bool> {
-        Ok(self
-            .conn()
-            .execute("DELETE FROM secrets_login WHERE id = 1", [])?
-            > 0)
+        let conn = self.conn();
+        conn.execute("DELETE FROM secrets_login_fetches", [])?;
+        Ok(conn.execute("DELETE FROM secrets_login WHERE id = 1", [])? > 0)
+    }
+
+    /// Record that `machine` fetched the login set at `updated_ms`: whether that is new (its
+    /// first fetch of this login), for one log line per machine and login.
+    pub fn note_login_fetch(&self, machine: &str, updated_ms: u64) -> anyhow::Result<bool> {
+        let n = self.conn().execute(
+            "INSERT INTO secrets_login_fetches (machine, updated_ms) VALUES (?1, ?2)
+             ON CONFLICT (machine) DO UPDATE SET updated_ms = excluded.updated_ms
+             WHERE secrets_login_fetches.updated_ms != excluded.updated_ms",
+            params![machine, updated_ms as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The machines that fetched the current login, by name.
+    pub fn login_fetched_by(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT f.machine FROM secrets_login_fetches f JOIN secrets_login l
+             ON l.id = 1 AND f.updated_ms = l.updated_ms ORDER BY f.machine",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
     }
 }
 
@@ -1287,12 +1317,30 @@ mod tests {
             let e = s.set_secrets_login(&bad, "", 8).unwrap_err().to_string();
             assert!(!e.contains("FAKE") && e.contains("master password"), "{e}");
         }
+        // One line per machine and login: a machine's first fetch of this one is new.
+        assert!(s.note_login_fetch("mini-1", 7).unwrap());
+        assert!(!s.note_login_fetch("mini-1", 7).unwrap());
+        assert!(s.note_login_fetch("mini-2", 5).unwrap());
+        assert_eq!(s.login_fetched_by().unwrap(), ["mini-1"]);
+        assert!(s.note_login_fetch("mini-2", 7).unwrap());
+        assert_eq!(s.login_fetched_by().unwrap(), ["mini-1", "mini-2"]);
+        // Removed rows are overwritten, not left in free pages.
+        let on: i64 = s
+            .conn()
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1);
         // Reopened: still there; then removed.
         let s = SyncStore::open(dir.path()).unwrap();
         assert!(s.secrets_login().unwrap().is_some());
         assert!(s.remove_secrets_login().unwrap());
         assert!(!s.remove_secrets_login().unwrap());
         assert_eq!(s.secrets_login().unwrap(), None);
+        assert!(s.login_fetched_by().unwrap().is_empty());
+        assert!(
+            s.note_login_fetch("mini-1", 7).unwrap(),
+            "a new login again"
+        );
     }
 
     #[test]

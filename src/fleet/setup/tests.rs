@@ -1333,6 +1333,15 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(out.contains("config sync left off (as asked)"), "{out}");
+    // Nor the fleet's Bitwarden login: kept off in agent.toml, which still reads.
+    let agent_toml = sb.home.join(".pooltime/fleet/agent.toml");
+    let text = std::fs::read_to_string(&agent_toml).unwrap();
+    assert!(
+        text.contains("\n[secrets]\nfleet_login = false\n"),
+        "{text}"
+    );
+    let v: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(v["secrets"]["fleet_login"].as_bool(), Some(false));
 
     // Or on the machine, before `sh`.
     let sb = Sandbox::new("Darwin");
@@ -1347,6 +1356,9 @@ fn sync_and_secrets_can_be_left_off() {
     );
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(!sb.log().contains("bitwarden-cli"), "{}", sb.log());
+    let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
+    assert_eq!(text.matches("[secrets]").count(), 1, "{text}");
     let left = &out[out.find("Left for you").expect(&out)..];
     assert!(
         left.contains("config sync is off: ") && left.contains("agent share --server --join"),
@@ -1364,6 +1376,8 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(out.contains("config sync is off here"), "{out}");
     assert!(out.contains("secrets delivery is off here"), "{out}");
+    let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
+    assert_eq!(text.matches("[secrets]").count(), 1, "written once: {text}");
 }
 
 /// Sync turned off on the machine after setup turned it on stays off when setup runs again.

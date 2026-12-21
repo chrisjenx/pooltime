@@ -395,6 +395,8 @@ async fn the_bitwarden_login_goes_to_machines_only() {
     );
     assert!(a.updated_ms > 0);
     assert_eq!(store.secrets_login_info().unwrap().unwrap().1, "mini");
+    // The server remembers who fetched this login (and logs it once per machine).
+    assert_eq!(store.login_fetched_by().unwrap(), ["mini-2"]);
 
     // Removed on the server: an empty answer again; a revoked machine gets nothing.
     assert!(store.remove_secrets_login().unwrap());
