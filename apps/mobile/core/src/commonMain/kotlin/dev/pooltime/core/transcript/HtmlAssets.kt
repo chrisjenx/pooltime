@@ -81,9 +81,15 @@ object HtmlAssets {
         return p.takeUnless { sensitivePath(it) }
     }
 
-    /** The URLs of a `srcset` (`a.png 1x, b.png 2x`), each with what follows it. */
+    /** A URL scheme (`data:`, `https:`) anywhere in a value. */
+    private val SCHEME_RE = Regex("""(?:^|[\s,])[a-zA-Z][a-zA-Z0-9+.-]*:""")
+
+    /**
+     * The URLs of a `srcset` (`a.png 1x, b.png 2x`), each with what follows it; none for a value
+     * with a scheme in it (a `data:` URL holds commas of its own), which is left as it is.
+     */
     private fun srcsetParts(v: String): List<Pair<String, String>> =
-        v.split(',').mapNotNull { part ->
+        if (SCHEME_RE.containsMatchIn(v)) emptyList() else v.split(',').mapNotNull { part ->
             val t = part.trim()
             if (t.isEmpty()) null else t.substringBefore(' ') to t.substringAfter(' ', "")
         }
@@ -178,13 +184,16 @@ object HtmlAssets {
             else m.groupValues[1] + m.groupValues[2] + dataUri(p, b) + m.groupValues[2]
         }
         out = SRCSET_RE.replace(out) { m ->
+            var inlined = false
             val parts = srcsetParts(m.groupValues[3]).map { (ref, rest) ->
                 val p = if (local(ref)) target(path, path, ref) else null
                 val b = p?.let { all[it] }
-                val url = if (p != null && b != null) dataUri(p, b) else ref
+                val url = if (p != null && b != null) dataUri(p, b).also { inlined = true } else ref
                 if (rest.isEmpty()) url else "$url $rest"
             }
-            m.groupValues[1] + m.groupValues[2] + parts.joinToString(", ") + m.groupValues[2]
+            // Nothing to inline: as it was.
+            if (!inlined) m.value
+            else m.groupValues[1] + m.groupValues[2] + parts.joinToString(", ") + m.groupValues[2]
         }
         out = cssInlined(path, out)
         Result(out, all.size, refs.filter { it !in all })

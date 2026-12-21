@@ -178,15 +178,18 @@ pub fn serve_with(client: Client, opener: Option<Opener>) -> std::io::Result<Lin
 /// How a link to a picture, recording or video opened from the terminal is shown in an app of
 /// this machine instead of a browser tab: the file is downloaded into a folder of its own under
 /// [`Opener::dir`] (made private, `0700`; the file `0600`, never executable) and handed to
-/// [`Opener::open`], which on a Mac is `open FILE` (Preview, QuickTime Player or whatever app
-/// the user chose for that type). Only the types in [`OPEN_EXTS`] are opened so, by their
-/// extension, which the saved file keeps: never an app, script, installer or anything else that
-/// runs. Downloads older than [`OPEN_KEEP`] are removed when another is made.
+/// [`Opener::open`] with the app to open it in ([`OPEN_EXTS`]: Preview or QuickTime Player, by
+/// bundle id), which on a Mac is `open -b APP FILE`. The app is pinned: a plain `open` would
+/// hand a recording to Music (which imports it into the library) or a video to TV. Only the
+/// types in [`OPEN_EXTS`] are opened so, by their extension, which the saved file keeps: never
+/// an app, script, installer or anything else that runs. Downloads older than [`OPEN_KEEP`], and
+/// the oldest past [`OPEN_TOTAL`] in all, are removed when another is made.
 #[derive(Clone)]
 pub struct Opener {
     pub dir: std::path::PathBuf,
+    /// Open the file (first) in the app with this bundle id (second).
     #[allow(clippy::type_complexity)]
-    pub open: Arc<dyn Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync>,
+    pub open: Arc<dyn Fn(&std::path::Path, &str) -> std::io::Result<()> + Send + Sync>,
 }
 
 impl Opener {
@@ -197,9 +200,11 @@ impl Opener {
         }
         Some(Opener {
             dir: crate::config::Paths::resolve().home.join("opened"),
-            open: Arc::new(|file: &std::path::Path| {
+            open: Arc::new(|file: &std::path::Path, app: &str| {
                 // The path is absolute, so `open` never takes it for an option.
                 let status = std::process::Command::new("/usr/bin/open")
+                    .arg("-b")
+                    .arg(app)
                     .arg(file)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -215,19 +220,44 @@ impl Opener {
     }
 }
 
+/// Preview's bundle id.
+pub const PREVIEW: &str = "com.apple.Preview";
+/// QuickTime Player's bundle id.
+pub const QUICKTIME: &str = "com.apple.QuickTimePlayerX";
+
 /// What a link opened from the terminal opens in an app of this machine rather than the browser
-/// ([`Opener`]): pictures (Preview) and the recordings and videos QuickTime Player plays. Kinds
-/// the browser shows as well or better stay there: PDFs (the browser's own viewer, no download),
-/// SVG (often a web page's drawing; its default app may be a browser or an editor), WebM and Ogg
-/// (QuickTime can't play them), and HTML, text and code.
-pub const OPEN_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "heif", "tif", "tiff", "bmp", "mp3",
-    "m4a", "wav", "aif", "aiff", "aac", "flac", "mp4", "m4v", "mov",
+/// ([`Opener`]), and in which: pictures in Preview, and the recordings and videos QuickTime
+/// Player lists among its own types (MP3, MPEG-4 audio and video, AAC, WAV, AIFF, QuickTime
+/// movies). Kinds the browser shows as well or better stay there: PDFs (the browser's own viewer,
+/// no download), SVG (often a web page's drawing), WebM, Ogg and FLAC (not among QuickTime's
+/// types), and HTML, text and code.
+pub const OPEN_EXTS: &[(&str, &str)] = &[
+    ("png", PREVIEW),
+    ("jpg", PREVIEW),
+    ("jpeg", PREVIEW),
+    ("gif", PREVIEW),
+    ("webp", PREVIEW),
+    ("avif", PREVIEW),
+    ("heic", PREVIEW),
+    ("heif", PREVIEW),
+    ("tif", PREVIEW),
+    ("tiff", PREVIEW),
+    ("bmp", PREVIEW),
+    ("mp3", QUICKTIME),
+    ("m4a", QUICKTIME),
+    ("aac", QUICKTIME),
+    ("wav", QUICKTIME),
+    ("aif", QUICKTIME),
+    ("aiff", QUICKTIME),
+    ("mp4", QUICKTIME),
+    ("m4v", QUICKTIME),
+    ("mov", QUICKTIME),
 ];
 /// How long a download opened in an app is kept.
 pub const OPEN_KEEP: Duration = Duration::from_secs(24 * 3600);
-/// The largest file downloaded to open in an app.
-const OPEN_MAX: u64 = 8 << 30;
+/// The most the downloads opened in apps take in all; the oldest go first. A bigger file shows
+/// in the browser (in parts) instead.
+pub const OPEN_TOTAL: u64 = 2 << 30;
 /// Most bytes asked of a machine at once, for a part of a file a browser asked for or a
 /// download (under the agent's own cap per part).
 const PART: u64 = 4 << 20;
@@ -562,6 +592,16 @@ impl Origin {
         host == Some(&format!("127.0.0.1:{}", self.port))
     }
 
+    /// The path of the link to `path` on the machine (absolute, or `~/…`), under the token.
+    fn link_path(&self, path: &str) -> String {
+        let sep = if path.starts_with('/') { "" } else { "/" };
+        format!(
+            "{}{sep}{}",
+            self.base_path(),
+            String::from_utf8_lossy(&encode(path.as_bytes()))
+        )
+    }
+
     /// The links' base path: `/<token>/<machine>/<session>`.
     fn base_path(&self) -> String {
         format!(
@@ -646,6 +686,9 @@ async fn fetch(
         .is_some_and(|v| v == "document")
         && !origin.cleared.swap(true, Ordering::Relaxed);
     let mut res = match open_in_app(&origin, &headers, &path, &query) {
+        Some(_) if reload(&headers) => {
+            to_browser(&origin.link_path(&machine_path(path.clone())), &query)
+        }
         Some(opener) => opened(&origin, opener, &machine, &session, path).await,
         None => answer(&origin, &machine, &session, path, &query, &headers).await,
     };
@@ -941,7 +984,8 @@ fn part_stream(
 /// recording or video ([`OPEN_EXTS`]) opened from outside any page (the terminal, the address
 /// bar: `Sec-Fetch-Site: none` on a top-level navigation, which a web page can't send), not a
 /// prerender or prefetch (`Sec-Purpose`), with no `?browser` (the link back to the browser) or
-/// `?line`.
+/// `?line`. A reload of such a link (the tab saying the file was opened) is sent to the browser
+/// instead ([`reload`]), so it never downloads the file again.
 fn open_in_app<'a>(
     origin: &'a Origin,
     headers: &HeaderMap,
@@ -951,7 +995,9 @@ fn open_in_app<'a>(
     let opener = origin.opener.as_ref()?;
     let is = |name: &str, want: &str| headers.get(name).is_some_and(|v| v == want);
     // A prerender or prefetch (the address bar guessing what you'll open) is not a click.
-    let guessed = headers.contains_key("sec-purpose") || headers.contains_key("purpose");
+    let guessed = ["sec-purpose", "purpose", "x-purpose", "x-moz"]
+        .iter()
+        .any(|h| headers.contains_key(*h));
     let from_outside = is("sec-fetch-dest", "document")
         && is("sec-fetch-mode", "navigate")
         && is("sec-fetch-site", "none")
@@ -963,11 +1009,55 @@ fn open_in_app<'a>(
     .then_some(opener)
 }
 
-/// `path`'s extension, lowercase, when it is one opened in an app ([`OPEN_EXTS`]).
-fn open_ext(path: &str) -> Option<String> {
+/// `path`'s extension, lowercase, and the app it opens in, when it is one opened in an app
+/// ([`OPEN_EXTS`]).
+fn open_ext(path: &str) -> Option<(String, &'static str)> {
     let name = path.rsplit('/').next()?;
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    OPEN_EXTS.contains(&ext.as_str()).then_some(ext)
+    let app = OPEN_EXTS.iter().find(|(e, _)| *e == ext)?.1;
+    Some((ext, app))
+}
+
+/// Whether a navigation is a reload (the browser asks to revalidate: `Cache-Control: max-age=0`
+/// or `no-cache`, or `Pragma: no-cache`).
+fn reload(headers: &HeaderMap) -> bool {
+    let has = |name: &str, what: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.to_ascii_lowercase().contains(what))
+    };
+    has("cache-control", "max-age=0")
+        || has("cache-control", "no-cache")
+        || has("pragma", "no-cache")
+}
+
+/// Send the browser to the file itself (`?browser=1`), keeping the rest of the query.
+fn to_browser(uri_path: &str, query: &HashMap<String, String>) -> Response {
+    let mut q: Vec<String> = query
+        .iter()
+        .filter(|(k, _)| k.as_str() != "browser")
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                crate::cli::client::seg(k),
+                crate::cli::client::seg(v)
+            )
+        })
+        .collect();
+    q.sort();
+    q.push("browser=1".into());
+    let to = format!("{uri_path}?{}", q.join("&"));
+    match HeaderValue::from_str(&to) {
+        Ok(v) => (
+            StatusCode::TEMPORARY_REDIRECT,
+            file_headers("text/plain; charset=utf-8"),
+            [(header::LOCATION, v)],
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// A safe name for a download of `path` that keeps its (allowed) extension `ext`: letters,
@@ -1004,11 +1094,14 @@ async fn opened(
 ) -> Response {
     let path = machine_path(path);
     let sid = Some(session).filter(|s| *s != "-");
+    let here = origin.link_path(&path);
     match download(origin, opener, machine, sid, &path).await {
-        Ok((file, name)) => {
+        // Too big to keep: shown in the browser, in parts.
+        Ok(None) => to_browser(&here, &HashMap::new()),
+        Ok(Some((file, name, app))) => {
             let shown = name.clone();
             let open = opener.open.clone();
-            let done = tokio::task::spawn_blocking(move || open(&file))
+            let done = tokio::task::spawn_blocking(move || open(&file, app))
                 .await
                 .map_err(std::io::Error::other)
                 .and_then(|r| r);
@@ -1048,15 +1141,16 @@ fn opened_page(title: &str, said: &str) -> String {
     )
 }
 
-/// Download the file at `path` into a new private folder under [`Opener::dir`] (removing
-/// downloads older than [`OPEN_KEEP`] first), a part at a time; where it is and its name.
+/// Download the file at `path` into a new private folder under [`Opener::dir`] (making room
+/// first, [`prune_downloads`]), a part at a time; where it is, its name and its app. `None` when
+/// it is bigger than [`OPEN_TOTAL`].
 async fn download(
     origin: &Origin,
     opener: &Opener,
     machine: &str,
     sid: Option<&str>,
     path: &str,
-) -> anyhow::Result<(std::path::PathBuf, String)> {
+) -> anyhow::Result<Option<(std::path::PathBuf, String, &'static str)>> {
     let first = origin
         .client
         .file_part(machine, path, sid, Some((0, PART)))
@@ -1067,17 +1161,18 @@ async fn download(
         .clone()
         .filter(|at| at.starts_with('/'))
         .unwrap_or_else(|| path.to_owned());
-    let ext = open_ext(&read)
+    let (ext, app) = open_ext(&read)
         .ok_or_else(|| anyhow::anyhow!("{read} is not a picture, recording or video"))?;
     let name = download_name(&read, &ext);
     let size = first.size.unwrap_or(first.bytes.len() as u64);
-    if size > OPEN_MAX {
-        anyhow::bail!("{read} is {} MiB, too big to download", size >> 20);
+    if size > OPEN_TOTAL {
+        return Ok(None);
     }
     let dir = opener.dir.clone();
     let file = {
         let name = name.clone();
-        tokio::task::spawn_blocking(move || new_download(&dir, &name, OPEN_KEEP)).await??
+        tokio::task::spawn_blocking(move || new_download(&dir, &name, OPEN_KEEP, OPEN_TOTAL - size))
+            .await??
     };
     let write = |file: std::path::PathBuf, bytes: bytes::Bytes| async move {
         tokio::task::spawn_blocking(move || {
@@ -1105,19 +1200,21 @@ async fn download(
             offset += len;
         }
     }
-    Ok((file, name))
+    Ok(Some((file, name, app)))
 }
 
 /// A new empty file `name` (`0600`) in a new folder of its own in `dir` (both private, `0700`),
-/// after removing the folders in `dir` older than `keep`.
+/// after removing the folders in `dir` older than `keep` and the oldest others until they take
+/// at most `room` bytes.
 fn new_download(
     dir: &std::path::Path,
     name: &str,
     keep: Duration,
+    room: u64,
 ) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
     crate::fsutil::create_private_dir(dir)?;
-    prune_downloads(dir, keep);
+    prune_downloads(dir, keep, room);
     let folder = dir.join(crate::util::random_hex(8));
     crate::fsutil::create_private_dir(&folder)?;
     let file = folder.join(name);
@@ -1129,22 +1226,48 @@ fn new_download(
     Ok(file)
 }
 
-/// Remove the folders in `dir` last changed more than `keep` ago (with what is in them).
-fn prune_downloads(dir: &std::path::Path, keep: Duration) {
+/// Remove the folders in `dir` last changed more than `keep` ago (with what is in them), then
+/// the oldest of the others until what is left takes at most `room` bytes.
+fn prune_downloads(dir: &std::path::Path, keep: Duration, room: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut kept: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
     for e in entries.flatten() {
-        let Ok(meta) = e.path().symlink_metadata() else {
+        let path = e.path();
+        let Ok(meta) = path.symlink_metadata() else {
             continue;
         };
-        let old = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age > keep);
-        if old && meta.is_dir() {
-            let _ = std::fs::remove_dir_all(e.path());
+        if !meta.is_dir() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let old = modified.elapsed().is_ok_and(|age| age > keep);
+        if old {
+            let _ = std::fs::remove_dir_all(&path);
+            continue;
+        }
+        // Each folder holds one download; links are not followed.
+        let size = std::fs::read_dir(&path)
+            .map(|files| {
+                files
+                    .flatten()
+                    .filter_map(|f| f.path().symlink_metadata().ok())
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+                    .sum()
+            })
+            .unwrap_or(0);
+        kept.push((modified, size, path));
+    }
+    kept.sort();
+    let mut total: u64 = kept.iter().map(|k| k.1).sum();
+    for (_, size, path) in kept {
+        if total <= room {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total -= size;
         }
     }
 }
@@ -2352,6 +2475,8 @@ mod tests {
             "/a/x.svg",
             "/a/x.pdf",
             "/a/x.webm",
+            "/a/x.ogg",
+            "/a/x.flac",
             "/a/x.png.command",
             "/a/x.terminal",
             "/a/x.workflow",
@@ -2360,7 +2485,41 @@ mod tests {
         ] {
             assert_eq!(open_ext(f), None, "{f}");
         }
-        assert_eq!(open_ext("/a/Shot.PNG").as_deref(), Some("png"));
+        assert_eq!(open_ext("/a/Shot.PNG"), Some(("png".into(), PREVIEW)));
+        // Pinned apps: never Music (which imports a recording), Books or TV.
+        for (f, app) in [
+            ("/a/x.jpg", PREVIEW),
+            ("/a/x.heic", PREVIEW),
+            ("/a/x.mp3", QUICKTIME),
+            ("/a/x.m4a", QUICKTIME),
+            ("/a/x.wav", QUICKTIME),
+            ("/a/x.aif", QUICKTIME),
+            ("/a/x.aiff", QUICKTIME),
+            ("/a/x.aac", QUICKTIME),
+            ("/a/x.m4v", QUICKTIME),
+            ("/a/x.mp4", QUICKTIME),
+            ("/a/x.MOV", QUICKTIME),
+        ] {
+            assert_eq!(open_ext(f).map(|(_, a)| a), Some(app), "{f}");
+        }
+        // Not among QuickTime's types: the browser plays it.
+        assert_eq!(open_ext("/a/x.flac"), None);
+    }
+
+    #[test]
+    fn a_reload_is_told_from_a_click() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(*k, HeaderValue::from_static(v));
+            }
+            m
+        };
+        assert!(reload(&h(&[("cache-control", "max-age=0")])));
+        assert!(reload(&h(&[("cache-control", "no-cache")])));
+        assert!(reload(&h(&[("pragma", "no-cache")])));
+        assert!(!reload(&h(&[])));
+        assert!(!reload(&h(&[("cache-control", "max-age=60")])));
     }
 
     #[test]
@@ -2391,8 +2550,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("opened");
-        let a = new_download(&dir, "a.png", OPEN_KEEP).unwrap();
-        let b = new_download(&dir, "a.png", OPEN_KEEP).unwrap();
+        let a = new_download(&dir, "a.png", OPEN_KEEP, OPEN_TOTAL).unwrap();
+        let b = new_download(&dir, "a.png", OPEN_KEEP, OPEN_TOTAL).unwrap();
         assert_ne!(a, b, "each in a folder of its own");
         let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
@@ -2401,9 +2560,18 @@ mod tests {
         assert_eq!(a.file_name().unwrap(), "a.png");
         // Nothing is kept for a zero time: the next download removes both earlier ones.
         std::thread::sleep(Duration::from_millis(20));
-        let c = new_download(&dir, "c.mp4", Duration::ZERO).unwrap();
+        let c = new_download(&dir, "c.mp4", Duration::ZERO, OPEN_TOTAL).unwrap();
         assert!(!a.exists() && !b.exists());
         assert!(c.exists());
+        // Past the room left, the oldest go first.
+        std::fs::write(&c, vec![0u8; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let d2 = new_download(&dir, "d.mp4", OPEN_KEEP, OPEN_TOTAL).unwrap();
+        std::fs::write(&d2, vec![0u8; 100]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let e = new_download(&dir, "e.mp4", OPEN_KEEP, 150).unwrap();
+        assert!(!c.exists(), "the oldest went");
+        assert!(d2.exists() && e.exists(), "the rest fit");
     }
 
     #[test]

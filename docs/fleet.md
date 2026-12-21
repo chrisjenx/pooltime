@@ -948,20 +948,25 @@ images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto t
 pane) is not linked.
 
 **Pictures, recordings and videos open in their app** when the view runs on a Mac: a link to a
-`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`, `mp3`, `m4a`,
-`wav`, `aif`/`aiff`, `aac`, `flac`, `mp4`, `m4v` or `mov` file clicked in the terminal is
-downloaded into a folder of its own under `~/.pooltime/opened/` (or `$POOLTIME_HOME/opened/`; folders `0700`, the file `0600`,
-its name cleaned to letters, digits, spaces and `.-_+,()` with its extension kept) and opened with
-`open FILE`, so it shows in the app you chose for its type (Preview, QuickTime Player). The
-browser tab that the click opened says so, with a link to show the file in the browser instead.
-Downloads are removed a day later, when another is made. Only those types open so: never an app,
-script, installer or anything else that runs, and not PDFs (the browser's viewer shows them
-without a download), SVG (often a page's drawing, and its default app may be a browser or an
-editor), WebM or Ogg (QuickTime doesn't play them), HTML or text. A file opens in its app only
-when the browser says the link came from outside any page (`Sec-Fetch-Site: none` on a top-level
-load, which a web page can't send) and isn't loading it ahead of a click (a prerender's
-`Sec-Purpose`), so a page can't make the view open anything, and the same
-file linked or embedded in a page shows there. On other systems every file shows in the browser.
+picture (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`) clicked
+in the terminal opens in Preview, and a recording or video (`mp3`, `m4a`, `aac`, `wav`,
+`aif`/`aiff`, `mp4`, `m4v`, `mov`) in QuickTime Player. The file is downloaded into a folder of
+its own under `~/.pooltime/opened/` (or `$POOLTIME_HOME/opened/`; folders `0700`, the file
+`0600`, its name cleaned to letters, digits, spaces and `.-_+,()` with its extension kept) and
+opened with `open -b com.apple.Preview FILE` or `open -b com.apple.QuickTimePlayerX FILE`. The
+app is pinned on purpose: a plain `open` would hand a recording to Music, which imports it into
+your library, an `aac` to Books and an `m4v` to TV. The browser tab that the click opened says so,
+with a link to show the file in the browser instead; reloading that tab shows the file in the
+browser rather than downloading it again. Downloads are removed a day later, and the oldest go
+first once they take more than 2 GiB in all, when another is made; a file bigger than 2 GiB plays
+in the browser (in parts) instead. Only those types open so: never an app, script, installer or
+anything else that runs, and not PDFs (the browser's viewer shows them without a download), SVG
+(often a page's drawing), WebM, Ogg or FLAC (not among QuickTime Player's types; the browser
+plays them), HTML or text. A file opens in its app only when the browser says the link came from
+outside any page (`Sec-Fetch-Site: none` on a top-level load, which a web page can't send) and
+isn't loading it ahead of a click (a prerender or preview: `Sec-Purpose`, `Purpose`, `X-Purpose`
+or `X-Moz`), so a page can't make the view open anything, and the same file linked or embedded
+in a page shows there. On other systems every file shows in the browser.
 
 An HTML page works as it would opened from disk: its scripts run, and it loads its scripts,
 styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.json')`), which
@@ -976,7 +981,8 @@ Audio and video play, and seek, as they would from disk: the browser asks for th
 (`Range`), and the view asks the machine for that part only (206 with `Content-Range`); a file
 played from the start comes a part at a time (4 MiB each, the next asked for while one is read)
 as the player reads it, never held whole. Every file answers `Accept-Ranges: bytes`, and a range
-past the end is a 416. A file sent whole is at most 25 MiB; in parts it may be up to 8 GiB. A
+past the end is a 416. A file sent whole is at most 25 MiB; audio, video and pictures may be up to 8 GiB in
+parts (any other file stays at 25 MiB, in parts too). A
 machine on a pooltime older than this sends the whole file (up to 25 MiB) and the view cuts the
 part from it. Each remote
 session (each machine and session pair, and each machine's links outside a session) gets its own
@@ -1091,8 +1097,8 @@ opens nothing this way. A request path with `..` counts as named only when it la
 it names after links are followed. Files outside your home open only through the folders above. Every other check still holds, and
 wins: credentials are refused wherever they are, links are resolved first (a named link into
 `~/.ssh` or `~/.config` is refused), the file is opened once without following a last link, the
-open file is checked again where it really is, only regular files up to 25 MiB are sent (8 GiB
-in parts), and nothing is ever written. The agent reads a transcript once and then only what is appended, so a
+open file is checked again where it really is, only regular files up to 25 MiB are sent (audio,
+video and pictures up to 8 GiB in parts), and nothing is ever written. The agent reads a transcript once and then only what is appended, so a
 request doesn't rescan a large transcript; it keeps at most 4 MiB of paths per transcript (2 MiB
 from free text), looks at a session's 32 newest subagent transcripts, and reads files for a
 session a few at a time with transcript pages. Claude Code only appends to a transcript, so a file

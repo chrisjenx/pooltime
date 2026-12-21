@@ -54,6 +54,19 @@ class HtmlAssetsTest {
     }
 
     @Test
+    fun aSrcsetWithAUrlOrNothingToInlineIsLeftAsItIs() = runTest {
+        val dataSet = "<img srcset=\"data:image/png;base64,AAA, data:image/png;base64,BBB 2x\">"
+        val remote = "<img srcset=\"https://cdn.example.com/a.png 1x, img/small.webp 2x\">"
+        val missing = "<img srcset=\"img/none.png  1x,img/gone.png 2x\">"
+        for (html in listOf(dataSet, remote, missing)) {
+            val asked = ArrayList<String>()
+            val r = HtmlAssets.inline(html, page, scripts = false) { p -> asked += p; files[p] }
+            assertEquals(html, r.html)
+            if (html != missing) assertTrue(asked.isEmpty(), "$html: $asked")
+        }
+    }
+
+    @Test
     fun scriptsAreInlinedOnlyWhenAllowed() = runTest {
         val r = HtmlAssets.inline(html, page, scripts = true) { files[it] }
         assertTrue("<script>console.log('<\\/script>')</script>" in r.html, r.html)

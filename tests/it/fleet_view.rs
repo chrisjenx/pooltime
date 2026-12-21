@@ -697,12 +697,12 @@ async fn the_link_server_plays_media_in_parts_and_opens_it_in_an_app() {
     let cfg = pooltime::fleet::view::join(home.path(), &code)
         .await
         .unwrap();
-    let opened: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::default();
+    let opened: Arc<Mutex<Vec<(std::path::PathBuf, String)>>> = Arc::default();
     let seen = opened.clone();
     let opener = links::Opener {
         dir: home.path().join("opened"),
-        open: Arc::new(move |p: &std::path::Path| {
-            seen.lock().unwrap().push(p.to_path_buf());
+        open: Arc::new(move |p: &std::path::Path, app: &str| {
+            seen.lock().unwrap().push((p.to_path_buf(), app.to_owned()));
             Ok(())
         }),
     };
@@ -910,7 +910,8 @@ async fn the_link_server_plays_media_in_parts_and_opens_it_in_an_app() {
         "{body}"
     );
     assert!(body.contains("href=\"?browser=1\""), "{body}");
-    let file = opened.lock().unwrap().pop().unwrap();
+    let (file, app) = opened.lock().unwrap().pop().unwrap();
+    assert_eq!(app, "com.apple.QuickTimePlayerX");
     assert_eq!(file.file_name().unwrap(), "Demo (1).mov");
     assert!(file.starts_with(home.path().join("opened")));
     let got = std::fs::read(&file).unwrap();
@@ -919,6 +920,51 @@ async fn the_link_server_plays_media_in_parts_and_opens_it_in_an_app() {
     let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&file), 0o600);
     assert_eq!(mode(file.parent().unwrap()), 0o700);
+
+    // Each type in its pinned app: a picture in Preview, a recording in QuickTime (never Music).
+    for (name, app) in [
+        ("shot.png", "com.apple.Preview"),
+        ("take.mp3", "com.apple.QuickTimePlayerX"),
+        ("take.aiff", "com.apple.QuickTimePlayerX"),
+        ("clip.m4v", "com.apple.QuickTimePlayerX"),
+    ] {
+        let req = get(format!("{base}/Users/me/app/{name}"), from_terminal());
+        answer_next(&f, &m, part(b"data", Some(4))).await;
+        let (status, _, _) = req.await.unwrap();
+        assert_eq!(status, 200, "{name}");
+        let (file, got) = opened.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            (file.file_name().unwrap().to_str().unwrap(), got.as_str()),
+            (name, app)
+        );
+    }
+
+    // A reload of the tab goes to the browser, never downloading again.
+    let (status, h, _) = get(
+        format!("{base}/Users/me/app/Demo%20(1).MOV"),
+        [
+            from_terminal(),
+            vec![("cache-control", "max-age=0".to_owned())],
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 307);
+    assert_eq!(
+        h["location"],
+        format!("/{token}/mini/s-1/Users/me/app/Demo%20%281%29.MOV?browser=1").as_str()
+    );
+
+    // Too big to keep: the browser plays it, in parts.
+    let req = get(format!("{base}/Users/me/app/long.mov"), from_terminal());
+    answer_next(&f, &m, part(&first, Some(links::OPEN_TOTAL + 1))).await;
+    let (status, h, _) = req.await.unwrap();
+    assert_eq!(status, 307);
+    assert_eq!(
+        h["location"],
+        format!("/{token}/mini/s-1/Users/me/app/long.mov?browser=1").as_str()
+    );
 
     // In the browser: asked from a page, with `?browser`, or a type the browser shows better.
     for (url, headers) in [
@@ -944,6 +990,14 @@ async fn the_link_server_plays_media_in_parts_and_opens_it_in_an_app() {
             ]
             .concat(),
         ),
+        (
+            format!("{base}/Users/me/app/shot.png"),
+            [from_terminal(), vec![("x-purpose", "preview".to_owned())]].concat(),
+        ),
+        (
+            format!("{base}/Users/me/app/shot.png"),
+            [from_terminal(), vec![("x-moz", "prefetch".to_owned())]].concat(),
+        ),
         (format!("{base}/Users/me/app/run.command"), from_terminal()),
     ] {
         let req = get(url.clone(), headers);
@@ -956,6 +1010,14 @@ async fn the_link_server_plays_media_in_parts_and_opens_it_in_an_app() {
         assert_eq!(status, 200, "{url}");
         assert_ne!(h["content-type"], "text/html; charset=utf-8", "{url}");
     }
+    // FLAC isn't among QuickTime's types: the browser plays it (in parts, as audio).
+    let req = get(format!("{base}/Users/me/app/song.flac"), from_terminal());
+    answer_next(&f, &m, part(b"fLaC", Some(4))).await;
+    let (status, h, _) = req.await.unwrap();
+    assert_eq!(
+        (status, h["content-type"].to_str().unwrap()),
+        (200, "audio/flac")
+    );
     assert!(opened.lock().unwrap().is_empty(), "nothing else opened");
     let queued: Vec<QueuedCommand> = f
         .req("GET", "/fleet/v1/commands?wait=1", Some(&m), None)

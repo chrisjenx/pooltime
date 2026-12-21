@@ -14,8 +14,15 @@ use crate::fleet::claude::jobfiles::job_path;
 /// The largest file sent back whole.
 pub const MAX_FILE: u64 = 25 << 20;
 /// The largest file sent back in parts ([`Span`]): a video or recording a page plays, or one
-/// the view downloads to open in an app of its machine.
+/// the view downloads to open in an app of its machine. Only for those types ([`SPAN_EXT`]);
+/// any other file read in parts is held to [`MAX_FILE`].
 pub const MAX_SPANNED_FILE: u64 = 8 << 30;
+/// The types a file may be up to [`MAX_SPANNED_FILE`] for, in parts: audio, video and pictures.
+const SPAN_EXT: &[&str] = &[
+    "mp4", "m4v", "mov", "webm", "ogv", "mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "ogg",
+    "oga", "opus", "weba", "png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "heif", "tif",
+    "tiff", "bmp",
+];
 /// The most bytes one part of a file holds.
 pub const MAX_SPAN: u64 = 8 << 20;
 
@@ -1339,19 +1346,20 @@ fn read_span_with(
     use std::os::unix::fs::OpenOptionsExt;
 
     const ROOTS: &str = "this machine's repos, temp folders or session job folders";
-    let limit = if span.is_some() {
+    let given = expand_tilde(path, home);
+    let media = |p: &Path| SPAN_EXT.contains(&ext_of(p).as_str());
+    let limit = if span.is_some() && media(&given) {
         MAX_SPANNED_FILE
     } else {
         MAX_FILE
     };
-    let too_big = |len: u64| {
+    let too_big = |len: u64, limit: u64| {
         format!(
             "{path} is {} MiB; the limit is {} MiB",
             len >> 20,
             limit >> 20
         )
     };
-    let given = expand_tilde(path, home);
     guard(&given, path)?;
     let real = given
         .canonicalize()
@@ -1402,8 +1410,10 @@ fn read_span_with(
     if !meta.is_file() {
         return Err(format!("{path} is not a file"));
     }
+    // What the file really is decides too (a `clip.mp4` that links to a large `dump.sql`).
+    let limit = if media(&real) { limit } else { MAX_FILE };
     if meta.len() > limit {
-        return Err(too_big(meta.len()));
+        return Err(too_big(meta.len(), limit));
     }
     let opened = fd_path(&file).ok_or_else(|| format!("can't tell where {path} is"))?;
     check(&opened)?;
@@ -1421,7 +1431,7 @@ fn read_span_with(
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if span.is_none() && bytes.len() as u64 > MAX_FILE {
-        return Err(too_big(bytes.len() as u64));
+        return Err(too_big(bytes.len() as u64, MAX_FILE));
     }
     Ok((bytes, meta.len()))
 }
@@ -2734,6 +2744,25 @@ mod tests {
         // Too big to send whole, and parts of it still go through every check.
         let err = read(&roots, &s(&big)).unwrap_err();
         assert!(err.contains("the limit is 25 MiB"), "{err}");
+        // Only audio, video and pictures may be bigger in parts.
+        let dump = root.join("dump.sql");
+        std::fs::File::create(&dump)
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+        let err = part(&dump, 0, 4).unwrap_err();
+        assert!(err.contains("the limit is 25 MiB"), "{err}");
+        std::os::unix::fs::symlink(&dump, root.join("dump.mp4")).unwrap();
+        let err = part(&root.join("dump.mp4"), 0, 4).unwrap_err();
+        assert!(
+            err.contains("the limit is 25 MiB"),
+            "a link named as a video: {err}"
+        );
+        assert_eq!(
+            part(&small, 0, 2).unwrap().1,
+            10,
+            "a small file of any type in parts"
+        );
         std::fs::write(root.join(".env"), b"SECRET=1").unwrap();
         assert!(part(&root.join(".env"), 0, 4).is_err());
         assert!(part(&d.path().join("elsewhere.mp3"), 0, 4).is_err());
