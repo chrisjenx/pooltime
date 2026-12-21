@@ -805,17 +805,20 @@ styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.jso
 resolve beside it in its session's folder, and it can keep things in `localStorage`. Each remote
 session (each machine and session pair, and each machine's links outside a session) gets its own
 port and its own token (`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`), so its
-pages are an origin of their own. A port is picked at random between 20000 and 60000 (another if
-it is taken, never one another program listens on), the first time the view links that
-session's files. It closes 10 minutes after its session left the fleet's list (its links then
-stop working), when 128 others were used since (the least recently used closes first), and when
+pages are an origin of their own. A port is picked at random between 20000 and 60000, the first
+time the view links that session's files; another is picked if a program listens on it on
+`127.0.0.1` or on every IPv4 address (a program listening only on `::1`, or on an IPv6-only
+`[::]`, can share the port number with it). It closes 10 minutes after its session left the
+fleet's list and its pages stopped asking it for anything (its links then stop working), when 128 others were used since (the least recently used, by clicks and page requests, closes
+first), and when
 the view exits; a port that could not start is tried again after a wait that doubles up to a
 minute. A port answers only under its token, only for its own machine and session (anything else
 is a 404 that never reaches the machine), and only requests naming `127.0.0.1:<its port>` as
 their host (a web page under another name rebound to the loopback address, `localhost` included,
 gets 403). It refuses to install a service worker (403), which would outlive it. The first page
-it serves clears what an earlier listener on the same port left in the browser's storage
-(`Clear-Site-Data: "storage"`). Files are served with `X-Content-Type-Options: nosniff`,
+it serves clears the browser's storage for `127.0.0.1:<that port>` (`Clear-Site-Data:
+"storage"`): what an earlier listener on the same port left, and also what any other local
+program served on that port left there. Files are served with `X-Content-Type-Options: nosniff`,
 `Cross-Origin-Resource-Policy: same-origin` (another origin can't load them as a script, image or
 style), `Referrer-Policy: no-referrer` (the link's token stays out of any page a mock links to)
 and `Cache-Control: no-store`. A `:LINE` link to source (text, Markdown, JS, CSS, JSON, XML)
@@ -837,7 +840,9 @@ What a page can and can't do:
   assets in its markup, not in its scripts.
 
 A possible follow-up is strict per-session file rules on the agent (a session's pages read only
-the files that session wrote or named). The view fetches each file through the fleet server from that machine's
+the files that session wrote or named).
+
+The view fetches each file through the fleet server from that machine's
 agent, which only sends files under its repos, repo roots and temp folders, under the job folder
 (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of each
 session it reports right now, and under the git work tree (its top level, per `git rev-parse

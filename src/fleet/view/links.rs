@@ -129,6 +129,8 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// Where listeners' ports are picked, at random so a port rarely comes back for another session.
 const PORTS: std::ops::RangeInclusive<u16> = 20000..=60000;
+/// The soft open-files limit the view raises itself to ([`raise_open_files`]).
+const OPEN_FILES: u64 = 8192;
 /// Ports tried before giving up when they are all taken.
 const PORT_TRIES: usize = 64;
 
@@ -278,7 +280,8 @@ impl Links {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match &self.inner.how {
             How::Serve { client, rt } => {
-                let (base, stop) = listen(client.clone(), rt, machine, session)?;
+                let links = Arc::downgrade(&self.inner);
+                let (base, stop) = listen(client.clone(), rt, links, machine, session)?;
                 Ok((base, Some(stop)))
             }
             #[cfg(test)]
@@ -302,6 +305,21 @@ impl Links {
             .collect();
         bases.sort();
         bases
+    }
+}
+
+impl LinksInner {
+    /// `session`'s listener on `machine` was just used: it is the most recently used, and seen.
+    fn touch(&self, machine: &str, session: &str, now: Instant) {
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        slots.tick += 1;
+        let tick = slots.tick;
+        let key = (machine.to_owned(), session_seg(session).to_owned());
+        if let Some(Slot::Live { used, seen, .. }) = slots.map.get_mut(&key) {
+            (*used, *seen) = (tick, now);
+        }
     }
 }
 
@@ -349,9 +367,9 @@ fn path_base(machine: &str, session: &str) -> String {
     )
 }
 
-/// Raise this process's soft limit on open files to the hard one (or as far as the system
-/// allows, at least 4096 when the hard limit is that high): each session's listener holds a
-/// socket, and the browser opens several connections to each.
+/// Raise this process's soft limit on open files to [`OPEN_FILES`] (never past the hard limit,
+/// never lowered; 4096 where the system takes no more): each session's listener holds a socket,
+/// and the browser opens several connections to each.
 pub fn raise_open_files() {
     // SAFETY: getrlimit/setrlimit only read and write the `rlimit` passed by reference.
     unsafe {
@@ -362,27 +380,28 @@ pub fn raise_open_files() {
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
             return;
         }
-        let want = |cur| libc::rlimit {
-            rlim_cur: cur,
-            rlim_max: lim.rlim_max,
-        };
-        if lim.rlim_max != libc::RLIM_INFINITY
-            && lim.rlim_cur < lim.rlim_max
-            && libc::setrlimit(libc::RLIMIT_NOFILE, &want(lim.rlim_max)) == 0
-        {
-            return;
-        }
-        // An unlimited hard limit (macOS) is more than the kernel takes: 4096 is plenty.
-        let floor = (4096 as libc::rlim_t).min(lim.rlim_max);
-        if lim.rlim_cur < floor {
-            libc::setrlimit(libc::RLIMIT_NOFILE, &want(floor));
+        // Never past the hard limit; past what the kernel takes (macOS's unlimited hard limit),
+        // the smaller value.
+        for want in [OPEN_FILES, 4096] {
+            let want = (want as libc::rlim_t).min(lim.rlim_max);
+            if lim.rlim_cur >= want {
+                return;
+            }
+            let raised = libc::rlimit {
+                rlim_cur: want,
+                rlim_max: lim.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                return;
+            }
         }
     }
 }
 
 /// A loopback listener on a port `pick` chooses, trying another while ports are taken (up to
-/// `tries`). The socket doesn't reuse addresses, so a port another program listens on (on any
-/// address) is never taken over.
+/// `tries`). The socket doesn't reuse addresses, so a port another program listens on at
+/// `127.0.0.1` or every IPv4 address is never taken over (one listening only on IPv6 can share
+/// the number).
 fn bind_loopback(
     rt: &tokio::runtime::Handle,
     mut pick: impl FnMut() -> u16,
@@ -409,6 +428,7 @@ fn bind_loopback(
 fn listen(
     client: Client,
     rt: &tokio::runtime::Handle,
+    links: std::sync::Weak<LinksInner>,
     machine: &str,
     session: &str,
 ) -> std::io::Result<(String, oneshot::Sender<()>)> {
@@ -427,6 +447,7 @@ fn listen(
             machine: machine.to_owned(),
             session: session.to_owned(),
             cleared: Arc::new(AtomicBool::new(false)),
+            links,
         });
     let (stop, stopped) = oneshot::channel::<()>();
     rt.spawn(async move {
@@ -456,6 +477,8 @@ struct Origin {
     session: String,
     /// Whether the origin's storage was cleared yet ([`fetch`]).
     cleared: Arc<AtomicBool>,
+    /// The link server it belongs to, told of each request it serves ([`LinksInner::touch`]).
+    links: std::sync::Weak<LinksInner>,
 }
 
 async fn fetch(
@@ -476,6 +499,10 @@ async fn fetch(
     // This port serves its own session's files only.
     if machine != origin.machine || session != origin.session {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    // A page in use keeps its listener open.
+    if let Some(links) = origin.links.upgrade() {
+        links.touch(&machine, &session, Instant::now());
     }
     // The first page opened here clears what an earlier listener on this port (an earlier view
     // run, or a closed session's) left in the browser's storage for it. Cookies are per host,
@@ -1586,16 +1613,20 @@ mod tests {
     async fn a_listener_takes_a_free_port_and_never_a_taken_one() {
         let rt = tokio::runtime::Handle::current();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let wild = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let free_port = free.local_addr().unwrap().port();
         drop(free);
-        let mut picks = vec![
-            free_port,
-            wild.local_addr().unwrap().port(),
-            taken.local_addr().unwrap().port(),
-        ];
-        let l = bind_loopback(&rt, || picks.pop().unwrap(), 3).unwrap();
+        let mut picks = vec![free_port, taken.local_addr().unwrap().port()];
+        // A port held on every address. Only on Linux: on macOS a listener on a non-loopback
+        // address can raise the firewall's "accept incoming connections?" dialog.
+        #[cfg(target_os = "linux")]
+        let _wild = {
+            let wild = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            picks.insert(1, wild.local_addr().unwrap().port());
+            wild
+        };
+        let tries = picks.len();
+        let l = bind_loopback(&rt, || picks.pop().unwrap(), tries).unwrap();
         assert_eq!(l.local_addr().unwrap().port(), free_port);
         let busy = taken.local_addr().unwrap().port();
         let e = bind_loopback(&rt, || busy, 2).unwrap_err();
@@ -1608,14 +1639,53 @@ mod tests {
 
     #[test]
     fn the_open_files_limit_is_raised() {
-        raise_open_files();
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
+        let get = || {
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: reads into the rlimit passed.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+            lim
         };
-        // SAFETY: reads into the rlimit passed.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+        let before = get();
+        raise_open_files();
+        let lim = get();
         assert!(lim.rlim_cur >= (4096 as libc::rlim_t).min(lim.rlim_max));
+        assert!(lim.rlim_cur <= before.rlim_cur.max(OPEN_FILES as libc::rlim_t));
+        assert!(lim.rlim_cur <= lim.rlim_max);
+        assert_eq!(
+            lim.rlim_max, before.rlim_max,
+            "the hard limit is left alone"
+        );
+    }
+
+    /// A request a listener serves keeps it open: it counts as used and seen.
+    #[test]
+    fn a_served_request_keeps_its_listener() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let t0 = Instant::now();
+        for i in 0..MAX_ORIGINS {
+            l.base_at("mini", &format!("s-{i}"), t0).unwrap();
+        }
+        l.inner.touch("mini", "s-0", t0 + GRACE);
+        l.keep([], [], t0 + GRACE);
+        assert_eq!(
+            l.open_bases(),
+            ["http://127.0.0.1:9/t/mini/s-0"],
+            "the rest were unseen for the grace period"
+        );
+        for i in 1..MAX_ORIGINS {
+            l.base_at("mini", &format!("s-{i}"), t0 + GRACE).unwrap();
+        }
+        l.inner.touch("mini", "s-0", t0 + GRACE);
+        l.base_at("mini", "new", t0 + GRACE).unwrap();
+        let open = l.open_bases();
+        assert!(
+            open.contains(&"http://127.0.0.1:9/t/mini/s-0".to_owned()),
+            "used last"
+        );
+        assert!(!open.contains(&"http://127.0.0.1:9/t/mini/s-1".to_owned()));
     }
 
     #[test]
