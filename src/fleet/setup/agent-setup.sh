@@ -273,6 +273,9 @@ main() {
     step "[2/6] pooltime and Claude Code"
     if has pooltime; then
         ok "pooltime present"
+    elif [ "$os" = Darwin ] && [ "$arch" = x86_64 ] &&
+        [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" != 1 ]; then
+        blocker "this is an Intel Mac: pooltime releases are built for Apple silicon only. Build it from source (cargo install --locked --git https://github.com/chrisjenx/pooltime pooltime), then run this again"
     elif brew_ok; then
         doing "brew install $P_FORMULA"
         brew install "$P_FORMULA" </dev/null

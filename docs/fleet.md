@@ -634,7 +634,10 @@ For a machine whose agent reports the `attach` capability, the view needs only i
 keys, `authorized_keys` or `~/.ssh/config`. The agent runs `claude attach <job>` in a PTY and the
 server relays the terminal between the two (one small frame per keystroke, no batching). The view
 names only the session; the agent picks the command, profile and folder from its own state, and
-nothing the view sends reaches a shell. `[attach] enabled = false` in the machine's `agent.toml`
+nothing the view sends reaches a shell. Of the view's environment only its terminal goes along:
+`TERM`, `COLORTERM=truecolor` when it says so, and `TERM_PROGRAM` with its version (Claude Code
+turns on the keys that tell Shift+Enter from Enter only in a terminal it knows by that name, such
+as iTerm2). `[attach] enabled = false` in the machine's `agent.toml`
 turns it off there (the machine stops reporting `attach` and the view then uses ssh if it has a
 target, else cannot open sessions on it). A machine on an older pooltime, or any machine behind a
 fleet server older than the relay (it doesn't list `attach` in its capabilities), is opened over
@@ -801,7 +804,8 @@ That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
 ## Files from remote sessions
 
 A session on another machine shows paths on that machine, which don't exist where you sit. While
-you have it open in the view, the view points them at a small server it runs on `127.0.0.1`:
+you have it open in the view, the view points them at a small server it runs on `127.0.0.1`,
+on a port of that session's own:
 
 - `file://` links, and links to a path (Claude Code links a markdown link `[x](docs/x.md)` to
   `docs/x.md` when it thinks your terminal shows links);
@@ -815,15 +819,52 @@ you have it open in the view, the view points them at a small server it runs on 
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
 the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
-images, HTML mocks (with their relative assets), PDFs and text show in place. A path Claude Code
-wraps onto two lines (a narrow pane) is not linked. Every machine's files share the one loopback
-address, so they are served with `X-Content-Type-Options: nosniff`, `Referrer-Policy:
-no-referrer` (the link's token stays out of any page a mock links to), `Cache-Control: no-store`
-and, except PDFs (browsers show those in their own viewer and refuse them sandboxed),
-`Content-Security-Policy: sandbox`: an HTML mock's scripts don't run, so one machine's page can't
-read another's files. The server answers only requests for `127.0.0.1:<its port>` (a web page
-under another name rebound to the loopback address gets 403) under that run's token. The view
-fetches it through the fleet server from that machine's
+images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto two lines (a narrow
+pane) is not linked.
+
+An HTML page works as it would opened from disk: its scripts run, and it loads its scripts,
+styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.json')`), which
+resolve beside it in its session's folder, and it can keep things in `localStorage`. Each remote
+session (each machine and session pair, and each machine's links outside a session) gets its own
+port and its own token (`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`), so its
+pages are an origin of their own. A port is picked at random between 20000 and 60000, the first
+time the view links that session's files; another is picked if a program listens on it on
+`127.0.0.1` or on every IPv4 address (a program listening only on `::1`, or on an IPv6-only
+`[::]`, can share the port number with it). It closes 10 minutes after its session left the
+fleet's list and its pages stopped asking it for anything (its links then stop working), when 128 others were used since (the least recently used, by clicks and page requests, closes
+first), and when
+the view exits; a port that could not start is tried again after a wait that doubles up to a
+minute. A port answers only under its token, only for its own machine and session (anything else
+is a 404 that never reaches the machine), and only requests naming `127.0.0.1:<its port>` as
+their host (a web page under another name rebound to the loopback address, `localhost` included,
+gets 403). It refuses to install a service worker (403), which would outlive it. The first page
+it serves clears the browser's storage for `127.0.0.1:<that port>` (`Clear-Site-Data:
+"storage"`): what an earlier listener on the same port left, and also what any other local
+program served on that port left there. Files are served with `X-Content-Type-Options: nosniff`,
+`Cross-Origin-Resource-Policy: same-origin` (another origin can't load them as a script, image or
+style), `Referrer-Policy: no-referrer` (the link's token stays out of any page a mock links to)
+and `Cache-Control: no-store`. A `:LINE` link to source (text, Markdown, JS, CSS, JSON, XML)
+opens pooltime's own numbered-lines page, which runs nothing (`Content-Security-Policy:
+default-src 'none'; style-src 'unsafe-inline'; sandbox`).
+
+What a page can and can't do:
+
+- It can't read another machine's files, or files another session named outside that machine's
+  repos and temp folders: those are other origins, and it never sees their tokens.
+- It can read anything the agent sends for its own session (below): everything under that
+  machine's repos, repo roots, temp folders and running sessions' work trees, not only its own
+  session's files. Opening an HTML page runs it with that access, and with network access, so
+  open pages from sessions you trust.
+- Cookies are per host, not per port: a page on `127.0.0.1` shares cookies with other services on
+  `127.0.0.1` on your machine, can read those that aren't `HttpOnly`, and same-site rules don't
+  separate them. The view never clears cookies.
+- A file a script fetches opens only if the agent would send it anyway: the agent finds a page's
+  assets in its markup, not in its scripts.
+
+A possible follow-up is strict per-session file rules on the agent (a session's pages read only
+the files that session wrote or named).
+
+The view fetches each file through the fleet server from that machine's
 agent, which only sends files under its repos, repo roots and temp folders, under the job folder
 (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of each
 session it reports right now, and under the git work tree (its top level, per `git rev-parse
@@ -850,7 +891,7 @@ credentials are never sent or listed: anything in `.ssh`, `.gnupg`, `.aws`, `.az
 `.git/config` (case ignored); they answer
 `refused: sensitive file PATH`. Any other refused file answers `PATH is not under this machine's
 repos, temp folders or session job folders`. Each
-view run uses a new random token in its links. Sessions on the view's own machine keep their
+session's port in a view run is picked at random and has a new random token. Sessions on the view's own machine keep their
 paths as they are.
 
 **Files a session names.** A view that says which session it opens a file from
@@ -3069,7 +3110,7 @@ keeps the only refresh token and refreshes it, and every machine reaches the ser
 # On the fleet server:
 pooltime server mcp login linear --url https://mcp.linear.app/mcp
 pooltime server mcp login home-assistant --url https://ha.example.com/mcp_server/sse
-pooltime server mcp list                # status, token expiry, last refresh; never a token
+pooltime server mcp list                # status, token expiry, last refresh; never a token, nor a URL's query
 pooltime server mcp logout linear       # machines take it out within a minute
 ```
 
@@ -3182,13 +3223,14 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
   `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
   any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
-  `allowManagedMcpServersOnly`). A URL pattern is matched part by part: the scheme; the host in
-  any case, a trailing dot aside, `*` within the host only (`https://*.example.com/*` never
-  matches `https://evil.net/a.example.com/x`); the port (none: the scheme's own, `:*`: any); the
-  path with `*`. Where it can't tell, a deny entry catches the server and an allow entry
-  doesn't: a deny pattern with no path covers every path, an allow pattern with no path the root
-  only. On an allowlist with `serverUrl` entries, a `serverName` entry doesn't let a remote
-  server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
+  `allowManagedMcpServersOnly`). A URL pattern is matched part by part, as Claude Code's
+  [managed MCP docs](https://code.claude.com/docs/en/managed-mcp) say: the scheme (`*`: any);
+  the host in any case, a trailing dot aside, `*` within the host only
+  (`https://*.example.com/*` never matches `https://evil.net/a.example.com/x`); the port (`:*`:
+  any; none given: every port for a host with a `*` in it, the scheme's default port only for a
+  hostname written out in full); the path with `*`, case-sensitive (none given: any path). A
+  pattern or URL that can't be read is denied, never allowed. On an allowlist with `serverUrl`
+  entries, a `serverName` entry doesn't let a remote server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
   `/etc/claude-code/` on Linux. `--all` leaves these, and says why. `login NAME` says why too and asks before signing one in (the broker would hand it to
   every machine, where Claude Code connects it without asking); without a terminal it refuses
   unless `--yes`. A turned-off server never hides a usable one of the same name in another
@@ -3238,14 +3280,15 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   printed (`--no-listen`, an SSH session) and what wasn't signed in.
 - **An organisation's policy.** Where an admin policy on the machine says anything about MCP
   servers or plugins (`allowedMcpServers`, `deniedMcpServers`, `allowManagedMcpServersOnly`,
-  `managedMcpServers`, `strictPluginOnlyCustomization`, `enabledPlugins`, the `.mcp.json`
-  approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
+  `managedMcpServers`, `strictPluginOnlyCustomization`, `strictKnownMarketplaces`,
+  `enabledPlugins`, a `policyHelper`, the `.mcp.json` approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
   servers one at a time (`login NAME`), which checks what it can of the policy and says so
   before signing in. The sources read: `managed-settings.json` and `managed-settings.d/*.json`,
   a `managed-mcp.json`, the managed preferences `com.anthropic.claudecode` on macOS (the
   device's and the user's, in `/Library/Managed Preferences/`), and the settings Claude Code
   keeps from an organisation's server-managed policy (`remote-settings.json` in the profile's
-  folder). One that can't be read counts as saying something.
+  folder). One that can't be read, or whose folder can't be looked in, counts as saying
+  something.
 - **The laptop's own sign-in** is a separate grant: the laptop keeps using its own unless it uses
   the broker (`pooltime agent mcp use on`, or move its sign-in with `agent mcp adopt`). Should a
   server sign one out when the other signs in (one grant per user and client), have the laptop
