@@ -15,16 +15,17 @@
 //!   `refs/pooltime/incoming/<move>/head` ([`push_to_target`]); the target's
 //!   `pooltime agent move-git receive-pack` takes only refs under that prefix, into a repo it
 //!   has by name, for a move it has not heard of yet ([`receive_pack`]).
-//! - Then the git remote ([`GitWay::Remote`], or when ssh fails during the move): no push when
-//!   the session's commit is there already; else the source pushes the commits (never the work
-//!   in progress) to a temporary branch `pooltime/move/<move id>` with `--no-verify`
-//!   ([`push_temp`]), at once for that way or when the target asks
-//!   ([`crate::fleet::proto::Command::MoveGitPush`], [`remote_push`]). It is noted in a ledger
-//!   so it is swept once the move is over ([`sweep`]); the target deletes it once it has
-//!   fetched and checked the commits ([`bring`]). The target fetches only through its own
-//!   remote that is the same repo as the source's ([`matching_remote`]), never a URL it is
-//!   sent.
-//! - Last, the pack's bundle ([`GitWay::Pack`] when the check found no other way).
+//! - Then the pack's bundle, when it applies ([`GitWay::Pack`] when the check found no other
+//!   way): the fleet carries the commits, so nothing is published.
+//! - Last, the git remote, only when the fleet can't carry them (no bundle, it doesn't apply,
+//!   or it did not fit the pack): no push when the session's commit is there already; else the
+//!   source pushes the commits (never the work in progress) to a temporary branch
+//!   `pooltime/move/<move id>` with `--no-verify` ([`push_temp`]), when the target asks
+//!   ([`crate::fleet::proto::Command::MoveGitPush`], [`remote_push`]), or at once when the pack
+//!   could not carry them and ssh is no way. It is noted in a ledger so it is swept once the
+//!   move is over ([`sweep`]); the target deletes it once it has fetched and checked the
+//!   commits ([`bring`]). The target fetches only through its own remote that is the same repo
+//!   as the source's ([`matching_remote`]), never a URL it is sent.
 //!
 //! Move ids, ref names and repo names are checked on both ends. What the owner sees of a
 //! failure names no path ([`super::server_note`]).
@@ -807,10 +808,19 @@ pub fn seen_on_remote(top: &Path, head: &str, branch: Option<&str>) -> bool {
     }
 }
 
+/// Where the session's commits are besides the source's repo, once the pack is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Carried {
+    /// On the git remote, as `git ls-remote` showed ([`seen_on_remote`]).
+    pub seen: bool,
+    /// In the pack's bundle (the safety net).
+    pub in_pack: bool,
+}
+
 /// The source's part once the pack is made: send the commits pinned in `code` (the checkout
-/// it was read from) as `plan` says, falling back to the git remote; `seen` says the session's
-/// commit is on the git remote already ([`seen_on_remote`]), else the pack carries the
-/// commits' bundle too. What it did, for the owner.
+/// it was read from) as `plan` says. Nothing goes to the git remote while the fleet carries
+/// them (over ssh, or in the pack's bundle): only when the pack could not carry them and ssh
+/// is no way. What it did, for the owner.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     ship: Option<&Ship>,
@@ -821,12 +831,12 @@ pub async fn send(
     code: &CodeState,
     top: &Path,
     plan: &crate::fleet::proto::GitPlan,
-    seen: bool,
+    carried: Carried,
 ) -> String {
-    let in_pack = if seen {
-        ""
-    } else {
+    let in_pack = if carried.in_pack {
         "; they are in the pack too"
+    } else {
+        ""
     };
     let Some(pinned) = code.wip_ref.clone() else {
         return "the commits go in the pack".into();
@@ -836,7 +846,6 @@ pub async fn send(
         GitWay::Fetch | GitWay::Unknown => {
             return format!("{to} fetches the commits from here over ssh{in_pack}")
         }
-        GitWay::Pack if !seen => return "the commits go in the pack".into(),
         GitWay::Push => {
             let pushed = async {
                 let ship = ship.context("ssh is not set up here")?;
@@ -866,9 +875,13 @@ pub async fn send(
             format!("{w} ({})", why.join("; "))
         }
     };
-    if seen {
+    if carried.seen {
         return said("the commits are on the git remote already", &why);
     }
+    if carried.in_pack {
+        return said("the commits go in the pack", &why);
+    }
+    // The pack could not carry them, and ssh is no way: the git remote.
     let (t, s, head, mid) = (
         top.to_path_buf(),
         state_dir.to_path_buf(),
@@ -884,16 +897,14 @@ pub async fn send(
     .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
     match pushed {
         Ok(()) => said(
-            &format!(
-                "commits pushed to a temporary branch on the git remote (deleted after the \
-                 move){in_pack}"
-            ),
+            "commits pushed to a temporary branch on the git remote (deleted after the move; \
+             they did not fit the pack)",
             &why,
         ),
         Err(e) => {
             tracing::warn!(move_id, error = %format!("{e:#}"), "pushing a move's commits to the git remote");
             why.push(super::server_note(&format!("{e:#}")));
-            said("the commits go in the pack", &why)
+            said("the commits could not be sent", &why)
         }
     }
 }
@@ -1021,12 +1032,25 @@ async fn from_remote(b: &Bring<'_>, remote: &str, why: &mut Vec<String>) -> Resu
     Ok(false)
 }
 
-/// Target: get the session's commits into `b.repo` (under [`incoming_prefix`]): there already
-/// (the source pushed them, or the repo has them), else fetched from the source over fleet SSH
-/// (unless the check found no way but the pack), else from the git remote (the move's
-/// temporary branch, else the remote's branches), through the target's own remote that is the
-/// source's ([`matching_remote`]). [`Brought::Ask`] when they are still missing and the source
-/// may yet put them on that remote; then [`after_asking`].
+/// Whether the pack's bundle holds the session's commit and applies to `b.repo` (it has the
+/// commits the bundle is cut at).
+fn bundle_applies(b: &Bring<'_>) -> bool {
+    let Some(path) = b.bundle.to_str() else {
+        return false;
+    };
+    std::fs::symlink_metadata(b.bundle).is_ok()
+        && super::git_out(b.repo, &["bundle", "list-heads", path])
+            .is_ok_and(|h| h.lines().any(|l| l.starts_with(&b.code.head)))
+        && super::git_out(b.repo, &["bundle", "verify", "-q", path]).is_ok()
+}
+
+/// Target: get the session's commits into `b.repo` (under [`incoming_prefix`]), the fleet
+/// first: there already (the source pushed them, or the repo has them), else fetched from the
+/// source over fleet SSH (unless the check found no way but the pack), else the pack's bundle
+/// (the commits it is cut at fetched from the git remote first when they are missing). Then the
+/// git remote, through the target's own remote that is the source's ([`matching_remote`]): the
+/// move's temporary branch, else the remote's branches. [`Brought::Ask`] when they are still
+/// missing and the source may yet put them there; then [`after_asking`].
 pub async fn bring(b: &Bring<'_>, ship: Option<&Ship>) -> Result<Brought> {
     let id = b.move_id;
     let mut why: Vec<String> = Vec::new();
@@ -1057,28 +1081,54 @@ pub async fn bring(b: &Bring<'_>, ship: Option<&Ship>) -> Result<Brought> {
         }
     }
     let remote = our_remote(b);
-    if let Some(remote) = remote.as_deref() {
-        let temp = from_remote(b, remote, &mut why).await?;
-        if head_here(b) {
-            let how = if temp {
-                "fetched from the git remote's temporary branch"
-            } else {
-                "fetched from the git remote"
-            };
-            return finish_bring(b, how.into(), temp.then_some(remote)).await;
+    let in_pack = std::fs::symlink_metadata(b.bundle).is_ok()
+        && super::git_out(
+            b.repo,
+            &["bundle", "list-heads", &b.bundle.to_string_lossy()],
+        )
+        .is_ok_and(|h| h.lines().any(|l| l.starts_with(&b.code.head)));
+    if in_pack {
+        if bundle_applies(b) {
+            return Ok(Brought::Here("in the pack's bundle".into()));
         }
-        // The check found the source can't push there: asking is no use.
-        if b.way != GitWay::Pack {
-            return Ok(Brought::Ask);
+        // The commits it is cut at may be on the remote (fetching publishes nothing).
+        if let Some(remote) = remote.as_deref() {
+            if let Err(e) = crate::fleet::agent::clone::fetch_remote(b.repo, remote).await {
+                tracing::info!(move_id = %id, "fetching the pack's bundle's base: {e:#}");
+            }
+            if head_here(b) {
+                return finish_bring(b, "fetched from the git remote".into(), None).await;
+            }
+            if bundle_applies(b) {
+                return Ok(Brought::Here(
+                    "in the pack's bundle, its base fetched from the git remote".into(),
+                ));
+            }
         }
-    } else {
-        why.push("no git remote here is the source's".into());
+        why.push("the pack's bundle does not apply here".into());
     }
-    from_bundle(b, &why)
+    let Some(remote) = remote else {
+        why.push("no git remote here is the source's".into());
+        return Err(not_come(&why));
+    };
+    let temp = from_remote(b, &remote, &mut why).await?;
+    if head_here(b) {
+        let how = if temp {
+            "fetched from the git remote's temporary branch"
+        } else {
+            "fetched from the git remote"
+        };
+        return finish_bring(b, how.into(), temp.then_some(&remote)).await;
+    }
+    // The check found the source can't push there: asking is no use.
+    if b.way == GitWay::Pack {
+        return Err(not_come(&why));
+    }
+    Ok(Brought::Ask)
 }
 
 /// Target: [`bring`] again once the source answered (`answer`; `None`: no answer in time):
-/// from the git remote when it put them there, else the pack's bundle.
+/// from the git remote when it put them there.
 pub async fn after_asking(b: &Bring<'_>, answer: Option<&GitPushed>) -> Result<String> {
     let mut why: Vec<String> = Vec::new();
     match answer {
@@ -1101,31 +1151,17 @@ pub async fn after_asking(b: &Bring<'_>, answer: Option<&GitPushed>) -> Result<S
         Some(a) => why.extend(a.note.clone()),
         None => why.push(format!("{} did not answer in time", b.from)),
     }
-    match from_bundle(b, &why)? {
-        Brought::Here(h) => Ok(h),
-        Brought::Ask => unreachable!("the bundle is the last way"),
-    }
+    Err(not_come(&why))
 }
 
-/// The last way: the pack's bundle (the commits are fetched from it with the work in
-/// progress, [`super::git::apply_with`]), else they did not come.
-fn from_bundle(b: &Bring<'_>, why: &[String]) -> Result<Brought> {
-    let has_head = std::fs::symlink_metadata(b.bundle).is_ok()
-        && super::git_out(
-            b.repo,
-            &["bundle", "list-heads", &b.bundle.to_string_lossy()],
-        )
-        .is_ok_and(|h| h.lines().any(|l| l.starts_with(&b.code.head)));
-    if has_head {
-        tracing::info!(move_id = %b.move_id, why = %why.join("; "), "the session's commits come in the pack's bundle");
-        return Ok(Brought::Here("in the pack's bundle".into()));
-    }
+/// The commits came by no way (`why`).
+fn not_come(why: &[String]) -> anyhow::Error {
     let why = if why.is_empty() {
         String::new()
     } else {
         format!(" ({})", why.join("; "))
     };
-    bail!("the session's commits did not come{why}")
+    anyhow::anyhow!("the session's commits did not come{why}")
 }
 
 /// The commits are here: kept referenced until the move is over (an earlier try's refs may
@@ -1176,7 +1212,7 @@ pub fn way_finding(
             CheckKind::GitPath,
             format!(
                 "git: not checked how the session's commits go ({from} could not say); the move \
-                 tries ssh, then the git remote, and they go in the pack too"
+                 tries ssh, then the pack, then the git remote"
             ),
         );
     };

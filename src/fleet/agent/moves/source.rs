@@ -339,6 +339,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 let (cfg, r, home) = (prof.dir.clone(), rec.clone(), ctx.home.clone());
                 let profiles = ctx.profile_dirs();
                 let deploy = Some(ctx.deploy.clone());
+                let pack_max = ctx.timing.pack_max;
                 let (machine, out, bundle, carried) = (
                     ctx.machine.clone(),
                     ctx.file(&rec.id, "pack"),
@@ -353,6 +354,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                         home: &home,
                         deploy,
                         profiles: &profiles,
+                        pack_max,
                     };
                     make_pack(
                         &places,
@@ -394,7 +396,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 if let Some(plan) = rec.git.clone() {
                     // The commits: pushed where they must go, or left for the target to fetch;
                     // the pack's bundle is the safety net.
-                    rec.git_bundle = !packed.seen_on_remote;
+                    rec.git_bundle = packed.commits_in_pack;
                     rec.detail = Some("sending the commits".into());
                     ctx.save(rec)?;
                     let top = checkout_top(rec.workdir.as_deref().unwrap_or(Path::new("")))
@@ -411,7 +413,10 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                                 &packed.code,
                                 &top,
                                 &plan,
-                                packed.seen_on_remote,
+                                gitssh::Carried {
+                                    seen: packed.seen_on_remote,
+                                    in_pack: packed.commits_in_pack,
+                                },
                             )
                             .await
                         }
@@ -1006,6 +1011,8 @@ struct Packed {
     /// The commits go with git and `git ls-remote` showed the session's commit on the git
     /// remote: the pack carries only the work in progress, not the commits' bundle.
     seen_on_remote: bool,
+    /// The pack (or rsync) carries the commits' bundle.
+    commits_in_pack: bool,
 }
 
 /// Room kept in a pack for its code bundle and ignored files when home folders are fitted in
@@ -1094,6 +1101,8 @@ struct PackPlaces<'a> {
     deploy: Option<super::DeployRead>,
     /// The profile folders here (never carried as home folders).
     profiles: &'a [PathBuf],
+    /// The biggest pack.
+    pack_max: u64,
 }
 
 /// Pack the stopped session: refuse a checkout that can't move, keep its work tree in the WIP
@@ -1362,12 +1371,15 @@ fn make_pack(
                 .as_ref()
                 .map(|f| stale::Carried::of(&f.deps, picked_at)),
             seen_on_remote,
+            commits_in_pack: !seen_on_remote,
         });
     }
     // Over the server's limit with home folders in it: the biggest goes, and it is made again.
+    let mut commits_in_pack = !seen_on_remote;
+    let mut bundled = bundled;
     let written = loop {
         let entries = found.as_ref().map(|f| f.entries.as_slice()).unwrap_or(&[]);
-        let w = pack::write_files(
+        let w = pack::write_files_within(
             &manifest,
             bundled.then_some(bundle),
             &top,
@@ -1375,14 +1387,21 @@ fn make_pack(
             &conv,
             entries,
             out,
+            places.pack_max,
         );
         let over = matches!(&w, Err(e) if e.downcast_ref::<pack::OverCap>().is_some());
-        match found.as_mut() {
-            Some(f) if over => {
-                if !f.drop_biggest() {
-                    break w;
-                }
+        let dropped = over && found.as_mut().is_some_and(|f| f.drop_biggest());
+        match found.as_ref() {
+            Some(f) if dropped => {
                 manifest.extra.deps = Some(f.deps.clone());
+            }
+            // The commits' bundle, a safety net when they go with git, is what can go next:
+            // they come with git alone then (the target asks for the git remote if it must).
+            _ if over && git_way.is_some() && commits_in_pack => {
+                tracing::info!(move_id = %rec.id, "the commits' bundle does not fit the pack; they go with git alone");
+                let _ = std::fs::remove_file(bundle);
+                bundled = git::bundle_wip(&code, bundle)?;
+                commits_in_pack = false;
             }
             _ => break w,
         }
@@ -1402,6 +1421,7 @@ fn make_pack(
             .as_ref()
             .map(|f| stale::Carried::of(&f.deps, picked_at)),
         seen_on_remote,
+        commits_in_pack,
     })
 }
 

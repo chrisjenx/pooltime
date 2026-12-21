@@ -403,7 +403,7 @@ impl MoveRecord {
     }
 
     /// The way the commits go first: the one the check found, else not known (the target
-    /// tries ssh, then the git remote, and the pack carries the commits' bundle). Trust
+    /// tries ssh, then the commits' bundle the pack carries, then the git remote). Trust
     /// between the machines alone says nothing of whether ssh works.
     pub fn git_way(&self) -> GitWay {
         self.findings

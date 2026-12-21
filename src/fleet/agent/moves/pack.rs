@@ -303,16 +303,22 @@ pub fn write_files(
     deps: &[(PathBuf, PathBuf)],
     out: &Path,
 ) -> Result<u64> {
-    write_capped(
-        manifest,
-        bundle,
-        Some(top),
-        files,
-        conv,
-        deps,
-        out,
-        PACK_MAX,
-    )
+    write_files_within(manifest, bundle, top, files, conv, deps, out, PACK_MAX)
+}
+
+/// [`write_files`] within `cap` bytes (an [`OverCap`] past it).
+#[allow(clippy::too_many_arguments)]
+pub fn write_files_within(
+    manifest: &Manifest,
+    bundle: Option<&Path>,
+    top: &Path,
+    files: &[PathBuf],
+    conv: &[(PathBuf, PathBuf)],
+    deps: &[(PathBuf, PathBuf)],
+    out: &Path,
+    cap: u64,
+) -> Result<u64> {
+    write_capped(manifest, bundle, Some(top), files, conv, deps, out, cap)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1446,8 +1446,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    unpack folder; an agent restart in the middle puts them back and takes them again. Then, as
    with a pack: it finds the repo, or clones it first as a new session on a machine
    without the repo does, and gets the commits ([How the commits travel](#moving-a-session):
-   fetched from the source over ssh, pushed there already, or from the git remote; else the
-   pack's bundle). The code goes into **a new linked worktree**
+   fetched from the source over ssh, pushed there already, from the pack's bundle, or, only when
+   the fleet can't carry them, from the git remote). The code goes into **a new linked worktree**
    under `<repo>/.claude/worktrees/` (with the folder name the session's worktree had on the
    source when it came from one and the name is free there), on the session's branch, with the work in progress put back
    as uncommitted changes. If that branch exists on the target behind the session's commit and is
@@ -1566,14 +1566,16 @@ limited to 200 MiB on the server; a pack over it fails the move at the packing s
 names its biggest parts (often untracked build output missing from `.gitignore`).
 
 **How the commits travel.** When both agents can (the `move_git_ssh` capability, in every
-current pooltime), the commits go with git, over ssh first, then the git remote, and the pack's
-bundle is the safety net. The work in progress always goes in the pack (or with rsync), as a
-bundle of the WIP commit alone, never through the git remote. The source pins the session's
-commit, its WIP commit or else HEAD, in `refs/pooltime/moving/<session>/<move id>` (removed at
-its cleanup or when the move is given up). Unless `git ls-remote` shows the session's commit on
-the git remote (under one of its branches, as the remote says now, not as the last fetch saw
-it), the pack also carries the bundle of the commits an older agent would send. So a move never
-fails for want of a git way while any way works. Then, first way that works:
+current pooltime), the commits go with git over ssh first. The fleet carries them itself whenever
+it can, and the git remote is the fallback only when it can't: nothing the session hasn't pushed
+is published to a shared remote while ssh or the pack can carry it. The work in progress always
+goes in the pack (or with rsync), as a bundle of the WIP commit alone, never through the git
+remote. The source pins the session's commit, its WIP commit or else HEAD, in
+`refs/pooltime/moving/<session>/<move id>` (removed at its cleanup or when the move is given
+up). Unless `git ls-remote` shows the session's commit on the git remote (under one of its
+branches, as the remote says now, not as the last fetch saw it), the pack also carries the bundle
+of the commits an older agent would send, unless it would make the pack too big. Then, first way
+that works:
 
 1. **The target fetches from the source over [fleet SSH](#ssh-to-any-fleet-machine).** It
    fetches only the pinned ref and the session's branch, with `--no-tags` and explicit refspecs,
@@ -1587,35 +1589,36 @@ fails for want of a git way while any way works. Then, first way that works:
    The target's `"$POOLTIME_BIN" agent move-git receive-pack` takes it only for a move it hasn't
    heard of yet, and a hook of the move's own refuses any ref outside that prefix (the repo's
    own hooks don't run). If the move never reaches the target, those refs go a day later.
-3. **The git remote.** The target fetches only through a remote of its own repo whose URL is
-   the same repo as the source's remote (`git@host:owner/app.git`, `ssh://git@host/owner/app`
-   and `https://host/owner/app` are the same); it never passes git a URL it was sent. When the
-   session's commit isn't there, the source pushes the commits, never the work in progress, to
-   a temporary branch `pooltime/move/<move id>` (named after the move, never the session, since
-   the repo may be public), with `--no-verify`, forced only onto that branch. It never touches
-   the session's own branches on the remote. It pushes at once when the check found no ssh way,
-   or when its push over ssh fails. When the target's fetch over ssh fails during the move, the
-   target says so through the fleet server, the source pushes the temporary branch then, and
-   the target fetches it (it waits up to 5 minutes for the answer). The target checks the
-   session's commit is there and deletes the branch. The source notes every temporary branch it
-   pushes, with its repo, and deletes any that is left before it removes the session's
-   worktree, when the move is given up, and each time its agent starts, until it is gone; one
-   it can't delete is named in the move's note.
-4. **The pack's bundle**, when nothing else brought the commits.
+3. **The pack's bundle**, when it applies on the target. When the commits it is cut at are
+   missing there, the target fetches them from the git remote first (a fetch publishes nothing).
+4. **The git remote**, only when the fleet can't carry the commits: the pack has no bundle of
+   them (it would have made the pack too big), or it doesn't apply. The target fetches only
+   through a remote of its own repo whose URL is the same repo as the source's
+   (`git@host:owner/app.git`, `ssh://git@host/owner/app` and `https://host/owner/app` are the
+   same); it never passes git a URL it was sent. When the session's commit isn't there, the
+   target says so through the fleet server, and the source pushes the commits, never the work in
+   progress, to a temporary branch `pooltime/move/<move id>` (named after the move, never the
+   session, since the repo may be public), with `--no-verify`, forced only onto that branch. It
+   never touches the session's own branches on the remote. The target waits up to 5 minutes for
+   the answer, fetches the branch, checks the session's commit is there and deletes the branch.
+   A source whose pack couldn't carry the commits and that has no ssh way pushes the branch at
+   once. The source notes every temporary branch it pushes, with its repo, and deletes any that
+   is left before it removes the session's worktree, when the move is given up, and each time
+   its agent starts, until it is gone; one it can't delete is named in the move's note.
 
 The step's detail says how the commits went: `mini-1 fetches the commits from here over ssh`,
-`commits pushed to mini-1 over ssh`, `commits pushed to a temporary branch on the git remote
-(deleted after the move)`, `the commits are on the git remote already` or `the commits go in the
-pack`, followed by `they are in the pack too` when the bundle goes as well. The target's log says
-which way they came. When they came by no way (the commit was on the remote when packed and is
-gone from it since, say), the move fails before the switch ("the session's commits did not
-come", with why) and the session carries on at the source.
+`commits pushed to mini-1 over ssh`, `the commits go in the pack`, `the commits are on the git
+remote already` or `commits pushed to a temporary branch on the git remote (deleted after the
+move; they did not fit the pack)`, followed by `they are in the pack too` when the bundle goes as
+well. The target's log says which way they came. When they came by no way (the commit was on the
+remote when packed and is gone from it since, say), the move fails before the switch ("the
+session's commits did not come", with why) and the session carries on at the source.
 
 The check (step 2) says which way the move will take, as a `git_path` finding: the target tries
 ssh to the source, the source ssh to the target, whether its commit is on the remote (`git
 ls-remote`), and else `git push --dry-run` of the temporary branch (which pushes nothing). It
 never blocks the move: when no way works, it says the commits will go in the pack. Without the
-check's answer the move tries ssh, then the git remote, with the bundle in the pack. An agent
+check's answer the move tries ssh, then the bundle in the pack, then the git remote. An agent
 without `move_git_ssh` on either end means the bundle, as before.
 
 **With rsync, the limit is 10 GiB in all** (the code bundle, the conversation, the ignored files,

@@ -1911,15 +1911,16 @@ pub enum GitWay {
     Fetch,
     /// The source pushes them into the target's repo over fleet SSH.
     Push,
-    /// Through the git remote: the session's commit is there already, or the source pushes
-    /// it to a temporary branch `pooltime/move/<move id>` (commits only, never the uncommitted
-    /// work) that the target deletes once it has fetched it.
+    /// Through the git remote: the session's commit is there already, or the pack's bundle
+    /// carries the commits; only when neither (the bundle did not fit, or doesn't apply) the
+    /// source pushes them to a temporary branch `pooltime/move/<move id>` (commits only, never
+    /// the uncommitted work) that the target deletes once it has fetched it.
     Remote,
     /// No git way worked in the check: the commits go in the pack's bundle.
     Pack,
     /// Not known (no check said, or a way a newer server has that this build doesn't know):
-    /// the target tries fetching over ssh, then the git remote, and the pack carries the
-    /// commits' bundle.
+    /// the target tries fetching over ssh, then the commits' bundle the pack carries, then the
+    /// git remote.
     #[serde(other)]
     Unknown,
 }
@@ -1953,7 +1954,7 @@ pub struct GitPushed {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitPlan {
     /// The way to take first, as the check found it ([`GitWay::Unknown`] when no check said);
-    /// the move falls back to the git remote, then the pack's bundle, by itself.
+    /// the move falls back to the pack's bundle, then the git remote, by itself.
     pub way: GitWay,
     /// The target's name for the session's repo (where [`GitWay::Push`] pushes).
     #[serde(default, skip_serializing_if = "Option::is_none")]

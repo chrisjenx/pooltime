@@ -336,6 +336,7 @@ fn timing(wind_down: Duration) -> Timing {
         cleanup_tries: 3,
         cleanup_backoff: Duration::from_millis(20),
         git_answer_wait: Duration::from_secs(5),
+        pack_max: super::pack::PACK_MAX,
     }
 }
 
@@ -4232,51 +4233,57 @@ async fn git_the_source_pushes_into_the_target_when_it_cannot_fetch() {
 }
 
 #[tokio::test]
-async fn git_through_the_remote_on_a_temporary_branch_deleted_after_the_fetch() {
+async fn git_no_ssh_the_bundle_carries_the_commits_and_nothing_is_published() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
-    // No ssh either way: the source pushes the commits to the git remote.
+    // No ssh either way: the pack's bundle carries the commits, the remote gets nothing.
     w.git_first(GitWay::Push);
     let up = w.uploaded().await;
     let id = w.move_id();
-    let code = up.code.clone().unwrap();
     let said = up.detail.clone().unwrap_or_default();
-    assert!(
-        said.contains("commits pushed to a temporary branch"),
-        "{said}"
-    );
+    assert!(said.contains("the commits go in the pack"), "{said}");
     assert!(said.contains("ssh is not set up here"), "{said}");
-    let branch = format!("refs/heads/pooltime/move/{id}");
-    assert_eq!(temp_branches(&w), branch);
-    assert_eq!(git(&origin(&w), &["rev-parse", &branch]), code.head);
-    // Commits only: the work in progress never goes to the remote.
-    let wip = code.wip.clone().unwrap();
-    assert!(
-        crate::fleet::git::git(&origin(&w), &["cat-file", "-e", &wip])
-            .is_ok_and(|o| !o.status.success())
+    assert!(up.git_bundle);
+    assert_eq!(temp_branches(&w), "");
+    let tgt = target_with(&w, None);
+    let asks = answer_asks(&w, &tgt, &id);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    assert_eq!(
+        asks.await.unwrap(),
+        None,
+        "the source was asked for the remote"
     );
-    // Nor did any branch of the session's.
     assert_eq!(
         git(
             &origin(&w),
             &["for-each-ref", "--format=%(refname)", "refs/heads/"]
         ),
-        format!("refs/heads/main\n{branch}")
+        "refs/heads/main"
     );
+    lock::clear_moving(&w.sid);
+}
 
-    let tgt = target_with(&w, None);
-    let rec = unpack_on(&w, &tgt, &up).await;
-    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
-    moved_whole(&rec);
-    // Deleted once the target had it.
-    assert_eq!(temp_branches(&w), "");
-    source::finish(&w.src.ctx, &id).unwrap();
-    assert_eq!(w.src.settle(&id).await.step, MoveStep::Done);
-    assert!(!w
-        .src
-        .ctx
-        .state_dir
-        .join("moves/temp-branches.ledger")
-        .exists());
+/// Two unpushed commits, the source's view of the remote's `main` (a stale one) at the first:
+/// its bundle is cut there, at a commit neither the target nor the remote has.
+fn stale_base(w: &World) {
+    for name in ["first.txt", "second.txt"] {
+        write(&w.folder.join(name), name);
+        git(&w.folder, &["add", name]);
+        git(&w.folder, &["commit", "-qm", name]);
+        if name == "first.txt" {
+            let first = git(&w.folder, &["rev-parse", "HEAD"]);
+            git(&w.repo, &["update-ref", "refs/remotes/origin/main", &first]);
+            git(
+                &w.repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/main",
+                ],
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -4346,20 +4353,24 @@ async fn git_the_check_found_no_way_the_commits_go_in_the_pack() {
 }
 
 #[tokio::test]
-async fn git_ssh_failing_during_the_move_the_source_pushes_the_temporary_branch() {
+async fn git_ssh_failing_and_the_bundle_not_applying_the_source_pushes_the_temporary_branch() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
+    stale_base(&w);
     w.git_first(GitWay::Fetch);
     let up = w.uploaded().await;
     let id = w.move_id();
+    assert!(up.git_bundle);
     assert_eq!(temp_branches(&w), "");
-    // The check said ssh works, but it fails now: the target asks for the remote (through the
-    // server), the source pushes the temporary branch, the target fetches it.
+    // The check said ssh works, but it fails now, and the pack's bundle doesn't apply on the
+    // target: it asks for the remote (through the server), the source pushes the temporary
+    // branch, the target fetches it.
     let tgt = target_with(&w, None);
     let asks = answer_asks(&w, &tgt, &id);
     let rec = unpack_on(&w, &tgt, &up).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
     assert!(!rec.git_ask);
-    moved_whole(&rec);
+    let wt = rec.workdir.clone().unwrap();
+    assert!(wt.join("second.txt").is_file() && wt.join("README.md").is_file());
     let answer = asks.await.unwrap().expect("asked and answered");
     assert_eq!(answer.how, crate::fleet::proto::GitRemote::Pushed);
     // Fetched from the temporary branch (its ref kept for the move), and deleted there.
@@ -4386,6 +4397,68 @@ async fn git_ssh_failing_during_the_move_the_source_pushes_the_temporary_branch(
         .state_dir
         .join("moves/temp-branches.ledger")
         .exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_a_bundle_too_big_for_the_pack_goes_with_git_alone() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // An unpushed commit with a file that doesn't compress, bigger than the pack may be here.
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let noise: Vec<u8> = (0..1_000_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    std::fs::write(w.folder.join("noise.bin"), &noise).unwrap();
+    git(&w.folder, &["add", "noise.bin"]);
+    git(&w.folder, &["commit", "-qm", "noise"]);
+    w.git_first(GitWay::Fetch);
+    let mut ctx = clone_ctx(&w.src.ctx);
+    ctx.timing.pack_max = 600_000;
+    let src = Arc::new(ctx);
+    let id = w.move_id();
+    source::start(
+        &src,
+        "default",
+        StartCmd {
+            move_id: id.clone(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            force: true,
+            deps: false,
+            rsync: false,
+            tree: false,
+            git: w.git_plan(),
+        },
+    )
+    .unwrap();
+    let up = settle_ctx(&src, &id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    // Only the work in progress went in the pack.
+    assert!(!up.git_bundle);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("mini-1 fetches the commits from here over ssh")
+            && !said.contains("pack too"),
+        "{said}"
+    );
+    let (_, into) = uploaded_pack(&w, &up, "git-too-big-pack");
+    let heads = bundle_heads(&w, &into);
+    assert_eq!(heads.lines().count(), 1, "{heads}");
+    // The target can't reach the source and has no bundle: the remote, asked for.
+    let tgt = target_with(&w, None);
+    let asks = answer_asks(&w, &tgt, &id);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    assert!(rec.workdir.clone().unwrap().join("noise.bin").is_file());
+    let answer = asks.await.unwrap().expect("asked and answered");
+    assert_eq!(answer.how, crate::fleet::proto::GitRemote::Pushed);
+    assert_eq!(temp_branches(&w), "");
     lock::clear_moving(&w.sid);
 }
 
@@ -4441,10 +4514,8 @@ async fn git_an_abort_removes_the_temporary_branch_the_pinned_ref_and_the_incomi
     w.git_first(GitWay::Remote);
     let up = w.uploaded().await;
     let id = w.move_id();
-    assert_ne!(temp_branches(&w), "");
-    // The target gave up after it fetched: its refs go.
+    // The target gave up after it took the commits: its refs go.
     let tgt = target_with(&w, None);
-    // The branch is kept for this case (the target deletes it after its fetch).
     let rec = unpack_on(&w, &tgt, &up).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
     assert_ne!(
@@ -4457,17 +4528,11 @@ async fn git_an_abort_removes_the_temporary_branch_the_pinned_ref_and_the_incomi
         git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
         ""
     );
-    // The source's abort: the pinned ref goes, and the branch (pushed again here, as if the
-    // target had never fetched it).
-    git(
-        &w.folder,
-        &[
-            "push",
-            "-q",
-            "origin",
-            &format!("HEAD:refs/heads/pooltime/move/{id}"),
-        ],
-    );
+    // The source's abort: the pinned ref goes, and the temporary branch it pushed (when the
+    // target asked, say).
+    let head = up.code.clone().unwrap().head;
+    gitssh::push_temp(&w.src.ctx.state_dir, &w.folder, "origin", &head, &id).unwrap();
+    assert_ne!(temp_branches(&w), "");
     abort(&w.src.ctx, &id).unwrap();
     assert_eq!(w.src.settle(&id).await.step, MoveStep::Aborted);
     assert_eq!(temp_branches(&w), "");

@@ -618,33 +618,62 @@ fn clone_fetch_refuses_an_option(repo: &Path) -> bool {
 }
 
 #[tokio::test]
-async fn the_source_falls_back_to_the_remote_and_says_why() {
+async fn the_source_publishes_nothing_while_the_fleet_carries_the_commits() {
     let t = Two::new();
     let code = t.pinned(true);
-    let plan = GitPlan {
-        way: GitWay::Push,
+    let dir = t.root.join("ssh-dir");
+    let plan = |way| GitPlan {
+        way,
         repo: Some("app".into()),
     };
-    // No ssh here: pushed to the remote instead, the bundle in the pack too.
-    let dir = t.root.join("ssh-dir");
-    let note = send(
-        None,
-        &dir,
-        &t.src_state,
-        "mini-1",
-        ID,
-        &code,
-        &t.wt,
-        &plan,
-        false,
-    )
-    .await;
+    let sent = |way, seen, in_pack| {
+        let (t, code, dir) = (&t, &code, &dir);
+        async move {
+            send(
+                None,
+                dir,
+                &t.src_state,
+                "mini-1",
+                ID,
+                code,
+                &t.wt,
+                &plan(way),
+                Carried { seen, in_pack },
+            )
+            .await
+        }
+    };
+    // No ssh here, the bundle in the pack: nothing goes to the remote.
+    let note = sent(GitWay::Push, false, true).await;
+    assert!(note.starts_with("the commits go in the pack ("), "{note}");
+    assert!(note.contains("ssh is not set up here"), "{note}");
+    assert_eq!(
+        sent(GitWay::Remote, false, true).await,
+        "the commits go in the pack"
+    );
+    assert_eq!(
+        sent(GitWay::Pack, false, true).await,
+        "the commits go in the pack"
+    );
+    // The fetch way (and a way not known) leaves it to the target.
+    for way in [GitWay::Fetch, GitWay::Unknown] {
+        assert_eq!(
+            sent(way, false, true).await,
+            "mini-1 fetches the commits from here over ssh; they are in the pack too"
+        );
+    }
+    // On the remote already: no push.
+    assert_eq!(
+        sent(GitWay::Remote, true, false).await,
+        "the commits are on the git remote already"
+    );
+    assert!(refs(&t.origin, "refs/heads/pooltime/").is_empty());
+    // The pack could not carry them and ssh is no way: the temporary branch.
+    let note = sent(GitWay::Push, false, false).await;
     assert!(
         note.starts_with("commits pushed to a temporary branch"),
         "{note}"
     );
-    assert!(note.contains("they are in the pack too"), "{note}");
-    assert!(note.contains("ssh is not set up here"), "{note}");
     assert_eq!(
         git(
             &t.origin,
@@ -652,45 +681,7 @@ async fn the_source_falls_back_to_the_remote_and_says_why() {
         ),
         code.head
     );
-    // The fetch way (and a way not known) leaves it to the target.
-    for way in [GitWay::Fetch, GitWay::Unknown] {
-        let fetch = GitPlan { way, repo: None };
-        let note = send(
-            None,
-            &dir,
-            &t.src_state,
-            "mini-1",
-            ID,
-            &code,
-            &t.wt,
-            &fetch,
-            false,
-        )
-        .await;
-        assert_eq!(
-            note,
-            "mini-1 fetches the commits from here over ssh; they are in the pack too"
-        );
-    }
-    // On the remote already: no push.
-    let remote = GitPlan {
-        way: GitWay::Remote,
-        repo: None,
-    };
-    let note = send(
-        None,
-        &dir,
-        &t.src_state,
-        "mini-1",
-        ID,
-        &code,
-        &t.wt,
-        &remote,
-        true,
-    )
-    .await;
-    assert_eq!(note, "the commits are on the git remote already");
-    // No remote to take it either: said, the pack's bundle carries them.
+    // No remote to take it either: said.
     git(
         &t.wt,
         &[
@@ -700,19 +691,11 @@ async fn the_source_falls_back_to_the_remote_and_says_why() {
             t.root.join("gone.git").to_str().unwrap(),
         ],
     );
-    let note = send(
-        None,
-        &dir,
-        &t.src_state,
-        "mini-1",
-        ID,
-        &code,
-        &t.wt,
-        &remote,
-        false,
-    )
-    .await;
-    assert!(note.starts_with("the commits go in the pack ("), "{note}");
+    let note = sent(GitWay::Remote, false, false).await;
+    assert!(
+        note.starts_with("the commits could not be sent ("),
+        "{note}"
+    );
 }
 
 /// What the target needs to bring move [`ID`]'s commits into `t`'s target, `bundle` the pack's
@@ -784,12 +767,65 @@ async fn ssh_failing_the_target_asks_for_the_remote_then_takes_the_bundle() {
 }
 
 #[tokio::test]
-async fn with_no_remote_the_pack_bundle_is_the_last_way() {
+async fn ssh_failing_the_pack_bundle_comes_before_the_remote() {
     let t = Two::new();
+    // A second unpushed commit: a bundle cut at the first needs what only the source has.
+    let first = git(&t.wt, &["rev-parse", "HEAD"]);
+    write(&t.wt.join("second.txt"), "second\n");
+    git(&t.wt, &["add", "-A"]);
+    git(&t.wt, &["commit", "-qm", "second"]);
     let code = t.pinned(true);
     let dir = t.root.join("ssh-dir");
     std::fs::create_dir_all(&dir).unwrap();
-    // The target's remote is another repo: no remote of its own is the source's.
+    let bundle = t.root.join("code.bundle");
+    super::super::git::bundle(&code, &bundle).unwrap();
+    // The bundle applies: taken, though a remote of the target's is the source's; nothing is
+    // asked for, nothing fetched from or pushed to the remote.
+    let b = bring_for(&t, &code, GitWay::Fetch, &dir, &bundle);
+    assert_eq!(here(bring(&b, None).await.unwrap()), "in the pack's bundle");
+    assert!(refs(&t.origin, "refs/heads/pooltime/").is_empty());
+    assert!(refs(&t.tgt, &incoming_prefix(ID)).is_empty());
+    // A bundle cut at a commit the target can't get (the remote hasn't it): the source is
+    // asked for the remote.
+    let cut = t.root.join("cut.bundle");
+    git(
+        &t.wt,
+        &[
+            "bundle",
+            "create",
+            "-q",
+            cut.to_str().unwrap(),
+            "refs/heads/feat",
+            &format!("^{first}"),
+        ],
+    );
+    let b = bring_for(&t, &code, GitWay::Fetch, &dir, &cut);
+    assert!(matches!(bring(&b, None).await.unwrap(), Brought::Ask));
+    // No answer in time, or a push that failed: the commits did not come, said.
+    let e = after_asking(&b, None).await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("laptop did not answer in time"),
+        "{e:#}"
+    );
+    let failed = GitPushed {
+        how: GitRemote::Failed,
+        note: Some("denied".into()),
+    };
+    let e = after_asking(&b, Some(&failed)).await.unwrap_err();
+    assert!(format!("{e:#}").contains("denied"), "{e:#}");
+    // A bundle of only the work in progress is no bundle of the commits: asked too.
+    let wip = t.root.join("wip.bundle");
+    assert!(super::super::git::bundle_wip(&code, &wip).unwrap());
+    let b = bring_for(&t, &code, GitWay::Fetch, &dir, &wip);
+    assert!(matches!(bring(&b, None).await.unwrap(), Brought::Ask));
+    // The check found no way but the pack: never asked.
+    let b = bring_for(&t, &code, GitWay::Pack, &dir, &cut);
+    let e = bring(&b, None).await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains("the pack's bundle does not apply here"),
+        "{e:#}"
+    );
+    // No remote of the target's is the source's, and no bundle: nothing came, said.
     git(
         &t.tgt,
         &[
@@ -800,10 +836,8 @@ async fn with_no_remote_the_pack_bundle_is_the_last_way() {
         ],
     );
     let none = t.root.join("none.bundle");
-    let mut b = bring_for(&t, &code, GitWay::Fetch, &dir, &none);
-    // No bundle: nothing came, said.
-    let e = bring(&b, None).await.unwrap_err();
-    let said = format!("{e:#}");
+    let b = bring_for(&t, &code, GitWay::Fetch, &dir, &none);
+    let said = format!("{:#}", bring(&b, None).await.unwrap_err());
     assert!(
         said.starts_with("the session's commits did not come"),
         "{said}"
@@ -813,29 +847,6 @@ async fn with_no_remote_the_pack_bundle_is_the_last_way() {
         said.contains("no git remote here is the source's"),
         "{said}"
     );
-    // The commits' bundle in the pack: taken.
-    let bundle = t.root.join("code.bundle");
-    super::super::git::bundle(&code, &bundle).unwrap();
-    b.bundle = &bundle;
-    assert_eq!(here(bring(&b, None).await.unwrap()), "in the pack's bundle");
-    // Asked, but no answer in time (or a push that failed): the bundle all the same.
-    assert_eq!(
-        after_asking(&b, None).await.unwrap(),
-        "in the pack's bundle"
-    );
-    let failed = GitPushed {
-        how: GitRemote::Failed,
-        note: Some("denied".into()),
-    };
-    assert_eq!(
-        after_asking(&b, Some(&failed)).await.unwrap(),
-        "in the pack's bundle"
-    );
-    // A bundle of only the work in progress doesn't do.
-    let wip = t.root.join("wip.bundle");
-    assert!(super::super::git::bundle_wip(&code, &wip).unwrap());
-    b.bundle = &wip;
-    assert!(after_asking(&b, None).await.is_err());
 }
 
 #[test]
