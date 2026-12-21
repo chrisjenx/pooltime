@@ -531,14 +531,12 @@ pub async fn probe_all_and_cache(paths: &Paths, dirs: &[PathBuf]) -> anyhow::Res
 }
 
 /// The profiles whose pool the status line may be asked about: the one this process runs in
-/// (`$CLAUDE_CONFIG_DIR`), and those under the home folder showing pooltime's status line.
+/// (`$CLAUDE_CONFIG_DIR`, else `~/.claude`), and those under the home folder showing pooltime's status line.
 fn status_line_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
     let home = crate::config::home_dir().unwrap_or_default();
+    let mut dirs = vec![std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| home.join(".claude"), PathBuf::from)];
     dirs.extend(
         super::discover(&home)
             .into_iter()
@@ -601,9 +599,10 @@ fn claim_probe(paths: &Paths, now: std::time::SystemTime) -> bool {
         && crate::fsutil::atomic_write_relaxed(&stamp, b"", 0o600).is_ok()
 }
 
-/// Start a detached `pooltime statusline --probe-remote` when one is due ([`claim_probe`]). Best
-/// effort: any failure means no probe this time.
-pub fn maybe_spawn_probe(paths: &Paths, now: std::time::SystemTime) {
+/// Start a detached `pooltime statusline --probe-remote` for the profile at `dir` (it checks the
+/// others' pools too) when one is due ([`claim_probe`]). Best effort: any failure means no probe
+/// this time.
+pub fn maybe_spawn_probe(paths: &Paths, dir: &Path, now: std::time::SystemTime) {
     if !claim_probe(paths, now) {
         return;
     }
@@ -614,6 +613,7 @@ pub fn maybe_spawn_probe(paths: &Paths, now: std::time::SystemTime) {
     let _ = std::process::Command::new(bin)
         .args(["statusline", "--probe-remote"])
         .env("POOLTIME_HOME", &paths.home)
+        .env("CLAUDE_CONFIG_DIR", dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

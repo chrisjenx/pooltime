@@ -332,8 +332,8 @@ pooltime statusline --wrap <profile-id> </dev/null   # ends with `pool N/M · re
 
 `<profile-id>` is `default` for `~/.claude`, else the config dir's name without its dot
 (`claude-personal`). `remote pool ?` that never clears means the probe is not writing
-`run/remote-health.json`; `pool down` means the profile's `settings.json` names no pool at all
-(re-run `pooltime agent setup`). `verify.yml` does both checks.
+`run/remote-health.json`; `pool down` means the profile's `settings.json` names no pool
+(re-run `pooltime agent setup`), or names this machine's own pool and that isn't running. `verify.yml` does both checks.
 
 ## 8. Claude config and MCP sign-ins
 

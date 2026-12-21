@@ -110,21 +110,34 @@ fn dir_of_profile(id: &str) -> PathBuf {
     })
 }
 
-/// Whether `url` is where this machine's own pool listens.
-fn is_own_pool(paths: &Paths, url: &str) -> bool {
-    let Ok(cfg) = crate::config::Config::load(paths) else {
-        return false;
-    };
+/// Whether `url`, which the profile at `dir` uses, is this machine's own pool: a local address on
+/// the port its daemon says it serves (in its status cache, whatever flags or environment set it).
+/// With no cache (a stopped pool removes it), on the configured port and only for a profile
+/// connected to this machine's pool: something else, such as a tunnel, may listen there instead.
+fn is_own_pool(paths: &Paths, dir: &Path, url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else {
         return false;
     };
+    // The file as it is: the daemon's environment is not this process's.
+    let cfg = crate::config::Config::load_file(paths).unwrap_or_default();
     let host = u.host_str().unwrap_or_default();
-    let ours = host == "localhost"
+    let local = host == "localhost"
         || host
             .trim_matches(['[', ']'])
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback() || ip == cfg.host);
-    ours && u.port_or_known_default() == Some(cfg.port)
+    if !local {
+        return false;
+    }
+    let port = u.port_or_known_default();
+    let served = std::fs::read(crate::claude_code::statusline::cache_path(paths))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("port")?.as_u64());
+    if served.is_some() && served == port.map(u64::from) {
+        return true;
+    }
+    port == Some(cfg.port) && cfg.profiles.iter().any(|p| p.settings_dir == dir)
 }
 
 /// The pool segment for the profile at `dir`. Which pool that is comes from the profile's own
@@ -135,10 +148,10 @@ fn pool_segment(paths: &Paths, dir: &Path) -> String {
     let Some(url) = remote::pool_url(dir) else {
         return read_segment(paths);
     };
-    if is_own_pool(paths, &url) && crate::claude_code::statusline::cache_path(paths).exists() {
+    if is_own_pool(paths, dir, &url) {
         return read_segment(paths);
     }
-    remote::maybe_spawn_probe(paths, std::time::SystemTime::now());
+    remote::maybe_spawn_probe(paths, dir, std::time::SystemTime::now());
     remote::segment(
         &remote::read_health_cache(paths),
         &url,
@@ -611,10 +624,25 @@ mod tests {
 
         point("http://127.0.0.1:3466/");
         assert_eq!(pool_segment(&paths, &profile), "pool 4/5 · remote");
-        // This machine's own pool: its daemon's cache.
-        let port = crate::config::Config::load_file(&paths).unwrap().port;
-        point(&format!("http://127.0.0.1:{port}"));
+        // This machine's own pool, on whatever port its daemon says it serves: its cache.
+        let cache = crate::claude_code::statusline::cache_path(&paths);
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        v["port"] = json!(4999);
+        std::fs::write(&cache, v.to_string()).unwrap();
+        point("http://127.0.0.1:4999");
         assert_eq!(pool_segment(&paths, &profile), "pool 6/8 · 7d 59% used");
+        // Stopped (its cache is gone): down for a profile connected to it, while a profile that
+        // isn't may reach another pool through that port.
+        std::fs::remove_file(&cache).unwrap();
+        let mut cfg = crate::config::Config::default();
+        point(&format!("http://127.0.0.1:{}", cfg.port));
+        assert_eq!(pool_segment(&paths, &profile), "remote pool ?");
+        cfg.profiles.push(crate::config::ProfileRef {
+            id: "claude-personal".into(),
+            settings_dir: profile.clone(),
+        });
+        std::fs::write(&paths.config, toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(pool_segment(&paths, &profile), "pool down");
         // Never "pool down" for a pool nobody has checked.
         point("http://new-pool:3460");
         assert_eq!(pool_segment(&paths, &profile), "remote pool ?");
