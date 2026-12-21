@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use super::record::{HeldCron, Snapshot};
 use super::{
-    conversation, crons, deps, git, gitssh, home, pack, ship, stale, transfer, tree, AgentMove,
-    MoveCtx, MoveProfile,
+    conversation, crons, git, gitssh, home, pack, ship, transfer, tree, AgentMove, MoveCtx,
+    MoveProfile,
 };
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
@@ -33,7 +33,7 @@ use crate::fleet::proto::{
 
 /// What the session is told before it moves: the whole work tree moves ([`super::tree`]), so
 /// it is asked first to clean its build output with the project's own tool, so less has to
-/// move.
+/// move. Nothing outside it does, so it is asked to bring in what it still needs from there.
 pub const WIND_DOWN: &str = "This session is about to move to another machine. Finish or stop \
      the current step. Stop the background shells, dev servers and subagents you started. Leave \
      your schedules and loops (CronCreate, /loop) alone: they move with you. Your whole work tree \
@@ -43,7 +43,12 @@ pub const WIND_DOWN: &str = "This session is about to move to another machine. F
      what it does, and run it only if it removes build output and nothing else. Never run `git \
      clean -x`, and never delete `.env` files, notes, local settings or untracked project files. \
      If the clean would take more than about 2 minutes or needs downloads, or you are not sure \
-     what is safe to remove, skip the cleaning. Then reply with a short handover: what was \
+     what is safe to remove, skip the cleaning. Only the work tree and this conversation move: \
+     nothing outside it does (`/tmp`, the job's tmp folder, your home folder). If you still need \
+     files of your own from there, copy them into `.scratch/` at the top of the checkout, but \
+     never secrets: name those in the handover. Save what must last to git, the issue or PR, or \
+     the project's storage. Tools and machine-specific files are installed or rebuilt on the new \
+     machine. Then reply with a short handover: what was \
      running, and what you need to start again on the new machine to carry on (for example \
      'watch CI run 123 for PR 45', 'dev server on :3000').";
 
@@ -81,8 +86,6 @@ pub struct StartCmd {
     pub session_id: String,
     pub to: String,
     pub force: bool,
-    /// Carry the session's dependencies outside its checkout ([`super::deps`]).
-    pub deps: bool,
     /// Copy the files with rsync over fleet SSH ([`super::ship`]), the pack the fallback.
     pub rsync: bool,
     /// The server asks for the whole work tree ([`super::tree`]); one that doesn't is older,
@@ -137,7 +140,6 @@ pub fn start(ctx: &Arc<MoveCtx>, profile: &str, cmd: StartCmd) -> Result<()> {
             let mut rec = AgentMove::new(&cmd.move_id, &cmd.session_id, MoveSide::Source, &cmd.to);
             rec.profile = Some(profile.to_owned());
             rec.force = cmd.force;
-            rec.carry_deps = cmd.deps;
             rec.rsync = cmd.rsync;
             rec.git = Some(git);
             ctx.save(&mut rec)?;
@@ -212,46 +214,6 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     })
                     .await??;
                 }
-                if rec.carry_deps && rec.step == MoveStep::Requested {
-                    // Before the session is told: the home folders that would make the pack
-                    // too big for the server are left out (the biggest first), and the env
-                    // keys it uses are compared with Deploy's (if that is quick). With rsync
-                    // there is no pack to fit (the overall limit is checked when the files are
-                    // picked).
-                    let rsync = use_rsync(ctx, rec);
-                    let caps = if rsync {
-                        deps::Caps::RSYNC
-                    } else {
-                        deps::Caps::PACK
-                    };
-                    let (cfg, s, home, t, c, profiles, read) = (
-                        prof.dir.clone(),
-                        sid.clone(),
-                        ctx.home.clone(),
-                        top.clone(),
-                        cwd.clone(),
-                        ctx.profile_dirs(),
-                        ctx.deploy_compare.clone(),
-                    );
-                    let (left_out, differs) = tokio::task::spawn_blocking(move || {
-                        let mut found = deps_of(&cfg, &s, &home, &t, &c, &profiles, caps)?;
-                        let before: Vec<PathBuf> =
-                            found.deps.folders.iter().map(|f| f.path.clone()).collect();
-                        if !rsync {
-                            fit_pack(&mut found, &cfg, &s);
-                        }
-                        let left_out: Vec<PathBuf> = before
-                            .into_iter()
-                            .filter(|b| !found.deps.folders.iter().any(|f| f.path == *b))
-                            .collect();
-                        let differs = deploy_differs(&found.deps, &home, read, COMPARE_WITHIN);
-                        anyhow::Ok((left_out, differs))
-                    })
-                    .await??;
-                    rec.deps_left_out = left_out;
-                    rec.deps_not_compared = differs.is_none();
-                    rec.deps_differs = differs.unwrap_or_default();
-                }
                 rec.step = MoveStep::WindingDown;
                 rec.detail = None;
                 if rec.snapshot.is_none() {
@@ -321,8 +283,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 }
                 let farm = use_rsync(ctx, rec).then(|| ctx.file(&rec.id, FARM));
                 rec.rsync_done = false;
-                let (cfg, r, home) = (prof.dir.clone(), rec.clone(), ctx.home.clone());
-                let profiles = ctx.profile_dirs();
+                let (cfg, r) = (prof.dir.clone(), rec.clone());
                 let deploy = Some(ctx.deploy.clone());
                 let pack_max = ctx.timing.pack_max;
                 let (machine, out, bundle, carried) = (
@@ -336,9 +297,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     let _held = held;
                     let places = PackPlaces {
                         cfg: &cfg,
-                        home: &home,
                         deploy,
-                        profiles: &profiles,
                         pack_max,
                     };
                     make_pack(
@@ -363,21 +322,6 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     }
                     r => r?,
                 };
-                // What became of the carried home folders here is settled only once the target
-                // has them ([`stale::after_move`]); without the list nothing is touched.
-                let homes = ctx.file(&rec.id, stale::HOMES);
-                match packed.homes.filter(|h| !h.folders.is_empty()) {
-                    Some(h) => {
-                        let written = serde_json::to_vec(&h)
-                            .map_err(std::io::Error::other)
-                            .and_then(|b| crate::fsutil::atomic_write(&homes, &b, 0o600));
-                        if let Err(e) = written {
-                            tracing::warn!(move_id = %rec.id, "the carried home folders will be left as they are here: {e}");
-                            let _ = std::fs::remove_file(&homes);
-                        }
-                    }
-                    None => _ = std::fs::remove_file(&homes),
-                }
                 {
                     // The commits: pushed where they must go, or left for the target to fetch;
                     // the pack's bundle is the safety net.
@@ -416,7 +360,6 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     rec.git_note = Some(note);
                 }
                 rec.sent = packed.sent;
-                rec.deps_summary = packed.deps_summary;
                 rec.ref_name = packed.code.wip_ref.clone();
                 rec.warning = unpushed_warning(&packed.code.other_unpushed);
                 rec.code = Some(packed.code);
@@ -477,15 +420,10 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 }
                 rec.pack = Some(pack);
                 rec.step = MoveStep::Uploaded;
-                rec.detail = [
-                    rec.deps_summary.clone(),
-                    how_sent(rec),
-                    rec.git_note.clone(),
-                    rec.warning.clone(),
-                ]
-                .into_iter()
-                .flatten()
-                .reduce(|a, b| format!("{a}; {b}"));
+                rec.detail = [how_sent(rec), rec.git_note.clone(), rec.warning.clone()]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|a, b| format!("{a}; {b}"));
                 ctx.save(rec)?;
                 let _ = std::fs::remove_file(&file);
                 return Ok(());
@@ -562,14 +500,6 @@ async fn send_files(ctx: &MoveCtx, rec: &mut AgentMove, farm: &Path) -> Result<(
     };
     let _ = std::fs::remove_dir_all(&dir);
     res
-}
-
-/// Leave out the biggest home folders `found` carries until they fit the pack, with the
-/// session's conversation (in the profile at `cfg`), before the pack is made.
-pub(super) fn fit_pack(found: &mut deps::Found, cfg: &Path, sid: &str) {
-    let conv = conversation::files(cfg, sid);
-    let rest = deps::compressed_size(conv.iter().map(|(p, _)| p.as_path()));
-    found.fit(pack::PACK_MAX.saturating_sub(rest + PACK_MARGIN));
 }
 
 /// Refuse a session folder whose checkout can't move: not in one, or in the middle of a
@@ -991,12 +921,8 @@ struct Packed {
     code: git::CodeState,
     cron_ids: Vec<String>,
     skipped: Vec<crate::fleet::proto::Skipped>,
-    /// What goes with the session from outside its checkout, for the owner.
-    deps_summary: Option<String>,
     /// What was gathered to send with rsync (none for a whole pack).
     sent: Option<pack::Sent>,
-    /// The home folders it carries, as sent.
-    homes: Option<stale::Carried>,
     /// The commits go with git and `git ls-remote` showed the session's commit on the git
     /// remote: the pack carries only the work in progress, not the commits' bundle.
     seen_on_remote: bool,
@@ -1004,92 +930,11 @@ struct Packed {
     commits_in_pack: bool,
 }
 
-/// Room kept in a pack for its code bundle and ignored files when home folders are fitted in
-/// before the wind-down (the pack is checked again when it is made).
-const PACK_MARGIN: u64 = 16 << 20;
-
-/// What the session (in the profile at `cfg`) depends on outside its checkout `top`.
-pub(super) fn deps_of(
-    cfg: &Path,
-    sid: &str,
-    home: &Path,
-    top: &Path,
-    cwd: &Path,
-    profiles: &[PathBuf],
-    caps: deps::Caps,
-) -> Result<deps::Found> {
-    let transcript =
-        conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
-    deps::detect_with(
-        &transcript,
-        &deps::Places {
-            home,
-            top,
-            cwd,
-            cfg,
-            profiles,
-        },
-        caps,
-    )
-}
-
-/// The longest a source waits to compare a session's env keys with Deploy's (before the
-/// session is told anything).
-const COMPARE_WITHIN: Duration = Duration::from_secs(20);
-
-/// The env keys the session uses whose value in Deploy (read with `read`) differs from the one
-/// in its env file here: names only, the values compared by hash in memory and never kept.
-/// `None` (not compared) when Deploy can't be read here (no login for the fleet, `bw` busy, an
-/// error) or reading it takes longer than `within` (the read is left to finish on its own).
-fn deploy_differs(
-    d: &deps::Deps,
-    home: &Path,
-    read: super::DeployRead,
-    within: Duration,
-) -> Option<Vec<String>> {
-    let wanted: Vec<(PathBuf, Vec<String>)> = d
-        .env_files
-        .iter()
-        .filter(|e| !e.keys.is_empty())
-        .map(|e| (e.path.clone(), e.keys.clone()))
-        .collect();
-    if wanted.is_empty() {
-        return Some(Vec::new());
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(read());
-    });
-    // Not read (no login here, `bw` busy, an error) or not in time: not compared, and said.
-    let Ok(Ok(entries)) = rx.recv_timeout(within) else {
-        return None;
-    };
-    let digest = crate::secrets::add::digest;
-    let mut out = Vec::new();
-    for (path, keys) in wanted {
-        let Ok(text) = std::fs::read_to_string(home.join(&path)) else {
-            continue;
-        };
-        let values = crate::secrets::envfile::values(&text);
-        for k in &keys {
-            if let (Some(here), Some(there)) = (values.get(k), entries.keys.get(k)) {
-                if digest(here.expose()) != digest(there.expose()) && !out.contains(k) {
-                    out.push(k.clone());
-                }
-            }
-        }
-    }
-    Some(out)
-}
-
 /// Where [`make_pack`] looks.
 struct PackPlaces<'a> {
     cfg: &'a Path,
-    home: &'a Path,
     /// Bitwarden's Deploy collection here: a whole-tree move's env keys are checked against it.
     deploy: Option<super::DeployRead>,
-    /// The profile folders here (never carried as home folders).
-    profiles: &'a [PathBuf],
     /// The biggest pack.
     pack_max: u64,
 }
@@ -1109,7 +954,7 @@ fn make_pack(
     carried: &Path,
     farm: Option<&Path>,
 ) -> Result<Packed> {
-    let (cfg, home) = (places.cfg, places.home);
+    let cfg = places.cfg;
     let sid = rec.session_id.as_str();
     let cwd = rec
         .workdir
@@ -1144,7 +989,6 @@ fn make_pack(
         && gitssh::seen_on_remote(&top, &code.head, code.branch.as_deref());
     let transcript =
         conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
-    let picked_at = SystemTime::now();
     // The whole work tree's git-ignored files, and what stays here.
     let files: Vec<PathBuf> = g.files.iter().map(|f| f.path.clone()).collect();
     let left = g.left;
@@ -1218,30 +1062,6 @@ fn make_pack(
         .as_deref()
         .map(|j| launch_flags(cfg, j))
         .unwrap_or_default();
-    let mut found = if rec.carry_deps {
-        let caps = if farm.is_some() {
-            deps::Caps::RSYNC
-        } else {
-            deps::Caps::PACK
-        };
-        let mut f = deps_of(cfg, sid, home, &top, &cwd, places.profiles, caps)?;
-        let why = format!(
-            "it would make the move's pack over its {} limit",
-            deps::mib(pack::PACK_MAX)
-        );
-        for left in &rec.deps_left_out {
-            f.drop_folder(left, &why);
-        }
-        if farm.is_none() && rec.rsync {
-            // Meant for rsync, so not fitted before the wind-down: fitted to the pack now.
-            fit_pack(&mut f, cfg, sid);
-        }
-        f.deps.deploy_differs = rec.deps_differs.clone();
-        f.deps.deploy_not_compared = rec.deps_not_compared;
-        Some(f)
-    } else {
-        None
-    };
     if let Some(farm) = farm {
         let _ = std::fs::remove_dir_all(farm);
         super::create_dirs(farm).map_err(|e| {
@@ -1290,73 +1110,51 @@ fn make_pack(
             pinned,
             color,
             order,
-            deps: found.as_ref().map(|f| f.deps.clone()),
             sent: None,
             tree: Some(whole),
             git: Some(git_way),
         },
     };
     if let Some(farm) = farm {
-        let sent = gather(
-            farm,
-            &top,
-            &files,
-            &conv,
-            found.as_mut(),
-            &mut manifest,
-            ship::RSYNC_MAX,
-        )?;
+        let sent = gather(farm, &top, &files, &conv, ship::RSYNC_MAX)?;
         manifest.extra.sent = Some(sent.clone());
         pack::write_manifest(&manifest, out)?;
-        let deps_summary = found.as_ref().and_then(|f| f.deps.summary());
         let mut skipped = left;
         skipped.truncate(SKIPPED_MAX);
         return Ok(Packed {
             code,
             cron_ids: durable.into_iter().map(|(_, t)| t.id).collect(),
             skipped,
-            deps_summary,
             sent: Some(sent),
-            homes: found
-                .as_ref()
-                .map(|f| stale::Carried::of(&f.deps, picked_at)),
             seen_on_remote,
             commits_in_pack: !seen_on_remote,
         });
     }
-    // Over the server's limit with home folders in it: the biggest goes, and it is made again.
     let mut commits_in_pack = !seen_on_remote;
     let mut bundled = bundled;
     let written = loop {
-        let entries = found.as_ref().map(|f| f.entries.as_slice()).unwrap_or(&[]);
         let w = pack::write_files_within(
             &manifest,
             bundled.then_some(bundle),
             &top,
             &files,
             &conv,
-            entries,
             out,
             places.pack_max,
         );
         let over = matches!(&w, Err(e) if e.downcast_ref::<pack::OverCap>().is_some());
-        let dropped = over && found.as_mut().is_some_and(|f| f.drop_biggest());
-        match found.as_ref() {
-            Some(f) if dropped => {
-                manifest.extra.deps = Some(f.deps.clone());
-            }
+        match w {
             // The commits' bundle, a safety net when they go with git, is what can go next:
             // they come with git alone then (the target asks for the git remote if it must).
-            _ if over && commits_in_pack => {
+            Err(_) if over && commits_in_pack => {
                 tracing::info!(move_id = %rec.id, "the commits' bundle does not fit the pack; they go with git alone");
                 let _ = std::fs::remove_file(bundle);
                 bundled = git::bundle_wip(&code, bundle)?;
                 commits_in_pack = false;
             }
-            _ => break w,
+            w => break w,
         }
     };
-    let deps_summary = found.as_ref().and_then(|f| f.deps.summary());
     let _ = std::fs::remove_file(bundle);
     written?;
     let mut skipped = left;
@@ -1365,59 +1163,34 @@ fn make_pack(
         code,
         cron_ids: durable.into_iter().map(|(_, t)| t.id).collect(),
         skipped,
-        deps_summary,
         sent: None,
-        homes: found
-            .as_ref()
-            .map(|f| stale::Carried::of(&f.deps, picked_at)),
         seen_on_remote,
         commits_in_pack,
     })
 }
 
-/// Gather the files to send with rsync in `farm` (the code bundle is there already): first,
-/// within `max` ([`ship::RSYNC_MAX`]) in all, leaving out the biggest home folders `found`
-/// carries (said in the manifest's dependencies) until they fit; still over it, a
-/// [`ship::Fallback`].
+/// Gather the files to send with rsync in `farm` (the code bundle is there already), within
+/// `max` ([`ship::RSYNC_MAX`]) in all; over it, a [`ship::Fallback`].
 fn gather(
     farm: &Path,
     top: &Path,
     ignored: &[PathBuf],
     conv: &[(PathBuf, PathBuf)],
-    mut found: Option<&mut deps::Found>,
-    manifest: &mut pack::Manifest,
     max: u64,
 ) -> Result<pack::Sent> {
     let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-    let fixed: u64 = size(&farm.join("code.bundle"))
+    let total: u64 = size(&farm.join("code.bundle"))
         + ignored.iter().map(|r| size(&top.join(r))).sum::<u64>()
         + conv.iter().map(|(p, _)| size(p)).sum::<u64>();
-    let why = format!("over the {} a move copies with rsync", ship::size_word(max));
-    loop {
-        let deps: u64 = found
-            .as_deref()
-            .map_or(0, |f| f.entries.iter().map(|(p, _)| size(p)).sum());
-        if fixed + deps <= max {
-            break;
-        }
-        let dropped = match found.as_deref_mut() {
-            Some(f) => {
-                let d = f.drop_biggest_for(&why);
-                manifest.extra.deps = Some(f.deps.clone());
-                d
-            }
-            None => false,
-        };
-        if !dropped {
-            return Err(ship::Fallback(format!(
-                "the session's files come to {}, {why}",
-                ship::size_word(fixed + deps)
-            ))
-            .into());
-        }
+    if total > max {
+        return Err(ship::Fallback(format!(
+            "the session's files come to {}, over the {} a move copies with rsync",
+            ship::size_word(total),
+            ship::size_word(max)
+        ))
+        .into());
     }
-    let entries = found.as_deref().map_or(&[][..], |f| f.entries.as_slice());
-    ship::farm(farm, top, ignored, conv, entries).map_err(|e| {
+    ship::farm(farm, top, ignored, conv).map_err(|e| {
         ship::Fallback(format!("gathering the files to send: {}", e.root_cause())).into()
     })
 }
@@ -1543,7 +1316,6 @@ fn drop_leftovers(ctx: &MoveCtx, rec: &AgentMove) {
     let _ = std::fs::remove_file(ctx.file(&rec.id, "pack"));
     let _ = std::fs::remove_file(ctx.file(&rec.id, "bundle"));
     let _ = std::fs::remove_file(ctx.file(&rec.id, CARRIED));
-    let _ = std::fs::remove_file(ctx.file(&rec.id, stale::HOMES));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, FARM));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, SSH_DIR));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, GIT_SSH_DIR));
@@ -1705,18 +1477,6 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         tokio::time::sleep(wait).await;
         wait *= 2;
     };
-    // The target runs the session (the server finishes a move only then), so it has the home
-    // folders the move carried: their old copies here are renamed or marked. Not for a session
-    // that came back: a newer move put them back.
-    let homes = match res {
-        Ok(Cleaned::CameBack) => {
-            let _ = std::fs::remove_file(ctx.file(id, stale::HOMES));
-            None
-        }
-        _ => stale::after_move(ctx, &mut rec)
-            .await
-            .map(|n| super::server_note(&n)),
-    };
     // The move's temporary branch on the git remote, if the target left it (swept before the
     // cleanup too, while the checkout was there).
     let branch_kept = branch_kept && sweep_branches(ctx, id).await;
@@ -1782,10 +1542,8 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         rec.kept = job.is_some();
         rec.kept_job = job.map(|(_, p)| p);
     }
-    for n in homes
-        .into_iter()
-        .chain(branch_kept.then(|| branch_left(id)))
-    {
+    if branch_kept {
+        let n = branch_left(id);
         rec.detail = Some(match rec.detail.take() {
             Some(d) => format!("{d}; {n}"),
             None => n,
@@ -2218,111 +1976,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gathering_for_rsync_leaves_out_the_biggest_home_folders_then_falls_back() {
+    fn gathering_for_rsync_falls_back_over_its_limit() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let put = |p: &Path, n: usize| {
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, vec![b'x'; n]).unwrap();
-        };
-        let top = root.join("top");
-        put(&top.join("notes/a.md"), 100);
-        put(&root.join("home/.big/x"), 5000);
-        put(&root.join("home/.small/y"), 50);
-        let farm = root.join("m.out");
-        let mut found = deps::Found {
-            deps: deps::Deps {
-                folders: vec![
-                    deps::Folder {
-                        path: ".big".into(),
-                        files: 1,
-                        bytes: 5000,
-                    },
-                    deps::Folder {
-                        path: ".small".into(),
-                        files: 1,
-                        bytes: 50,
-                    },
-                ],
-                home_files: vec![".big/x".into(), ".small/y".into()],
-                ..Default::default()
-            },
-            entries: vec![
-                (root.join("home/.big/x"), "home/.big/x".into()),
-                (root.join("home/.small/y"), "home/.small/y".into()),
-            ],
-        };
-        let mut m: pack::Manifest = serde_json::from_value(serde_json::json!({
-            "version": 1, "move_id": "m1", "session_id": "s", "name": "n",
-            "from_machine": "laptop", "old_cwd": "/Users/me/git/demo",
-        }))
-        .unwrap();
+        let top = tmp.path().join("top");
+        std::fs::create_dir_all(top.join("notes")).unwrap();
+        std::fs::write(top.join("notes/a.md"), [b'x'; 100]).unwrap();
+        let farm = tmp.path().join("m.out");
         std::fs::create_dir(&farm).unwrap();
         let notes = [PathBuf::from("notes/a.md")];
-        let sent = gather(&farm, &top, &notes, &[], Some(&mut found), &mut m, 1000).unwrap();
+        let e = gather(&farm, &top, &notes, &[], 99).unwrap_err();
+        assert!(e.downcast_ref::<ship::Fallback>().is_some(), "{e:#}");
+        let sent = gather(&farm, &top, &notes, &[], 100).unwrap();
         assert_eq!(
             sent,
             pack::Sent {
-                files: 2,
-                bytes: 150
+                files: 1,
+                bytes: 100
             }
-        );
-        assert!(farm.join("home/.small/y").exists() && !farm.join("home/.big").exists());
-        let d = m.extra.deps.clone().unwrap();
-        assert_eq!(d.folders.len(), 1);
-        assert!(
-            d.not_carried
-                .iter()
-                .any(|n| n.path == "~/.big/" && n.why.contains("a move copies with rsync")),
-            "{:?}",
-            d.not_carried
-        );
-        // The checkout's own files alone over the limit: the pack instead.
-        let farm2 = root.join("m2.out");
-        std::fs::create_dir(&farm2).unwrap();
-        let e = gather(&farm2, &top, &notes, &[], None, &mut m, 10).unwrap_err();
-        assert!(e.downcast_ref::<ship::Fallback>().is_some(), "{e:#}");
-    }
-
-    #[test]
-    fn a_deploy_that_cant_be_read_is_not_compared() {
-        use crate::secrets::{Entries, Keys, Secret};
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join(".infra.env"),
-            "export A=here\nexport B=same\n",
-        )
-        .unwrap();
-        let d = deps::Deps {
-            env_files: vec![deps::EnvNeed {
-                path: ".infra.env".into(),
-                keys: vec!["A".into(), "B".into()],
-            }],
-            ..deps::Deps::default()
-        };
-        let busy: super::super::DeployRead =
-            Arc::new(|| Err(crate::secrets::bw::Busy(Duration::ZERO).into()));
-        assert_eq!(deploy_differs(&d, tmp.path(), busy, COMPARE_WITHIN), None);
-        let slow: super::super::DeployRead = Arc::new(|| {
-            std::thread::sleep(Duration::from_secs(2));
-            Ok(Entries::default())
-        });
-        assert_eq!(
-            deploy_differs(&d, tmp.path(), slow, Duration::from_millis(50)),
-            None
-        );
-        let read: super::super::DeployRead = Arc::new(|| {
-            Ok(Entries {
-                keys: Keys::from(std::collections::BTreeMap::from([
-                    ("A".to_owned(), Secret::new("there")),
-                    ("B".to_owned(), Secret::new(" same ")),
-                ])),
-                files: Default::default(),
-            })
-        });
-        assert_eq!(
-            deploy_differs(&d, tmp.path(), read, COMPARE_WITHIN),
-            Some(vec!["A".to_owned()])
         );
     }
 
@@ -2521,6 +2191,10 @@ mod tests {
             "never delete `.env` files, notes, local settings or untracked project files",
             "more than about 2 minutes or needs downloads",
             "skip the cleaning",
+            // Nothing outside the work tree comes: what it needs from there it brings in.
+            "nothing outside it does (`/tmp`, the job's tmp folder, your home folder)",
+            "copy them into `.scratch/` at the top of the checkout, but never secrets",
+            "are installed or rebuilt on the new machine",
         ] {
             assert!(t.contains(must), "{must}: {t}");
         }

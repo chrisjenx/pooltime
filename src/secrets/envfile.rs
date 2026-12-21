@@ -1,5 +1,5 @@
 //! Shell-style env files (`~/.infra.env`, `.env`): `NAME=value` lines, optionally `export`ed,
-//! that sessions `source` or read. A moved session's keys are restored into one on the target
+//! that sessions `source` or read. The keys of a moved checkout's env file are restored on the target
 //! ([`merge`]), never by copying the file; `pooltime secrets add` reads values out of one on the
 //! owner's machine ([`values`]). Names are never secret; values are only ever held as
 //! [`Secret`]s and never shown.

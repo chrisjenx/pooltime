@@ -413,14 +413,6 @@ fn machine_in(
         Arc::new(Notify::new()),
     );
     ctx.timing = timing(wind_down);
-    // No process has a home folder open (a real `lsof` may be missing on a test machine).
-    std::fs::write(fake.join("lsof"), "#!/bin/sh\nexit 1\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(fake.join("lsof"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-    }
-    ctx.lsof = fake.join("lsof");
     if let Some(d) = deploy {
         ctx.deploy_compare = d.clone();
         ctx.deploy = d;
@@ -657,7 +649,6 @@ impl World {
                 session_id: self.sid.clone(),
                 to: "mini-1".into(),
                 force,
-                deps: false,
                 rsync: false,
                 tree: true,
                 git: self.git_plan(),
@@ -804,7 +795,6 @@ async fn wind_down_timeout_fails_and_unlocks() {
             session_id: w.sid.clone(),
             to: "mini-1".into(),
             force: false,
-            deps: false,
             rsync: false,
             tree: true,
             git: w.git_plan(),
@@ -2942,495 +2932,307 @@ async fn a_changed_home_gets_a_new_worktree() {
     lock::clear_moving(&w.sid);
 }
 
-/// The case the owner hit: a session in a main checkout using a state folder in home (with a
-/// private key a tool reads), three keys of a shared env file, its project memory and the
-/// profile's rules. All of it goes; the key and the env keys come from Deploy, never the pack.
+/// A session that named a hidden home folder, a home env file and `/tmp` paths in its
+/// transcript: the move carries none of them, never asks Deploy about them, and leaves the
+/// source's copies as they are. Nor does its project memory or the profile's rules go.
 #[tokio::test]
-async fn a_move_carries_what_the_session_uses_outside_its_checkout() {
-    use crate::secrets::{Entries, Keys, Secret};
+async fn a_move_carries_nothing_from_outside_the_checkout() {
     let mut w = World::new(false, false, Duration::from_secs(20)).await;
     let home = w.root.join("home");
     let st = home.join(".app-state");
-    write(&st.join("results/r1.json"), "{\"ok\":true}");
-    write(&st.join("tools/run.sh"), "#!/usr/bin/env python3\n");
-    write(&st.join("signing"), "K".repeat(64).as_str());
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(st.join("signing"), std::fs::Permissions::from_mode(0o600))
-            .unwrap();
-    }
-    write(
-        &home.join(".infra.env"),
-        "export A_TOKEN=VALUE-A-FAKE\nexport B_TOKEN=VALUE-B-FAKE\nexport C_TOKEN=VALUE-C-FAKE\nexport UNRELATED=VALUE-U-FAKE\n",
-    );
+    let tmp = w.root.join("tmp/job/notes.txt");
     let main = w.repo.canonicalize().unwrap();
-    write(
-        &crate::fleet::agent::sync::memory_dir(&w.src.cfg, &main).join("MEMORY.md"),
-        "- the deploy needs the signing key\n",
-    );
-    write(&w.src.cfg.join("rules/house.md"), "a rule\n");
+    let outside = [
+        (st.join("results/r1.json"), "{\"ok\":true}"),
+        (st.join("signing"), "FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000"),
+        (home.join(".infra.env"), "export A_TOKEN=VALUE-A-FAKE\n"),
+        (tmp.clone(), "scratch\n"),
+        (
+            crate::fleet::agent::sync::memory_dir(&w.src.cfg, &main).join("MEMORY.md"),
+            "- the deploy needs the signing key\n",
+        ),
+        (w.src.cfg.join("rules/house.md"), "a rule\n"),
+    ];
+    for (p, body) in &outside {
+        write(p, body);
+    }
     w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
-        {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "source ~/.infra.env && cd ~/.app-state && ./tools/run.sh \"$A_TOKEN\" \"$B_TOKEN\" \"$C_TOKEN\""}},
+        {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": format!("source ~/.infra.env && cd ~/.app-state && ./run.sh \"$A_TOKEN\" > /tmp/out.txt; cat {}", tmp.display())}},
         {"type": "tool_use", "id": "t10", "name": "Read", "input": {"file_path": st.join("results/r1.json")}}
     ]}})]);
-
-    // Two targets with their own home folders: one whose Deploy lacks a key, one with all.
-    let deploy = |with_c: bool| -> DeployRead {
-        Arc::new(move || {
-            let mut keys = BTreeMap::from([
-                ("A_TOKEN".to_owned(), Secret::new("VALUE-A-FAKE")),
-                ("B_TOKEN".to_owned(), Secret::new("VALUE-B-FAKE")),
-            ]);
-            if with_c {
-                keys.insert("C_TOKEN".to_owned(), Secret::new("VALUE-C-FAKE"));
+    let listing = |dir: &Path| {
+        let mut all = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(e.path());
+                }
+                all.push(e.path());
             }
-            use base64::Engine as _;
-            Ok(Entries {
-                keys: Keys::from(keys),
-                files: BTreeMap::from([(
-                    "file:~/.app-state/signing".to_owned(),
-                    Secret::new(base64::engine::general_purpose::STANDARD.encode("K".repeat(64))),
-                )]),
-            })
-        })
+        }
+        all.sort();
+        all
     };
+    let before = listing(&home);
+    // Reading Deploy at all, on either side, fails the test.
+    let never: DeployRead = Arc::new(|| panic!("Deploy was read"));
     let home2 = w.root.join("home2");
-    let transcript = w.transcript();
-    let repos = BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]);
-    let lacking = machine_in(
-        &w.root,
-        "mini-2",
-        &w.link,
-        &transcript,
-        &w.tgt_repo,
-        repos.clone(),
-        Duration::from_secs(20),
-        &w.root.join("home3"),
-        Some(deploy(false)),
-    );
+    std::fs::create_dir_all(&home2).unwrap();
     w.tgt = machine_in(
         &w.root,
         "mini-1",
         &w.link,
-        &transcript,
+        &w.transcript(),
         &w.tgt_repo,
-        repos,
+        BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
         Duration::from_secs(20),
         &home2,
-        Some(deploy(true)),
+        Some(never.clone()),
     );
     std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
-
-    source::start(
-        &w.src.ctx,
-        "default",
-        StartCmd {
-            move_id: w.move_id(),
-            session_id: w.sid.clone(),
-            to: "mini-1".into(),
-            force: true,
-            deps: true,
-            rsync: false,
-            tree: true,
-            git: w.git_plan(),
-        },
-    )
-    .unwrap();
+    let mut c = clone_ctx(&w.src.ctx);
+    (c.deploy, c.deploy_compare) = (never.clone(), never);
+    w.src.ctx = Arc::new(c);
+    w.start(true);
     let id = w.move_id();
     let up = w.src.settle(&id).await;
     assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
     let said = up.detail.clone().unwrap_or_default();
     assert!(
-        said.contains("carrying ~/.app-state/")
-            && said.contains("project memory, rules, 4 secrets from Deploy"),
+        !said.contains("carrying") && !said.contains("app-state"),
         "{said}"
     );
-    // The pack holds the folder, memory and rules, and no secret.
+    // The pack, as sent (every entry's name, and the manifest).
     let pack = up.pack.clone().unwrap();
     let bytes = w.store.lock().unwrap().uploads[&pack.upload_id].bytes();
-    let pf = w.root.join("pack-check.zst");
-    std::fs::write(&pf, bytes).unwrap();
-    let into = w.root.join("pack-check");
-    let m = pack::read(&pf, &into).unwrap();
-    assert!(into.join("home/.app-state/results/r1.json").is_file());
-    assert!(into.join("memory/0/MEMORY.md").is_file());
-    assert!(into.join("rules/house.md").is_file());
-    assert!(!into.join("home/.app-state/signing").exists());
-    assert!(!into.join("home/.infra.env").exists());
+    let mut ar = tar::Archive::new(zstd::Decoder::new(&bytes[..]).unwrap());
+    for e in ar.entries().unwrap() {
+        let p = e.unwrap().path().unwrap().into_owned();
+        assert!(super::pack::allowed(&p), "{}", p.display());
+        let name = p.to_string_lossy();
+        assert!(
+            ![
+                "app-state",
+                "infra.env",
+                "MEMORY.md",
+                "house.md",
+                "notes.txt"
+            ]
+            .iter()
+            .any(|n| name.contains(n)),
+            "{name}"
+        );
+    }
+    let (_, into) = uploaded_pack(&w, &up, "pack-check");
     let manifest = std::fs::read_to_string(into.join("manifest.json")).unwrap();
-    assert!(!manifest.contains("VALUE-"), "no value in the manifest");
-    assert_eq!(
-        m.extra.deps.as_ref().unwrap().secret_files,
-        [PathBuf::from(".app-state/signing")]
-    );
+    for n in ["app-state", "infra", "A_TOKEN", "signing", "\"deps\""] {
+        assert!(!manifest.contains(n), "{n}: {manifest}");
+    }
 
-    // Deploy lacks C_TOKEN: that target stops before anything is made, naming it.
-    target::unpack(&lacking.ctx, w.unpack_cmd(pack.clone())).unwrap();
-    let failed = lacking.settle(&id).await;
-    assert_eq!(failed.step, MoveStep::Failed);
-    let err = failed.error.unwrap();
-    assert!(
-        err.contains("pooltime secrets add Deploy --env '~/.infra.env:C_TOKEN'"),
-        "{err}"
-    );
-    assert!(!err.contains("VALUE-") && !err.contains("A_TOKEN"), "{err}");
-    assert!(!w.root.join("home3/.app-state").exists());
-
-    // The other one has it all.
     target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
     let rec = w.tgt.settle(&id).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
-    assert_eq!(
-        std::fs::read_to_string(home2.join(".app-state/results/r1.json")).unwrap(),
-        "{\"ok\":true}"
-    );
-    let key = home2.join(".app-state/signing");
-    assert_eq!(std::fs::read_to_string(&key).unwrap(), "K".repeat(64));
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    let env = std::fs::read_to_string(home2.join(".infra.env")).unwrap();
-    for k in [
-        "A_TOKEN=VALUE-A-FAKE",
-        "B_TOKEN=VALUE-B-FAKE",
-        "C_TOKEN=VALUE-C-FAKE",
-    ] {
-        assert!(env.contains(k), "{env}");
-    }
-    assert!(!env.contains("UNRELATED"), "only the keys it uses: {env}");
-    // Memory under the target's own path for the repo.
-    let tmain = w.tgt_repo.canonicalize().unwrap();
-    let mem = crate::fleet::agent::sync::memory_dir(&w.tgt.cfg, &tmain).join("MEMORY.md");
-    assert!(mem.is_file(), "{}", mem.display());
-    assert!(w.tgt.cfg.join("rules/house.md").is_file());
-
-    // The note says what came and from where, never a value.
     target::go(&w.tgt.ctx, &id).unwrap();
     let done = w.tgt.settle(&id).await;
     assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+    let written: Vec<PathBuf> = listing(&home2);
+    assert!(written.is_empty(), "{written:?}");
+    assert!(!w.tgt.cfg.join("rules").exists());
+    let tmain = w.tgt_repo.canonicalize().unwrap();
+    assert!(!crate::fleet::agent::sync::memory_dir(&w.tgt.cfg, &tmain).exists());
+    // The session is told, in one line, and nothing of what it used is named.
     let calls = w.tgt.calls();
     let line = &calls[index_of(&calls, &format!("--bg --resume {}", w.sid))];
     assert!(
-        line.contains("These came with you from laptop, at the same paths: `~/.app-state/`"),
+        line.contains(
+            "Files outside the work tree did not come: reinstall or rebuild what you need."
+        ),
         "{line}"
     );
     assert!(
-        line.contains("Restored from Bitwarden's Deploy collection"),
+        !line.contains("app-state") && !line.contains("infra"),
         "{line}"
     );
-    assert!(
-        line.contains("A_TOKEN, B_TOKEN, C_TOKEN in `~/.infra.env`"),
-        "{line}"
-    );
-    assert!(!line.contains("VALUE-"), "{line}");
-    lock::clear_moving(&w.sid);
-}
 
-/// An abort after the target got the session ready takes its restored files back out.
-#[tokio::test]
-async fn an_abort_undoes_restored_dependencies() {
-    use crate::secrets::{Entries, Secret};
-    let mut w = World::new(false, false, Duration::from_secs(20)).await;
-    let st = w.root.join("home/.app-state");
-    write(&st.join("results/r1.json"), "{}");
-    write(&st.join("signing"), "FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(st.join("signing"), std::fs::Permissions::from_mode(0o600))
-            .unwrap();
+    // The source, once it has cleaned up: every file where it was, as it was, no marker.
+    source::finish(&w.src.ctx, &id).unwrap();
+    let done = w.src.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+    assert_eq!(listing(&home), before);
+    for (p, body) in &outside {
+        assert_eq!(&std::fs::read_to_string(p).unwrap(), body);
     }
-    w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
-        {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "ls ~/.app-state/results"}}
-    ]}})]);
-    let home2 = w.root.join("home2");
-    let deploy: DeployRead = Arc::new(|| {
-        use base64::Engine as _;
-        Ok(Entries {
-            keys: Default::default(),
-            files: BTreeMap::from([(
-                "file:~/.app-state/signing".to_owned(),
-                Secret::new(
-                    base64::engine::general_purpose::STANDARD
-                        .encode("FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000"),
-                ),
-            )]),
-        })
-    });
-    let transcript = w.transcript();
-    w.tgt = machine_in(
-        &w.root,
-        "mini-1",
-        &w.link,
-        &transcript,
-        &w.tgt_repo,
-        BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
-        Duration::from_secs(20),
-        &home2,
-        Some(deploy),
-    );
-    std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
-    source::start(
-        &w.src.ctx,
-        "default",
-        StartCmd {
-            move_id: w.move_id(),
-            session_id: w.sid.clone(),
-            to: "mini-1".into(),
-            force: true,
-            deps: true,
-            rsync: false,
-            tree: true,
-            git: w.git_plan(),
-        },
-    )
-    .unwrap();
-    let id = w.move_id();
-    let up = w.src.settle(&id).await;
-    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
-    let pack = up.pack.unwrap();
-    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack.clone())).unwrap();
-    let mut rec = w.tgt.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
-    assert!(home2.join(".app-state/signing").is_file());
-    assert!(home2.join(".app-state/results/r1.json").is_file());
-    // Cut off by a restart while it put them back (its record says nothing was written): the
-    // journal undoes the first try, and the second puts all of it back, the key too.
-    rec.step = MoveStep::Unpacking;
-    rec.deps_written = None;
-    w.tgt.ctx.save(&mut rec).unwrap();
-    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
-    let rec = w.tgt.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
-    assert_eq!(
-        std::fs::read_to_string(home2.join(".app-state/signing")).unwrap(),
-        "FAKEKEYFAKEKEYFAKEKEYFAKEKEY0000"
-    );
-    assert!(home2.join(".app-state/results/r1.json").is_file());
-    target::abort(&w.tgt.ctx, &id).unwrap();
-    let gone = w.tgt.settle(&id).await;
-    assert_eq!(gone.step, MoveStep::Aborted, "{:?}", gone.error);
-    assert!(!home2.join(".app-state/signing").exists());
-    assert!(!home2.join(".app-state/results/r1.json").exists());
-    assert!(
-        !home2.join(".app-state").exists(),
-        "the folders the move made go too"
-    );
     lock::clear_moving(&w.sid);
 }
 
-/// A move that carried a home folder: the source's copy is untouched until the target runs
-/// the session; then, used by no other session here, it is renamed with a marker saying where
-/// it went, and the note says so. Used by another session, it only gets the marker. A move
-/// given up never touches it.
-#[tokio::test]
-async fn the_source_renames_or_marks_a_carried_home_folder_once_the_target_has_it() {
-    for (other_uses_it, abort) in [(false, false), (true, false), (false, true)] {
-        let mut w = World::new(false, false, Duration::from_secs(20)).await;
-        let st = w.root.join("home/.example-state");
-        write(&st.join("ledger.json"), "{\"last\":1}");
-        w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cat ~/.example-state/ledger.json"}}
-        ]}})]);
-        if other_uses_it {
-            // Another session in the same profile, stopped, that used the folder too.
-            let other = "e81e0000-1111-4222-8333-444455556666";
-            write(
-                &w.src
-                    .cfg
-                    .join("projects/-elsewhere")
-                    .join(format!("{other}.jsonl")),
-                &format!(
-                    "{}\n",
-                    json!({"type": "assistant", "cwd": "/tmp", "message": {"role": "assistant", "content": [
-                        {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": st.join("ledger.json")}}
-                    ]}})
-                ),
-            );
-            let mut rows: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(w.src.fake.join("agents-stopped.json")).unwrap(),
-            )
-            .unwrap();
-            rows.as_array_mut().unwrap().push(json!({"id": "e81e0000", "sessionId": other, "name": "other", "cwd": "/tmp", "kind": "background", "state": "done"}));
-            std::fs::write(w.src.fake.join("agents-stopped.json"), rows.to_string()).unwrap();
+/// The pack an older source would have made of the one `up` uploaded: with home folders,
+/// project memory, rules and what its manifest said of them. Uploaded as this one's.
+async fn as_an_older_source(w: &World, up: &AgentMove, rsync: bool) -> PackRef {
+    let (_, dir) = uploaded_pack(w, up, "older");
+    let mut m: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    m["deps"] = json!({
+        "folders": [{"path": ".app-state", "files": 1, "bytes": 2}],
+        "home_files": [".app-state/r1.json"],
+        "secret_files": [".app-state/signing"],
+        "env_files": [{"path": ".infra.env", "keys": ["A_TOKEN"]}],
+        "memory": ["0/MEMORY.md"],
+        "rules": ["house.md"],
+        "tools": ["build/app"],
+        "toolchains": ["JDK"],
+        "not_carried": [{"path": "~/Documents", "bytes": 0, "why": "not a hidden folder"}],
+        "deploy_not_compared": true,
+    });
+    let parts = [
+        ("home/.app-state/r1.json", "{}"),
+        ("memory/0/MEMORY.md", "- a note\n"),
+        ("rules/house.md", "a rule\n"),
+    ];
+    if rsync {
+        // They came with the other files, into the target's inbox.
+        let n = m["sent"]["files"].as_u64().unwrap();
+        m["sent"]["files"] = (n + parts.len() as u64).into();
+        for (name, body) in parts {
+            write(&w.tgt.ctx.file(&up.id, "in").join(name), body);
         }
-        let home2 = w.root.join("home2");
-        let transcript = w.transcript();
-        w.tgt = machine_in(
-            &w.root,
-            "mini-1",
-            &w.link,
-            &transcript,
-            &w.tgt_repo,
-            BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
-            Duration::from_secs(20),
-            &home2,
-            None,
-        );
-        std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
-        source::start(
-            &w.src.ctx,
-            "default",
-            StartCmd {
-                move_id: w.move_id(),
-                session_id: w.sid.clone(),
-                to: "mini-1".into(),
-                force: true,
-                deps: true,
-                rsync: false,
-                tree: true,
-                git: w.git_plan(),
-            },
-        )
-        .unwrap();
-        let id = w.move_id();
-        let up = w.src.settle(&id).await;
-        assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
-        let homes = w.src.ctx.file(&id, stale::HOMES);
-        assert!(homes.is_file());
-        // Not before the target has it.
-        assert!(st.join("ledger.json").is_file() && !st.join(stale::MARKER).exists());
-        if abort {
-            source::abort(&w.src.ctx, &id, None).unwrap();
-            let gone = w.src.settle(&id).await;
-            assert_eq!(gone.step, MoveStep::Aborted, "{:?}", gone.error);
-            assert!(st.join("ledger.json").is_file() && !st.join(stale::MARKER).exists());
-            assert!(!homes.exists());
-            lock::clear_moving(&w.sid);
+    } else {
+        for (name, body) in parts {
+            write(&dir.join(name), body);
+        }
+    }
+    std::fs::write(dir.join("manifest.json"), m.to_string()).unwrap();
+    let out = w.root.join("older.tar.zst");
+    let enc = zstd::Encoder::new(std::fs::File::create(&out).unwrap(), 3).unwrap();
+    let mut tar = tar::Builder::new(enc);
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            } else {
+                tar.append_path_with_name(e.path(), e.path().strip_prefix(&dir).unwrap())
+                    .unwrap();
+            }
+        }
+    }
+    tar.into_inner().unwrap().finish().unwrap();
+    upload(w, &out).await
+}
+
+/// An older source's home folders, memory, rules and dependencies: passed over, whichever way
+/// they came, and the move goes on.
+#[tokio::test]
+async fn an_older_sources_files_from_outside_the_checkout_are_ignored() {
+    for rsync in [false, true] {
+        if rsync && !have_rsync() {
+            eprintln!("rsync is not installed: skipped");
             continue;
         }
-        target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
-        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
-        target::go(&w.tgt.ctx, &id).unwrap();
-        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
-        assert!(home2.join(".example-state/ledger.json").is_file());
-
-        source::finish(&w.src.ctx, &id).unwrap();
-        let done = w.src.settle(&id).await;
-        assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
-        let note = done.detail.clone().unwrap_or_default();
-        let home = w.root.join("home");
-        let moved: Vec<PathBuf> = std::fs::read_dir(&home)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.to_string_lossy().contains(".example-state.moved-"))
-            .collect();
-        let marked_at = if other_uses_it {
-            assert!(moved.is_empty(), "{moved:?}");
-            assert!(
-                note.contains("~/.example-state/ stays here, marked as moved to mini-1 (a session or a process here uses it)"),
-                "{note}"
-            );
-            st.clone()
-        } else {
-            assert_eq!(moved.len(), 1, "{moved:?}");
-            assert!(!st.exists());
-            assert!(
-                note.contains("~/.example-state/ was renamed ~/.example-state.moved-")
-                    && note.contains("on mini-1"),
-                "{note}"
-            );
-            moved[0].clone()
-        };
-        assert!(marked_at.join("ledger.json").is_file());
-        let marker: stale::Marker =
-            serde_json::from_slice(&std::fs::read(marked_at.join(stale::MARKER)).unwrap()).unwrap();
-        assert_eq!(
-            (marker.to.as_str(), marker.move_id.as_str()),
-            ("mini-1", id.as_str())
-        );
-        assert_eq!(marker.renamed, !other_uses_it);
-        assert!(!homes.exists());
-        assert!(!note.contains(&w.root.display().to_string()), "{note}");
-        // Finishing again does nothing more and says the same.
-        source::finish(&w.src.ctx, &id).unwrap();
-        assert_eq!(w.src.settle(&id).await.detail.unwrap_or_default(), note);
-        lock::clear_moving(&w.sid);
-    }
-}
-
-/// The session coming back to the source before its home folders are settled leaves them as
-/// they are: by a newer move that resumed it here, or by running here again.
-#[tokio::test]
-async fn a_session_back_on_the_source_keeps_its_home_folders() {
-    for by_move in [true, false] {
-        let mut w = World::new(false, false, Duration::from_secs(20)).await;
-        let st = w.root.join("home/.example-state");
-        write(&st.join("ledger.json"), "{\"last\":1}");
-        w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cat ~/.example-state/ledger.json"}}
-        ]}})]);
+        let mut w = World::new(true, false, Duration::from_secs(20)).await;
         let home2 = w.root.join("home2");
-        let transcript = w.transcript();
+        std::fs::create_dir_all(&home2).unwrap();
         w.tgt = machine_in(
             &w.root,
             "mini-1",
             &w.link,
-            &transcript,
+            &w.transcript(),
             &w.tgt_repo,
             BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
             Duration::from_secs(20),
             &home2,
-            None,
+            Some(Arc::new(|| panic!("Deploy was read"))),
         );
         std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
-        source::start(
-            &w.src.ctx,
-            "default",
-            StartCmd {
-                move_id: w.move_id(),
-                session_id: w.sid.clone(),
-                to: "mini-1".into(),
-                force: true,
-                deps: true,
-                rsync: false,
-                tree: true,
-                git: w.git_plan(),
-            },
-        )
-        .unwrap();
+        let src = shipping(&w.src, rsync.then(|| local_ship(&w, &w.tgt, FAKE_SSH)));
+        start_rsync(&w, &src);
         let id = w.move_id();
-        let up = w.src.settle(&id).await;
+        let up = settle_ctx(&src, &id).await;
         assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
-        target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
-        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
-        target::go(&w.tgt.ctx, &id).unwrap();
-        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
-
-        let mut rec = w.src.rec(&id);
-        let homes = w.src.ctx.file(&id, stale::HOMES);
-        assert!(homes.is_file());
-        let note = if by_move {
-            // A newer move brought it back here and resumed it.
-            let mut back = rec.clone();
-            back.id = "m00000000000000ff".into();
-            back.side = MoveSide::Target;
-            back.step = MoveStep::Running;
-            back.created_at = rec.created_at + Duration::from_secs(1);
-            w.src.ctx.moves.put(&back).unwrap();
-            let note = stale::after_move(&w.src.ctx, &mut rec).await;
-            assert_eq!(note, None);
-            assert!(!st.join(stale::MARKER).exists());
-            assert!(!homes.exists());
-            note
-        } else {
-            // It runs here again (its row is live): it counts as using its folders.
-            std::fs::remove_file(w.src.fake.join("stopped")).unwrap();
-            let note = stale::after_move(&w.src.ctx, &mut rec).await;
-            assert!(st.join(stale::MARKER).is_file());
-            note
-        };
-        assert!(st.join("ledger.json").is_file(), "{note:?}");
-        if !by_move {
-            let n = note.unwrap_or_default();
-            assert!(n.contains("stays here, marked as moved to mini-1"), "{n}");
+        assert_eq!(up.rsync_done, rsync, "{:?}", up.rsync_skipped);
+        let pack = as_an_older_source(&w, &up, rsync).await;
+        target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
+        let rec = w.tgt.settle(&id).await;
+        assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+        let wt = rec.workdir.clone().unwrap();
+        assert!(wt.join("notes/plan.md").is_file());
+        for part in ["home", "memory", "rules"] {
+            assert!(!wt.join(part).exists(), "{part}");
         }
+        target::go(&w.tgt.ctx, &id).unwrap();
+        let done = w.tgt.settle(&id).await;
+        assert_eq!(done.step, MoveStep::Running, "{:?}", done.error);
+        assert_eq!(std::fs::read_dir(&home2).unwrap().count(), 0);
+        assert!(!w.tgt.cfg.join("rules").exists());
+        let tmain = w.tgt_repo.canonicalize().unwrap();
+        assert!(!crate::fleet::agent::sync::memory_dir(&w.tgt.cfg, &tmain).exists());
+        assert!(!w.tgt.ctx.file(&id, "d").exists() && !w.tgt.ctx.file(&id, "in").exists());
+        let calls = w.tgt.calls();
+        let line = &calls[index_of(&calls, &format!("--bg --resume {}", w.sid))];
+        assert!(
+            !line.contains("app-state") && !line.contains("JDK"),
+            "{line}"
+        );
         lock::clear_moving(&w.sid);
     }
+}
+
+/// Project memory is config sync's: a machine where it is off (or doesn't cover the session's
+/// profile) says in the check that it does not come along, never blocking.
+#[tokio::test]
+async fn the_check_says_when_project_memory_does_not_come_along() {
+    use crate::fleet::proto::{GitRoutes, MoveSurvey};
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let git = Some(GitRoutes {
+        fetch: false,
+        push: false,
+    });
+    for synced in [true, false] {
+        let with = |m: &Machine| MoveCtx {
+            memory_syncs: Arc::new(move || synced),
+            ..clone_ctx(&m.ctx)
+        };
+        let survey = check::survey_once(
+            &with(&w.src),
+            "default",
+            "m0123456789abcdef",
+            check::SurveyCmd {
+                move_id: "m0123456789abcdef".into(),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                tree: true,
+                git,
+                ..Default::default()
+            },
+        )
+        .await;
+        let found = check::check_once(
+            &with(&w.tgt),
+            "m0123456789abcdef",
+            check::CheckCmd {
+                move_id: "m0123456789abcdef".into(),
+                session_id: w.sid.clone(),
+                from: "laptop".into(),
+                repo: Some("app".into()),
+                survey: Some(MoveSurvey::default()),
+                tree: true,
+                git,
+                ..Default::default()
+            },
+        )
+        .await;
+        for (findings, machine) in [(&survey.findings, "laptop"), (&found, "mini-1")] {
+            let notes: Vec<_> = findings
+                .iter()
+                .filter(|f| f.text.contains("project memory does not come along"))
+                .collect();
+            assert_eq!(notes.len(), usize::from(!synced), "{findings:?}");
+            assert!(notes
+                .iter()
+                .all(|f| !f.blocking && f.text.ends_with(&format!("on {machine}"))));
+        }
+    }
+    lock::clear_moving(&w.sid);
 }
 
 /// An `ssh` for tests that runs the command here, as the target's SSH server would there (its
@@ -3507,8 +3309,8 @@ fn shipping(m: &Machine, ship: Option<ship::Ship>) -> Arc<MoveCtx> {
     })
 }
 
-/// Start the move from `src` asking for rsync (`deps` too when asked).
-fn start_rsync(w: &World, src: &Arc<MoveCtx>, deps: bool) {
+/// Start the move from `src` asking for rsync.
+fn start_rsync(w: &World, src: &Arc<MoveCtx>) {
     source::start(
         src,
         "default",
@@ -3517,7 +3319,6 @@ fn start_rsync(w: &World, src: &Arc<MoveCtx>, deps: bool) {
             session_id: w.sid.clone(),
             to: "mini-1".into(),
             force: true,
-            deps,
             rsync: true,
             tree: true,
             git: w.git_plan(),
@@ -3544,7 +3345,7 @@ async fn files_go_with_rsync_over_ssh_and_only_the_manifest_through_the_server()
     }
     let w = World::new(true, false, Duration::from_secs(20)).await;
     let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, FAKE_SSH)));
-    start_rsync(&w, &src, false);
+    start_rsync(&w, &src);
     let id = w.move_id();
     let up = settle_ctx(&src, &id).await;
     assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
@@ -3602,7 +3403,7 @@ async fn a_failed_rsync_sends_the_whole_pack_instead() {
     let refused = "#!/bin/sh\necho \"pooltime ssh: mini-1: mini-1 takes shells only from the \
                    machines in its [shell] allow_from\" >&2\nexit 255\n";
     let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, refused)));
-    start_rsync(&w, &src, false);
+    start_rsync(&w, &src);
     let id = w.move_id();
     let up = settle_ctx(&src, &id).await;
     assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
@@ -3618,7 +3419,7 @@ async fn a_failed_rsync_sends_the_whole_pack_instead() {
     assert!(!src.file(&id, "out").exists());
     // What a cut rsync left in the target's inbox goes once the pack is in place.
     let inbox = w.tgt.ctx.file(&id, "in");
-    write(&inbox.join("home/.app-state/partial.json"), "{");
+    write(&inbox.join("ignored/notes/partial.json"), "{");
     target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
     let rec = w.tgt.settle(&id).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
@@ -3631,7 +3432,7 @@ async fn a_failed_rsync_sends_the_whole_pack_instead() {
 async fn a_source_that_cannot_rsync_sends_the_pack_and_says_why() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     let src = shipping(&w.src, None);
-    start_rsync(&w, &src, false);
+    start_rsync(&w, &src);
     let id = w.move_id();
     let up = settle_ctx(&src, &id).await;
     assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
@@ -3645,106 +3446,6 @@ async fn a_source_that_cannot_rsync_sends_the_pack_and_says_why() {
     lock::clear_moving(&w.sid);
 }
 
-/// With rsync, what the session uses outside its checkout goes too (a home folder, memory and
-/// rules), its key still only from Deploy, never copied.
-#[tokio::test]
-async fn rsync_carries_home_folders_but_never_a_secret() {
-    use crate::secrets::{Entries, Keys, Secret};
-    if !have_rsync() {
-        eprintln!("rsync is not installed: skipped");
-        return;
-    }
-    let mut w = World::new(false, false, Duration::from_secs(20)).await;
-    let home = w.root.join("home");
-    let st = home.join(".app-state");
-    write(&st.join("results/r1.json"), "{\"ok\":true}");
-    write(&st.join("signing"), "K".repeat(64).as_str());
-    // The app's own state, private by its mode only: a ledger, a cached page, a script that
-    // reads its password from the environment. All of it goes, still private.
-    let state = [
-        ("ledger/2026-11.json", "{\"entries\":[{\"id\":1}]}"),
-        ("cache/pages/p1.json", "{\"html\":\"<p>hi</p>\"}"),
-        (
-            "bin/sync.sh",
-            "#!/bin/sh\ncurl -u \"me:$APP_PASSWORD\" https://example.com/\n",
-        ),
-    ];
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for (rel, body) in std::iter::once(("signing", "")).chain(state) {
-            if !body.is_empty() {
-                write(&st.join(rel), body);
-            }
-            std::fs::set_permissions(st.join(rel), std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-    let main = w.repo.canonicalize().unwrap();
-    write(
-        &crate::fleet::agent::sync::memory_dir(&w.src.cfg, &main).join("MEMORY.md"),
-        "- the deploy needs the signing key\n",
-    );
-    write(&w.src.cfg.join("rules/house.md"), "a rule\n");
-    w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
-        {"type": "tool_use", "id": "t10", "name": "Read", "input": {"file_path": st.join("results/r1.json")}}
-    ]}})]);
-    let deploy: DeployRead = Arc::new(|| {
-        use base64::Engine as _;
-        Ok(Entries {
-            keys: Keys::from(BTreeMap::new()),
-            files: BTreeMap::from([(
-                "file:~/.app-state/signing".to_owned(),
-                Secret::new(base64::engine::general_purpose::STANDARD.encode("K".repeat(64))),
-            )]),
-        })
-    });
-    let home2 = w.root.join("home2");
-    w.tgt = machine_in(
-        &w.root,
-        "mini-1",
-        &w.link,
-        &w.transcript(),
-        &w.tgt_repo,
-        BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
-        Duration::from_secs(20),
-        &home2,
-        Some(deploy),
-    );
-    std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
-    let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, FAKE_SSH)));
-    start_rsync(&w, &src, true);
-    let id = w.move_id();
-    let up = settle_ctx(&src, &id).await;
-    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
-    assert!(up.rsync_done, "{:?}", up.rsync_skipped);
-    let said = up.detail.clone().unwrap_or_default();
-    assert!(said.contains("carrying ~/.app-state/"), "{said}");
-    let inbox = w.tgt.ctx.file(&id, "in");
-    assert!(inbox.join("home/.app-state/results/r1.json").is_file());
-    assert!(inbox.join("memory/0/MEMORY.md").is_file());
-    assert!(inbox.join("rules/house.md").is_file());
-    assert!(
-        !inbox.join("home/.app-state/signing").exists(),
-        "a key never travels"
-    );
-    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
-    let rec = w.tgt.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
-    assert!(home2.join(".app-state/results/r1.json").is_file());
-    for (rel, body) in state {
-        use std::os::unix::fs::PermissionsExt;
-        let at = home2.join(".app-state").join(rel);
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(std::fs::read_to_string(&at).unwrap(), body, "{rel}");
-        assert_eq!(mode(&at), 0o600, "{rel}");
-    }
-    assert!(home2.join(".app-state/signing").is_file(), "from Deploy");
-    // An abort undoes it all, as with a pack.
-    target::abort(&w.tgt.ctx, &id).unwrap();
-    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Aborted);
-    assert!(!home2.join(".app-state").exists());
-    lock::clear_moving(&w.sid);
-}
-
 #[tokio::test]
 async fn files_sent_for_a_move_the_target_gives_up_go_and_no_more_come() {
     if !have_rsync() {
@@ -3753,7 +3454,7 @@ async fn files_sent_for_a_move_the_target_gives_up_go_and_no_more_come() {
     }
     let w = World::new(true, false, Duration::from_secs(20)).await;
     let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, FAKE_SSH)));
-    start_rsync(&w, &src, false);
+    start_rsync(&w, &src);
     let id = w.move_id();
     assert_eq!(settle_ctx(&src, &id).await.step, MoveStep::Uploaded);
     let inbox = w.tgt.ctx.file(&id, "in");
@@ -3846,7 +3547,6 @@ async fn a_move_from_an_older_server_or_peer_is_refused_naming_it() {
                 session_id: w.sid.clone(),
                 to: "mini-1".into(),
                 force: false,
-                deps: false,
                 rsync: false,
                 tree,
                 git,
@@ -3916,7 +3616,7 @@ async fn a_move_from_an_older_server_or_peer_is_refused_naming_it() {
     m.extra.tree = None;
     m.extra.git = None;
     let out = w.root.join("pack-older.zst");
-    super::pack::write_files(&m, None, &w.root, &[], &[], &[], &out).unwrap();
+    super::pack::write_files(&m, None, &w.root, &[], &[], &out).unwrap();
     let old = upload(&w, &out).await;
     target::unpack(&w.tgt.ctx, w.unpack_cmd(old)).unwrap();
     let rec = w.tgt.settle(&w.move_id()).await;
@@ -3943,9 +3643,7 @@ async fn a_plus_line_in_the_move_file_is_ignored_and_never_fails_the_move() {
     let s = check::survey_checkout(
         &check::SurveyPlaces {
             cfg: &w.src.cfg,
-            home: &w.root.join("home"),
             deploy: None,
-            profiles: &[],
         },
         &check::SurveyCmd {
             session_id: w.sid.clone(),
@@ -4090,6 +3788,37 @@ async fn a_checkout_env_file_never_travels_and_its_keys_come_from_deploy() {
     lock::clear_moving(&w.sid);
 }
 
+/// Cut off by a restart while it restored the checkout's env keys (its record says nothing was
+/// written): the journal undoes the first try and the second restores them once; an abort takes
+/// it all back out.
+#[tokio::test]
+async fn restored_env_keys_survive_a_second_try_and_an_abort_undoes_them() {
+    let w =
+        tree_world_with_env(&[("API_KEY", "VALUE-A-FAKE"), ("OTHER_KEY", "VALUE-B-FAKE")]).await;
+    let pack = w.uploaded().await.pack.unwrap();
+    let id = w.move_id();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack.clone())).unwrap();
+    let mut rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    rec.step = MoveStep::Unpacking;
+    rec.restored = None;
+    w.tgt.ctx.save(&mut rec).unwrap();
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    let wt = rec.workdir.clone().unwrap();
+    let env = std::fs::read_to_string(wt.join(".env")).unwrap();
+    assert_eq!(env.matches("VALUE-A-FAKE").count(), 1);
+    assert_eq!(env.matches("VALUE-B-FAKE").count(), 1);
+    assert_eq!(rec.restored.unwrap().checkout_env.len(), 1);
+    target::abort(&w.tgt.ctx, &id).unwrap();
+    let gone = w.tgt.settle(&id).await;
+    assert_eq!(gone.step, MoveStep::Aborted, "{:?}", gone.error);
+    assert!(!wt.exists());
+    assert!(!w.tgt.ctx.file(&id, "deps.journal").exists());
+    lock::clear_moving(&w.sid);
+}
+
 #[tokio::test]
 async fn a_checkout_env_key_missing_or_different_in_deploy_refuses_before_the_wind_down() {
     for (deploy, said) in [
@@ -4211,7 +3940,7 @@ fn target_with(w: &World, ship: Option<ship::Ship>) -> Arc<MoveCtx> {
         c.nudge.clone(),
     );
     n.timing = c.timing;
-    n.lsof = c.lsof.clone();
+    n.memory_syncs = c.memory_syncs.clone();
     n.ship = ship.map(Arc::new);
     Arc::new(n)
 }
@@ -4360,7 +4089,6 @@ async fn git_the_source_pushes_into_the_target_when_it_cannot_fetch() {
             session_id: w.sid.clone(),
             to: "mini-1".into(),
             force: true,
-            deps: false,
             rsync: false,
             tree: true,
             git: w.git_plan(),
@@ -4590,7 +4318,6 @@ async fn git_a_bundle_too_big_for_the_pack_goes_with_git_alone() {
             session_id: w.sid.clone(),
             to: "mini-1".into(),
             force: true,
-            deps: false,
             rsync: false,
             tree: true,
             git: w.git_plan(),

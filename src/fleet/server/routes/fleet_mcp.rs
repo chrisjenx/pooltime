@@ -172,7 +172,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_move",
-            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes, its schedules, the folders in home it uses, its project memory and (from Bitwarden's Deploy collection) its secrets go with it, and it carries on there as the same session, told it moved. The machines check the move first (a minute and a half at most): when the check finds it can't go ahead, it answers why as an error and nothing changes. Otherwise it answers the move's id and the machine, and the move starts when the current turn ends, so finish your reply briefly and stop.",
+            "description": "Move a Claude Code session in this profile (usually this one) to another fleet machine: its conversation, its uncommitted work, its ignored notes, its schedules and (from Bitwarden's Deploy collection) the keys of the env files in its checkout go with it, and it carries on there as the same session, told it moved. Nothing outside its work tree goes. The machines check the move first (a minute and a half at most): when the check finds it can't go ahead, it answers why as an error and nothing changes. Otherwise it answers the move's id and the machine, and the move starts when the current turn ends, so finish your reply briefly and stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

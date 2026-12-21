@@ -1,9 +1,9 @@
 //! The pack: one `tar` archive, zstd-compressed (level 3), carrying a moved session from the
 //! source to the target. Entries: `manifest.json` ([`Manifest`]), `code.bundle` (see
 //! [`super::git::bundle`]), `ignored/<path in the checkout>` (the work tree's git-ignored files:
-//! [`super::tree`]), `conversation/<name>` (see [`super::conversation::files`]) and, for a target
-//! that takes them, `home/<path in the home folder>`, `memory/<file>` and `rules/<file>` (see
-//! [`super::deps`]; never a secret). The pack is 0600.
+//! [`super::tree`]) and `conversation/<name>` (see [`super::conversation::files`]). Nothing from
+//! outside the checkout but the conversation goes; an older source's `home/`, `memory/` and
+//! `rules/` entries are passed over ([`older_part`]). The pack is 0600.
 //!
 //! When the files went to the target with rsync over fleet SSH ([`super::ship`]), the pack holds
 //! only the manifest, whose [`Extra::sent`] says so; the files wait in the target's inbox
@@ -28,7 +28,7 @@ use crate::fleet::proto::Skipped;
 pub const PACK_MAX: u64 = 200 << 20;
 /// The manifest version this agent writes; it reads no newer one.
 pub const VERSION: u32 = 1;
-pub(super) const ZSTD_LEVEL: i32 = 3;
+const ZSTD_LEVEL: i32 = 3;
 
 /// What the pack holds, and what the target needs to put the session back.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,10 +96,6 @@ pub struct Extra {
     /// Its place in its group (`stateOrder`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u64>,
-    /// What it depends on outside its checkout (only for a target that takes it: see
-    /// [`super::deps`]); its files are under `home/`, `memory/` and `rules/`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deps: Option<super::deps::Deps>,
     /// The files went to the target's inbox with rsync over fleet SSH (only for a target that
     /// takes it: [`crate::fleet::proto::capability::MOVE_RSYNC`]); the pack holds only the
     /// manifest.
@@ -248,45 +244,39 @@ fn mib(bytes: u64) -> String {
 
 /// Write the pack to `out` (0600, replacing it): the manifest, `bundle` (when there is one),
 /// the checkout's files `files` (relative to `top`) in its `ignored/` part (the whole work
-/// tree's git-ignored files: [`super::tree`]), the conversation files `conv` and the session's
-/// dependencies' files `deps` (where they are, their name in the pack: under `home/`, `memory/`
-/// or `rules/`). A file gone since it was chosen is left out. The pack's size is returned; one
-/// over [`PACK_MAX`] is deleted and the error names its three biggest parts.
+/// tree's git-ignored files: [`super::tree`]) and the conversation files `conv` (where they are,
+/// their name in the pack). A file gone since it was chosen is left out. The pack's size is
+/// returned; one over [`PACK_MAX`] is deleted and the error names its three biggest parts.
 pub fn write_files(
     manifest: &Manifest,
     bundle: Option<&Path>,
     top: &Path,
     files: &[PathBuf],
     conv: &[(PathBuf, PathBuf)],
-    deps: &[(PathBuf, PathBuf)],
     out: &Path,
 ) -> Result<u64> {
-    write_files_within(manifest, bundle, top, files, conv, deps, out, PACK_MAX)
+    write_files_within(manifest, bundle, top, files, conv, out, PACK_MAX)
 }
 
 /// [`write_files`] within `cap` bytes (an [`OverCap`] past it).
-#[allow(clippy::too_many_arguments)]
 pub fn write_files_within(
     manifest: &Manifest,
     bundle: Option<&Path>,
     top: &Path,
     files: &[PathBuf],
     conv: &[(PathBuf, PathBuf)],
-    deps: &[(PathBuf, PathBuf)],
     out: &Path,
     cap: u64,
 ) -> Result<u64> {
-    write_capped(manifest, bundle, Some(top), files, conv, deps, out, cap)
+    write_capped(manifest, bundle, Some(top), files, conv, out, cap)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_capped(
     manifest: &Manifest,
     bundle: Option<&Path>,
     top: Option<&Path>,
     files: &[PathBuf],
     conv: &[(PathBuf, PathBuf)],
-    deps: &[(PathBuf, PathBuf)],
     out: &Path,
     cap: u64,
 ) -> Result<u64> {
@@ -337,15 +327,6 @@ fn write_capped(
             }
             let n = add_file(&mut tar, from, &Path::new("conversation").join(name), false)?;
             *parts.entry(conversation_part(name)).or_default() += n.unwrap_or(0);
-        }
-        for (from, name) in deps {
-            if !allowed(name) || dep_part(name).is_none() {
-                bail!("a dependency's file has a bad name");
-            }
-            let n = add_file(&mut tar, from, name, true)?;
-            *parts
-                .entry(dep_part(name).unwrap_or("home folders"))
-                .or_default() += n.unwrap_or(0);
         }
 
         let enc = tar.into_inner().context("finishing the pack")?;
@@ -410,7 +391,7 @@ pub fn write_manifest(manifest: &Manifest, out: &Path) -> Result<u64> {
     res
 }
 
-/// A pack over its limit (the move may leave home folders out and make it again).
+/// A pack over its limit (the move may leave the commits' bundle out and make it again).
 #[derive(Debug)]
 pub struct OverCap(String);
 
@@ -422,18 +403,7 @@ impl std::fmt::Display for OverCap {
 
 impl std::error::Error for OverCap {}
 
-/// The part of the pack a dependency's file (`home/…`, `memory/…`, `rules/…`) is in.
-fn dep_part(name: &Path) -> Option<&'static str> {
-    match name.components().next()?.as_os_str().to_str()? {
-        "home" => Some("home folders"),
-        "memory" | "rules" => Some("memory and rules"),
-        _ => None,
-    }
-}
-
-/// An entry's place: `manifest.json`, `code.bundle`, or under `ignored/` / `conversation/` /
-/// `home/` / `memory/` / `rules/`. Nothing [`crate::fleet::agent::files::sensitive`] is ever
-/// under `home/`, `memory/` or `rules/` (secrets come from Bitwarden, never in a pack).
+/// An entry's place: `manifest.json`, `code.bundle`, or under `ignored/` / `conversation/`.
 pub(super) fn allowed(p: &Path) -> bool {
     if !clean_rel(p) {
         return false;
@@ -442,12 +412,20 @@ pub(super) fn allowed(p: &Path) -> bool {
     match (c.next().and_then(|c| c.as_os_str().to_str()), c.next()) {
         (Some("manifest.json" | "code.bundle"), None) | (Some("conversation"), Some(_)) => true,
         (Some("ignored"), Some(_)) => !has_git_dir(p),
-        (Some(part @ ("home" | "memory" | "rules")), Some(_)) => {
-            !has_git_dir(p)
-                && !crate::fleet::agent::files::sensitive(p.strip_prefix(part).unwrap_or(p))
-        }
         _ => false,
     }
+}
+
+/// Whether `p` is a file an older source carried from outside the checkout (`home/…`,
+/// `memory/…`, `rules/…`): passed over here, never written anywhere.
+pub(super) fn older_part(p: &Path) -> bool {
+    let mut c = p.components();
+    clean_rel(p)
+        && matches!(
+            c.next().and_then(|c| c.as_os_str().to_str()),
+            Some("home" | "memory" | "rules")
+        )
+        && c.next().is_some()
 }
 
 /// A `.git` component: an ignored file there would write into the target's repository.
@@ -455,9 +433,38 @@ fn has_git_dir(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == ".git")
 }
 
-/// The most bytes a pack may unpack to (its home folders may be up to
-/// [`super::deps::HOME_MAX`] on their own).
-pub const UNPACKED_MAX: u64 = 4 * PACK_MAX + super::deps::HOME_MAX;
+/// The most bytes a pack may unpack to, an older source's parts passed over ([`older_part`],
+/// up to 1 GiB) included.
+pub const UNPACKED_MAX: u64 = 4 * PACK_MAX + (1 << 30);
+
+/// Counts what is written to it.
+#[derive(Default)]
+struct Counter(u64);
+
+impl Write for Counter {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0 += b.len() as u64;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// About how big the files `files` are once compressed as a pack compresses them.
+pub fn compressed_size<'a>(files: impl IntoIterator<Item = &'a Path>) -> u64 {
+    let Ok(mut enc) = zstd::Encoder::new(Counter::default(), ZSTD_LEVEL) else {
+        return u64::MAX;
+    };
+    for f in files {
+        if let Ok(mut file) = File::open(f) {
+            let _ = io::copy(&mut file, &mut enc);
+        }
+        // A tar header and padding.
+        let _ = enc.write_all(&[0u8; 512]);
+    }
+    enc.finish().map_or(u64::MAX, |c| c.0)
+}
 
 /// Unpack `pack` into the folder `into` (files 0600) and return its manifest. An entry that is
 /// not a plain file at one of the pack's places (an absolute path, `..`, a link) is refused, as
@@ -480,11 +487,21 @@ fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
         if kind.is_dir() && clean_rel(&path) {
             continue;
         }
-        if !allowed(&path) {
+        let older = older_part(&path);
+        if !older && !allowed(&path) {
             bail!("the pack has an entry outside its folders");
         }
         if !kind.is_file() {
             bail!("the pack has an entry that is not a plain file");
+        }
+        if older {
+            let n = io::copy(&mut (&mut entry).take(left + 1), &mut io::sink())
+                .context("reading the pack")?;
+            if n > left {
+                bail!("the pack unpacks to more than {}", mib(max));
+            }
+            left -= n;
+            continue;
         }
         let to = into.join(&path);
         if let Some(parent) = to.parent() {
@@ -501,7 +518,7 @@ fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
         if n > left {
             bail!("the pack unpacks to more than {}", mib(max));
         }
-        // The source's time, so a merge can tell which copy is newer.
+        // The source's time.
         if let Ok(t) = entry.header().mtime() {
             let _ = f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t));
         }
@@ -584,7 +601,7 @@ mod tests {
         conv: &[(PathBuf, PathBuf)],
         out: &Path,
     ) -> Result<u64> {
-        write_files(m, bundle, top, &files(m), conv, &[], out)
+        write_files(m, bundle, top, &files(m), conv, out)
     }
 
     fn manifest() -> Manifest {
@@ -770,46 +787,47 @@ mod tests {
     }
 
     #[test]
-    fn dependencies_round_trip_and_secrets_never_enter() {
+    fn an_older_sources_parts_from_outside_the_checkout_are_passed_over() {
         let tmp = tempfile::tempdir().unwrap();
-        let st = tmp.path().join("home/.st");
-        put(&st.join("results/r.json"), b"{}");
-        put(&tmp.path().join("mem/MEMORY.md"), b"- note");
         let mut m = manifest();
-        set_files(&mut m, &[]);
-        m.extra.deps = Some(super::super::deps::Deps {
-            home_files: vec![".st/results/r.json".into()],
-            memory: vec!["MEMORY.md".into()],
-            ..Default::default()
+        set_files(&mut m, &["a.md"]);
+        // What it says of them is not read either.
+        let mut json = serde_json::to_value(&m).unwrap();
+        json["deps"] = serde_json::json!({
+            "folders": [{"path": ".st", "files": 1, "bytes": 2}],
+            "home_files": [".st/r.json"],
+            "secret_files": [".st/signing"],
+            "env_files": [{"path": ".infra.env", "keys": ["A"]}],
+            "memory": ["0/MEMORY.md"],
+            "rules": ["house.md"],
         });
-        let deps = vec![
-            (
-                st.join("results/r.json"),
-                PathBuf::from("home/.st/results/r.json"),
-            ),
-            (
-                tmp.path().join("mem/MEMORY.md"),
-                PathBuf::from("memory/MEMORY.md"),
-            ),
-        ];
+        let json = json.to_string();
         let out = tmp.path().join("p.tar.zst");
-        write_files(&m, None, tmp.path(), &[], &[], &deps, &out).unwrap();
+        let enc = zstd::Encoder::new(File::create(&out).unwrap(), 3).unwrap();
+        let mut b = tar::Builder::new(enc);
+        for (name, body) in [
+            ("manifest.json", json.as_bytes()),
+            ("home/.st/r.json", b"{}"),
+            ("ignored/a.md", b"notes"),
+            ("memory/0/MEMORY.md", b"- note"),
+            ("rules/house.md", b"a rule"),
+        ] {
+            let mut h = header(body.len() as u64, 0, 0o644);
+            b.append_data(&mut h, name, body).unwrap();
+        }
+        b.into_inner().unwrap().finish().unwrap();
         let into = tmp.path().join("in");
         assert_eq!(read(&out, &into).unwrap(), m);
-        assert_eq!(
-            std::fs::read(into.join("home/.st/results/r.json")).unwrap(),
-            b"{}"
-        );
-        assert_eq!(
-            std::fs::read(into.join("memory/MEMORY.md")).unwrap(),
-            b"- note"
-        );
-        // A key under `home/` is refused both ways.
-        put(&st.join("id_ed25519"), b"KEY");
-        let bad = vec![(st.join("id_ed25519"), PathBuf::from("home/.st/id_ed25519"))];
-        assert!(write_files(&m, None, tmp.path(), &[], &[], &bad, &out).is_err());
-        raw_pack(&out, b"home/.st/server.pem", tar::EntryType::Regular);
-        assert!(read(&out, &tmp.path().join("in2")).is_err());
+        assert_eq!(std::fs::read(into.join("ignored/a.md")).unwrap(), b"notes");
+        for part in ["home", "memory", "rules"] {
+            assert!(!into.join(part).exists(), "{part}");
+        }
+        // They still count towards what a pack may unpack to.
+        let e = read_capped(&out, &tmp.path().join("in2"), json.len() as u64 + 1).unwrap_err();
+        assert!(e.to_string().contains("unpacks to more than"), "{e}");
+        // Nothing here makes such an entry.
+        assert!(!allowed(Path::new("home/.st/r.json")));
+        assert!(!older_part(Path::new("home/../x")) && !older_part(Path::new("home")));
     }
 
     /// A pack with one entry named `name` (written raw, past tar's own checks).
@@ -925,7 +943,6 @@ mod tests {
             Some(&top),
             &files(&m),
             &conv,
-            &[],
             &out,
             400_000,
         )
@@ -944,7 +961,6 @@ mod tests {
             Some(&top),
             &files(&m),
             &conv,
-            &[],
             &out,
             1 << 30
         )

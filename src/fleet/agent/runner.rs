@@ -546,8 +546,6 @@ pub async fn run(
     let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
-    // Home folders moves renamed here go once their time is up.
-    tokio::spawn(super::moves::stale::sweep_loop(move_ctx.clone()));
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
@@ -707,7 +705,7 @@ fn move_ctx(
     let mut list: Vec<&super::profiles::ProfileCli> = vec![default];
     list.extend(profiles.all().iter().filter(|p| p.id != default.id));
     let repos_cfg = cfg.clone();
-    super::moves::MoveCtx::new(
+    let mut ctx = super::moves::MoveCtx::new(
         moves.clone(),
         link.clone(),
         cfg.machine.clone(),
@@ -724,7 +722,14 @@ fn move_ctx(
             .collect(),
         resend.clone(),
     )
-    .with_login_from(cfg.loaded_from.0.clone())
+    .with_login_from(cfg.loaded_from.0.clone());
+    // As `pooltime agent share` last set it: it takes effect without a restart.
+    let (dir, share) = (state_dir(cfg), cfg.share.clone());
+    ctx.memory_syncs = Arc::new(move || {
+        let now = AgentConfig::load(&dir).map_or_else(|_| share.clone(), |c| c.share);
+        now.server || now.enabled()
+    });
+    ctx
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3076,7 +3081,6 @@ async fn run_move_step(
             move_id,
             session_id,
             to,
-            deps,
             rsync,
             tree,
             git,
@@ -3087,7 +3091,6 @@ async fn run_move_step(
                 move_id: move_id.clone(),
                 session_id: session_id.clone(),
                 to: to.clone(),
-                deps: *deps,
                 rsync: *rsync,
                 tree: *tree,
                 git: *git,
@@ -3136,7 +3139,6 @@ async fn run_move_step(
             session_id,
             to,
             force,
-            deps,
             rsync,
             tree,
             git,
@@ -3147,7 +3149,6 @@ async fn run_move_step(
                 session_id: session_id.clone(),
                 to: to.clone(),
                 force: *force,
-                deps: *deps,
                 rsync: *rsync,
                 tree: *tree,
                 git: git.clone(),
@@ -4818,7 +4819,6 @@ esac
                 session_id: "s1".into(),
                 to: "mini-1".into(),
                 force: false,
-                deps: false,
                 rsync: false,
                 tree: false,
                 git: None,
@@ -4891,7 +4891,6 @@ esac
                 session_id: "cccc3333-0000-0000-0000-00000000000c".into(),
                 to: "mini-1".into(),
                 force: false,
-                deps: false,
                 rsync: false,
                 tree: false,
                 git: None,

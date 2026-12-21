@@ -5,8 +5,8 @@
 //! desktop app, or the master password at the terminal), keeps the session in memory only and
 //! runs `bw lock` when done. With no terminal (run over `pooltime ssh`, the value piped in), it
 //! unlocks only through Touch ID, never asking for a password. It is what a move that found
-//! secrets missing from Deploy asks the owner to run on the source machine, and what a session
-//! runs on the owner's laptop through the tunnel to add a key the owner said yes to.
+//! keys of the checkout's env files missing from Deploy asks the owner to run on the source
+//! machine (`--env`), and what a session runs on the owner's laptop through the tunnel to add a key the owner said yes to.
 //!
 //! Values go to `bw` only on its stdin (base64 JSON, as `bw encode` makes), never on argv; what
 //! `bw` prints back (the new item, value included) is never shown. An item already in the

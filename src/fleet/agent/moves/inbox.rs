@@ -1,6 +1,6 @@
 //! A target's inbox: where a source's rsync over fleet SSH ([`super::ship`]) puts a moved
 //! session's files, `<agent folder>/moves/<move id>.in/`, in the pack's layout without its
-//! manifest (`code.bundle`, `ignored/…`, `conversation/…`, `home/…`, `memory/…`, `rules/…`),
+//! manifest (`code.bundle`, `ignored/…`, `conversation/…`),
 //! before the target hears of the move. `pooltime agent move-inbox` makes it ([`open`]). The
 //! unpack checks it against the manifest the pack brought and takes it whole as its unpack folder
 //! ([`take`]); a restart in between puts it back ([`put_back`]), so the unpack carries on as
@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 
-use super::pack::{allowed, carried_mode, Sent};
+use super::pack::{allowed, carried_mode, older_part, Sent};
 use super::{clean_rel, DIR};
 
 /// The inbox's extension beside the move's record.
@@ -80,9 +80,9 @@ struct Found {
 
 /// Check the inbox: every entry a folder or a plain file at one of the pack's places (no link,
 /// no `..`, nothing outside them), within `max` bytes, and give each file the mode a pack
-/// gives it: an ignored file and a home folder's, memory's or rules' file keeps its own (less
-/// group/other write), the conversation and the bundle are 0600. Its own `manifest.json` and
-/// mark are left out.
+/// gives it: an ignored file keeps its own (less group/other write), the conversation and the
+/// bundle are 0600. Its own `manifest.json` and mark are left out. What an older source sent
+/// from outside the checkout ([`older_part`]) is counted, and goes unused with the unpack folder.
 fn check(inbox: &Path, max: u64) -> Result<Found> {
     let mut found = Found::default();
     let mut stack = vec![PathBuf::new()];
@@ -108,7 +108,7 @@ fn check(inbox: &Path, max: u64) -> Result<Found> {
             if !meta.is_file() {
                 bail!("the files sent over ssh have an entry that is not a plain file");
             }
-            if !allowed(&name) {
+            if !allowed(&name) && !older_part(&name) {
                 bail!("the files sent over ssh have an entry outside the pack's folders");
             }
             found.files += 1;
@@ -119,13 +119,7 @@ fn check(inbox: &Path, max: u64) -> Result<Found> {
                     super::ship::size_word(max)
                 );
             }
-            let keeps_mode = matches!(
-                name.components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str()),
-                Some("ignored" | "home" | "memory" | "rules")
-            );
-            let mode = if keeps_mode {
+            let mode = if name.starts_with("ignored") {
                 carried_mode(meta.permissions().mode())
             } else {
                 0o600
@@ -260,7 +254,7 @@ mod tests {
         assert_eq!(mode(&inbox), 0o700);
         assert_eq!(mode(&state.join("moves")), 0o700);
         // Again (a send after an agent restart): the same folder, emptied.
-        put(&inbox.join("home/.app/x"), b"x", 0o600);
+        put(&inbox.join("ignored/x"), b"x", 0o600);
         assert_eq!(open(state, ID).unwrap(), inbox);
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
         assert_eq!(mode(&inbox), 0o700);
@@ -286,11 +280,11 @@ mod tests {
             b"{\"v\":1}"
         );
         assert_eq!(std::fs::read(dir.join("code.bundle")).unwrap(), b"bundle");
-        // As a pack gives them: ignored and home files keep theirs less group/other write, the
-        // conversation and the bundle are 0600.
+        // As a pack gives them: ignored files keep theirs less group/other write, the
+        // conversation and the bundle are 0600; an older source's home file stays unused here.
         assert_eq!(mode(&dir.join("ignored/run.sh")), 0o755);
         assert_eq!(mode(&dir.join("ignored/notes/plan.md")), 0o644);
-        assert_eq!(mode(&dir.join("home/.app/state.json")), 0o640);
+        assert_eq!(mode(&dir.join("home/.app/state.json")), 0o600);
         assert_eq!(mode(&dir.join("conversation/projects/s.jsonl")), 0o600);
         assert_eq!(mode(&dir.join("code.bundle")), 0o600);
     }
@@ -333,12 +327,6 @@ mod tests {
         let e = take(&inbox, &dir, &Sent { files: 6, bytes: 0 }).unwrap_err();
         assert!(e.to_string().contains("outside"), "{e}");
         std::fs::remove_dir_all(inbox.join("elsewhere")).unwrap();
-
-        // A key in a home folder never comes this way (secrets come from Deploy).
-        put(&inbox.join("home/.app/id_ed25519"), b"k", 0o600);
-        let e = take(&inbox, &dir, &Sent { files: 6, bytes: 0 }).unwrap_err();
-        assert!(e.to_string().contains("outside"), "{e}");
-        std::fs::remove_file(inbox.join("home/.app/id_ed25519")).unwrap();
 
         let e = take_capped(&inbox, &dir, &Sent { files: 5, bytes: 0 }, 8).unwrap_err();
         assert!(e.to_string().contains("more than"), "{e}");

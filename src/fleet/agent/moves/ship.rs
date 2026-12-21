@@ -30,9 +30,8 @@ use crate::fleet::proto::SshHost;
 use crate::fleet::ssh::client::Creds;
 use crate::fleet::ssh::config::{self, Files, RenderOpts};
 
-/// The most a move copies with rsync, in all (the code bundle, conversation, ignored files,
-/// home folders, memory and rules): past it the biggest home folders are left out, and when
-/// that is not enough the move sends the pack instead.
+/// The most a move copies with rsync, in all (the code bundle, conversation and ignored files):
+/// past it the move sends the pack instead.
 pub const RSYNC_MAX: u64 = 10 << 30;
 /// rsync gives up when nothing moves for this long (`--timeout`).
 const IO_TIMEOUT: Duration = Duration::from_secs(300);
@@ -151,15 +150,14 @@ pub fn tools_found() -> bool {
 }
 
 /// Gather the files in the folder `farm` (made empty, 0700; the code bundle may be in it
-/// already) as links in the pack's layout: `ignored/<rel>` to `top/<rel>`, `conversation/<name>`
-/// and the dependencies' `home/…`, `memory/…`, `rules/…` to where they are. A file gone (or not
-/// a plain file) is left out, as a pack leaves it out. What is in it, the bundle included.
+/// already) as links in the pack's layout: `ignored/<rel>` to `top/<rel>` and
+/// `conversation/<name>` to where it is. A file gone (or not a plain file) is left out, as a pack
+/// leaves it out. What is in it, the bundle included.
 pub fn farm(
     farm: &Path,
     top: &Path,
     ignored: &[PathBuf],
     conv: &[(PathBuf, PathBuf)],
-    deps: &[(PathBuf, PathBuf)],
 ) -> Result<Sent> {
     use super::clean_rel;
     use std::os::unix::ffi::OsStrExt;
@@ -208,9 +206,6 @@ pub fn farm(
             bail!("a conversation file's name is not relative");
         }
         link(from, &Path::new("conversation").join(name))?;
-    }
-    for (from, name) in deps {
-        link(from, name)?;
     }
     crate::fsutil::atomic_write(&farm.join(LIST), &list, 0o600)
         .map_err(|e| anyhow::anyhow!("listing the files: {e}"))?;
@@ -714,7 +709,8 @@ mod tests {
         };
         put(&top.join("notes/plan.md"), b"plan");
         put(&tmp.path().join("t.jsonl"), b"{}\n");
-        put(&tmp.path().join("home/.app/state.json"), b"{}");
+        let task = tmp.path().join("task.json");
+        put(&task, b"{}");
         let farm_dir = tmp.path().join("m.out");
         std::fs::create_dir(&farm_dir).unwrap();
         put(&farm_dir.join("code.bundle"), b"bundle");
@@ -722,11 +718,10 @@ mod tests {
             &farm_dir,
             &top,
             &["notes/plan.md".into(), "gone.txt".into()],
-            &[(tmp.path().join("t.jsonl"), "projects/s.jsonl".into())],
-            &[(
-                tmp.path().join("home/.app/state.json"),
-                "home/.app/state.json".into(),
-            )],
+            &[
+                (tmp.path().join("t.jsonl"), "projects/s.jsonl".into()),
+                (task.clone(), "tasks/s/1.json".into()),
+            ],
         )
         .unwrap();
         assert_eq!(
@@ -739,30 +734,26 @@ mod tests {
         let link = std::fs::read_link(farm_dir.join("ignored/notes/plan.md")).unwrap();
         assert_eq!(link, top.join("notes/plan.md"));
         assert!(farm_dir.join("conversation/projects/s.jsonl").exists());
-        assert!(farm_dir.join("home/.app/state.json").exists());
+        assert!(farm_dir.join("conversation/tasks/s/1.json").exists());
         assert!(!farm_dir.join("ignored/gone.txt").exists());
         // The list: every file gathered, nothing else.
         let list = std::fs::read(farm_dir.join(LIST)).unwrap();
         assert_eq!(
             list,
-            b"code.bundle\0ignored/notes/plan.md\0conversation/projects/s.jsonl\0home/.app/state.json\0"
+            b"code.bundle\0ignored/notes/plan.md\0conversation/projects/s.jsonl\0conversation/tasks/s/1.json\0"
         );
         recheck(&farm_dir).unwrap();
         // A file that became a folder before rsync reads it: the pack goes instead, and
         // nothing of that folder.
-        std::fs::remove_file(tmp.path().join("home/.app/state.json")).unwrap();
-        put(&tmp.path().join("home/.app/state.json/inner"), b"x");
+        std::fs::remove_file(&task).unwrap();
+        put(&task.join("inner"), b"x");
         let e = recheck(&farm_dir).unwrap_err();
         assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
-        assert!(!reason(&e).contains("state.json"), "{}", reason(&e));
+        assert!(!reason(&e).contains("task.json"), "{}", reason(&e));
         // A file swapped for a link (to a key, say) before rsync reads it: never sent.
-        std::fs::remove_dir_all(tmp.path().join("home/.app/state.json")).unwrap();
+        std::fs::remove_dir_all(&task).unwrap();
         put(&tmp.path().join("key"), b"secret");
-        std::os::unix::fs::symlink(
-            tmp.path().join("key"),
-            tmp.path().join("home/.app/state.json"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("key"), &task).unwrap();
         let e = recheck(&farm_dir).unwrap_err();
         assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
         // And one that is a link when gathered: the farm refuses it.
@@ -772,22 +763,11 @@ mod tests {
             &farm2,
             &top,
             &[],
-            &[],
-            &[(
-                tmp.path().join("home/.app/state.json"),
-                "home/.app/state.json".into(),
-            )],
+            &[(task.clone(), "tasks/s/1.json".into())],
         )
         .unwrap_err();
         assert!(e.to_string().contains("became a link"), "{e:#}");
-        // A name outside the pack's places is refused.
-        assert!(farm(
-            &farm_dir,
-            &top,
-            &[],
-            &[],
-            &[(top.join("notes/plan.md"), "elsewhere/x".into())]
-        )
-        .is_err());
+        // Nothing from outside the pack's places is sent.
+        assert!(farm(&farm_dir, &top, &["../t.jsonl".into()], &[]).is_err());
     }
 }

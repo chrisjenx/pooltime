@@ -103,12 +103,13 @@ pub trait SecretSource {
     }
 }
 
-/// The collection the fleet's deploy keys (and a moved session's secrets) are in.
+/// The collection the fleet's deploy keys (and the keys of a moved checkout's env files) are
+/// in.
 pub const DEPLOY: &str = "Deploy";
 
 /// How a file's item in a collection is named: `file:~/<path in the home folder>` (a Secure
 /// Note whose notes are the file's bytes in base64). Never a variable name, so
-/// `pooltime secrets run` never gives it to a command.
+/// `pooltime secrets run` never gives it to a command. Nothing restores one: it is only kept.
 pub const FILE_PREFIX: &str = "file:";
 
 /// The largest file kept as an item: Bitwarden caps an encrypted note at about 10,000

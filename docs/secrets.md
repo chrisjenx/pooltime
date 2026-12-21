@@ -248,10 +248,14 @@ How items become keys:
 
 - An item named `file:~/<path>` is a file, not a key: a Secure Note whose notes are the file's
   bytes in base64 (up to 2 KiB of file: Bitwarden caps an encrypted note at about 10,000
-  characters). `run` never gives it to a command and `list` doesn't
-  name it as a bad key. A session [moving to another machine](fleet.md#moving-a-session) gets
-  such files restored at that path, mode 0600, and the keys of the env files it uses merged into
-  its env file there.
+  characters). `run` never gives it to a command and `list` doesn't name it as a bad key.
+  It is only kept in the collection: nothing in pooltime restores it to a machine, a
+  [move](fleet.md#moving-a-session) included. To use one, copy its note out of Bitwarden and
+  decode it.
+
+A session [moving to another machine](fleet.md#moving-a-session) gets the keys of the env files
+in its checkout (not of ones elsewhere, such as `~/.infra.env`) from Deploy, merged into the same
+files there.
 
 **Adding keys and files from your own machine.** Add a key by name, with your own Bitwarden (not
 the fleet account, which can only read); pooltime asks for its value without showing it:
@@ -261,11 +265,11 @@ pooltime secrets add Deploy LINODE_TOKEN   # LINODE_TOKEN: (hidden), then Touch 
 pbpaste | pooltime secrets add Deploy LINODE_TOKEN
 ```
 
-A move that finds what a session needs missing from Deploy prints the exact command to add it,
-to run where the files are:
+A move that finds keys of the checkout's env files missing from Deploy names them and the command
+that adds them, to run in the session's checkout:
 
 ```sh
-pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app-state/signing.key'
+pooltime secrets add Deploy --env '.env:API_TOKEN,DB_URL'
 ```
 
 - `add <collection> [NAME…] [--env FILE:NAME,…]… [--file PATH]…` reads every value first (a

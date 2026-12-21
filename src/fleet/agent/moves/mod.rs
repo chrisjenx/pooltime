@@ -13,7 +13,6 @@
 pub mod check;
 pub mod conversation;
 pub mod crons;
-pub mod deps;
 pub mod git;
 pub mod gitssh;
 pub mod home;
@@ -21,9 +20,9 @@ pub mod inbox;
 pub mod pack;
 pub mod record;
 pub mod restore;
+pub mod secrets;
 pub mod ship;
 pub mod source;
-pub mod stale;
 pub mod target;
 pub mod transfer;
 pub mod tree;
@@ -310,7 +309,11 @@ impl Default for Timing {
 /// The configured repos (name to folder), read when a target needs one.
 pub type RepoList = Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
 
-/// Reads Bitwarden's Deploy collection here (a blocking call), for a moved session's secrets.
+/// Whether this machine's config sync is on (as `agent.toml` says now; a blocking call).
+pub type MemorySyncs = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Reads Bitwarden's Deploy collection here (a blocking call), for the keys of the env files in a
+/// moved session's checkout.
 pub type DeployRead = Arc<dyn Fn() -> Result<crate::secrets::Entries> + Send + Sync>;
 
 /// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`),
@@ -377,23 +380,23 @@ pub struct MoveCtx {
     /// Held while a pack is made (in a blocking task an abort can't stop): an abort cleans up
     /// after it.
     pub(crate) packing: Arc<tokio::sync::Mutex<()>>,
-    /// Each move's restore of a session's dependencies running (in a blocking task an abort
+    /// Each move's restore of its checkout's env keys running (in a blocking task an abort
     /// can't stop): an abort tells it to stop ([`MoveCtx::stop_restore`]), waits for it, then
     /// undoes it.
     restores: Mutex<HashMap<String, Restoring>>,
-    /// Where a moved session's secrets come from here.
+    /// Where the keys of a moved checkout's env files come from here.
     pub deploy: DeployRead,
-    /// Deploy read by a source to compare the session's env keys with: never waits for another
-    /// `bw` user.
+    /// Deploy read by a source's check to compare the checkout's env keys with: never waits for
+    /// another `bw` user.
     pub deploy_compare: DeployRead,
     /// How a source sends a move's files with rsync over fleet SSH; `None` (no shells here,
     /// rsync or ssh missing): always the pack.
     pub ship: Option<Arc<ship::Ship>>,
     /// The move checks running here ([`check::Running`]).
     pub checks: check::Running,
-    /// The `lsof` asked whether a process uses a home folder before a move renames it or the
-    /// sweep removes it ([`stale::open_inside`]).
-    pub lsof: PathBuf,
+    /// Whether config sync carries the default profile's project memory here (a move carries
+    /// none): the check says so when it doesn't.
+    pub memory_syncs: MemorySyncs,
 }
 
 impl MoveCtx {
@@ -432,7 +435,7 @@ impl MoveCtx {
             deploy_compare,
             ship: None,
             checks: check::Running::default(),
-            lsof: stale::find_lsof(),
+            memory_syncs: Arc::new(|| true),
             home,
         }
     }
@@ -503,9 +506,16 @@ impl MoveCtx {
             .remove(id);
     }
 
-    /// The profile folders served here.
-    pub fn profile_dirs(&self) -> Vec<PathBuf> {
-        self.profiles.iter().map(|p| p.dir.clone()).collect()
+    /// Whether config sync carries the project memory of the sessions in profile `id` here: only
+    /// the default profile's, and only when it is on.
+    pub async fn memory_syncs_for(&self, id: &str) -> bool {
+        if self.profiles.first().is_none_or(|p| p.id != id) {
+            return false;
+        }
+        let syncs = self.memory_syncs.clone();
+        tokio::task::spawn_blocking(move || syncs())
+            .await
+            .unwrap_or(true)
     }
 
     /// Keep `rec` (stamped now) and report it at once.
