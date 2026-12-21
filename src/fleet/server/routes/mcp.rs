@@ -237,7 +237,7 @@ fn refused_profile(state: &FleetState, profile: &str) -> bool {
 /// to open. Admins: any name and URL. Machines: an existing name, at its URL, again; and a new
 /// name when the owner lets that machine add names of the profile (the same grant `adopt`
 /// takes: a machine that may hand the broker its own sign-in to a new server may as well sign
-/// the broker in to it), never in the work profile nor at a private address. Nothing is stored
+/// the broker in to it), never at a private address; nothing in the work profile, as `adopt`. Nothing is stored
 /// for the server itself until the callback succeeds.
 async fn login(
     State(state): State<Shared>,
@@ -263,8 +263,9 @@ async fn login(
     if p.role != Role::Admin {
         let at = at_repo(&repo);
         let refused = match &existing {
-            None if refused_profile(&state, &profile) => Some(format!(
-                "{profile}: a work profile's servers are added on the fleet server only (pooltime server mcp login {name} --url URL)"
+            // Its sign-ins are another account's: not one a machine makes, a new name or again.
+            _ if refused_profile(&state, &profile) => Some(format!(
+                "{profile}: a work profile's servers are signed in on the fleet server only (pooltime server mcp login {name})"
             )),
             None => {
                 let (named, signs_in) = machine_may_add(&state, b, &p.name, &profile).await?;

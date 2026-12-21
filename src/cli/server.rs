@@ -193,14 +193,15 @@ pub enum McpCmd {
         /// Sign in like a Claude Code plugin whose client is registered with a localhost
         /// redirect (its `.mcp.json` `oauth.callbackPort`): the browser comes back to
         /// `http://localhost:PORT/callback` on the device it runs on, where nothing listens;
-        /// run `pooltime server mcp finish` and paste the address it ended on.
+        /// run `pbpaste | pooltime server mcp finish` with the address it ended on copied.
         #[arg(long, value_name = "PORT")]
         callback_port: Option<u16>,
     },
-    /// Finish a sign-in started with --callback-port: asks for the whole address the browser
-    /// ended on (`http://localhost:PORT/callback?code=…&state=…`; hidden, or read from stdin),
-    /// or takes it as an argument.
-    Finish { url: Option<String> },
+    /// Finish a sign-in started with --callback-port: reads the whole address the browser
+    /// ended on (`http://localhost:PORT/callback?code=…&state=…`) from stdin
+    /// (`pbpaste | pooltime server mcp finish`), or asks for it at a terminal, hidden. Never
+    /// an argument: it holds a sign-in code, which a shell keeps in its history.
+    Finish,
     /// List brokered servers: status, when the access token expires and when it was refreshed.
     List,
     /// Forget NAME's sign-in; machines take the broker's entry out within a minute.
@@ -816,11 +817,8 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        McpCmd::Finish { url } => {
-            let pasted = match url {
-                Some(u) => u,
-                None => super::agent::read_pasted_address()?,
-            };
+        McpCmd::Finish => {
+            let pasted = super::agent::read_pasted_address()?;
             let p = broker::parse_callback(&pasted)?;
             let b = broker::Broker::open(dir)?;
             keep_owner(dir);

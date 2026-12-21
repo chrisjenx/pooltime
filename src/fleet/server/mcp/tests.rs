@@ -2472,6 +2472,38 @@ async fn a_machine_signs_a_repos_name_in_again_without_a_grant_but_adds_one_only
         403,
         "the unbound name doesn't stand for a repo's"
     );
+    // A work profile's name is never signed in again by a machine, even at its own URL and for
+    // a machine that serves the profile and is allowed it by name: as adopt.
+    fx.serves("mini-1", &["claude-personal", "claude-work"]);
+    b.store
+        .allow_adopter("mini-1", Some("claude-work"), true)
+        .unwrap();
+    g.profile = "claude-work".into();
+    b.store.save(&g).unwrap();
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-work/sentry/login",
+            Some(&fx.machine),
+            true,
+            &[],
+            Some(json!({"url": url, "callback_port": 4101})),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("work profile"));
+    // The owner still may.
+    let r = fx
+        .call(
+            "POST",
+            "/fleet/v1/mcp-broker/claude-work/sentry/login",
+            Some(&fx.admin),
+            true,
+            &[],
+            Some(json!({"url": url, "callback_port": 4101})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
 }
 
 #[tokio::test]

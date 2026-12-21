@@ -37,7 +37,7 @@ use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
-use super::mcp::{is_broker_entry, oauth_block, PluginServer};
+use super::mcp::{is_broker_entry, oauth_block, tracked, PluginServer};
 use crate::fleet::proto::{McpBrokered, McpFinishAnswer, McpFinishRequest};
 use crate::fleet::server::mcp::{same_url, valid_name};
 use crate::signin::callback::{page_html, BoundCallback, CallbackEvent, Handler};
@@ -125,35 +125,167 @@ pub struct Sources<'a> {
     pub managed: &'a Managed,
 }
 
-/// The machine's managed Claude Code policy: `managed-settings.json` and whether a
-/// `managed-mcp.json` takes exclusive control of MCP servers (in `/Library/Application
-/// Support/ClaudeCode/` on macOS, `/etc/claude-code/` on Linux). It outranks every other file.
+/// The settings keys of an admin policy that decide which MCP servers or plugins Claude Code
+/// uses: a policy source with any of them makes `--all` sign nothing in ([`Managed::touching`]).
+const POLICY_KEYS: &[&str] = &[
+    "allowedMcpServers",
+    "deniedMcpServers",
+    "allowManagedMcpServersOnly",
+    "managedMcpServers",
+    "mcpServers",
+    "strictPluginOnlyCustomization",
+    "enabledPlugins",
+    "enableAllProjectMcpServers",
+    "enabledMcpjsonServers",
+    "disabledMcpjsonServers",
+];
+
+/// Where an organisation's policy for Claude Code is on this machine ([`Managed::read`]).
+#[derive(Clone, Debug, Default)]
+pub struct PolicySources {
+    /// `managed-settings.json`, `managed-settings.d/*.json` and `managed-mcp.json`.
+    pub dir: PathBuf,
+    /// Managed preferences (`com.anthropic.claudecode`, macOS: the device's and the user's).
+    pub plists: Vec<PathBuf>,
+    /// The settings Claude Code keeps from an organisation's server-managed policy
+    /// (`remote-settings.json` in the profile's folder).
+    pub remote: Option<PathBuf>,
+}
+
+impl PolicySources {
+    /// This machine's, for the profile at `config_dir`.
+    pub fn system(config_dir: &Path) -> PolicySources {
+        let (dir, plists) = if cfg!(target_os = "macos") {
+            let prefs = Path::new("/Library/Managed Preferences");
+            let file = "com.anthropic.claudecode.plist";
+            let mut plists = vec![prefs.join(file)];
+            if let Ok(user) = std::env::var("USER") {
+                if valid_name(&user) {
+                    plists.push(prefs.join(user).join(file));
+                }
+            }
+            (
+                PathBuf::from("/Library/Application Support/ClaudeCode"),
+                plists,
+            )
+        } else {
+            (PathBuf::from("/etc/claude-code"), Vec::new())
+        };
+        PolicySources {
+            dir,
+            plists,
+            remote: Some(config_dir.join("remote-settings.json")),
+        }
+    }
+}
+
+/// The machine's managed Claude Code policy: what its sources say, merged, and which of them say
+/// anything about MCP servers or plugins. It outranks every other file.
 #[derive(Clone, Debug, Default)]
 pub struct Managed {
     pub settings: Value,
     /// A `managed-mcp.json` exists: only its servers load, none of the user's.
     pub exclusive: bool,
+    /// Each policy source that says something about MCP servers or plugins (or can't be read),
+    /// described: `--all` then signs nothing in (an organisation's rules are the owner's to
+    /// weigh, a server at a time), and `login NAME` warns with what it can tell.
+    pub touching: Vec<String>,
+}
+
+/// The [`POLICY_KEYS`] `v` has, at any depth.
+fn policy_keys_in(v: &Value, out: &mut Vec<&'static str>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                if let Some(p) = POLICY_KEYS.iter().find(|p| **p == k) {
+                    if !out.contains(p) {
+                        out.push(p);
+                    }
+                }
+                policy_keys_in(x, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| policy_keys_in(x, out)),
+        _ => {}
+    }
+}
+
+/// `over` merged into `base`: objects key by key, lists joined, anything else replaced.
+fn merge(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                merge(b.entry(k).or_insert(Value::Null), v);
+            }
+        }
+        (Value::Array(b), Value::Array(o)) => b.extend(o),
+        (b, o) => *b = o,
+    }
 }
 
 impl Managed {
-    /// Where the managed files are on this platform.
-    pub fn dir() -> PathBuf {
-        if cfg!(target_os = "macos") {
-            PathBuf::from("/Library/Application Support/ClaudeCode")
-        } else {
-            PathBuf::from("/etc/claude-code")
+    pub fn read(src: &PolicySources) -> Managed {
+        let mut m = Managed::default();
+        let mut take = |what: String, v: Option<Value>| match v {
+            Some(v) => {
+                // At any depth: a source may wrap its settings.
+                let mut keys: Vec<&str> = Vec::new();
+                policy_keys_in(&v, &mut keys);
+                if !keys.is_empty() {
+                    m.touching.push(format!("{what} ({})", keys.join(", ")));
+                }
+                merge(&mut m.settings, v);
+            }
+            // There but not readable: it may say anything.
+            None => m.touching.push(format!("{what} (unreadable)")),
+        };
+        let json = |p: &Path| -> Option<Value> {
+            serde_json::from_slice::<Value>(&std::fs::read(p).ok()?)
+                .ok()
+                .filter(Value::is_object)
+        };
+        let file = src.dir.join("managed-settings.json");
+        if file.exists() {
+            take("managed-settings.json".into(), json(&file));
         }
-    }
-
-    pub fn read(dir: &Path) -> Managed {
-        Managed {
-            settings: read_json(&dir.join("managed-settings.json")),
-            exclusive: dir.join("managed-mcp.json").exists(),
+        let mut dropins: Vec<PathBuf> = std::fs::read_dir(src.dir.join("managed-settings.d"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        dropins.sort();
+        for f in dropins {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            take(format!("managed-settings.d/{name}"), json(&f));
         }
+        for plist in src.plists.iter().filter(|p| p.exists()) {
+            let v = std::process::Command::new("plutil")
+                .args(["-convert", "json", "-o", "-", "--"])
+                .arg(plist)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+                .filter(Value::is_object);
+            take("managed preferences (com.anthropic.claudecode)".into(), v);
+        }
+        if let Some(remote) = src.remote.as_deref().filter(|p| p.exists()) {
+            take(
+                "the organisation's server-managed settings".into(),
+                json(remote),
+            );
+        }
+        if src.dir.join("managed-mcp.json").exists() {
+            m.exclusive = true;
+            m.touching.push("managed-mcp.json".into());
+        }
+        m
     }
 }
 
-/// `pattern` with `*` matching anything (Claude Code's `serverUrl` patterns).
+/// `pattern` with `*` matching anything (any run of characters, none too).
 fn glob(pattern: &str, s: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {
@@ -173,13 +305,94 @@ fn glob(pattern: &str, s: &str) -> bool {
     true
 }
 
-/// Whether an `allowedMcpServers` / `deniedMcpServers` entry names the server `name` at `url`.
-fn list_matches(entry: &Value, name: &str, url: &str) -> bool {
+/// Which list a `serverUrl` pattern is on: where a doubt falls, a deny list's catches the
+/// server and an allowlist's doesn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    Deny,
+    Allow,
+}
+
+/// Whether Claude Code's `serverUrl` pattern (`https://*.example.com/*`) covers `url`, part by
+/// part: the scheme alike; the host alike in any case and with or without a trailing dot, `*`
+/// matching within the host only; the port alike (none in the pattern: the scheme's own;
+/// `host:*`: any); the path matched with `*` (none in the pattern: any path on a deny list, the
+/// root only on an allowlist). A pattern or URL that can't be read: denied, never allowed.
+fn url_pattern_matches(pattern: &str, url: &str, fit: Fit) -> bool {
+    let deny = fit == Fit::Deny;
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return deny;
+    };
+    let Some((scheme, rest)) = pattern.split_once("://") else {
+        return deny && glob(&pattern.to_ascii_lowercase(), &url.to_ascii_lowercase());
+    };
+    if !scheme.eq_ignore_ascii_case(u.scheme()) {
+        return false;
+    }
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], Some(&rest[i..])),
+        None => (rest, None),
+    };
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let Some((h, after)) = v6.split_once(']') else {
+            return deny;
+        };
+        (format!("[{h}]"), after.strip_prefix(':'))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_owned(), Some(p)),
+            None => (authority.to_owned(), None),
+        }
+    };
+    let norm = |h: &str| h.trim_end_matches('.').to_ascii_lowercase();
+    let Some(u_host) = u.host_str() else {
+        return deny;
+    };
+    if !glob(&norm(&host), &norm(u_host)) {
+        return false;
+    }
+    let port_ok = match (port, u.port()) {
+        (Some("*"), _) => true,
+        // `reqwest::Url` drops a port that is the scheme's own.
+        (None | Some(""), p) => p.is_none(),
+        (Some(p), None) => p.parse::<u16>().ok() == u.port_or_known_default(),
+        (Some(p), Some(n)) => glob(p, &n.to_string()),
+    };
+    if !port_ok {
+        return false;
+    }
+    let trim = |p: &str| -> String {
+        let t = p.trim_end_matches('/');
+        if t.is_empty() {
+            "/".into()
+        } else {
+            t.to_owned()
+        }
+    };
+    let u_path = trim(u.path());
+    let with_query = match u.query() {
+        Some(q) => format!("{u_path}?{q}"),
+        None => u_path.clone(),
+    };
+    match path.map(|p| p.split('#').next().unwrap_or(p)) {
+        None => deny || with_query == "/",
+        Some(p) => {
+            let p = trim(p);
+            glob(&p, &with_query) || (deny && glob(&p, &u_path))
+        }
+    }
+}
+
+/// Whether an `allowedMcpServers` / `deniedMcpServers` entry names the remote server `name` at
+/// `url`. On an allowlist with `serverUrl` entries, a remote server must match one of those:
+/// its name alone doesn't let it in (`names_count`).
+fn list_matches(entry: &Value, name: &str, url: &str, fit: Fit, names_count: bool) -> bool {
     if let Some(n) = entry.get("serverName").and_then(Value::as_str) {
-        return n == name;
+        return names_count && n == name;
     }
     if let Some(p) = entry.get("serverUrl").and_then(Value::as_str) {
-        return glob(p, url);
+        return url_pattern_matches(p, url, fit);
     }
     false
 }
@@ -202,7 +415,7 @@ fn policy_refuses(managed: &Managed, files: &[&Value], name: &str, url: &str) ->
     if all.clone().any(|f| {
         list(f, "deniedMcpServers")
             .iter()
-            .any(|e| list_matches(e, name, url))
+            .any(|e| list_matches(e, name, url, Fit::Deny, true))
     }) {
         return Some("denied by deniedMcpServers".into());
     }
@@ -214,23 +427,21 @@ fn policy_refuses(managed: &Managed, files: &[&Value], name: &str, url: &str) ->
         all.collect()
     };
     let has_list = lists.iter().any(|f| f.get("allowedMcpServers").is_some());
+    let by_url = lists.iter().any(|f| {
+        list(f, "allowedMcpServers")
+            .iter()
+            .any(|e| e.get("serverUrl").is_some())
+    });
     if has_list
         && !lists.iter().any(|f| {
             list(f, "allowedMcpServers")
                 .iter()
-                .any(|e| list_matches(e, name, url))
+                .any(|e| list_matches(e, name, url, Fit::Allow, !by_url))
         })
     {
         return Some("not on the allowedMcpServers list".into());
     }
     None
-}
-
-/// Whether git tracks `rel` in `folder`.
-fn tracked(folder: &Path, rel: &str) -> bool {
-    crate::fleet::git::git(folder, &["ls-files", "--error-unmatch", "--", rel])
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn read_json(p: &Path) -> Value {
@@ -332,6 +543,63 @@ fn servers_of(v: &Value) -> Vec<(String, Value)> {
         .unwrap_or_default()
 }
 
+/// The project folders `.claude.json` knows and the extra ones, that are there.
+fn folders(s: &Sources<'_>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = s
+        .claude_json
+        .get("projects")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(PathBuf::from).collect())
+        .unwrap_or_default();
+    for f in s.extra_folders {
+        if !out.contains(f) {
+            out.push(f.clone());
+        }
+    }
+    out.retain(|f| f.is_dir());
+    out
+}
+
+/// A folder's entry in `.claude.json`.
+fn project_entry(s: &Sources<'_>, folder: &Path) -> Value {
+    s.claude_json
+        .get("projects")
+        .and_then(|p| p.get(folder.to_string_lossy().as_ref()))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// `url` as printed: without its query, fragment or user info (any may hold a key), a query
+/// marked `?…`.
+pub fn shown(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let had_query = u.query().is_some();
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            let mut out = u.to_string();
+            if had_query {
+                out.push_str("?…");
+            }
+            out
+        }
+        Err(_) => "(an address that can't be read)".into(),
+    }
+}
+
+/// Whether `url` carries what may be a key: a query or user info.
+pub fn keyed_url(url: &str) -> bool {
+    reqwest::Url::parse(url).map_or(true, |u| {
+        u.query().is_some() || !u.username().is_empty() || u.password().is_some()
+    })
+}
+
+/// Why `--all` leaves a server whose URL [carries a key](keyed_url).
+const KEYED: &str = "its URL carries a query or user info (a key, maybe): --all leaves it; \
+                     sign it in by name (pooltime agent mcp login NAME) if the broker is to hold it";
+
 /// Every remote server configured here, each tier: projects' local scopes and tracked
 /// `.mcp.json` (bound to their repo), the user scope, plugins. One per name and repo: a local
 /// scope outranks a `.mcp.json` (as in Claude Code), in every checkout of the repo; checkouts of
@@ -362,7 +630,7 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
                 let why = format!(
                     "another server of the same name ({}) is used: {}",
                     o.tier.describe(),
-                    o.url
+                    shown(&o.url)
                 );
                 note(
                     Note {
@@ -375,25 +643,9 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
         }
     }
     let (mut out, mut notes): (Vec<Target>, Vec<Note>) = (Vec::new(), Vec::new());
-    let projects = s.claude_json.get("projects");
-    let mut folders: Vec<PathBuf> = projects
-        .and_then(Value::as_object)
-        .map(|m| m.keys().map(PathBuf::from).collect())
-        .unwrap_or_default();
-    for f in s.extra_folders {
-        if !folders.contains(f) {
-            folders.push(f.clone());
-        }
-    }
     let (mut locals, mut shared): (Vec<Target>, Vec<Target>) = (Vec::new(), Vec::new());
-    for folder in &folders {
-        if !folder.is_dir() {
-            continue;
-        }
-        let entry = projects
-            .and_then(|p| p.get(folder.to_string_lossy().as_ref()))
-            .cloned()
-            .unwrap_or(Value::Null);
+    for folder in &folders(s) {
+        let entry = project_entry(s, folder);
         let local = servers_of(&entry);
         let project = servers_of(&read_json(&folder.join(".mcp.json")));
         let found: Vec<(Tier, String, Value)> = local
@@ -668,13 +920,16 @@ pub fn plan_all(t: &Target, brokered: &[McpBrokered], skip: &[String]) -> Plan {
     if skip.iter().any(|s| s == &t.name) {
         return Plan::Skip("kept on this machine ([mcp_broker] skip)".into());
     }
+    if keyed_url(&t.url) {
+        return Plan::Skip(KEYED.into());
+    }
     match brokered
         .iter()
         .find(|b| b.name == t.name && b.repo == t.repo)
     {
         Some(b) if !same_url(&b.url, &t.url) => Plan::Skip(format!(
             "brokered at another URL ({}): change it on the fleet server",
-            b.url
+            shown(&b.url)
         )),
         Some(b) if b.status == "ok" => Plan::Skip("brokered and working".into()),
         Some(_) => Plan::SignIn,
@@ -682,14 +937,64 @@ pub fn plan_all(t: &Target, brokered: &[McpBrokered], skip: &[String]) -> Plan {
     }
 }
 
+/// Why Claude Code here wouldn't use a name only the broker has, as far as this machine can
+/// tell: the policy (the managed and user settings, and for a repo's name the settings of each
+/// checkout of that repo), or the name turned off (`/mcp`) or rejected
+/// (`disabledMcpjsonServers`) in the user's settings or a checkout of its repo.
+fn refusal(s: &Sources<'_>, name: &str, repo: Option<&str>, url: &str) -> Option<String> {
+    if let Some(why) = policy_refuses(s.managed, &[s.user_settings], name, url) {
+        return Some(why);
+    }
+    let repo = repo?;
+    let rejected = || Some("rejected in Claude Code (disabledMcpjsonServers)".to_owned());
+    if names_in(s.user_settings, "disabledMcpjsonServers", name) {
+        return rejected();
+    }
+    for folder in folders(s) {
+        if (s.repo_key)(&folder).as_deref() != Some(repo) {
+            continue;
+        }
+        let entry = project_entry(s, &folder);
+        let local = read_json(&folder.join(".claude/settings.local.json"));
+        let shared = read_json(&folder.join(".claude/settings.json"));
+        if let Some(why) = policy_refuses(s.managed, &[&local, &shared, s.user_settings], name, url)
+        {
+            return Some(why);
+        }
+        if names_in(&entry, "disabledMcpServers", name) {
+            return Some("turned off in Claude Code for this project (/mcp)".into());
+        }
+        if [&local, &shared, &entry]
+            .iter()
+            .any(|f| names_in(f, "disabledMcpjsonServers", name))
+        {
+            return rejected();
+        }
+    }
+    None
+}
+
+/// A server `--all` leaves: its label, and why.
+pub type Left = (String, String);
+
 /// `--all`'s list: each configured server planned ([`plan_all`]), then every name the broker
 /// has for the profile that doesn't work (`needs_login`, `error`) and isn't configured here, to
-/// sign in again at its URL. What to sign in, and what is left with why.
+/// sign in again at its URL, unless kept here, at a URL with a key, or [refused](refusal) here.
+/// What to sign in, and what is left with why. Nothing at all where an organisation's policy is
+/// on this machine ([`Managed::touching`]): its rules are more than this reads.
 pub fn plan_everything(
+    s: &Sources<'_>,
     targets: &[Target],
     brokered: &[McpBrokered],
     skip: &[String],
-) -> (Vec<Target>, Vec<(String, String)>) {
+) -> anyhow::Result<(Vec<Target>, Vec<Left>)> {
+    anyhow::ensure!(
+        s.managed.touching.is_empty(),
+        "an organisation's policy for Claude Code is on this machine ({}), and it decides which \
+         MCP servers and plugins Claude Code may use: --all signs nothing in. Name each server \
+         to sign in (pooltime agent mcp login NAME): it says what it can tell of the policy first",
+        s.managed.touching.join("; ")
+    );
     let (mut todo, mut left) = (Vec::new(), Vec::new());
     for t in targets {
         match plan_all(t, brokered, skip) {
@@ -711,13 +1016,19 @@ pub fn plan_everything(
             callback_port: None,
             off: None,
         };
-        if skip.iter().any(|s| s == &b.name) {
-            left.push((t.label(), "kept on this machine ([mcp_broker] skip)".into()));
+        let why = if skip.iter().any(|s| s == &b.name) {
+            Some("kept on this machine ([mcp_broker] skip)".into())
+        } else if keyed_url(&b.url) {
+            Some(KEYED.into())
         } else {
-            todo.push(t);
+            refusal(s, &b.name, b.repo.as_deref(), &b.url)
+        };
+        match why {
+            Some(why) => left.push((t.label(), why)),
+            None => todo.push(t),
         }
     }
-    (todo, left)
+    Ok((todo, left))
 }
 
 /// The `state` of a sign-in link (the last one: the broker appends its own).
@@ -1080,7 +1391,7 @@ mod tests {
         assert_eq!(find(&t, "pending", Some(B)).off, None);
         let rb = find(&t, "rejected", Some(B));
         assert!(rb.off.as_deref().unwrap().contains("rejected"), "{rb:?}");
-        let (todo, left) = plan_everything(&t, &[], &[]);
+        let (todo, left) = plan_everything(&sources(&l, &key, &[], None), &t, &[], &[]).unwrap();
         let planned: Vec<String> = todo.iter().map(Target::label).collect();
         assert!(
             !planned.iter().any(|p| p.starts_with("rejected")),
@@ -1182,6 +1493,7 @@ mod tests {
             let managed = Managed {
                 settings: m,
                 exclusive,
+                touching: Vec::new(),
             };
             let (t, _) = targets(&Sources {
                 managed: &managed,
@@ -1219,13 +1531,213 @@ mod tests {
         );
         assert_eq!(find(&t, "linear", None).off, None);
         assert!(find(&t, "slack", None).off.is_some());
+        // An allowlist with URLs: a name alone doesn't let a remote server in.
+        let t = with(
+            json!({"allowedMcpServers": [{"serverName": "linear"},
+                                         {"serverUrl": "https://mcp.sentry.example/*"}]}),
+            false,
+        );
+        assert!(find(&t, "linear", None).off.is_some());
+        assert_eq!(find(&t, "sentry", Some(A)).off, None);
         // managed-mcp.json: none of the owner's servers load.
         let t = with(Value::Null, true);
         assert!(t.iter().all(|x| x.off.is_some()), "{t:?}");
-        let (todo, _) = plan_everything(&t, &[], &[]);
-        assert!(todo.is_empty());
-        assert!(glob("https://*.example.com/*", "https://a.example.com/mcp"));
-        assert!(!glob("https://*.example.com/*", "https://example.org/mcp"));
+    }
+
+    #[test]
+    fn a_url_pattern_is_matched_part_by_part() {
+        let deny = |p: &str, u: &str| url_pattern_matches(p, u, Fit::Deny);
+        let allow = |p: &str, u: &str| url_pattern_matches(p, u, Fit::Allow);
+        let u = "https://mcp.linear.example/mcp";
+        // A deny pattern with no path covers every path; in any case of host, with a trailing
+        // dot, and any port with `:*`.
+        assert!(deny("https://mcp.linear.example", u));
+        assert!(deny("https://MCP.Linear.Example/mcp", u));
+        assert!(deny("https://mcp.linear.example./*", u));
+        assert!(deny("https://mcp.linear.example:*", u));
+        assert!(deny(
+            "https://mcp.linear.example:*/mcp",
+            "https://mcp.linear.example:8443/mcp"
+        ));
+        assert!(deny("https://mcp.linear.example:443/mcp", u));
+        assert!(deny(
+            "https://*.example/*",
+            "https://MCP.LINEAR.EXAMPLE./mcp"
+        ));
+        // No port in the pattern: the scheme's own only.
+        assert!(!deny(
+            "https://mcp.linear.example/*",
+            "https://mcp.linear.example:8443/mcp"
+        ));
+        // Another scheme, another host: no.
+        assert!(!deny("http://mcp.linear.example/*", u));
+        assert!(!deny("https://linear.example/*", u));
+        // `*` stays within the host: a host named in the path isn't the host.
+        assert!(!allow(
+            "https://*.example.com/*",
+            "https://evil.net/a.example.com/x"
+        ));
+        assert!(!deny(
+            "https://*.example.com/*",
+            "https://evil.net/a.example.com/x"
+        ));
+        assert!(allow("https://*.example.com/*", "https://a.example.com/x"));
+        assert!(!allow(
+            "https://*.example.com/*",
+            "https://example.com.evil.net/x"
+        ));
+        // An allow pattern with no path: the root only; a path is matched with `*`.
+        assert!(!allow("https://mcp.linear.example", u));
+        assert!(allow(
+            "https://mcp.linear.example",
+            "https://mcp.linear.example/"
+        ));
+        assert!(allow(
+            "https://mcp.linear.example/mcp",
+            "https://mcp.linear.example/mcp/"
+        ));
+        assert!(!allow(
+            "https://mcp.linear.example/mcp",
+            "https://mcp.linear.example/mcp/x"
+        ));
+        assert!(!allow(
+            "https://mcp.linear.example/mcp",
+            "https://mcp.linear.example/mcp?k=1"
+        ));
+        assert!(deny(
+            "https://mcp.linear.example/mcp",
+            "https://mcp.linear.example/mcp?k=1"
+        ));
+        // What can't be read is denied, never allowed.
+        assert!(deny("https://[::1/x", u) && !allow("https://[::1/x", u));
+        assert!(deny("*linear*", u) && !allow("*linear*", u));
+    }
+
+    #[test]
+    fn policy_refusals_by_url_and_name() {
+        let m = |settings: Value| Managed {
+            settings,
+            exclusive: false,
+            touching: Vec::new(),
+        };
+        let u = "https://mcp.linear.example/mcp";
+        for pattern in [
+            "https://mcp.linear.example",
+            "https://MCP.LINEAR.EXAMPLE/*",
+            "https://mcp.linear.example:*",
+        ] {
+            let p = m(json!({"deniedMcpServers": [{"serverUrl": pattern}]}));
+            assert!(policy_refuses(&p, &[], "linear", u).is_some(), "{pattern}");
+        }
+        let p = m(json!({"allowedMcpServers": [{"serverUrl": "https://*.example.com/*"}]}));
+        assert!(policy_refuses(&p, &[], "x", "https://evil.net/a.example.com/x").is_some());
+        assert!(policy_refuses(&p, &[], "x", "https://a.example.com/x").is_none());
+        // With serverUrl entries, serverName doesn't let linear in at a URL not listed.
+        let p = m(json!({"allowedMcpServers": [
+            {"serverUrl": "https://allowed.example/*"},
+            {"serverName": "linear"},
+        ]}));
+        assert!(policy_refuses(&p, &[], "linear", u).is_some());
+        assert!(policy_refuses(&p, &[], "other", "https://allowed.example/mcp").is_none());
+        // The serverUrl entries may come from another file than the name.
+        let user = json!({"allowedMcpServers": [{"serverName": "linear"}]});
+        let p = m(json!({"allowedMcpServers": [{"serverUrl": "https://allowed.example/*"}]}));
+        assert!(policy_refuses(&p, &[&user], "linear", u).is_some());
+        // Names only: the name lets it in.
+        let p = m(json!({"allowedMcpServers": [{"serverName": "linear"}]}));
+        assert!(policy_refuses(&p, &[], "linear", u).is_none());
+        // A denied name, whatever its URL.
+        let p = m(json!({"deniedMcpServers": [{"serverName": "linear"}]}));
+        assert!(policy_refuses(&p, &[], "linear", u).is_some());
+    }
+
+    #[test]
+    fn any_admin_policy_on_mcp_or_plugins_makes_all_sign_nothing_in() {
+        let d = tempfile::tempdir().unwrap();
+        let src = PolicySources {
+            dir: d.path().join("ClaudeCode"),
+            plists: vec![d.path().join("prefs/com.anthropic.claudecode.plist")],
+            remote: Some(d.path().join("profile/remote-settings.json")),
+        };
+        // None: nothing in the way.
+        let m = Managed::read(&src);
+        assert!(m.touching.is_empty() && !m.exclusive, "{m:?}");
+        // Settings that say nothing of MCP servers or plugins: still nothing.
+        write(
+            &src.dir.join("managed-settings.json"),
+            json!({"permissions": {"deny": ["Bash(rm:*)"]}}),
+        );
+        assert!(Managed::read(&src).touching.is_empty());
+        let l = laptop();
+        let key = key_of(&l);
+        let refused = |m: &Managed| {
+            let s = Sources {
+                managed: m,
+                ..sources(&l, &key, &[], None)
+            };
+            let (t, _) = targets(&s);
+            let on = [brokered(
+                "wiki",
+                None,
+                "https://wiki.example/mcp",
+                "needs_login",
+            )];
+            plan_everything(&s, &t, &on, &[]).unwrap_err().to_string()
+        };
+        // Each source, each key: a drop-in, the server-managed settings (wrapped too), a
+        // managed-mcp.json, one that can't be read.
+        let cases: Vec<(PathBuf, String)> = vec![
+            (
+                src.dir.join("managed-settings.d/10-mcp.json"),
+                json!({"enabledPlugins": {"x@y": false}}).to_string(),
+            ),
+            (
+                src.dir.join("managed-settings.json"),
+                json!({"strictPluginOnlyCustomization": true}).to_string(),
+            ),
+            (
+                src.remote.clone().unwrap(),
+                json!({"settings": {"allowManagedMcpServersOnly": true}}).to_string(),
+            ),
+            (src.dir.join("managed-mcp.json"), "{}".into()),
+            (
+                src.dir.join("managed-settings.d/20-broken.json"),
+                "{".into(),
+            ),
+        ];
+        for (file, body) in cases {
+            let before = std::fs::read(&file).ok();
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, &body).unwrap();
+            let m = Managed::read(&src);
+            assert_eq!(m.touching.len(), 1, "{file:?}: {m:?}");
+            let e = refused(&m);
+            assert!(
+                e.contains("organisation's policy") && e.contains("login NAME"),
+                "{e}"
+            );
+            match before {
+                Some(b) => std::fs::write(&file, b).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+        }
+        // Drop-ins are merged into the settings login NAME checks.
+        write(
+            &src.dir.join("managed-settings.d/30-deny.json"),
+            json!({"deniedMcpServers": [{"serverName": "linear"}]}),
+        );
+        let m = Managed::read(&src);
+        assert!(policy_refuses(&m, &[], "linear", "https://mcp.linear.example/mcp").is_some());
+        // Managed preferences that can't be read (no plist here, or no plutil): touching.
+        if cfg!(target_os = "macos") {
+            std::fs::create_dir_all(src.plists[0].parent().unwrap()).unwrap();
+            std::fs::write(&src.plists[0], "not a plist").unwrap();
+            let m = Managed::read(&src);
+            assert!(
+                m.touching.iter().any(|t| t.contains("managed preferences")),
+                "{m:?}"
+            );
+        }
     }
 
     #[test]
@@ -1448,7 +1960,10 @@ mod tests {
             brokered("fine", None, "https://fine.example/mcp", "ok"),
             brokered("mine", None, "https://mine.example/mcp", "needs_login"),
         ];
-        let (todo, left) = plan_everything(&[], &on, &["mine".into()]);
+        let l = laptop();
+        let key = key_of(&l);
+        let s = sources(&l, &key, &[], None);
+        let (todo, left) = plan_everything(&s, &[], &on, &["mine".into()]).unwrap();
         let got: Vec<(String, Option<String>, Tier)> = todo
             .iter()
             .map(|t| (t.name.clone(), t.repo.clone(), t.tier.clone()))
@@ -1476,6 +1991,107 @@ mod tests {
         assert_eq!(
             (r.url.as_str(), r.repo.as_deref()),
             ("https://docs.example/mcp", Some(B))
+        );
+    }
+
+    #[test]
+    fn broker_only_names_go_through_the_same_checks() {
+        let l = laptop();
+        let key = key_of(&l);
+        let mut json = l.json.clone();
+        json["projects"][l.app_b.to_string_lossy().as_ref()]["disabledMcpServers"] =
+            json!(["off-b"]);
+        write(
+            &l.app_b.join(".claude/settings.json"),
+            json!({"disabledMcpjsonServers": ["rejected", "gone"]}),
+        );
+        let user = json!({"deniedMcpServers": [{"serverUrl": "https://denied.example"}]});
+        let s = Sources {
+            claude_json: &json,
+            user_settings: &user,
+            ..sources(&l, &key, &[], None)
+        };
+        let (t, _) = targets(&s);
+        let on = [
+            brokered("denied", None, "https://denied.example/mcp", "needs_login"),
+            brokered("off-b", Some(B), "https://off.example/mcp", "error"),
+            brokered("gone", Some(B), "https://gone.example/mcp", "needs_login"),
+            brokered(
+                "keyed",
+                None,
+                "https://k.example/mcp?key=placeholder",
+                "needs_login",
+            ),
+            brokered("mine", None, "https://mine.example/mcp", "needs_login"),
+            // Another repo's: nothing there turns these off.
+            brokered("off-b", Some(A), "https://off.example/mcp", "error"),
+            brokered("wiki", Some(A), "https://wiki.example/mcp", "needs_login"),
+        ];
+        let (todo, left) = plan_everything(&s, &t, &on, &["mine".into()]).unwrap();
+        let got: Vec<(String, Option<String>)> = todo
+            .iter()
+            .filter(|t| t.tier == Tier::Broker)
+            .map(|t| (t.name.clone(), t.repo.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("off-b".into(), Some(A.into())),
+                ("wiki".into(), Some(A.into()))
+            ]
+        );
+        let why = |name: &str| {
+            left.iter()
+                .find(|(l, _)| l.starts_with(&format!("{name} ")))
+                .map(|(_, w)| w.clone())
+                .unwrap_or_else(|| panic!("{name} in {left:?}"))
+        };
+        assert!(why("denied").contains("deniedMcpServers"));
+        assert!(why("off-b").contains("turned off"));
+        assert!(why("gone").contains("disabledMcpjsonServers"));
+        assert!(why("keyed").contains("query"));
+        assert!(why("mine").contains("skip"));
+        assert!(!format!("{left:?}").contains("placeholder"));
+    }
+
+    #[test]
+    fn a_url_with_a_key_is_never_printed_nor_signed_in_by_all() {
+        assert_eq!(
+            shown("https://user:pw@k.example/mcp?key=placeholder#frag"),
+            "https://k.example/mcp?…"
+        );
+        assert_eq!(shown("https://k.example/mcp"), "https://k.example/mcp");
+        assert!(keyed_url("https://k.example/mcp?key=placeholder"));
+        assert!(keyed_url("https://user@k.example/mcp"));
+        assert!(!keyed_url("https://k.example/mcp"));
+        let t = Target {
+            name: "k".into(),
+            url: "https://k.example/mcp?key=placeholder".into(),
+            tier: Tier::User,
+            repo: None,
+            path: None,
+            client_id: None,
+            callback_port: None,
+            off: None,
+        };
+        assert!(matches!(plan_all(&t, &[], &[]), Plan::Skip(w) if w.contains("query")));
+        // Brokered at another URL with a key: said without it.
+        let on = [brokered(
+            "k",
+            None,
+            "https://other.example/mcp?key=placeholder",
+            "ok",
+        )];
+        let plain = Target {
+            url: "https://k.example/mcp".into(),
+            ..t
+        };
+        let Plan::Skip(w) = plan_all(&plain, &on, &[]) else {
+            panic!("skipped")
+        };
+        assert!(
+            w.contains("other.example") && !w.contains("placeholder"),
+            "{w}"
         );
     }
 

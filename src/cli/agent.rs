@@ -645,8 +645,8 @@ pub enum AgentMcpCmd {
         callback_port: Option<u16>,
         /// Don't wait for the browser here, only print the link (to open on another device;
         /// the default in an SSH session): with a config's localhost callback, finish with
-        /// `pooltime agent mcp finish` and the address the browser ended on; without one, the
-        /// browser comes back to the fleet server's public URL.
+        /// `pbpaste | pooltime agent mcp finish` and the address the browser ended on copied;
+        /// without one, the browser comes back to the fleet server's public URL.
         #[arg(long)]
         no_listen: bool,
         /// Sign in a server Claude Code doesn't use here (a rejected or unapproved `.mcp.json`
@@ -655,9 +655,10 @@ pub enum AgentMcpCmd {
         yes: bool,
     },
     /// Finish a sign-in whose browser came back to a localhost address nothing listened on:
-    /// asks for the whole address the browser ended on (`http://localhost:PORT/callback?code=…`;
-    /// hidden, or read from stdin), or takes it as an argument.
-    Finish { url: Option<String> },
+    /// reads the whole address the browser ended on (`http://localhost:PORT/callback?code=…`)
+    /// from stdin (`pbpaste | pooltime agent mcp finish`), or asks for it at a terminal, hidden.
+    /// Never an argument: it holds a sign-in code, which a shell keeps in its history.
+    Finish,
     /// List the fleet server's brokered MCP servers and which this machine uses.
     List,
     /// Whether this machine uses brokered servers: `auto` (every role but `light`), `on` or
@@ -1019,9 +1020,79 @@ fn confirm(question: &str) -> anyhow::Result<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
 }
 
+/// The terminal settings [`Hidden`] changed, for a signal that ends the process while it reads.
+static SAVED_TERMINAL: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+
+/// The signals that end a read at a terminal (`ISIG` stays on: Ctrl-C and Ctrl-\ still work).
+const ENDING_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+extern "C" fn restore_terminal_and_die(sig: libc::c_int) {
+    // SAFETY: tcsetattr, signal and raise are async-signal-safe; the settings were saved before
+    // this handler was installed.
+    unsafe {
+        if let Some(t) = SAVED_TERMINAL.get() {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, t);
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// The terminal with no echo and no line editing (a terminal's line editing cuts a line at
+/// about 1 KiB; an address can be longer), signals still on; restored on drop, and by a signal
+/// that ends the process meanwhile (Ctrl-C, a closed terminal, a kill).
+struct Hidden {
+    saved: libc::termios,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl Hidden {
+    fn start() -> std::io::Result<Hidden> {
+        // SAFETY: plain termios and sigaction calls on stdin, with zeroed structs filled in by
+        // the kernel; the handler only restores the saved settings and re-raises.
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _ = SAVED_TERMINAL.set(saved);
+            let mut previous = Vec::new();
+            for sig in ENDING_SIGNALS {
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = restore_terminal_and_die as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut new.sa_mask);
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, &new, &mut old) == 0 {
+                    previous.push((sig, old));
+                }
+            }
+            let guard = Hidden { saved, previous };
+            let mut quiet = saved;
+            quiet.c_lflag &= !(libc::ICANON | libc::ECHO);
+            quiet.c_cc[libc::VMIN] = 1;
+            quiet.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(guard)
+        }
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        // SAFETY: restoring what `start` saved.
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
+            for (sig, old) in self.previous.drain(..) {
+                libc::sigaction(sig, &old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 /// The address a browser ended on, for `mcp finish`: piped in (`pbpaste | pooltime agent mcp
-/// finish`), or pasted at a terminal with nothing echoed, read in raw mode (a terminal's line
-/// editing cuts a line at about 1 KiB; an address can be longer).
+/// finish`), or pasted at a terminal with nothing echoed ([`Hidden`]).
 pub(crate) fn read_pasted_address() -> anyhow::Result<String> {
     use std::io::{IsTerminal, Read, Write};
     let mut stdin = std::io::stdin();
@@ -1034,14 +1105,7 @@ pub(crate) fn read_pasted_address() -> anyhow::Result<String> {
     }
     eprint!("the address the browser ended on (hidden; or pipe it: pbpaste | pooltime agent mcp finish): ");
     std::io::stderr().flush()?;
-    struct Raw;
-    impl Drop for Raw {
-        fn drop(&mut self) {
-            let _ = crossterm::terminal::disable_raw_mode();
-        }
-    }
-    crossterm::terminal::enable_raw_mode()?;
-    let raw = Raw;
+    let hidden = Hidden::start()?;
     let mut out = Vec::new();
     let mut b = [0u8; 1];
     loop {
@@ -1050,9 +1114,9 @@ pub(crate) fn read_pasted_address() -> anyhow::Result<String> {
         }
         match b[0] {
             b'\r' | b'\n' => break,
-            // Ctrl-C, Ctrl-D: stop.
-            3 | 4 => {
-                drop(raw);
+            // Ctrl-D: stop (Ctrl-C is a signal, which restores the terminal).
+            4 => {
+                drop(hidden);
                 eprintln!();
                 anyhow::bail!("cancelled");
             }
@@ -1063,7 +1127,7 @@ pub(crate) fn read_pasted_address() -> anyhow::Result<String> {
             c => out.push(c),
         }
     }
-    drop(raw);
+    drop(hidden);
     eprintln!();
     let v = String::from_utf8(out)?.trim().to_owned();
     anyhow::ensure!(!v.is_empty(), "nothing pasted");
@@ -1282,7 +1346,21 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             let here = here_dir
                 .as_deref()
                 .and_then(|d| agent::sync::repo_key(d, &roots));
-            let plugins = agent::mcp::plugin_servers(&prof.dir, here_dir.as_deref());
+            // The folder's own trust (a trusted parent doesn't count), for what its settings
+            // may turn on.
+            let here_trusted = here_dir.as_ref().is_some_and(|d| {
+                json.get("projects")
+                    .and_then(|p| p.get(d.to_string_lossy().as_ref()))
+                    .and_then(|e| e.get("hasTrustDialogAccepted"))
+                    == Some(&serde_json::Value::Bool(true))
+            });
+            let plugins = agent::mcp::plugin_servers(
+                &prof.dir,
+                here_dir.as_deref().map(|dir| agent::mcp::Here {
+                    dir,
+                    trusted: here_trusted,
+                }),
+            );
             let key = |d: &std::path::Path| agent::sync::repo_key(d, &roots);
             // --all: only the repos config sync tracks, and the current one.
             let allowed: Option<Vec<String>> = all.then(|| {
@@ -1297,8 +1375,8 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 keys
             });
             let extra: Vec<std::path::PathBuf> = here_dir.into_iter().collect();
-            let managed = mcp_login::Managed::read(&mcp_login::Managed::dir());
-            let (targets, notes) = mcp_login::targets(&mcp_login::Sources {
+            let managed = mcp_login::Managed::read(&mcp_login::PolicySources::system(&prof.dir));
+            let sources = mcp_login::Sources {
                 claude_json: &json,
                 plugins: &plugins,
                 extra_folders: &extra,
@@ -1306,7 +1384,8 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 user_settings: &user_settings,
                 repos: allowed.as_deref(),
                 managed: &managed,
-            });
+            };
+            let (targets, notes) = mcp_login::targets(&sources);
             let body = fleet_call(
                 &cfg,
                 reqwest::Method::GET,
@@ -1345,6 +1424,15 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 } else {
                     None
                 };
+                if r.off.is_none() && !managed.touching.is_empty() {
+                    eprintln!(
+                        "note: an organisation's policy for Claude Code is on this machine ({}); \
+                         what of it this can read doesn't refuse {}, but signed in, every machine \
+                         using the broker gets it",
+                        managed.touching.join("; "),
+                        r.label(&name)
+                    );
+                }
                 if let Some(why) = &r.off {
                     // The broker would hand it to every machine (into that repo's local scope,
                     // which Claude Code connects without asking): the owner's call.
@@ -1370,7 +1458,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                  pooltime there first (pooltime fleet update)"
             );
             let (todo, left) =
-                mcp_login::plan_everything(&targets, &on_broker, &cfg.mcp_broker.skip);
+                mcp_login::plan_everything(&sources, &targets, &on_broker, &cfg.mcp_broker.skip)?;
             for (label, why) in &left {
                 println!("  skip {label}: {why}");
             }
@@ -1394,7 +1482,13 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             }
             let (mut done, mut printed, mut failed) = (Vec::new(), Vec::new(), Vec::new());
             for (i, t) in todo.iter().enumerate() {
-                println!("\n[{}/{}] {}  {}", i + 1, todo.len(), t.label(), t.url);
+                println!(
+                    "\n[{}/{}] {}  {}",
+                    i + 1,
+                    todo.len(),
+                    t.label(),
+                    mcp_login::shown(&t.url)
+                );
                 let r = mcp_login::resolve(
                     &t.name,
                     &mcp_login::Flags {
@@ -1448,11 +1542,8 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             }
             Ok(0)
         }
-        AgentMcpCmd::Finish { url } => {
-            let pasted = match url {
-                Some(u) => u,
-                None => read_pasted_address()?,
-            };
+        AgentMcpCmd::Finish => {
+            let pasted = read_pasted_address()?;
             let req = agent::mcp_login::finish_request(&pasted)?;
             let body = fleet_call(
                 &cfg,

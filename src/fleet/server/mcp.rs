@@ -19,7 +19,7 @@
 //! Code signs that plugin in: that client id, no secret, PKCE, and the localhost redirect it is
 //! registered with ([`local_redirect_uri`]). The browser then comes back to the machine it runs
 //! on, whose agent relays the code (`POST /fleet/v1/mcp-broker/finish`, or
-//! `pooltime server mcp finish URL` with the address the browser ended on).
+//! `pbpaste | pooltime server mcp finish` with the address the browser ended on copied).
 //!
 //! Tokens, client secrets, codes and states never reach a log, an answer or CLI output: logs
 //! carry the profile, the server's name and an OAuth error code at most.

@@ -2978,7 +2978,8 @@ coming back to the laptop instead, for any server it uses, Slack's included
   system's text.
 - **Who may do what.** Adding a name, pointing it at another URL and signing it out are the
   owner's: `pooltime server mcp` on the server (or an admin token). A joined machine may sign a
-  name the server already brokers in again, at the same URL (after `needs_login`):
+  name the server already brokers in again, at the same URL (after `needs_login`; never one of
+  the work profile's):
   `pooltime agent mcp login linear` (the URL is the server's; `--client-id`, `--scope` and
   `--profile` as for `server mcp login`). It may add a new name only with the grant that lets it
   hand the broker its own sign-ins ([Who may](#moving-this-machines-sign-ins-to-the-broker):
@@ -3040,7 +3041,9 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   plugin's server of a name the user scope uses for another URL is left out (the broker serves a
   name once). Plugins are the versions `plugins/installed_plugins.json` lists (one installed for
   a project only inside it), on or off as `enabledPlugins` says in the user's settings and, inside
-  a repo, its `.claude/settings.json` and `.claude/settings.local.json`.
+  a repo, its `.claude/settings.json` and `.claude/settings.local.json`. A repo's files may turn
+  a plugin on only where you trust the folder, and its local settings only while git doesn't
+  track them; otherwise they may only turn one off.
 - **Only what Claude Code uses.** A `.mcp.json` server counts only when Claude Code would connect
   it. A rejection counts from any file: `disabledMcpjsonServers` in the managed settings, the
   repo's `.claude/settings.local.json` or `.claude/settings.json`, its `.claude.json` entry or the
@@ -3054,9 +3057,14 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
   `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
   any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
-  `allowManagedMcpServersOnly`). The managed files are in `/Library/Application
-  Support/ClaudeCode/` on macOS and `/etc/claude-code/` on Linux. `--all` leaves these, and says
-  why. `login NAME` says why too and asks before signing one in (the broker would hand it to
+  `allowManagedMcpServersOnly`). A URL pattern is matched part by part: the scheme; the host in
+  any case, a trailing dot aside, `*` within the host only (`https://*.example.com/*` never
+  matches `https://evil.net/a.example.com/x`); the port (none: the scheme's own, `:*`: any); the
+  path with `*`. Where it can't tell, a deny entry catches the server and an allow entry
+  doesn't: a deny pattern with no path covers every path, an allow pattern with no path the root
+  only. On an allowlist with `serverUrl` entries, a `serverName` entry doesn't let a remote
+  server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
+  `/etc/claude-code/` on Linux. `--all` leaves these, and says why. `login NAME` says why too and asks before signing one in (the broker would hand it to
   every machine, where Claude Code connects it without asking); without a terminal it refuses
   unless `--yes`. A turned-off server never hides a usable one of the same name in another
   checkout.
@@ -3085,8 +3093,10 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
 - **Who may.** Signing a name the broker has in again (after `needs_login`, at the same URL) takes
   nothing. Adding a name (Slack the first time, a repo's `sentry`) takes the owner's grant to add
   names from that machine, once on the server: `pooltime server secret allow-adopt MACHINE` (for
-  the profiles it serves) or `pooltime server mcp allow-adopt MACHINE --profile ID`. Never in
-  the work profile. `--profile` must be one this machine serves.
+  the profiles it serves) or `pooltime server mcp allow-adopt MACHINE --profile ID`. Nothing in
+  the work profile from a machine, not even signing one of its names in again (as `adopt`): its
+  sign-ins belong to another account and are made on the fleet server
+  (`pooltime server mcp login`). `--profile` must be one this machine serves.
 - **`--all`.** Every server of every tier above that Claude Code uses, projects' only for the
   repos config sync tracks (its `repos` and the repos under its repo roots) and the current one,
   plus every name the broker has for the profile that doesn't work (`needs_login`, `error`) even
@@ -3094,10 +3104,23 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   repo (`sentry (project .mcp.json, repo git__github.com__acme__app)`). It leaves the ones the
   broker has and that work for that name and repo (a repo's server is its own sign-in, whatever
   the broker has for every repo, even at the same URL: another account), ones brokered at
-  another URL (the owner's to change on the server), and names this
-  machine keeps to itself (`agent mcp use --skip`), and says why. It carries on past a failure
-  and ends with what was signed in, what only had its link printed (`--no-listen`, an SSH
-  session) and what wasn't signed in.
+  another URL (the owner's to change on the server), names this machine keeps to itself
+  (`agent mcp use --skip`), and any whose URL carries a query or user info (a key, maybe: sign
+  it in by name if meant), and says why. A name only the broker has goes through the same
+  checks: the policy, `--skip`, and a rejection or `/mcp` turn-off the machine can see (in the
+  user's settings, or in a checkout of its repo). URLs are printed without their query or user
+  info. It carries on past a failure and ends with what was signed in, what only had its link
+  printed (`--no-listen`, an SSH session) and what wasn't signed in.
+- **An organisation's policy.** Where an admin policy on the machine says anything about MCP
+  servers or plugins (`allowedMcpServers`, `deniedMcpServers`, `allowManagedMcpServersOnly`,
+  `managedMcpServers`, `strictPluginOnlyCustomization`, `enabledPlugins`, the `.mcp.json`
+  approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
+  servers one at a time (`login NAME`), which checks what it can of the policy and says so
+  before signing in. The sources read: `managed-settings.json` and `managed-settings.d/*.json`,
+  a `managed-mcp.json`, the managed preferences `com.anthropic.claudecode` on macOS (the
+  device's and the user's, in `/Library/Managed Preferences/`), and the settings Claude Code
+  keeps from an organisation's server-managed policy (`remote-settings.json` in the profile's
+  folder). One that can't be read counts as saying something.
 - **The laptop's own sign-in** is a separate grant: the laptop keeps using its own unless it uses
   the broker (`pooltime agent mcp use on`, or move its sign-in with `agent mcp adopt`). Should a
   server sign one out when the other signs in (one grant per user and client), have the laptop
@@ -3119,8 +3142,9 @@ pbpaste | pooltime server mcp finish           # (on Linux: xclip -o, or paste i
 ```
 
 `finish` reads the address from stdin, so the code never lands in the shell's history; at a
-terminal with nothing piped in it asks for it (hidden, read whole however long it is). The
-address can also be given as its argument. A public client's
+terminal with nothing piped in it asks for it (hidden, read whole however long it is; Ctrl-C or
+a closed terminal puts the terminal back as it was). It never takes the address as an argument.
+A public client's
 refresh sends the client id and no secret. Slack answers every token error with HTTP 200 and
 `"ok": false`; the broker reads any of them as a refusal (`needs_login`), but a rate limit and
 Slack's own trouble (`ratelimited`, `internal_error`, `service_unavailable` and the like), which

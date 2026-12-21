@@ -1458,20 +1458,39 @@ fn plugin_mcp_json(file: &Path, plugin: &str, enabled: bool) -> Vec<PluginServer
     out
 }
 
+/// Whether git tracks `rel` in `folder`.
+pub(crate) fn tracked(folder: &Path, rel: &str) -> bool {
+    crate::fleet::git::git(folder, &["ls-files", "--error-unmatch", "--", rel])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// The folder Claude Code runs in, for the settings it reads there.
+#[derive(Clone, Copy, Debug)]
+pub struct Here<'a> {
+    pub dir: &'a Path,
+    /// The folder's own `hasTrustDialogAccepted` in `.claude.json` (a trusted parent doesn't
+    /// count).
+    pub trusted: bool,
+}
+
 /// `enabledPlugins` of the user's settings, overlaid by `here`'s (a repo's
 /// `.claude/settings.json`, then `.claude/settings.local.json`), as Claude Code reads them there:
-/// a plugin with no entry is off.
+/// a plugin with no entry is off. A repo's files may turn a plugin on only where the owner
+/// trusts the folder, and its local settings only while git doesn't track them (a tracked one
+/// is the repo's, not the owner's); else they may only turn one off.
 fn enabled_plugins(
     config_dir: &Path,
-    here: Option<&Path>,
+    here: Option<Here<'_>>,
 ) -> std::collections::BTreeMap<String, bool> {
-    let mut files = vec![config_dir.join("settings.json")];
+    let mut files = vec![(config_dir.join("settings.json"), true)];
     if let Some(h) = here {
-        files.push(h.join(".claude/settings.json"));
-        files.push(h.join(".claude/settings.local.json"));
+        files.push((h.dir.join(".claude/settings.json"), h.trusted));
+        let local = ".claude/settings.local.json";
+        files.push((h.dir.join(local), h.trusted && !tracked(h.dir, local)));
     }
     let mut out = std::collections::BTreeMap::new();
-    for f in files {
+    for (f, may_turn_on) in files {
         let v = std::fs::read(&f)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -1482,8 +1501,14 @@ fn enabled_plugins(
             .into_iter()
             .flatten()
         {
-            if let Some(on) = on.as_bool() {
-                out.insert(k.clone(), on);
+            match on.as_bool() {
+                Some(true) if may_turn_on => {
+                    out.insert(k.clone(), true);
+                }
+                Some(false) => {
+                    out.insert(k.clone(), false);
+                }
+                _ => {}
             }
         }
     }
@@ -1495,8 +1520,9 @@ fn enabled_plugins(
 /// project), whether its settings turn it on (the user's, overlaid by `here`'s). With no such
 /// file (an older Claude Code), every version in `plugins/cache/<market>/<plugin>/`, the most
 /// recently installed first.
-pub fn plugin_servers(config_dir: &Path, here: Option<&Path>) -> Vec<PluginServer> {
+pub fn plugin_servers(config_dir: &Path, here: Option<Here<'_>>) -> Vec<PluginServer> {
     let enabled = enabled_plugins(config_dir, here);
+    let here = here.map(|h| h.dir);
     let on = |id: &str| enabled.get(id).copied().unwrap_or(false);
     let mut out: Vec<PluginServer> = Vec::new();
     let push = |v: Vec<PluginServer>, out: &mut Vec<PluginServer>| {
@@ -2099,15 +2125,54 @@ mod tests {
             (got[0].url.as_str(), got[0].enabled),
             ("https://mcp.slack.example/mcp", true)
         );
-        // In the repo: its plugin, turned on there, and slack turned off there.
-        let mut got = plugin_servers(d.path(), Some(&repo));
-        got.sort_by(|a, b| a.plugin.cmp(&b.plugin));
-        assert_eq!(
+        let in_repo = |trusted: bool| {
+            let mut got = plugin_servers(
+                d.path(),
+                Some(Here {
+                    dir: &repo,
+                    trusted,
+                }),
+            );
+            got.sort_by(|a, b| a.plugin.cmp(&b.plugin));
             got.iter()
-                .map(|p| (p.plugin.as_str(), p.enabled))
-                .collect::<Vec<_>>(),
-            vec![("notes", true), ("slack", false)]
-        );
+                .map(|p| (p.plugin.clone(), p.enabled))
+                .collect::<Vec<_>>()
+        };
+        let on = |notes: bool, slack: bool| {
+            vec![("notes".to_owned(), notes), ("slack".to_owned(), slack)]
+        };
+        // In the trusted repo: its plugin, turned on there, and slack turned off there.
+        assert_eq!(in_repo(true), on(true, false));
+        // Untrusted: its files may turn a plugin off, not on.
+        assert_eq!(in_repo(false), on(false, false));
+        // A committed settings.json, untrusted: the same.
+        std::fs::remove_file(repo.join(".claude/settings.local.json")).unwrap();
+        std::fs::write(
+            repo.join(".claude/settings.json"),
+            r#"{"enabledPlugins": {"notes@mkt": true, "slack@mkt": false}}"#,
+        )
+        .unwrap();
+        assert_eq!(in_repo(false), on(false, false));
+        assert_eq!(in_repo(true), on(true, false));
+        // Trusted, but its local settings tracked by git: the repo's, so off only.
+        std::fs::remove_file(repo.join(".claude/settings.json")).unwrap();
+        std::fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"enabledPlugins": {"notes@mkt": true, "slack@mkt": false}}"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["add", ".claude/settings.local.json"]);
+        assert_eq!(in_repo(true), on(false, false));
     }
 
     #[test]
