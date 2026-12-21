@@ -1445,7 +1445,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    path outside them, at most 20 GiB), given the modes a pack gives them, and taken whole as the
    unpack folder; an agent restart in the middle puts them back and takes them again. Then, as
    with a pack: it finds the repo, or clones it first as a new session on a machine
-   without the repo does, and fetches the bundle. The code goes into **a new linked worktree**
+   without the repo does, and gets the commits ([How the commits travel](#moving-a-session):
+   fetched from the source over ssh, pushed there already, or from the git remote; else the
+   bundle). The code goes into **a new linked worktree**
    under `<repo>/.claude/worktrees/` (with the folder name the session's worktree had on the
    source when it came from one and the name is free there), on the session's branch, with the work in progress put back
    as uncommitted changes. If that branch exists on the target behind the session's commit and is
@@ -1556,10 +1558,55 @@ has spaces in it; the note is one line of at most 600 characters. The session's 
 
 **Packing and the pack's size.** The code goes as git objects: a WIP commit of the whole work tree
 (tracked and untracked files that git doesn't ignore, built in a temporary index, so the checkout's
-own index and files are untouched), and a `git bundle` of the commits the target can't fetch from
-the remote. A branch that is already pushed makes a tiny bundle. Nothing goes to GitHub. The pack is
+own index and files are untouched), and the commits: with git (below), or, with an older agent on
+either end, a `git bundle` of the commits the target can't fetch from the remote. A branch that is
+already pushed makes a tiny bundle. Uncommitted work never goes to the git remote. The pack is
 limited to 200 MiB on the server; a pack over it fails the move at the packing step, and the error
 names its biggest parts (often untracked build output missing from `.gitignore`).
+
+**How the commits travel.** When both agents can (the `move_git_ssh` capability, in every
+current pooltime), the commits go with git, not in a bundle, and the pack (or rsync) carries
+only the work in progress: a bundle of the WIP commit alone, none when the work tree is clean.
+The source pins the session's commit, its WIP commit or else HEAD, in
+`refs/pooltime/moving/<session>/<move id>` (removed at its cleanup or when the move is given up).
+Then, first way that works:
+
+1. **The target fetches from the source over [fleet SSH](#ssh-to-any-fleet-machine)**, when the
+   source takes shells from the target (its `[shell] allow_from`). It fetches only the pinned ref
+   and the session's branch, with `--no-tags` and explicit refspecs, into
+   `refs/pooltime/incoming/<move id>/`, through the fleet server's relay with the source's host
+   key pinned, as rsync does. On the source, `"$POOLTIME_BIN" agent move-git upload-pack <move id>`
+   serves the fetch: only for a move it is the source of whose pack is made and that hasn't
+   ended, only those two refs (every other ref hidden, nothing asked for by id).
+2. **The source pushes into the target's repo over fleet SSH**, when only the target takes
+   shells from the source and has the repo: the pinned ref goes to
+   `refs/pooltime/incoming/<move id>/head` in the repo the target has by that name. The target's
+   `"$POOLTIME_BIN" agent move-git receive-pack` takes it only for a move it hasn't heard of yet, and a
+   hook of the move's own refuses any ref outside that prefix (the repo's own hooks don't run).
+   If the move never reaches the target, those refs go a day later.
+3. **The git remote.** When neither machine takes shells from the other, or a push over ssh
+   fails, the source pushes nothing if the session's commit is on its upstream's remote (or
+   `origin`) already, as its last fetch saw it. Otherwise it pushes the commits, never the work
+   in progress, to a temporary branch `pooltime/move/<move id>` (named after the move, never the
+   session, since the repo may be public), with `--no-verify`, forced only onto that branch. It
+   never touches the session's own branches on the remote. The target fetches that branch (or
+   the remote as it does before a new worktree), checks the session's commit is there, and
+   deletes the branch. The source notes every temporary branch it pushes and deletes any that is
+   left when the move ends, is given up, and when its agent starts.
+
+When none of them works at the source (no ssh and the remote refuses the push), the commits go in
+the pack's bundle as for an older agent; the step's detail says `commits sent in the pack: <why>`.
+Otherwise it says how they went (`mini-1 fetches the commits from here over ssh`, `commits pushed
+to mini-1 over ssh`, `commits pushed to a temporary branch on the git remote (deleted after the
+move)`, `the commits are on the git remote already`). On the target, a fetch from the source that
+fails falls back to the remote; when the commits came by no way the move fails before the switch
+("the session's commits did not come", with why) and the session carries on at the source.
+
+The check (step 2) says which way the move will take, as a `git_path` finding: the target tries
+ssh to the source, the source ssh to the target, whether its commit is on the remote, and else
+`git push --dry-run` of the temporary branch (which pushes nothing). It blocks only when no way
+works and the commit is not on the remote; the move then takes the way the check found. An agent
+without `move_git_ssh` on either end means the bundle, as before.
 
 **With rsync, the limit is 10 GiB in all** (the code bundle, the conversation, the ignored files,
 the home folders, memory and rules, before compression), and none of the pack's smaller caps
@@ -4348,7 +4395,8 @@ Everything runs in the home folder, with `HOME`, `USER`, `LOGNAME`, `SHELL`, `PA
 `SSH_CONNECTION`, `SSH_CLIENT` (placeholders: the connection comes through the server, so there is
 no client address), `SSH_TTY` (on a PTY) and `POOLTIME_SSH_FROM` (who asked: `machine <name>` or
 `view <name>`) set, and `POOLTIME_BIN` (the agent's own `pooltime` binary, which a moving
-session's source calls to make its inbox: [Moving a session](#moving-a-session)). Only `LANG`,
+session's source calls to make its inbox, and either end to fetch or push its commits:
+[Moving a session](#moving-a-session)). Only `LANG`,
 `LC_*`, `TERM` and `COLORTERM` are taken from your side. Port forwarding, agent forwarding and X11
 are refused.
 
