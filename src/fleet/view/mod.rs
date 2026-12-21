@@ -240,6 +240,7 @@ pub async fn run(
     }
     let mut app = App::new(AgentConfig::load(fleet_dir).ok().map(|c| c.machine));
     app.profile = profile.filter;
+    links::raise_open_files();
     app.links = links::serve(client.clone()).ok();
     let state = ViewState::load(fleet_dir);
     app.place = state.place;

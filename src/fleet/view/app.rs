@@ -748,6 +748,16 @@ impl App {
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
+        if let Some(links) = &self.links {
+            links.keep(
+                self.snap
+                    .sessions
+                    .iter()
+                    .map(|s| (s.machine.as_str(), s.info.session_id.as_str())),
+                self.snap.machines.iter().map(|m| m.name.as_str()),
+                Instant::now(),
+            );
+        }
         if self.mode == ViewMode::Assistant && !self.assistant_on() {
             // The server turned the assistant off: the mode goes with it.
             self.mode = ViewMode::State;

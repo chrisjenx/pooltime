@@ -370,8 +370,8 @@ async fn start_reply_peek_and_stop_from_the_command_line() {
 /// session's file gets the machine's file through the fleet (the agent decides what may be read),
 /// an HTML page unsandboxed with its relative files beside it, a text file with a line as numbered
 /// lines, `~/…` as the machine's home, a name found elsewhere as a redirect that keeps the line; a
-/// request naming another host, another token, or another session's files never reaches the
-/// machine.
+/// request naming another host, a service worker, another token, or another session's files
+/// never reaches the machine; listeners of sessions gone from the snapshot close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     use base64::Engine as _;
@@ -418,6 +418,10 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         assert_ne!(t, token, "its own token: {b}");
     }
     assert!(no_session.ends_with("/mini/-"), "{no_session}");
+    for b in [&served, &other, &elsewhere, &no_session] {
+        let p: u16 = parts(b).0.parse().unwrap();
+        assert!((20000..=60000).contains(&p), "a random port: {b}");
+    }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -498,8 +502,37 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         }
     );
     let r = req.await.unwrap();
-    assert_eq!(r.headers()["content-type"], "text/javascript");
+    assert_eq!(
+        r.headers()["content-type"],
+        "text/javascript; charset=utf-8"
+    );
     assert!(r.headers().get("content-security-policy").is_none());
+    assert!(r.headers().get("clear-site-data").is_none(), "not a page");
+
+    // The first page opened on a port clears the storage an earlier listener on it left (never
+    // the cookies, shared by every port); later ones keep what this session's pages stored.
+    let page_open = |url: String| {
+        let http = http.clone();
+        tokio::spawn(async move {
+            http.get(url)
+                .header("sec-fetch-dest", "document")
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    for first in [true, false] {
+        let req = page_open(urls[1].to_owned());
+        answer_next(&f, &m, ok(b"<p>x</p>", None)).await;
+        let r = req.await.unwrap();
+        assert_eq!(r.status(), 200);
+        let cleared = r.headers().get("clear-site-data");
+        if first {
+            assert_eq!(cleared.unwrap(), "\"storage\"");
+        } else {
+            assert!(cleared.is_none());
+        }
+    }
 
     // `~/…` is the machine's home; no session asks without one.
     let req = open(format!("{no_session}/~/notes/x.md"));
@@ -535,25 +568,29 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     assert_eq!(r.status(), 404);
     assert!(r.text().await.unwrap().contains("refused: sensitive file"));
 
-    // `localhost:<port>` names the same listener.
-    let req = {
-        let (http, url) = (http.clone(), format!("{served}/Users/me/app/a.md"));
-        let host = format!("localhost:{port}");
-        tokio::spawn(async move { http.get(url).header("host", host).send().await.unwrap() })
-    };
-    answer_next(&f, &m, ok(b"a", None)).await;
-    assert_eq!(req.await.unwrap().status(), 200);
-
-    // Another host name (a page rebound to 127.0.0.1), another token, or another session's or
-    // machine's files on this session's port (even with that session's own token): answered
-    // here, never asked of the machine.
+    // Another host name (a page rebound to 127.0.0.1, even `localhost`, which other local
+    // services share), a service worker (it would outlive the listener), another token, or
+    // another session's or machine's files on this session's port (even with that session's own
+    // token): answered here, never asked of the machine.
+    for host in [
+        format!("attacker.example:{port}"),
+        format!("localhost:{port}"),
+    ] {
+        let r = http
+            .get(format!("{served}/Users/me/app/a.md"))
+            .header("host", &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{host}");
+    }
     let r = http
-        .get(format!("{served}/Users/me/app/a.md"))
-        .header("host", format!("attacker.example:{port}"))
+        .get(format!("{served}/Users/me/app/sw.js"))
+        .header("service-worker", "script")
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 403);
+    assert_eq!(r.status(), 403, "no service worker");
     let (_, other_token) = parts(&other);
     for url in [
         format!(
@@ -575,4 +612,49 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         .await
         .unwrap();
     assert!(queued.is_empty(), "{queued:?}");
+
+    // A machine and session that need percent-encoding: the link encodes them, the listener
+    // matches them decoded and asks the fleet for that machine (which has no such machine).
+    let odd = links.base("mini 1", "s/1").unwrap();
+    assert!(odd.ends_with("/mini%201/s%2F1"), "{odd}");
+    let r = http
+        .get(format!("{odd}/Users/me/a.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let text = r.text().await.unwrap();
+    assert!(text.starts_with("/Users/me/a.md on mini 1: "), "{text}");
+
+    // Sessions gone from the snapshot for the grace period close their listeners; the ones
+    // still listed keep theirs.
+    links.keep(
+        [("mini", "s-1")],
+        ["mini"],
+        std::time::Instant::now() + links::GRACE,
+    );
+    let fresh = reqwest::Client::new();
+    for gone in [&other, &elsewhere, &odd] {
+        let url = format!("{gone}/Users/me/a.md");
+        let mut closed = false;
+        for _ in 0..100 {
+            if fresh.get(&url).send().await.is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(closed, "{gone} still listening");
+    }
+    for kept in [&served, &no_session] {
+        let r = fresh
+            .get(format!("{kept}/Users/me/sw.js"))
+            .header("service-worker", "script")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{kept} still listening");
+    }
+    assert_eq!(links.base("mini", "s-1").unwrap(), served);
+    assert_ne!(links.base("mini", "s-2").unwrap(), other, "a new origin");
 }

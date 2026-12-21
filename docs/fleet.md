@@ -804,23 +804,40 @@ An HTML page works as it would opened from disk: its scripts run, and it loads i
 styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.json')`), which
 resolve beside it in its session's folder, and it can keep things in `localStorage`. Each remote
 session (each machine and session pair, and each machine's links outside a session) gets its own
-port, started the first time the view links its files and kept until the view exits, so its pages
-are an origin of their own, with a token of their own in the link
-(`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`). A page then can't read another
-session's or machine's files: the browser keeps it out of other origins, and it never sees their
-tokens. A port answers only under its token, only for its own machine and session (anything else
-is a 404 that never reaches the machine), and only requests naming `127.0.0.1:<its port>` or
-`localhost:<its port>` as their host (a web page under another name rebound to the loopback
-address gets 403). Files are served with `X-Content-Type-Options: nosniff`,
+port and its own token (`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`), so its
+pages are an origin of their own. A port is picked at random between 20000 and 60000 (another if
+it is taken, never one another program listens on), the first time the view links that
+session's files. It closes 10 minutes after its session left the fleet's list (its links then
+stop working), when 128 others were used since (the least recently used closes first), and when
+the view exits; a port that could not start is tried again after a wait that doubles up to a
+minute. A port answers only under its token, only for its own machine and session (anything else
+is a 404 that never reaches the machine), and only requests naming `127.0.0.1:<its port>` as
+their host (a web page under another name rebound to the loopback address, `localhost` included,
+gets 403). It refuses to install a service worker (403), which would outlive it. The first page
+it serves clears what an earlier listener on the same port left in the browser's storage
+(`Clear-Site-Data: "storage"`). Files are served with `X-Content-Type-Options: nosniff`,
 `Cross-Origin-Resource-Policy: same-origin` (another origin can't load them as a script, image or
 style), `Referrer-Policy: no-referrer` (the link's token stays out of any page a mock links to)
-and `Cache-Control: no-store`. The numbered-lines page for a `:LINE` link is pooltime's own and
-runs nothing (`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`).
-Browsers keep cookies per host, not per port, and a port may come back in a later view run with
-whatever that origin's `localStorage` held, so don't keep secrets in a mock's storage. A page
-still only gets the files the machine's agent sends (below): a file a script fetches opens when
-it is under a root or named by the session, since the agent finds a page's assets in its markup,
-not in its scripts. The view fetches each file through the fleet server from that machine's
+and `Cache-Control: no-store`. A `:LINE` link to source (text, Markdown, JS, CSS, JSON, XML)
+opens pooltime's own numbered-lines page, which runs nothing (`Content-Security-Policy:
+default-src 'none'; style-src 'unsafe-inline'; sandbox`).
+
+What a page can and can't do:
+
+- It can't read another machine's files, or files another session named outside that machine's
+  repos and temp folders: those are other origins, and it never sees their tokens.
+- It can read anything the agent sends for its own session (below): everything under that
+  machine's repos, repo roots, temp folders and running sessions' work trees, not only its own
+  session's files. Opening an HTML page runs it with that access, and with network access, so
+  open pages from sessions you trust.
+- Cookies are per host, not per port: a page on `127.0.0.1` shares cookies with other services on
+  `127.0.0.1` on your machine, can read those that aren't `HttpOnly`, and same-site rules don't
+  separate them. The view never clears cookies.
+- A file a script fetches opens only if the agent would send it anyway: the agent finds a page's
+  assets in its markup, not in its scripts.
+
+A possible follow-up is strict per-session file rules on the agent (a session's pages read only
+the files that session wrote or named). The view fetches each file through the fleet server from that machine's
 agent, which only sends files under its repos, repo roots and temp folders, under the job folder
 (`<Claude config dir>/jobs/<id>/`, where a background session keeps its scratch files) of each
 session it reports right now, and under the git work tree (its top level, per `git rev-parse
@@ -847,7 +864,7 @@ credentials are never sent or listed: anything in `.ssh`, `.gnupg`, `.aws`, `.az
 `.git/config` (case ignored); they answer
 `refused: sensitive file PATH`. Any other refused file answers `PATH is not under this machine's
 repos, temp folders or session job folders`. Each
-view run uses new random ports and tokens in its links. Sessions on the view's own machine keep their
+session's port in a view run is picked at random and has a new random token. Sessions on the view's own machine keep their
 paths as they are.
 
 **Files a session names.** A view that says which session it opens a file from
