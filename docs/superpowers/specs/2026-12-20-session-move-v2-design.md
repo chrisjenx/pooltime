@@ -206,6 +206,19 @@ The review found gaps; these are the builder's calls, settled here.
 1b. Verify before the switch (WIP tree), the error text in notes, bounded cleanup retries, closing
     the inbound record.
 1c. The main-ahead rule: drop merge-on-ahead and `Home.ahead_ok`.
+1d. Stale home folders on the source (from a live report, 12-21: a session started on the old
+    machine would use an outdated state folder, such as a crawl's politeness ledger). Rule agreed
+    with the move-dependencies owner:
+    - The source copy of a carried home folder is never deleted at move time.
+    - Once the target has confirmed the restore, and no other session on the source machine (in
+      any profile) uses that folder, it is renamed to `<dir>.moved-<YYYYMMDD>`. A
+      `.pooltime-moved` marker says where it went and when.
+    - If another session uses it, the folder stays in place and gets only the marker.
+    - Renamed copies are cleaned up after 14 days, like the transferred and superseded folders.
+    - The source's note says what was renamed.
+
+    Also: the shared fleet rule (#235) says that files outside the worktree come with a move only
+    as the move's note lists, and everything else stays on the old machine.
 2.  The end-to-end harness.
 3.  `move_tree`: the whole-tree gather, the clean ask, git over ssh with the remote fallback, home
     records for Claude-made worktrees (so a removed one is recreated), `git worktree remove`
