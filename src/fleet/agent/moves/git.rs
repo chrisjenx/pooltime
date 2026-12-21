@@ -494,21 +494,120 @@ fn pick_branch(repo: &Path, b: &str, head: &str) -> Result<(String, Option<Strin
     }
     for n in 1..=1000 {
         let cand = format!("{b}-moved-{n}");
-        if out(
-            repo,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{cand}"),
-            ],
-        )
-        .is_none()
-        {
+        if branch_free(repo, &cand) {
             return Ok((cand, None));
         }
     }
     bail!("too many moved copies of the branch {b}")
+}
+
+fn branch_free(repo: &Path, b: &str) -> bool {
+    out(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{b}"),
+        ],
+    )
+    .is_none()
+}
+
+/// Whether nothing is at the folder named after the branch `b` in `worktree_root`.
+fn folder_free(worktree_root: &Path, b: &str) -> bool {
+    folder_name(b).is_none_or(|f| std::fs::symlink_metadata(worktree_root.join(f)).is_err())
+}
+
+/// The worktree folder name for the branch `b`: its name with any character but a letter, a
+/// digit, `-` or `_` as `-` (`None`: no plain name comes of it).
+fn folder_name(b: &str) -> Option<String> {
+    let f: String = b
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    (valid_id(&f) && !f.starts_with('-')).then_some(f)
+}
+
+/// The folder in `worktree_root` for a session on branch `b` that the repo's main checkout
+/// (on its line) can't take, and the branch the move must then make for it (`None`: as
+/// [`pick_branch`] picks it). The branch's own name (`.claude/worktrees/main`) when that folder
+/// is free; else the first `<b>-moved-<n>` free as both a branch and a folder, for both, so the
+/// two never disagree. `None`: the branch has no plain folder name. Only a guess until the
+/// folder is claimed: a concurrent move may take it first.
+pub fn aside_folder(
+    repo: &Path,
+    worktree_root: &Path,
+    b: &str,
+) -> Option<(String, Option<String>)> {
+    let own = folder_name(b)?;
+    if std::fs::symlink_metadata(worktree_root.join(&own)).is_err() {
+        return Some((own, None));
+    }
+    (1..=1000)
+        .map(|n| format!("{b}-moved-{n}"))
+        .find(|c| branch_free(repo, c) && folder_free(worktree_root, c))
+        .and_then(|c| Some((folder_name(&c)?, Some(c))))
+}
+
+/// The repo's main checkout `repo`: its branch, HEAD and upstream (`None`: detached, or no
+/// commit yet).
+pub fn main_line(repo: &Path) -> Option<(String, String, Option<String>)> {
+    let branch = out(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let head = out(repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    Some((branch, head, upstream_of(repo)))
+}
+
+/// Whether a session on `branch` (with `upstream`) is on the line of a checkout on `on` (with
+/// `on_upstream`): the same branch, or one with the same upstream.
+pub fn same_line(
+    branch: Option<&str>,
+    upstream: Option<&str>,
+    on: Option<&str>,
+    on_upstream: Option<&str>,
+) -> bool {
+    (branch.is_some() && branch == on)
+        || (on.is_some() && upstream.is_some() && upstream == on_upstream)
+}
+
+/// The upstream of the branch checked out in `dir`, if it has one.
+pub fn upstream_of(dir: &Path) -> Option<String> {
+    out(
+        dir,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+}
+
+/// Why the repo's main checkout, on the session's branch, didn't take the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainAside {
+    /// It is on a newer commit than the session's.
+    Ahead,
+    /// It and the session's commit went different ways.
+    Apart,
+    /// It has work of its own: uncommitted or staged changes, something in progress, or a
+    /// file in the way of the session's.
+    Busy,
+}
+
+/// Why the main checkout `repo` (at `main_head`) didn't take the session in `state`, from where
+/// the commits stand.
+pub fn main_aside(repo: &Path, main_head: &str, state: &CodeState) -> MainAside {
+    let known = out(repo, &["cat-file", "-t", &state.head]).as_deref() == Some("commit");
+    if !known || main_head == state.head || ancestor(repo, main_head, &state.head) {
+        MainAside::Busy
+    } else if ancestor(repo, &state.head, main_head) {
+        MainAside::Ahead
+    } else {
+        MainAside::Apart
+    }
 }
 
 /// Whether commit `a` is an ancestor of `b`.
@@ -561,6 +660,7 @@ fn fetch_bundle(repo: &Path, bundle: &Path, state: &CodeState, name: &str) -> Re
 /// checked out elsewhere or has other commits), and put the
 /// WIP tree in it as unstaged changes. Nothing else in `repo` changes; a failure after the
 /// worktree is made removes it again.
+#[cfg(test)]
 pub fn apply(
     repo: &Path,
     bundle: &Path,
@@ -568,21 +668,49 @@ pub fn apply(
     worktree_root: &Path,
     name: &str,
 ) -> Result<PathBuf> {
+    apply_with(repo, bundle, state, worktree_root, name, name, None)
+}
+
+/// [`apply`] with the bundle's refs under `refs/pooltime/incoming/<incoming>/` (the move's id,
+/// so two moves never share them), into the folder `<worktree_root>/<name>` when that is absent
+/// or an empty folder (the move claimed it), on the new branch `new_branch` when given (it must
+/// not exist yet).
+pub fn apply_with(
+    repo: &Path,
+    bundle: &Path,
+    state: &CodeState,
+    worktree_root: &Path,
+    name: &str,
+    incoming: &str,
+    new_branch: Option<&str>,
+) -> Result<PathBuf> {
     if !valid_id(name) {
         bail!("not a worktree name");
     }
     let wt = worktree_root.join(name);
-    if std::fs::symlink_metadata(&wt).is_ok() {
+    let claimed = std::fs::symlink_metadata(&wt).is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(&wt).is_ok_and(|mut d| d.next().is_none());
+    if !claimed && std::fs::symlink_metadata(&wt).is_ok() {
         bail!("the folder for the new worktree exists already");
     }
-    fetch_bundle(repo, bundle, state, name)?;
+    fetch_bundle(repo, bundle, state, incoming)?;
 
     let wt_str = wt.to_str().context("a worktree path that isn't UTF-8")?;
     // Whether the worktree's branch is made here (so a failure deletes it again).
     // A branch fast-forwarded for it goes back if what follows fails.
     let mut moved_from: Option<String> = None;
-    let (branch, created) = match &state.branch {
-        Some(b) => {
+    let (branch, created) = match (&state.branch, new_branch) {
+        (Some(_), Some(nb)) => {
+            if !branch_free(repo, nb) {
+                bail!("the branch {nb} exists already");
+            }
+            run(
+                repo,
+                &["worktree", "add", "-q", "-b", nb, wt_str, &state.head],
+            )?;
+            (Some(nb.to_owned()), true)
+        }
+        (Some(b), None) => {
             let (nb, from) = pick_branch(repo, b, &state.head)?;
             moved_from = from;
             let exists = out(
@@ -611,7 +739,7 @@ pub fn apply(
             }
             (Some(nb), !exists)
         }
-        None => {
+        (None, _) => {
             run(
                 repo,
                 &["worktree", "add", "-q", "--detach", wt_str, &state.head],
@@ -669,10 +797,6 @@ pub struct Home {
     /// The tree its index held as left (staged changes included); `None`: HEAD's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_tree: Option<String>,
-    /// The checkout may be ahead of the session's commit (a main checkout taken as it is, not
-    /// the session's home): its uncommitted work then goes on top, when that merges cleanly.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ahead_ok: bool,
 }
 
 /// The tree of the checkout `top`'s work tree now (tracked and untracked, not-ignored files),
@@ -819,8 +943,8 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
 /// can). It can when the checkout is still a checkout of `repo` on the same HEAD and branch, its
 /// work tree (tracked and untracked, not-ignored files) is exactly what was kept when it left,
 /// nothing is in progress there, and the incoming code is on that branch (or one with its
-/// upstream, a `-moved-<n>` copy) at its HEAD or ahead of it (or, with [`Home::ahead_ok`],
-/// behind it). Nothing in the checkout changes.
+/// upstream, a `-moved-<n>` copy) at its HEAD or ahead of it (never behind it: a checkout
+/// ahead of the session is left alone). Nothing in the checkout changes.
 pub fn home_misfit(
     repo: &Path,
     home: &Home,
@@ -854,11 +978,7 @@ pub fn home_misfit(
     // Before the bundle is fetched its new commits are not here yet: [`apply_home`] checks
     // again after fetching.
     let known = out(repo, &["cat-file", "-t", &state.head]).as_deref() == Some("commit");
-    if known
-        && state.head != home.head
-        && !ancestor(repo, &home.head, &state.head)
-        && !(home.ahead_ok && ancestor(repo, &state.head, &home.head))
-    {
+    if known && state.head != home.head && !ancestor(repo, &home.head, &state.head) {
         return Ok(Some("the session's branch went another way".into()));
     }
     if tree_now(top, session_id)? != tree_of(top, &home.kept)? {
@@ -894,11 +1014,9 @@ pub fn apply_home(
 
 /// Fetch the bundle (refs under `refs/pooltime/incoming/<name>/`) and work out what taking the
 /// session into `home` changes, before anything there does (kept so a cut-off apply can be
-/// undone). The incoming branch from the checkout's HEAD or ahead of it: the work tree goes to
-/// the session's and the branch forward ([`planned_home`]). With [`Home::ahead_ok`] and the
-/// checkout ahead of the session's commit: the session's uncommitted work merged onto the
-/// checkout's HEAD (a commit at `refs/pooltime/incoming/<name>/onto`), the branch staying.
-/// `Ok(None)`: the lines went apart, or that work doesn't merge cleanly there.
+/// undone): the incoming branch is at the checkout's HEAD or ahead of it, so the work tree goes
+/// to the session's and the branch fast-forwards ([`planned_home`]). `Ok(None)`: the checkout
+/// is ahead of the session's commit or went another way; it is never merged into.
 pub fn plan_home(
     repo: &Path,
     bundle: &Path,
@@ -913,51 +1031,7 @@ pub fn plan_home(
     if state.head == home.head || ancestor(repo, &home.head, &state.head) {
         return Ok(Some(planned_home(state, home)));
     }
-    if !(home.ahead_ok && ancestor(repo, &state.head, &home.head)) {
-        return Ok(None);
-    }
-    let to = match &state.wip {
-        None => home.head.clone(),
-        Some(wip) => {
-            let base = format!("--merge-base={}", state.head);
-            // Exit 1 (conflicts) or a git too old for it: no way onto this checkout.
-            let Ok(merged) = run(
-                repo,
-                &["merge-tree", "--write-tree", &base, &home.head, wip],
-            ) else {
-                return Ok(None);
-            };
-            let Some(tree) = merged.lines().next().filter(|t| !t.is_empty()) else {
-                return Ok(None);
-            };
-            let commit = run(
-                repo,
-                &[
-                    "commit-tree",
-                    tree,
-                    "-p",
-                    &home.head,
-                    "-m",
-                    "pooltime: the moved session's work on this checkout",
-                ],
-            )?;
-            run(
-                repo,
-                &[
-                    "update-ref",
-                    &format!("refs/pooltime/incoming/{name}/onto"),
-                    &commit,
-                ],
-            )?;
-            commit
-        }
-    };
-    Ok(Some(HomeApplied {
-        from: home.kept.clone(),
-        to,
-        old_head: home.head.clone(),
-        new_head: home.head.clone(),
-    }))
+    Ok(None)
 }
 
 /// Take the checkout `home` from its kept tree to `plan.to`, move its branch (or detached HEAD)
@@ -1707,7 +1781,6 @@ mod tests {
             head: st1.head.clone(),
             kept,
             index_tree: Some(index_tree),
-            ahead_ok: false,
         };
         let target = w.target("dst");
         let wt = apply(&target, &b1, &st1, &target.join(".claude/worktrees"), "m1").unwrap();
@@ -1859,6 +1932,132 @@ mod tests {
         gone.top = w.root.join("nowhere");
         let st3 = capture(&w.src, &w.src, "mv-9", SID).unwrap();
         assert!(home_misfit(&w.src, &gone, &st3, SID).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_main_checkout_ahead_of_the_session_is_never_merged_into() {
+        let w = World::new();
+        write(&w.src, "a.txt", "wip\n");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let b = w.root.join("one.bundle");
+        bundle(&st, &b).unwrap();
+        // The target's main checkout has the session's commit and one more.
+        let target = w.target("dst");
+        write(&target, "later.txt", "newer\n");
+        git(&target, &["add", "later.txt"]);
+        git(&target, &["commit", "-qm", "newer"]);
+        let head = git(&target, &["rev-parse", "HEAD"]);
+        let as_is = Home {
+            top: target.clone(),
+            branch: Some("main".into()),
+            upstream: Some("origin/main".into()),
+            head: head.clone(),
+            kept: head.clone(),
+            index_tree: None,
+        };
+        assert_eq!(
+            home_misfit(&target, &as_is, &st, SID).unwrap().as_deref(),
+            Some("the session's branch went another way")
+        );
+        assert_eq!(
+            apply_home(&target, &b, &st, &as_is, "in-1", &|| true).unwrap(),
+            None
+        );
+        assert_eq!(git(&target, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&target, &["status", "--porcelain"]), "");
+        assert_eq!(main_aside(&target, &head, &st), MainAside::Ahead);
+        // At the session's commit with changes of its own: busy, not ahead.
+        assert_eq!(main_aside(&target, &st.head, &st), MainAside::Busy);
+    }
+
+    #[test]
+    fn a_worktree_beside_the_main_checkout_is_named_after_the_branch() {
+        let w = World::new();
+        let root = w.root.join("wts");
+        let named = |b: &str| aside_folder(&w.src, &root, b);
+        assert_eq!(folder_name("main").as_deref(), Some("main"));
+        assert_eq!(folder_name("feat/x.y").as_deref(), Some("feat-x-y"));
+        assert_eq!(folder_name("/x"), None);
+        // Its own folder free: that, the branch as the move picks it.
+        assert_eq!(named("main"), Some(("main".into(), None)));
+        std::fs::create_dir_all(root.join("main")).unwrap();
+        // Taken: folder and branch alike `<b>-moved-<n>`, the branch made new.
+        assert_eq!(
+            named("main"),
+            Some(("main-moved-1".into(), Some("main-moved-1".into())))
+        );
+        // A taken branch or folder moves both names on together.
+        git(&w.src, &["branch", "main-moved-1"]);
+        std::fs::create_dir_all(root.join("main-moved-2")).unwrap();
+        assert_eq!(
+            named("main"),
+            Some(("main-moved-3".into(), Some("main-moved-3".into())))
+        );
+        std::fs::create_dir_all(root.join("feat-x")).unwrap();
+        assert_eq!(
+            named("feat/x"),
+            Some(("feat-x-moved-1".into(), Some("feat/x-moved-1".into())))
+        );
+    }
+
+    #[test]
+    fn a_claimed_empty_folder_takes_the_worktree_on_the_branch_it_was_given() {
+        let w = World::new();
+        write(&w.src, "a.txt", "wip\n");
+        let st = capture(&w.src, &w.src, "mv-1", SID).unwrap();
+        let b = w.root.join("one.bundle");
+        bundle(&st, &b).unwrap();
+        let target = w.target("dst");
+        let root = target.join(".claude/worktrees");
+        std::fs::create_dir_all(root.join("main-moved-1")).unwrap();
+        let wt = apply_with(
+            &target,
+            &b,
+            &st,
+            &root,
+            "main-moved-1",
+            "move-1",
+            Some("main-moved-1"),
+        )
+        .unwrap();
+        assert_eq!(
+            git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+            "main-moved-1"
+        );
+        assert_eq!(upstream_of(&wt).as_deref(), Some("origin/main"));
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "wip\n");
+        // The bundle's refs under the move's id, not the folder's name.
+        assert_ne!(
+            git(&target, &["for-each-ref", "refs/pooltime/incoming/move-1/"]),
+            ""
+        );
+        assert_eq!(
+            git(
+                &target,
+                &["for-each-ref", "refs/pooltime/incoming/main-moved-1/"]
+            ),
+            ""
+        );
+        // A folder with something in it, or a branch that exists, is never taken.
+        std::fs::create_dir_all(root.join("full")).unwrap();
+        write(&root, "full/x", "x\n");
+        assert!(apply_with(&target, &b, &st, &root, "full", "move-2", None).is_err());
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        assert!(apply_with(
+            &target,
+            &b,
+            &st,
+            &root,
+            "other",
+            "move-3",
+            Some("main-moved-1")
+        )
+        .is_err());
+        assert_eq!(
+            git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+            "main-moved-1",
+            "the first is untouched"
+        );
     }
 
     #[test]

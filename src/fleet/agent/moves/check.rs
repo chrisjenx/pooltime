@@ -22,9 +22,6 @@ use crate::fleet::proto::{
 
 /// The oldest git the move code runs on (`rev-parse --path-format`).
 pub const GIT_MIN: (u32, u32, u32) = (2, 31, 0);
-/// The git a main checkout ahead of the session's commit needs to take its uncommitted changes
-/// (`merge-tree --write-tree --merge-base`).
-pub const GIT_MERGE_TREE: (u32, u32, u32) = (2, 40, 0);
 /// Free disk kept beyond what a move writes.
 pub const DISK_MARGIN: u64 = 512 << 20;
 /// How long each part of a check may take (the checkout's survey, the target's look at its
@@ -287,6 +284,7 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
     }
     let (branch, _, github) = git::identity(&top);
     (s.branch, s.github) = (branch, github);
+    s.upstream = s.branch.as_ref().and_then(|_| git::upstream_of(&top));
     s.worktree = worktree_name(&top);
     let Some(transcript) = conversation::find(p.cfg, &cmd.session_id) else {
         s.findings.push(CheckFinding::block(
@@ -630,15 +628,7 @@ pub fn git_finding(machine: &str, probe: &Probe) -> Option<CheckFinding> {
     };
     let shown = v.trim().strip_prefix("git version ").unwrap_or(v.trim());
     match parse_version(v) {
-        Some(n) if n >= GIT_MERGE_TREE => None,
-        Some(n) if n >= GIT_MIN => Some(CheckFinding::note(
-            CheckKind::Git,
-            format!(
-                "{machine} has git {shown}: a main checkout ahead of the session's commit can't \
-                 take its uncommitted changes there (that needs git {})",
-                word(GIT_MERGE_TREE)
-            ),
-        )),
+        Some(n) if n >= GIT_MIN => None,
         _ => Some(CheckFinding::block(
             CheckKind::Git,
             format!(
@@ -649,12 +639,11 @@ pub fn git_finding(machine: &str, probe: &Probe) -> Option<CheckFinding> {
     }
 }
 
-/// Whether the repo's main checkout `repo` could take the session: on its branch `branch`,
-/// with nothing changed (the move makes sure of the rest, and falls back to a worktree).
-fn main_could_take(repo: &Path, branch: &str) -> bool {
-    let on = crate::fleet::git::git_out(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let clean = crate::fleet::git::git_out(repo, &["status", "--porcelain"]);
-    on.is_some_and(|b| b.trim() == branch) && clean.is_some_and(|s| s.trim().is_empty())
+/// Whether the repo's main checkout `repo` has nothing changed (the move makes sure of the
+/// rest, and falls back to a worktree).
+fn main_clean(repo: &Path) -> bool {
+    crate::fleet::git::git_out(repo, &["status", "--porcelain"])
+        .is_some_and(|s| s.trim().is_empty())
 }
 
 /// Where the session would go in the repo `repo` here; when that is surely a new worktree,
@@ -662,19 +651,40 @@ fn main_could_take(repo: &Path, branch: &str) -> bool {
 fn destination(h: &Here<'_>, cmd: &CheckCmd, survey: &MoveSurvey, repo: &Path) -> CheckFinding {
     let root = repo.join(".claude").join("worktrees");
     let keep = survey.worktree.as_deref().filter(|n| plain_name(n));
-    let name =
-        target::pick_name(&root, &cmd.session_id, keep).unwrap_or_else(|_| "a new name".to_owned());
+    // The main checkout's branch when it is on the session's line (the same branch, or one
+    // with its upstream): then a worktree beside it is named after the session's branch, as
+    // the move names it.
+    let on_main = git::main_line(repo)
+        .filter(|(b, _, up)| {
+            git::same_line(
+                survey.branch.as_deref(),
+                survey.upstream.as_deref(),
+                Some(b),
+                up.as_deref(),
+            )
+        })
+        .map(|(b, _, _)| b);
+    let aside = on_main
+        .as_ref()
+        .and(survey.branch.as_deref())
+        .and_then(|b| git::aside_folder(repo, &root, b));
+    let name = match aside {
+        Some((n, _)) => n,
+        None => target::pick_name(&root, &cmd.session_id, keep)
+            .unwrap_or_else(|_| "a new name".to_owned()),
+    };
     let worktree = format!("a new worktree .claude/worktrees/{name}");
     let went_home = home::get(h.state_dir, &cmd.session_id, cmd.profile.as_deref())
         .is_some_and(|r| r.home.top.is_dir());
-    let main = survey
-        .branch
-        .as_deref()
-        .filter(|b| main_could_take(repo, b));
+    let main = on_main.filter(|_| main_clean(repo));
+    let main = main.as_deref();
     let text = if went_home {
         format!("back to its old checkout here if that is as it left it, else {worktree}")
     } else if let Some(b) = main {
-        format!("the main checkout (on {b} and clean) if it can take it, else {worktree}")
+        format!(
+            "the main checkout (on {b} and clean) if it is at or behind the session's commit, \
+             else {worktree}"
+        )
     } else if !writable_place(&root) {
         return CheckFinding::block(
             CheckKind::Destination,
@@ -856,21 +866,46 @@ mod tests {
         // On the session's branch and clean: the main checkout may take it.
         survey.branch = Some("main".into());
         let f = check_here(&h, &cmd(Some(survey.clone())));
-        assert!(
-            dest(&f)
-                .text
-                .starts_with("the main checkout (on main and clean)"),
-            "{}",
-            dest(&f).text
+        assert_eq!(
+            dest(&f).text,
+            "the main checkout (on main and clean) if it is at or behind the session's commit, \
+             else a new worktree .claude/worktrees/main"
         );
-        // Changed: not the main checkout.
+        // Changed: not the main checkout; a worktree named after the branch.
         std::fs::write(app.join("a.txt"), "changed\n").unwrap();
-        let f = check_here(&h, &cmd(Some(survey)));
-        assert!(
-            dest(&f).text.starts_with("a new worktree"),
-            "{}",
-            dest(&f).text
+        let f = check_here(&h, &cmd(Some(survey.clone())));
+        assert_eq!(dest(&f).text, "a new worktree .claude/worktrees/main");
+        // A session on another branch with the main checkout's upstream: its line too, named
+        // after the session's branch, as the move names it (folder and branch moved on together
+        // when that folder is taken).
+        git(&app, &["remote", "add", "origin", "/nowhere/origin.git"]);
+        git(&app, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(
+            &app,
+            &["branch", "-q", "--set-upstream-to=origin/main", "main"],
         );
+        let trunk = MoveSurvey {
+            branch: Some("trunk".into()),
+            upstream: Some("origin/main".into()),
+            ..survey.clone()
+        };
+        let f = check_here(&h, &cmd(Some(trunk.clone())));
+        assert_eq!(dest(&f).text, "a new worktree .claude/worktrees/trunk");
+        std::fs::create_dir_all(app.join(".claude/worktrees/trunk")).unwrap();
+        let f = check_here(&h, &cmd(Some(trunk.clone())));
+        assert_eq!(
+            dest(&f).text,
+            "a new worktree .claude/worktrees/trunk-moved-1"
+        );
+        // Clean again: the main checkout first, named by its own branch.
+        std::fs::write(app.join("a.txt"), "a\n").unwrap();
+        let f = check_here(&h, &cmd(Some(trunk)));
+        assert_eq!(
+            dest(&f).text,
+            "the main checkout (on main and clean) if it is at or behind the session's commit, \
+             else a new worktree .claude/worktrees/trunk-moved-1"
+        );
+        std::fs::remove_dir(app.join(".claude/worktrees/trunk")).unwrap();
         // No path of this machine is named.
         let home = tmp.path().display().to_string();
         assert!(f.iter().all(|x| !x.text.contains(&home)), "{f:?}");
@@ -1013,12 +1048,10 @@ mod tests {
     fn git_must_be_new_enough() {
         let found = |v: &str| Probe::Found(v.into());
         assert_eq!(git_finding("mini-1", &found("git version 2.45.1")), None);
-        let f = git_finding("mini-1", &found("git version 2.39.5 (Apple Git-154)")).unwrap();
-        assert!(!f.blocking);
-        assert!(
-            f.text.starts_with("mini-1 has git 2.39.5 (Apple Git-154)"),
-            "{}",
-            f.text
+        // Older than 2.40 is fine now that nothing is merged into a main checkout.
+        assert_eq!(
+            git_finding("mini-1", &found("git version 2.39.5 (Apple Git-154)")),
+            None
         );
         let f = git_finding("mini-1", &found("git version 2.25.1")).unwrap();
         assert!(f.blocking);

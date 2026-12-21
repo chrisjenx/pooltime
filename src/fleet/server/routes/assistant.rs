@@ -151,11 +151,20 @@ fn with_text(a: &Assistant, mut item: Item) -> Item {
     item
 }
 
+/// The item as views get it: [`with_text`], under its repo's project. One made before
+/// sessions were filed by repo names its worktree or folder, and a level or care set from it
+/// would land on a project no session uses, not on the repo's row.
+fn shown(a: &Assistant, item: Item) -> Item {
+    let mut item = with_text(a, item);
+    item.project = repo_project(&item.project);
+    item
+}
+
 async fn load(a: &Arc<Assistant>, id: i64) -> Result<Item, ApiError> {
     let item = db(a, move |st| st.item(id))
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such item"))?;
-    Ok(with_text(a, item))
+    Ok(shown(a, item))
 }
 
 /// A `profile=` filter; blank means none.
@@ -362,7 +371,7 @@ async fn overview(
     }
     let needing: HashSet<i64> = best.values().map(|&(_, id)| id).collect();
     for i in open {
-        let i = with_text(&a, i);
+        let i = shown(&a, i);
         if i.waits() {
             if needing.contains(&i.id) {
                 needs_you.push(i);
@@ -381,7 +390,7 @@ async fn overview(
     let handled = handled
         .into_iter()
         .filter(|i| kept(&filter, &i.profile))
-        .map(|i| with_text(&a, i))
+        .map(|i| shown(&a, i))
         .collect();
     let profile_of: HashMap<String, String> = snap
         .sessions
@@ -2298,6 +2307,27 @@ mod tests {
             projects.iter().any(|p| p["project"] == "~/notes/drafts"),
             "{v}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_item_made_in_a_worktree_before_repos_were_one_project_shows_the_repo() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        // Stored when the session's own folder was its project.
+        let mut old = item("default", "s1", ItemKind::Held, None, true);
+        old.project = "o/homelab/.claude/worktrees/fix-login".into();
+        let id = insert(&state, &old);
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["needs_you"][0]["id"], id, "{v}");
+        // So `l` or `c` on it sets the row the repo's sessions run at.
+        assert_eq!(v["needs_you"][0]["project"], "o/homelab", "{v}");
+        let path = format!("/fleet/v1/assistant/items/{id}");
+        let (status, v) = send(&state, "GET", &path, &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["project"], "o/homelab", "{v}");
     }
 
     #[tokio::test]

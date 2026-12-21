@@ -80,6 +80,14 @@ pub struct AgentMove {
     /// never lived there), not the session's home.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    /// Target: the repo's main checkout is on the session's branch but didn't take the session
+    /// (why): its worktree is named after the branch, and its note says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_aside: Option<super::git::MainAside>,
+    /// Target: the branch the move makes for its worktree when it must be a new one named as
+    /// the folder ([`super::git::aside_folder`]), kept so a try cut off makes the same again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
     /// Target: the worktree's branch (`ref_name`) was made by the move.
     #[serde(default)]
     pub created_branch: bool,
@@ -162,6 +170,10 @@ pub struct AgentMove {
     pub kept: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_job: Option<PathBuf>,
+    /// Source: what became of the home folders the move carried, once the target had them
+    /// ([`super::stale`]), for the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homes_note: Option<String>,
     /// When this agent first heard of the move (older records: the epoch).
     #[serde(default = "epoch")]
     pub created_at: SystemTime,
@@ -230,6 +242,8 @@ impl AgentMove {
             home: None,
             home_applied: None,
             adopted: false,
+            main_aside: None,
+            new_branch: None,
             created_branch: false,
             applied: false,
             branches_before: Vec::new(),
@@ -253,6 +267,7 @@ impl AgentMove {
             ff_to: None,
             kept: false,
             kept_job: None,
+            homes_note: None,
             created_at: SystemTime::now(),
             updated_at: SystemTime::now(),
         }
@@ -330,6 +345,8 @@ pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
     };
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
+    // A source's list of the home folders it carried, should the move have ended without it.
+    let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::stale::HOMES)));
     vec![
         // A target's copies of the files the move replaced, kept until the record goes.
         dir.join(format!("{id}.replaced")),

@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.40.0](https://github.com/chrisjenx/pooltime/compare/v1.39.0...v1.40.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a move verifies the copy before switching, says what failed, and cleans up within bounds ([#243](https://github.com/chrisjenx/pooltime/issues/243)) ([0e8fe79](https://github.com/chrisjenx/pooltime/commit/0e8fe799392a5b507ab984d42f486f4080c2b8f8))
+* **fleet:** a moved session's home folders on the old machine are renamed or marked once the new one has them ([#251](https://github.com/chrisjenx/pooltime/issues/251)) ([48db161](https://github.com/chrisjenx/pooltime/commit/48db161fc60d6b4f518f5d0d37bbdcde0870c496))
+* **view:** ctrl+n opens the Assistant and goes back where you were ([#245](https://github.com/chrisjenx/pooltime/issues/245)) ([ed92313](https://github.com/chrisjenx/pooltime/commit/ed9231333332c8e1a4a360c5f83cf634b0bb96ff))
+
+
+### Bug Fixes
+
+* **fleet:** a moved session never merges into a main checkout ahead of it; it gets its own worktree ([#249](https://github.com/chrisjenx/pooltime/issues/249)) ([fe8aaf9](https://github.com/chrisjenx/pooltime/commit/fe8aaf922986c898220bc5ef0fc7b2f7100b2d40))
+* **view:** a level or care change shows at once in the Assistant list and card ([#247](https://github.com/chrisjenx/pooltime/issues/247)) ([b3803b6](https://github.com/chrisjenx/pooltime/commit/b3803b6b9d3719da3aace44230a8bcb2daff105c))
+
 ## [1.39.0](https://github.com/chrisjenx/pooltime/compare/v1.38.0...v1.39.0) (2026-12-20)
 
 
