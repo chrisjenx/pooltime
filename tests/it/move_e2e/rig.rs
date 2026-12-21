@@ -7,15 +7,15 @@
 //! - Each profile is `<tmp>/<machine>/.claude-e2e`, passed to every `claude` as
 //!   `CLAUDE_CONFIG_DIR`; no real profile is named.
 //! - Each agent's home folder is `<tmp>/<machine>/home`: every thread of its runtime answers it
-//!   for [`pooltime::config::home_dir`], so what a move reads or writes under the home folder (its
-//!   dependencies and their restore, Deploy's login) is the temporary one. Pooltime's own state
+//!   for [`pooltime::config::home_dir`], so what a move reads or writes under the home folder
+//!   (Deploy's login) is the temporary one. Pooltime's own state
 //!   lives in the rig's temporary fleet folder; `Paths::resolve` still reads the real `HOME`,
-//!   but nothing a move does writes there (it only names `~/.pooltime` as protected). The
+//!   but nothing a move does writes there. The
 //!   processes the agents and the rig run (`claude`, `git`) keep the real `HOME`, as
 //!   `claude_compat` does: on macOS the user's keychain is found through it, and a temporary
 //!   `HOME` can make macOS ask to create one. Claude Code's own files go to the temporary
-//!   profile, and it signs in with the token in the profile's settings. Every finished move is checked to have carried no dependencies and written nothing
-//!   into either home.
+//!   profile, and it signs in with the token in the profile's settings. Every finished move is checked to have
+//!   restored no env keys and written nothing into either home.
 //! - Every `claude` call of the rig's own runs off the async workers and is killed after
 //!   [`CLAUDE_TIMEOUT`]; every wait is bounded and fails with a dump of both machines.
 //! - Each profile's Claude Code background service is stopped when the rig is dropped, also when
@@ -739,35 +739,18 @@ impl Rig {
             },
         )
         .await;
-        self.carried_no_deps(id).await;
+        self.nothing_outside(id).await;
     }
 
-    /// Move `id` carried nothing from outside the checkout (no test asks for dependencies):
-    /// neither machine's record says it did, and neither temporary home was written to.
-    pub async fn carried_no_deps(&self, id: &str) {
+    /// Move `id` touched nothing outside the checkout and the conversation: neither machine's
+    /// record says it restored a key (no test has an env file), and neither temporary home was
+    /// written to.
+    pub async fn nothing_outside(&self, id: &str) {
         for m in [&self.laptop, &self.mini] {
             let Some(rec) = m.record(id) else { continue };
-            let carried = [
-                "deps_summary",
-                "deps_left_out",
-                "deps_differs",
-                "deps_not_compared",
-            ]
-            .iter()
-            .filter(|k| !rec[**k].is_null())
-            .chain(
-                (!rec["deps_written"].is_null()
-                    && rec["deps_written"] != json!({"kept_newer": 0, "replaced": 0}))
-                .then_some(&"deps_written"),
-            )
-            .copied()
-            .collect::<Vec<&str>>();
-            if !carried.is_empty() {
-                self.fail(&format!(
-                    "move {id} carried dependencies on {} ({carried:?}): {rec}",
-                    m.name
-                ))
-                .await;
+            if !rec["deps_written"].is_null() {
+                self.fail(&format!("move {id} restored keys on {}: {rec}", m.name))
+                    .await;
             }
             let written: Vec<String> = std::fs::read_dir(&m.home)
                 .unwrap()

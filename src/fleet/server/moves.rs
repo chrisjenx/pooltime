@@ -128,10 +128,6 @@ pub struct MoveRecord {
     pub target_done: bool,
     #[serde(default)]
     pub force: bool,
-    /// Both machines carry a session's dependencies outside its checkout
-    /// ([`crate::fleet::proto::capability::MOVE_DEPS`]): the source is asked to.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub deps: bool,
     /// Both machines copy a move's files with `rsync` over fleet SSH, and the target takes
     /// shells from the source ([`crate::fleet::proto::capability::MOVE_RSYNC`]): the source is
     /// asked to (it falls back to the whole pack by itself).
@@ -330,7 +326,6 @@ impl MoveRecord {
             source_done: false,
             target_done: false,
             force,
-            deps: false,
             rsync: false,
             tree: false,
             git: None,
@@ -392,7 +387,6 @@ impl MoveRecord {
             session_id: self.session_id.clone(),
             to: self.to.clone(),
             force: self.force,
-            deps: self.deps,
             rsync: self.rsync,
             tree: self.tree,
             git: self.git.map(|_| GitPlan {
@@ -438,7 +432,6 @@ impl MoveRecord {
             move_id: self.id.clone(),
             session_id: self.session_id.clone(),
             to: self.to.clone(),
-            deps: self.deps,
             rsync: self.rsync,
             tree: self.tree,
             git: self.git,

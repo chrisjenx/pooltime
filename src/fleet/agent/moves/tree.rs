@@ -17,7 +17,7 @@
 //!   while it is there ([`Gathered::stays`]). `+pattern` lines of older versions are ignored
 //!   (counted in [`Gathered::plus_lines`], so the check can say so),
 //! - `.DS_Store` and Claude Code's schedule files (the move writes those itself),
-//! - secrets: any file git does not track that [`super::deps::checkout_secret`] calls a secret
+//! - secrets: any file git does not track that [`super::secrets::checkout_secret`] calls a secret
 //!   or maybe one is listed and never sent, and an untracked one is left out of the WIP commit
 //!   too ([`Gathered::unsent`]). An env file's keys, once the source found them in Bitwarden's
 //!   Deploy collection with the same values ([`deploy_refusal`]), are restored there on the
@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::deps::EnvNeed;
+use super::secrets::EnvNeed;
 use super::verify;
 use crate::fleet::proto::Skipped;
 
@@ -532,7 +532,7 @@ impl Walk<'_> {
             return false;
         }
         let abs = self.top.join(rel);
-        let Some(secret) = super::deps::checkout_secret(&abs, rel, m, ignored) else {
+        let Some(secret) = super::secrets::checkout_secret(&abs, rel, m, ignored) else {
             return true;
         };
         if !ignored {

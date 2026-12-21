@@ -57,7 +57,7 @@ pub enum SecretsCmd {
     /// (Touch ID or, at a terminal, your master password) and locks it again when done; with no
     /// terminal (over pooltime ssh, the value piped in) only Touch ID, through the Bitwarden
     /// desktop app, never a password. The session is never stored. What a move that found
-    /// secrets missing from Deploy asks you to run, and what a session runs on your laptop
+    /// keys of the checkout's env files missing from Deploy asks you to run (--env), and what a session runs on your laptop
     /// through the tunnel once you said yes. Values reach bw only on its stdin; an item already
     /// there is left as it is.
     Add(AddArgs),
@@ -101,8 +101,8 @@ pub struct AddArgs {
     /// An env file and the keys of it to add (repeatable), e.g. '~/.infra.env:API_TOKEN,DB_URL'.
     #[arg(long = "env", value_name = "FILE:NAME,...")]
     pub env: Vec<String>,
-    /// A file in your home folder to add whole (repeatable); it is restored at the same path,
-    /// mode 0600, on the machine a session moves to.
+    /// A small file in your home folder to keep whole in the collection (repeatable), as the item
+    /// file:~/<path>. Only kept there: pooltime restores it nowhere, and a move doesn't bring it.
     #[arg(long = "file", value_name = "PATH")]
     pub files: Vec<String>,
 }

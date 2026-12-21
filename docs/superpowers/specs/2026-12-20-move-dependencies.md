@@ -1,5 +1,8 @@
 # A moved session takes what it depends on outside its checkout
 
+> **Superseded 2026-12-21.** A move carries only the work tree, the conversation and its schedules.
+> What a session uses elsewhere is an endless list to maintain, and often one machine's own.
+
 Status: built. Extends `2026-12-19-session-move-design.md`; secrets per
 `docs/specs/2026-12-19-deploy-secrets.md`.
 

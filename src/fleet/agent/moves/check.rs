@@ -15,7 +15,9 @@ use std::time::Duration;
 use anyhow::Context;
 use tokio::sync::watch;
 
-use super::{conversation, deps, git, gitssh, home, pack, ship, source, target, tree, MoveCtx};
+use super::jobtmp::JobTmp;
+use super::secrets::EnvNeed;
+use super::{conversation, git, gitssh, home, pack, ship, source, target, tree, MoveCtx};
 use crate::fleet::claude::rewind::{checkout_top, parse_version, TESTED_BELOW, TESTED_FROM};
 use crate::fleet::proto::{
     valid_github_project, CheckFinding, CheckKind, GitRoutes, GitSurvey, MoveEstimate, MoveSurvey,
@@ -121,8 +123,6 @@ pub struct SurveyCmd {
     pub session_id: String,
     /// The machine it would move to.
     pub to: String,
-    /// The home folders it uses would go too.
-    pub deps: bool,
     /// The files would go with rsync.
     pub rsync: bool,
     /// The server asks for the whole work tree ([`super::tree`]); an older one doesn't, and is
@@ -243,22 +243,27 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
             "the session's folder is not on this machine",
         );
     };
-    let (cfg, home, profiles) = (prof.dir.clone(), ctx.home.clone(), ctx.profile_dirs());
+    let (job, from) = (row.job_id.clone(), ctx.machine.clone());
+    let (cfg, synced) = (prof.dir.clone(), ctx.memory_syncs_for(&prof.id).await);
     let deploy = ctx.deploy_compare.clone();
     let (routes, to, move_id, at) = (cmd.git, cmd.to.clone(), cmd.move_id.clone(), cwd.clone());
     let run = tokio::task::spawn_blocking(move || {
         let _hold = hold;
         let places = SurveyPlaces {
             cfg: &cfg,
-            home: &home,
             deploy: Some(&deploy),
-            profiles: &profiles,
         };
-        survey_checkout(&places, &cmd, &cwd)
+        let mut s = survey_checkout(&places, &cmd, &cwd);
+        s.findings
+            .extend(job_tmp_note(&JobTmp::count(&cfg, &job), &from));
+        s
     });
     // A blocking task can't be stopped: one over its time is left to end by itself.
     match tokio::time::timeout(STEP_TIMEOUT, run).await {
         Ok(Ok(mut s)) => {
+            if !synced {
+                s.findings.push(memory_note(&ctx.machine));
+            }
             if let Some(routes) = routes {
                 s.git = Some(git_survey(ctx, &to, &move_id, routes, &at).await);
             }
@@ -273,6 +278,53 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
         }
         Err(_) => only(too_long("reading the checkout", &ctx.machine)),
     }
+}
+
+/// The note that the session's job has files in its tmp folder on `machine`, deleted with the job
+/// once the session moved. How many and their size, never their names.
+fn job_tmp_note(tmp: &JobTmp, machine: &str) -> Option<CheckFinding> {
+    if tmp.is_empty() {
+        return None;
+    }
+    let holds = if tmp.files == 0 {
+        "could not be read".to_owned()
+    } else {
+        format!(
+            "holds {}{} file{} ({}{})",
+            if tmp.more || tmp.unreadable {
+                "at least "
+            } else {
+                ""
+            },
+            tmp.files,
+            if tmp.files == 1 { "" } else { "s" },
+            target::size(tmp.bytes),
+            if tmp.unreadable {
+                "; part of it could not be read"
+            } else {
+                ""
+            },
+        )
+    };
+    Some(CheckFinding::note(
+        CheckKind::Session,
+        format!(
+            "the job's tmp folder on {machine} {holds}: its files are deleted there after the \
+             move, so copy what is needed into `.scratch/` in the checkout"
+        ),
+    ))
+}
+
+/// The note that the session's project memory does not come along: a move leaves it to config
+/// sync, which is off on `machine` or doesn't cover the session's profile there.
+fn memory_note(machine: &str) -> CheckFinding {
+    CheckFinding::note(
+        CheckKind::Profile,
+        format!(
+            "project memory does not come along: config sync carries it, and is off for the \
+             session's profile on {machine}"
+        ),
+    )
 }
 
 /// Whether this machine reaches `machine` over fleet SSH and its agent serves a move's
@@ -371,12 +423,9 @@ async fn git_survey(
 pub struct SurveyPlaces<'a> {
     /// The session's profile folder.
     pub cfg: &'a Path,
-    pub home: &'a Path,
     /// Bitwarden's Deploy collection here, for a whole-tree move's env keys (`None`: not
     /// compared).
     pub deploy: Option<&'a super::DeployRead>,
-    /// Every profile folder served here.
-    pub profiles: &'a [PathBuf],
 }
 
 /// [`survey`] of the session working in `cwd` (a blocking call).
@@ -452,7 +501,7 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
             return s;
         }
     };
-    s.estimate = Some(estimate(p, cmd, &top, cwd, whole));
+    s.estimate = Some(estimate(p.cfg, &cmd.session_id, &top, whole));
     s
 }
 
@@ -467,7 +516,7 @@ fn size(p: &Path) -> u64 {
 /// What the check says of the env files `envs` of a whole-tree move's checkout `top`: their
 /// keys come from Bitwarden's Deploy collection on the target (a note naming files and keys),
 /// or Deploy lacks one or holds another value (blocking; [`tree::deploy_refusal`]).
-fn env_finding(p: &SurveyPlaces<'_>, top: &Path, envs: &[deps::EnvNeed]) -> Option<CheckFinding> {
+fn env_finding(p: &SurveyPlaces<'_>, top: &Path, envs: &[EnvNeed]) -> Option<CheckFinding> {
     if envs.iter().all(|e| e.keys.is_empty()) {
         return None;
     }
@@ -493,45 +542,12 @@ fn env_finding(p: &SurveyPlaces<'_>, top: &Path, envs: &[deps::EnvNeed]) -> Opti
 
 /// About how much moving the session in the checkout `top` writes (see [`MoveEstimate`]);
 /// `files_bytes`: the whole work tree's ([`tree`]).
-fn estimate(
-    p: &SurveyPlaces<'_>,
-    cmd: &SurveyCmd,
-    top: &Path,
-    cwd: &Path,
-    files_bytes: u64,
-) -> MoveEstimate {
-    let conv = conversation::files(p.cfg, &cmd.session_id);
-    let conversation_bytes: u64 = conv.iter().map(|(f, _)| size(f)).sum();
-    let deps_bytes = if cmd.deps {
-        let caps = if cmd.rsync {
-            deps::Caps::RSYNC
-        } else {
-            deps::Caps::PACK
-        };
-        match source::deps_of(p.cfg, &cmd.session_id, p.home, top, cwd, p.profiles, caps) {
-            Ok(mut f) => {
-                // Only what would go: the pack leaves the biggest folders out until they fit,
-                // and rsync stops at its limit.
-                if !cmd.rsync {
-                    source::fit_pack(&mut f, p.cfg, &cmd.session_id);
-                }
-                let all: u64 = f.entries.iter().map(|(a, _)| size(a)).sum();
-                if cmd.rsync {
-                    all.min(ship::RSYNC_MAX.saturating_sub(files_bytes + conversation_bytes))
-                } else {
-                    all
-                }
-            }
-            Err(_) => 0,
-        }
-    } else {
-        0
-    };
+fn estimate(cfg: &Path, session_id: &str, top: &Path, files_bytes: u64) -> MoveEstimate {
+    let conv = conversation::files(cfg, session_id);
     MoveEstimate {
         files_bytes,
-        conversation_bytes,
-        pack_bytes: deps::compressed_size(conv.iter().map(|(f, _)| f.as_path())) + files_bytes,
-        deps_bytes,
+        conversation_bytes: conv.iter().map(|(f, _)| size(f)).sum(),
+        pack_bytes: pack::compressed_size(conv.iter().map(|(f, _)| f.as_path())) + files_bytes,
         repo_bytes: git::objects_bytes(top),
     }
 }
@@ -579,6 +595,9 @@ pub async fn check(ctx: &MoveCtx, cmd: CheckCmd, hold: Arc<Hold>) -> Vec<CheckFi
     }
     match ctx.profile(cmd.profile.as_deref()) {
         Ok(p) => {
+            if !ctx.memory_syncs_for(&p.id).await {
+                out.push(memory_note(&ctx.machine));
+            }
             let probe = match p.cli.run_for(&["--version"], None, VERSION_TIMEOUT).await {
                 Ok(v) => Probe::Found(v),
                 Err(e) if format!("{e}").contains("timed out") => Probe::TimedOut,
@@ -707,7 +726,7 @@ pub struct Here<'a> {
     pub clone_root: &'a Path,
     /// The agent's folder (a session's home records).
     pub state_dir: &'a Path,
-    /// The home folder: the conversation and the home folders the session uses go under it.
+    /// The home folder: the conversation goes under it.
     pub home: &'a Path,
     /// `git --version`.
     pub git_version: Probe,
@@ -787,7 +806,7 @@ pub fn check_here(h: &Here<'_>, cmd: &CheckCmd) -> Vec<CheckFinding> {
         let clone_bytes = if repo.is_none() { e.repo_bytes } else { 0 };
         let places = [
             (place, e.files_bytes + clone_bytes),
-            (h.home.to_path_buf(), e.conversation_bytes + e.deps_bytes),
+            (h.home.to_path_buf(), e.conversation_bytes),
         ];
         out.extend(disk_findings(h, &places));
         out.extend(size_finding(e, cmd.rsync));
@@ -1198,21 +1217,20 @@ mod tests {
         let repos = BTreeMap::new();
         let free = |_: &Path| Some(2 * GIB);
         let h = here(&repos, tmp.path(), &free);
-        let est = |files, conversation, deps| MoveSurvey {
+        let est = |files, conversation| MoveSurvey {
             github: Some("acme/app".into()),
             estimate: Some(MoveEstimate {
                 files_bytes: files,
                 conversation_bytes: conversation,
-                deps_bytes: deps,
                 repo_bytes: GIB / 2,
                 ..MoveEstimate::default()
             }),
             ..MoveSurvey::default()
         };
         // 1 GiB + a 0.5 GiB clone + the margin: fits 2 GiB.
-        assert!(blocking(&check_here(&h, &cmd(Some(est(GIB, 0, 0))))).is_empty());
-        // The home folders on the same volume count too.
-        let f = check_here(&h, &cmd(Some(est(GIB, 0, GIB))));
+        assert!(blocking(&check_here(&h, &cmd(Some(est(GIB, 0))))).is_empty());
+        // The conversation on the same volume counts too.
+        let f = check_here(&h, &cmd(Some(est(GIB, GIB))));
         assert_eq!(blocking(&f), [CheckKind::Disk], "{f:?}");
         // On different volumes each is checked alone: the home's lacks room.
         let home = tempfile::tempdir().unwrap();
@@ -1229,7 +1247,7 @@ mod tests {
         let mut h2 = here(&repos, tmp.path(), &free2);
         h2.home = home.path();
         h2.volume = &vol;
-        let f = check_here(&h2, &cmd(Some(est(GIB, GIB, 0))));
+        let f = check_here(&h2, &cmd(Some(est(GIB, GIB))));
         assert_eq!(blocking(&f), [CheckKind::Disk], "{f:?}");
         assert!(
             f.iter()
@@ -1237,7 +1255,7 @@ mod tests {
             "{f:?}"
         );
         // The home's volume with room: passes, the checkout's having plenty.
-        let f = check_here(&h2, &cmd(Some(est(GIB, 0, 0))));
+        let f = check_here(&h2, &cmd(Some(est(GIB, 0))));
         assert!(blocking(&f).is_empty(), "{f:?}");
     }
 
@@ -1393,8 +1411,6 @@ mod tests {
         let places = SurveyPlaces {
             deploy: None,
             cfg: &cfg,
-            home: tmp.path(),
-            profiles: &[],
         };
         let c = SurveyCmd {
             session_id: SID.into(),
@@ -1466,8 +1482,6 @@ notes/
         let places = SurveyPlaces {
             deploy: None,
             cfg: &cfg,
-            home: tmp.path(),
-            profiles: &[],
         };
         let c = SurveyCmd {
             session_id: SID.into(),

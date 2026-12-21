@@ -125,22 +125,6 @@ pub struct AgentMove {
     /// …to this one (an abort moves it back while it is still there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ff_to: Option<String>,
-    /// Source: carry what the session depends on outside its checkout (the target takes it:
-    /// [`crate::fleet::proto::capability::MOVE_DEPS`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub carry_deps: bool,
-    /// Source: what goes with the session from outside its checkout, said with the upload.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deps_summary: Option<String>,
-    /// Source: home folders left out before the wind-down, so the pack fits the server's limit.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deps_left_out: Vec<PathBuf>,
-    /// Source: the env keys the session uses whose value differs in Deploy (names only).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deps_differs: Vec<String>,
-    /// Source: Deploy could not be compared with in time.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub deps_not_compared: bool,
     /// Source: the server asked for the files to go with rsync over fleet SSH (both ends can,
     /// and the target takes shells from here: [`crate::fleet::proto::capability::MOVE_RSYNC`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -155,10 +139,14 @@ pub struct AgentMove {
     /// upload).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rsync_done: bool,
-    /// Target: what restoring the session's dependencies did here, for the resume note (an
-    /// abort undoes it from the journal beside the record).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deps_written: Option<super::restore::Written>,
+    /// Target: the env keys restored in the checkout, for the resume note (an abort undoes them
+    /// from the journal beside the record).
+    #[serde(
+        default,
+        rename = "deps_written",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restored: Option<super::restore::Written>,
     /// Source: its cleanup gave up and the session's old copy is kept here: its stopped job's
     /// folder (`kept_job`). Until that is gone the session stays marked (no reply restarts it,
     /// nothing removes it but the owner) and the record is reported and never forgotten.
@@ -166,10 +154,6 @@ pub struct AgentMove {
     pub kept: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_job: Option<PathBuf>,
-    /// Source: what became of the home folders the move carried, once the target had them
-    /// ([`super::stale`]), for the note.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub homes_note: Option<String>,
     /// Source: the commits go with git ([`crate::fleet::proto::capability::MOVE_GIT_SSH`] on
     /// both ends: [`super::gitssh`]), first the way this plan says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,12 +250,7 @@ impl AgentMove {
             wind_down_sent: false,
             wind_down_mark: 0,
             held_crons: Vec::new(),
-            carry_deps: false,
-            deps_summary: None,
-            deps_left_out: Vec::new(),
-            deps_differs: Vec::new(),
-            deps_not_compared: false,
-            deps_written: None,
+            restored: None,
             rsync: false,
             rsync_skipped: None,
             sent: None,
@@ -280,7 +259,6 @@ impl AgentMove {
             ff_to: None,
             kept: false,
             kept_job: None,
-            homes_note: None,
             git: None,
             git_bundle: false,
             git_pushed: None,
@@ -367,10 +345,10 @@ pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
     let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::target::TREE_JOURNAL)));
-    // A source's list of the home folders it carried, should the move have ended without it.
-    let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::stale::HOMES)));
+    // An older version's list of the home folders it carried.
+    let _ = std::fs::remove_file(dir.join(format!("{id}.homes")));
     vec![
-        // A target's copies of the files the move replaced, kept until the record goes.
+        // The files an older version's target replaced, kept until the record goes.
         dir.join(format!("{id}.replaced")),
         dir.join(format!("{id}.{}", super::target::OVERWRITTEN)),
         // Files a source sent with rsync that the move never took.
@@ -460,9 +438,25 @@ mod tests {
         v["tree"] = true.into();
         v["left_files"] = 3.into();
         v.as_object_mut().unwrap().remove("git");
+        // Of the versions that carried what the session used outside its checkout.
+        v["carry_deps"] = true.into();
+        v["deps_summary"] = "carrying ~/.st/ (1.0 MiB)".into();
+        v["deps_left_out"] = serde_json::json!([".big"]);
+        v["deps_differs"] = serde_json::json!(["A"]);
+        v["deps_not_compared"] = true.into();
+        v["homes_note"] = "~/.st/ was renamed".into();
+        v["deps_written"] = serde_json::json!({
+            "kept_newer": 1, "replaced": 2, "copies": ["memory/a.from-laptop.md"],
+            "secret_files": [".st/signing"], "env_keys": [[".infra.env", ["A"]]],
+            "env_skipped": [[".x.env", "a link"]], "checkout_env": [[".env", ["B"]]],
+        });
         let m: AgentMove = serde_json::from_value(v).unwrap();
         assert_eq!(m.id, "m1");
         assert!(m.git.is_none());
+        assert_eq!(
+            m.restored.unwrap().checkout_env,
+            [(PathBuf::from(".env"), vec!["B".to_owned()])]
+        );
     }
 
     #[test]
