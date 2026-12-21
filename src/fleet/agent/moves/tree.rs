@@ -10,8 +10,8 @@
 //!   file. Not carried: the target rebuilds it. Notes-like files and secrets in one (`*.md`,
 //!   `*.txt` at its top but `CMakeCache.txt`, `.env*`,
 //!   [`crate::fleet::agent::files::sensitive`]) are listed and stay on the source, with its
-//!   worktree ([`Gathered::stays`]), never lost with it; dependency stores ([`DEP_STORES`]) are
-//!   not looked into, and the rest goes with the worktree,
+//!   worktree ([`Gathered::stays`]), never lost with it; dependency stores ([`DEP_STORES`]),
+//!   `CMakeFiles` and `*.egg-info` are not looked into, and the rest goes with the worktree,
 //! - the project's own exclude list, the `-pattern` lines of `.pooltime/move` at the checkout's
 //!   top ([`Leaves`]): what they name stays on the source, and so does the source's worktree
 //!   while it is there ([`Gathered::stays`]). `+pattern` lines of older versions are ignored
@@ -294,6 +294,17 @@ pub const DEP_STORES: &[&str] = &[
     "zig-cache",
     ".zig-cache",
 ];
+
+/// Whether the build folder named `name` is never looked into for notes: a dependency store
+/// ([`DEP_STORES`]), or one whose files are all generated, text included (CMake's
+/// `CMakeFiles`, Python's `*.egg-info`: `TargetDirectories.txt`, `SOURCES.txt`).
+fn never_scanned(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|n| {
+        DEP_STORES.contains(&n)
+            || n == "CMakeFiles"
+            || (n.ends_with(".egg-info") && n.len() > ".egg-info".len())
+    })
+}
 /// The most files left behind the manifest names (past it, the last entry counts the rest).
 const LEFT_MAX: usize = 50;
 /// The biggest env file whose keys are read.
@@ -462,15 +473,12 @@ impl Walk<'_> {
         }
     }
 
-    /// The build folder `dir`: not carried, but unless it is a dependency store, its notes and
-    /// secrets stay on the source ([`notes_like`]). Another checkout in it is passed over (the
-    /// cleanup looks at those).
+    /// The build folder `dir`: not carried, but unless it is never looked into
+    /// ([`never_scanned`]), its notes and secrets stay on the source ([`notes_like`]). Another
+    /// checkout in it, and a folder never looked into, are passed over (the cleanup looks at
+    /// checkouts).
     fn build_output(&mut self, dir: &Path) {
-        if dir
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|n| DEP_STORES.contains(&n))
-        {
+        if dir.file_name().is_some_and(never_scanned) {
             return;
         }
         let mut stack = vec![dir.to_path_buf()];
@@ -480,7 +488,10 @@ impl Walk<'_> {
                 continue;
             };
             if m.is_dir() {
-                if at != dir && std::fs::symlink_metadata(abs.join(".git")).is_ok() {
+                if at != dir
+                    && (std::fs::symlink_metadata(abs.join(".git")).is_ok()
+                        || at.file_name().is_some_and(never_scanned))
+                {
                     continue;
                 }
                 let Ok(rd) = std::fs::read_dir(&abs) else {
@@ -1186,7 +1197,7 @@ mod tests {
     #[test]
     fn only_notes_stay_from_build_output_never_what_a_build_generates() {
         // `build/` at the top holds a tracked file ([`repo`]): an Android module's is output.
-        let (_t, top) = repo("build/\ntarget/\n");
+        let (_t, top) = repo("build/\ntarget/\n*.egg-info/\nCMakeFiles/\n");
         put(&top, "android/build.gradle", "// the marker beside build/");
         git(&top, &["add", "android/build.gradle"]);
         git(&top, &["commit", "-qm", "android"]);
@@ -1199,6 +1210,18 @@ mod tests {
         );
         put(&top, "android/build/deep/notes.md", "a note");
         put(&top, "target/notes.txt", "a note at the top");
+        // Folders whose files are all generated, at the top of their own: never looked into.
+        put(&top, "pkg.egg-info/SOURCES.txt", "setup.py");
+        put(
+            &top,
+            "CMakeFiles/TargetDirectories.txt",
+            "/r/app/CMakeFiles/x.dir",
+        );
+        put(
+            &top,
+            "android/build/CMakeFiles/TargetDirectories.txt",
+            "generated",
+        );
         put(&top, "target/debug/out.txt", "generated deeper");
         let g = gather(&top).unwrap();
         let mut stays = g.stays.clone();
