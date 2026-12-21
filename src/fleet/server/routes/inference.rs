@@ -84,6 +84,13 @@ async fn relay(
              Claude Code at the pool directly",
         ));
     }
+    if state.settings.relays_in_flight.closed() {
+        // Nothing reached the pool: the machine's relay tries again.
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the pool is stopping; retry shortly",
+        ));
+    }
     // Both as routed (decoded once) and as sent: neither may hold an encoded or dot segment.
     let raw = req
         .uri()
@@ -527,6 +534,30 @@ mod tests {
         let machine = token(&bare, Role::Machine, "mini");
         let r = call(&bare, Method::POST, "/v1/messages", Some(&machine)).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Once the pool this server runs in is stopping, new relayed requests are refused with a
+    /// 503 (the machine's relay tries again) and never reach it: the drain waits only for what
+    /// is in flight.
+    #[tokio::test]
+    async fn a_stopping_pool_takes_no_new_relayed_requests() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (_d, state) = state_with_pool(Some(fake_pool(seen.clone())));
+        let machine = token(&state, Role::Machine, "mini");
+        let running = call(&state, Method::POST, "/v1/messages", Some(&machine)).await;
+        assert_eq!(running.status(), StatusCode::CREATED);
+        assert_eq!(state.settings.relays_in_flight.count(), 1);
+        state.settings.relays_in_flight.close();
+        let r = call(&state, Method::POST, "/v1/messages", Some(&machine)).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(r.headers().get("x-pooltime-request-id").is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // The one in flight still finishes.
+        let body = axum::body::to_bytes(running.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"pool said hi");
+        assert_eq!(state.settings.relays_in_flight.count(), 0);
     }
 
     /// Inference doesn't depend on the fleet protocol version: a server and its machines a

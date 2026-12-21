@@ -115,7 +115,10 @@ pool's host).
   so. Never `529`: repeated overloaded answers make Claude Code switch to a fallback model. When
   the pool hands off to a newer generation, the old fleet server finishes the requests it is
   serving and takes no new ones, so the next request reaches the new generation; the old
-  generation waits for those relayed answers as for its own (up to its 10-minute drain). A
+  generation waits for those relayed answers as for its own (up to its 10-minute drain). A pool
+  that stops (no handoff) has its fleet server refuse new relayed requests with a `503` from the
+  moment the drain begins, so steady traffic can't hold the drain open; the machine's relay tries
+  such a refusal again for 15 seconds, like a refused connection. A
   standalone server that stops (`SIGTERM`, an update) closes its port and gives the answers it
   is relaying up to a minute to finish: until it exits the next server can't start, so the
   whole fleet waits on it.
@@ -145,9 +148,10 @@ pool's host).
   port = 3466     # the relay's port on 127.0.0.1; not 3460, so a pool on this machine keeps it
   ```
 
-  If the port is taken (another agent under another `POOLTIME_HOME`, say), the agent logs it,
-  leaves its profiles on the pool's own URL (or moves them back) and tries the port again every
-  30 seconds; profiles are on the relay only while it listens. Sessions started on the relay
+  If the port is taken (another agent under another `POOLTIME_HOME`, say), the agent keeps
+  trying it for 10 seconds (the agent it replaces may hold it that long while it exits), then
+  logs it, leaves its profiles on the pool's own URL (or moves them back) and tries the port
+  again every 30 seconds; profiles are on the relay only while it listens. Sessions started on the relay
   while it listened keep its URL, and if another program takes the port meanwhile, they send it
   their pool key: give one of the agents another `port`.
 - **The agent is now on the inference path.** While it restarts (an update takes a few seconds)

@@ -447,10 +447,12 @@ pub async fn run(
     // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
     // tried again, and profiles move to the relay once it listens.
     let relay = start_relay(&cfg).await;
-    let relay_listening = Arc::new(std::sync::atomic::AtomicBool::new(matches!(
-        relay,
-        Some((_, Some(_)))
-    )));
+    let relay_listening = match &relay {
+        Some((_, Some(_))) => super::inference::Listening::fixed(true),
+        // Its port may be held a moment longer by the agent this one replaces.
+        Some((_, None)) => super::inference::Listening::starting(),
+        None => super::inference::Listening::fixed(false),
+    };
     let relay_switch = Some(
         super::inference::Switch::new(
             &cfg,
@@ -460,7 +462,13 @@ pub async fn run(
         )
         .following(relay_listening.clone()),
     );
-    let relay_task = run_relay(relay, cfg.inference.port, relay_listening, RELAY_REBIND);
+    let relay_task = run_relay(
+        relay,
+        cfg.inference.port,
+        relay_listening,
+        RELAY_START_GRACE,
+        RELAY_REBIND,
+    );
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
     let refs = Arc::new(ClientRefs::default());
@@ -556,19 +564,41 @@ pub async fn run(
 
 /// How often a relay whose port was taken (or whose listener failed) tries to listen again.
 const RELAY_REBIND: Duration = Duration::from_secs(30);
+/// How long a starting relay whose port is taken keeps trying before profiles go back to the
+/// pool's own URL: the agent it replaces (a restart, an update) may hold the port that long.
+const RELAY_START_GRACE: Duration = Duration::from_secs(10);
+/// How often a starting relay tries its port during [`RELAY_START_GRACE`].
+const RELAY_START_RETRY: Duration = Duration::from_millis(250);
 
 /// Serve the relay, listening again whenever it can't (its port taken by another program, a
-/// failed listener): `listening` says when it does, and profiles follow it. Never ends.
+/// failed listener): `listening` says when it does, and profiles follow it. A relay that
+/// couldn't listen at start keeps trying for `grace` before it counts as not listening. Never
+/// ends.
 async fn run_relay(
     relay: Option<(super::inference::Relay, Option<tokio::net::TcpListener>)>,
     port: u16,
-    listening: Arc<std::sync::atomic::AtomicBool>,
+    listening: super::inference::Listening,
+    grace: Duration,
     rebind: Duration,
 ) {
-    use std::sync::atomic::Ordering;
     let Some((relay, mut listener)) = relay else {
         return std::future::pending().await;
     };
+    if listener.is_none() {
+        let until = Instant::now() + grace;
+        while listener.is_none() && Instant::now() < until {
+            tokio::time::sleep(RELAY_START_RETRY.min(grace)).await;
+            listener = super::inference::bind(port).await.ok();
+        }
+        if listener.is_none() {
+            tracing::warn!(
+                port,
+                "inference relay not listening: 127.0.0.1:{port} is taken; profiles keep the \
+                 pool's own URL until it is free (or set another [inference] port in agent.toml)"
+            );
+            listening.set(false);
+        }
+    }
     let mut warned = listener.is_none();
     loop {
         let l = match listener.take() {
@@ -590,9 +620,9 @@ async fn run_relay(
                 }
             }
         };
-        listening.store(true, Ordering::Relaxed);
+        listening.set(true);
         let r = relay.clone().serve(l).await;
-        listening.store(false, Ordering::Relaxed);
+        listening.set(false);
         tracing::error!(
             "inference relay stopped listening ({}); trying again",
             r.err()
@@ -626,10 +656,9 @@ async fn start_relay(
             Some((relay, Some(l)))
         }
         Err(e) => {
-            tracing::warn!(
+            tracing::info!(
                 port = cfg.inference.port,
-                "inference relay not listening: cannot listen on 127.0.0.1 ({e}); profiles keep \
-                 the pool's own URL until it can (or set another [inference] port in agent.toml)"
+                "inference relay: 127.0.0.1 port taken ({e}); trying again"
             );
             Some((relay, None))
         }
@@ -3893,34 +3922,42 @@ mod tests {
     use super::*;
     use super::{parse_version, start_dir};
 
-    /// A relay whose port another program holds listens once it is free, and says so: the
-    /// profiles follow that, never a port someone else holds.
-    #[tokio::test]
-    async fn a_relay_whose_port_was_taken_listens_once_it_is_free() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = holder.local_addr().unwrap().port();
-        let relay = super::super::inference::Relay::with_client(
+    fn test_relay() -> super::super::inference::Relay {
+        super::super::inference::Relay::with_client(
             reqwest::Client::new(),
             "https://127.0.0.1:9",
             "ptf_t",
-        );
-        assert!(super::super::inference::bind(port).await.is_err());
-        let listening = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(run_relay(
-            Some((relay, None)),
-            port,
-            listening.clone(),
-            Duration::from_millis(50),
-        ));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!listening.load(Ordering::Relaxed));
-        drop(holder);
+        )
+    }
+
+    async fn listens(l: &super::super::inference::Listening) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !listening.load(Ordering::Relaxed) {
+        while l.get() != Some(true) {
             assert!(Instant::now() < deadline, "never listened");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A relay whose port another program holds counts as not listening once its start grace
+    /// is over, listens once the port is free, and says so: the profiles follow that, never a
+    /// port someone else holds.
+    #[tokio::test]
+    async fn a_relay_whose_port_was_taken_listens_once_it_is_free() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        assert!(super::super::inference::bind(port).await.is_err());
+        let listening = super::super::inference::Listening::starting();
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(listening.get(), Some(false));
+        drop(holder);
+        listens(&listening).await;
         // It is ours now: a loopback caller gets the relay's own answer.
         let r = reqwest::Client::new()
             .get(format!("http://127.0.0.1:{port}/api/v1/status"))
@@ -3928,6 +3965,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 404);
+        task.abort();
+    }
+
+    /// A new agent whose port the agent it replaces still holds for a moment never counts as
+    /// not listening: the profiles stay on the relay throughout.
+    #[tokio::test]
+    async fn a_port_held_a_moment_by_the_agent_before_is_waited_for() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let listening = super::super::inference::Listening::starting();
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(listening.get(), None, "still starting");
+        drop(holder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listening.get() {
+                Some(true) => break,
+                Some(false) => panic!("counted as not listening"),
+                None => {}
+            }
+            assert!(Instant::now() < deadline, "never listened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         task.abort();
     }
 

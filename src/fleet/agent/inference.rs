@@ -203,10 +203,22 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
             .body(body.clone())
             .send()
             .await;
+        let again = started.elapsed() + wait < relay.retry_for;
         match sent {
+            // The server's pool is stopping (its own 503, not the pool's: nothing reached the
+            // pool): safe to try again while the next one starts.
+            Ok(r)
+                if again
+                    && r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && !r.headers().contains_key(POOL_ANSWER_HEADER) =>
+            {
+                drop(r);
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(2));
+            }
             Ok(r) => break r,
             // Nothing reached the server: safe to try again while it comes back.
-            Err(e) if e.is_connect() && started.elapsed() + wait < relay.retry_for => {
+            Err(e) if e.is_connect() && again => {
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(2));
             }
@@ -457,6 +469,41 @@ fn move_record(paths: &crate::config::Paths, dir: &Path, from: &str, to: &str) {
     }
 }
 
+/// Whether the relay listens: not known yet (starting: the agent it replaces may still hold its
+/// port for a moment), yes, or no. Shared by the task serving it and the [`Switch`].
+#[derive(Clone, Debug)]
+pub struct Listening(Arc<std::sync::atomic::AtomicU8>);
+
+impl Listening {
+    const STARTING: u8 = 0;
+    const YES: u8 = 1;
+    const NO: u8 = 2;
+
+    /// Not known yet: profiles stay as they are until it is.
+    pub fn starting() -> Listening {
+        Listening(Arc::new(Self::STARTING.into()))
+    }
+
+    pub fn fixed(listening: bool) -> Listening {
+        let l = Listening::starting();
+        l.set(listening);
+        l
+    }
+
+    pub fn set(&self, listening: bool) {
+        let v = if listening { Self::YES } else { Self::NO };
+        self.0.store(v, Ordering::Relaxed);
+    }
+
+    /// `None` while starting.
+    pub fn get(&self) -> Option<bool> {
+        match self.0.load(Ordering::Relaxed) {
+            Self::STARTING => None,
+            v => Some(v == Self::YES),
+        }
+    }
+}
+
 /// How often the profiles are looked at again while nothing changes (`agent join` or `connect`
 /// may have written the pool's own URL back).
 const RECHECK: Duration = Duration::from_secs(60);
@@ -472,7 +519,7 @@ pub struct Switch {
     /// `[inference] relay` is on.
     enabled: bool,
     /// The relay listens now (set by the task serving it; it may lose or regain its port).
-    listening: Arc<AtomicBool>,
+    listening: Listening,
     /// The pooltime home, for the status line's records.
     paths: Option<crate::config::Paths>,
     /// Where profiles moved to the relay are remembered (the fleet dir).
@@ -501,7 +548,7 @@ impl Switch {
                 .and_then(|u| u.host_str().map(str::to_owned)),
             relay: cfg.inference.relay_url(),
             enabled: cfg.inference.relay,
-            listening: Arc::new(AtomicBool::new(listening)),
+            listening: Listening::fixed(listening),
             paths: pooltime_home.map(crate::config::Paths::under),
             fleet_dir: pooltime_home.map(|h| h.join("fleet")),
             heard: None,
@@ -511,7 +558,7 @@ impl Switch {
 
     /// Follow `listening` (the relay's task sets it): profiles are on the relay only while it
     /// listens.
-    pub fn following(mut self, listening: Arc<AtomicBool>) -> Switch {
+    pub fn following(mut self, listening: Listening) -> Switch {
         self.listening = listening;
         self
     }
@@ -580,7 +627,13 @@ impl Switch {
         if let Some(h) = heard {
             self.heard = Some(h);
         }
-        let heard = if self.enabled && self.listening.load(Ordering::Relaxed) {
+        let listening = match (self.enabled, self.listening.get()) {
+            (false, _) => false,
+            // Starting (the agent it replaces may still hold the port): nothing moves yet.
+            (true, None) => return Vec::new(),
+            (true, Some(l)) => l,
+        };
+        let heard = if listening {
             match &self.heard {
                 Some(h) => h.clone(),
                 None => return Vec::new(),
