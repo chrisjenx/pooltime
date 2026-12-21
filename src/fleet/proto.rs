@@ -251,6 +251,18 @@ pub struct Repo {
     pub project: Option<String>,
 }
 
+impl Repo {
+    /// Whether `key` (a repo name, or a GitHub project in any case: agents report it in lower
+    /// case, `git remote get-url` as it was typed) means this repo.
+    pub fn is(&self, key: &str) -> bool {
+        self.name == key
+            || self
+                .project
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(key))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Load {

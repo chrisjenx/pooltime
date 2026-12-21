@@ -191,12 +191,7 @@ fn weight_by_keys<'k>(weights: &Weights, keys: impl IntoIterator<Item = &'k str>
 pub fn repo_weight(weights: &Weights, candidates: &[Candidate<'_>], repo: &str) -> f64 {
     let mut keys = vec![repo];
     for c in candidates {
-        for r in c
-            .report
-            .repos
-            .iter()
-            .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
-        {
+        for r in c.report.repos.iter().filter(|r| r.is(repo)) {
             keys.push(&r.name);
             keys.extend(r.project.as_deref());
         }
@@ -367,7 +362,7 @@ pub fn repo_name<'a>(r: &'a MachineReport, repo: &str) -> Option<&'a str> {
     r.repos
         .iter()
         .find(|x| x.name == repo)
-        .or_else(|| r.repos.iter().find(|x| x.project.as_deref() == Some(repo)))
+        .or_else(|| r.repos.iter().find(|x| x.is(repo)))
         .map(|x| x.name.as_str())
 }
 
@@ -381,7 +376,7 @@ pub fn clone_source(candidates: &[Candidate<'_>], repo: &str) -> Option<String> 
     candidates
         .iter()
         .flat_map(|c| &c.report.repos)
-        .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
+        .filter(|r| r.is(repo))
         .find_map(|r| r.project.clone())
         .or_else(|| valid_github_project(repo).then(|| repo.to_owned()))
         .filter(|p| valid_github_project(p))
@@ -1458,6 +1453,9 @@ mod tests {
         assert!(p.summary.ends_with("clones the repo first"), "{p:?}");
         // By its GitHub project too, and when the only copy is on a machine that is off.
         assert_eq!(pick(&m, "acme/app", None, 0).unwrap(), "mini-2");
+        // Its owner's own spelling of it is the same project.
+        assert_eq!(pick(&m, "Acme/App", None, 0).unwrap(), "mini-2");
+        assert_eq!(repo_name(&has, "Acme/App"), Some("app"));
         let m = [("mini-1", &has, false), ("mini-2", &fresh, true)];
         assert_eq!(pick(&m, "app", None, 0).unwrap(), "mini-2");
         // Not one whose agent can't clone, nor a repo nobody knows the project of.
