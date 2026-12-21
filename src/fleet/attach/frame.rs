@@ -27,7 +27,11 @@ pub enum Control {
     },
     /// View to agent: the view's terminal was resized.
     Size { cols: u16, rows: u16 },
-    /// Agent to view: the session's process ended with this code.
+    /// Agent to view: `claude attach` ended by itself with this code (its session ended, or it
+    /// was left), so the view goes back to its list. Never sent for one the agent hung up
+    /// (before it restarts, say): that stream just closes, and the view opens the session again
+    /// as after any lost link. An older agent did send one then; a view takes a code saying a
+    /// hangup or kill signal ended it (129, 137, 143) as a lost link too.
     Exit { code: i32 },
     /// Either way: the stream cannot go on, for this reason.
     Error { message: String },

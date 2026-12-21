@@ -668,7 +668,7 @@ case "$1" in
     printf 'backgrounded · %s · placed\n  claude agents ...\n' "$job" ;;
   attach)
     [ -f "$CLAUDE_CONFIG_DIR/attach-env" ] && printf 'env TERM_PROGRAM=%s TERM_PROGRAM_VERSION=%s|\n' "${TERM_PROGRAM-<unset>}" "${TERM_PROGRAM_VERSION-<unset>}"
-    [ -f "$CLAUDE_CONFIG_DIR/attach-wait" ] && { echo attached; sleep 20; } ;;
+    [ -f "$CLAUDE_CONFIG_DIR/attach-wait" ] && { echo "attached $$."; sleep 20; } ;;
   *) true ;;
 esac
 "#;

@@ -1,7 +1,8 @@
 //! `pooltime view attach-pty`: a session on another machine in this terminal, through the fleet
 //! server. It is to an agent's attach stream what ssh is to sshd: the view's relay runs it in a
 //! PTY, it puts that terminal in raw mode and moves bytes both ways, sends the terminal's size,
-//! and reconnects when the link goes.
+//! and reconnects when the link goes. Started with a token in [`marks::ENV`], it tells the
+//! relay when the link went, when a new attach is drawing and why it ends ([`marks`]).
 //!
 //! Nothing secret is on its command line (the token comes from `view.toml`), and it logs
 //! nothing: no bytes, no session ids.
@@ -18,6 +19,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::client::{Client, ViewConfig};
+use super::marks::{self, Mark};
 use crate::fleet::attach::frame::{plain_session_id, plain_term, plain_word, Control};
 use crate::fleet::server::tunnel::NO_ANSWER;
 use crate::fleet::tunnel::client::{Dialer, Ws};
@@ -28,8 +30,16 @@ const SILENT: Duration = Duration::from_secs(15);
 /// Before pairing nothing comes: the server waits up to 30 s for the agent's half
 /// (`PAIR_WITHIN`) and closes the view's with its reason. A little over that.
 const PAIRING: Duration = Duration::from_secs(35);
-/// Reconnecting is given up this long after the link went.
-pub const GIVE_UP: Duration = Duration::from_secs(60);
+/// Reconnecting is given up this long after the link went: enough for the fleet server to
+/// restart onto an update (and the machine's agent to report to it again, its own backoff
+/// included) or the pool host to hand over.
+pub const GIVE_UP: Duration = Duration::from_secs(120);
+/// `claude attach` there ended by one of these signals (128 + its number): hung up or killed
+/// (by an agent restarting onto an update, which older agents report as an exit, or by
+/// anything else), not left by the user or ended with its session. It is opened again, at
+/// most [`HUNG_UP_MAX`] times.
+const HUNG_UP: [i32; 3] = [128 + libc::SIGHUP, 128 + libc::SIGKILL, 128 + libc::SIGTERM];
+const HUNG_UP_MAX: u32 = 3;
 /// Bytes read from stdin at once.
 const CHUNK: usize = 16 << 10;
 /// A spare's line longer than this is not a session id.
@@ -67,6 +77,16 @@ fn spare_line(buf: &[u8]) -> Option<Result<(String, Vec<u8>), String>> {
 /// server for it), rather than not answered.
 fn refusal(reason: &str) -> bool {
     reason != NO_ANSWER
+}
+
+/// `d` as the give-up message says it: `2 min`, `90s`.
+fn span(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 && s.is_multiple_of(60) {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s}s")
+    }
 }
 
 /// `COLORTERM` as passed on: `truecolor` when this terminal says it does 24-bit colour, else
@@ -115,6 +135,11 @@ pub async fn run(
         line: Vec::new(),
         wrote: false,
         give_up,
+        marks: std::env::var(marks::ENV)
+            .ok()
+            .filter(|t| marks::token_ok(t)),
+        lost_said: false,
+        hung_up: 0,
     };
     Ok(h.run().await)
     // `_tty` restores the terminal here, on every way out.
@@ -228,6 +253,12 @@ struct Helper<'a> {
     /// Whether anything was written to the terminal.
     wrote: bool,
     give_up: Duration,
+    /// The relay's token for [`marks`], when it reads them.
+    marks: Option<String>,
+    /// A [`Mark::Lost`] is out: the next stream's first output follows a [`Mark::Back`].
+    lost_said: bool,
+    /// How many times `claude attach` there was hung up ([`HUNG_UP`]) and opened again.
+    hung_up: u32,
 }
 
 impl Helper<'_> {
@@ -241,10 +272,17 @@ impl Helper<'_> {
         let mut live = true;
         let mut outage: Option<Outage> = None;
         loop {
-            match self.pump(ws, live).await {
+            let deadline = outage.as_ref().map(|o| o.deadline);
+            match self.pump(ws, live, deadline).await {
                 End::Exit(code) => return code,
                 End::Error(message) => return self.fail(&message),
                 End::Lost { live, reason } => {
+                    // The session's screen stays up, with the relay's notice over it.
+                    if live && self.wrote && self.session.is_some() && !self.lost_said {
+                        let machine = self.link.machine.to_owned();
+                        self.mark(&Mark::Lost { machine });
+                        self.lost_said = true;
+                    }
                     // The budget runs from the loss of a stream that had got going; one that
                     // never did (refused, or never joined by the agent) spends the same one.
                     let o = match outage.take() {
@@ -269,8 +307,9 @@ impl Helper<'_> {
                     let why = o.reason.as_deref().map(|r| format!(": {r}"));
                     let machine = self.link.machine;
                     return self.fail(&format!(
-                        "lost the connection to {machine}{}",
-                        why.unwrap_or_default()
+                        "lost the connection to {machine}{}; tried for {}, the session goes on there",
+                        why.unwrap_or_default(),
+                        span(self.give_up)
                     ));
                 }
             };
@@ -308,8 +347,9 @@ impl Helper<'_> {
     }
 
     /// Run one connection until it ends. `live`: whether keys go through before the agent has
-    /// sent anything.
-    async fn pump(&mut self, ws: Ws, mut live: bool) -> End {
+    /// sent anything. `deadline`: when reconnecting is given up, which a stream that has not
+    /// got going by then does not outlast (the server waits longer for the machine's half).
+    async fn pump(&mut self, ws: Ws, mut live: bool, deadline: Option<Instant>) -> End {
         let (mut tx, mut rx) = ws.split();
         // Whether the stream got going: the agent sent output, or (a spare, nothing asked of
         // it yet) the server pinged it, which it does once the agent's half has joined.
@@ -336,6 +376,10 @@ impl Helper<'_> {
                         Some(Ok(Message::Binary(b))) => {
                             live = true;
                             going = true;
+                            if std::mem::take(&mut self.lost_said) {
+                                // A new attach: the relay shows it afresh.
+                                self.mark(&Mark::Back);
+                            }
                             if self.out(&b).is_err() {
                                 // Nobody is reading this terminal any more.
                                 close(tx, rx).await;
@@ -343,6 +387,13 @@ impl Helper<'_> {
                             }
                         }
                         Some(Ok(Message::Text(t))) => match Control::parse(&t) {
+                            Some(Control::Exit { code })
+                                if HUNG_UP.contains(&code) && self.hung_up < HUNG_UP_MAX =>
+                            {
+                                self.hung_up += 1;
+                                let why = format!("claude attach there was ended by signal {}", code - 128);
+                                return lost(going, Some(why));
+                            }
                             Some(Control::Exit { code }) => return End::Exit(code),
                             Some(Control::Error { message }) => return End::Error(message),
                             _ => {}
@@ -353,8 +404,11 @@ impl Helper<'_> {
                                 .filter(|r| !r.is_empty());
                             // Closed with a reason before anything else came: the server could
                             // not pair it. Unless the machine just didn't answer, it refused,
-                            // and asking again would only be refused again.
-                            if !was_paired {
+                            // and asking again would only be refused again. Once the session
+                            // has been on screen, though, a refusal may be for now only (an
+                            // agent just restarted, its old streams not closed yet): it is
+                            // asked again until the budget runs out.
+                            if !was_paired && !self.wrote {
                                 if let Some(why) = reason.as_deref().filter(|r| refusal(r)) {
                                     return End::Error(why.to_owned());
                                 }
@@ -415,6 +469,9 @@ impl Helper<'_> {
                     return End::Exit(1);
                 }
                 _ = tokio::time::sleep_until(heard + limit) => return lost(going, None),
+                _ = tokio::time::sleep_until(deadline.unwrap_or(heard + limit)), if !going && deadline.is_some() => {
+                    return lost(going, None);
+                }
             }
         }
     }
@@ -442,8 +499,21 @@ impl Helper<'_> {
         out.flush()
     }
 
-    /// Print `message` as the last line (the terminal is raw: `\r\n`), and exit 1.
+    /// A mark for the relay, when it reads them.
+    fn mark(&mut self, mark: &Mark) {
+        if let Some(token) = &self.marks {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&marks::encode(token, mark));
+            let _ = out.flush();
+        }
+    }
+
+    /// Print `message` as the last line (the terminal is raw: `\r\n`), and exit 1. The relay
+    /// is told it too.
     fn fail(&mut self, message: &str) -> i32 {
+        self.mark(&Mark::Fail {
+            message: message.to_owned(),
+        });
         let lead = if self.wrote { "\r\n" } else { "" };
         let _ = self.out(format!("{lead}{message}\r\n").as_bytes());
         1

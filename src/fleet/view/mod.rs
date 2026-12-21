@@ -9,6 +9,7 @@ pub mod coalesce;
 pub mod escapes;
 pub mod input;
 pub mod links;
+pub mod marks;
 pub mod model;
 pub mod pool;
 pub mod presence;
@@ -1489,8 +1490,9 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     );
     let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
+    let quick = started.elapsed() < Duration::from_secs(5);
     let quick_exit = match &res {
-        Ok(relay::End::Exited(text)) if started.elapsed() < Duration::from_secs(5) => Some(text),
+        Ok(relay::End::Exited(text) | relay::End::Ended(text)) if quick => Some(text),
         _ => None,
     };
     execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
@@ -1519,6 +1521,9 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
             true,
             Instant::now(),
         );
+    } else if let Ok(relay::End::Ended(why)) = &res {
+        // The helper gave up getting the link back, or the machine said why it ended.
+        app.set_status(format!("{}: {why}", s.info.name), true, Instant::now());
     }
     // A move that closed it: back to the list, waiting to open it on its new machine.
     app.attach_ended(s, Instant::now());
