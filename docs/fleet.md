@@ -1350,14 +1350,19 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    here failed (try 1 of 3; trying again in 20 s): <why>`. What no other try can change (the
    worktree changed after the move, or holds another checkout) gives up at once. Then the move is
    done, the old copy (its stopped job, its worktree) stays, and the row says "the session's old
-   copy here is kept: <why>; remove it by hand (claude rm <job> on <machine>)". Its work is in
+   copy here is kept: <why>; remove it by hand (claude rm <job> on <machine>)". When the worktree
+   changed after the move, it says first that the old folder has changes since the move, to
+   commit or clean before `claude rm` (which keeps a worktree with changes). Its work is in
    the moved ref either way. The session stays marked as moved on the source, so nothing there
    restarts the old copy (a reply, a stop, pooltime's remove) or claims its row back; the owner
    gets one "Old copy kept" push (held like the others while you are at a view); and the server
-   keeps the move's record, and with it the target as the session's holder, for as long as the
-   copy is there. A move back to that machine is refused until it is gone. Once the job is
-   removed by hand, the source's next report says so ("the session's old copy here was
-   removed"), the marker goes, and the record is forgotten a week later like any other.
+   keeps the move's record for as long as the copy is there, with the session's newest move
+   (which names the machine holding it, so a later move on keeps its place). A move back to that
+   machine is refused until it is gone. Once the job is removed by hand, the source's next
+   report says so ("the session's old copy here was removed"), the marker goes, and the record
+   is forgotten a week later like any other. The server also lets go of the copy when the
+   source reports without that move any more (its agent's state was wiped) or leaves the fleet
+   (its token revoked).
 
    Before a worktree goes, the ignored files the pack did not carry (over a size limit, left by a
    `-` line of `.pooltime/move`, symlinks, or changed after packing) are copied to
@@ -1371,8 +1376,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
 failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
 error output or else its output, trimmed). What the fleet server, the views and pushes see names
 no one's folders: the home folder is said `~` (as in `~/.infra.env`) and any other absolute path
-`<path>`, wherever it starts in a word (after `=`, `:` or `file://` too) and including the words
-after it when it has spaces in it; the note is one line of at most 600 characters. The session's own note ("The move to mini-1 was cancelled
+`<path>`, every one wherever it starts in a word (after `=`, `:` or `file://` too, as in
+`PATH=/a:/b`, and the path of an `ssh://host/…` URL) and including the words after it when it
+has spaces in it; the note is one line of at most 600 characters. The session's own note ("The move to mini-1 was cancelled
 (…)") and the agent's log have it whole.
 
 **Packing and the pack's size.** The code goes as git objects: a WIP commit of the whole work tree

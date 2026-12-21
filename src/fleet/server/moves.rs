@@ -242,6 +242,9 @@ pub enum MoveEvent {
     /// any other is left as it is (a passed check's move goes on). Decided under the store
     /// lock, so it can't race a tick that ends the check.
     CallerGone,
+    /// The source has no old copy of the session any more that it kept: its reports stopped
+    /// listing the move (its agent's state was wiped, say), or it left the fleet.
+    KeptGone,
     Tick,
 }
 
@@ -535,8 +538,9 @@ pub fn advance_every(
             }
         }
         MoveEvent::Tick => tick(&mut r, (now, resend), &mut out),
+        MoveEvent::KeptGone => r.kept = false,
     }
-    if (r.state, &r.detail, &r.error) != (rec.state, &rec.detail, &rec.error) {
+    if (r.state, &r.detail, &r.error, r.kept) != (rec.state, &rec.detail, &rec.error, rec.kept) {
         r.updated_at = now;
     }
     (r, out)
@@ -1169,6 +1173,15 @@ impl MoveStore {
             })
     }
 
+    /// The moves whose old copy `machine` kept and its report (listing `listed`) no longer has.
+    pub fn kept_from(&self, machine: &str, listed: &[String]) -> Vec<String> {
+        self.moves
+            .values()
+            .filter(|r| r.kept && r.from == machine && !listed.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
     /// Moves not yet ended.
     pub fn active(&self) -> Vec<&MoveRecord> {
         self.moves.values().filter(|r| !r.ended()).collect()
@@ -1179,7 +1192,7 @@ impl MoveStore {
         let now = SystemTime::now();
         let mut next = self.moves.clone();
         next.insert(rec.id.clone(), rec);
-        next.retain(|_, r| keep(r, now));
+        retain(&mut next, now);
         if let Some(path) = &self.path {
             if let Some(dir) = path.parent() {
                 crate::fleet::tls::create_private_dir(dir)?;
@@ -1191,7 +1204,7 @@ impl MoveStore {
     }
 
     fn prune(&mut self, now: SystemTime) {
-        self.moves.retain(|_, r| keep(r, now));
+        retain(&mut self.moves, now);
     }
 
     /// Keep `rec` in memory only (it differs from the record on disk in nothing written).
@@ -1236,6 +1249,25 @@ impl MoveStore {
 /// Ended moves whose source never confirmed its part (aborted while it was away) are kept this
 /// long, so the source is told to abort when it returns.
 pub const KEEP_UNCONFIRMED: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Forget the moves [`keep`] lets go of at `now`, except a session's newest committed move
+/// while an old copy of it is kept anywhere: that move names the session's holder, and with it
+/// gone an older one would name a machine the session left.
+fn retain(moves: &mut BTreeMap<String, MoveRecord>, now: SystemTime) {
+    let mut newest: HashMap<&str, &MoveRecord> = HashMap::new();
+    for r in moves.values().filter(|r| r.committed() && !r.check_only) {
+        let n = newest.entry(r.session_id.as_str()).or_insert(r);
+        if (r.committed_at, r.created_at) > (n.committed_at, n.created_at) {
+            *n = r;
+        }
+    }
+    let held: std::collections::HashSet<String> = moves
+        .values()
+        .filter(|r| r.kept)
+        .filter_map(|r| newest.get(r.session_id.as_str()).map(|n| n.id.clone()))
+        .collect();
+    moves.retain(|id, r| keep(r, now) || held.contains(id));
+}
 
 fn keep(r: &MoveRecord, now: SystemTime) -> bool {
     let age = since(r.updated_at, now);
@@ -1540,6 +1572,7 @@ impl FleetState {
     /// end of a move; a source's `uploaded` counts only with a pack the server holds complete
     /// for that move.
     pub(super) fn feed_moves(self: &Arc<Self>, machine: &str, moves: Vec<MoveProgress>) {
+        let listed: Vec<String> = moves.iter().map(|p| p.move_id.clone()).collect();
         for mut p in moves {
             let Some(rec) = self.moves().get(&p.move_id).cloned() else {
                 continue;
@@ -1568,6 +1601,27 @@ impl FleetState {
                 _ => continue,
             };
             self.move_event(&rec.id, ev);
+        }
+        // An old copy kept on this machine that its report no longer lists (its agent's state
+        // was wiped, say): nothing there to remove any more.
+        let gone = self.moves().kept_from(machine, &listed);
+        for id in gone {
+            self.move_event(&id, MoveEvent::KeptGone);
+        }
+    }
+
+    /// Let go of the old copies kept on machines that left the fleet (`live`: the machines that
+    /// still have a token).
+    pub(super) fn forget_kept_on_gone(self: &Arc<Self>, live: &std::collections::HashSet<String>) {
+        let gone: Vec<String> = self
+            .moves()
+            .moves
+            .values()
+            .filter(|r| r.kept && !live.contains(&r.from))
+            .map(|r| r.id.clone())
+            .collect();
+        for id in gone {
+            self.move_event(&id, MoveEvent::KeptGone);
         }
     }
 
@@ -2481,6 +2535,45 @@ mod tests {
         assert_eq!(store.refuse_new("s1", "laptop"), None);
         store.prune(late);
         assert!(store.overlay(late).is_empty());
+    }
+
+    #[test]
+    fn a_kept_copy_never_hands_the_session_back_to_a_machine_it_left() {
+        // laptop to mini-1, the copy on laptop kept; then mini-1 to mini-2.
+        let mut store = MoveStore::open(None);
+        let mut kept = progress(MoveSide::Source, MoveStep::Done);
+        kept.kept = true;
+        let (first, _) = advance(
+            &running(None),
+            MoveEvent::SourceReport(kept),
+            t0() + 3 * MIN,
+        );
+        assert!(first.kept);
+        store.hold(first.clone());
+        let mut second = first.clone();
+        second.id = "m7777777777777777".into();
+        (second.from, second.to) = ("mini-1".into(), "mini-2".into());
+        second.kept = false;
+        second.created_at = t0() + 10 * MIN;
+        second.committed_at = Some(t0() + 11 * MIN);
+        second.updated_at = t0() + 12 * MIN;
+        store.hold(second.clone());
+        let holder =
+            |store: &MoveStore, now| store.overlay(now).get("s1").and_then(|o| o.holder.clone());
+        assert_eq!(holder(&store, t0()).as_deref(), Some("mini-2"));
+        // Long after the second move ended: it stays while the first's copy is kept, so the
+        // holder never goes back to mini-1.
+        let late = t0() + KEEP_UNCONFIRMED + KEEP_ENDED;
+        store.prune(late);
+        assert!(store.get(&second.id).is_some());
+        assert_eq!(holder(&store, late).as_deref(), Some("mini-2"));
+        assert!(store.refuse_new("s1", "laptop").is_some());
+        // The copy goes: both are forgotten in time.
+        let (first, _) = advance(&first, MoveEvent::KeptGone, late);
+        assert!(!first.kept);
+        store.hold(first);
+        store.prune(late + KEEP_ENDED + MIN);
+        assert!(store.overlay(late + KEEP_ENDED + MIN).is_empty());
     }
 
     #[test]

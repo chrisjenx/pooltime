@@ -1473,10 +1473,15 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
                 .map(|p| (j.to_owned(), p))
         });
         let how = match &job {
+            // `claude rm` keeps a worktree with changes: they go first.
+            Some((j, _)) if why.starts_with(CHANGED) => format!(
+                "its old folder has changes since the move: commit or clean them, then remove \
+                 it by hand (claude rm {j} on {})",
+                ctx.machine
+            ),
             Some((j, _)) => format!("remove it by hand (claude rm {j} on {})", ctx.machine),
             None => "remove what is left by hand".into(),
         };
-        let why = why.trim_end_matches("; remove it by hand");
         rec.detail = Some(super::server_note(&format!(
             "the session's old copy here is kept: {why}; {how}"
         )));
@@ -1491,6 +1496,9 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
 }
+
+/// Why a cleanup keeps the session's worktree: work there that the move did not carry.
+const CHANGED: &str = "the session's worktree changed after the move";
 
 /// How a cleanup ended.
 enum Cleaned {
@@ -1565,9 +1573,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     }
     if !kept_ref(rec) {
         return Ok(Cleaned::Kept(
-            "the moved work could not be kept in a ref here (its folder is gone); remove the \
-             session by hand"
-                .into(),
+            "the moved work could not be kept in a ref here (its folder is gone)".into(),
         ));
     }
     // Looked at before anything here changes it. `None`: the
@@ -1576,11 +1582,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         (Some(top), Some(code)) => match removable_worktree(top, code) {
             Removable::Yes(main) => Some(main),
             Removable::NotClaudes => None,
-            Removable::Changed(why) => {
-                return Ok(Cleaned::Kept(format!(
-                    "the session's worktree changed after the move ({why}); remove it by hand"
-                )))
-            }
+            Removable::Changed(why) => return Ok(Cleaned::Kept(format!("{CHANGED} ({why})"))),
         },
         _ => None,
     };
@@ -1592,7 +1594,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         let nested = tokio::task::spawn_blocking(move || ignored::nested_checkouts(&t)).await?;
         if nested > 0 {
             return Ok(Cleaned::Kept(format!(
-                "the session's worktree holds another checkout ({nested}); remove it by hand"
+                "the session's worktree holds another checkout ({nested})"
             )));
         }
         // The worktree goes with the job: what the pack did not carry is kept first.
@@ -1613,7 +1615,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 // A full disk or a file in use may clear: tried again.
                 return Ok(Cleaned::Retry(format!(
                     "the ignored files the move did not carry could not be kept ({e:#}); the \
-                     session's worktree stays: remove it by hand"
+                     session's worktree stays"
                 )));
             }
         }
@@ -1658,9 +1660,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .await?
                 .context("putting the session's worktree back to its commit")?;
                 if let Some(why) = cleaned {
-                    return Ok(Cleaned::Kept(format!(
-                        "the session's worktree changed after the move ({why}); remove it by hand"
-                    )));
+                    return Ok(Cleaned::Kept(format!("{CHANGED} ({why})")));
                 }
             }
             prof.cli

@@ -642,69 +642,118 @@ pub fn server_note(text: &str) -> String {
 }
 
 fn server_note_in(text: &str, home: &str) -> String {
+    let quote = |c: &char| matches!(c, '"' | '\'' | '`');
     let toks: Vec<&str> = text.split_whitespace().collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i];
-        let Some(at) = path_start(t) else {
-            out.push(t.to_owned());
-            i += 1;
-            continue;
-        };
-        let (lead, path) = t.split_at(at);
-        if let Some(rest) = under_home(path, home) {
-            // The home folder is said `~`; the rest of a home path may stay (it names nobody).
-            out.push(format!("{lead}~{rest}"));
-            i += 1;
-            continue;
-        }
-        // Masked to its end: in quotes, to the closing quote (a path may hold spaces); else to
-        // the end of the word and any following words that go on like a path (`My Drive/x`).
+        let mut word = String::new();
+        let mut pos = 0;
+        // The last word the word's last path runs into.
         let mut j = i;
-        let tail = match lead.chars().rev().find(|c| matches!(c, '"' | '\'' | '`')) {
-            Some(q) => loop {
-                let seg = if j == i { &path[1..] } else { toks[j] };
-                if let Some(p) = seg.find(q) {
-                    break seg[p..].to_owned();
-                }
-                if j + 1 == toks.len() {
-                    break trailing(seg);
-                }
-                j += 1;
-            },
-            None => {
-                let mut tail = trailing(path);
-                while j + 1 < toks.len()
-                    && toks[j + 1].contains('/')
-                    && path_start(toks[j + 1]).is_none()
-                {
-                    j += 1;
-                    tail = trailing(toks[j]);
-                }
-                tail
+        // Every path in the word, one after another (`a=/x:/y`).
+        while let Some(at) = path_start(t, pos) {
+            let lead = &t[pos..at];
+            word.push_str(lead);
+            // In quotes, the path ends at the closing quote (it may hold spaces); else the next
+            // path in the word ends it, at the separator before that.
+            let q = lead.chars().rev().find(quote);
+            let closed = q.and_then(|q| t[at + 1..].find(q).map(|p| at + 1 + p));
+            let next = path_start(t, at + 1).map(|n| n - 1);
+            let end = match (closed, next) {
+                (Some(c), Some(n)) => Some(c.min(n)),
+                (c, n) => c.or(n),
+            };
+            let path = &t[at..end.unwrap_or(t.len())];
+            pos = at + path.len();
+            if let Some(rest) = under_home(path, home) {
+                // The home folder is said `~`; the rest of a home path may stay (it names
+                // nobody).
+                word.push('~');
+                word.push_str(rest);
+                continue;
             }
-        };
-        out.push(format!("{lead}<path>{tail}"));
+            word.push_str("<path>");
+            if end.is_some() {
+                continue;
+            }
+            // The word's last path is masked to its end: in quotes, to the closing quote in a
+            // later word; else to the end of the word and any following words that go on like
+            // a path (`My Drive/x`).
+            match q {
+                Some(q) => {
+                    let tail = loop {
+                        if j + 1 == toks.len() {
+                            break trailing(toks[j]);
+                        }
+                        j += 1;
+                        if let Some(p) = toks[j].find(q) {
+                            break toks[j][p..].to_owned();
+                        }
+                    };
+                    word.push_str(&tail);
+                }
+                None => {
+                    let mut tail = trailing(path);
+                    while j + 1 < toks.len()
+                        && toks[j + 1].contains('/')
+                        && path_start(toks[j + 1], 0).is_none()
+                    {
+                        j += 1;
+                        tail = trailing(toks[j]);
+                    }
+                    word.push_str(&tail);
+                }
+            }
+            pos = t.len();
+        }
+        word.push_str(&t[pos..]);
+        out.push(word);
         i = j + 1;
     }
     bounded(&out.join(" "), NOTE_MAX)
 }
 
-/// Where an absolute path starts in the word `t`: a `/` at its start or after `=`, `:`, a quote
-/// or a bracket (`--git-dir=/x`, `host:/x`, `file:///x`, `"/x"`); not a URL's `//host` nor the
-/// `/` inside a name (`origin/main`, `owner/repo`).
-fn path_start(t: &str) -> Option<usize> {
+/// Where the next absolute path starts in the word `t`, at `from` or after: a `/` at its start
+/// or after `=`, `:`, a quote or a bracket (`--git-dir=/x`, `host:/x`, `file:///x`, `"/x"`), or
+/// the path of an `ssh://host/x` URL (and the like); not a web URL's `//host/…` nor the `/`
+/// inside a name (`origin/main`, `owner/repo`).
+fn path_start(t: &str, from: usize) -> Option<usize> {
     let b = t.as_bytes();
-    (0..b.len()).find(|&i| {
-        if b[i] != b'/' {
-            return false;
+    let mut i = from;
+    while i < b.len() {
+        if b[i] == b'/' {
+            let after_sep = i == 0 || b"=:\"'`([<,".contains(&b[i - 1]);
+            // `scheme://host/…`: a host follows.
+            let url_host = b.get(i + 1) == Some(&b'/') && b.get(i + 2).is_some_and(|c| *c != b'/');
+            if after_sep && !url_host {
+                return Some(i);
+            }
+            if after_sep && url_host {
+                // A remote machine's path follows the host: said `<path>` too.
+                let scheme = t[..i.saturating_sub(1)]
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let host_end = t[i + 2..].find('/').map(|k| i + 2 + k);
+                if matches!(
+                    scheme.as_str(),
+                    "ssh" | "git+ssh" | "ssh+git" | "sftp" | "rsync" | "scp"
+                ) {
+                    if let Some(k) = host_end {
+                        return Some(k);
+                    }
+                }
+                // A web URL: past its `//`, its `/`s are the site's own.
+                i += 2;
+                continue;
+            }
         }
-        let after_sep = i == 0 || b"=:\"'`([<,".contains(&b[i - 1]);
-        // `scheme://host/…`: a host follows, not a path.
-        let url_host = b.get(i + 1) == Some(&b'/') && b.get(i + 2).is_some_and(|c| *c != b'/');
-        after_sep && !url_host
-    })
+        i += 1;
+    }
+    None
 }
 
 /// `path` without the home folder `home` it starts with (as a whole: `/Users/me` is not in
@@ -841,6 +890,19 @@ mod tests {
             note("reading '/Volumes/My Drive' failed"),
             "reading '<path>' failed"
         );
+        // Every path in a word, and the path of an ssh URL.
+        assert_eq!(
+            note("PATH=/Users/me/bin:/opt/x/bin:/Users/me/y, then"),
+            "PATH=~/bin:<path>:~/y, then"
+        );
+        assert_eq!(note("a=/srv/x:/srv/y"), "a=<path>:<path>");
+        assert_eq!(note("(\"/srv/a\",/srv/b)"), "(\"<path>\",<path>)");
+        assert_eq!(
+            note("cloning ssh://git@host:22/srv/repo.git failed"),
+            "cloning ssh://git@host:22<path> failed"
+        );
+        assert_eq!(note("git+ssh://host/x/y"), "git+ssh://host<path>");
+        assert_eq!(note("ssh://host"), "ssh://host");
         // Branch names, remotes and URLs are not paths.
         assert_eq!(
             note("fetching origin/main from https://github.com/owner/repo failed: owner/repo"),

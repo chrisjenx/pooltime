@@ -1428,9 +1428,14 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
     assert!(
         detail.starts_with("the session's old copy here is kept: ")
             && detail.contains("worktree changed after the move")
-            && detail.contains("by hand"),
+            && detail.ends_with(&format!(
+                "; its old folder has changes since the move: commit or clean them, then \
+                 remove it by hand (claude rm {} on laptop)",
+                w.job
+            )),
         "{detail}"
     );
+    assert_eq!(detail.matches("by hand").count(), 1, "{detail}");
     // The report the server reads carries the note.
     let p = w
         .src
@@ -1504,6 +1509,35 @@ async fn go_counts_a_started_job_when_the_resume_errs() {
     let calls = w.tgt.calls();
     assert!(!calls.iter().any(|c| c.starts_with("rm")), "{calls:?}");
     assert_eq!(calls.iter().filter(|c| c.starts_with("--bg")).count(), 1);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn ignored_files_that_cannot_be_kept_keep_the_worktree_saying_so_once() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    write(&w.folder.join(".pooltime/move"), "-notes/private/\n");
+    write(&w.folder.join("notes/private/secret.md"), "mine\n");
+    w.uploaded().await;
+    let id = w.move_id();
+    // Where they would go is taken by a file: every try fails.
+    write(&w.src.ctx.file(&id, "left"), "in the way\n");
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done);
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with(
+            "the session's old copy here is kept: the ignored files the move did not carry \
+             could not be kept ("
+        ) && detail.ends_with(&format!(
+            "the session's worktree stays; remove it by hand (claude rm {} on laptop)",
+            w.job
+        )),
+        "{detail}"
+    );
+    assert_eq!(detail.matches("by hand").count(), 1, "{detail}");
+    assert!(rec.kept);
+    assert!(w.folder.join("notes/private/secret.md").is_file());
     lock::clear_moving(&w.sid);
 }
 
