@@ -231,6 +231,12 @@ pub async fn serve_until(
             tokio::time::sleep(grace).await;
         }
         flag.runtime.begin_drain();
+        // The fleet server in this process takes no new relayed inference either (its
+        // machines' relays try again, reaching the next generation or a 502): only what is in
+        // flight is waited for.
+        if let Some(f) = &flag.fleet {
+            f.relays_in_flight().close();
+        }
         let _ = started_tx.send(kind);
     };
     // The connection's address is kept for the remote admin key's source check.

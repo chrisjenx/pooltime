@@ -444,8 +444,12 @@ async fn drain_waits_for_inference_relayed_by_the_fleet_server() {
         .await;
     // A machine's stream through the fleet server, still running.
     let stream = relayed.enter();
+    assert!(!relayed.closed());
     srv.signal();
     tokio::time::sleep(Duration::from_millis(400)).await;
+    // A plain stop: the fleet server takes no new relayed request (else steady traffic would
+    // hold the drain to its timeout).
+    assert!(relayed.closed());
     assert!(!srv.join.is_finished(), "exited with a relayed stream open");
     drop(stream);
     assert_eq!(srv.finished(Duration::from_secs(5)).await, Outcome::Drained);

@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use axum::http::{Method, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use tower::ServiceExt;
 
@@ -820,25 +821,98 @@ fn profiles_follow_whether_the_relay_listens() {
         &a,
         &format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{GATEWAY}"}}}}"#),
     );
-    let listening = Arc::new(AtomicBool::new(false));
+    let listening = Listening::starting();
     let mut s =
         Switch::new(&cfg(), vec![a.clone()], Some(&pt_home), true).following(listening.clone());
     let relay = relay_url(DEFAULT_PORT);
-    // Not listening yet: the server relaying changes nothing.
+    // Starting: the server relaying changes nothing yet.
+    assert!(s.apply(relays(&[])).is_empty());
+    assert_eq!(base_url_of(&a).unwrap(), GATEWAY);
+    // Not listening: nothing either.
+    listening.set(false);
     assert!(s.apply(relays(&[])).is_empty());
     assert_eq!(base_url_of(&a).unwrap(), GATEWAY);
     // Listening: moved at the next answer.
-    listening.store(true, Ordering::Relaxed);
+    listening.set(true);
     assert_eq!(s.apply(relays(&[])), vec![a.clone()]);
     assert_eq!(base_url_of(&a).unwrap(), relay);
     // Lost its port: back, without waiting for the recheck.
-    listening.store(false, Ordering::Relaxed);
+    listening.set(false);
     assert_eq!(s.apply(None), vec![a.clone()]);
     assert_eq!(base_url_of(&a).unwrap(), GATEWAY);
     // Listening again: what the server said last still holds.
-    listening.store(true, Ordering::Relaxed);
+    listening.set(true);
     assert_eq!(s.apply(None), vec![a.clone()]);
     assert_eq!(base_url_of(&a).unwrap(), relay);
+    // A new agent starting (the old one still holding the port): profiles a run before left on
+    // the relay stay there, even told the server doesn't relay, until it is known.
+    let mut next =
+        Switch::new(&cfg(), vec![a.clone()], Some(&pt_home), true).following(Listening::starting());
+    assert!(next.apply(off()).is_empty());
+    assert_eq!(base_url_of(&a).unwrap(), relay);
+}
+
+/// The server's own 503 (its pool stopping: nothing reached the pool) is tried again while the
+/// next server starts; a 503 from the pool itself is passed on as it is.
+#[tokio::test]
+async fn a_stopping_servers_503_is_tried_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server = Router::new().route(
+        &format!("{INFERENCE_PATH}/v1/messages"),
+        post({
+            let calls = calls.clone();
+            move || async move {
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => (StatusCode::SERVICE_UNAVAILABLE, "stopping").into_response(),
+                    2 => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(POOL_ANSWER_HEADER, "r0")],
+                        "the pool's own 503",
+                    )
+                        .into_response(),
+                    _ => (StatusCode::OK, [(POOL_ANSWER_HEADER, "r1")], "ok").into_response(),
+                }
+            }
+        }),
+    );
+    let listener = bind(0).await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let task = tokio::spawn(async move { axum::serve(listener, server).await });
+    let router = Relay::with_client(reqwest::Client::new(), &url, "ptf_t").router();
+    let r = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("host", "127.0.0.1:3466")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Two of the server's own 503s tried again; the pool's own answer passed on.
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()[POOL_ANSWER_HEADER], "r0");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    // A server that keeps refusing: a 502 once the retry time is up.
+    calls.store(0, Ordering::SeqCst);
+    let short = Relay::with_client(reqwest::Client::new(), &url, "ptf_t")
+        .retry_for(Duration::from_millis(100))
+        .router();
+    let r = short
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("host", "127.0.0.1:3466")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    task.abort();
 }
 
 /// A profile whose settings can't be read for a moment (being written) keeps its remembered

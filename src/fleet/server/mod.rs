@@ -259,19 +259,33 @@ impl Default for Settings {
     }
 }
 
-/// Requests in flight, counted until their answer's body ends or is dropped.
+/// Requests in flight, counted until their answer's body ends or is dropped; and whether new
+/// ones are still taken.
 #[derive(Clone, Debug, Default)]
-pub struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+pub struct InFlight {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl InFlight {
     /// One more request, until the guard is dropped.
     pub fn enter(&self) -> InFlightGuard {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        InFlightGuard(self.0.clone())
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlightGuard(self.count.clone())
     }
 
     pub fn count(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Take no new request from now on (the pool this server runs in is stopping): those in
+    /// flight finish.
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Wait until none is in flight.

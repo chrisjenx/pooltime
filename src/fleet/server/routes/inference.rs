@@ -84,6 +84,19 @@ async fn relay(
              Claude Code at the pool directly",
         ));
     }
+    // Counted until the answer's body ends or is dropped: a server stopping (or a pool handing
+    // off) waits for relayed streams as the pool waits for its own. Counted before the check
+    // (both sequentially consistent): a drain that closes and then reads the count either sees
+    // this request or this request sees it closed.
+    let in_flight = state.settings.relays_in_flight.enter();
+    if state.settings.relays_in_flight.closed() {
+        // Nothing reached the pool: the machine's relay tries again.
+        drop(in_flight);
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the pool is stopping; retry shortly",
+        ));
+    }
     // Both as routed (decoded once) and as sent: neither may hold an encoded or dot segment.
     let raw = req
         .uri()
@@ -109,9 +122,6 @@ async fn relay(
     if let Some(client) = headers.remove(CLIENT_AUTH_HEADER) {
         headers.insert(header::AUTHORIZATION, client);
     }
-    // Counted until the answer's body ends or is dropped: a server stopping (or a pool handing
-    // off) waits for relayed streams as the pool waits for its own.
-    let in_flight = state.settings.relays_in_flight.enter();
     let mut resp = match in_process {
         Some(pool) => {
             // A fresh request: this route's extensions (its path parameters) must not reach the
@@ -527,6 +537,32 @@ mod tests {
         let machine = token(&bare, Role::Machine, "mini");
         let r = call(&bare, Method::POST, "/v1/messages", Some(&machine)).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Once the pool this server runs in is stopping, new relayed requests are refused with a
+    /// 503 (the machine's relay tries again) and never reach it: the drain waits only for what
+    /// is in flight.
+    #[tokio::test]
+    async fn a_stopping_pool_takes_no_new_relayed_requests() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (_d, state) = state_with_pool(Some(fake_pool(seen.clone())));
+        let machine = token(&state, Role::Machine, "mini");
+        let running = call(&state, Method::POST, "/v1/messages", Some(&machine)).await;
+        assert_eq!(running.status(), StatusCode::CREATED);
+        assert_eq!(state.settings.relays_in_flight.count(), 1);
+        state.settings.relays_in_flight.close();
+        let r = call(&state, Method::POST, "/v1/messages", Some(&machine)).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(r.headers().get("x-pooltime-request-id").is_none());
+        // The refused one was counted only while it was checked.
+        assert_eq!(state.settings.relays_in_flight.count(), 1);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // The one in flight still finishes.
+        let body = axum::body::to_bytes(running.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"pool said hi");
+        assert_eq!(state.settings.relays_in_flight.count(), 0);
     }
 
     /// Inference doesn't depend on the fleet protocol version: a server and its machines a
