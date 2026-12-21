@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.43.0](https://github.com/chrisjenx/pooltime/compare/v1.42.0...v1.43.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a move takes the session's whole work tree, less build output, and asks it to clean first ([#262](https://github.com/chrisjenx/pooltime/issues/262)) ([db4640a](https://github.com/chrisjenx/pooltime/commit/db4640a82c25c8dcc21c2f087cc1ff84212d5893))
+* **secrets:** pooltime secrets add Deploy NAME asks for the value and unlocks Bitwarden itself ([#257](https://github.com/chrisjenx/pooltime/issues/257)) ([22ab356](https://github.com/chrisjenx/pooltime/commit/22ab35606fc41fd7c83d35453214c581a2e1666d))
+
 ## [1.42.0](https://github.com/chrisjenx/pooltime/compare/v1.41.1...v1.42.0) (2026-12-21)
 
 
