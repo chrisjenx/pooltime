@@ -1038,9 +1038,57 @@ extern "C" fn restore_terminal_and_die(sig: libc::c_int) {
     }
 }
 
+/// [`restore_terminal_and_die`] for each of `ending` not ignored already (SIGHUP under nohup,
+/// say, stays ignored), and `paused` ignored; what each was, for [`restore_signals`].
+fn guard_signals(
+    ending: &[libc::c_int],
+    paused: &[libc::c_int],
+) -> Vec<(libc::c_int, libc::sigaction)> {
+    let mut previous = Vec::new();
+    // SAFETY: sigaction with zeroed structs filled in by the kernel; the handler only restores
+    // the saved terminal settings and re-raises.
+    unsafe {
+        for &sig in ending {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0
+                || old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = restore_terminal_and_die as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut new.sa_mask);
+            if libc::sigaction(sig, &new, &mut old) == 0 {
+                previous.push((sig, old));
+            }
+        }
+        for &sig in paused {
+            let mut ignore: libc::sigaction = std::mem::zeroed();
+            ignore.sa_sigaction = libc::SIG_IGN;
+            libc::sigemptyset(&mut ignore.sa_mask);
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, &ignore, &mut old) == 0 {
+                previous.push((sig, old));
+            }
+        }
+    }
+    previous
+}
+
+/// Put back what [`guard_signals`] changed.
+fn restore_signals(previous: Vec<(libc::c_int, libc::sigaction)>) {
+    for (sig, old) in previous {
+        // SAFETY: restoring an action sigaction gave back.
+        unsafe {
+            libc::sigaction(sig, &old, std::ptr::null_mut());
+        }
+    }
+}
+
 /// The terminal with no echo and no line editing (a terminal's line editing cuts a line at
 /// about 1 KiB; an address can be longer), signals still on; restored on drop, and by a signal
-/// that ends the process meanwhile (Ctrl-C, a closed terminal, a kill).
+/// that ends the process meanwhile (Ctrl-C, a closed terminal, a kill), unless that signal was
+/// ignored already. Ctrl-Z (`SIGTSTP`) is ignored while it reads.
 struct Hidden {
     saved: libc::termios,
     previous: Vec<(libc::c_int, libc::sigaction)>,
@@ -1056,16 +1104,8 @@ impl Hidden {
                 return Err(std::io::Error::last_os_error());
             }
             let _ = SAVED_TERMINAL.set(saved);
-            let mut previous = Vec::new();
-            for sig in ENDING_SIGNALS {
-                let mut new: libc::sigaction = std::mem::zeroed();
-                new.sa_sigaction = restore_terminal_and_die as *const () as libc::sighandler_t;
-                libc::sigemptyset(&mut new.sa_mask);
-                let mut old: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(sig, &new, &mut old) == 0 {
-                    previous.push((sig, old));
-                }
-            }
+            // Ctrl-Z would stop the process with the terminal left quiet: ignored while it reads.
+            let previous = guard_signals(&ENDING_SIGNALS, &[libc::SIGTSTP]);
             let guard = Hidden { saved, previous };
             let mut quiet = saved;
             quiet.c_lflag &= !(libc::ICANON | libc::ECHO);
@@ -1084,9 +1124,7 @@ impl Drop for Hidden {
         // SAFETY: restoring what `start` saved.
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
-            for (sig, old) in self.previous.drain(..) {
-                libc::sigaction(sig, &old, std::ptr::null_mut());
-            }
+            restore_signals(std::mem::take(&mut self.previous));
         }
     }
 }
@@ -2507,6 +2545,41 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The disposition of `sig` now.
+    fn disposition(sig: libc::c_int) -> libc::sighandler_t {
+        // SAFETY: reading the action only.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut old), 0);
+            old.sa_sigaction
+        }
+    }
+
+    #[test]
+    fn the_hidden_read_leaves_ignored_signals_ignored_and_pauses_ctrl_z() {
+        // Signals no other code here touches: one ignored already, one at its default.
+        let (ignored, default, paused) = (libc::SIGVTALRM, libc::SIGPROF, libc::SIGTTOU);
+        // SAFETY: setting dispositions of signals nothing else in the tests uses.
+        unsafe {
+            libc::signal(ignored, libc::SIG_IGN);
+            libc::signal(default, libc::SIG_DFL);
+            libc::signal(paused, libc::SIG_DFL);
+        }
+        let ours = restore_terminal_and_die as *const () as libc::sighandler_t;
+        let previous = guard_signals(&[ignored, default], &[paused]);
+        assert_eq!(disposition(ignored), libc::SIG_IGN);
+        assert_eq!(disposition(default), ours);
+        assert_eq!(disposition(paused), libc::SIG_IGN);
+        restore_signals(previous);
+        assert_eq!(disposition(ignored), libc::SIG_IGN);
+        assert_eq!(disposition(default), libc::SIG_DFL);
+        assert_eq!(disposition(paused), libc::SIG_DFL);
+        // SAFETY: as above.
+        unsafe {
+            libc::signal(ignored, libc::SIG_DFL);
+        }
+    }
 
     fn cfg() -> AgentConfig {
         AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into())

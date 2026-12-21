@@ -984,34 +984,39 @@ pub(crate) fn print_brokered(rows: &[crate::fleet::proto::McpBrokered]) {
         println!("no MCP servers brokered (pooltime server mcp login NAME --url URL)");
     }
     for r in rows {
-        let expires = if r.expires_ms == 0 {
-            "expiry unknown".to_owned()
-        } else {
-            format!("token until {}", when(r.expires_ms))
-        };
-        let why = r
-            .error
-            .as_deref()
-            .filter(|_| r.status != "ok")
-            .map(|e| format!(" ({e})"))
-            .unwrap_or_default();
-        let mut repo = r
-            .repo
-            .as_deref()
-            .map(|k| format!("  repo {k}"))
-            .unwrap_or_default();
-        if let Some(m) = &r.adopted_from {
-            repo.push_str(&format!("  adopted from {m}"));
-        }
-        println!(
-            "{:<20} {:<16} {:<12}{why}  {expires}, refreshed {}  {}{repo}",
-            r.name,
-            r.profile,
-            r.status,
-            when(r.updated_ms),
-            r.url
-        );
+        println!("{}", brokered_line(r));
     }
+}
+
+/// One `mcp list` line. The URL is shown without its query or user info (either may hold a key).
+fn brokered_line(r: &crate::fleet::proto::McpBrokered) -> String {
+    let expires = if r.expires_ms == 0 {
+        "expiry unknown".to_owned()
+    } else {
+        format!("token until {}", when(r.expires_ms))
+    };
+    let why = r
+        .error
+        .as_deref()
+        .filter(|_| r.status != "ok")
+        .map(|e| format!(" ({e})"))
+        .unwrap_or_default();
+    let mut repo = r
+        .repo
+        .as_deref()
+        .map(|k| format!("  repo {k}"))
+        .unwrap_or_default();
+    if let Some(m) = &r.adopted_from {
+        repo.push_str(&format!("  adopted from {m}"));
+    }
+    format!(
+        "{:<20} {:<16} {:<12}{why}  {expires}, refreshed {}  {}{repo}",
+        r.name,
+        r.profile,
+        r.status,
+        when(r.updated_ms),
+        crate::fleet::agent::mcp_login::shown(&r.url)
+    )
 }
 
 /// A secret's value from stdin: a hidden prompt on a terminal, else everything piped in (one
@@ -1427,6 +1432,23 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_list_never_shows_a_key_in_a_url() {
+        let r = crate::fleet::proto::McpBrokered {
+            profile: "claude-personal".into(),
+            name: "keyed".into(),
+            url: "https://user:pw@k.example/mcp?key=placeholder".into(),
+            status: "ok".into(),
+            ..Default::default()
+        };
+        let line = brokered_line(&r);
+        assert!(line.contains("https://k.example/mcp?…"), "{line}");
+        assert!(
+            !line.contains("placeholder") && !line.contains("pw@"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn the_onboard_hint_carries_the_codes_options() {
