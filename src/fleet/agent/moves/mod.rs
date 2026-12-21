@@ -26,6 +26,7 @@ pub mod source;
 pub mod stale;
 pub mod target;
 pub mod transfer;
+pub mod tree;
 pub mod verify;
 
 #[cfg(test)]

@@ -118,6 +118,51 @@ pub fn check(top: &Path, expected: &str, sent: &[Sent], own: &[PathBuf]) -> Resu
         files,
         ..Mismatch::default()
     };
+    ignored_misfit(top, sent, &mut m);
+    Ok(m)
+}
+
+/// [`check`] for a move of the whole work tree ([`super::tree`]): the paths compared are exactly
+/// the source's list `listed` (what git saw there), hashed here against `expected` (its tree),
+/// so nothing about git here (local excludes, autocrlf, LFS) changes the set; a file the
+/// checkout has besides is not compared. Every ignored file `sent` must be here at the size the
+/// source declared.
+pub fn check_listed(
+    top: &Path,
+    expected: &str,
+    listed: &[PathBuf],
+    sent: &[Sent],
+    own: &[PathBuf],
+) -> Result<Mismatch> {
+    use std::os::unix::ffi::OsStrExt;
+    let want = tree_id(top, expected).context("reading the session's captured tree")?;
+    let paths: BTreeSet<Vec<u8>> = listed
+        .iter()
+        .map(|p| p.as_os_str().as_bytes().to_vec())
+        .collect();
+    let mut files = misfit_of(top, &want, paths, true)?;
+    files.retain(|f| !own.iter().any(|o| Path::new(f) == o));
+    let mut m = Mismatch {
+        files,
+        ..Mismatch::default()
+    };
+    ignored_misfit(top, sent, &mut m);
+    Ok(m)
+}
+
+/// The tree of `x` (a commit or tree) in the repo at `top`.
+fn tree_id(top: &Path, x: &str) -> Result<String> {
+    let out = git(
+        top,
+        None,
+        &["rev-parse", "--verify", &format!("{x}^{{tree}}")],
+        None,
+    )?;
+    Ok(String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+/// The ignored files `sent` that are missing from `top`, or there at another size, into `m`.
+fn ignored_misfit(top: &Path, sent: &[Sent], m: &mut Mismatch) {
     for s in sent {
         let at = top.join(&s.rel);
         match std::fs::symlink_metadata(&at) {
@@ -129,12 +174,16 @@ pub fn check(top: &Path, expected: &str, sent: &[Sent], own: &[PathBuf]) -> Resu
             _ => m.ignored_missing.push(s.rel.display().to_string()),
         }
     }
-    Ok(m)
 }
 
 /// `git -C top args…` with `GIT_INDEX_FILE=index` (when given), `input` on its stdin: its
 /// stdout, or an error with what it said.
-fn git(top: &Path, index: Option<&Path>, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(super) fn git(
+    top: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let mut cmd = crate::fleet::git::command();
     cmd.arg("-C")
         .arg(top)
@@ -173,23 +222,14 @@ fn git(top: &Path, index: Option<&Path>, args: &[&str], input: Option<&[u8]>) ->
     Ok(out.stdout)
 }
 
-fn nul_split(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn nul_split(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split(|b| *b == 0).filter(|p| !p.is_empty())
 }
 
 /// The paths whose content in the work tree of `top` is not `expected`'s (see [`check`]).
 fn tree_misfit(top: &Path, expected: &str, sent: &[Sent]) -> Result<Vec<String>> {
     use std::os::unix::ffi::OsStrExt;
-    let tree_of = |x: &str| -> Result<String> {
-        let out = git(
-            top,
-            None,
-            &["rev-parse", "--verify", &format!("{x}^{{tree}}")],
-            None,
-        )?;
-        Ok(String::from_utf8_lossy(&out).trim().to_owned())
-    };
-    let want = tree_of(expected).context("reading the session's captured tree")?;
+    let want = tree_id(top, expected).context("reading the session's captured tree")?;
     // The source's paths, submodules aside.
     let listed = git(
         top,
@@ -229,6 +269,19 @@ fn tree_misfit(top: &Path, expected: &str, sent: &[Sent]) -> Result<Vec<String>>
             paths.insert(p.to_vec());
         }
     }
+    misfit_of(top, &want, paths, false)
+}
+
+/// The paths of `paths` whose content in the work tree of `top` is not the tree `want`'s
+/// (submodules aside). `only`: the index entries not in `paths` are left out of the hash (the
+/// set is exactly `paths`).
+fn misfit_of(
+    top: &Path,
+    want: &str,
+    mut paths: BTreeSet<Vec<u8>>,
+    only: bool,
+) -> Result<Vec<String>> {
+    use std::os::unix::ffi::OsStrExt;
     // A folder is a submodule (or one left by it), or a file the session replaced by a folder
     // (its files are listed themselves): not compared as such.
     paths.retain(|p| {
@@ -256,6 +309,27 @@ fn tree_misfit(top: &Path, expected: &str, sent: &[Sent]) -> Result<Vec<String>>
                 .write(true)
                 .open(&index)
                 .and_then(|f| f.set_modified(mtime));
+        }
+    }
+    if only {
+        // What the index has that the list doesn't (a file the session deleted, say) is taken
+        // out, whatever the work tree has there.
+        let indexed = git(top, Some(&index), &["ls-files", "-z", "--cached"], None)?;
+        let mut drop = Vec::new();
+        for p in nul_split(&indexed) {
+            if !paths.contains(p) {
+                drop.extend_from_slice(p);
+                drop.push(0);
+            }
+        }
+        if !drop.is_empty() {
+            git(
+                top,
+                Some(&index),
+                &["update-index", "-q", "--force-remove", "-z", "--stdin"],
+                Some(&drop),
+            )
+            .context("hashing the checkout's files")?;
         }
     }
     let mut input = Vec::new();
@@ -292,7 +366,7 @@ fn tree_misfit(top: &Path, expected: &str, sent: &[Sent]) -> Result<Vec<String>>
     let diff = git(
         top,
         None,
-        &["diff-tree", "-r", "-z", "--no-renames", &want, &got],
+        &["diff-tree", "-r", "-z", "--no-renames", want, &got],
         None,
     )?;
     let mut out = Vec::new();
@@ -500,6 +574,57 @@ mod tests {
         assert_eq!(check(&top, &wip, &[], &[]).unwrap(), Mismatch::default());
         put(&top.join("in/x"), "x, changed again\n");
         assert_eq!(check(&top, &wip, &[], &[]).unwrap().files, ["in/x"]);
+    }
+
+    /// The source's list of what git saw (the WIP tree's paths).
+    fn listed(top: &Path, wip: &str) -> Vec<PathBuf> {
+        super::super::tree::paths_of(top, wip).unwrap()
+    }
+
+    #[test]
+    fn a_whole_tree_matches_on_the_sources_list_alone() {
+        let (_t, top, wip, sent) = checkout();
+        let list = listed(&top, &wip);
+        assert_eq!(
+            check_listed(&top, &wip, &list, &sent, &[]).unwrap(),
+            Mismatch::default()
+        );
+        // A file only this checkout has is not compared (nothing is deleted on the target),
+        // nor is a local exclude here able to hide one of the session's.
+        put(&top.join("extra-here.txt"), "the target's own\n");
+        put(&top.join(".git/info/exclude"), "new.txt\n");
+        assert!(check_listed(&top, &wip, &list, &sent, &[])
+            .unwrap()
+            .is_empty());
+        // A file the session deleted that is back here (still in the index) is not counted
+        // either: the set is exactly the source's.
+        put(&top.join("gone.txt"), "back\n");
+        assert!(check_listed(&top, &wip, &list, &sent, &[])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_whole_tree_names_a_missing_changed_or_resized_file() {
+        let (_t, top, wip, mut sent) = checkout();
+        let list = listed(&top, &wip);
+        std::fs::remove_file(top.join("new.txt")).unwrap();
+        put(&top.join("README.md"), "hello, changed\n");
+        sent.push(Sent {
+            rel: "notes/missing.md".into(),
+            size: 3,
+            kept_theirs: false,
+        });
+        sent[0].size = 99;
+        let m = check_listed(&top, &wip, &list, &sent, &[]).unwrap();
+        assert_eq!(m.files, ["README.md", "new.txt"], "{m:?}");
+        assert_eq!(m.ignored_missing, ["notes/missing.md"]);
+        assert_eq!(m.ignored_size, ["notes/plan.md"]);
+        assert_eq!(
+            m.summary(),
+            "2 files differ from the session's, 1 ignored file is missing, 1 ignored file has \
+             another size"
+        );
     }
 
     #[test]

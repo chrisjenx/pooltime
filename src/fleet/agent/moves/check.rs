@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use super::{conversation, deps, git, home, ignored, pack, ship, source, target, MoveCtx};
+use super::{conversation, deps, git, home, ignored, pack, ship, source, target, tree, MoveCtx};
 use crate::fleet::claude::rewind::{checkout_top, parse_version, TESTED_BELOW, TESTED_FROM};
 use crate::fleet::proto::{
     valid_github_project, CheckFinding, CheckKind, MoveEstimate, MoveSurvey,
@@ -121,6 +121,8 @@ pub struct SurveyCmd {
     pub deps: bool,
     /// The files would go with rsync.
     pub rsync: bool,
+    /// The whole work tree would go ([`super::tree`]).
+    pub tree: bool,
 }
 
 /// [`crate::fleet::proto::Command::MoveCheck`].
@@ -133,6 +135,8 @@ pub struct CheckCmd {
     pub clone: Option<String>,
     pub survey: Option<MoveSurvey>,
     pub rsync: bool,
+    /// The whole work tree would go ([`super::tree`]).
+    pub tree: bool,
 }
 
 fn only(f: CheckFinding) -> MoveSurvey {
@@ -293,7 +297,29 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
         ));
         return s;
     };
-    s.estimate = Some(estimate(p, cmd, &top, cwd, &transcript));
+    // The whole work tree: measured as it would go, and refused with another checkout in it.
+    let whole = if cmd.tree {
+        match tree::gather(&top) {
+            Ok(g) => {
+                if let Some(why) = g.refusal() {
+                    s.findings
+                        .push(CheckFinding::block(CheckKind::Checkout, why));
+                }
+                Some(g.bytes)
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "move check: gathering the work tree");
+                s.findings.push(CheckFinding::block(
+                    CheckKind::Checkout,
+                    "pooltime could not read the session's work tree (the agent's log says why)",
+                ));
+                return s;
+            }
+        }
+    } else {
+        None
+    };
+    s.estimate = Some(estimate(p, cmd, &top, cwd, &transcript, whole));
     s
 }
 
@@ -305,27 +331,33 @@ fn size(p: &Path) -> u64 {
         .map_or(0, |m| m.len())
 }
 
-/// About how much moving the session in the checkout `top` writes (see [`MoveEstimate`]).
+/// About how much moving the session in the checkout `top` writes (see [`MoveEstimate`]);
+/// `whole`: the whole work tree's bytes, when it goes whole ([`tree`]).
 fn estimate(
     p: &SurveyPlaces<'_>,
     cmd: &SurveyCmd,
     top: &Path,
     cwd: &Path,
     transcript: &Path,
+    whole: Option<u64>,
 ) -> MoveEstimate {
     let conv = conversation::files(p.cfg, &cmd.session_id);
     let conversation_bytes: u64 = conv.iter().map(|(f, _)| size(f)).sum();
-    let canon_top = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
-    let written = conversation::written_paths(transcript, &canon_top);
-    let limits = if cmd.rsync {
-        ignored::Limits::RSYNC
-    } else {
-        ignored::Limits::PACK
+    let files_bytes = match whole {
+        Some(b) => b,
+        None => {
+            let canon_top = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
+            let written = conversation::written_paths(transcript, &canon_top);
+            let limits = if cmd.rsync {
+                ignored::Limits::RSYNC
+            } else {
+                ignored::Limits::PACK
+            };
+            let sel = ignored::select_with(top, &written, limits);
+            let ignored_bytes: u64 = sel.files.iter().map(|r| size(&top.join(r))).sum();
+            ignored_bytes + git::changed_bytes(top)
+        }
     };
-    let sel = ignored::select_with(top, &written, limits);
-    let ignored_bytes: u64 = sel.files.iter().map(|r| size(&top.join(r))).sum();
-    let changed = git::changed_bytes(top);
-    let files_bytes = ignored_bytes + changed;
     let deps_bytes = if cmd.deps {
         let caps = if cmd.rsync {
             deps::Caps::RSYNC
@@ -1208,6 +1240,7 @@ mod tests {
             session_id: SID.into(),
             deps: false,
             rsync: false,
+            tree: false,
         };
         let s = survey_checkout(&places, &c, &wt);
         assert_eq!(s.branch.as_deref(), Some("feat"));
@@ -1250,5 +1283,53 @@ mod tests {
         std::fs::create_dir(&plain).unwrap();
         let s = survey_checkout(&places, &c, &plain);
         assert_eq!(blocking(&s.findings), [CheckKind::Checkout]);
+    }
+
+    #[test]
+    fn a_whole_tree_survey_measures_it_after_excludes_and_refuses_a_nested_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        repo(&app);
+        std::fs::write(
+            app.join(".gitignore"),
+            "target/
+notes/
+",
+        )
+        .unwrap();
+        std::fs::create_dir_all(app.join("target")).unwrap();
+        std::fs::write(app.join("target/big.bin"), vec![0u8; 50_000]).unwrap();
+        std::fs::create_dir_all(app.join("notes")).unwrap();
+        std::fs::write(app.join("notes/plan.md"), vec![b'n'; 7_000]).unwrap();
+        let cfg = tmp.path().join("profile");
+        let proj = cfg.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join(format!("{SID}.jsonl")), "{}\n").unwrap();
+        let places = SurveyPlaces {
+            cfg: &cfg,
+            home: tmp.path(),
+            profiles: &[],
+        };
+        let c = SurveyCmd {
+            session_id: SID.into(),
+            deps: false,
+            rsync: true,
+            tree: true,
+        };
+        let s = survey_checkout(&places, &c, &app);
+        assert!(blocking(&s.findings).is_empty(), "{:?}", s.findings);
+        let e = s.estimate.unwrap();
+        // The notes and the tracked files, not the build output.
+        assert!(
+            (7_000..50_000).contains(&e.files_bytes),
+            "{}",
+            e.files_bytes
+        );
+        let inner = app.join("vendored");
+        repo(&inner);
+        let s = survey_checkout(&places, &c, &app);
+        let refusal = s.findings.iter().find(|f| f.blocking).unwrap();
+        assert_eq!(refusal.kind, CheckKind::Checkout);
+        assert!(refusal.text.contains("other checkout"), "{}", refusal.text);
     }
 }

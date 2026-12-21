@@ -987,6 +987,28 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, scan: bool) -> Kind {
     }
 }
 
+/// What a git-ignored file in a moved session's checkout is, for the whole-tree gather
+/// ([`super::tree`]): [`kind`] without the scan of the whole file and without the name alone
+/// (a checkout's `auth.ts` is code): a [`sensitive`] name, or a private file holding key
+/// material or named like a key and shaped like a raw one, is a secret; any other file holding
+/// key material (a credential marker in its first bytes), or shaped and named like a key, may
+/// be one. Neither is ever copied. `None`: a plain file.
+pub(super) fn checkout_secret(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Option<bool> {
+    if sensitive(rel) {
+        return Some(true);
+    }
+    let h = head(abs);
+    let material = KEY_MATERIAL
+        .iter()
+        .any(|k| String::from_utf8_lossy(&h).contains(k));
+    let shaped = key_like(rel) && raw_key(&h, meta.len());
+    let private = meta.permissions().mode() & 0o077 == 0;
+    if material || shaped {
+        return Some(private);
+    }
+    None
+}
+
 /// The files of a store that only works whole, in a carried folder `fabs` (home-relative
 /// `folder`) whose files are `items` (relative to it, with what [`kind`] made of each): an SQLite
 /// database and its `-wal`, `-shm` and `-journal` files, or a LevelDB folder (`CURRENT` and a

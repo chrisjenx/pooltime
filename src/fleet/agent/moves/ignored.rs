@@ -111,7 +111,7 @@ pub struct Selection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rule {
+pub(super) enum Rule {
     Carry,
     Leave,
 }
@@ -126,10 +126,10 @@ struct Pattern {
 
 /// The `.pooltime/move` rules.
 #[derive(Default)]
-struct Rules(Vec<Pattern>);
+pub(super) struct Rules(Vec<Pattern>);
 
 impl Rules {
-    fn load(top: &Path) -> Rules {
+    pub(super) fn load(top: &Path) -> Rules {
         std::fs::read_to_string(top.join(".pooltime").join("move"))
             .map(|s| Rules::parse(&s))
             .unwrap_or_default()
@@ -167,12 +167,12 @@ impl Rules {
         Rules(out)
     }
 
-    fn has_carry(&self) -> bool {
+    pub(super) fn has_carry(&self) -> bool {
         self.0.iter().any(|p| p.rule == Rule::Carry)
     }
 
     /// The last rule matching `rel` (a folder when `is_dir`) or a folder it is in.
-    fn check(&self, rel: &Path, is_dir: bool) -> Option<Rule> {
+    pub(super) fn check(&self, rel: &Path, is_dir: bool) -> Option<Rule> {
         let segs: Vec<String> = rel
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -232,7 +232,7 @@ fn glob(pat: &str, name: &str) -> bool {
     p[pi..].iter().all(|c| *c == '*')
 }
 
-fn is_skip_dir(name: &OsStr) -> bool {
+pub(super) fn is_skip_dir(name: &OsStr) -> bool {
     SKIP_DIRS
         .iter()
         .chain(BUILD_DIR_NAMES.iter())
@@ -332,16 +332,20 @@ pub struct Found {
 /// [`is_skip_dir`] folders, `.DS_Store`, `.git` and other checkouts. The `.pooltime/move`
 /// rules don't apply: this is what the source keeps when it removes the checkout.
 pub fn not_build(top: &Path) -> Vec<Found> {
+    not_build_with(top, &is_skip_dir)
+}
+
+/// [`not_build`], with `build` saying which folders are build output (by name).
+pub fn not_build_with(top: &Path, build: &dyn Fn(&OsStr) -> bool) -> Vec<Found> {
     walk(top, |rel| {
-        rel.file_name()
-            .is_some_and(|n| n == ".git" || is_skip_dir(n))
+        rel.file_name().is_some_and(|n| n == ".git" || build(n))
     })
     .into_iter()
     .filter(|(rel, _)| {
         rel.file_name().is_some_and(|n| n != ".DS_Store")
             && !rel
                 .parent()
-                .is_some_and(|p| p.components().any(|c| is_skip_dir(c.as_os_str())))
+                .is_some_and(|p| p.components().any(|c| build(c.as_os_str())))
     })
     .map(|(rel, m)| Found {
         link: m

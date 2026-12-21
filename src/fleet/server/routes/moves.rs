@@ -245,6 +245,10 @@ pub(crate) fn start_move(
         );
         rec.deps = deps;
         rec.rsync = rsync;
+        // The whole work tree goes when both ends can; otherwise the selected ignored files.
+        rec.tree = [&rec.from, &rec.to]
+            .iter()
+            .all(|m| reg.has_capability(m, capability::MOVE_TREE));
         // Checked before the session is told anything, when the target can.
         rec.check = reg.has_capability(&rec.to, capability::MOVE_CHECK);
         rec.close_target = reg.has_capability(&rec.to, capability::MOVE_CLOSE);
