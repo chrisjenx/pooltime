@@ -48,6 +48,7 @@ struct Asked {
 #[derive(Clone, Debug)]
 struct Trial {
     session: String,
+    job: String,
     /// The installed version it should run now.
     version: String,
     /// When its respawn ended.
@@ -96,7 +97,10 @@ impl Drop for Slot {
 /// being tried (a move, a listing that failed) and says nothing about the installed version.
 enum Tried {
     /// `claude respawn` runs, holding the session's lock to its end; its result.
-    Respawning(tokio::task::JoinHandle<Result<()>>),
+    Respawning {
+        job: String,
+        task: tokio::task::JoinHandle<Result<()>>,
+    },
     /// It doesn't run: its next start is on the installed version anyway.
     Stopped,
     /// Something would be cut off, or (for an automatic one) it isn't due after all.
@@ -183,7 +187,7 @@ impl ClaudeCli {
                 asked().insert(id, wait);
                 Ok(model_change::AFTER_TURN)
             }
-            Tried::Respawning(mut task) => {
+            Tried::Respawning { mut task, .. } => {
                 asked().remove(&id);
                 match tokio::time::timeout(super::actions::RESTART_WAIT, &mut task).await {
                     Ok(done) => done??,
@@ -273,6 +277,13 @@ impl ClaudeCli {
         let Some(slot) = Slot::take() else {
             return;
         };
+        // One that ended since the sessions were looked at: its trial comes first.
+        if by_hand.is_none() {
+            let a = auto();
+            if a.trials.contains_key(&dir) || a.halted.contains_key(&dir) {
+                return;
+            }
+        }
         let (cli, held) = (self.clone(), hold());
         tokio::spawn(async move {
             let _held = (slot, held);
@@ -288,8 +299,12 @@ impl ClaudeCli {
         let res = match self.try_respawn(id, None).await {
             Ok(Tried::NotNow) => return,
             Ok(Tried::Stopped) => Ok(()),
-            Ok(Tried::Respawning(task)) => task.await.map_err(Into::into).and_then(|r| r),
-            Err(e) => Err(e),
+            Ok(Tried::Respawning { task, .. }) => task.await.map_err(Into::into).and_then(|r| r),
+            // Kept from being tried (a listing or a lock that took too long): a later pass.
+            Err(e) => {
+                tracing::debug!(session = %id, error = %format!("{e:#}"), "asked-for respawn not tried now");
+                return;
+            }
         };
         match res {
             Ok(()) => {
@@ -302,8 +317,8 @@ impl ClaudeCli {
 
     async fn respawn_auto(&self, dir: &Path, id: &str, due: Due) {
         let version = due.installed.clone();
-        let task = match self.try_respawn(id, Some(due)).await {
-            Ok(Tried::Respawning(task)) => task,
+        let (job, task) = match self.try_respawn(id, Some(due)).await {
+            Ok(Tried::Respawning { job, task }) => (job, task),
             Ok(Tried::Stopped) => return,
             other => {
                 if let Err(e) = other {
@@ -321,6 +336,7 @@ impl ClaudeCli {
                 tracing::info!(session = %id, %version, "idle session respawned on the installed Claude Code");
                 let trial = Trial {
                     session: id.to_owned(),
+                    job,
                     version,
                     since: crate::util::now_ms(),
                 };
@@ -370,13 +386,15 @@ impl ClaudeCli {
             }
         }
         let (cli, marked) = (self.clone(), super::lock::restarting(&key));
-        Ok(Tried::Respawning(tokio::spawn(async move {
+        let of = job.clone();
+        let task = tokio::spawn(async move {
             let _held = (turn, marked);
             let args = ["respawn", job.as_str()];
             cli.run_for(&args, None, super::actions::RESTART_TIMEOUT)
                 .await
                 .map(drop)
-        })))
+        });
+        Ok(Tried::Respawning { job: of, task })
     }
 }
 
@@ -393,10 +411,19 @@ fn judge(dir: &Path, installed: &str, sessions: &[&mut SessionInfo], now: u64) -
         .get(dir)
         .filter(|t| now.saturating_sub(t.since) >= SETTLE_MS)
         .cloned();
-    if let Some(t) = settled {
+    let row = |t: &Trial| sessions.iter().find(|s| s.session_id == t.session);
+    // Can't be told now (stopped by a move or for a model change, or its process's record can't
+    // be read): judged once it can, or in the end as it is.
+    let unclear = settled.as_ref().is_some_and(|t| {
+        now.saturating_sub(t.since) < SETTLE_MS * 10
+            && (super::lock::moving_to(&t.session).is_some()
+                || super::lock::is_restarting(&t.session)
+                || row(t).is_some_and(|s| s.pid.is_some() && s.claude.is_none()))
+    });
+    if let Some(t) = settled.filter(|_| !unclear) {
         a.trials.remove(dir);
         // Not listed any more: removed since, which says nothing.
-        if let Some(s) = sessions.iter().find(|s| s.session_id == t.session) {
+        if let Some(s) = row(&t) {
             let why = match &s.claude {
                 Some(c) if !is_older(&c.version, &t.version) => None,
                 Some(_) => Some("left a session on its old version"),
@@ -409,6 +436,15 @@ fn judge(dir: &Path, installed: &str, sessions: &[&mut SessionInfo], now: u64) -
         }
     }
     a.halted.get(dir).map(|(_, why)| why.clone())
+}
+
+/// Job `job` is being stopped on purpose: that it doesn't run says nothing about the version it was
+/// respawned on.
+pub(super) fn stopping(config_dir: &Path, job: &str) {
+    let mut a = auto();
+    if a.trials.get(config_dir).is_some_and(|t| t.job == job) {
+        a.trials.remove(config_dir);
+    }
 }
 
 fn halt(a: &mut Auto, dir: &Path, version: &str, why: String) {

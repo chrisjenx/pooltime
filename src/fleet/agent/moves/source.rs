@@ -254,6 +254,8 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     // With the session's lock: a reply under way finishes first, and one after
                     // sees the session stopped (it is marked so already) and is refused.
                     let key = prof.cli.canonical_id(&sid).await;
+                    // A restart that holds the lock may take longer than the lock is waited for.
+                    lock::wait_restarts(&key, RESTART_HOLD).await?;
                     let _turn = lock::wait(&key)
                         .await
                         .map_err(|_| anyhow::anyhow!("a reply to the session did not finish"))?;

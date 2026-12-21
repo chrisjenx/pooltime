@@ -533,7 +533,7 @@ async fn respawn(paths: &Paths, args: RespawnArgs) -> anyhow::Result<i32> {
     let unknown = unchecked(&snap);
     if args.all && !unknown.is_empty() {
         println!(
-            "not checked (offline, or an older pooltime): {}",
+            "not checked (offline, an older pooltime, or its Claude Code version is unknown): {}",
             unknown.join(", ")
         );
     }

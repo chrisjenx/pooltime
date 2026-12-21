@@ -287,6 +287,30 @@ async fn a_broken_release_stops_at_the_first_session() {
     }
 }
 
+/// Down or unreadable for a reason of its own: no verdict on the release.
+#[tokio::test]
+async fn a_session_stopped_or_moved_during_its_trial_stops_nothing() {
+    let f = Fake::with(12, 1);
+    f.until(NOW, IDLE, |i| i[0].version == NOW).await;
+    f.cli().stop(&f.s[0].1).await.unwrap();
+    f.row(0, "done", "idle", false);
+    f.settle(IDLE).await;
+    assert!(!auto().halted.contains_key(&f.path("cfg")));
+
+    let f = Fake::with(13, 1);
+    f.until(NOW, IDLE, |i| i[0].version == NOW).await;
+    super::super::lock::set_moving(f.sid(), "mini-2");
+    f.row(0, "done", "idle", false);
+    f.settle(IDLE).await;
+    assert!(!auto().halted.contains_key(&f.path("cfg")));
+    // The move given up, it runs again: the trial ends well.
+    super::super::lock::clear_moving(f.sid());
+    f.row(0, "done", "idle", true);
+    f.settle(IDLE).await;
+    let a = auto();
+    assert!(!a.halted.contains_key(&f.path("cfg")) && !a.trials.contains_key(&f.path("cfg")));
+}
+
 #[tokio::test]
 async fn the_next_session_waits_until_the_first_proved_good() {
     let f = Fake::with(9, 2);

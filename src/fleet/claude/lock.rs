@@ -200,10 +200,9 @@ pub(super) async fn wait_for(session_id: &str, wait: Duration) -> Result<OwnedMu
         Ok(g) => Ok(g),
         Err(_) => match moving_to(session_id) {
             Some(to) => bail!("{}", moving_message(&to)),
-            None => bail!(
-                "the session is being rewound (or restarted after a rewind); try again when \
-                 that has finished"
-            ),
+            None => {
+                bail!("the session is being rewound or restarted; try again when that has finished")
+            }
         },
     }
 }

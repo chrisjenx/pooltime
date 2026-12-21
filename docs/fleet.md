@@ -3053,7 +3053,8 @@ Sessions are respawned one at a time: the next one in a profile waits until the 
 version for a minute. When a respawn fails, or the session is not running or still on its old version
 after that minute, the agent stops respawning that profile's sessions by itself until a newer version
 is installed or the agent restarts, and says why in its log and on the outdated sessions. So a broken
-release costs one session at most. A message sent to a session during its respawn waits for it.
+release costs one session at most. A message sent to a session during its respawn waits for it, and is
+refused after 30 seconds.
 
 `[respawn]` in `agent.toml` sets the idle time and turns this off, as does
 `pooltime agent set --auto-respawn off`. To respawn sooner, whatever the setting:
