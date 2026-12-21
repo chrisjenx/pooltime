@@ -82,13 +82,19 @@ type Repos = HashMap<PathBuf, Vec<(String, PathBuf)>>;
 /// alias, a host without a dot), is left out: its folder is what names it.
 fn repos_around(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
-    let mut at = Some(dir.to_owned());
-    while let Some(top) = at
-        .filter(|d| d.is_dir())
-        .and_then(|d| git_line(&d, &["rev-parse", "--show-toplevel"]))
-        .map(PathBuf::from)
-    {
-        let name = git_line(&top, &["config", "--get", "remote.origin.url"])
+    let mut at = std::fs::canonicalize(dir).ok();
+    while let Some(d) = at {
+        let Some(top) = git_line(&d, &["rev-parse", "--show-toplevel"])
+            .and_then(|t| std::fs::canonicalize(t).ok())
+        else {
+            break;
+        };
+        // `core.worktree` can put a repo's top folder below or beside the folder asked about:
+        // going on from there might never end.
+        if !d.starts_with(&top) {
+            break;
+        }
+        let name = git_line(&d, &["config", "--get", "remote.origin.url"])
             .and_then(|o| super::sync::normalize_remote(&o))
             .filter(|n| repo_name(n).as_ref() == Some(n));
         at = top.parent().map(Path::to_owned);
@@ -116,6 +122,12 @@ pub fn parse_project_color(s: &str) -> anyhow::Result<(String, &'static str)> {
         );
     };
     if let Some(repo) = repo_name(dir) {
+        // Stored, it must read back as the same repo.
+        if repo_name(&repo).as_ref() != Some(&repo) {
+            anyhow::bail!(
+                "--project-color {s}: that remote has no full host name; give the repo's folder"
+            );
+        }
         return Ok((repo, color));
     }
     let dir = resolve_dir(dir);
@@ -531,6 +543,7 @@ mod tests {
             PathBuf::from(named(format!("{}=blue", web.display()))),
             web.canonicalize().unwrap()
         );
+        assert!(parse_project_color("git@github-work:acme/app=green").is_err());
         for folder in ["/x/github.com/a/b", "~/git/app", "../a/b", "git/a/b", "x"] {
             assert_eq!(repo_name(folder), None, "{folder}");
         }
@@ -557,6 +570,20 @@ mod tests {
             let dir = app.to_string_lossy().into_owned();
             assert_eq!(rules.color_for(&[&dir], &mut Repos::new()), Some("green"));
         }
+    }
+
+    /// `core.worktree` below the repo's own folder: asked from the parent of its top folder, git
+    /// answers the same top folder again.
+    #[test]
+    fn a_repo_whose_work_tree_is_elsewhere_ends_the_search() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().canonicalize().unwrap().join("app");
+        checkout(&app);
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        let o = crate::fleet::git::git(&app, &["config", "core.worktree", "../src"]).unwrap();
+        assert!(o.status.success());
+        assert!(repos_around(&app).is_empty());
+        assert_eq!(repos_around(&app.join("src")).len(), 1);
     }
 
     #[test]
