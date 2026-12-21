@@ -319,6 +319,11 @@ pub struct RunArgs {
     /// the list from earlier runs; omit to keep it.
     #[arg(long, value_name = "HOST")]
     pub advertise: Vec<String>,
+    /// The pool machines' inference is relayed to: one on this host (`http://127.0.0.1:PORT`)
+    /// or any over https. Default: this host's pool per `config.toml`, else its `[fleet]
+    /// inference_url` when that is on this host or https.
+    #[arg(long, value_name = "URL")]
+    pub pool: Option<String>,
 }
 
 /// Where a join code tells the joiner to connect.
@@ -585,6 +590,10 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             ];
             for a in &args.advertise {
                 argv.extend(["--advertise".to_string(), a.clone()]);
+            }
+            if let Some(p) = &args.pool {
+                crate::fleet::server::local_pool::LocalPool::new(p)?;
+                argv.extend(["--pool".to_string(), p.clone()]);
             }
             let job = service::Job::new(service::Role::Server);
             let at = match service::install(&job, &argv, paths, Default::default())? {
@@ -1513,6 +1522,26 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
         },
     )?
     .with_config(paths);
+    // Machines' inference goes to the pool on this host (or over https), never in plain text
+    // across the network.
+    let hosted = match args
+        .pool
+        .clone()
+        .or_else(|| crate::fleet::server::local_pool::find(paths))
+    {
+        Some(url) => match crate::fleet::server::local_pool::LocalPool::new(&url) {
+            Ok(pool) => {
+                println!("relaying machines' inference to the pool at {}", pool.url());
+                hosted.with_local_pool(pool, file.inference_url.clone())
+            }
+            Err(e) if args.pool.is_some() => return Err(e),
+            Err(e) => {
+                tracing::warn!("no inference relay: {e:#}");
+                hosted
+            }
+        },
+        None => hosted,
+    };
     let addr = hosted.addr;
     let listener = tokio::net::TcpListener::bind(addr)
         .await

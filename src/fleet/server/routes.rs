@@ -624,7 +624,7 @@ async fn report(
         None => ReportAnswer::default(),
     };
     answer.update = Some(state.fleet_update());
-    answer.inference_relay = state.pool.get().is_some();
+    (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
     Ok(Json(answer).into_response())
 }
 

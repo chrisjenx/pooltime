@@ -3,6 +3,7 @@
 
 pub mod assistant;
 pub mod auth;
+pub mod local_pool;
 pub mod mcp;
 pub mod moves;
 pub mod peers;
@@ -98,6 +99,15 @@ pub struct Settings {
     /// still offline after a restart are listed with them ([`registry::Known`]). `None`: kept
     /// in memory only.
     pub known_dir: Option<PathBuf>,
+    /// A standalone server's pool, on its own host or over https: machines' inference is
+    /// forwarded there ([`local_pool`]). A server inside a pool uses that pool instead.
+    pub local_pool: Option<Arc<local_pool::LocalPool>>,
+    /// Names machines reach this host by (advertised names, the bind address), for the pool
+    /// URLs a machine's profiles may use ([`local_pool::relay_names`]).
+    pub relay_hosts: Vec<String>,
+    /// The pool's network URL as machines were given it, when not `inference_url` (a
+    /// standalone server reads `[fleet] inference_url` from `config.toml` for this only).
+    pub relay_url_hint: Option<String>,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -239,6 +249,9 @@ impl Default for Settings {
             moves_dir: None,
             move_timing: moves::MoveTiming::default(),
             known_dir: None,
+            local_pool: None,
+            relay_hosts: Vec::new(),
+            relay_url_hint: None,
         }
     }
 }
@@ -857,6 +870,28 @@ impl FleetState {
         u
     }
 
+    /// Whether machines' inference is relayed now, and the URLs machines may know the pool by:
+    /// always for a server inside a pool; for a standalone one while its pool answers `/health`.
+    pub fn inference_relay(&self) -> (bool, Vec<String>) {
+        let port = match (self.pool.get(), &self.settings.local_pool) {
+            (Some(p), _) => p.host.rsplit(':').next().and_then(|p| p.parse().ok()),
+            (None, Some(l)) if l.ready() => Some(l.port()),
+            _ => None,
+        };
+        let Some(port) = port else {
+            return (false, Vec::new());
+        };
+        let hint = self
+            .settings
+            .inference_url
+            .as_deref()
+            .or(self.settings.relay_url_hint.as_deref());
+        (
+            true,
+            local_pool::relay_names(&self.settings.relay_hosts, port, hint),
+        )
+    }
+
     /// The update policy now.
     pub fn update_policy(&self) -> update::Policy {
         self.update_policy
@@ -1034,6 +1069,12 @@ impl Hosted {
                     .map(remote_update::StarterRef),
                 moves_dir: Some(fleet_dir.to_path_buf()),
                 known_dir: Some(fleet_dir.to_path_buf()),
+                relay_hosts: cfg
+                    .advertise
+                    .iter()
+                    .cloned()
+                    .chain(Some(cfg.bind.to_string()))
+                    .collect(),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,
@@ -1050,6 +1091,18 @@ impl Hosted {
     /// Applies there.
     pub fn with_config(mut self, paths: &crate::config::Paths) -> Hosted {
         self.settings.config = Some(paths.clone());
+        self
+    }
+
+    /// A standalone server: relay machines' inference to `pool` (on this host, or https), and
+    /// tell machines the pool's network URL is `url_hint` too (`[fleet] inference_url`).
+    pub fn with_local_pool(
+        mut self,
+        pool: local_pool::LocalPool,
+        url_hint: Option<String>,
+    ) -> Hosted {
+        self.settings.local_pool = Some(Arc::new(pool));
+        self.settings.relay_url_hint = url_hint;
         self
     }
 
@@ -1098,6 +1151,9 @@ impl Hosted {
         state.start_move_ticks();
         state.start_peer_sweeps();
         state.start_known_saves();
+        if let Some(p) = &state.settings.local_pool {
+            tokio::spawn(p.clone().watch());
+        }
         serve(listener, self.tls, router(state)).await
     }
 

@@ -61,6 +61,49 @@ impl Rig {
         }
     }
 
+    /// A standalone fleet server (`pooltime server run`) whose pool (`pool`) runs beside it on
+    /// this host, over plain HTTP on loopback.
+    async fn standalone(pool: Router) -> (Rig, tokio::task::JoinHandle<()>) {
+        let pool_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool_url = format!("http://{}", pool_listener.local_addr().unwrap());
+        let pool_task = tokio::spawn(async move {
+            let _ = axum::serve(pool_listener, pool).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let material = tls::load_or_create(&dir.path().join("tls"), None).unwrap();
+        let cert = dir.path().join("agent-server.pem");
+        std::fs::write(&cert, &material.cert_pem).unwrap();
+        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+        let local = Arc::new(crate::fleet::server::local_pool::LocalPool::new(&pool_url).unwrap());
+        let state = FleetState::new(
+            auth,
+            Settings {
+                local_pool: Some(local),
+                ..Settings::default()
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let task = tokio::spawn(crate::fleet::server::serve(
+            listener,
+            tls::server_config(&material).unwrap(),
+            crate::fleet::server::router(state.clone()),
+        ));
+        (
+            Rig {
+                dir,
+                state,
+                url,
+                cert,
+                task,
+            },
+            pool_task,
+        )
+    }
+
     fn token(&self, role: Role, name: &str) -> String {
         let code = self
             .state
@@ -234,6 +277,60 @@ async fn each_chunk_streams_through_as_the_pool_sends_it() {
         .await
         .unwrap();
     assert_eq!(r.version(), reqwest::Version::HTTP_2);
+}
+
+/// The live layout: the pool and the fleet server as separate services on one host.
+#[tokio::test]
+async fn through_a_standalone_server_chunks_stream_and_a_caller_going_away_cancels() {
+    let seen = Seen::default();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let gap = Duration::from_millis(250);
+    let (rig, pool_task) =
+        Rig::standalone(streaming_pool(3, gap, seen.clone(), dropped.clone())).await;
+    let (url, _relay) = rig.relay(&rig.token(Role::Machine, "mini")).await;
+    let sent = Instant::now();
+    let resp = claude(&url, "/v1/messages").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()[POOL_ANSWER_HEADER], "req-1");
+    let mut arrivals = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        chunk.unwrap();
+        arrivals.push(sent.elapsed());
+    }
+    assert!(arrivals.len() >= 3, "{arrivals:?}");
+    assert!(arrivals[0] < Duration::from_millis(200), "{arrivals:?}");
+    for w in arrivals.windows(2) {
+        assert!(w[1] - w[0] >= Duration::from_millis(150), "{arrivals:?}");
+    }
+    let h = seen.lock().unwrap()[0].clone();
+    assert_eq!(h[header::AUTHORIZATION], "Bearer ptk_machine_pool_key");
+    assert!(h.get(VERSION_HEADER).is_none() && h.get(CLIENT_AUTH_HEADER).is_none());
+    pool_task.abort();
+
+    // An endless stream, dropped by its caller: the pool's handler goes too.
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (rig, pool_task) = Rig::standalone(streaming_pool(
+        0,
+        Duration::from_millis(50),
+        Seen::default(),
+        dropped.clone(),
+    ))
+    .await;
+    let (url, _relay) = rig.relay(&rig.token(Role::Machine, "mini")).await;
+    let resp = claude(&url, "/v1/messages").send().await.unwrap();
+    let mut stream = resp.bytes_stream();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dropped.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "the pool's stream outlived its caller"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pool_task.abort();
 }
 
 #[tokio::test]
@@ -524,6 +621,17 @@ fn cfg() -> AgentConfig {
     c
 }
 
+fn relays(urls: &[&str]) -> Option<Heard> {
+    Some(Heard {
+        relays: true,
+        urls: urls.iter().map(|u| u.to_string()).collect(),
+    })
+}
+
+fn off() -> Option<Heard> {
+    Some(Heard::default())
+}
+
 #[test]
 fn profiles_on_the_pools_own_url_follow_the_server_and_no_others() {
     let home = tempfile::tempdir().unwrap();
@@ -559,13 +667,17 @@ fn profiles_on_the_pools_own_url_follow_the_server_and_no_others() {
     )
     .unwrap();
     let relay = relay_url(DEFAULT_PORT);
-    let mut s = Switch::new(&cfg(), dirs.clone(), Some(&pt_home), true).unwrap();
+    let mut s = Switch::new(&cfg(), dirs.clone(), Some(&pt_home), true);
     // Not heard from the server yet: nothing moves.
     assert!(s.apply(None).is_empty());
     assert_eq!(base_url_of(&personal).unwrap(), format!("{GATEWAY}/"));
-    // A server that relays: only the profile on the pool's own URL moves, its key and the rest
-    // of the file kept; a missing profile is not made.
-    assert_eq!(s.apply(Some(true)), vec![personal.clone()]);
+    // A server that relays (even one naming the local pool's loopback URL): only the profile on
+    // the pool's own URL moves, its key and the rest of the file kept; a missing profile is not
+    // made.
+    assert_eq!(
+        s.apply(relays(&["http://127.0.0.1:3460"])),
+        vec![personal.clone()]
+    );
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(personal.join("settings.json")).unwrap())
             .unwrap();
@@ -588,41 +700,98 @@ fn profiles_on_the_pools_own_url_follow_the_server_and_no_others() {
     let rec = crate::claude_code::remote::record_for(&paths, "claude-personal").unwrap();
     assert_eq!(rec.base_url, relay);
     // Heard again, unchanged: nothing to do; unreadable: the route stays.
-    assert!(s.apply(Some(true)).is_empty());
+    assert!(s.apply(relays(&["http://127.0.0.1:3460"])).is_empty());
     assert!(s.apply(None).is_empty());
-    // An older server (no relay): back to the pool's own URL.
-    assert_eq!(s.apply(Some(false)), vec![personal.clone()]);
-    assert_eq!(base_url_of(&personal).unwrap(), GATEWAY);
+    // An older server (no relay): back to exactly the URL it had.
+    assert_eq!(s.apply(off()), vec![personal.clone()]);
+    assert_eq!(base_url_of(&personal).unwrap(), format!("{GATEWAY}/"));
     let rec = crate::claude_code::remote::record_for(&paths, "claude-personal").unwrap();
-    assert_eq!(rec.base_url, GATEWAY);
+    assert_eq!(rec.base_url, format!("{GATEWAY}/"));
+    assert!(!pt_home.join("fleet").join(MOVED_FILE).exists());
 
     // A relay that could not listen (its port taken) never takes a profile, and gives back one
     // a run before left on it.
-    s.apply(Some(true));
-    let mut down = Switch::new(&cfg(), dirs.clone(), Some(&pt_home), false).unwrap();
-    assert_eq!(down.apply(Some(true)), vec![personal.clone()]);
-    assert_eq!(base_url_of(&personal).unwrap(), GATEWAY);
+    s.apply(relays(&[]));
+    assert_eq!(base_url_of(&personal).unwrap(), relay);
+    let mut down = Switch::new(&cfg(), dirs.clone(), Some(&pt_home), false);
+    assert_eq!(down.apply(relays(&[])), vec![personal.clone()]);
+    assert_eq!(base_url_of(&personal).unwrap(), format!("{GATEWAY}/"));
     // So does `[inference] relay = false`.
     s.last = None;
-    s.apply(Some(true));
-    let mut off = cfg();
-    off.inference.relay = false;
-    let mut s2 = Switch::new(&off, dirs.clone(), None, true).unwrap();
-    assert_eq!(s2.apply(Some(true)), vec![personal.clone()]);
+    s.apply(relays(&[]));
+    let mut no = cfg();
+    no.inference.relay = false;
+    let mut s2 = Switch::new(&no, dirs.clone(), Some(&pt_home), true);
+    assert_eq!(s2.apply(relays(&[])), vec![personal.clone()]);
     // And removing the agent service.
     s.last = None;
-    s.apply(Some(true));
+    s.apply(relays(&[]));
     let mut c = cfg();
     c.claude_profiles = dirs
         .iter()
         .map(|d| d.to_string_lossy().into_owned())
         .collect();
-    assert_eq!(restore_direct(&c, None, None), vec![personal.clone()]);
-    assert_eq!(base_url_of(&personal).unwrap(), GATEWAY);
-    // An agent not joined to a pool has nothing to switch.
-    let mut none = cfg();
-    none.gateway_url = None;
-    assert!(Switch::new(&none, dirs, None, true).is_none());
+    assert_eq!(
+        restore_direct(&c, None, Some(&pt_home)),
+        vec![personal.clone()]
+    );
+    assert_eq!(base_url_of(&personal).unwrap(), format!("{GATEWAY}/"));
+}
+
+/// A standalone fleet server next to the pool: machines set up with `agent setup` point at the
+/// pool host's own URL and have no `gateway_url`; the server names the pool's URLs.
+#[test]
+fn profiles_on_a_url_the_server_names_move_and_come_back() {
+    let home = tempfile::tempdir().unwrap();
+    let pt_home = home.path().join(".pooltime");
+    let (a, b, c, d) = (
+        home.path().join(".claude"),
+        home.path().join(".claude-b"),
+        home.path().join(".claude-c"),
+        home.path().join(".claude-d"),
+    );
+    // Named by the server (its bind address), by the server's own host name with the pool's
+    // port, another pool on the network, and nothing.
+    profile(
+        &a,
+        r#"{"env":{"ANTHROPIC_BASE_URL":"http://192.0.2.5:3460"}}"#,
+    );
+    profile(
+        &b,
+        r#"{"env":{"ANTHROPIC_BASE_URL":"http://Fleet.example.test:3460/"}}"#,
+    );
+    let other = r#"{"env":{"ANTHROPIC_BASE_URL":"http://other.example.test:3460"}}"#;
+    profile(&c, other);
+    profile(&d, r#"{"theme":"dark"}"#);
+    let mut cf = cfg();
+    cf.gateway_url = None;
+    let dirs = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+    let mut s = Switch::new(&cf, dirs.clone(), Some(&pt_home), true);
+    let changed = s.apply(relays(&["http://192.0.2.5:3460"]));
+    assert_eq!(changed, vec![a.clone(), b.clone()]);
+    let relay = relay_url(DEFAULT_PORT);
+    assert_eq!(base_url_of(&a).unwrap(), relay);
+    assert_eq!(base_url_of(&b).unwrap(), relay);
+    assert_eq!(
+        std::fs::read_to_string(c.join("settings.json")).unwrap(),
+        other
+    );
+    assert!(base_url_of(&d).is_none());
+    // Remembered, so each gets its own URL back (no gateway to fall back on).
+    assert!(pt_home.join("fleet").join(MOVED_FILE).exists());
+    let mut later = Switch::new(&cf, dirs.clone(), Some(&pt_home), true);
+    assert_eq!(later.apply(off()), vec![a.clone(), b.clone()]);
+    assert_eq!(base_url_of(&a).unwrap(), "http://192.0.2.5:3460");
+    assert_eq!(base_url_of(&b).unwrap(), "http://Fleet.example.test:3460/");
+    assert!(!pt_home.join("fleet").join(MOVED_FILE).exists());
+    // A profile on the relay whose URL nobody knows stays there (logged).
+    profile(
+        &c,
+        &format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{relay}"}}}}"#),
+    );
+    later.last = None;
+    assert!(later.apply(off()).is_empty());
+    assert_eq!(base_url_of(&c).unwrap(), relay);
 }
 
 #[test]
@@ -635,26 +804,33 @@ fn a_configured_port_is_the_relay_url() {
         &p,
         &format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{GATEWAY}"}}}}"#),
     );
-    let mut s = Switch::new(&c, vec![p.clone()], None, true).unwrap();
-    s.apply(Some(true));
+    let mut s = Switch::new(&c, vec![p.clone()], None, true);
+    s.apply(relays(&[]));
     assert_eq!(base_url_of(&p).unwrap(), "http://127.0.0.1:3999");
 }
 
 #[test]
 fn report_answers_say_whether_the_server_relays() {
     use reqwest::StatusCode as S;
-    assert_eq!(answer_relays(S::NO_CONTENT, b""), Some(false));
-    assert_eq!(answer_relays(S::OK, b"{}"), Some(false));
+    assert_eq!(answer_relays(S::NO_CONTENT, b""), off());
+    assert_eq!(answer_relays(S::OK, b"{}"), off());
     assert_eq!(
         answer_relays(
             S::OK,
             br#"{"update":{"policy":"server","server_version":"1.0.0"}}"#
         ),
-        Some(false)
+        off()
     );
     assert_eq!(
         answer_relays(S::OK, br#"{"inference_relay":true}"#),
-        Some(true)
+        relays(&[])
+    );
+    assert_eq!(
+        answer_relays(
+            S::OK,
+            br#"{"inference_relay":true,"inference_relay_urls":["http://192.0.2.5:3460"]}"#
+        ),
+        relays(&["http://192.0.2.5:3460"])
     );
     assert_eq!(answer_relays(S::OK, b"not json"), None);
     assert_eq!(answer_relays(S::OK, b""), None);

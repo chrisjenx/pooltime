@@ -17,10 +17,13 @@
 //! `api_error`, which Claude Code retries (never 529: repeated overloaded answers make Claude
 //! Code fall back to another model).
 //!
-//! [`Switch`] moves the profiles that use the fleet's pool (`env.ANTHROPIC_BASE_URL` is the
-//! `gateway_url` the machine joined with) to the relay once the server says it relays
-//! ([`crate::fleet::proto::ReportAnswer::inference_relay`]), and back when it doesn't (an older
-//! server), when the relay can't listen, or when the agent service is removed.
+//! [`Switch`] moves the profiles that use the fleet's pool to the relay once the server says it
+//! relays ([`crate::fleet::proto::ReportAnswer::inference_relay`]): those whose
+//! `env.ANTHROPIC_BASE_URL` is the `gateway_url` the machine joined with, a URL the server names
+//! for its pool (`inference_relay_urls`), or the server's own host on such a URL's port (a
+//! profile `agent setup` pointed at the pool host). Each profile's URL is remembered
+//! ([`MOVED_FILE`]) and given back when the server stops relaying (an older server, its pool
+//! down), when the relay can't listen, when the agent service is removed, or before a downgrade.
 //!
 //! Nothing here logs a body, a key or a token.
 
@@ -331,24 +334,49 @@ async fn fleet_error(resp: reqwest::Response) -> String {
         })
 }
 
-/// What a report's answer says about the relay: `Some(true)` the server relays, `Some(false)`
-/// it doesn't (an older server leaves the field out, or answers 204), `None` unreadable (keep
-/// what was known).
-pub fn answer_relays(status: reqwest::StatusCode, body: &[u8]) -> Option<bool> {
+/// What the server said about the relay in a report's answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Heard {
+    /// The server relays machines' inference now.
+    pub relays: bool,
+    /// The URLs machines may know the relayed pool by.
+    pub urls: Vec<String>,
+}
+
+/// What a report's answer says about the relay: the server relays or not (an older server
+/// leaves the fields out, or answers 204), `None` unreadable (keep what was known).
+pub fn answer_relays(status: reqwest::StatusCode, body: &[u8]) -> Option<Heard> {
     if status == reqwest::StatusCode::NO_CONTENT {
-        return Some(false);
+        return Some(Heard::default());
     }
     serde_json::from_slice::<crate::fleet::proto::ReportAnswer>(body)
         .ok()
-        .map(|a| a.inference_relay)
+        .map(|a| Heard {
+            relays: a.inference_relay,
+            urls: if a.inference_relay {
+                a.inference_relay_urls
+            } else {
+                Vec::new()
+            },
+        })
 }
 
 // ---- profiles ----
 
 const BASE_URL_KEY: &str = "ANTHROPIC_BASE_URL";
+/// In the fleet dir: each profile moved to the relay and the pool URL it had (JSON), so it gets
+/// that URL back.
+pub const MOVED_FILE: &str = "inference-relay.json";
 
-fn norm(u: &str) -> &str {
-    u.trim().trim_end_matches('/')
+/// A URL compared as profiles hold it: trimmed, no trailing slash, scheme and host lowercase.
+fn norm(u: &str) -> String {
+    let u = u.trim().trim_end_matches('/');
+    match reqwest::Url::parse(u) {
+        Ok(p) if p.path() == "/" && p.query().is_none() => {
+            p.as_str().trim_end_matches('/').to_owned()
+        }
+        _ => u.to_owned(),
+    }
 }
 
 /// `env.ANTHROPIC_BASE_URL` of the profile at `dir`, if it has one.
@@ -358,49 +386,47 @@ fn base_url_of(dir: &Path) -> Option<String> {
     v.get("env")?.get(BASE_URL_KEY)?.as_str().map(str::to_owned)
 }
 
-/// Point every profile in `dirs` whose base URL is `from` at `to`; only that key changes (the
-/// key Claude Code sends stays). A profile using anything else, or none, is not touched, nor is
-/// a missing settings file made. Returns the folders changed.
-pub fn switch_profiles(dirs: &[PathBuf], from: &str, to: &str) -> Vec<PathBuf> {
-    let mut changed = Vec::new();
-    for dir in dirs {
-        if base_url_of(dir).as_deref().map(norm) != Some(norm(from)) {
-            continue;
+/// Point the profile at `dir` at `to` if its base URL is still `from` (compared normalized);
+/// only that key changes, and a missing settings file is never made. Whether it changed.
+fn set_base_url(dir: &Path, from: &str, to: &str) -> bool {
+    let path = dir.join("settings.json");
+    if !path.exists() {
+        return false;
+    }
+    let outcome = crate::claude_code::patch_json_mode(&path, 0o600, |settings| {
+        let Some(serde_json::Value::Object(env)) = settings.get_mut("env") else {
+            return false;
+        };
+        if env
+            .get(BASE_URL_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(norm)
+            != Some(norm(from))
+        {
+            return false;
         }
-        let path = dir.join("settings.json");
-        let outcome = crate::claude_code::patch_json_mode(&path, 0o600, |settings| {
-            let Some(serde_json::Value::Object(env)) = settings.get_mut("env") else {
-                return false;
-            };
-            if env
-                .get(BASE_URL_KEY)
-                .and_then(serde_json::Value::as_str)
-                .map(norm)
-                != Some(norm(from))
-            {
-                return false;
-            }
-            env.insert(BASE_URL_KEY.into(), serde_json::Value::String(to.into()));
-            true
-        });
-        match outcome {
-            Ok(crate::fsutil::WriteOutcome::Written) => changed.push(dir.clone()),
-            Ok(_) => {}
-            Err(e) => tracing::warn!(
+        env.insert(BASE_URL_KEY.into(), serde_json::Value::String(to.into()));
+        true
+    });
+    match outcome {
+        Ok(crate::fsutil::WriteOutcome::Written) => true,
+        Ok(_) => false,
+        Err(e) => {
+            tracing::warn!(
                 "inference relay: could not update {}: {e:#}",
                 path.display()
-            ),
+            );
+            false
         }
     }
-    changed
 }
 
-/// The status line's record of the profiles at `dirs` (`run/remote-profiles.json`), moved from
+/// The status line's record of the profile at `dir` (`run/remote-profiles.json`), moved from
 /// pool `from` to `to`, so it reports the pool through the relay.
-fn move_records(paths: &crate::config::Paths, dirs: &[PathBuf], from: &str, to: &str) {
+fn move_record(paths: &crate::config::Paths, dir: &Path, from: &str, to: &str) {
     use crate::claude_code::remote;
     for r in remote::records(paths) {
-        if dirs.contains(&r.settings_dir) && norm(&r.base_url) == norm(from) {
+        if r.settings_dir == dir && norm(&r.base_url) == norm(from) {
             let r = remote::RemoteProfile {
                 base_url: to.to_owned(),
                 ..r
@@ -419,94 +445,189 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// Keeps the profiles using the fleet's pool on the relay or on the pool's own URL.
 pub struct Switch {
     dirs: Vec<PathBuf>,
-    /// The pool's own URL (`gateway_url`).
-    direct: String,
+    /// The pool URL the machine joined with (`gateway_url`).
+    gateway: Option<String>,
+    /// The fleet server's host: `http://<it>:<port>` of a relayed URL's port names the pool too.
+    server_host: Option<String>,
     relay: String,
     /// The relay listens.
     listening: bool,
     /// The pooltime home, for the status line's records.
     paths: Option<crate::config::Paths>,
-    /// The last route applied, and when.
-    last: Option<(bool, Instant)>,
+    /// Where profiles moved to the relay are remembered (the fleet dir).
+    fleet_dir: Option<PathBuf>,
+    /// What was last applied, and when.
+    last: Option<(Heard, Instant)>,
 }
 
 impl Switch {
-    /// For the profiles at `dirs` of an agent joined to a pool (`gateway_url`); `None` without
-    /// one. `listening`: the relay is up (false: disabled, or its port was taken).
+    /// For the profiles at `dirs`. `listening`: the relay is up (false: disabled, or its port
+    /// was taken). `pooltime_home`: for the status line's records and the profiles moved.
     pub fn new(
         cfg: &AgentConfig,
         dirs: Vec<PathBuf>,
         pooltime_home: Option<&Path>,
         listening: bool,
-    ) -> Option<Switch> {
-        let direct = cfg.gateway_url.clone().filter(|u| !u.trim().is_empty())?;
-        Some(Switch {
+    ) -> Switch {
+        Switch {
             dirs,
-            direct,
+            gateway: cfg.gateway_url.clone().filter(|u| !u.trim().is_empty()),
+            server_host: reqwest::Url::parse(&cfg.server)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned)),
             relay: cfg.inference.relay_url(),
             listening: listening && cfg.inference.relay,
             paths: pooltime_home.map(crate::config::Paths::under),
+            fleet_dir: pooltime_home.map(|h| h.join("fleet")),
             last: None,
-        })
+        }
+    }
+
+    /// The pool URLs a profile may use that the relay replaces: the one the machine joined
+    /// with, those the server names, and the server's own host on those ports. Never a
+    /// loopback one (that is this machine's own pool).
+    fn pool_urls(&self, heard: &Heard) -> Vec<String> {
+        let mut out: Vec<String> = self.gateway.iter().map(|g| norm(g)).collect();
+        for u in &heard.urls {
+            out.push(norm(u));
+            if let (Some(host), Ok(p)) = (&self.server_host, reqwest::Url::parse(u)) {
+                if let (Some(port), "http") = (p.port_or_known_default(), p.scheme()) {
+                    let host = match host.parse::<std::net::IpAddr>() {
+                        Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+                        _ => host.clone(),
+                    };
+                    out.push(norm(&format!("http://{host}:{port}")));
+                }
+            }
+        }
+        out.retain(|u| {
+            reqwest::Url::parse(u)
+                .ok()
+                .and_then(|p| p.host_str().map(str::to_owned))
+                .is_some_and(|h| !crate::fleet::server::local_pool::on_loopback(&h))
+        });
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn moved(&self) -> std::collections::BTreeMap<PathBuf, String> {
+        self.fleet_dir
+            .as_ref()
+            .and_then(|d| std::fs::read(d.join(MOVED_FILE)).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_moved(&self, moved: &std::collections::BTreeMap<PathBuf, String>) {
+        let Some(d) = &self.fleet_dir else { return };
+        let path = d.join(MOVED_FILE);
+        let r = if moved.is_empty() {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            }
+        } else {
+            crate::fsutil::create_private_dir(d)
+                .map_err(anyhow::Error::from)
+                .and_then(|_| {
+                    let text = serde_json::to_vec_pretty(moved)?;
+                    crate::fsutil::atomic_write(&path, &text, 0o600).map_err(Into::into)
+                })
+        };
+        if let Err(e) = r {
+            tracing::warn!("inference relay: could not save {}: {e:#}", path.display());
+        }
     }
 
     /// Apply what the server last said (`None`: not heard yet, or unreadable: the last route
-    /// stays). Without a listening relay the profiles always go back to the pool's own URL.
+    /// stays). Without a listening relay the profiles always go back to their pool's own URL.
     /// Returns the folders changed.
-    pub fn apply(&mut self, server_relays: Option<bool>) -> Vec<PathBuf> {
-        let want = match (self.listening, server_relays) {
-            (false, _) => false,
-            (true, Some(w)) => w,
-            (true, None) => match self.last {
-                Some((w, _)) => w,
+    pub fn apply(&mut self, heard: Option<Heard>) -> Vec<PathBuf> {
+        let heard = match (self.listening, heard) {
+            (false, _) => Heard::default(),
+            (true, Some(h)) => h,
+            (true, None) => match &self.last {
+                Some((h, _)) => h.clone(),
                 None => return Vec::new(),
             },
         };
         if self
             .last
-            .is_some_and(|(w, at)| w == want && at.elapsed() < RECHECK)
+            .as_ref()
+            .is_some_and(|(h, at)| *h == heard && at.elapsed() < RECHECK)
         {
             return Vec::new();
         }
-        self.last = Some((want, Instant::now()));
-        let (from, to) = if want {
-            (&self.direct, &self.relay)
-        } else {
-            (&self.relay, &self.direct)
-        };
-        let changed = switch_profiles(&self.dirs, from, to);
-        if let Some(paths) = &self.paths {
-            move_records(paths, &changed, from, to);
-        }
-        for d in &changed {
-            if want {
-                tracing::info!(
-                    profile = %d.display(),
-                    relay = %self.relay,
-                    "inference: this profile reaches the pool through the fleet server's TLS now"
-                );
-            } else {
-                tracing::info!(
-                    profile = %d.display(),
-                    "inference: this profile uses the pool's own URL again"
-                );
+        self.last = Some((heard.clone(), Instant::now()));
+        let mut moved = self.moved();
+        let before = moved.clone();
+        let mut changed = Vec::new();
+        let relay = norm(&self.relay);
+        if heard.relays {
+            let pools = self.pool_urls(&heard);
+            for dir in &self.dirs {
+                let Some(url) = base_url_of(dir) else {
+                    continue;
+                };
+                if !pools.contains(&norm(&url)) {
+                    continue;
+                }
+                if set_base_url(dir, &url, &self.relay) {
+                    moved.insert(dir.clone(), url.clone());
+                    if let Some(paths) = &self.paths {
+                        move_record(paths, dir, &url, &self.relay);
+                    }
+                    tracing::info!(
+                        profile = %dir.display(),
+                        relay = %self.relay,
+                        "inference: this profile reaches the pool through the fleet server's TLS now"
+                    );
+                    changed.push(dir.clone());
+                }
             }
+        } else {
+            for dir in &self.dirs {
+                if base_url_of(dir).map(|u| norm(&u)) != Some(relay.clone()) {
+                    continue;
+                }
+                let Some(back) = moved.get(dir).cloned().or_else(|| self.gateway.clone()) else {
+                    tracing::warn!(
+                        profile = %dir.display(),
+                        "inference relay off, but this profile's own pool URL is unknown: it stays on the relay"
+                    );
+                    continue;
+                };
+                if set_base_url(dir, &self.relay, &back) {
+                    if let Some(paths) = &self.paths {
+                        move_record(paths, dir, &self.relay, &back);
+                    }
+                    tracing::info!(
+                        profile = %dir.display(),
+                        "inference: this profile uses the pool's own URL again"
+                    );
+                    changed.push(dir.clone());
+                }
+                moved.remove(dir);
+            }
+        }
+        // A profile no longer on the relay (pointed elsewhere by hand) is forgotten.
+        moved.retain(|dir, _| base_url_of(dir).map(|u| norm(&u)) == Some(relay.clone()));
+        if moved != before {
+            self.save_moved(&moved);
         }
         changed
     }
 }
 
-/// The profiles of `cfg` that use the relay, back on the pool's own URL (the agent service is
+/// The profiles of `cfg` that use the relay, back on their pool's own URL (the agent service is
 /// being removed: nothing will listen on the relay's port). Returns the folders changed.
 pub fn restore_direct(
     cfg: &AgentConfig,
     env_dir: Option<PathBuf>,
     pooltime_home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    match Switch::new(cfg, cfg.profile_dirs(env_dir), pooltime_home, false) {
-        Some(mut s) => s.apply(Some(false)),
-        None => Vec::new(),
-    }
+    Switch::new(cfg, cfg.profile_dirs(env_dir), pooltime_home, false).apply(None)
 }
 
 #[cfg(test)]

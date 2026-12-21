@@ -1544,6 +1544,10 @@ pub struct ReportAnswer {
     /// servers and by a server that runs in no pool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inference_relay: bool,
+    /// With `inference_relay`: the URLs machines may know the relayed pool by (its network
+    /// names with its port, `inference_url`). A profile using one of them moves to the relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inference_relay_urls: Vec<String>,
 }
 
 /// Which pooltime version a fleet's machines follow (`pooltime server update-policy`).
@@ -2816,6 +2820,7 @@ mod tests {
         let answer = ReportAnswer {
             update: None,
             inference_relay: false,
+            inference_relay_urls: Vec::new(),
             assistant: Some(MachineAssistant {
                 needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
                 paused: false,

@@ -427,7 +427,7 @@ mod tests {
         let body = serde_json::to_vec(&ReportAnswer {
             update: Some(update.clone()),
             assistant: Some(a.clone()),
-            inference_relay: false,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(

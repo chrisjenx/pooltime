@@ -443,15 +443,15 @@ pub async fn run(
         .parent()
         .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
     let endpoints = super::profiles::pool_endpoints(&cfg, &pooltime_home);
-    // The inference relay, for a machine joined to a pool: Claude Code's inference goes over the
-    // server's TLS. Without it (off, or its port taken) profiles keep the pool's own URL.
+    // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
+    // TLS. Without it (off, or its port taken) profiles keep the pool's own URL.
     let relay = start_relay(&cfg).await;
-    let relay_switch = super::inference::Switch::new(
+    let relay_switch = Some(super::inference::Switch::new(
         &cfg,
         profiles.all().iter().map(|p| p.dir.clone()).collect(),
         Some(&pooltime_home),
         relay.is_some(),
-    );
+    ));
     let relay_task = async {
         match relay {
             Some((r, listener)) => {
@@ -488,11 +488,7 @@ pub async fn run(
             pooltime_home.clone(),
         );
         updates.on_downgrade(move || {
-            if let Some(mut s) =
-                super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false)
-            {
-                s.apply(Some(false));
-            }
+            super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
         });
     }
     let peers = match super::peers::ProcessSpawner::new() {
@@ -560,12 +556,12 @@ pub async fn run(
     Ok(())
 }
 
-/// The inference relay and its listener, when `[inference] relay` is on and the machine joined
-/// a pool; `None` (logged) when it can't listen.
+/// The inference relay and its listener, when `[inference] relay` is on; `None` (logged) when
+/// it can't listen.
 async fn start_relay(
     cfg: &AgentConfig,
 ) -> Option<(super::inference::Relay, tokio::net::TcpListener)> {
-    if !cfg.inference.relay || cfg.gateway_url.is_none() {
+    if !cfg.inference.relay {
         return None;
     }
     let relay = match super::inference::Relay::new(cfg) {
@@ -2316,7 +2312,7 @@ async fn post_report(
 ) -> anyhow::Result<(
     Option<crate::fleet::proto::MachineAssistant>,
     super::update::Heard,
-    Option<bool>,
+    Option<super::inference::Heard>,
 )> {
     let resp = link
         .send(

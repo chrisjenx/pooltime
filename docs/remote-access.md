@@ -35,8 +35,9 @@ Placeholders used here: `mini-1` is the host that runs the pool and the fleet se
 
 The phone app needs only the fleet server: its chat and pool tabs go through
 `/fleet/v1/pool/*` with an admin token. Remote fleet machines need only the fleet server too: when
-it runs inside the pool and `[fleet] inference_url` is set, each machine's agent carries its
-Claude Code's inference to the pool through `/fleet/v1/inference/*`, over the server's TLS, so
+it runs inside the pool, or as `pooltime server run` beside a pool on the same host, each
+machine's agent carries its Claude Code's inference to the pool through `/fleet/v1/inference/*`,
+over the server's TLS (a standalone server passes it to the pool over loopback), so
 inference never crosses the network as plain HTTP (an intrusion prevention system inspecting
 plain HTTP can mistake code in a request for an attack and reset the connection). See
 [Inference over the fleet server's TLS](fleet.md#inference-over-the-fleet-servers-tls). The
