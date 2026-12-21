@@ -1084,13 +1084,13 @@ mod tests {
 
     #[test]
     fn the_summary_is_the_first_sentence_and_a_short_closing_one() {
-        let text = "The overlap is a real bug, filed as HAY-1 (Backlog). More detail here.\n\n\
+        let text = "The overlap is a real bug, filed as ABC-1 (Backlog). More detail here.\n\n\
                     - What happens: two lines overlap, e.g. on 400 wide.\n\n\
                     Screenshots:\n- [a.png](file:///tmp/a.png)\n\n\
                     That closes the last follow-up.";
         assert_eq!(
             summary_of(text).unwrap(),
-            "The overlap is a real bug, filed as HAY-1 (Backlog). … That closes the last follow-up."
+            "The overlap is a real bug, filed as ABC-1 (Backlog). … That closes the last follow-up."
         );
         assert_eq!(
             summary_of("**Done.** e.g. this stays. Next").unwrap(),
