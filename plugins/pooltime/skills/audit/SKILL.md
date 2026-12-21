@@ -20,13 +20,16 @@ model the project must fit (the user's copy, even if they edited it). Without it
   `.claude/` (`rules/`, `agents/`, `skills/`, `commands/`, `settings.json` and
   `settings.local.json` hooks, and the scripts they name). Skip `.claude/worktrees/`,
   `node_modules` and build output. Check the repo's visibility (`gh repo view --json visibility`).
-- **Memory:** find the project's folder with `ls <profile>/projects | grep <repo name>` (not the
-  `--claude-worktrees-` ones); read `memory/MEMORY.md` there, then every file, indexed or not.
+- **Memory:** `<profile>/projects/<slug>/memory/`, with the slug from
+  `dirname "$(git rev-parse --path-format=absolute --git-common-dir)" | sed 's/[^A-Za-z0-9]/-/g'`.
+  Read `MEMORY.md`, then every file, indexed or not.
   `pooltime agent doctor` lists memory folders whose project folder is gone (a moved repo, a
   removed worktree).
 - **Secrets by reference only.** Find them in what the instructions and memory say. Don't open
   `.env` or key files, keystores, `~/.ssh` or the Keychain, and don't run `security` or `bw`; for a
-  `.env`'s key names use `sed 's/=.*//' <file>`. Never print a secret value.
+  `.env`'s key names use
+  `grep -oE '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' <file> | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/=$//'`.
+  Never print a secret value.
 
 ## 3. Find
 
@@ -45,7 +48,8 @@ model the project must fit (the user's copy, even if they edited it). Without it
 
 ## 4. Report and agree
 
-Show the findings grouped as above: file, a short quote, the fix in one line. With `report`, stop
+Show the findings grouped as above: file, a short quote (a secret by its key name only), the fix
+in one line. With `report`, stop
 here. Otherwise ask with the AskUserQuestion tool about what is the user's to decide: filing
 issues or moving scripts into a public repo, deleting instead of archiving, changing user-level
 files, other sessions' worktrees, and removing guidance from repo files that teammates without
@@ -64,7 +68,8 @@ pooltime may rely on. Decide the rest yourself and say what you decided.
   emails, paths or hosts.
 - **Work only on this disk:** commit it, attach it to its PR or issue, or move it to storage the
   project already uses.
-- **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first.
+- **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first,
+  with any secret value already taken out.
   Merge memory folders doctor listed with `pooltime agent share --adopt-memory <slug> <repo>`
   (default profile; merge by hand in another). Rewrite kept files to durable facts
   (decisions with their reason, preferences, gotchas, pointers to docs), dropping what the repo
