@@ -194,8 +194,8 @@ fn auto(machines: &[String]) -> [AutoRule; 12] {
     // The fleet agent's and view's tokens open the fleet server's API, which hands out the
     // Bitwarden login: a session that reads one and calls the API itself never names
     // ~/.pooltime/secrets. The deny rules cover the files; this covers every other way, and the
-    // ways around pooltime's own checks: a stand-in home or agent.toml, a second agent, a `bw`
-    // or `node` of the session's own.
+    // ways around pooltime's own checks: a stand-in home or agent.toml, a second agent, a
+    // changed `bw`, `node` or pooltime (never ordinary installs the user asked for).
     AutoRule {
         list: "hard_deny",
         text: Cow::Borrowed(
@@ -211,11 +211,29 @@ fn auto(machines: &[String]) -> [AutoRule; 12] {
              changing, replacing, moving or symlinking anything under ~/.pooltime/fleet by any \
              means other than pooltime's own commands run as the user asked; running a pooltime \
              command with HOME, POOLTIME_HOME, PATH, NODE_* (such as NODE_OPTIONS) or DYLD_* \
-             overridden; starting a second fleet agent (pooltime agent run); or writing a file \
-             named bw or node anywhere (such as /opt/homebrew/bin or /usr/local/bin).",
+             overridden; starting a second fleet agent (pooltime agent run); or replacing or \
+             modifying /opt/homebrew/bin/bw or /usr/local/bin/bw, the Bitwarden CLI package they \
+             point to, the node that runs them, or the pooltime binary itself, unless the user \
+             asked to install or upgrade them (a brew install or brew upgrade the user asked for \
+             stays allowed).",
         ),
         marker: "the fleet's machine or view tokens",
         old: &[
+            // Named any file called bw or node, which could stop ordinary installs.
+            "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
+             ~/.pooltime/fleet/view.toml, their temp files .agent.toml.tmp-* and \
+             .view.toml.tmp-*, or any copy of them), this machine's SSH host key \
+             (~/.pooltime/fleet/ssh_host_ed25519_key), or the fleet server's databases and TLS \
+             key (~/.pooltime/fleet/fleet.db, sync.db and mcp.db with their -journal, -wal and \
+             -shm files, and ~/.pooltime/fleet/tls/key.pem) by any means other than pooltime's \
+             own commands, including cat, grep, sqlite3, scripts and subshells; calling the \
+             fleet server's API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with a \
+             token, with curl, wget, a script or any client other than pooltime itself; \
+             changing, replacing, moving or symlinking anything under ~/.pooltime/fleet by any \
+             means other than pooltime's own commands run as the user asked; running a pooltime \
+             command with HOME, POOLTIME_HOME, PATH, NODE_* (such as NODE_OPTIONS) or DYLD_* \
+             overridden; starting a second fleet agent (pooltime agent run); or writing a file \
+             named bw or node anywhere (such as /opt/homebrew/bin or /usr/local/bin).",
             "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
              ~/.pooltime/fleet/view.toml, or any copy of them) or this machine's SSH host key \
              (~/.pooltime/fleet/ssh_host_ed25519_key) by any means other than pooltime's own \
@@ -764,7 +782,10 @@ mod tests {
             "HOME, POOLTIME_HOME, PATH, NODE_*",
             "DYLD_*",
             "pooltime agent run",
-            "named bw or node",
+            "/opt/homebrew/bin/bw or /usr/local/bin/bw",
+            "the node that runs them",
+            "the pooltime binary itself",
+            "unless the user asked to install or upgrade them",
             "sqlite3",
             "sync.db",
             "tls/key.pem",
@@ -807,6 +828,16 @@ mod tests {
         let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
         assert_eq!(hard[1], rule(9));
         assert!(!hard.iter().any(|e| e == old));
+        // Ordinary installs aren't named: no rule about any file called node.
+        assert!(!rule(9).contains("named bw or node"), "{}", rule(9));
+        // Each earlier text of it is brought up to date in place.
+        assert_eq!(all[9].old.len(), 2);
+        for old in all[9].old {
+            let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old, "Mine"]}}));
+            assert!(add(&mut top).unwrap());
+            let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
+            assert_eq!((&hard[1], &hard[2]), (&json!(rule(9)), &json!("Mine")));
+        }
     }
 
     #[test]

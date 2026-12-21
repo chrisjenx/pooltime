@@ -48,9 +48,15 @@ fn bw_env(
 /// How long one `bw` step may take (a sync of a big vault on a slow link).
 const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Where `bw` is looked for: where Homebrew puts it, and nowhere else. Never on `PATH`, which a
-/// session can put a `bw` of its own ahead on.
-const BW_AT: [&str; 2] = ["/opt/homebrew/bin/bw", "/usr/local/bin/bw"];
+/// Where `bw` is looked for: where Homebrew puts it on macOS, then Linuxbrew's and the
+/// system's place (for `pooltime secrets add` on Linux), and nowhere else. Never on `PATH`,
+/// which a session can put a `bw` of its own ahead on.
+const BW_AT: [&str; 4] = [
+    "/opt/homebrew/bin/bw",
+    "/usr/local/bin/bw",
+    "/home/linuxbrew/.linuxbrew/bin/bw",
+    "/usr/bin/bw",
+];
 
 /// `bw`'s state folder under `home`: `~/.pooltime/secrets/bw`.
 pub fn state_dir(home: &Path) -> PathBuf {
@@ -1301,6 +1307,11 @@ esac
         );
         assert_eq!(find_bw_at(&[&other.path().join("bw")]), None);
         // Absolute, fixed places: never a PATH lookup, so a bw earlier on PATH is never run.
+        assert_eq!(
+            &BW_AT[..2],
+            ["/opt/homebrew/bin/bw", "/usr/local/bin/bw"],
+            "macOS first"
+        );
         for at in BW_AT {
             assert!(Path::new(at).is_absolute() && at.ends_with("/bw"), "{at}");
         }

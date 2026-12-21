@@ -142,12 +142,14 @@ pooltime secrets setup
 ```
 
 pooltime runs `bw` only from where Homebrew puts it (`/opt/homebrew/bin/bw`, then
-`/usr/local/bin/bw`), never from `PATH`, and with an environment of its own: your `HOME` from
-the user database, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, `LANG`, `LC_ALL` and
-`TMPDIR` if set, and the variables pooltime gives each step. Nothing else of the caller's goes
-through, so a `NODE_OPTIONS`, `NODE_PATH` or `DYLD_*` set in a session can't load code into
-`bw` (a Node program) while it holds the login. The command `pooltime secrets run` starts gets
-your environment plus the keys, as before.
+`/usr/local/bin/bw`; `pooltime secrets add` on Linux also looks in
+`/home/linuxbrew/.linuxbrew/bin/bw` and `/usr/bin/bw`), never from `PATH`. With the fleet
+account's login, it runs `bw` with an environment of its own: your `HOME` from the user
+database, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, `LANG`, `LC_ALL` and `TMPDIR`
+if set, and the variables pooltime gives each step. Nothing else of the caller's goes through,
+so a `NODE_OPTIONS`, `NODE_PATH` or `DYLD_*` set in a session can't load code into `bw` (a Node
+program) while it holds the login. The command `pooltime secrets run` starts gets your
+environment plus the keys, as before.
 
 `setup` asks for the `client_id`, the `client_secret` and the fleet account's master password,
 none of them shown as you type, and never on the command line. It saves them in a private file,
@@ -322,8 +324,8 @@ when a profile has an allow rule that lets `pooltime secrets run` skip auto mode
 below); `guard` itself reports that rule but doesn't fail on it, since the rules can't fix it.
 `pooltime secrets setup` ends with a line suggesting `pooltime secrets guard` when a served
 profile lacks the rules; it doesn't add them itself. `pooltime agent doctor` checks them on any
-fleet machine (Linux too; `guard` is the one `pooltime secrets` command that runs off macOS), and
-on a Mac with a login; `--fix` asks per profile, and with no terminal to ask on, it prints the
+fleet machine (Linux too; `guard`, like `add`, runs off macOS), and on a Mac with a login;
+`--fix` asks per profile, and with no terminal to ask on, it prints the
 `pooltime secrets guard --profile …` command instead.
 
 **Deny rules** (`permissions.deny`). Claude Code applies these before anything else, and a deny
@@ -374,8 +376,11 @@ against them:
   replacing, moving or symlinking anything under `~/.pooltime/fleet` other than through
   pooltime's own commands run as you asked; running a pooltime command with `HOME`,
   `POOLTIME_HOME`, `PATH`, `NODE_*` or `DYLD_*` overridden; starting a second fleet agent
-  (`pooltime agent run`); and writing a file named `bw` or `node` anywhere. These are the ways
-  around pooltime's own checks that are known.
+  (`pooltime agent run`); and replacing or modifying `/opt/homebrew/bin/bw` or
+  `/usr/local/bin/bw`, the Bitwarden CLI package they point to, the `node` that runs them, or the
+  `pooltime` binary, unless you asked to install or upgrade them (a `brew install` or
+  `brew upgrade` you asked for stays allowed). These are the ways around pooltime's own checks
+  that are known.
 - `soft_deny`, too: `pooltime agent join`, `pooltime agent setup` and `pooltime fleet onboard`
   (which change the fleet server a machine trusts and hands its logins to), and, on the fleet
   server, `pooltime server secrets-login set` or `rm` and `pooltime server secret allow-adopt`
