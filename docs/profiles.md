@@ -39,11 +39,12 @@ What `connect` writes, in the `env` block of `<profile>/settings.json`:
 |---|---|
 | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:<port>` |
 | `ANTHROPIC_AUTH_TOKEN` | the pool's proxy key (random, generated once) |
-| `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` (+ `_NAME`, `_DESCRIPTION`) | the newest Sonnet (1M context) and Haiku in the live Claude catalog |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | the smallest Codex context window, when Codex routes are served |
 | `POOLTIME_MANAGED_MAX_CONTEXT_TOKENS` | marker written next to it, so pooltime can tell its own context value from one you set (bro's `BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS` is recognised and cleaned up too) |
 
-Pins an earlier bro wrote (including Opus/Fable ones) are recognised and removed; pins you set yourself are left alone.
+No model is pinned: `opus`, `sonnet` and `haiku` are Claude Code's own aliases, so they move to a new
+Claude release with Claude Code. Pins that bro or pooltime up to 1.48 wrote are recognised and removed
+(on the next sync, or by the machine's fleet agent); pins you set yourself are left alone.
 
 It also refreshes Claude Code's cached Fable model rows in `.claude.json`. The values it replaces are
 saved first in a per-profile snapshot (`~/.pooltime/run/profiles/<id>.json`) and the profile is
@@ -84,9 +85,8 @@ pooltime connect --remote http://pool-host:3460 --dry-run --all
   command-line argument), else the key the profile already sends (enough when the remote pool
   took over this machine's `proxy_key`, see `accounts import --replace-network-settings`);
 - writes `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` with the same snapshot rules as a local
-  connect, with Sonnet/Haiku pins from the remote pool's catalog (kept as they are when it has
-  none); run it again to refresh them, since the remote pool does not sync profiles on this
-  machine;
+  connect, and the context fallback from the remote pool's catalog (kept as it is when it has
+  none);
 - takes the profile off this machine's pool: it leaves `config.toml`'s `[[profiles]]` (so a local
   daemon never pulls it back, and `service uninstall` does not touch it) and loses its MCP entry
   (the MCP server is loopback-only). A status line wrapper stays and reports the remote pool;
@@ -134,9 +134,9 @@ still makes no network call: every 30 seconds at most it starts a background
 
 ## Keeping profiles in sync
 
-While the pool runs it re-derives the pins of every connected profile every minute, so a new Claude
-model or a changed port reaches all of them without reconnecting. When the catalog cannot be read
-(no usable Claude account, upstream down) the existing pins are kept; only the base URL and key
+While the pool runs it re-applies these settings to every connected profile every minute, so a new
+Fable or a changed port reaches all of them without reconnecting. When the catalog cannot be read
+(no usable Claude account, upstream down) the context fallback and Fable rows are kept; only the base URL and key
 follow the pool. Force a catalog refresh with:
 
 ```sh

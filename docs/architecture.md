@@ -31,7 +31,7 @@ no daemon runs).
 | `health/` | display states on top of availability (`expiring`, `erroring`), alert events, desktop notifiers |
 | `routing/` | weighted account choice, in-flight reservations, sticky sessions, tuning |
 | `models/` | model table (`models.toml`), id resolution, family mappings to Codex routes |
-| `claude_code/` | Claude Code profiles: discover, connect/disconnect, guarded JSON writes, pins, snapshots, status line wrapper, MCP registration, profiles pointed at a pool on another machine and the way back (`remote.rs`: `connect --remote/--local/--direct`) |
+| `claude_code/` | Claude Code profiles: discover, connect/disconnect, guarded JSON writes, snapshots, status line wrapper, MCP registration, profiles pointed at a pool on another machine and the way back (`remote.rs`: `connect --remote/--local/--direct`) |
 | `store/` | SQLite (one writer thread): migrations, request journal, account timeline, usage history, retention |
 | `analytics/` | usage sampler, weekly burn report, runway forecast, usage attribution (a session's project) and usage by project/session |
 | `mcp/` | MCP JSON-RPC transport and the eight tools |

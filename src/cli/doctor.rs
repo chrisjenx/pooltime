@@ -9,12 +9,10 @@
 //! - **health**: what answers `/health` on the configured address (pooltime `✓`; bro, another
 //!   server, a hung listener or nothing `✗`).
 //! - **profile <id>**, per profile recorded in `config.toml`: still connected (a profile
-//!   snapshot plus the base URL), pointing at this pool, pins current. Connected while nothing
+//!   snapshot plus the base URL), pointing at this pool. Connected while nothing
 //!   pooltime answers is `✗` ("connected, pool down"): Claude Code has no fallback for an
 //!   unreachable base URL. A pool that answers but whose status cache is missing or older than
-//!   [`STALE_AFTER`] is one `!` **status cache** line (status lines then say `pool down`). Pins are compared with the pins derived from the live Anthropic
-//!   rows of the pool's `/v1/models` listing (see [`live_rows`]); with no live rows they are not
-//!   compared. Stale pins are `!` (the pool re-syncs connected profiles every minute). A foreign
+//!   [`STALE_AFTER`] is one `!` **status cache** line (status lines then say `pool down`). A foreign
 //!   base URL is shown as its origin only.
 //! - **voice**: with at least one connected profile, one `i` line: Claude Code's `/voice`
 //!   dictation is unavailable in pooled sessions (Claude Code turns it off while
@@ -76,7 +74,7 @@ use crate::accounts::Registry;
 use crate::claude_code::remote;
 use crate::claude_code::snapshot::{self, SnapshotState};
 use crate::claude_code::statusline::{cache_is_fresh, wrapper_parts, STALE_AFTER};
-use crate::claude_code::{derive_pins, is_connected, mcp, profile_of};
+use crate::claude_code::{is_connected, mcp, profile_of};
 use crate::config::{Config, Paths, ProfileRef, RetentionCfg};
 use crate::health::notify::{Notification, SystemNotifier};
 use crate::server::health::{probe_addr, Probe};
@@ -265,13 +263,6 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
     };
     out.push(health_check(addr, probe));
 
-    let catalog = match daemon {
-        Some(c) => get_within(c, "/v1/models")
-            .await
-            .ok()
-            .and_then(|v| v["data"].as_array().map(|rows| live_rows(rows))),
-        None => None,
-    };
     let pool = if probe != Probe::Pooltime {
         PoolState::Down
     } else if !cache_is_fresh(paths, OffsetDateTime::now_utc().unix_timestamp()) {
@@ -287,7 +278,6 @@ pub async fn checks(paths: &Paths, opts: &Options) -> Vec<Check> {
             &cfg.profiles,
             &format!("http://{addr}"),
             pool,
-            catalog.as_deref(),
         ));
     }
     out.extend(remote_checks(paths).await);
@@ -645,13 +635,6 @@ async fn get_within(c: &Client, path: &str) -> anyhow::Result<Value> {
     }
 }
 
-/// The rows of a `/v1/models` listing that came from Anthropic's live list (see
-/// [`remote::live_rows`]). Pins are compared only against live rows, so an unavailable catalog
-/// never reads as stale pins.
-fn live_rows(rows: &[Value]) -> Vec<Value> {
-    remote::live_rows(rows)
-}
-
 /// Whether connected profiles can use the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PoolState {
@@ -683,7 +666,6 @@ fn profile_checks(
     profiles: &[ProfileRef],
     pool_url: &str,
     pool: PoolState,
-    catalog: Option<&[Value]>,
 ) -> Vec<Check> {
     if profiles.is_empty() {
         return vec![Check::new(
@@ -693,10 +675,6 @@ fn profile_checks(
         )
         .hint("`pooltime connect <profile>`")];
     }
-    let want = catalog
-        .filter(|c| !c.is_empty())
-        .map(derive_pins)
-        .unwrap_or_default();
     profiles
         .iter()
         .map(|r| {
@@ -730,37 +708,7 @@ fn profile_checks(
                 )
                 .hint(format!("`pooltime connect {}`", r.id));
             }
-            let stale: Vec<String> = [
-                ("Sonnet", "SONNET", &want.sonnet),
-                ("Haiku", "HAIKU", &want.haiku),
-            ]
-            .into_iter()
-            .filter_map(|(name, key, pin)| {
-                let pin = pin.as_ref()?;
-                let have = env
-                    .get(&format!("ANTHROPIC_DEFAULT_{key}_MODEL"))
-                    .and_then(Value::as_str);
-                (have != Some(pin.id.as_str()))
-                    .then(|| format!("{name} {} (current {})", have.unwrap_or("unset"), pin.id))
-            })
-            .collect();
-            if !stale.is_empty() {
-                return Check::new(
-                    Level::Warn,
-                    label,
-                    format!("pins out of date: {}", stale.join(", ")),
-                )
-                .hint(format!(
-                    "`pooltime connect {}` (the pool also re-syncs every minute)",
-                    r.id
-                ));
-            }
-            let pins = if want.sonnet.is_some() || want.haiku.is_some() {
-                "pins current"
-            } else {
-                "pins not compared (no live model catalog)"
-            };
-            Check::new(Level::Ok, label, format!("connected to {pool_url}, {pins}"))
+            Check::new(Level::Ok, label, format!("connected to {pool_url}"))
         })
         .collect()
 }
@@ -1631,7 +1579,6 @@ fn retention_check(ret: &RetentionCfg) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::anthropic::ANTHROPIC_OWNER;
 
     #[test]
     fn a_machine_with_only_an_agent_is_agent_only() {
@@ -1791,20 +1738,6 @@ mod tests {
     }
 
     #[test]
-    fn pins_compare_only_against_live_rows() {
-        let table = serde_json::json!([
-            {"id": "claude-sonnet-4-5", "object": "model", "created": 0, "owned_by": ANTHROPIC_OWNER},
-            {"id": "gpt-5", "object": "model", "created": 0, "owned_by": "openai-chatgpt-pool"},
-        ]);
-        assert!(live_rows(table.as_array().unwrap()).is_empty());
-        let live = serde_json::json!([
-            {"id": "claude-sonnet-9", "object": "model", "created": 0, "owned_by": ANTHROPIC_OWNER,
-             "display_name": "Claude Sonnet 9"},
-        ]);
-        assert_eq!(live_rows(live.as_array().unwrap()).len(), 1);
-    }
-
-    #[test]
     fn foreign_base_url_shows_only_its_origin() {
         assert_eq!(
             shown_url("https://user:pw@proxy.example:8443/path?key=s3cret"),
@@ -1875,7 +1808,6 @@ mod tests {
         let block = crate::claude_code::EnvBlock {
             base_url: "http://127.0.0.1:3460".into(),
             auth_token: "k".into(),
-            pins: Default::default(),
             max_context: None,
         };
         crate::claude_code::apply(&profile_of(&r), &block, &paths).unwrap();
@@ -1886,7 +1818,7 @@ mod tests {
     fn stale_status_cache_is_pool_down() {
         let (_d, paths, r) = connected();
         let url = "http://127.0.0.1:3460";
-        let one = |pool| profile_checks(&paths, std::slice::from_ref(&r), url, pool, None);
+        let one = |pool| profile_checks(&paths, std::slice::from_ref(&r), url, pool);
         assert_eq!(one(PoolState::Up)[0].level, Level::Ok);
         assert!(status_cache_check(PoolState::Up).is_none());
         // Nothing answers: the connected profile is broken.

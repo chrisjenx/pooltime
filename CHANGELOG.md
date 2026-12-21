@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.48.1](https://github.com/chrisjenx/pooltime/compare/v1.48.0...v1.48.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* stop pinning Sonnet and Haiku, so new Claude models reach every profile ([#292](https://github.com/chrisjenx/pooltime/issues/292)) ([94695bc](https://github.com/chrisjenx/pooltime/commit/94695bc99e8006b61de3e6684516c26e05ab03b9))
+
 ## [1.48.0](https://github.com/chrisjenx/pooltime/compare/v1.47.0...v1.48.0) (2026-12-21)
 
 

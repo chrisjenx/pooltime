@@ -1,5 +1,5 @@
 //! `pooltime models list|refresh`: the pool's `/v1/models` listing, and a forced re-fetch of the
-//! live Claude catalog plus Codex catalog discovery (which also re-derives the model pins of
+//! live Claude catalog plus Codex catalog discovery (which also re-derives the context hints of
 //! connected profiles).
 
 use clap::Subcommand;

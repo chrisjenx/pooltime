@@ -3,18 +3,17 @@
 //!
 //! - [`connect`] needs a healthy pool (its own `/health` must pass the identity
 //!   check), makes sure a random proxy key exists, writes the `env` override with
-//!   catalog-derived pins and refreshes the cached Fable rows, and records the
+//!   the context fallback and refreshes the cached Fable rows, and records the
 //!   profile in the pooltime config.
 //! - [`disconnect`] undoes that from `Paths` alone (it works with the pool down:
 //!   the CLI and service-uninstall call it).
-//! - [`sync_once`] / [`spawn_profile_sync`] re-derive the pins for every
-//!   connected profile, so a Claude model released while the pool stays up, or a
-//!   moved port after a restart, reaches the pickers without a manual reconnect.
+//! - [`sync_once`] / [`spawn_profile_sync`] re-apply that to every connected
+//!   profile, so a Fable released while the pool stays up, or a moved port after a
+//!   restart, reaches Claude Code without a manual reconnect.
 //!
 //! With the catalog unavailable (no usable Anthropic account, upstream down)
-//! the pins and context already in a profile are kept as they are (and the Fable
-//! rows are left alone); only the base URL and token follow the pool. A pin is
-//! never dropped for a flaky fetch.
+//! the context already in a profile is kept as it is (and the Fable rows are left
+//! alone); only the base URL and token follow the pool.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -27,11 +26,11 @@ use tokio::task::JoinHandle;
 
 use super::fable_cache::{refresh_rows, CACHE_KEY};
 use super::mcp::{NEW_FILE_MODE, SERVERS_KEY};
-use super::pins::{derive_pins, max_context, newest_fable};
+use super::pins::{max_context, newest_fable};
 use super::safe_write::read_top_key;
 use super::scrub::{context_is_managed, CONTEXT_KEY};
 use super::statusline::{install as install_statusline, restore as restore_statusline};
-use super::{apply, clear, is_connected, patch_json_keys, EnvBlock, Pin, Pins, Profile};
+use super::{apply, clear, is_connected, patch_json_keys, EnvBlock, Profile};
 use crate::config::{Config, Paths, ProfileRef};
 use crate::fsutil::WriteOutcome;
 use crate::providers::ProviderId;
@@ -39,12 +38,12 @@ use crate::server::health::{probe, probe_addr, Probe};
 use crate::server::models_route::build_listing;
 use crate::server::AppState;
 
-/// How often the background sync re-derives pins for connected profiles.
+/// How often the background sync re-applies connected profiles.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The rows `/v1/models` serves right now (live Anthropic list merged with the
 /// model table), or `None` when the live Anthropic list is unavailable or empty
-/// (the "unreachable catalog": callers must not change any pin).
+/// (the "unreachable catalog": callers must not change what came from it).
 pub async fn catalog(state: &AppState) -> Option<Vec<Value>> {
     let provider = state.providers.get(&ProviderId::Anthropic)?;
     let live = provider
@@ -169,44 +168,25 @@ fn first_no_key_warning(id: &str) -> bool {
         .insert(id.to_string())
 }
 
-/// The pins and max-context already in `p`'s settings `env`, for re-applying
-/// unchanged when there is no catalog. `apply` rebuilds the managed keys from
-/// the user's snapshot and then writes the block, so a block without them would
-/// drop the pins. A family counts only when its model, name and description are
-/// all present; the context value only when a marker proves it is ours. An
+/// The max-context already in `p`'s settings `env`, for re-applying unchanged when there is no
+/// catalog. `apply` rebuilds the managed keys from the user's snapshot and then writes the block,
+/// so a block without it would drop it. Counts only when a marker proves it is ours. An
 /// unreadable settings file preserves nothing (and `apply` will report it).
-pub(crate) fn current_pins(p: &Profile) -> (Pins, Option<u32>) {
-    let env = match read_top_key(&p.settings_json, "env") {
-        Some(Value::Object(m)) => m,
-        _ => Default::default(),
+pub(crate) fn current_context(p: &Profile) -> Option<u32> {
+    let Some(Value::Object(env)) = read_top_key(&p.settings_json, "env") else {
+        return None;
     };
-    let pin = |family: &str| {
-        let base = format!("ANTHROPIC_DEFAULT_{family}_MODEL");
-        let get = |k: String| env.get(&k)?.as_str().map(str::to_string);
-        Some(Pin {
-            id: get(base.clone())?,
-            name: get(format!("{base}_NAME"))?,
-            description: get(format!("{base}_DESCRIPTION"))?,
-        })
-    };
-    let max_context = context_is_managed(&env)
+    context_is_managed(&env)
         .then(|| env.get(CONTEXT_KEY)?.as_str()?.parse::<u32>().ok())
-        .flatten();
-    (
-        Pins {
-            sonnet: pin("SONNET"),
-            haiku: pin("HAIKU"),
-        },
-        max_context,
-    )
+        .flatten()
 }
 
 /// Apply the env block and refresh the Fable rows of one profile. Blocking file
 /// work.
 ///
-/// With a catalog, pins and max-context are derived from it. Without one
-/// (`None`: unreachable) the pins and context currently in the profile are
-/// re-applied as they are (see [`current_pins`]) and the Fable rows are not
+/// With a catalog, max-context is derived from it. Without one (`None`:
+/// unreachable) the context currently in the profile is re-applied as it is
+/// (see [`current_context`]) and the Fable rows are not
 /// touched, so only the base URL and token can change. (Chosen over a "preserve"
 /// flag on `apply` to keep that Task 27 API as it was.)
 ///
@@ -226,14 +206,13 @@ fn sync_profile(
     catalog: Option<&[Value]>,
     mcp: Option<(&str, &str)>,
 ) -> anyhow::Result<WriteOutcome> {
-    let (pins, max_context) = match catalog {
-        Some(c) => (derive_pins(c), max_context(c)),
-        None => current_pins(p),
+    let max_context = match catalog {
+        Some(c) => max_context(c),
+        None => current_context(p),
     };
     let block = EnvBlock {
         base_url: base_url.to_string(),
         auth_token: key.to_string(),
-        pins,
         max_context,
     };
     let env = apply(p, &block, paths)?;
@@ -279,10 +258,9 @@ fn sync_profile(
 /// 2. The proxy key is the running pool's, else the stored one, else a freshly
 ///    generated 256-bit random key that is saved (0600) to the config. The
 ///    running pool enforces it from then on (no restart).
-/// 3. Each profile gets the `env` block (pins from the catalog; with the catalog
-///    unavailable the pins and context already in the profile are kept, so a
-///    first connect writes only the base URL and token, and a re-connect never
-///    drops pins) and refreshed Fable rows. The Fable refresh is cosmetic: its
+/// 3. Each profile gets the `env` block (the context fallback from the catalog;
+///    with the catalog unavailable the one already in the profile is kept, so a
+///    first connect writes only the base URL and token) and refreshed Fable rows. The Fable refresh is cosmetic: its
 ///    failure (e.g. a corrupt `.claude.json`, left untouched) is only logged.
 /// 4. Profiles that were applied are recorded in `config.profiles` (deduped by
 ///    id). A profile whose `env` cannot be applied (e.g. a corrupt
@@ -526,8 +504,8 @@ pub(crate) fn unregister_mcp(paths: &Paths, p: &Profile) -> WriteOutcome {
 /// One sync pass: re-apply the env block (current port and key) and Fable rows
 /// to every configured profile that is still connected.
 ///
-/// With the catalog unavailable the pins and context already in each profile
-/// are kept as they are (see [`sync_profile`]) and the Fable rows are left
+/// With the catalog unavailable the context already in each profile
+/// is kept as it is (see [`sync_profile`]) and the Fable rows are left
 /// alone, but the base URL and token are still re-applied, so a moved port
 /// re-syncs even while the catalog is blind. With no key to send, nothing is
 /// touched (warned once per profile). A profile that cannot be written (corrupt

@@ -14,7 +14,7 @@ pooltime doctor
 
 One line per check, `✓` fine, `!` worth a look, `✗` broken (exit 1), `i` information; each problem
 comes with the command that fixes it. It checks the service, what answers on the port, each
-connected profile (still pointing here, pins current, status line, MCP entry), each account's login
+connected profile (still pointing here, status line, MCP entry), each account's login
 state and expiry, the error rate per account over 24 h, upstream reachability, the latest release,
 clock skew, the notifier, file permissions and storage. `--no-version-check` (or
 `POOLTIME_NO_VERSION_CHECK=1`) skips the GitHub release lookup.
