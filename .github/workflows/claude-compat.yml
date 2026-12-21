@@ -20,6 +20,11 @@ on:
       - "tests/it/move_e2e/**"
       - ".github/workflows/claude-compat.yml"
 
+# A newer push to the same pull request cancels its older run (see ci.yml).
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   issues: write
