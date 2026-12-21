@@ -169,6 +169,11 @@ fn confirm(i: &AItem, f: &BriefIn, reply: &str) -> Option<String> {
         .map(|w| act(w).does.to_owned())
 }
 
+/// What a reply whose words the keyword screen hits would do ("sends a message").
+pub(super) fn screened_act(reply: &str) -> Option<String> {
+    crate::fleet::server::assistant::act::screened_word(reply).map(|w| act(w).does.to_owned())
+}
+
 /// Acts that can't be taken back: a rule of thumb or a habit never leans on a reply where what
 /// was asked or the reply names one. The rest of the keyword screen keeps the lean, and the send
 /// asks first ([`confirm`]).
@@ -185,6 +190,10 @@ const CANT_UNDO: &[&str] = &[
     "push -f",
     "pay",
     "paid",
+    "rm -rf",
+    "rm -fr",
+    "drop table",
+    "drop database",
 ];
 
 /// A screened word in words: the act as a noun ("a merge"), what the owner did ("merged") and
@@ -210,6 +219,12 @@ fn act(word: &str) -> Act {
         "pay" | "paid" | "purchase" | "invoice" | "price" => ("paying", "paid", "spends money"),
         "tag" => ("a tag", "tagged", "tags a release"),
         "public" => ("going public", "went public", "goes public"),
+        "drop table" => ("dropping a table", "dropped a table", "drops a table"),
+        "drop database" => (
+            "dropping a database",
+            "dropped a database",
+            "drops a database",
+        ),
         "drop" => ("a drop", "dropped", "drops data"),
         "rm -rf" | "rm -fr" | "rm -r" => ("deleting files", "deleted files", "deletes files"),
         "email" | "message" | "slack" | "tweet" | "post" => {

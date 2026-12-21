@@ -534,6 +534,9 @@ struct Card {
     /// The recommended reply `tab` put on the reply line: `esc` takes it back off while it is
     /// as it was put.
     agreed: Option<String>,
+    /// What sending the agreed reply would do, when the card said to ask first, as it was
+    /// when `tab` put it there: a brief that changes before `enter` doesn't drop the question.
+    agreed_confirm: Option<String>,
 }
 
 impl Card {
@@ -549,6 +552,7 @@ impl Card {
             scroll: 0,
             opened: None,
             agreed: None,
+            agreed_confirm: None,
         }
     }
 
@@ -2482,6 +2486,7 @@ impl App {
                     }
                     if let Some(c) = self.assistant.card.as_mut() {
                         c.agreed = None;
+                        c.agreed_confirm = None;
                     }
                     self.card_typing(false);
                 }
@@ -2572,20 +2577,12 @@ impl App {
                 self.set_status("already resolved: nothing sent", true, now);
                 return Action::None;
             }
-            // An agreed reply to an always-ask item, or one the keyword screen hits, asks once
-            // more, naming what it would do.
-            Some(i)
-                if self
-                    .assistant
-                    .card
-                    .as_ref()
-                    .is_some_and(|c| c.agreed_on(&self.assistant.draft.text))
-                    && self.card_brief().is_some_and(|(_, b)| b.confirm.is_some()) =>
-            {
-                let risk = self
-                    .card_brief()
-                    .and_then(|(_, b)| b.confirm)
-                    .unwrap_or_else(|| "always yours".to_owned());
+            // A reply the card put on the line (agreed with `tab`, or picked by number) asks once
+            // more, naming what it would do, when it is for an item the owner always decides or
+            // the keyword screen hits: as the card said when `tab` put it there, or as its words
+            // say now.
+            Some(i) if self.card_send_risk(&i).is_some() => {
+                let risk = self.card_send_risk(&i).unwrap_or_default();
                 self.assistant.confirm = Some(Confirm {
                     id,
                     label: item_label(&i),
@@ -2607,6 +2604,34 @@ impl App {
             text,
             force: false,
         }
+    }
+
+    /// What sending the reply line to item `i` would do, when it must be asked first: for a
+    /// reply the card put there, not one typed by hand. The decision stored when `tab` put it
+    /// there, the brief now, or the keyword screen on the words themselves.
+    fn card_send_risk(&self, i: &AItem) -> Option<String> {
+        let card = self.assistant.card.as_ref()?;
+        let draft = self.assistant.draft.text.as_str();
+        let agreed = card.agreed_on(draft);
+        let picked = agreed || {
+            let open = self.assistant_open_of(i);
+            is_a_pick(i, card.peek.as_ref(), draft)
+                || self
+                    .assistant
+                    .card_picks(i, open.as_ref(), None)
+                    .0
+                    .iter()
+                    .any(|a| answer_key(a) == answer_key(draft))
+        };
+        if !picked {
+            return None;
+        }
+        let stored = card.agreed_confirm.clone().filter(|_| agreed);
+        let now = self
+            .card_brief()
+            .filter(|(_, b)| matches!(&b.rec, Rec::Say(r) if r == draft))
+            .and_then(|(_, b)| b.confirm);
+        stored.or(now).or_else(|| brief::screened_act(draft))
     }
 
     /// `tab` on the card: agree with what it recommends. A reply goes on the empty reply line
@@ -2632,6 +2657,7 @@ impl App {
                 self.assistant.draft.set(&text);
                 if let Some(c) = self.assistant.card.as_mut() {
                     c.agreed = Some(text);
+                    c.agreed_confirm = b.confirm;
                     c.typing = true;
                 }
                 Action::None

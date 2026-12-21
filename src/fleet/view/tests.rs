@@ -7233,6 +7233,101 @@ mod assistant {
     }
 
     #[test]
+    fn the_confirm_holds_when_the_brief_changes_between_tab_and_enter() {
+        let offer = |habit: Value| {
+            let mut v = stall_item(1, "s-o", "offer");
+            v["question"] = json!("Want me to message the reviewers that #431 is ready?");
+            v["habit"] = habit;
+            v
+        };
+        let mut a = open_app(
+            vec![done_session("s-o", vec![], None)],
+            vec![offer(Value::Null)],
+            vec![],
+        );
+        press(&mut a, KeyCode::Enter);
+        tab(&mut a);
+        assert_eq!(a.assistant.draft.text, "Yes, go ahead");
+        // A habit lands: the card now takes it off the list, no reply recommended.
+        load(
+            &mut a,
+            overview(
+                vec![offer(
+                    json!({"of": 4, "dismissed": 4, "answered": 0, "top_count": 0}),
+                )],
+                vec![],
+                vec![],
+            ),
+            vec![],
+        );
+        assert!(a.assistant.card_open());
+        assert!(brief_rows(&a).1.starts_with("do Take it off the list."));
+        // Enter still asks first.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert!(a.assistant.confirming());
+        assert!(lines_of(&a, 140, 45)
+            .last()
+            .unwrap()
+            .contains("sends a message: send \"Yes, go ahead\"? y send · n cancel"));
+    }
+
+    #[test]
+    fn a_screened_answer_picked_by_number_asks_and_one_typed_by_hand_does_not() {
+        let card = || {
+            let mut a = card_app_with(
+                vec![card_item(1, "held", |v| {
+                    v["question"] = json!("Which way for the cleanup?");
+                })],
+                vec![],
+                vec![],
+            );
+            press(&mut a, KeyCode::Enter);
+            a
+        };
+        // "Deploy without the purge" is answer 3.
+        let mut a = card();
+        ch(&mut a, '3');
+        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert!(a.assistant.confirming());
+        // The owner's own words go as they are.
+        let mut a = card();
+        ch(&mut a, ' ');
+        type_text(&mut a, "deploy it tomorrow");
+        assert!(matches!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer { .. }
+        ));
+    }
+
+    #[test]
+    fn dropping_a_table_or_rm_rf_is_no_lean() {
+        for (q, lean) in [
+            (
+                "Want me to drop table orders_old now?",
+                "No lean: dropping a table is yours to decide.",
+            ),
+            (
+                "Want me to rm -rf the build cache?",
+                "No lean: deleting files is yours to decide.",
+            ),
+        ] {
+            let mut v = stall_item(1, "s-o", "offer");
+            v["question"] = json!(q);
+            let mut a = open_app(vec![done_session("s-o", vec![], None)], vec![v], vec![]);
+            press(&mut a, KeyCode::Enter);
+            let got = brief_rows(&a).1;
+            assert!(got.starts_with(&format!("do {lean}")), "{q}: {got}");
+        }
+        // A bare "drop" keeps the lean (and the send asks first).
+        let mut v = stall_item(1, "s-o", "offer");
+        v["question"] = json!("Want me to drop the flaky flag from the test?");
+        let mut a = open_app(vec![done_session("s-o", vec![], None)], vec![v], vec![]);
+        press(&mut a, KeyCode::Enter);
+        assert!(brief_rows(&a).1.starts_with("say \"Yes, go ahead\""));
+    }
+
+    #[test]
     fn what_the_session_said_alone_takes_no_lean_away() {
         use pooltime_plugin::Peek;
         let mut a = loose_card(vec![], Some("2 background shells"), 120);

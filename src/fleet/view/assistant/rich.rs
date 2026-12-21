@@ -295,41 +295,113 @@ fn misleads(label: &str, real: &str) -> bool {
     !goes_there
 }
 
-/// Whether `label` reads as a host, perhaps with a path: `github.com/o/r`, `example.org`. A
-/// file name (`main.rs`, `README.md`, `Cargo.toml`) is not one: alone it needs a common
-/// top-level domain, and with a path one that isn't a file's extension.
+/// Whether `label` reads as a host, perhaps with a path: `github.com/o/r`, `bank.example`. Any
+/// dotted name is one unless it ends in a file's extension: a file name (`main.rs`,
+/// `README.md`, `Cargo.toml`) is not.
 fn looks_like_host(label: &str) -> bool {
-    /// Top-level domains a label names a host by on its own.
-    const TLDS: &[&str] = &[
-        "com", "org", "net", "io", "dev", "app", "ai", "co", "edu", "gov", "info", "xyz", "uk",
-        "de", "fr", "nl", "eu", "us", "ca", "au", "jp", "cloud", "site", "page", "tech",
-    ];
-    /// Extensions a file name ends in, that a host with a path never has.
+    /// Extensions a file name ends in, that a host never has.
     const FILE_EXTS: &[&str] = &[
-        "rs", "md", "toml", "json", "yaml", "yml", "txt", "lock", "py", "js", "ts", "tsx", "jsx",
-        "kt", "kts", "java", "swift", "go", "rb", "sh", "html", "css", "png", "jpg", "jpeg", "gif",
-        "svg", "pdf", "csv", "log", "sql", "xml", "c", "h", "cpp", "hpp", "m", "mm", "gradle",
-        "lua", "zig", "ex", "exs", "dart", "vue", "env", "cfg", "ini", "conf",
+        "rs",
+        "md",
+        "toml",
+        "json",
+        "yaml",
+        "yml",
+        "txt",
+        "lock",
+        "py",
+        "js",
+        "ts",
+        "tsx",
+        "jsx",
+        "mjs",
+        "cjs",
+        "kt",
+        "kts",
+        "java",
+        "swift",
+        "go",
+        "rb",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "html",
+        "htm",
+        "css",
+        "scss",
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "svg",
+        "webp",
+        "pdf",
+        "csv",
+        "tsv",
+        "log",
+        "sql",
+        "xml",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "hpp",
+        "m",
+        "mm",
+        "gradle",
+        "lua",
+        "zig",
+        "ex",
+        "exs",
+        "dart",
+        "vue",
+        "env",
+        "cfg",
+        "ini",
+        "conf",
+        "lockb",
+        "patch",
+        "diff",
+        "tar",
+        "gz",
+        "tgz",
+        "zip",
+        "wasm",
+        "proto",
+        "graphql",
+        "ipynb",
+        "rst",
+        "adoc",
+        "plist",
+        "pem",
+        "crt",
+        "key",
+        "pub",
+        "bak",
+        "tmp",
+        "dockerfile",
+        "mk",
+        "cmake",
+        "nix",
+        "tf",
     ];
     if label.is_empty() || label.contains(char::is_whitespace) {
         return false;
     }
-    let (host, path) = match label.split_once('/') {
-        Some((h, p)) => (h, Some(p)),
-        None => (label, None),
-    };
+    let host = label.split('/').next().unwrap_or("");
     let parts: Vec<&str> = host.split('.').collect();
-    let Some(tld) = parts.last().map(|t| t.to_ascii_lowercase()) else {
-        return false;
-    };
-    let dotted = parts.len() >= 2
+    let tld = parts
+        .last()
+        .map(|t| t.to_ascii_lowercase())
+        .unwrap_or_default();
+    parts.len() >= 2
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         && tld.len() >= 2
-        && tld.chars().all(|c| c.is_ascii_alphabetic());
-    dotted
-        && (TLDS.contains(&tld.as_str()) || (path.is_some() && !FILE_EXTS.contains(&tld.as_str())))
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && !FILE_EXTS.contains(&tld.as_str())
 }
 
 /// `text` with every `file://` address as the path it names: `file:///a/b` and
@@ -693,6 +765,17 @@ mod tests {
         assert_eq!(
             shown("[mini.lan/status](https://evil.example)"),
             "https://evil.example"
+        );
+        // Any dotted name that isn't a file's: a host, with or without a path.
+        for host in ["bank.ru", "bank.me"] {
+            assert_eq!(
+                shown(&format!("[{host}](https://evil.example/login)")),
+                "https://evil.example/login"
+            );
+        }
+        assert_eq!(
+            shown("[README.md](https://evil.example/readme)"),
+            "README.md"
         );
     }
 

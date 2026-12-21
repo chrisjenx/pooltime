@@ -2466,12 +2466,15 @@ rule of thumb.
 
 Risky replies come in two tiers, so a reply that matters never goes out by reflex. **Acts that can't
 be taken back** (a merge, a release, a deploy, publishing, deleting, a purge, a migration, a
-force-push, paying): where what was asked or the reply names one, a rule of thumb or your habit gives
+force-push, paying, `rm -rf`, dropping a table or a database): where what was asked or the reply names one, a rule of thumb or your habit gives
 no lean ("No lean: a deploy is yours to decide."), with no reply on the line and nothing for `tab`
 to do. **Anything else the keyword screen names** (a message out, a post, a tag, a key or token, a
 price, going public): the lean stays, but `enter` after `tab` asks first, naming what the reply
 would do (`sends a message: send "Yes, go ahead"? y send · n cancel`), and the why-line says so
-("This one sends a message: I'll ask before sending."). Only what was asked and the reply count,
+("This one sends a message: I'll ask before sending."). The question is settled when `tab` puts
+the reply on the line, so a brief that changes before `enter` doesn't drop it, and an answer picked
+by number whose words the screen names asks too; words you type yourself go as they are. Only what
+was asked and the reply count,
 never the rest of what the session said. A reply the judge read itself may lean even on an act that
 can't be taken back, but when it or the question hits the keyword screen, or the judge held it for
 the screen, sending it always asks first, whatever the item's kind. A permission prompt always leads
@@ -2545,7 +2548,7 @@ Links in what the session said are links: a markdown link shows its label underl
 address, and bare `https://` addresses, file paths and PR numbers of the session (`#412`) are
 underlined too, all opened with a click (OSC 8) in terminals that support it. A label that looks like
 another address (`https://…`, a path, or a host like `github.com/o/r/pull/9` on a link that goes
-elsewhere; a file name like `main.rs` is no host) shows the real one. A file of a session on another machine opens through the view's
+elsewhere: any dotted name, unless it ends in a file's extension like `main.rs`) shows the real one. A file of a session on another machine opens through the view's
 loopback link server, and a `file://` address, bare or as a label, shows as the path it names, never
 as it is.
 
