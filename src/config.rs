@@ -31,8 +31,24 @@ pub struct Paths {
     pub run: PathBuf,
 }
 
-/// `$HOME`, unless unset or empty.
+thread_local! {
+    static THREAD_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: make [`home_dir`] answer `home` on this thread (`None`: `$HOME` again), so an
+/// in-process agent of an end-to-end test (`tests/it/move_e2e`), whose runtime threads all set
+/// it, derives every path of its own from a temporary home instead of the real one. Child
+/// processes still get the real `$HOME`.
+#[doc(hidden)]
+pub fn set_thread_home(home: Option<PathBuf>) {
+    THREAD_HOME.with(|h| *h.borrow_mut() = home);
+}
+
+/// `$HOME`, unless unset or empty (or this thread's [`set_thread_home`]).
 pub fn home_dir() -> Option<PathBuf> {
+    if let Some(h) = THREAD_HOME.with(|h| h.borrow().clone()) {
+        return Some(h);
+    }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -1032,6 +1048,26 @@ mod tests {
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
+
+    #[test]
+    fn a_thread_home_holds_only_on_its_thread() {
+        let h = std::thread::spawn(|| {
+            set_thread_home(Some(PathBuf::from("/tmp/e2e-home")));
+            let set = home_dir();
+            set_thread_home(None);
+            (set, home_dir())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(h.0, Some(PathBuf::from("/tmp/e2e-home")));
+        assert_eq!(
+            h.1,
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        );
+        assert_ne!(home_dir(), Some(PathBuf::from("/tmp/e2e-home")));
+    }
 
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let m: HashMap<String, String> = pairs
