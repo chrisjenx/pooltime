@@ -1435,7 +1435,7 @@ pub struct McpFinishAnswer {
 }
 
 /// What stopped a session, as the assistant's peek classifies it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StallKind {
     Question,
@@ -1517,6 +1517,117 @@ pub struct JudgeVerdict {
     /// deploy, publish or message.
     #[serde(default)]
     pub private: bool,
+    /// The owner's brief, written in the same run (newer agents; absent from older ones).
+    #[serde(flatten)]
+    pub brief: ItemBrief,
+}
+
+/// One past stall and how the owner settled it, for the judge ([`Command::Judge`]`.examples`).
+/// The text fields are the session's and the owner's words: the judge reads them fenced, as
+/// data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeExample {
+    #[serde(default)]
+    pub project: String,
+    /// The kind of stall, as [`StallKind`] names it (text, so a kind an agent doesn't know
+    /// can't fail the whole command).
+    #[serde(default)]
+    pub stall: String,
+    #[serde(default)]
+    pub days_ago: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_have_said: Option<String>,
+    /// `answered`, `agreed`, `dismissed`, `wrong` or `undone`.
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_text: Option<String>,
+    /// What the owner said was wrong, for one marked wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The owner's brief of a stall, as the judge writes it: what is going on, what the owner has to
+/// decide, and what it would do in their place. Every field may be missing (an older agent, or a
+/// judge that left it out); a view then shows its rule of thumb. Free text the server tidies
+/// ([`ItemBrief::tidy`]) before storing, and a view never trusts its lengths either.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBrief {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+    /// `reply`, `dismiss`, `open`, `wait` or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend_why: Option<String>,
+    /// `rule`, `habit`, `precedent`, `session` or `guess`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend_basis: Option<String>,
+}
+
+impl ItemBrief {
+    pub const ACTIONS: [&'static str; 5] = ["reply", "dismiss", "open", "wait", "none"];
+    pub const BASES: [&'static str; 5] = ["rule", "habit", "precedent", "session", "guess"];
+
+    /// Whether it says nothing at all.
+    pub fn is_empty(&self) -> bool {
+        *self == ItemBrief::default()
+    }
+
+    /// The brief as the server stores it: each field one paragraph of one line, cut to its
+    /// limit, an action or basis it doesn't know dropped, and on a held item (`held`) a
+    /// recommended reply that isn't one of its `suggested` answers dropped. `None` when nothing
+    /// is left.
+    pub fn tidy(self, held: bool, suggested: &[String]) -> Option<ItemBrief> {
+        fn line(s: Option<String>, max: usize) -> Option<String> {
+            let s = s?;
+            let para = s.trim().split("\n\n").next().unwrap_or("");
+            let one: String = para
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            if one.is_empty() {
+                return None;
+            }
+            if one.chars().count() <= max {
+                return Some(one);
+            }
+            let cut: String = one.chars().take(max.saturating_sub(1)).collect();
+            Some(format!("{}…", cut.trim_end()))
+        }
+        fn known(s: Option<String>, of: &[&str]) -> Option<String> {
+            let s = s?.trim().to_lowercase();
+            of.contains(&s.as_str()).then_some(s)
+        }
+        let key = |s: &str| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let mut reply = line(self.recommend_reply, 500);
+        if held {
+            reply = reply.filter(|r| suggested.iter().any(|a| key(a) == key(r)));
+        }
+        let b = ItemBrief {
+            summary: line(self.summary, 200),
+            needs: line(self.needs, 120),
+            recommend_action: known(self.recommend_action, &Self::ACTIONS),
+            recommend_reply: reply,
+            recommend_why: line(self.recommend_why, 120),
+            recommend_basis: known(self.recommend_basis, &Self::BASES),
+        };
+        (!b.is_empty()).then_some(b)
+    }
 }
 
 /// [`Command::Compare`]'s answer: whether what the assistant would have said matches what the
@@ -2260,6 +2371,10 @@ pub enum Command {
         /// when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u32>,
+        /// How the owner settled past like stalls, from the same profile's record (a newer
+        /// server; an older agent ignores them). They show habit, never permission.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        examples: Vec<JudgeExample>,
     },
     /// Whether what the assistant would have said matches what the owner said.
     Compare {
@@ -2632,6 +2747,69 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_verdict_with_or_without_the_brief_parses() {
+        let base = serde_json::json!({
+            "stall": "question", "verdict": "hold", "ask_type": "none", "reason": "r",
+            "rule_cited": false, "confidence": "high", "decision_key": "k",
+            "reversible": true, "private": true
+        });
+        // From an older agent: no brief.
+        let v: JudgeVerdict = serde_json::from_value(base.clone()).unwrap();
+        assert!(v.brief.is_empty());
+        // With it: the six fields at the top level, as the schema has them.
+        let mut with = base;
+        with["summary"] = "It is done.".into();
+        with["recommend_action"] = "reply".into();
+        with["recommend_reply"] = "Ship it".into();
+        let v: JudgeVerdict = serde_json::from_value(with).unwrap();
+        assert_eq!(v.brief.summary.as_deref(), Some("It is done."));
+        assert_eq!(v.brief.recommend_reply.as_deref(), Some("Ship it"));
+        let back = serde_json::to_value(&v).unwrap();
+        assert_eq!(back["recommend_action"], "reply");
+        assert!(
+            back.get("needs").is_none(),
+            "absent fields stay absent: {back}"
+        );
+    }
+
+    #[test]
+    fn a_brief_is_tidied_before_it_is_kept() {
+        let long = "word ".repeat(80);
+        let b = ItemBrief {
+            summary: Some(format!("{long}\n\nA second paragraph.")),
+            needs: Some("Pick\none.\u{1b}[31m".into()),
+            recommend_action: Some("Merge".into()),
+            recommend_reply: Some("Region C".into()),
+            recommend_why: Some("  ".into()),
+            recommend_basis: Some("Habit".into()),
+        };
+        let t = b
+            .clone()
+            .tidy(true, &["Region A".into(), "Region B".into()])
+            .unwrap();
+        let summary = t.summary.unwrap();
+        assert!(
+            summary.chars().count() <= 200 && summary.ends_with('…'),
+            "{summary}"
+        );
+        assert!(!summary.contains("second paragraph"));
+        assert_eq!(t.needs.as_deref(), Some("Pick one.[31m"));
+        assert_eq!(t.recommend_action, None, "not an action it knows");
+        assert_eq!(
+            t.recommend_reply, None,
+            "a held item's reply is one of its answers"
+        );
+        assert_eq!(t.recommend_why, None);
+        assert_eq!(t.recommend_basis.as_deref(), Some("habit"));
+        // On a would-reply any reply stands; one of the answers, in any case, on a held one.
+        let t = b.clone().tidy(false, &[]).unwrap();
+        assert_eq!(t.recommend_reply.as_deref(), Some("Region C"));
+        let t = b.tidy(true, &["region  c".into()]).unwrap();
+        assert_eq!(t.recommend_reply.as_deref(), Some("Region C"));
+        assert_eq!(ItemBrief::default().tidy(false, &[]), None);
+    }
+
+    #[test]
     fn the_bitwarden_login_never_prints() {
         let l = SecretsLogin {
             client_id: "user.FAKE-ID".into(),
@@ -2654,6 +2832,23 @@ mod tests {
     }
 
     #[test]
+    fn a_judge_without_examples_is_as_before() {
+        let j = Command::Judge {
+            session_id: "s1".into(),
+            stall: StallKind::Offer,
+            rules: "r".into(),
+            care: Care::Strict,
+            model: None,
+            timeout_secs: None,
+            examples: Vec::new(),
+        };
+        let v = serde_json::to_value(&j).unwrap();
+        assert!(!v.to_string().contains("examples"), "{v}");
+        let back: Command = serde_json::from_value(v).unwrap();
+        assert_eq!(back, j);
+    }
+
+    #[test]
     fn judge_and_compare_round_trip_and_need_judge() {
         let j = Command::Judge {
             session_id: "s1".into(),
@@ -2662,6 +2857,13 @@ mod tests {
             care: Care::Strict,
             model: None,
             timeout_secs: Some(900),
+            examples: vec![JudgeExample {
+                project: "o/shop".into(),
+                stall: "offer".into(),
+                days_ago: 3,
+                owner: "agreed".into(),
+                ..JudgeExample::default()
+            }],
         };
         let c = Command::Compare {
             session_id: "s1".into(),

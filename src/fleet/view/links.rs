@@ -1523,6 +1523,19 @@ pub fn refs(text: &str, target: &Target) -> Vec<(usize, usize, String)> {
     found
 }
 
+/// The link for the address of a markdown link in a session's text (`[label](address)`): a
+/// `file://` address, an absolute or `~/…` path, or one relative to the session's folder (with
+/// an optional `#L12`), made for `target` as [`refs`] makes its links; none for any other
+/// scheme. With it, the path it names, for showing in place of a label.
+pub fn address(uri: &str, target: &Target) -> Option<(String, String)> {
+    let (path, line) = link_path(uri.as_bytes(), &target.cwd)?;
+    let shown = String::from_utf8_lossy(&path).into_owned();
+    if shown.chars().any(char::is_control) {
+        return None;
+    }
+    Some((target.url(&path, line)?, shown))
+}
+
 /// Length of the word at the end of `out` that a reference could still be growing into (the
 /// next read may finish `/Users/me/no` as `/Users/me/notes.md`): from the last space, quote,
 /// bracket or escape sequence to the end. 0 when there is none, it has no `/` or `.` yet (so

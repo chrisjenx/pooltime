@@ -1544,6 +1544,7 @@ mod tests {
             care: crate::config::Care::Normal,
             model: None,
             timeout_secs: None,
+            examples: Vec::new(),
         };
         let (r, _) = tokio::join!(
             state.call("m1", judge, Duration::from_secs(5)),

@@ -43,6 +43,7 @@ pub struct ItemText {
     pub reason: String,
     pub precedent: Option<String>,
     pub decision_key: Option<String>,
+    pub brief: Option<crate::fleet::proto::ItemBrief>,
     /// Unix milliseconds the item was made (texts go with the retention).
     pub created_at: u64,
 }

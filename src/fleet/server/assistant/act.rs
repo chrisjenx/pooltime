@@ -127,12 +127,14 @@ const DROPPED_E_ENDINGS: &[&str] = &["ing", "ion", "ions"];
 /// The first [`KEYWORD_SCREEN`] word in `text`: whole words, case-insensitive, with a simple
 /// ending ([`ENDINGS`], a doubled last letter before `ed`, `ing` or `er`, or
 /// [`DROPPED_E_ENDINGS`] after a dropped final `e`).
-fn screened_word(text: &str) -> Option<&'static str> {
+pub(crate) fn screened_word(text: &str) -> Option<&'static str> {
+    first_word(text, KEYWORD_SCREEN)
+}
+
+/// The first of `words` in `text`, matched as [`screened_word`] matches.
+pub(crate) fn first_word(text: &str, words: &[&'static str]) -> Option<&'static str> {
     let text = text.to_lowercase();
-    KEYWORD_SCREEN
-        .iter()
-        .copied()
-        .find(|word| has_word(&text, word))
+    words.iter().copied().find(|word| has_word(&text, word))
 }
 
 fn has_word(text: &str, word: &str) -> bool {
@@ -289,6 +291,7 @@ mod tests {
             decision_key: "key".into(),
             reversible,
             private,
+            brief: Default::default(),
         }
     }
 

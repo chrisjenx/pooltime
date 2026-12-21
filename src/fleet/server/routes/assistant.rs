@@ -27,14 +27,14 @@ use time::OffsetDateTime;
 
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
-use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot};
+use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot, StallKind};
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::run::{figures_since, own_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
-    ActivityEntry, AssistantStore, Figures, Item, ItemKind, Outcome, Reopen, Resolution, Scope,
-    Setting,
+    answer_key, ActivityEntry, AssistantStore, Figures, Habit, Item, ItemKind, Outcome, Reopen,
+    Resolution, Scope, Setting,
 };
 use crate::fleet::server::assistant::{repo_project, Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -147,6 +147,7 @@ fn with_text(a: &Assistant, mut item: Item) -> Item {
         item.reason = t.reason;
         item.precedent = t.precedent;
         item.decision_key = t.decision_key;
+        item.brief = t.brief;
     }
     item
 }
@@ -309,8 +310,8 @@ struct OverviewQuery {
 struct Overview {
     enabled: bool,
     paused: bool,
-    needs_you: Vec<Item>,
-    to_check: Vec<Item>,
+    needs_you: Vec<Listed>,
+    to_check: Vec<Listed>,
     handled: Vec<Item>,
     judging: Vec<String>,
     budgets: Vec<BudgetView>,
@@ -320,6 +321,19 @@ struct Overview {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     sessions: BTreeMap<String, SessionLevels>,
 }
+
+/// An open item as the overview lists it: the item, and what the owner did with the last like
+/// ones (absent when there were none, for a permission prompt and for an always-ask item).
+#[derive(Serialize)]
+struct Listed {
+    #[serde(flatten)]
+    item: Item,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    habit: Option<Habit>,
+}
+
+/// How far back a habit looks.
+const HABIT_DAYS_MS: u64 = 60 * DAY_MS;
 
 /// A session's level in effect, its own stored level (absent when it inherits) and the cap of
 /// its profile.
@@ -344,16 +358,50 @@ async fn overview(
     let filter = filter_of(q.profile);
     let since = q.since.unwrap_or_else(|| now_ms().saturating_sub(DAY_MS));
     let snap = state.snapshot();
-    let (paused, open, handled) = db(&a, move |st| {
-        Ok((st.paused()?, st.open_items()?, st.handled_since(since)?))
+    let habit_since = now_ms().saturating_sub(HABIT_DAYS_MS);
+    let profiles = filter.clone();
+    let (paused, open, handled, habits) = db(&a, move |st| {
+        let open: Vec<Item> = st
+            .open_items()?
+            .into_iter()
+            .filter(|i| kept(&profiles, &i.profile))
+            .collect();
+        // Once per kind of like items (profile, repo, stall, to check), not per item.
+        let mut by_like: HashMap<(String, String, StallKind, bool), Option<Habit>> = HashMap::new();
+        let mut habits = HashMap::new();
+        for i in &open {
+            let owners = matches!(
+                i.kind,
+                ItemKind::Held | ItemKind::WouldHold | ItemKind::WouldReply
+            ) && i.stall != StallKind::Permission
+                && !i.always_ask;
+            if !owners {
+                continue;
+            }
+            let key = (
+                i.profile.clone(),
+                crate::fleet::server::assistant::repo_project(&i.project),
+                i.stall,
+                i.to_check,
+            );
+            let h = match by_like.get(&key) {
+                Some(h) => h.clone(),
+                None => {
+                    let h = st.habit(i, habit_since)?;
+                    by_like.insert(key, h.clone());
+                    h
+                }
+            };
+            if let Some(h) = h {
+                habits.insert(i.id, h);
+            }
+        }
+        Ok((st.paused()?, open, st.handled_since(since)?, habits))
     })
     .await?;
+    let mut habits = habits;
     let mut needs_you = Vec::new();
     let mut to_check = Vec::new();
-    let open: Vec<Item> = open
-        .into_iter()
-        .filter(|i| kept(&filter, &i.profile))
-        .collect();
     // The one item per session that needs the owner: a held item before a would-hold before a
     // would-reply, the newest of its kind (`open` is newest first).
     let rank = |k: ItemKind| match k {
@@ -372,11 +420,16 @@ async fn overview(
     let needing: HashSet<i64> = best.values().map(|&(_, id)| id).collect();
     for i in open {
         let i = shown(&a, i);
+        let listed = Listed {
+            habit: habits.remove(&i.id),
+            item: i,
+        };
+        let i = &listed.item;
         if i.waits() {
             if needing.contains(&i.id) {
-                needs_you.push(i);
+                needs_you.push(listed);
             } else {
-                to_check.push(i);
+                to_check.push(listed);
             }
             continue;
         }
@@ -384,7 +437,7 @@ async fn overview(
             // A guess the owner kept is reviewed.
             ItemKind::Guessed if i.outcome == Some(Outcome::Kept) => {}
             ItemKind::Handled => {}
-            _ => to_check.push(i),
+            _ => to_check.push(listed),
         }
     }
     let handled = handled
@@ -635,14 +688,16 @@ async fn deliver_answer(
     send_reply(&state, &machine, &item.session_id, text.clone()).await?;
     let resolved = record_answer(&a, &item, &text).await?;
     tracing::info!(item = id, resolved, "assistant: owner answered");
+    let agreed = resolved && agreed_with(&a, &item, &text).await;
     changed(&state, &a);
     let compares = matches!(
         item.kind,
         ItemKind::WouldReply | ItemKind::Held | ItemKind::WouldHold
     );
-    if let (true, true, Some(would)) = (
+    if let (true, true, false, Some(would)) = (
         resolved,
         compares,
+        agreed,
         item.reply.clone().filter(|r| !r.trim().is_empty()),
     ) {
         tokio::spawn(compare(
@@ -655,6 +710,30 @@ async fn deliver_answer(
         ));
     }
     load(&a, id).await
+}
+
+/// An answer to a would-reply in its own words (the owner agreed to it, `tab` on the card): the
+/// owner's "would have been right", as `k` records it, with no compare run. Returns whether it
+/// was that.
+async fn agreed_with(a: &Arc<Assistant>, item: &Item, text: &str) -> bool {
+    let same = item.kind == ItemKind::WouldReply
+        && item
+            .reply
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty() && answer_key(r) == answer_key(text));
+    if !same {
+        return false;
+    }
+    // Only when it has no outcome yet: one the owner gave by hand (`w`) stands.
+    let id = item.id;
+    let done = db(a, move |st| {
+        st.set_compared(id, Outcome::Matched, Some(false))
+    })
+    .await;
+    if matches!(done, Ok(true)) {
+        tracing::info!(item = id, "assistant: owner sent the would-reply as it was");
+    }
+    done.is_ok()
 }
 
 /// Resolve `item` as answered with the owner's `text` (first wins, but an answer beats a sweep
@@ -767,9 +846,11 @@ pub(super) fn after_owner_reply(
             resolved,
             "assistant: owner replied to a would-reply"
         );
+        let agreed = resolved && agreed_with(&a, &item, &text).await;
         changed(&state, &a);
-        if let (true, Some(would)) = (
+        if let (true, false, Some(would)) = (
             resolved,
+            agreed,
             item.reply.clone().filter(|r| !r.trim().is_empty()),
         ) {
             compare(state, a, item, policy, text, would).await;
@@ -1821,6 +1902,7 @@ mod tests {
             owner_always_ask: None,
             to_check: false,
             wrong_note: None,
+            brief: None,
         }
     }
 
@@ -2227,6 +2309,50 @@ mod tests {
     }
 
     /// The figures count from when the level was set: a care change keeps the window.
+    #[tokio::test]
+    async fn an_open_item_carries_the_owners_habit() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let st = a(&state).store().clone();
+        for n in 0..3 {
+            let id = insert(
+                &state,
+                &item("default", &format!("old{n}"), ItemKind::Held, None, true),
+            );
+            st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+            st.set_owner_text(id, "Region B").unwrap();
+        }
+        let open = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+        let permission = insert(
+            &state,
+            &Item {
+                stall: StallKind::Permission,
+                ..item("default", "s2", ItemKind::Held, None, true)
+            },
+        );
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let listed = |id: i64| {
+            v["needs_you"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let h = &listed(open)["habit"];
+        assert_eq!(h["of"], 3);
+        assert_eq!(h["answered"], 3);
+        assert_eq!(h["top_reply"], "Region B");
+        assert_eq!(h["top_count"], 3);
+        // The item's own fields are where they were.
+        assert_eq!(listed(open)["question"], "Which region?");
+        // Never for a permission prompt.
+        assert!(listed(permission).get("habit").is_none());
+    }
+
     #[tokio::test]
     async fn only_a_level_change_restarts_the_figures_window() {
         let d = tempfile::tempdir().unwrap();
@@ -2788,6 +2914,115 @@ mod tests {
         let it = stored(&state, id);
         assert_eq!(it.resolution, Some(Resolution::Answered));
         assert_eq!(it.outcome, None);
+    }
+
+    #[tokio::test]
+    async fn sending_the_would_reply_as_it_was_counts_as_right_without_a_compare() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        // A compare would say it differed: none must run.
+        let f = fake(&state, "m1", agent(false));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "region  b"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies().len(), 1);
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.outcome, Some(Outcome::Matched));
+        assert_eq!(it.owner_always_ask, Some(false));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(f.compares().is_empty());
+        assert_eq!(stored(&state, id).outcome, Some(Outcome::Matched));
+    }
+
+    #[tokio::test]
+    async fn a_generic_reply_of_the_would_reply_as_it_was_counts_as_right_without_a_compare() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let f = fake(&state, "m1", agent(false));
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s1/reply",
+            &view,
+            Some(json!({"text": "Region B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        until("the agreed outcome", || {
+            stored(&state, id).outcome == Some(Outcome::Matched)
+        })
+        .await;
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(f.compares().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agreeing_never_overwrites_an_outcome_the_owner_gave() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &Item {
+                outcome: Some(Outcome::Wrong),
+                ..item(
+                    "default",
+                    "s1",
+                    ItemKind::WouldReply,
+                    Some("Region B"),
+                    true,
+                )
+            },
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "Region B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies().len(), 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.outcome, Some(Outcome::Wrong), "the owner's w stands");
+        assert!(f.compares().is_empty());
     }
 
     #[tokio::test]

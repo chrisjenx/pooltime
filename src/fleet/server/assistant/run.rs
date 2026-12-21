@@ -860,6 +860,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         fp: String::new(),
         own: None,
         standing: false,
+        examples: false,
     };
     let Some(stall) = stall::confirm(&job.session, &peek) else {
         rec.sweep().await;
@@ -911,7 +912,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     }
     // `_judging` keeps the session marked (and its pushes deferred) until the job ends,
     // through the send.
-    let (mut verdict, standing, _judging) = match judge(&state, &a, &job, stall).await {
+    let (mut verdict, standing, examples, _judging) = match judge(&state, &a, &job, stall).await {
         Ok(v) => v,
         Err(Fail::Offline) => return End::Retry(RETRY),
         Err(Fail::Paused(why)) => {
@@ -936,7 +937,11 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         "assistant: judged"
     );
     verdict.stall = acting_stall(stall, verdict.stall);
-    let rec = Recorder { standing, ..rec };
+    let rec = Recorder {
+        standing,
+        examples,
+        ..rec
+    };
     // The owner may have changed the level (or taken the session) while the judge ran.
     match rec.decide_now(&verdict).await {
         Decided::Send {
@@ -1038,13 +1043,16 @@ impl Drop for Judging<'_> {
     }
 }
 
+/// How far back the judge's examples look.
+const EXAMPLES_DAYS_MS: u64 = 60 * 24 * 3600 * 1000;
+
 /// Run the judge in the session's own profile: its budget, rules and model.
 async fn judge<'a>(
     state: &'a FleetState,
     a: &'a Arc<Assistant>,
     job: &'a Job,
     stall: StallKind,
-) -> Result<(JudgeVerdict, bool, Judging<'a>), Fail> {
+) -> Result<(JudgeVerdict, bool, bool, Judging<'a>), Fail> {
     if !job.judges {
         return Err(Fail::Why("the agent cannot judge".into()));
     }
@@ -1057,6 +1065,30 @@ async fn judge<'a>(
                 return Err(Fail::Why("the rules file is unreadable".into()));
             }
         };
+    // How the owner settled like stalls, from this profile's record only, and only below `safe`:
+    // past answers shape the brief the owner reads, never what the assistant sends by itself.
+    // A store that can't say gives none: the judge runs as before.
+    let (profile, project) = (
+        job.policy.profile.clone(),
+        super::repo_project(&job.session.info.project),
+    );
+    let now = now_ms();
+    let examples = if job.level.sends() {
+        Vec::new()
+    } else {
+        db(a, move |st| {
+            st.judge_examples(
+                &profile,
+                &project,
+                stall,
+                now.saturating_sub(EXAMPLES_DAYS_MS),
+                now,
+            )
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let examples_sent = !examples.is_empty();
     let timeout = a.cfg.judge_timeout;
     let command = Command::Judge {
         session_id: job.sid().to_string(),
@@ -1065,6 +1097,7 @@ async fn judge<'a>(
         care: job.care,
         model: job.policy.model_for(job.care).map(str::to_owned),
         timeout_secs: Some(u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX)),
+        examples,
     };
     // Checked and counted in one step, so jobs running side by side cannot both take the last
     // run.
@@ -1097,7 +1130,7 @@ async fn judge<'a>(
             .judge
             .ok_or_else(|| Fail::Why("the judge gave no verdict".into())),
     }?;
-    Ok((verdict, standing, judging))
+    Ok((verdict, standing, examples_sent, judging))
 }
 
 /// The session's own question: its `needs`, else its open question prompt, else the last
@@ -1133,6 +1166,9 @@ struct Recorder<'a> {
     /// Whether the profile's rules file has a standing rule to cite: only then may a cited rule
     /// let a reply past the keyword screen.
     standing: bool,
+    /// The judge was shown the owner's past answers: its verdict may lean on them, so it is
+    /// never acted on at a level that sends.
+    examples: bool,
 }
 
 /// An item's parts that differ by outcome.
@@ -1151,6 +1187,8 @@ struct Draft {
     decision_key: Option<String>,
     /// A would-reply: whether `safe` would have sent it too.
     safe_would_send: Option<bool>,
+    /// The judge's brief for the owner, tidied.
+    brief: Option<crate::fleet::proto::ItemBrief>,
 }
 
 impl Recorder<'_> {
@@ -1169,6 +1207,7 @@ impl Recorder<'_> {
             always_ask: self.stall == StallKind::Permission,
             decision_key: None,
             safe_would_send: None,
+            brief: None,
         }
     }
 
@@ -1207,7 +1246,6 @@ impl Recorder<'_> {
             question: v.owner_question.clone().or_else(|| self.own.clone()),
             steps: v.steps.clone(),
             suggested_answers: v.suggested_answers.clone(),
-            reply,
             reason,
             precedent: v.precedent.clone(),
             confidence: Some(v.confidence),
@@ -1215,6 +1253,22 @@ impl Recorder<'_> {
             decision_key: Some(v.decision_key.clone()),
             safe_would_send: (kind == ItemKind::WouldReply)
                 .then(|| act::safe_would_send(v, care, self.own.as_deref())),
+            brief: v
+                .brief
+                .clone()
+                .tidy(
+                    matches!(kind, ItemKind::Held | ItemKind::WouldHold),
+                    &v.suggested_answers,
+                )
+                .map(|mut b| {
+                    // A would-reply recommends the reply it would have sent, word for word:
+                    // the one that passed the screen.
+                    if kind == ItemKind::WouldReply {
+                        b.recommend_reply.clone_from(&reply);
+                    }
+                    b
+                }),
+            reply,
             ..self.plain(level, care, "")
         })
         .await;
@@ -1234,6 +1288,15 @@ impl Recorder<'_> {
         if !level.judges() {
             self.listed(level, care).await;
             return Decided::Done(End::Settled);
+        }
+        // Raised to a level that sends while a judge shown the owner's past answers ran: judged
+        // again, without them, before anything is sent or filed.
+        if self.examples && level.sends() {
+            tracing::info!(
+                session = self.job.sid(),
+                "assistant: level now sends; judging again without past answers"
+            );
+            return Decided::Done(End::Again);
         }
         let (action, kind) = act::decide_with(v, level, care, self.own.as_deref(), self.standing);
         match action {
@@ -1529,6 +1592,7 @@ impl Recorder<'_> {
             owner_always_ask: None,
             to_check,
             wrong_note: None,
+            brief: d.brief,
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -1539,6 +1603,7 @@ impl Recorder<'_> {
             reason: item.reason.clone(),
             precedent: item.precedent.clone(),
             decision_key: item.decision_key.clone(),
+            brief: item.brief.clone(),
             created_at: now,
         });
         let (label, line) = activity_of(&item);
@@ -1914,6 +1979,7 @@ mod tests {
             decision_key: "region".into(),
             reversible: true,
             private: true,
+            brief: Default::default(),
         }
     }
 
@@ -2086,6 +2152,219 @@ mod tests {
         assert_eq!(items[0].safe_would_send, Some(false));
         // The session still waits on the owner: it counts in Needs you.
         assert_eq!(a(&state).brief().needs_you, 1);
+    }
+
+    #[tokio::test]
+    async fn the_judges_brief_is_filed_with_the_item_tidied() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+        v.brief = crate::fleet::proto::ItemBrief {
+            summary: Some("The deploy is ready.\n\nIt needs a region.".into()),
+            needs: Some("Pick a region.".into()),
+            recommend_action: Some("reply".into()),
+            // Held: only one of its answers stands as the reply to agree to.
+            recommend_reply: Some("Region C".into()),
+            recommend_why: Some("You picked B last time.".into()),
+            recommend_basis: Some("precedent".into()),
+        };
+        let f = fake(&state, "m1", answers(REGION, judged(v)));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        let items = open(&state);
+        assert_eq!(items.len(), 1);
+        let b = items[0].brief.clone().expect("a brief");
+        assert_eq!(b.summary.as_deref(), Some("The deploy is ready."));
+        assert_eq!(b.needs.as_deref(), Some("Pick a region."));
+        assert_eq!(b.recommend_action.as_deref(), Some("reply"));
+        assert_eq!(b.recommend_reply, None, "not one of its answers");
+        assert_eq!(b.recommend_basis.as_deref(), Some("precedent"));
+    }
+
+    #[tokio::test]
+    async fn the_judge_is_shown_how_the_owner_settled_like_stalls_of_this_profile_only() {
+        use crate::fleet::server::assistant::store::{Item, Resolution};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let st = a(&state).store().clone();
+        let past = |profile: &str, sid: &str, answer: &str| {
+            let id = st
+                .insert_item(&Item {
+                    profile: profile.into(),
+                    project: "o/shop".into(),
+                    created_at: now_ms() - 2 * 24 * 3600 * 1000,
+                    ..crate::fleet::server::assistant::store::tests::held(sid, sid)
+                })
+                .unwrap();
+            st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+            st.set_owner_text(id, answer).unwrap();
+        };
+        past("default", "old1", "Use region B");
+        past("claude-work", "old2", "WORK-PROFILE-ANSWER");
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Hold, Confidence::High, None)),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let judges = f.judges();
+        let Some(Command::Judge { examples, .. }) = judges.first() else {
+            panic!("judged");
+        };
+        assert_eq!(examples.len(), 1, "{examples:?}");
+        assert_eq!(examples[0].owner, "answered");
+        assert_eq!(examples[0].owner_text.as_deref(), Some("Use region B"));
+        assert_eq!(examples[0].days_ago, 2);
+        assert_eq!(examples[0].stall, "question");
+    }
+
+    #[tokio::test]
+    async fn a_level_that_sends_shows_the_judge_no_past_answers() {
+        use crate::fleet::server::assistant::store::Resolution;
+        for lvl in [Level::Safe, Level::Autopilot] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", lvl, Care::Strict);
+            let st = a(&state).store().clone();
+            for n in 0..3 {
+                let sid = format!("old{n}");
+                let id = st
+                    .insert_item(&crate::fleet::server::assistant::store::Item {
+                        project: "o/shop".into(),
+                        created_at: now_ms() - 2 * 24 * 3600 * 1000,
+                        ..crate::fleet::server::assistant::store::tests::held(&sid, &sid)
+                    })
+                    .unwrap();
+                st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+                st.set_owner_text(id, "Use region B").unwrap();
+            }
+            report_default(
+                &state,
+                vec![blocked("s1", "default", "o/shop", "Which region?")],
+            );
+            let f = fake(
+                &state,
+                "m1",
+                answers(
+                    REGION,
+                    judged(verdict(Verdict::Hold, Confidence::High, None)),
+                ),
+            );
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let judges = f.judges();
+            let Some(Command::Judge { examples, .. }) = judges.first() else {
+                panic!("judged at {lvl:?}");
+            };
+            // What it may send is decided without them.
+            assert!(examples.is_empty(), "{lvl:?}: {examples:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raise_to_a_sending_level_mid_judge_judges_again_without_past_answers() {
+        use crate::fleet::server::assistant::store::Resolution;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let st = a(&state).store().clone();
+        let id = st
+            .insert_item(&crate::fleet::server::assistant::store::Item {
+                project: "o/shop".into(),
+                created_at: now_ms() - 2 * 24 * 3600 * 1000,
+                ..crate::fleet::server::assistant::store::tests::held("old", "old")
+            })
+            .unwrap();
+        st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+        st.set_owner_text(id, "Use region B").unwrap();
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let store = st.clone();
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { examples, .. } => {
+                if !examples.is_empty() {
+                    // The owner raises the project while the judge (shown past answers) runs.
+                    store
+                        .set(
+                            &Scope::Project {
+                                profile: "default".into(),
+                                project: "o/shop".into(),
+                            },
+                            &Setting {
+                                level: Some(Level::Autopilot),
+                                care: Some(Care::Normal),
+                                set_at: 3,
+                            },
+                        )
+                        .unwrap();
+                }
+                judged(verdict(
+                    Verdict::Reply,
+                    Confidence::High,
+                    Some("Use region B."),
+                ))
+            }
+            _ => ok(),
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        // The verdict made with past answers sends and files nothing.
+        let judges = f.judges();
+        assert!(
+            matches!(&judges[..], [Command::Judge { examples, .. }, ..] if !examples.is_empty())
+        );
+        assert!(f.replies().is_empty(), "{:?}", f.replies());
+        assert!(open(&state).is_empty(), "{:?}", open(&state));
+        // Judged again, without them, at the level that sends.
+        run(&mut sup, &state).await;
+        let judges = f.judges();
+        assert!(judges.len() >= 2, "{judges:?}");
+        assert!(
+            matches!(judges.last(), Some(Command::Judge { examples, .. }) if examples.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_would_replys_brief_recommends_the_reply_it_would_have_sent() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let mut v = verdict(Verdict::Reply, Confidence::High, Some("Use region B."));
+        v.brief = crate::fleet::proto::ItemBrief {
+            recommend_action: Some("reply".into()),
+            recommend_reply: Some("Merge it and deploy".into()),
+            ..Default::default()
+        };
+        let f = fake(&state, "m1", answers(REGION, judged(v)));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        let items = open(&state);
+        assert_eq!(items[0].kind, ItemKind::WouldReply);
+        let b = items[0].brief.clone().expect("a brief");
+        assert_eq!(b.recommend_reply.as_deref(), Some("Use region B."));
     }
 
     #[tokio::test]
@@ -4300,6 +4579,7 @@ mod tests {
             owner_always_ask: Some(false),
             to_check: false,
             wrong_note: None,
+            brief: None,
         }
     }
 

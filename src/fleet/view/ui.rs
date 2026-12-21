@@ -358,6 +358,8 @@ pub struct Link {
     pub url: String,
     pub fg: Option<Color>,
     pub bold: bool,
+    /// Drawn underlined (the card's links in session text).
+    pub underlined: bool,
 }
 
 /// Whether a PR link from an agent may be shown and opened: a plain web link only. Anything else
@@ -400,6 +402,7 @@ fn file_links(
                 url,
                 fg: style.fg,
                 bold: style.add_modifier.contains(Modifier::BOLD),
+                underlined: false,
             }
         })
         .filter(|l| !l.text.is_empty())
@@ -911,6 +914,18 @@ fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     } else {
         grey()
     };
+    if input.is_empty() && !app.finding && app.mode == ViewMode::Assistant {
+        // The recommended reply, dim, as Claude Code shows its prompt suggestion.
+        // Only the reply: the footer has the keys.
+        if let Some(ghost) = app.assistant_ghost() {
+            let ghost = truncate(&ghost, input_room(width));
+            let line = Line::from(vec![
+                Span::styled(prefix, lead),
+                Span::styled(ghost, grey().add_modifier(Modifier::DIM)),
+            ]);
+            return (vec![line], (0, 2));
+        }
+    }
     if input.is_empty() {
         let assistant_hint;
         let hint = if app.finding {
@@ -1411,9 +1426,40 @@ struct List {
     selected_head: Option<Head>,
 }
 
+/// The Assistant mode as drawn: its list (from `offset`), or a card's body (from `offset`, in
+/// `body`), with "more" marks above and below when it scrolls.
+enum Assist {
+    List {
+        lines: Vec<Line<'static>>,
+        offset: usize,
+    },
+    Card {
+        lines: Vec<Line<'static>>,
+        body: Rect,
+        offset: usize,
+        up: bool,
+        down: bool,
+    },
+}
+
+/// Where a card of `total` lines goes in `area` scrolled to `scroll`: all of `area` from the
+/// top when it fits; else its body between two rows of its own, which say where there is more.
+fn card_window(area: Rect, total: usize, scroll: usize) -> (Rect, usize, bool, bool) {
+    let height = area.height as usize;
+    if total > height && height >= 3 {
+        let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+        let rows = body.height as usize;
+        let offset = scroll.min(total - rows);
+        (body, offset, offset > 0, offset + rows < total)
+    } else {
+        (area, 0, false, false)
+    }
+}
+
 /// One frame, worked out once: what goes where, for drawing and for [`Hit`].
 struct Model {
     areas: Areas,
+    assist: Option<Assist>,
     suggestions: Vec<super::model::Suggestion>,
     /// None on the machines screen.
     list: Option<List>,
@@ -1517,6 +1563,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 url,
                 fg,
                 bold: false,
+                underlined: false,
             });
         }
         hit.offset = offset;
@@ -1548,6 +1595,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                             url: pr.url.clone(),
                             fg,
                             bold: false,
+                            underlined: false,
                         });
                     }
                 }
@@ -1577,8 +1625,46 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             suggestions_area: suggestions,
         }
     });
+    let assist = (app.mode == ViewMode::Assistant).then(|| {
+        if app.assistant.card_open() {
+            let card = app.assistant_card_lines(width, now_ms);
+            let (body, offset, up, down) =
+                card_window(areas.list, card.lines.len(), app.assistant.card_scroll());
+            // Its links, where they are on screen.
+            for l in card.links {
+                let Some(y) = l
+                    .line
+                    .checked_sub(offset)
+                    .filter(|y| *y < body.height as usize)
+                else {
+                    continue;
+                };
+                hit.links.push(Link {
+                    x: body.x + l.col as u16,
+                    y: body.y + y as u16,
+                    text: l.text,
+                    url: l.url,
+                    fg: l.fg,
+                    bold: l.bold,
+                    underlined: true,
+                });
+            }
+            Assist::Card {
+                lines: card.lines,
+                body,
+                offset,
+                up,
+                down,
+            }
+        } else {
+            let (lines, selected) = app.assistant_lines(width, now_ms);
+            let offset = scroll_offset(selected, lines.len(), areas.list.height as usize);
+            Assist::List { lines, offset }
+        }
+    });
     let model = Model {
         areas,
+        assist,
         suggestions,
         list,
         peek,
@@ -1618,24 +1704,20 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     // it when no name is being renamed on screen.
     let mut renaming_shown = false;
     match m.list {
-        None if app.mode == ViewMode::Assistant => {
-            let (lines, selected) = if app.assistant.card_open() {
-                (app.assistant_card_lines(width, now_ms), 0)
-            } else {
-                app.assistant_lines(width, now_ms)
-            };
-            let height = a.list.height as usize;
-            let total = lines.len();
-            if app.assistant.card_open() && total > height && height >= 3 {
-                // A card taller than the screen: its body between two rows of its own, which
-                // say (dim) where there is more.
-                let body = Rect::new(a.list.x, a.list.y + 1, a.list.width, a.list.height - 2);
-                let rows = body.height as usize;
-                let offset = app.assistant.card_scroll().min(total - rows);
+        None if m.assist.is_some() => match m.assist {
+            Some(Assist::Card {
+                lines,
+                body,
+                offset,
+                up,
+                down,
+            }) => {
                 frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), body);
+                // At the card's right edge, not the terminal's.
+                let right = a.list.x + a.list.width.min(super::assistant::CARD_WIDTH as u16);
                 let mark = |frame: &mut Frame, text: &str, y: u16| {
                     let w = (text.chars().count() as u16).min(a.list.width);
-                    let at = Rect::new(a.list.right().saturating_sub(w + 1), y, w, 1);
+                    let at = Rect::new(right.saturating_sub(w + 1), y, w, 1);
                     frame.render_widget(
                         Paragraph::new(Line::styled(
                             text.to_owned(),
@@ -1644,21 +1726,18 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                         at,
                     );
                 };
-                if offset > 0 {
+                if up {
                     mark(frame, "↑ more", a.list.y);
                 }
-                if offset + rows < total {
+                if down {
                     mark(frame, "↓ more", a.list.bottom() - 1);
                 }
-            } else {
-                let offset = if app.assistant.card_open() {
-                    0
-                } else {
-                    scroll_offset(selected, total, height)
-                };
+            }
+            Some(Assist::List { lines, offset }) => {
                 frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
             }
-        }
+            None => {}
+        },
         None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),
         Some(list) => {
             frame.render_widget(

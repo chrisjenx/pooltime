@@ -19,8 +19,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::repo_project;
 use crate::config::{Care, Level};
-use crate::fleet::proto::{Confidence, StallKind};
+use crate::fleet::proto::{Confidence, ItemBrief, JudgeExample, StallKind};
 
 /// Longest reason copied into a `decisions.md` line.
 const REASON_MAX: usize = 160;
@@ -117,6 +118,10 @@ pub struct Item {
     /// that stores text). Apart from `owner_text`, so a later answer to a would-reply keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrong_note: Option<String>,
+    /// The judge's brief for the owner (kept, like the other text, only for a profile that
+    /// stores text). `None`: not judged, or by an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<ItemBrief>,
 }
 
 impl Item {
@@ -129,6 +134,55 @@ impl Item {
             ItemKind::WouldReply => true,
             ItemKind::Handled | ItemKind::Guessed => false,
         }
+    }
+}
+
+/// What the owner did with the last like items (same profile, project, kind of stall and
+/// to-check flag): the habit a card may repeat without a model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Habit {
+    /// How many like items it counts (at most [`HABIT_OF`]).
+    pub of: u32,
+    pub dismissed: u32,
+    pub answered: u32,
+    /// The owner's most frequent answer among them, in their latest words (only where text is
+    /// kept).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_reply: Option<String>,
+    pub top_count: u32,
+}
+
+/// How many like items a habit counts.
+pub const HABIT_OF: usize = 5;
+/// How many past stalls the judge is shown.
+pub const EXAMPLES_OF: usize = 6;
+/// The longest text of one in an example.
+const EXAMPLE_TEXT: usize = 240;
+
+/// An answer as two are compared: one line, any case, without end marks or Claude Code's
+/// "(Recommended)" mark.
+pub fn answer_key(text: &str) -> String {
+    text.replace("(Recommended)", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['.', '!', '?'])
+        .to_lowercase()
+}
+
+/// How the owner settled a closed item, for the habit and the judge's examples: `answered`,
+/// `agreed`, `dismissed`, `wrong` or `undone`. `None` when they didn't (it resolved without
+/// them, or is open).
+pub fn owner_settled(i: &Item) -> Option<&'static str> {
+    match (i.outcome, i.resolution) {
+        (Some(Outcome::Wrong), _) => Some("wrong"),
+        (Some(Outcome::Undone), _) | (_, Some(Resolution::Undone)) => Some("undone"),
+        (_, Some(Resolution::Dismissed)) => Some("dismissed"),
+        (Some(Outcome::Matched | Outcome::Kept), _) => Some("agreed"),
+        (_, Some(Resolution::Answered)) if i.owner_text.is_some() || !i.text_stored => {
+            Some("answered")
+        }
+        _ => None,
     }
 }
 
@@ -210,7 +264,16 @@ pub struct AssistantStore {
 const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project, name, level, \
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
-    safe_would_send, owner_always_ask, to_check, wrong_note";
+    safe_would_send, owner_always_ask, to_check, wrong_note, brief";
+
+/// Which settled items are like one: [`AssistantStore::settled_items`].
+struct Like<'a> {
+    profile: &'a str,
+    stall: StallKind,
+    project: Option<&'a str>,
+    to_check: Option<bool>,
+    since: u64,
+}
 
 /// The enum as its snake_case string.
 fn enc<T: Serialize>(v: &T) -> anyhow::Result<String> {
@@ -284,6 +347,10 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         owner_always_ask: row.get(27)?,
         to_check: row.get(28)?,
         wrong_note: row.get(29)?,
+        // A brief this version can't read is dropped, not an error: the card falls back.
+        brief: row
+            .get::<_, Option<String>>(30)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -434,6 +501,7 @@ impl AssistantStore {
             ("owner_always_ask", "INTEGER"),
             ("to_check", "INTEGER NOT NULL DEFAULT 0"),
             ("wrong_note", "TEXT"),
+            ("brief", "TEXT"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -483,7 +551,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -516,6 +584,11 @@ impl AssistantStore {
                 item.owner_always_ask,
                 item.to_check,
                 text(&item.wrong_note),
+                item.brief
+                    .as_ref()
+                    .filter(|_| keep)
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -557,6 +630,179 @@ impl AssistantStore {
         ))?;
         let rows = st.query_map([sid], item_from_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Items of `profile` for a stall of `stall`, made since `since`, that the owner settled
+    /// ([`owner_settled`]), newest settled first: at most `limit` of those `keep` picks. With
+    /// `project`, only that repo's ([`repo_project`]: rows that named a folder of it count too);
+    /// with `to_check`, only items listed there or not. One query, read row by row until
+    /// `limit`.
+    fn settled_items(
+        &self,
+        like: Like<'_>,
+        limit: usize,
+        keep: impl Fn(&Item) -> bool,
+    ) -> anyhow::Result<Vec<Item>> {
+        let mut sql = format!(
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE profile = ?1 AND stall = ?2 \
+             AND created_at >= ?3 AND resolved_at IS NOT NULL"
+        );
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(like.profile.to_owned()),
+            Box::new(enc(&like.stall)?),
+            Box::new(like.since as i64),
+        ];
+        if let Some(p) = like.project {
+            // The repo itself, or a folder in it ('0' sorts right after '/').
+            args.push(Box::new(p.to_owned()));
+            let n = args.len();
+            sql.push_str(&format!(
+                " AND (project = ?{n} OR (project >= ?{n} || '/' AND project < ?{n} || '0'))"
+            ));
+        }
+        if let Some(t) = like.to_check {
+            args.push(Box::new(t));
+            sql.push_str(&format!(" AND to_check = ?{}", args.len()));
+        }
+        sql.push_str(" ORDER BY resolved_at DESC, id DESC");
+        let conn = self.conn();
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(
+            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+            item_from_row,
+        )?;
+        let mut out = Vec::new();
+        for i in rows {
+            let i = i?;
+            let same_repo = like.project.is_none_or(|p| repo_project(&i.project) == p);
+            if same_repo && owner_settled(&i).is_some() && keep(&i) {
+                out.push(i);
+                if out.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The owner's habit for items like `item` since `since`: what they did with the last
+    /// [`HABIT_OF`] of the same profile, project, kind of stall and to-check flag. `None` when
+    /// there are none, or one of them was marked wrong or undone (a habit that went wrong once
+    /// isn't repeated).
+    pub fn habit(&self, item: &Item, since: u64) -> anyhow::Result<Option<Habit>> {
+        let project = repo_project(&item.project);
+        let like = self.settled_items(
+            Like {
+                profile: &item.profile,
+                stall: item.stall,
+                project: Some(&project),
+                to_check: Some(item.to_check),
+                since,
+            },
+            HABIT_OF,
+            |i| i.id != item.id,
+        )?;
+        if like.is_empty()
+            || like
+                .iter()
+                .any(|i| matches!(owner_settled(i), Some("wrong" | "undone")))
+        {
+            return Ok(None);
+        }
+        let dismissed = like
+            .iter()
+            .filter(|i| owner_settled(i) == Some("dismissed"))
+            .count() as u32;
+        // The answers in the owner's own words, newest first: the most frequent wins, a tie goes
+        // to the newest. A reply of the assistant's they let stand is no words of theirs.
+        let words: Vec<&str> = like
+            .iter()
+            .filter(|i| matches!(owner_settled(i), Some("answered" | "agreed")))
+            .filter_map(|i| i.owner_text.as_deref())
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        let answered = like
+            .iter()
+            .filter(|i| matches!(owner_settled(i), Some("answered" | "agreed")))
+            .count() as u32;
+        let mut top: Option<(&str, u32)> = None;
+        for w in &words {
+            let n = words
+                .iter()
+                .filter(|o| answer_key(o) == answer_key(w))
+                .count() as u32;
+            if top.is_none_or(|(_, best)| n > best) {
+                top = Some((w, n));
+            }
+        }
+        Ok(Some(Habit {
+            of: like.len() as u32,
+            dismissed,
+            answered,
+            top_reply: top.map(|(w, _)| w.trim().to_owned()),
+            top_count: top.map_or(0, |(_, n)| n),
+        }))
+    }
+
+    /// The judge's examples for a stall of `stall` in `project` ([`JudgeExample`]): up to
+    /// [`EXAMPLES_OF`] items of `profile` only (profiles are separate tenants) whose text is
+    /// kept, settled by the owner since `since`. Those marked wrong come first (they teach the
+    /// most), then the same project, then the same kind of stall in the profile's other
+    /// projects; newest first within each. Every text is cut to [`EXAMPLE_TEXT`] characters.
+    pub fn judge_examples(
+        &self,
+        profile: &str,
+        project: &str,
+        stall: StallKind,
+        since: u64,
+        now: u64,
+    ) -> anyhow::Result<Vec<JudgeExample>> {
+        let project = repo_project(project);
+        let mut like = self.settled_items(
+            Like {
+                profile,
+                stall,
+                project: None,
+                to_check: None,
+                since,
+            },
+            200,
+            |i| i.text_stored,
+        )?;
+        // Stable: newest first stays within each group.
+        like.sort_by_key(|i| {
+            (
+                owner_settled(i) != Some("wrong"),
+                repo_project(&i.project) != project,
+            )
+        });
+        let cut = |t: &Option<String>| {
+            t.as_deref()
+                .map(|t| {
+                    t.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(EXAMPLE_TEXT)
+                        .collect::<String>()
+                })
+                .filter(|t| !t.trim().is_empty())
+        };
+        Ok(like
+            .iter()
+            .take(EXAMPLES_OF)
+            .map(|i| JudgeExample {
+                project: repo_project(&i.project),
+                stall: enc(&i.stall).unwrap_or_default(),
+                days_ago: now.saturating_sub(i.created_at) / (24 * 3600 * 1000),
+                asked: cut(&i.question),
+                would_have_said: cut(&i.reply),
+                owner: owner_settled(i).unwrap_or_default().to_owned(),
+                owner_text: cut(&i.owner_text),
+                note: cut(&i.wrong_note),
+            })
+            .collect())
     }
 
     /// Whether session `sid` has any item, open or resolved, for the stall `fp`.
@@ -1194,6 +1440,7 @@ pub(crate) mod tests {
             owner_always_ask: None,
             to_check: false,
             wrong_note: None,
+            brief: None,
         }
     }
 
@@ -1595,6 +1842,247 @@ pub(crate) mod tests {
             [3]
         );
         assert!(s.activity(10, None, Some("nobody")).unwrap().is_empty());
+    }
+
+    /// A closed like item of `held`'s project and stall, settled `how` at `at`.
+    fn settled(s: &AssistantStore, at: u64, how: &str, text: Option<&str>) -> i64 {
+        let id = s
+            .insert_item(&Item {
+                created_at: at,
+                ..held(&format!("s{at}"), &format!("f{at}"))
+            })
+            .unwrap();
+        match how {
+            "answered" => {
+                s.resolve(id, Resolution::Answered, at).unwrap();
+                s.set_owner_text(id, text.unwrap()).unwrap();
+            }
+            "dismissed" => s.resolve(id, Resolution::Dismissed, at).unwrap(),
+            "wrong" => {
+                s.resolve(id, Resolution::Answered, at).unwrap();
+                s.set_owner_text(id, text.unwrap()).unwrap();
+                s.set_outcome(id, Outcome::Wrong).unwrap();
+            }
+            "without" => s.resolve(id, Resolution::ResolvedWithoutYou, at).unwrap(),
+            _ => unreachable!(),
+        }
+        id
+    }
+
+    #[test]
+    fn a_habit_counts_the_owners_last_like_answers() {
+        let (s, _d) = store();
+        let open = s.insert_item(&held("s-now", "f-now")).unwrap();
+        let open = s.item(open).unwrap().unwrap();
+        assert_eq!(s.habit(&open, 0).unwrap(), None, "no record yet");
+        settled(&s, 10, "answered", Some("Merge it."));
+        settled(&s, 11, "without", None);
+        settled(&s, 12, "answered", Some("merge  it"));
+        settled(&s, 13, "dismissed", None);
+        settled(&s, 14, "answered", Some("Close it"));
+        settled(&s, 15, "answered", Some("Merge it"));
+        // Another project and another stall don't count.
+        s.insert_item(&Item {
+            project: "o/other".into(),
+            created_at: 16,
+            ..held("s-o", "f-o")
+        })
+        .and_then(|id| s.resolve(id, Resolution::Dismissed, 16))
+        .unwrap();
+        let h = s.habit(&open, 0).unwrap().unwrap();
+        assert_eq!(
+            h,
+            Habit {
+                of: 5,
+                dismissed: 1,
+                answered: 4,
+                top_reply: Some("Merge it".into()),
+                top_count: 3,
+            }
+        );
+        // Older than `since`: left out.
+        assert_eq!(s.habit(&open, 14).unwrap().unwrap().of, 2);
+        // One marked wrong among the last five: no habit.
+        settled(&s, 17, "wrong", Some("Merge it"));
+        assert_eq!(s.habit(&open, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_habit_finds_like_items_past_many_newer_ones_and_in_folders_of_the_repo() {
+        let (s, _d) = store();
+        let open = s.insert_item(&held("s-now", "f-now")).unwrap();
+        let open = s.item(open).unwrap().unwrap();
+        // Three like answers, one filed under a folder of the repo (as rows before #234 were).
+        settled(&s, 10, "answered", Some("Close it"));
+        settled(&s, 11, "answered", Some("Close it"));
+        let folder = s
+            .insert_item(&Item {
+                project: "o/shop-app/.claude/worktrees/w1".into(),
+                created_at: 12,
+                ..held("s-f", "f-f")
+            })
+            .unwrap();
+        s.resolve(folder, Resolution::Answered, 12).unwrap();
+        s.set_owner_text(folder, "Close it").unwrap();
+        // Then 600 newer settled items of other projects, and of another stall here.
+        for n in 0..600u64 {
+            let other = if n % 2 == 0 {
+                Item {
+                    project: format!("o/other-{n}"),
+                    created_at: 100 + n,
+                    ..held(&format!("s-o{n}"), &format!("f-o{n}"))
+                }
+            } else {
+                Item {
+                    stall: StallKind::Offer,
+                    created_at: 100 + n,
+                    ..held(&format!("s-o{n}"), &format!("f-o{n}"))
+                }
+            };
+            let id = s.insert_item(&other).unwrap();
+            s.resolve(id, Resolution::Dismissed, 100 + n).unwrap();
+        }
+        // A repo whose name only starts the same: not this one.
+        let lookalike = s
+            .insert_item(&Item {
+                project: "o/shop-app-old".into(),
+                created_at: 900,
+                ..held("s-l", "f-l")
+            })
+            .unwrap();
+        s.resolve(lookalike, Resolution::Dismissed, 900).unwrap();
+        let h = s.habit(&open, 0).unwrap().unwrap();
+        assert_eq!((h.of, h.dismissed, h.top_count), (3, 0, 3), "{h:?}");
+        assert_eq!(h.top_reply.as_deref(), Some("Close it"));
+    }
+
+    #[test]
+    fn a_reply_of_the_assistants_let_stand_is_no_words_of_the_owners() {
+        let (s, _d) = store();
+        let open = s.insert_item(&held("s-now", "f-now")).unwrap();
+        let open = s.item(open).unwrap().unwrap();
+        for at in 10..13 {
+            let id = s
+                .insert_item(&Item {
+                    kind: ItemKind::Handled,
+                    reply: Some("Merge it".into()),
+                    created_at: at,
+                    ..held(&format!("s{at}"), &format!("f{at}"))
+                })
+                .unwrap();
+            s.resolve(id, Resolution::ResolvedWithoutYou, at).unwrap();
+            s.set_outcome(id, Outcome::Kept).unwrap();
+        }
+        let h = s.habit(&open, 0).unwrap().unwrap();
+        assert_eq!(h.of, 3);
+        assert_eq!(h.top_reply, None, "{h:?}");
+        assert_eq!(h.top_count, 0);
+    }
+
+    #[test]
+    fn judge_examples_put_a_wrong_one_first_then_this_project() {
+        let (s, _d) = store();
+        settled(&s, 10, "answered", Some("Use sqlite"));
+        settled(&s, 11, "wrong", Some("Use postgres"));
+        // Another project, newer: after this project's.
+        let other = s
+            .insert_item(&Item {
+                project: "o/other".into(),
+                created_at: 12,
+                ..held("s-o", "f-o")
+            })
+            .unwrap();
+        s.resolve(other, Resolution::Dismissed, 12).unwrap();
+        settled(&s, 13, "answered", Some(&"long ".repeat(100)));
+        // Another profile, or text not kept: never.
+        let work = s
+            .insert_item(&Item {
+                profile: "claude-work".into(),
+                created_at: 14,
+                ..held("s-w", "f-w")
+            })
+            .unwrap();
+        s.resolve(work, Resolution::Dismissed, 14).unwrap();
+        let bare = s
+            .insert_item(&Item {
+                text_stored: false,
+                created_at: 15,
+                ..held("s-b", "f-b")
+            })
+            .unwrap();
+        s.resolve(bare, Resolution::Dismissed, 15).unwrap();
+        let ex = s
+            .judge_examples(
+                "default",
+                "o/shop-app",
+                StallKind::Question,
+                0,
+                2 * 86_400_000,
+            )
+            .unwrap();
+        let owners: Vec<(&str, &str)> = ex
+            .iter()
+            .map(|e| (e.owner.as_str(), e.project.as_str()))
+            .collect();
+        assert_eq!(
+            owners,
+            vec![
+                ("wrong", "o/shop-app"),
+                ("answered", "o/shop-app"),
+                ("answered", "o/shop-app"),
+                ("dismissed", "o/other"),
+            ]
+        );
+        assert_eq!(ex[1].owner_text.as_ref().unwrap().chars().count(), 240);
+        assert_eq!(ex[0].asked.as_deref(), Some("Use postgres or sqlite?"));
+        assert_eq!(ex[0].days_ago, 1);
+        // Another kind of stall: none.
+        assert!(s
+            .judge_examples("default", "o/shop-app", StallKind::Offer, 0, 0)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn the_brief_is_kept_only_with_the_text() {
+        let (s, d) = store();
+        let brief = ItemBrief {
+            summary: Some("UNIQUE-BRIEF-TEXT is done.".into()),
+            recommend_action: Some("reply".into()),
+            recommend_reply: Some("Ship it".into()),
+            ..ItemBrief::default()
+        };
+        let kept = s
+            .insert_item(&Item {
+                brief: Some(brief.clone()),
+                ..held("s1", "f1")
+            })
+            .unwrap();
+        assert_eq!(s.item(kept).unwrap().unwrap().brief, Some(brief.clone()));
+        let dropped = s
+            .insert_item(&Item {
+                text_stored: false,
+                brief: Some(ItemBrief {
+                    summary: Some("UNIQUE-SECRET-BRIEF".into()),
+                    ..brief
+                }),
+                ..held("s2", "f2")
+            })
+            .unwrap();
+        assert_eq!(s.item(dropped).unwrap().unwrap().brief, None);
+        // Older rows (and a brief this version can't read) have none.
+        s.conn()
+            .execute(
+                "UPDATE assistant_items SET brief = 'not json' WHERE id = ?1",
+                [kept],
+            )
+            .unwrap();
+        assert_eq!(s.item(kept).unwrap().unwrap().brief, None);
+        drop(s);
+        let bytes = std::fs::read(d.path().join("fleet.db")).unwrap();
+        assert!(!bytes
+            .windows(b"UNIQUE-SECRET".len())
+            .any(|w| w == b"UNIQUE-SECRET"));
     }
 
     #[test]

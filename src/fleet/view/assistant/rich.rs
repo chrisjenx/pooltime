@@ -1,0 +1,885 @@
+//! Session text on the Assistant card, with its links: a markdown link shows its label and opens
+//! its address, a bare web address, a file path or one of the session's PR numbers opens what it
+//! names, each underlined. Files open through the session's link target ([`App::link_target`]:
+//! `file://` on this machine, the view's loopback link server for another), so a remote
+//! session's `file://` address is never shown or opened as it is.
+//!
+//! Addresses are only ever ones [`safe_url`] passed or that [`links`] made (percent-encoded), and
+//! shown text has no control characters: session text can't put an escape into the OSC 8
+//! sequence the view paints over each link.
+//!
+//! [`App::link_target`]: crate::fleet::view::app::App::link_target
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::super::links::{self, Target};
+use super::super::ui::{safe_url, tone_color};
+use crate::fleet::proto::PrInfo;
+
+/// Where a run of text links to, and the colour it keeps (a PR number keeps its PR's).
+#[derive(Clone, Debug, PartialEq)]
+pub struct To {
+    pub url: String,
+    pub fg: Option<Color>,
+}
+
+/// A run of text, linked or not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub text: String,
+    pub to: Option<To>,
+}
+
+impl Piece {
+    fn plain(text: impl Into<String>) -> Piece {
+        Piece {
+            text: text.into(),
+            to: None,
+        }
+    }
+
+    /// Its width on screen, as ratatui draws it (a wide character takes two columns).
+    fn width(&self) -> usize {
+        self.text.width()
+    }
+}
+
+/// A word: the pieces it is made of, with no space between them.
+type Word = Vec<Piece>;
+
+/// What a session's text on the card links to: its files (none when the session isn't in the
+/// fleet or the link server couldn't start: then nothing is linked but web addresses and PRs)
+/// and its pull requests.
+#[derive(Clone, Copy, Default)]
+pub struct Linker<'a> {
+    pub target: Option<&'a Target>,
+    pub prs: &'a [PrInfo],
+}
+
+impl Linker<'_> {
+    /// `text` (one line of it: line breaks count as spaces) as words: markdown links become
+    /// their labels, linked to their address where it may be opened; bare web addresses, file
+    /// paths and the session's PR numbers are linked.
+    pub fn words(&self, text: &str) -> Vec<Word> {
+        let mut words: Vec<Word> = Vec::new();
+        let mut cur: Word = Vec::new();
+        // Whether `cur` holds only text outside any markdown link (it is then looked at for
+        // bare addresses as a whole).
+        let mut bare = true;
+        let flush = |cur: &mut Word, bare: &mut bool, words: &mut Vec<Word>| {
+            if cur.is_empty() {
+                return;
+            }
+            let word = std::mem::take(cur);
+            if *bare {
+                let text: String = word.iter().map(|p| p.text.as_str()).collect();
+                words.push(self.bare(&text));
+            } else {
+                words.push(word);
+            }
+            *bare = true;
+        };
+        let add = |cur: &mut Word, text: &str, to: Option<&To>| match cur.last_mut() {
+            Some(last) if last.to.as_ref() == to => last.text.push_str(text),
+            _ => cur.push(Piece {
+                text: text.to_owned(),
+                to: to.cloned(),
+            }),
+        };
+        for (seg, link) in segments(text) {
+            let to = link.as_ref().and_then(|addr| self.address(addr));
+            let shown = match (&to, &link) {
+                // A label that looks like an address of its own shows where it really goes.
+                (Some((_, real)), Some(_)) if misleads(&seg, real) => real.clone(),
+                _ => seg,
+            };
+            // A `file://` address is never shown as it is, only the path it names.
+            let shown = no_file_scheme(&shown);
+            let to = to.map(|(to, _)| to);
+            for (n, part) in shown.split(char::is_whitespace).enumerate() {
+                if n > 0 {
+                    flush(&mut cur, &mut bare, &mut words);
+                }
+                let part: String = part.chars().filter(|c| !c.is_control()).collect();
+                if part.is_empty() {
+                    continue;
+                }
+                if link.is_some() {
+                    bare = false;
+                }
+                add(&mut cur, &part, to.as_ref());
+            }
+        }
+        flush(&mut cur, &mut bare, &mut words);
+        words
+    }
+
+    /// A markdown link's address, opened from the view: a plain web link as it is, a file
+    /// through the session's target; with what it names (the address, or the file's path).
+    fn address(&self, addr: &str) -> Option<(To, String)> {
+        let addr = addr.trim();
+        if addr.starts_with("http://") || addr.starts_with("https://") {
+            return safe_url(addr).then(|| {
+                (
+                    To {
+                        url: addr.to_owned(),
+                        fg: None,
+                    },
+                    addr.to_owned(),
+                )
+            });
+        }
+        let (url, path) = links::address(addr, self.target?)?;
+        Some((To { url, fg: None }, path))
+    }
+
+    /// A word outside any markdown link: a web address, one of the session's PR numbers, or
+    /// the file paths it holds, linked; the rest plain.
+    fn bare(&self, word: &str) -> Word {
+        // A `file://` address shows as the path it names (and links as that path).
+        let word = &no_file_scheme(word);
+        let lead_len = word
+            .char_indices()
+            .find(|(_, c)| !matches!(c, '(' | '<' | '"' | '\'' | '`'))
+            .map_or(word.len(), |(i, _)| i);
+        let (lead, rest) = word.split_at(lead_len);
+        let core_len = rest
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', '"', '\'', '`'])
+            .len();
+        let (core, tail) = rest.split_at(core_len);
+        let around = |linked: Piece| -> Word {
+            let mut w = Vec::new();
+            if !lead.is_empty() {
+                w.push(Piece::plain(lead));
+            }
+            w.push(linked);
+            if !tail.is_empty() {
+                w.push(Piece::plain(tail));
+            }
+            w
+        };
+        if (core.starts_with("https://") || core.starts_with("http://")) && safe_url(core) {
+            return around(Piece {
+                text: core.to_owned(),
+                to: Some(To {
+                    url: core.to_owned(),
+                    fg: None,
+                }),
+            });
+        }
+        if let Some(n) = core.strip_prefix('#').and_then(|n| n.parse::<u64>().ok()) {
+            if let Some(p) = self.prs.iter().find(|p| p.number == n && safe_url(&p.url)) {
+                return around(Piece {
+                    text: core.to_owned(),
+                    to: Some(To {
+                        url: p.url.clone(),
+                        fg: Some(tone_color(super::super::model::pr_tone(p))),
+                    }),
+                });
+            }
+        }
+        let Some(target) = self.target else {
+            return vec![Piece::plain(word)];
+        };
+        let mut out = Vec::new();
+        let mut at = 0;
+        for (start, len, url) in links::refs(word, target) {
+            if start > at {
+                out.push(Piece::plain(&word[at..start]));
+            }
+            out.push(Piece {
+                text: word[start..start + len].to_owned(),
+                to: Some(To { url, fg: None }),
+            });
+            at = start + len;
+        }
+        if at < word.len() {
+            out.push(Piece::plain(&word[at..]));
+        }
+        out
+    }
+}
+
+/// `text` cut into runs outside and inside markdown links (`[label](address)`): each run's text
+/// and, for a link's label, its address.
+fn segments(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let found = after.find(']').and_then(|close| {
+            let label = &after[..close];
+            let tail = after[close + 1..].strip_prefix('(')?;
+            // One level of parentheses inside the address.
+            let mut depth = 0usize;
+            let end = tail.char_indices().find_map(|(i, c)| match c {
+                '(' => {
+                    depth += 1;
+                    None
+                }
+                ')' if depth == 0 => Some(i),
+                ')' => {
+                    depth -= 1;
+                    None
+                }
+                _ => None,
+            })?;
+            let addr = tail[..end].trim();
+            // `<address>` and a `"title"` after it, as markdown allows.
+            let addr = addr.split(" \"").next().unwrap_or(addr).trim();
+            let addr = addr
+                .strip_prefix('<')
+                .and_then(|a| a.strip_suffix('>'))
+                .unwrap_or(addr);
+            (!label.contains('[') && !addr.is_empty() && !addr.contains(char::is_whitespace)).then(
+                || {
+                    let used = open + 1 + close + 1 + 1 + end + 1;
+                    (label.to_owned(), addr.to_owned(), used)
+                },
+            )
+        });
+        match found {
+            Some((label, addr, used)) => {
+                plain.push_str(&rest[..open]);
+                if !plain.is_empty() {
+                    out.push((std::mem::take(&mut plain), None));
+                }
+                out.push((label, Some(addr)));
+                rest = &rest[used..];
+            }
+            None => {
+                plain.push_str(&rest[..open + 1]);
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() {
+        out.push((plain, None));
+    }
+    out
+}
+
+/// Whether a link's label reads as an address of its own.
+fn looks_like_address(label: &str) -> bool {
+    let l = label.trim();
+    l.contains("://") || l.starts_with('/') || l.starts_with("~/") || l.starts_with("www.")
+}
+
+/// Whether a link's label would mislead about where it goes (`real`, the address or the path
+/// it names): it reads as an address that isn't that one. A label like a host and path
+/// (`github.com/o/r/pull/9`) on a web link counts unless the link goes there.
+fn misleads(label: &str, real: &str) -> bool {
+    let l = label.trim();
+    if l == real {
+        return false;
+    }
+    if looks_like_address(l) {
+        return true;
+    }
+    let web = real.starts_with("https://") || real.starts_with("http://");
+    if !(web && looks_like_host(l)) {
+        return false;
+    }
+    let bare = |s: &str| {
+        let s = s.split_once("://").map_or(s, |(_, r)| r);
+        s.strip_prefix("www.").unwrap_or(s).to_ascii_lowercase()
+    };
+    let (l, real) = (bare(l), bare(real));
+    let goes_there = real.strip_prefix(&l).is_some_and(|rest| {
+        rest.is_empty() || l.ends_with('/') || rest.starts_with(['/', '?', '#'])
+    });
+    !goes_there
+}
+
+/// Whether `label` reads as a host, perhaps with a path: `github.com/o/r`, `bank.example`. Any
+/// dotted name is one unless it ends in a file's extension: a file name (`main.rs`,
+/// `README.md`, `Cargo.toml`) is not.
+fn looks_like_host(label: &str) -> bool {
+    /// Extensions a file name ends in, that a host never has.
+    const FILE_EXTS: &[&str] = &[
+        "rs",
+        "md",
+        "toml",
+        "json",
+        "yaml",
+        "yml",
+        "txt",
+        "lock",
+        "py",
+        "js",
+        "ts",
+        "tsx",
+        "jsx",
+        "mjs",
+        "cjs",
+        "kt",
+        "kts",
+        "java",
+        "swift",
+        "go",
+        "rb",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "html",
+        "htm",
+        "css",
+        "scss",
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "svg",
+        "webp",
+        "pdf",
+        "csv",
+        "tsv",
+        "log",
+        "sql",
+        "xml",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "hpp",
+        "m",
+        "mm",
+        "gradle",
+        "lua",
+        "zig",
+        "ex",
+        "exs",
+        "dart",
+        "vue",
+        "env",
+        "cfg",
+        "ini",
+        "conf",
+        "lockb",
+        "patch",
+        "diff",
+        "tar",
+        "gz",
+        "tgz",
+        "zip",
+        "wasm",
+        "proto",
+        "graphql",
+        "ipynb",
+        "rst",
+        "adoc",
+        "plist",
+        "pem",
+        "crt",
+        "key",
+        "pub",
+        "bak",
+        "tmp",
+        "dockerfile",
+        "mk",
+        "cmake",
+        "nix",
+        "tf",
+    ];
+    if label.is_empty() || label.contains(char::is_whitespace) {
+        return false;
+    }
+    let host = label.split('/').next().unwrap_or("");
+    let parts: Vec<&str> = host.split('.').collect();
+    let tld = parts
+        .last()
+        .map(|t| t.to_ascii_lowercase())
+        .unwrap_or_default();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && !FILE_EXTS.contains(&tld.as_str())
+}
+
+/// `text` with every `file://` address as the path it names: `file:///a/b` and
+/// `file://host/a/b` read `/a/b`.
+fn no_file_scheme(text: &str) -> String {
+    const SCHEME: &str = "file://";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.to_ascii_lowercase().find(SCHEME) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + SCHEME.len()..];
+        // The host, if any, up to the path.
+        let path_at = after
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(after.len());
+        rest = &after[path_at..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `text` with its markdown links as their labels, for reading (a sentence of it in a brief).
+pub fn plain_text(text: &str) -> String {
+    segments(text).into_iter().map(|(t, _)| t).collect()
+}
+
+/// `words` broken into lines of at most `width` columns at spaces (a longer word is cut); a
+/// space between two words of the same link belongs to it. With `max`, at most that many lines,
+/// the last ending in `…` when there was more.
+pub fn wrap(words: &[Word], width: usize, max: Option<usize>) -> Vec<Vec<Piece>> {
+    let width = width.max(1);
+    let mut lines: Vec<Vec<Piece>> = Vec::new();
+    let mut line: Vec<Piece> = Vec::new();
+    let mut used = 0usize;
+    let push_word = |line: &mut Vec<Piece>, used: &mut usize, word: &Word| {
+        if !line.is_empty() {
+            let same = line
+                .last()
+                .and_then(|p| p.to.as_ref())
+                .is_some_and(|to| word.first().and_then(|p| p.to.as_ref()) == Some(to));
+            match line.last_mut() {
+                Some(last) if same || last.to.is_none() => last.text.push(' '),
+                _ => line.push(Piece::plain(" ")),
+            }
+            *used += 1;
+        }
+        for p in word {
+            match line.last_mut() {
+                Some(last) if last.to == p.to => last.text.push_str(&p.text),
+                _ => line.push(p.clone()),
+            }
+            *used += p.width();
+        }
+    };
+    for word in words {
+        let w: usize = word.iter().map(Piece::width).sum();
+        if w > width {
+            // Cut into rows of `width`, each piece keeping its link.
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            let mut row: Vec<Piece> = Vec::new();
+            let mut row_used = 0;
+            for p in word {
+                for c in p.text.chars() {
+                    let cw = c.width().unwrap_or(0);
+                    if row_used + cw > width && !row.is_empty() {
+                        lines.push(std::mem::take(&mut row));
+                        row_used = 0;
+                    }
+                    match row.last_mut() {
+                        Some(last) if last.to == p.to => last.text.push(c),
+                        _ => row.push(Piece {
+                            text: c.to_string(),
+                            to: p.to.clone(),
+                        }),
+                    }
+                    row_used += cw;
+                }
+            }
+            line = row;
+            used = row_used;
+            continue;
+        }
+        if !line.is_empty() && used + 1 + w > width {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        push_word(&mut line, &mut used, word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if let Some(max) = max {
+        if lines.len() > max {
+            lines.truncate(max.max(1));
+            let last = lines.last_mut().expect("at least one line");
+            let mut room = width.saturating_sub(1);
+            let mut kept: Vec<Piece> = Vec::new();
+            for p in last.drain(..) {
+                if room == 0 {
+                    break;
+                }
+                let mut text = String::new();
+                for c in p.text.chars() {
+                    let cw = c.width().unwrap_or(0);
+                    if cw > room {
+                        room = 0;
+                        break;
+                    }
+                    room -= cw;
+                    text.push(c);
+                }
+                kept.push(Piece { text, to: p.to });
+            }
+            // No dangling space before the mark.
+            if let Some(p) = kept.last_mut() {
+                let t = p.text.trim_end().to_owned();
+                p.text = t;
+            }
+            kept.retain(|p| !p.text.is_empty());
+            kept.push(Piece::plain("…"));
+            *last = kept;
+        }
+    }
+    lines
+}
+
+/// A link on the card: where it is drawn among the card's lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardLink {
+    pub line: usize,
+    pub col: usize,
+    pub text: String,
+    pub url: String,
+    pub fg: Option<Color>,
+    pub bold: bool,
+}
+
+/// The card's lines and the links on them.
+#[derive(Clone, Debug, Default)]
+pub struct CardLines {
+    pub lines: Vec<Line<'static>>,
+    pub links: Vec<CardLink>,
+}
+
+impl CardLines {
+    pub fn push(&mut self, line: Line<'static>) {
+        self.lines.push(line);
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// One line: `lead`, then `pieces` in `style`, the linked ones underlined.
+    pub fn rich(&mut self, lead: Vec<Span<'static>>, pieces: Vec<Piece>, style: Style) {
+        let mut col: usize = lead.iter().map(Span::width).sum();
+        let mut spans = lead;
+        for p in pieces {
+            let w = p.width();
+            match p.to {
+                Some(to) => {
+                    let mut s = style.add_modifier(Modifier::UNDERLINED);
+                    if let Some(fg) = to.fg {
+                        s = s.fg(fg);
+                    }
+                    self.links.push(CardLink {
+                        line: self.lines.len(),
+                        col,
+                        text: p.text.clone(),
+                        url: to.url,
+                        fg: s.fg,
+                        bold: s.add_modifier.contains(Modifier::BOLD),
+                    });
+                    spans.push(Span::styled(p.text, s));
+                }
+                None => spans.push(Span::styled(p.text, style)),
+            }
+            col += w;
+        }
+        self.lines.push(Line::from(spans));
+    }
+
+    /// `right` at the right of the last line, ending at column `end` (at least two spaces
+    /// after what is there).
+    pub fn right_align(&mut self, right: Vec<Span<'static>>, end: usize) {
+        let Some(last) = self.lines.last_mut() else {
+            return;
+        };
+        let rw: usize = right.iter().map(Span::width).sum();
+        let used = last.width();
+        last.spans
+            .push(Span::raw(" ".repeat(end.saturating_sub(used + rw).max(2))));
+        last.spans.extend(right);
+    }
+
+    /// [`CardLines::wrapped`] with `right` at the right of its first line, ending at column
+    /// `end` (`(width, end)`); the text wraps short of it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrapped_right(
+        &mut self,
+        first: Vec<Span<'static>>,
+        next: Vec<Span<'static>>,
+        text: &str,
+        linker: Linker,
+        (width, end): (usize, usize),
+        right: Vec<Span<'static>>,
+        style: Style,
+    ) {
+        let rw: usize = right.iter().map(Span::width).sum();
+        let w = if rw > 0 {
+            width.saturating_sub(rw + 2).max(8)
+        } else {
+            width
+        };
+        let words = linker.words(text);
+        for (n, l) in wrap(&words, w, None).into_iter().enumerate() {
+            let lead = if n == 0 { first.clone() } else { next.clone() };
+            self.rich(lead, l, style);
+            if n == 0 && rw > 0 {
+                self.right_align(right.clone(), end);
+            }
+        }
+    }
+
+    /// `text` wrapped at `width`, its first line after `first` and the others after `next`
+    /// (at most `max` lines).
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrapped(
+        &mut self,
+        first: Vec<Span<'static>>,
+        next: Vec<Span<'static>>,
+        text: &str,
+        linker: Linker,
+        width: usize,
+        max: Option<usize>,
+        style: Style,
+    ) {
+        let words = linker.words(text);
+        for (n, l) in wrap(&words, width, max).into_iter().enumerate() {
+            let lead = if n == 0 { first.clone() } else { next.clone() };
+            self.rich(lead, l, style);
+        }
+    }
+}
+
+impl Extend<Line<'static>> for CardLines {
+    fn extend<T: IntoIterator<Item = Line<'static>>>(&mut self, iter: T) {
+        self.lines.extend(iter);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(line: &[Piece]) -> Vec<(String, Option<String>)> {
+        line.iter()
+            .map(|p| (p.text.clone(), p.to.as_ref().map(|t| t.url.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn a_markdown_link_shows_its_label_and_hides_its_address() {
+        let target = Target::local("/home/u/repo");
+        let l = Linker {
+            target: Some(&target),
+            prs: &[],
+        };
+        let words = l.words(
+            "see [the shot](file:///home/u/repo/a%20b.png) and [docs](https://example.com/x).",
+        );
+        let line = wrap(&words, 80, None).remove(0);
+        let shown: String = line.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(shown, "see the shot and docs.");
+        let t = texts(&line);
+        assert!(t.contains(&(
+            "the shot".into(),
+            Some("file:///home/u/repo/a%20b.png".into())
+        )));
+        assert!(t.contains(&("docs".into(), Some("https://example.com/x".into()))));
+    }
+
+    #[test]
+    fn a_remote_sessions_file_link_goes_to_the_loopback_server() {
+        let target = Target {
+            base: Some("http://127.0.0.1:9/tok/m/s".into()),
+            cwd: "/home/u/repo".into(),
+        };
+        let l = Linker {
+            target: Some(&target),
+            prs: &[],
+        };
+        let words = l.words("[shot.png](file:///home/u/repo/shot.png) and src/app.rs:12");
+        let urls: Vec<String> = words
+            .iter()
+            .flatten()
+            .filter_map(|p| p.to.as_ref().map(|t| t.url.clone()))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "http://127.0.0.1:9/tok/m/s/home/u/repo/shot.png",
+                "http://127.0.0.1:9/tok/m/s/home/u/repo/src/app.rs?line=12#L12"
+            ]
+        );
+        assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
+    }
+
+    #[test]
+    fn without_a_target_files_stay_plain_and_other_schemes_show_only_the_label() {
+        let l = Linker::default();
+        let words = l
+            .words("[shot](file:///x/y.png) [mail](mailto:a@example.com) [x](javascript:alert(1))");
+        let line = wrap(&words, 80, None).remove(0);
+        assert_eq!(texts(&line), [("shot mail x".to_owned(), None::<String>)]);
+    }
+
+    #[test]
+    fn a_label_that_pretends_to_be_another_address_shows_the_real_one() {
+        let l = Linker::default();
+        let words = l.words("[https://good.example](https://evil.example/x)");
+        let shown: String = words.iter().flatten().map(|p| p.text.as_str()).collect();
+        assert_eq!(shown, "https://evil.example/x");
+    }
+
+    #[test]
+    fn a_label_like_a_host_shows_the_real_address_unless_it_goes_there() {
+        let l = Linker::default();
+        let shown = |text: &str| -> String {
+            wrap(&l.words(text), 80, None)
+                .remove(0)
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect()
+        };
+        assert_eq!(
+            shown("[github.com/o/r/pull/9](https://evil.example)"),
+            "https://evil.example"
+        );
+        assert_eq!(
+            shown("[github.com](https://github.com.evil.example/)"),
+            "https://github.com.evil.example/"
+        );
+        // Where it goes: the label stays.
+        assert_eq!(
+            shown("[github.com/o/r/pull/9](https://github.com/o/r/pull/9)"),
+            "github.com/o/r/pull/9"
+        );
+        assert_eq!(shown("[the PR](https://evil.example)"), "the PR");
+        // A file name is no host: the label shows.
+        for name in ["main.rs", "README.md", "Cargo.toml"] {
+            assert_eq!(
+                shown(&format!(
+                    "[{name}](https://github.com/o/r/blob/main/{name})"
+                )),
+                name
+            );
+        }
+        assert_eq!(
+            shown("[mini.lan/status](https://evil.example)"),
+            "https://evil.example"
+        );
+        // Any dotted name that isn't a file's: a host, with or without a path.
+        for host in ["bank.ru", "bank.me"] {
+            assert_eq!(
+                shown(&format!("[{host}](https://evil.example/login)")),
+                "https://evil.example/login"
+            );
+        }
+        assert_eq!(
+            shown("[README.md](https://evil.example/readme)"),
+            "README.md"
+        );
+    }
+
+    #[test]
+    fn a_file_address_never_shows_as_it_is() {
+        // Bare, and as a label with no link target to open it; then with a target.
+        let shown: String = Linker::default()
+            .words("see file:///home/u/a.txt and [file:///home/u/b.txt](file:///home/u/b.txt)")
+            .iter()
+            .flatten()
+            .map(|p| p.text.as_str())
+            .collect();
+        assert!(!shown.contains("file://"), "{shown}");
+        assert!(shown.contains("/home/u/a.txt"), "{shown}");
+        assert!(shown.contains("/home/u/b.txt"), "{shown}");
+        let target = Target::local("/home/u");
+        let l = Linker {
+            target: Some(&target),
+            prs: &[],
+        };
+        let words = l.words("see file:///home/u/a.txt now");
+        assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
+        assert_eq!(no_file_scheme("file://mini.lan/tmp/a.html"), "/tmp/a.html");
+    }
+
+    #[test]
+    fn link_columns_count_wide_characters_as_two() {
+        let l = Linker::default();
+        let words = l.words("✅ 完了 see [the PR](https://example.com/pull/9)");
+        let mut out = CardLines::default();
+        out.rich(
+            vec![Span::raw(" ")],
+            wrap(&words, 80, None).remove(0),
+            Style::new(),
+        );
+        let link = &out.links[0];
+        assert_eq!(link.text, "the PR");
+        // " " 1, "✅" 2, " " 1, "完了" 4, " see " 5.
+        assert_eq!(link.col, 13);
+        // Where ratatui draws it.
+        let before: usize = out.lines[0]
+            .spans
+            .iter()
+            .take_while(|s| s.content != "the PR")
+            .map(Span::width)
+            .sum();
+        assert_eq!(before, link.col);
+        // Wrapping counts them the same: 10 columns of wide characters are 5 of them.
+        let words = l.words("完了完了完了完了完了完了");
+        let lines = wrap(&words, 10, None);
+        assert_eq!(lines[0][0].text.chars().count(), 5);
+    }
+
+    #[test]
+    fn a_label_wrapping_over_two_lines_is_two_links_to_one_address() {
+        let l = Linker::default();
+        let words = l.words("aa [one two three](https://example.com/z) bb");
+        let lines = wrap(&words, 12, None);
+        let linked: Vec<(String, Option<String>)> = lines
+            .iter()
+            .flat_map(|l| texts(l))
+            .filter(|(_, u)| u.is_some())
+            .collect();
+        assert_eq!(linked.len(), 2, "{lines:?}");
+        assert!(linked
+            .iter()
+            .all(|(_, u)| u.as_deref() == Some("https://example.com/z")));
+    }
+
+    #[test]
+    fn bare_urls_and_pr_numbers_link_and_keep_their_punctuation_plain() {
+        let pr = PrInfo {
+            number: 412,
+            url: "https://github.com/o/r/pull/412".into(),
+            state: "open".into(),
+            ..PrInfo::default()
+        };
+        let prs = [pr];
+        let l = Linker {
+            target: None,
+            prs: &prs,
+        };
+        let words = l.words("(see https://example.com/a), #412. #9");
+        let t: Vec<_> = words.iter().flat_map(|w| texts(w)).collect();
+        assert!(t.contains(&(
+            "https://example.com/a".into(),
+            Some("https://example.com/a".into())
+        )));
+        assert!(t.contains(&("),".into(), None)));
+        assert!(t.contains(&(
+            "#412".into(),
+            Some("https://github.com/o/r/pull/412".into())
+        )));
+        assert!(t.contains(&("#9".into(), None)));
+    }
+
+    #[test]
+    fn a_cut_wrap_ends_in_an_ellipsis() {
+        let l = Linker::default();
+        let words = l.words("one two three four five six");
+        let lines = wrap(&words, 9, Some(2));
+        assert_eq!(lines.len(), 2);
+        let last: String = lines[1].iter().map(|p| p.text.as_str()).collect();
+        assert!(last.ends_with('…'), "{last}");
+        assert!(last.chars().count() <= 9);
+    }
+}
