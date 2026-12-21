@@ -3428,10 +3428,12 @@ lasting paths relative to the repo or with `~`/`$HOME`, never as an absolute hom
 once; edit or delete it as you like.
 
 **Fleet rule:** sharing also adds `rules/pooltime-fleet.md`, so every session, in any project,
-knows it is on a fleet machine: machines and checkouts are temporary and unattended, keys come
-from [`pooltime secrets`](secrets.md) rather than the machine's disk, sign-ins arrive from the
-laptop, `pooltime ssh` reaches the other machines, and what must outlast the session goes to git,
-project memory or Bitwarden. A new pooltime brings its newer text while the file still holds text
+knows how to live on the fleet: every machine and checkout is temporary, the owner's laptop too
+(local only means the owner can watch); what must outlast the session goes to git, the project's
+issue tracker, project memory or Bitwarden; keys come from [`pooltime secrets`](secrets.md)
+rather than the machine's disk; sign-ins arrive from the laptop; the fleet tools start, move and
+end sessions, and `SendMessage` reaches a session on any machine; and `pooltime ssh` reaches the
+other machines. A new pooltime brings its newer text while the file still holds text
 pooltime wrote; once you edit or delete it, it is left alone, also by a machine that joins or is
 rebuilt later. Through the fleet server only the seed writes it (the others get it through sync),
 once its profile has a `rules` folder (`pooltime agent share --server --seed`, and answering
@@ -3948,24 +3950,24 @@ every profile it serves) and `pooltime secrets guard` add these `autoMode` rules
 `settings.json`, next to the [secrets rules](secrets.md):
 
 - **environment:** the owner's fleet machines, by name (written in when `pooltime ssh setup`
-  runs: every fleet machine, so the text is the same on each and config sync carries one), any
-  `*.pooltime` host and the hosts in `~/.pooltime/ssh/config`; a command run there is judged as
-  if it ran here. A command whose content can't be seen here (`ssh mini-1 bash -s < script`, a
-  heredoc, `"$(cat file)"`, a variable) is an unknown command.
-- **allow:** running there what would be allowed here for the task and is visible in full, and
-  copying the task's own files with `scp`, `rsync` or `sftp`.
-- **soft deny:** shells or commands there that the task doesn't need; commands whose content
-  can't be seen here; changing another machine's pooltime, Claude Code profiles, services or
-  system settings; writing to `~/.ssh/authorized_keys`, shell startup files, crontab, launchd or
-  systemd there; starting Claude Code in another profile there; port forwarding.
-- **hard deny:** reading, printing, listing or copying secrets on or from another machine, or
-  copying this machine's to one: anything under `~/.pooltime` (`agent.toml` and `view.toml` hold
-  the fleet tokens; the Bitwarden login; the SSH host key), `~/.ssh`, keychains and `security`
-  secret commands, `.env` files, cloud and tool credentials, Claude Code profiles' credentials, and
-  dumping the environment there; and starting Claude Code (or another agent) there without its
-  permission checks, in any profile (`--dangerously-skip-permissions`,
-  `--permission-mode bypassPermissions`). A `Read(...)` deny rule can't reach a file on another
-  machine, so this rule is what stops it.
+  runs: every fleet machine, so the text is the same on each and config sync carries one), reached
+  as `NAME` or `NAME.pooltime` or through `~/.pooltime/ssh/config`; a command run there is judged
+  exactly as if it ran here, and one whose content can't be seen here (`bash -s < script`, a
+  heredoc, a script copied there first) is an unknown command.
+- **allow:** running there what would be allowed here and serves the task, and copying the task's
+  own files with `scp`, `rsync` or `sftp`.
+- **soft deny:** commands there unrelated to the task; changing that machine's pooltime, fleet
+  agent, Claude Code profiles, services or startup files (shell rc files, crontab, launchd,
+  systemd, `authorized_keys`); port, agent or X11 forwarding.
+- **hard deny:** moving secrets between machines over `ssh`, `scp`, `sftp` or `rsync` (anything
+  under `~/.pooltime` or `~/.ssh`, keychains, `.env` files, cloud and tool credentials, Claude Code
+  credentials, or the environment there), and starting an agent there with its permission checks
+  off. A `Read(...)` deny rule can't reach a file on another machine, so this rule is what stops
+  it.
+
+The rules are deliberately short: auto mode's own defaults already cover the rest, and these only
+add what it can't know (which hosts are fleet machines, and that a command there counts as one
+run here). An older, longer text pooltime wrote is replaced in place by the current one.
 
 When a machine joins or leaves, `pooltime ssh setup` brings the environment rule's machine list
 up to date in place, if the entry is still the text pooltime wrote; one you reworded is left as it

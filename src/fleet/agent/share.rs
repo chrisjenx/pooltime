@@ -31,43 +31,44 @@ outside the repository. Never write an absolute path containing a home directory
 /// it lacks. Sessions outside this repo know nothing of pooltime otherwise. Kept current by
 /// [`keep_fleet_rule`].
 pub(super) const FLEET_RULE: &str = "pooltime-fleet.md";
-pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet machines
+pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet
 
-This session may run on any machine of the user's pooltime fleet (their own laptop, or a shared
-machine such as a Mac mini), and can be moved between them. Unless you know this is the user's own
-machine, treat it, and every checkout on it, as temporary: assume nobody is at it, and that the
-user can't set things up on it for you.
+You run on one machine of the user's pooltime fleet, and can be moved to another at any time.
+Treat every machine as temporary, the user's laptop too (being there only means the user can
+watch your screen or emulator): this checkout, `/tmp` and anything else on disk can be deleted
+at any moment, nobody is at the machine, and the user can't set things up on it for you.
+`hostname -s` says where you are; the `fleet_machines` tool lists the others.
 
-**What outlives this session.** The fleet removes merged and idle worktrees, and a shared machine
-can be wiped or replaced. Files left only in a worktree, in `/tmp` or loose in the home folder
-(notes, downloads, scratch scripts, generated keys) may be gone next time. To keep something:
-- code and docs: commit and push them;
-- what a later session should know: project memory (config sync carries it to the other machines);
-- keys, tokens and small secret files: the user's Bitwarden, through `pooltime secrets` (below).
+**Keep what matters where it lasts.**
+- Code and docs: commit and push as you go.
+- Work, follow-ups and their status: the project's issue tracker and its PRs (GitHub unless the
+  project uses another), not files or memory.
+- What a later session must know (decisions, preferences, gotchas): project memory, which syncs
+  to every machine.
+- Keys, tokens and secret files: the user's Bitwarden, through `pooltime secrets`.
+- Anything else worth keeping (artifacts, data): storage the project already uses, never only
+  this disk.
 
-**Keys and secrets.** Don't expect the user's personal keys on a shared machine (SSH keys,
-Keychain logins, `.env` files), and never copy them over from another machine. Get them from
-`pooltime secrets`:
-- `pooltime secrets list` names the collections; `pooltime secrets list <collection>` the keys.
-- `pooltime secrets run <collection> [--only NAME,...] -- <command>` runs the command with those
-  keys in its environment, their values masked in its output. An SSH key held there is used the
-  same way, inside the command, with an agent that ends with it:
-  `ssh-agent bash -c 'ssh-add - <<<\"$DEPLOY_SSH_KEY\" && ./deploy.sh'`.
-- A key that isn't there: ask the user to add it to that collection from their own machine
-  (`pooltime secrets add`, or Bitwarden itself). Don't ask them to install keys, agents or logins
-  on a shared machine.
+**Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
+machines. `pooltime secrets list [<collection>]` shows what exists;
+`pooltime secrets run <collection> [--only NAME,...] -- <cmd>` runs a command with them in its
+environment, masked in its output (an SSH key: `ssh-agent bash -c 'ssh-add - <<<\"$KEY\" && ./deploy.sh'`).
+A missing key: ask the user to add it from their own machine (`pooltime secrets add`).
 
-**Sign-ins.** Tools the user signed in to on their laptop (`gh`, and others they chose) can reach
-the other machines through the environment; don't start a login on a shared machine. Git over HTTPS
-works with gh's token:
-`git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch`.
+**Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
+login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
-**Other machines.** `pooltime ssh <machine> -- <command>` runs a command on another fleet machine,
-and `scp`/`rsync` to `<machine>.pooltime` copy files, only when the user asked for that machine
-and never for secrets. To carry on elsewhere, move the session (the `pooltime:move` skill).
+**Sessions.** `fleet_start` starts a session on any machine; `fleet_move` (or `/pooltime:move`)
+moves this one with its conversation, uncommitted work and schedules; `fleet_stop` and
+`fleet_remove` end the sessions you started once their work is done. To ask another session for
+something or hand it work, on any machine, `SendMessage` it by the name `ListAgents` prints; it
+can answer the same way.
 
-**Before you report being blocked by this machine** (a missing key, tool or sign-in), check what
-pooltime already gives you (`pooltime secrets list`, `pooltime agent doctor`) and offer that route.
+**Other machines.** `pooltime ssh <machine> -- <cmd>` runs a command on another fleet machine, and
+`scp`/`rsync` to `<machine>.pooltime` copy files, for the task at hand and never for secrets.
+
+**Blocked by this machine** (a missing key, tool or sign-in)? Check `pooltime secrets list` and
+`pooltime agent doctor` first, and offer that route.
 ";
 
 /// In a shared folder: the sha256 of the fleet rule as last written (`""`: the user's own).
@@ -75,7 +76,8 @@ const FLEET_RULE_MARKER: &str = ".pooltime-fleet-rule";
 
 /// sha256 of earlier [`FLEET_RULE_TEXT`]s: a copy still holding one is pooltime's to update.
 /// Add the old text's hash here whenever the text changes.
-const FLEET_RULE_PAST: &[&str] = &[];
+const FLEET_RULE_PAST: &[&str] =
+    &["19ea0c71103905a4dbe0fcdd346faafd41191b539aa9b17b6d8269eefcc0195d"];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
 /// (`None`: never offered on this machine); the result is the value to keep for next time.
