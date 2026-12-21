@@ -3424,8 +3424,8 @@ mod assistant {
         let lines = lines_of(&a, 120, 34);
         let head = &lines[row_with(&lines, "shop-app · checkout-v2")];
         assert!(
-            head.contains("shadow · normal · held 12m"),
-            "level, care and how long it was held on the header: {head}"
+            head.contains("shadow · normal · waiting 12m"),
+            "level, care and how long it has waited on the header: {head}"
         );
         assert!(lines.join("\n").contains("OK to run it?"));
         let answers = &lines[row_with(&lines, "1  Run it now")];
@@ -3435,8 +3435,12 @@ mod assistant {
             "the answers sit on one row when they fit: {answers}"
         );
         let waits = row_with(&lines, "If you don't answer: the session waits");
+        let here = row_with(
+            &lines,
+            "Why it's here: the session stopped on a question for you.",
+        );
         let why = row_with(&lines, "Why it came to you: deletes data (always asked)");
-        assert!(waits < why);
+        assert!(waits < here && here < why);
         assert!(
             lines.join("\n").contains("❯"),
             "the reply line is on screen"
@@ -3447,18 +3451,50 @@ mod assistant {
 
     #[test]
     fn card_consequence_is_fixed_by_the_kind_of_stall() {
-        for (stall, want) in [
-            ("question", "the session waits"),
-            ("permission", "the session waits"),
-            ("offer", "nothing more happens"),
-            ("loose_ends", "the loose ends stay open"),
+        for (stall, want, why) in [
+            (
+                "question",
+                "If you don't answer: the session waits.",
+                "the session stopped on a question for you.",
+            ),
+            (
+                "permission",
+                "If you don't answer: the session waits. I never answer these for you.",
+                "the session needs your OK to go on.",
+            ),
+            (
+                "offer",
+                "If you don't answer: nothing more happens. What it offered stays undone.",
+                "the session stopped on an offer.",
+            ),
+            (
+                "loose_ends",
+                "If you don't answer: nothing more happens.",
+                "the session stopped on a question for you.",
+            ),
+            (
+                "waiting",
+                "If you don't answer: it stays stopped. Nothing will tell it that CI is done.",
+                "the session is waiting for something and has no way to hear about it.",
+            ),
+            (
+                "silent_end",
+                "If you don't answer: it stays stopped, with the work unfinished.",
+                "the session stopped after an error, with work left.",
+            ),
+            (
+                "buried_ask",
+                "If you don't answer: it carries on without your answer.",
+                "it asked you something and didn't wait for the answer.",
+            ),
         ] {
             let item = card_item(1, "held", |v| v["stall"] = json!(stall));
             let mut a = card_app_with(vec![item], vec![], vec![]);
             press(&mut a, KeyCode::Enter);
-            let text = screen(&a, 120, 34);
+            let text = lines_of(&a, 200, 50).join("\n");
+            assert!(text.contains(want), "{stall}: {text}");
             assert!(
-                text.contains(&format!("If you don't answer: {want}")),
+                text.contains(&format!("Why it's here: {why}")),
                 "{stall}: {text}"
             );
         }
@@ -3505,7 +3541,7 @@ mod assistant {
             lines_of(&a, 120, 34)
         };
         let held = card("held", "shadow", Value::Null);
-        assert!(held[row_with(&held, "shop-app · checkout-v2")].contains("held 12m"));
+        assert!(held[row_with(&held, "shop-app · checkout-v2")].contains("waiting 12m"));
         row_with(&held, "Why it came to you: deletes data (always asked).");
         let would = card("would_reply", "shadow", json!("Run it now"));
         assert!(would[row_with(&would, "shop-app · checkout-v2")].contains("waiting 12m"));
@@ -3753,7 +3789,7 @@ mod assistant {
         let mut a = card_app_with(vec![item], vec![], vec![]);
         press(&mut a, KeyCode::Enter);
         let text = screen(&a, 120, 34);
-        assert!(text.contains("Needs a permission"), "{text}");
+        assert!(text.contains("Wants your OK to run something"), "{text}");
         assert!(!text.contains("Projects"), "the card, not the list: {text}");
         assert!(!text.contains("text isn't kept"), "{text}");
     }
@@ -4145,7 +4181,7 @@ mod assistant {
         let foot = lines.last().unwrap();
         assert_eq!(
             foot.trim(),
-            "space write · 1-3 pick · o open · t take over · esc back"
+            "space write · 1-3 pick · o open · t take over · x dismiss · esc back"
         );
         let hint = &lines[row_with(&lines, "❯")];
         assert_eq!(hint.trim(), "❯ space to write · 1-3 to pick an answer");
@@ -4986,7 +5022,11 @@ mod assistant {
         assert!(!text.contains("listed for you"), "{text}");
         row_with(
             &lines,
-            "Watch level: I only list this. Raise the project to shadow (l) and I'll suggest a",
+            "At watch I only list things. Raise the project to shadow (l) and I'll suggest a reply.",
+        );
+        row_with(
+            &lines,
+            "Why it's here: the session stopped on a question for you.",
         );
         assert!(!text.contains("Why it came to you"), "{text}");
         let buf = rendered(&a, 120, 45);
@@ -5065,7 +5105,9 @@ mod assistant {
         a.assistant_card_peek(1, None);
         let text = screen(&a, 120, 45);
         assert!(!text.contains("The session said"), "{text}");
-        assert!(text.contains("answer: The review found 3 gaps"), "{text}");
+        // The server's question, without its `answer: ` prefix.
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
+        assert!(!text.contains("answer: The"), "{text}");
         // A peek for a card since closed or replaced is dropped.
         a.assistant_card_peek(2, Some(plan_peek()));
         assert!(!screen(&a, 120, 45).contains("The session said"));
@@ -5155,8 +5197,9 @@ mod assistant {
     }
 
     #[test]
-    fn the_why_line_keeps_the_level_the_item_was_filed_at() {
-        // The project was raised to shadow after the item was listed at watch.
+    fn the_level_line_shows_only_while_the_level_is_watch() {
+        // The project was raised to shadow after the item was listed at watch: the server looks
+        // at it again, so the card no longer points at the level.
         let mut a = on_app();
         load(
             &mut a,
@@ -5172,9 +5215,14 @@ mod assistant {
         ctrl_n(&mut a);
         press(&mut a, KeyCode::Enter);
         let text = screen(&a, 140, 45);
-        assert!(text.contains("shadow · normal · held"), "{text}");
-        assert!(text.contains("Watch level: I only list this."), "{text}");
+        assert!(text.contains("shadow · normal · waiting"), "{text}");
+        assert!(
+            text.contains("Why it's here: the session stopped on a question"),
+            "{text}"
+        );
+        assert!(!text.contains("At watch"), "{text}");
         assert!(!text.contains("Shadow level"), "{text}");
+        assert!(!text.contains("l level"), "{text}");
     }
 
     #[test]
@@ -5190,7 +5238,7 @@ mod assistant {
             !text.contains("Reliability first, then"),
             "no live options: {text}"
         );
-        assert!(text.contains("answer: The review found 3 gaps"), "{text}");
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
         assert!(!text.contains("1-3 pick"), "{text}");
     }
 
@@ -5203,7 +5251,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek.clone()));
         let text = screen(&a, 120, 45);
         assert!(!text.contains("The session said"), "{text}");
-        assert!(text.contains("answer: The review found 3 gaps"), "{text}");
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
         // An offer stall has no question to wait for: its peek is used.
         let item = plan_item(1, "held", "watch", |v| v["stall"] = json!("offer"));
         let mut a = card_app_with(vec![item], vec![], vec![]);
@@ -5232,7 +5280,7 @@ mod assistant {
         let text = lines.join("\n");
         assert!(!text.contains("FAKE-0000"), "masked: {text}");
         // The question stays the server's: no live options without the peek.
-        assert!(text.contains("answer: The review found 3 gaps"), "{text}");
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
     }
 
     #[test]
@@ -5307,6 +5355,463 @@ mod assistant {
         assert!(!req.peek);
         let mut b = card_app();
         assert!(b.assistant_card_wanted().unwrap().peek);
+    }
+
+    // ---- what is open, what you can do (the Fable pass) ----
+
+    use super::super::ui::{AMBER, GREEN, GREY};
+
+    fn open_pr(number: u64, state: &str, passed: u32, failed: u32, pending: u32) -> PrInfo {
+        PrInfo {
+            number,
+            url: format!("https://github.com/o/shop-app/pull/{number}"),
+            title: format!("PR number {number}"),
+            state: state.into(),
+            checks_passed: passed,
+            checks_failed: failed,
+            checks_pending: pending,
+            ..PrInfo::default()
+        }
+    }
+
+    /// A finished session `sid` with these PRs and, when given, background work.
+    fn done_session(sid: &str, prs: Vec<PrInfo>, running: Option<&str>) -> FleetSession {
+        use crate::fleet::proto::{Activity, ActivityKind};
+        FleetSession {
+            machine: "laptop".into(),
+            info: SessionInfo {
+                session_id: sid.into(),
+                name: sid.into(),
+                state: SessionState::Done,
+                prs,
+                activity: running.map(|r| Activity {
+                    kind: ActivityKind::Background,
+                    label: format!("waiting on {r}"),
+                    ..Activity::default()
+                }),
+                ..Default::default()
+            },
+            offline_since: None,
+            placement: None,
+        }
+    }
+
+    /// An item of session `sid` about a `stall` with no question of its own.
+    fn stall_item(id: i64, sid: &str, stall: &str) -> Value {
+        let mut v = item(id, sid, "shop-app", sid, "held", "");
+        v["question"] = Value::Null;
+        v["stall"] = json!(stall);
+        v["level"] = json!("watch");
+        v["reason"] = json!("listed for you");
+        v
+    }
+
+    /// The mode with these sessions in the fleet and these items.
+    fn open_app(sessions: Vec<FleetSession>, needs: Vec<Value>, check: Vec<Value>) -> App {
+        let mut a = on_app();
+        let mut snap = a.snap.clone();
+        snap.sessions.extend(sessions);
+        a.set_snapshot(snap);
+        load(&mut a, overview(needs, check, vec![]), vec![]);
+        ctrl_n(&mut a);
+        a
+    }
+
+    #[test]
+    fn a_loose_end_row_names_what_the_session_left_open() {
+        let cases: Vec<(Vec<PrInfo>, Option<&str>, &str)> = vec![
+            (
+                vec![open_pr(412, "open", 14, 0, 0)],
+                None,
+                "Left open: #412 open · checks passed",
+            ),
+            (
+                vec![open_pr(412, "open", 9, 2, 0)],
+                None,
+                "Left open: #412 open · 2 checks failed",
+            ),
+            (
+                vec![open_pr(412, "open", 3, 0, 2)],
+                None,
+                "Left open: #412 open · checks running",
+            ),
+            (
+                vec![open_pr(412, "open", 0, 0, 0)],
+                None,
+                "Left open: #412 open",
+            ),
+            (
+                vec![open_pr(412, "draft", 4, 0, 0)],
+                None,
+                "Left open: #412 draft",
+            ),
+            (
+                vec![
+                    open_pr(1, "open", 1, 0, 0),
+                    open_pr(2, "open", 0, 1, 0),
+                    open_pr(3, "draft", 0, 0, 0),
+                ],
+                None,
+                "Left open: 3 PRs · 1 with failed checks",
+            ),
+            // Merged and closed PRs aren't open.
+            (
+                vec![open_pr(9, "merged", 4, 0, 0)],
+                Some("1 monitor"),
+                "Still running: 1 monitor",
+            ),
+            (
+                vec![open_pr(2101, "open", 8, 0, 3)],
+                Some("1 subagent"),
+                "Left open: #2101 open · checks running · still running: 1 subagent",
+            ),
+            (vec![], None, "Left something open"),
+        ];
+        for (prs, running, want) in cases {
+            let a = open_app(
+                vec![done_session("s-loose", prs, running)],
+                vec![],
+                vec![stall_item(1, "s-loose", "loose_ends")],
+            );
+            let lines = lines_of(&a, 140, 30);
+            let row = &lines[row_with(&lines, "shop-app · s-loose")];
+            assert!(row.contains(want), "{want}: {row}");
+        }
+        // Not in the snapshot at all.
+        let a = open_app(vec![], vec![], vec![stall_item(1, "s-gone", "loose_ends")]);
+        let lines = lines_of(&a, 140, 30);
+        assert!(lines[row_with(&lines, "s-gone")].contains("Left something open"));
+    }
+
+    #[test]
+    fn waiting_buried_and_asking_rows_gain_their_grey_tails() {
+        let mut asks = stall_item(3, "s-ask", "loose_ends");
+        asks["question"] = json!("Which branch for the follow-up?");
+        let mut buried = stall_item(2, "s-buried", "buried_ask");
+        buried["question"] = json!("Export archived routes too?");
+        let a = open_app(
+            vec![
+                done_session("s-wait", vec![open_pr(88, "open", 9, 0, 0)], None),
+                done_session("s-ask", vec![open_pr(431, "open", 6, 0, 0)], None),
+                done_session("s-buried", vec![], None),
+            ],
+            vec![stall_item(1, "s-wait", "waiting"), buried, asks],
+            vec![],
+        );
+        let lines = lines_of(&a, 160, 30);
+        assert!(lines[row_with(&lines, "s-wait")]
+            .contains("Waiting on CI, but nothing will wake it · #88 checks passed"));
+        assert!(lines[row_with(&lines, "shop-app · s-ask")]
+            .contains("Which branch for the follow-up? · #431 open"));
+        assert!(lines[row_with(&lines, "s-buried")]
+            .contains("Export archived routes too?  asked earlier, it kept working"));
+        let buf = rendered(&a, 160, 30);
+        assert_eq!(fg_at(&buf, "asked earlier").0, GREY);
+        assert_eq!(fg_at(&buf, "#431 open").0, GREY);
+    }
+
+    #[test]
+    fn a_loose_end_card_names_the_pr_and_what_can_be_done() {
+        let mut a = open_app(
+            vec![done_session(
+                "s-rel",
+                vec![open_pr(412, "open", 14, 0, 0)],
+                None,
+            )],
+            vec![],
+            vec![stall_item(1, "s-rel", "loose_ends")],
+        );
+        // The list says what enter and space do here.
+        let lines = lines_of(&a, 140, 34);
+        assert_eq!(
+            lines[row_with(&lines, "❯ enter")].trim(),
+            "❯ enter to see what shop-app · s-rel left open · space to tell it what to do"
+        );
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "enter card · space write · b open PR · o open · t take over · x off the list · ? help"
+        );
+        press(&mut a, KeyCode::Enter);
+        let lines = lines_of(&a, 140, 45);
+        let text = lines.join("\n");
+        assert!(lines[row_with(&lines, "shop-app · s-rel")].contains("watch · normal · open 12m"));
+        let head = row_with(&lines, " Left open");
+        assert_eq!(
+            lines[head + 1].trim(),
+            "The session finished, but its pull request is not merged."
+        );
+        let pr = &lines[head + 2];
+        assert!(pr.starts_with("   #412  PR number 412"), "{pr}");
+        assert!(pr.ends_with("open · 14 checks passed"), "{pr}");
+        // In the session list's PR colours: green for open and passing.
+        let buf = rendered(&a, 140, 45);
+        assert_eq!(fg_at(&buf, "#412  PR").0, GREEN);
+        assert_eq!(
+            fg_at(&buf, "Left open"),
+            (Color::Reset, true),
+            "to check: bold, not amber"
+        );
+        let can = row_with(&lines, "What you can do");
+        assert!(lines[can + 1].contains(
+            "space  tell the session what to do next, in your own words (\"merge it\", \"close it\")"
+        ));
+        assert!(lines[can + 2].contains("b      open #412 in the browser"));
+        assert!(lines[can + 3].contains("o      open the session"));
+        assert!(lines[can + 4].contains("x      nothing to do: take it off the list"));
+        let ready = row_with(&lines, "Ready-made replies");
+        assert!(
+            lines[ready + 1].contains("1  Merge it once the checks pass")
+                && lines[ready + 1].contains("2  Close it")
+        );
+        row_with(
+            &lines,
+            "If you leave it: nothing happens. It leaves this list by itself once #412 is merged or closed.",
+        );
+        row_with(
+            &lines,
+            "Why it's here: the session stopped with a pull request still open. It asked you nothing.",
+        );
+        row_with(&lines, "At watch I only list things.");
+        assert!(!text.contains("If you don't answer"), "{text}");
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "space write · 1-2 pick · b open PR · x off the list · o open · t take over · l level · esc back"
+        );
+        assert_eq!(
+            lines[row_with(&lines, "❯ ")].trim(),
+            "❯ space to tell the session what to do next · 1-2 for a ready-made reply"
+        );
+    }
+
+    #[test]
+    fn a_needs_you_heading_is_amber_and_a_running_card_names_the_work() {
+        use pooltime_plugin::{Peek, ToolCall, ToolStatus};
+        let mut a = open_app(
+            vec![done_session("s-vlan", vec![], Some("1 monitor"))],
+            vec![],
+            vec![stall_item(1, "s-vlan", "loose_ends")],
+        );
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(
+            1,
+            Some(Peek {
+                tools: vec![ToolCall {
+                    name: "Monitor".into(),
+                    summary: "ping 10.0.40.1".into(),
+                    status: ToolStatus::Running,
+                }],
+                transcript: true,
+                ..Peek::default()
+            }),
+        );
+        let lines = lines_of(&a, 140, 45);
+        let head = row_with(&lines, " Still running");
+        assert_eq!(lines[head + 2].trim(), "1 monitor");
+        assert_eq!(
+            lines[head + 3].trim(),
+            "last started   Monitor · ping 10.0.40.1"
+        );
+        assert!(lines
+            .join(" ")
+            .contains("If you leave it: the work keeps running"));
+        // No PR: no ready-made replies, no `b`.
+        assert!(!lines.join("\n").contains("Ready-made"));
+        assert!(!lines.last().unwrap().contains("b open PR"));
+        // A waiting item needs you: its heading is amber.
+        let mut a = open_app(
+            vec![done_session("s-wait", vec![], None)],
+            vec![stall_item(1, "s-wait", "waiting")],
+            vec![],
+        );
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(
+            1,
+            Some(Peek {
+                said: vec!["The PR is up. Waiting on the merge queue, then I'll tag it.".into()],
+                transcript: true,
+                ..Peek::default()
+            }),
+        );
+        let lines = lines_of(&a, 140, 45);
+        let head = row_with(&lines, "Waiting, but nothing will wake it");
+        assert_eq!(
+            lines[head + 1].trim(),
+            "The session said it is waiting on the merge queue. It has no watch running, so it will not \
+             notice when the merge queue is done."
+        );
+        row_with(
+            &lines,
+            "it said        \"Waiting on the merge queue, then I'll tag it.\"",
+        );
+        row_with(
+            &lines,
+            "If you don't answer: it stays stopped. Nothing will tell it that the merge queue is done.",
+        );
+        let buf = rendered(&a, 140, 45);
+        assert_eq!(fg_at(&buf, "Waiting, but").0, AMBER);
+    }
+
+    #[test]
+    fn a_number_on_a_card_without_options_fills_a_ready_made_reply() {
+        let mut a = open_app(
+            vec![done_session(
+                "s-rel",
+                vec![open_pr(412, "open", 14, 0, 0)],
+                None,
+            )],
+            vec![],
+            vec![stall_item(1, "s-rel", "loose_ends")],
+        );
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(ch(&mut a, '1'), Action::None, "nothing is sent");
+        assert_eq!(a.assistant.draft.text, "Merge it once the checks pass");
+        assert!(a.assistant.writing());
+        // A pick left as it was may be swapped for another.
+        press(&mut a, KeyCode::Esc);
+        ch(&mut a, '2');
+        assert_eq!(a.assistant.draft.text, "Close it");
+        // Words of the owner's own never are.
+        press(&mut a, KeyCode::Esc);
+        a.assistant.draft.set("merge after lunch");
+        ch(&mut a, '1');
+        assert_eq!(a.assistant.draft.text, "merge after lunch");
+        // Enter sends what is on the line.
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(
+            press(&mut a, KeyCode::Enter),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "merge after lunch".into(),
+                force: false
+            }
+        );
+        // The other kinds' words.
+        for (stall, want) in [
+            ("waiting", vec!["CI is done, carry on"]),
+            ("offer", vec!["Yes, go ahead", "No, leave it"]),
+            ("silent_end", vec!["Carry on"]),
+            ("question", vec![]),
+        ] {
+            let mut a = open_app(
+                vec![done_session("s-x", vec![], None)],
+                vec![stall_item(1, "s-x", stall)],
+                vec![],
+            );
+            press(&mut a, KeyCode::Enter);
+            for (n, words) in want.iter().enumerate() {
+                if a.assistant.writing() {
+                    press(&mut a, KeyCode::Esc);
+                }
+                ch(&mut a, char::from(b'1' + n as u8));
+                assert_eq!(a.assistant.draft.text, *words, "{stall}");
+            }
+            let text = screen(&a, 140, 45);
+            assert_eq!(
+                text.contains("Ready-made replies"),
+                !want.is_empty(),
+                "{stall}"
+            );
+        }
+    }
+
+    #[test]
+    fn x_on_a_card_takes_it_off_the_list_and_u_brings_it_back() {
+        let mut a = open_app(
+            vec![
+                done_session("s-a", vec![open_pr(1, "open", 1, 0, 0)], None),
+                done_session("s-b", vec![open_pr(2, "open", 1, 0, 0)], None),
+            ],
+            vec![],
+            vec![
+                stall_item(1, "s-a", "loose_ends"),
+                stall_item(2, "s-b", "loose_ends"),
+            ],
+        );
+        press(&mut a, KeyCode::Enter);
+        assert!(a.assistant.card_open());
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
+        assert!(!a.assistant.card_open(), "back on the list");
+        let lines = lines_of(&a, 140, 30);
+        assert!(
+            lines[row_with(&lines, "shop-app · s-b")].starts_with("❯"),
+            "on the next row"
+        );
+        assert_eq!(ch(&mut a, 'u'), Action::AssistantBringBack(1));
+        // Not with the owner's words on the line.
+        press(&mut a, KeyCode::Enter);
+        a.assistant.draft.set("keep this");
+        assert_eq!(ch(&mut a, 'x'), Action::None);
+        assert!(a.assistant.card_open());
+        // A sent reply isn't dismissed from its card.
+        let mut sent = sent_card("handled", "safe");
+        assert_eq!(ch(&mut sent, 'x'), Action::None);
+    }
+
+    #[test]
+    fn b_opens_the_first_open_pr_from_the_card_or_the_row() {
+        let url = "https://github.com/o/shop-app/pull/2";
+        let mut a = open_app(
+            vec![done_session(
+                "s-a",
+                vec![open_pr(1, "draft", 0, 0, 0), open_pr(2, "open", 1, 0, 0)],
+                None,
+            )],
+            vec![],
+            vec![stall_item(1, "s-a", "loose_ends")],
+        );
+        assert_eq!(ch(&mut a, 'b'), Action::OpenUrl(url.into()));
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(ch(&mut a, 'b'), Action::OpenUrl(url.into()));
+        // Not a plain web link: not opened.
+        let mut bad = open_pr(3, "open", 1, 0, 0);
+        bad.url = "file:///etc/passwd".into();
+        let mut a = open_app(
+            vec![done_session("s-a", vec![bad], None)],
+            vec![],
+            vec![stall_item(1, "s-a", "loose_ends")],
+        );
+        assert_eq!(ch(&mut a, 'b'), Action::None);
+        assert!(a.status_now(Instant::now()).unwrap().error);
+        assert!(!lines_of(&a, 140, 30).last().unwrap().contains("b open PR"));
+    }
+
+    #[test]
+    fn left_on_a_card_goes_back_unless_something_is_typed() {
+        let mut a = card_app();
+        press(&mut a, KeyCode::Left);
+        assert!(!a.assistant.card_open(), "back to the list");
+        assert_eq!(a.mode, ViewMode::Assistant);
+        // While writing, ← moves in the reply line.
+        let mut a = card_app();
+        ch(&mut a, ' ');
+        type_text(&mut a, "ab");
+        press(&mut a, KeyCode::Left);
+        assert!(a.assistant.card_open());
+        assert_eq!(a.assistant.draft.cursor, 1);
+        // Reading with words kept on the line: it stays.
+        press(&mut a, KeyCode::Esc);
+        press(&mut a, KeyCode::Left);
+        assert!(a.assistant.card_open());
+        assert_eq!(a.assistant.draft.text, "ab");
+    }
+
+    #[test]
+    fn a_permission_card_leads_with_open() {
+        let mut v = stall_item(1, "s-p", "permission");
+        v["question"] = json!("Claude wants to run: npm publish");
+        let mut a = open_app(vec![done_session("s-p", vec![], None)], vec![v], vec![]);
+        press(&mut a, KeyCode::Enter);
+        let lines = lines_of(&a, 140, 40);
+        let can = row_with(&lines, "What you can do");
+        assert!(lines[can + 1].contains("o      open the session to allow or deny"));
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "o open · space write · t take over · x dismiss · esc back"
+        );
+        assert_eq!(
+            lines[row_with(&lines, "❯ ")].trim(),
+            "❯ o to open the session and allow or deny · space to write"
+        );
     }
 }
 

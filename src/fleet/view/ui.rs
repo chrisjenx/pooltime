@@ -58,7 +58,7 @@ fn glyph_style(info: &crate::fleet::proto::SessionInfo) -> Style {
     })
 }
 
-fn tone_color(tone: PrTone) -> Color {
+pub(super) fn tone_color(tone: PrTone) -> Color {
     match tone {
         PrTone::Merged => PURPLE,
         PrTone::Attention => AMBER,
