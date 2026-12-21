@@ -397,7 +397,7 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     let cfg = pooltime::fleet::view::join(home.path(), &code)
         .await
         .unwrap();
-    let links = links::serve(Client::new(&cfg).unwrap()).unwrap();
+    let links = links::serve_with(Client::new(&cfg).unwrap(), None).unwrap();
     // `http://127.0.0.1:<port>/<token>/<machine>/<session>`, made once per session.
     let parts = |base: &str| -> (String, String) {
         let rest = base.strip_prefix("http://127.0.0.1:").unwrap();
@@ -462,6 +462,8 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         FleetCommand::ReadFile {
             path: "/Users/me/app/docs/notes.md".into(),
             session_id: Some("s-1".into()),
+            offset: None,
+            len: None,
         }
     );
     let r = req.await.unwrap();
@@ -472,7 +474,7 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         h["content-security-policy"], "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         "pooltime's own page runs nothing"
     );
-    assert_eq!(h["referrer-policy"], "no-referrer");
+    assert_eq!(h["referrer-policy"], "same-origin");
     let page = r.text().await.unwrap();
     assert!(
         page.contains("<tr id=L2 class=at><td>2</td><td>two &lt;b&gt;</td></tr>"),
@@ -499,6 +501,8 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         FleetCommand::ReadFile {
             path: "/Users/me/app/app.js".into(),
             session_id: Some("s-1".into()),
+            offset: None,
+            len: None,
         }
     );
     let r = req.await.unwrap();
@@ -542,6 +546,8 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
         FleetCommand::ReadFile {
             path: "~/notes/x.md".into(),
             session_id: None,
+            offset: None,
+            len: None,
         }
     );
     assert_eq!(req.await.unwrap().text().await.unwrap(), "x");
@@ -657,4 +663,367 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     }
     assert_eq!(links.base("mini", "s-1").unwrap(), served);
     assert_ne!(links.base("mini", "s-2").unwrap(), other, "a new origin");
+}
+
+/// Audio and video through the view's link server: a `Range` is asked of the machine as that part
+/// (206, `Content-Range`), the whole file comes a part at a time, an older agent's whole file is
+/// cut to the range, and a range past the end is a 416. A page's absolute URL goes on under the
+/// token, only for this port's own pages. A picture or video opened from the terminal is
+/// downloaded (in parts) into a private folder and opened in its app; from a page, with
+/// `?browser`, or of another type, it shows in the browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_link_server_plays_media_in_parts_and_opens_it_in_an_app() {
+    use base64::Engine as _;
+    use pooltime::fleet::view::links;
+    use std::sync::{Arc, Mutex};
+
+    let f = start(Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let mut report = machine("mini", &["app"], 1);
+    report.capabilities.push("files".into());
+    f.report(&m, &report).await;
+    let home = tempfile::tempdir().unwrap();
+    let code = f
+        .auth
+        .auth
+        .create_join_code(
+            Role::View,
+            "laptop",
+            pooltime::fleet::server::auth::JOIN_TTL,
+            &f.base,
+            CodeTrust::Pinned(&f.fingerprint),
+        )
+        .unwrap();
+    let cfg = pooltime::fleet::view::join(home.path(), &code)
+        .await
+        .unwrap();
+    let opened: Arc<Mutex<Vec<(std::path::PathBuf, String)>>> = Arc::default();
+    let seen = opened.clone();
+    let opener = links::Opener {
+        dir: home.path().join("opened"),
+        open: Arc::new(move |p: &std::path::Path, app: &str| {
+            seen.lock().unwrap().push((p.to_path_buf(), app.to_owned()));
+            Ok(())
+        }),
+    };
+    let links = links::serve_with(Client::new(&cfg).unwrap(), Some(opener)).unwrap();
+    let base = links.base("mini", "s-1").unwrap();
+    let rest = base.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, rest) = rest.split_once('/').unwrap();
+    let token = rest.split('/').next().unwrap().to_owned();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let part = |data: &[u8], size: Option<u64>| CommandResult {
+        ok: true,
+        data: Some(base64::engine::general_purpose::STANDARD.encode(data)),
+        size,
+        ..Default::default()
+    };
+    let read = |path: &str, offset: Option<u64>, len: Option<u64>| FleetCommand::ReadFile {
+        path: path.into(),
+        session_id: Some("s-1".into()),
+        offset,
+        len,
+    };
+    // A request with these headers, and its status, headers and body.
+    let get = |url: String, headers: Vec<(&'static str, String)>| {
+        let http = http.clone();
+        tokio::spawn(async move {
+            let mut req = http.get(url);
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let r = req.send().await.unwrap();
+            let (status, h) = (r.status().as_u16(), r.headers().clone());
+            (status, h, r.bytes().await.unwrap().to_vec())
+        })
+    };
+    let range = |v: &str| vec![("range", v.to_owned())];
+    const PART: u64 = 4 << 20;
+    let video = "/Users/me/app/demo.mp4";
+
+    // The first two bytes, as Safari asks before it plays.
+    let req = get(format!("{base}{video}"), range("bytes=0-1"));
+    let cmd = answer_next(&f, &m, part(b"01", Some(10))).await;
+    assert_eq!(cmd, read(video, Some(0), Some(2)));
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!(status, 206);
+    assert_eq!(h["content-range"], "bytes 0-1/10");
+    assert_eq!(h["content-length"], "2");
+    assert_eq!(h["accept-ranges"], "bytes");
+    assert_eq!(h["content-type"], "video/mp4");
+    assert_eq!(body, b"01");
+
+    // The rest from a byte on, across two parts: each asked for as the browser reads.
+    let size = PART + 3;
+    let req = get(format!("{base}{video}"), range("bytes=0-"));
+    let first: Vec<u8> = (0..PART).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        answer_next(&f, &m, part(&first, Some(size))).await,
+        read(video, Some(0), Some(PART))
+    );
+    assert_eq!(
+        answer_next(&f, &m, part(b"xyz", Some(size))).await,
+        read(video, Some(PART), Some(3))
+    );
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!(status, 206);
+    assert_eq!(
+        h["content-range"],
+        format!("bytes 0-{}/{size}", size - 1).as_str()
+    );
+    assert_eq!(body.len() as u64, size);
+    assert_eq!(&body[..PART as usize], &first[..]);
+    assert_eq!(&body[PART as usize..], b"xyz");
+
+    // No range on audio: the whole file, still in parts (one here).
+    let req = get(format!("{base}/Users/me/app/a.mp3"), vec![]);
+    answer_next(&f, &m, part(b"ID3 tag", Some(7))).await;
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(h["content-type"], "audio/mpeg");
+    assert!(h.get("content-range").is_none());
+    assert_eq!(body, b"ID3 tag");
+
+    // The last bytes: the size first, then that part.
+    let req = get(format!("{base}{video}"), range("bytes=-4"));
+    assert_eq!(
+        answer_next(&f, &m, part(b"", Some(10))).await,
+        read(video, Some(0), Some(0))
+    );
+    assert_eq!(
+        answer_next(&f, &m, part(b"6789", Some(10))).await,
+        read(video, Some(6), Some(4))
+    );
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!((status, &body[..]), (206, &b"6789"[..]));
+    assert_eq!(h["content-range"], "bytes 6-9/10");
+
+    // An older agent sends the whole file: the range is cut from it.
+    let req = get(format!("{base}{video}"), range("bytes=2-4"));
+    answer_next(&f, &m, part(b"0123456789", None)).await;
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!((status, &body[..]), (206, &b"234"[..]));
+    assert_eq!(h["content-range"], "bytes 2-4/10");
+
+    // A last byte past any size is the end of the file.
+    let req = get(
+        format!("{base}{video}"),
+        range("bytes=8-18446744073709551615"),
+    );
+    assert_eq!(
+        answer_next(&f, &m, part(b"89", Some(10))).await,
+        read(video, Some(8), Some(PART))
+    );
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!((status, &body[..]), (206, &b"89"[..]));
+    assert_eq!(h["content-range"], "bytes 8-9/10");
+
+    // Past the end.
+    let req = get(format!("{base}{video}"), range("bytes=10-"));
+    answer_next(&f, &m, part(b"", Some(10))).await;
+    let (status, h, _) = req.await.unwrap();
+    assert_eq!(status, 416);
+    assert_eq!(h["content-range"], "bytes */10");
+
+    // Any file answers a range (a PDF viewer asks for parts too).
+    let req = get(format!("{base}/Users/me/app/doc.pdf"), range("bytes=1-2"));
+    answer_next(&f, &m, part(b"%PDF", Some(4))).await;
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!((status, &body[..]), (206, &b"%P"[..]));
+    assert_eq!(h["content-type"], "application/pdf");
+
+    // A page's absolute URL, which the browser resolves against the port alone, goes on under
+    // the token when this port's own page asks; anything else never reaches the machine.
+    let page = format!("{base}/Users/me/app/mock.html");
+    let abs = format!("http://127.0.0.1:{port}/Users/me/app/img/x%20y.png?v=2");
+    let req = get(abs.clone(), vec![("referer", page.clone())]);
+    let (status, h, _) = req.await.unwrap();
+    assert_eq!(status, 307);
+    assert_eq!(
+        h["location"],
+        format!("/{token}/mini/s-1/Users/me/app/img/x%20y.png?v=2").as_str()
+    );
+    let other = links.base("mini", "s-2").unwrap();
+    for (url, headers) in [
+        (abs.clone(), vec![]),
+        (
+            abs.clone(),
+            vec![("referer", format!("{other}/Users/me/app/mock.html"))],
+        ),
+        (
+            abs.clone(),
+            vec![(
+                "referer",
+                format!("http://127.0.0.1:{port}/Users/me/app/a.html"),
+            )],
+        ),
+        (
+            format!("http://127.0.0.1:{port}/favicon.ico"),
+            vec![("referer", page.clone())],
+        ),
+    ] {
+        let (status, _, _) = get(url.clone(), headers.clone()).await.unwrap();
+        assert_eq!(status, 404, "{url} {headers:?}");
+    }
+    let (status, _, _) = get(
+        abs.clone(),
+        vec![("referer", page.clone()), ("host", "localhost:1".into())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 403);
+
+    // Opened from the terminal: downloaded in parts and opened in its app.
+    let from_terminal = || {
+        vec![
+            ("sec-fetch-dest", "document".to_owned()),
+            ("sec-fetch-mode", "navigate".to_owned()),
+            ("sec-fetch-site", "none".to_owned()),
+        ]
+    };
+    let req = get(
+        format!("{base}/Users/me/app/Demo%20(1).MOV"),
+        from_terminal(),
+    );
+    let big = PART + 2;
+    assert_eq!(
+        answer_next(&f, &m, part(&first, Some(big))).await,
+        read("/Users/me/app/Demo (1).MOV", Some(0), Some(PART))
+    );
+    assert_eq!(
+        answer_next(&f, &m, part(b"!!", Some(big))).await,
+        read("/Users/me/app/Demo (1).MOV", Some(PART), Some(2))
+    );
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(h["content-type"], "text/html; charset=utf-8");
+    assert!(h["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("sandbox"));
+    let body = String::from_utf8(body).unwrap();
+    assert!(
+        body.contains("Opened <b>Demo (1).mov</b> from mini"),
+        "{body}"
+    );
+    assert!(body.contains("href=\"?browser=1\""), "{body}");
+    let (file, app) = opened.lock().unwrap().pop().unwrap();
+    assert_eq!(app, "com.apple.QuickTimePlayerX");
+    assert_eq!(file.file_name().unwrap(), "Demo (1).mov");
+    assert!(file.starts_with(home.path().join("opened")));
+    let got = std::fs::read(&file).unwrap();
+    assert_eq!(got.len() as u64, big);
+    assert_eq!(&got[PART as usize..], b"!!");
+    let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(mode(file.parent().unwrap()), 0o700);
+
+    // Each type in its pinned app: a picture in Preview, a recording in QuickTime (never Music).
+    for (name, app) in [
+        ("shot.png", "com.apple.Preview"),
+        ("take.mp3", "com.apple.QuickTimePlayerX"),
+        ("take.aiff", "com.apple.QuickTimePlayerX"),
+        ("clip.m4v", "com.apple.QuickTimePlayerX"),
+    ] {
+        let req = get(format!("{base}/Users/me/app/{name}"), from_terminal());
+        answer_next(&f, &m, part(b"data", Some(4))).await;
+        let (status, _, _) = req.await.unwrap();
+        assert_eq!(status, 200, "{name}");
+        let (file, got) = opened.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            (file.file_name().unwrap().to_str().unwrap(), got.as_str()),
+            (name, app)
+        );
+    }
+
+    // A reload of the tab goes to the browser, never downloading again.
+    let (status, h, _) = get(
+        format!("{base}/Users/me/app/Demo%20(1).MOV"),
+        [
+            from_terminal(),
+            vec![("cache-control", "max-age=0".to_owned())],
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 307);
+    assert_eq!(
+        h["location"],
+        format!("/{token}/mini/s-1/Users/me/app/Demo%20%281%29.MOV?browser=1").as_str()
+    );
+
+    // Too big to keep: the browser plays it, in parts.
+    let req = get(format!("{base}/Users/me/app/long.mov"), from_terminal());
+    answer_next(&f, &m, part(&first, Some(links::OPEN_TOTAL + 1))).await;
+    let (status, h, _) = req.await.unwrap();
+    assert_eq!(status, 307);
+    assert_eq!(
+        h["location"],
+        format!("/{token}/mini/s-1/Users/me/app/long.mov?browser=1").as_str()
+    );
+
+    // In the browser: asked from a page, with `?browser`, or a type the browser shows better.
+    for (url, headers) in [
+        (
+            format!("{base}/Users/me/app/shot.png?browser=1"),
+            from_terminal(),
+        ),
+        (
+            format!("{base}/Users/me/app/shot.png"),
+            vec![
+                ("sec-fetch-dest", "document".to_owned()),
+                ("sec-fetch-mode", "navigate".to_owned()),
+                ("sec-fetch-site", "same-origin".to_owned()),
+            ],
+        ),
+        (format!("{base}/Users/me/app/shot.png"), vec![]),
+        (format!("{base}/Users/me/app/draw.svg"), from_terminal()),
+        (
+            format!("{base}/Users/me/app/shot.png"),
+            [
+                from_terminal(),
+                vec![("sec-purpose", "prefetch;prerender".to_owned())],
+            ]
+            .concat(),
+        ),
+        (
+            format!("{base}/Users/me/app/shot.png"),
+            [from_terminal(), vec![("x-purpose", "preview".to_owned())]].concat(),
+        ),
+        (
+            format!("{base}/Users/me/app/shot.png"),
+            [from_terminal(), vec![("x-moz", "prefetch".to_owned())]].concat(),
+        ),
+        (format!("{base}/Users/me/app/run.command"), from_terminal()),
+    ] {
+        let req = get(url.clone(), headers);
+        let cmd = answer_next(&f, &m, part(b"x", None)).await;
+        assert!(
+            matches!(cmd, FleetCommand::ReadFile { offset: None, .. }),
+            "{url}: {cmd:?}"
+        );
+        let (status, h, _) = req.await.unwrap();
+        assert_eq!(status, 200, "{url}");
+        assert_ne!(h["content-type"], "text/html; charset=utf-8", "{url}");
+    }
+    // FLAC isn't among QuickTime's types: the browser plays it (in parts, as audio).
+    let req = get(format!("{base}/Users/me/app/song.flac"), from_terminal());
+    answer_next(&f, &m, part(b"fLaC", Some(4))).await;
+    let (status, h, _) = req.await.unwrap();
+    assert_eq!(
+        (status, h["content-type"].to_str().unwrap()),
+        (200, "audio/flac")
+    );
+    assert!(opened.lock().unwrap().is_empty(), "nothing else opened");
+    let queued: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=1", Some(&m), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(queued.is_empty(), "{queued:?}");
 }

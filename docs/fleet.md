@@ -947,9 +947,44 @@ the view's own machine). Click one (Cmd-click in most terminals) and your browse
 images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto two lines (a narrow
 pane) is not linked.
 
+**Pictures, recordings and videos open in their app** when the view runs on a Mac: a link to a
+picture (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`) clicked
+in the terminal opens in Preview, and a recording or video (`mp3`, `m4a`, `aac`, `wav`,
+`aif`/`aiff`, `mp4`, `m4v`, `mov`) in QuickTime Player. The file is downloaded into a folder of
+its own under `~/.pooltime/opened/` (or `$POOLTIME_HOME/opened/`; folders `0700`, the file
+`0600`, its name cleaned to letters, digits, spaces and `.-_+,()` with its extension kept) and
+opened with `open -b com.apple.Preview FILE` or `open -b com.apple.QuickTimePlayerX FILE`. The
+app is pinned on purpose: a plain `open` would hand a recording to Music, which imports it into
+your library, an `aac` to Books and an `m4v` to TV. The browser tab that the click opened says so,
+with a link to show the file in the browser instead; reloading that tab shows the file in the
+browser rather than downloading it again. Downloads are removed a day later, and the oldest go
+first once they take more than 2 GiB in all, when another is made; a file bigger than 2 GiB plays
+in the browser (in parts) instead. Only those types open so: never an app, script, installer or
+anything else that runs, and not PDFs (the browser's viewer shows them without a download), SVG
+(often a page's drawing), WebM, Ogg or FLAC (not among QuickTime Player's types; the browser
+plays them), HTML or text. A file opens in its app only when the browser says the link came from
+outside any page (`Sec-Fetch-Site: none` on a top-level load, which a web page can't send) and
+isn't loading it ahead of a click (a prerender or preview: `Sec-Purpose`, `Purpose`, `X-Purpose`
+or `X-Moz`), so a page can't make the view open anything, and the same file linked or embedded
+in a page shows there. On other systems every file shows in the browser.
+
 An HTML page works as it would opened from disk: its scripts run, and it loads its scripts,
 styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.json')`), which
-resolve beside it in its session's folder, and it can keep things in `localStorage`. Each remote
+resolve beside it in its session's folder, and it can keep things in `localStorage`. An absolute
+URL a page uses (`<img src="/Users/me/app/shot.png">`, which the browser asks of the port alone)
+is sent on to the same path under the page's token, but only when one of that port's own pages
+asks for it (its referrer, which a browser never lets a page set, is a page under the token); any
+other request outside the token is a 404 that never reaches the machine. A `file://` URL in a page
+still can't load: browsers block those on any web page.
+
+Audio and video play, and seek, as they would from disk: the browser asks for the part it needs
+(`Range`), and the view asks the machine for that part only (206 with `Content-Range`); a file
+played from the start comes a part at a time (4 MiB each, the next asked for while one is read)
+as the player reads it, never held whole. Every file answers `Accept-Ranges: bytes`, and a range
+past the end is a 416. A file sent whole is at most 25 MiB; audio, video and pictures may be up to 8 GiB in
+parts (any other file stays at 25 MiB, in parts too). A
+machine on a pooltime older than this sends the whole file (up to 25 MiB) and the view cuts the
+part from it. Each remote
 session (each machine and session pair, and each machine's links outside a session) gets its own
 port and its own token (`http://127.0.0.1:<port>/<token>/<machine>/<session>/<path>`), so its
 pages are an origin of their own. A port is picked at random between 20000 and 60000, the first
@@ -967,8 +1002,8 @@ it serves clears the browser's storage for `127.0.0.1:<that port>` (`Clear-Site-
 "storage"`): what an earlier listener on the same port left, and also what any other local
 program served on that port left there. Files are served with `X-Content-Type-Options: nosniff`,
 `Cross-Origin-Resource-Policy: same-origin` (another origin can't load them as a script, image or
-style), `Referrer-Policy: no-referrer` (the link's token stays out of any page a mock links to)
-and `Cache-Control: no-store`. A `:LINE` link to source (text, Markdown, JS, CSS, JSON, XML)
+style), `Referrer-Policy: same-origin` (the link's token goes only to its own port, never to a
+page a mock links to) and `Cache-Control: no-store`. A `:LINE` link to source (text, Markdown, JS, CSS, JSON, XML)
 opens pooltime's own numbered-lines page, which runs nothing (`Content-Security-Policy:
 default-src 'none'; style-src 'unsafe-inline'; sandbox`).
 
@@ -983,8 +1018,9 @@ What a page can and can't do:
 - Cookies are per host, not per port: a page on `127.0.0.1` shares cookies with other services on
   `127.0.0.1` on your machine, can read those that aren't `HttpOnly`, and same-site rules don't
   separate them. The view never clears cookies.
-- A file a script fetches opens only if the agent would send it anyway: the agent finds a page's
-  assets in its markup, not in its scripts.
+- A file a script fetches opens only if the agent would send it anyway: outside the folders
+  below, the agent finds a page's assets in its markup and in the quoted paths of its scripts,
+  not in what a script puts together (`` `shots/${name}.png` ``).
 
 A possible follow-up is strict per-session file rules on the agent (a session's pages read only
 the files that session wrote or named).
@@ -1037,16 +1073,22 @@ transcript, or one of its subagents' transcripts, names, wherever the session pu
 
 An HTML page the session names also opens the files it loads itself: the agent reads the page
 (up to 2 MiB) and allows only the local URLs its markup names (`src`, `href`, `poster`, `srcset`,
-and `url(…)` in inline styles), plus the `url(…)`s of a stylesheet the page names (one level; what
-those files name opens nothing more). URLs longer than 2 KiB are skipped, at most 2,000 are taken
-from a page or stylesheet, at most the 32 nearest named pages and 64 stylesheets are looked into
-per request, and each page and stylesheet is parsed once per version (it is parsed again when its
+and `url(…)` in inline styles) and the quoted paths of such files in its inline scripts
+(`["shots/a.png", 'b.webp']`; a quoted value with a space or a template's `${` is not taken),
+plus the `url(…)`s of a stylesheet the page names and the quoted paths in a script it names
+(relative to the page, as the browser takes them; one level: what those files name opens nothing
+more). URLs are percent-decoded as the browser asks for them (`caf%C3%A9.png`). URLs longer than 2 KiB are skipped, at most 2,000 are taken
+from a page or stylesheet, at most 128 named pages (those in the asset's folders above it, then those
+in its work tree, nearest first) and 64 stylesheets and scripts are looked into per request, and each page, stylesheet and script is parsed once per version (it is parsed again when its
 size, modification or change time, or inode changes; at most 256 files and 64 MB of paths are
 kept). Such an asset must be of a type a page loads (`css`, `js`,
-images, fonts, media, `html`), checked on the name asked for and on the file it really is (a
-`logo.png` that links to `notes.txt` is refused), and really inside the page's folder, at most six
-folders down; `../` out of that folder is refused, and so is a file the page doesn't name, even
-right beside it. The page itself must be there and be one that may be sent. A named file (and a
+images, fonts, audio, video, subtitles (`vtt`), `html`), checked on the name asked for and on the
+file it really is (a `logo.png` that links to `notes.txt` is refused), and really inside the
+page's folder, at most six folders down, or, when the page is in a git work tree (the nearest
+folder above it with a `.git`, itself a place named files may be, as below), anywhere in that
+work tree at most twelve folders down, so a mock in `design/` shows `../assets/logo.svg`. `../`
+out of that work tree (or, outside one, out of the page's folder) is refused, and so is a file
+the page doesn't name, even right beside it. The page itself must be there and be one that may be sent. A named file (and a
 page's folder) must be strictly inside your home, under a first folder that is not `Library`,
 through no hidden folder or hidden file at any depth (`~/.config/…`, `~/src/app/.cache/…`,
 `~/notes/.secret.md`), and not in the Claude config dir, `~/.pooltime` (or `POOLTIME_HOME`) or the
@@ -1055,8 +1097,8 @@ opens nothing this way. A request path with `..` counts as named only when it la
 it names after links are followed. Files outside your home open only through the folders above. Every other check still holds, and
 wins: credentials are refused wherever they are, links are resolved first (a named link into
 `~/.ssh` or `~/.config` is refused), the file is opened once without following a last link, the
-open file is checked again where it really is, only regular files up to 25 MiB are sent, and
-nothing is ever written. The agent reads a transcript once and then only what is appended, so a
+open file is checked again where it really is, only regular files up to 25 MiB are sent (audio,
+video and pictures up to 8 GiB in parts), and nothing is ever written. The agent reads a transcript once and then only what is appended, so a
 request doesn't rescan a large transcript; it keeps at most 4 MiB of paths per transcript (2 MiB
 from free text), looks at a session's 32 newest subagent transcripts, and reads files for a
 session a few at a time with transcript pages. Claude Code only appends to a transcript, so a file

@@ -11,8 +11,27 @@ use std::path::{Component, Path, PathBuf};
 use super::config::{expand_home, AgentConfig};
 use crate::fleet::claude::jobfiles::job_path;
 
-/// The largest file sent back.
+/// The largest file sent back whole.
 pub const MAX_FILE: u64 = 25 << 20;
+/// The largest file sent back in parts ([`Span`]): a video or recording a page plays, or one
+/// the view downloads to open in an app of its machine. Only for those types ([`SPAN_EXT`]);
+/// any other file read in parts is held to [`MAX_FILE`].
+pub const MAX_SPANNED_FILE: u64 = 8 << 30;
+/// The types a file may be up to [`MAX_SPANNED_FILE`] for, in parts: audio, video and pictures.
+const SPAN_EXT: &[&str] = &[
+    "mp4", "m4v", "mov", "webm", "ogv", "mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "ogg",
+    "oga", "opus", "weba", "png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "heif", "tif",
+    "tiff", "bmp",
+];
+/// The most bytes one part of a file holds.
+pub const MAX_SPAN: u64 = 8 << 20;
+
+/// A part of a file to read: from `offset`, at most `len` bytes (and at most [`MAX_SPAN`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub offset: u64,
+    pub len: u64,
+}
 
 /// Folders files may come from, as configured (resolved when read).
 pub fn roots(cfg: &AgentConfig) -> Vec<PathBuf> {
@@ -439,6 +458,9 @@ pub trait Referenced {
     fn names(&self, p: &Path) -> bool;
     /// The HTML pages it names directly in the folder `dir` (absolute, folded).
     fn pages_in(&self, dir: &Path) -> Vec<PathBuf>;
+    /// At most `max` of the HTML pages it names in the folder `dir` or one at most `depth` below
+    /// it (absolute, folded), nearest first.
+    fn pages_under(&self, dir: &Path, depth: usize, max: usize) -> Vec<PathBuf>;
 }
 
 /// The files one session opens besides the roots: those its transcript names, and the assets of
@@ -456,12 +478,16 @@ pub struct SessionFiles<'a> {
 
 /// How far below an HTML page's folder its assets may be.
 const MAX_ASSET_DEPTH: usize = 6;
-/// What a page loads by a relative path (stylesheets, scripts, images, fonts, media) and the pages
-/// it links to: the only files an HTML page opens for itself.
-const ASSET_EXT: [&str; 26] = [
-    "css", "js", "mjs", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "woff",
-    "woff2", "ttf", "otf", "eot", "mp4", "webm", "mp3", "wav", "ogg", "m4a", "html", "htm",
-    "xhtml",
+/// How far below the top of the git work tree a page is in its assets may be, when they are
+/// elsewhere in that work tree than below the page (`../assets/logo.svg`).
+const MAX_REPO_ASSET_DEPTH: usize = 12;
+/// What a page loads by a relative path (stylesheets, scripts, images, fonts, media, subtitles)
+/// and the pages it links to: the only files an HTML page opens for itself.
+const ASSET_EXT: &[&str] = &[
+    "css", "js", "mjs", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "heic",
+    "heif", "tif", "tiff", "jxl", "woff", "woff2", "ttf", "otf", "eot", "mp4", "m4v", "mov",
+    "webm", "ogv", "mp3", "wav", "ogg", "oga", "opus", "m4a", "aac", "flac", "aif", "aiff", "weba",
+    "vtt", "html", "htm", "xhtml",
 ];
 /// The largest page (and stylesheet) read for the assets it refers to.
 const MAX_PAGE: u64 = 2 << 20;
@@ -470,8 +496,10 @@ const MAX_PAGE_REFS: usize = 2_000;
 /// The longest URL taken from a page or stylesheet (a longer one is skipped, and no search for
 /// where a value ends goes further).
 const MAX_URL: usize = 2 << 10;
-/// Most named pages, and most stylesheets, looked into for one request (nearest pages first).
-const MAX_PAGES: usize = 32;
+/// Most named pages looked at for one request (nearest first; each is parsed once per version,
+/// [`parsed_urls`]): enough for a work tree whose other pages (a coverage report) come first.
+const MAX_PAGES: usize = 128;
+/// Most stylesheets and scripts looked into for one request.
 const MAX_STYLESHEETS: usize = 64;
 /// Pages and stylesheets whose parsed references are kept, and the path bytes they may hold in
 /// all (the least recently used go first).
@@ -510,11 +538,12 @@ pub struct Lookup<'a> {
 }
 
 /// What [`read_located`] read: the content, and the file really read when it is not the one
-/// asked for (absolute).
+/// asked for (absolute); for a [`Span`], the part asked for and the whole file's size.
 #[derive(Debug)]
 pub struct Located {
     pub bytes: Vec<u8>,
     pub at: Option<PathBuf>,
+    pub size: Option<u64>,
 }
 
 /// Most tracked files of a repo looked at for a file by name.
@@ -532,21 +561,27 @@ const MAX_TRACKED: usize = 200_000;
 ///    are ambiguous and open none.
 ///
 /// [`Located::at`] says which file was read then (and for a relative path, where it is).
+///
+/// With a `span`, only that part of the file is read (the file may then be up to
+/// [`MAX_SPANNED_FILE`]), and [`Located::size`] says how big it is.
 pub fn read_located(
     roots: &[PathBuf],
     path: &str,
     session: Option<&SessionFiles>,
     lookup: Option<&Lookup>,
+    span: Option<Span>,
 ) -> Result<Located, String> {
-    read_located_in(
+    read_located_span_in(
         roots,
         path,
         crate::config::home_dir().as_deref(),
         session,
         lookup,
+        span,
     )
 }
 
+#[cfg(test)]
 fn read_located_in(
     roots: &[PathBuf],
     path: &str,
@@ -554,7 +589,24 @@ fn read_located_in(
     session: Option<&SessionFiles>,
     lookup: Option<&Lookup>,
 ) -> Result<Located, String> {
-    let as_is = || read_with(roots, path, home, session).map(|bytes| Located { bytes, at: None });
+    read_located_span_in(roots, path, home, session, lookup, None)
+}
+
+fn read_located_span_in(
+    roots: &[PathBuf],
+    path: &str,
+    home: Option<&Path>,
+    session: Option<&SessionFiles>,
+    lookup: Option<&Lookup>,
+    span: Option<Span>,
+) -> Result<Located, String> {
+    let read = |p: &str| read_span_with(roots, p, home, session, span);
+    let located = |(bytes, size): (Vec<u8>, u64), at: Option<PathBuf>| Located {
+        bytes,
+        at,
+        size: span.map(|_| size),
+    };
+    let as_is = || read(path).map(|r| located(r, None));
     let (Some(lookup), Some(_)) = (lookup, session) else {
         return as_is();
     };
@@ -573,19 +625,11 @@ fn read_located_in(
         if !relative {
             return as_is();
         }
-        let bytes = read_with(roots, &asked.to_string_lossy(), home, session)?;
-        return Ok(Located {
-            bytes,
-            at: Some(asked),
-        });
+        let r = read(&asked.to_string_lossy())?;
+        return Ok(located(r, Some(asked)));
     }
     let rel_s = rel.to_string_lossy().into_owned();
-    let open = |p: &Path| {
-        read_with(roots, &p.to_string_lossy(), home, session).map(|bytes| Located {
-            bytes,
-            at: Some(p.to_path_buf()),
-        })
-    };
+    let open = |p: &Path| read(&p.to_string_lossy()).map(|r| located(r, Some(p.to_path_buf())));
     // 1. Where the session's transcript says such a file is, newest first.
     if let Some(t) = lookup.transcript {
         let mut refused = None;
@@ -786,9 +830,10 @@ fn ext_of(p: &Path) -> String {
 /// Whether `real` (asked for as `lex`) is an asset a page the session names refers to: a file of
 /// a type a page loads ([`ASSET_EXT`], by its name as asked for and where it really is), that the
 /// page's own markup or inline styles name by a relative (or absolute) URL, or that a stylesheet
-/// the page names refers to by `url(…)` (one level, no further), really inside the page's folder,
-/// at most [`MAX_ASSET_DEPTH`] folders below it and through no hidden folder. The page must be
-/// one that may be sent itself, and not directly in home.
+/// the page names refers to by `url(…)` (one level, no further), really inside the page's scope
+/// ([`asset_scope`]: its folder, at most [`MAX_ASSET_DEPTH`] folders below it, or the git work
+/// tree it is in) and through no hidden folder. The page must be one that may be sent itself, and
+/// not directly in home.
 fn asset_of_named_page(
     s: &SessionFiles,
     lex: &Path,
@@ -809,68 +854,106 @@ fn asset_of_named_page(
             || cand == lex
             || (names.contains(&cand.file_name()) && cand.canonicalize().is_ok_and(|c| c == real))
     };
-    // Pages named in the folders above the file as asked for, and above where it really is,
-    // nearest first.
-    let mut dirs: Vec<&Path> = Vec::new();
+    // Pages named in the folders above the file as asked for and above where it really is,
+    // nearest first, then those named anywhere in the git work tree it is in (a sibling folder's
+    // page), nearest to that work tree's top first. One look through the named pages per work
+    // tree, however many there are.
+    let mut found: Vec<PathBuf> = Vec::new();
     for (a, b) in lex
         .ancestors()
         .skip(1)
         .zip(real.ancestors().skip(1))
         .take(MAX_ASSET_DEPTH)
     {
-        dirs.push(a);
-        dirs.push(b);
+        found.extend(s.refs.pages_in(a));
+        found.extend(s.refs.pages_in(b));
+    }
+    for dir in [lex.parent(), real.parent()].into_iter().flatten() {
+        if let Some(top) = work_tree(dir, place) {
+            found.extend(s.refs.pages_under(&top, MAX_REPO_ASSET_DEPTH, MAX_PAGES));
+        }
     }
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut pages = 0usize;
-    let mut sheets = 0usize;
-    'dirs: for dir in dirs {
-        for page in s.refs.pages_in(dir) {
-            if !seen.insert(page.clone()) {
-                continue;
+    let (mut looked, mut sheets) = (0usize, 0usize);
+    'pages: for page in found {
+        if !seen.insert(page.clone()) {
+            continue;
+        }
+        looked += 1;
+        if looked > MAX_PAGES {
+            break 'pages;
+        }
+        let Some((rp, folder)) = sendable_page(&page, place) else {
+            continue;
+        };
+        let scope = asset_scope(&folder, place);
+        let within = |p: &Path| asset_within(p, &folder, &scope);
+        if !within(real) {
+            continue;
+        }
+        let Some(refs) = parsed_urls(&rp, &Kind::Page) else {
+            continue;
+        };
+        if refs.iter().any(|r| matches(r)) {
+            return true;
+        }
+        // A stylesheet the page names brings what it refers to (relative to itself), and a
+        // script the paths it holds (relative to the page, as the browser takes them).
+        for sub in refs.iter() {
+            let kind = match ext_of(sub).as_str() {
+                "css" => Kind::Css,
+                "js" | "mjs" => Kind::Script(folder.clone()),
+                _ => continue,
+            };
+            if sheets >= MAX_STYLESHEETS {
+                break 'pages;
             }
-            if pages >= MAX_PAGES {
-                break 'dirs;
-            }
-            pages += 1;
-            let Some((rp, folder)) = sendable_page(&page, place) else {
+            sheets += 1;
+            let Ok(sub_real) = sub.canonicalize() else {
                 continue;
             };
-            let below = match real.strip_prefix(&folder) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            if below.components().count() > MAX_ASSET_DEPTH || !plain(below) {
+            if !within(&sub_real) || !place(&sub_real) || guard(&sub_real, "").is_err() {
                 continue;
             }
-            let Some(refs) = parsed_urls(&rp, false) else {
-                continue;
-            };
-            if refs.iter().any(|r| matches(r)) {
+            if parsed_urls(&sub_real, &kind).is_some_and(|u| u.iter().any(|r| matches(r))) {
                 return true;
-            }
-            // A stylesheet the page names brings what it refers to (relative to itself).
-            for css in refs.iter().filter(|r| ext_of(r) == "css") {
-                if sheets >= MAX_STYLESHEETS {
-                    break 'dirs;
-                }
-                sheets += 1;
-                let Ok(css_real) = css.canonicalize() else {
-                    continue;
-                };
-                let inside = css_real
-                    .strip_prefix(&folder)
-                    .is_ok_and(|b| plain(b) && b.components().count() <= MAX_ASSET_DEPTH);
-                if !inside || !place(&css_real) || guard(&css_real, "").is_err() {
-                    continue;
-                }
-                if parsed_urls(&css_real, true).is_some_and(|u| u.iter().any(|r| matches(r))) {
-                    return true;
-                }
             }
         }
     }
     false
+}
+
+/// Where the assets of a page in `folder` (resolved) may be: the top of the git work tree it is
+/// in (the nearest folder above it holding `.git`), when that is a place a session's references
+/// open ([`session_place`]: strictly inside home, through no hidden folder, …), so a mock in
+/// `design/` shows `../assets/logo.svg`; else the page's folder alone.
+fn asset_scope(folder: &Path, place: &dyn Fn(&Path) -> bool) -> PathBuf {
+    work_tree(folder, place).unwrap_or_else(|| folder.to_path_buf())
+}
+
+/// The top of the git work tree `dir` is in (the nearest folder above it, itself included, that
+/// holds `.git`, at most [`MAX_REPO_ASSET_DEPTH`] up), as `dir` is written (named pages are kept
+/// as the transcript wrote them), when it and `dir`, resolved, are places a session's references
+/// open (so no folder between them is hidden).
+fn work_tree(dir: &Path, place: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let top = dir
+        .ancestors()
+        .take(MAX_REPO_ASSET_DEPTH)
+        .find(|d| d.join(".git").symlink_metadata().is_ok())?;
+    let (rd, rt) = (dir.canonicalize().ok()?, top.canonicalize().ok()?);
+    (rd.starts_with(&rt) && place(&rd) && place(&rt)).then(|| top.to_path_buf())
+}
+
+/// Whether `p` (resolved) is where a page in `folder` may load from (`scope`, [`asset_scope`]):
+/// below the page's folder at most [`MAX_ASSET_DEPTH`] folders down, or elsewhere in its work
+/// tree at most [`MAX_REPO_ASSET_DEPTH`] down, through no hidden folder either way.
+fn asset_within(p: &Path, folder: &Path, scope: &Path) -> bool {
+    let (base, depth) = match p.strip_prefix(folder) {
+        Ok(_) => (folder, MAX_ASSET_DEPTH),
+        Err(_) => (scope, MAX_REPO_ASSET_DEPTH),
+    };
+    p.strip_prefix(base)
+        .is_ok_and(|b| plain(b) && b.components().count() <= depth)
 }
 
 /// Which version of a file parsed references belong to: (dev, inode, mtime s, mtime ns, ctime s,
@@ -900,14 +983,27 @@ struct ParsedFile {
     bytes: usize,
 }
 
-/// Parsed references by resolved path and whether it was read as a stylesheet.
-type Parsed = HashMap<(PathBuf, bool), ParsedFile>;
+/// How a file's references are read ([`parsed_urls`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Kind {
+    /// An HTML page: the URLs of its markup ([`urls_in`]) and the quoted paths of files a page
+    /// loads in its inline scripts ([`quoted_paths_into`]), relative to its folder.
+    Page,
+    /// A stylesheet: its `url(…)`s, relative to itself.
+    Css,
+    /// A script a page runs: the quoted paths of files a page loads in it, relative to the folder
+    /// of that page (where the browser resolves them).
+    Script(PathBuf),
+}
+
+/// Parsed references by resolved path and how it was read.
+type Parsed = HashMap<(PathBuf, Kind), ParsedFile>;
 static PARSED: std::sync::LazyLock<std::sync::Mutex<(Parsed, u64)>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Drop the least recently used entries of `parsed` (never `keep`) until it holds at most
 /// `max_files` entries and `max_bytes` path bytes.
-fn evict_parsed(parsed: &mut Parsed, keep: &(PathBuf, bool), max_files: usize, max_bytes: usize) {
+fn evict_parsed(parsed: &mut Parsed, keep: &(PathBuf, Kind), max_files: usize, max_bytes: usize) {
     let mut total: usize = parsed.values().map(|e| e.bytes).sum();
     while parsed.len() > max_files || total > max_bytes {
         let Some(oldest) = parsed
@@ -924,10 +1020,10 @@ fn evict_parsed(parsed: &mut Parsed, keep: &(PathBuf, bool), max_files: usize, m
     }
 }
 
-/// The local files the page (or, for `css`, the stylesheet) at `real` (resolved) refers to
-/// ([`urls_in`], [`css_urls`]), parsed once per version of the file.
-fn parsed_urls(real: &Path, css: bool) -> Option<std::sync::Arc<Vec<PathBuf>>> {
-    let key = (real.to_path_buf(), css);
+/// The local files the page, stylesheet or script at `real` (resolved) refers to ([`Kind`]),
+/// parsed once per version of the file.
+fn parsed_urls(real: &Path, kind: &Kind) -> Option<std::sync::Arc<Vec<PathBuf>>> {
+    let key = (real.to_path_buf(), kind.clone());
     let now = version(&std::fs::metadata(real).ok()?);
     {
         let mut g = PARSED.lock().unwrap_or_else(|p| p.into_inner());
@@ -941,11 +1037,19 @@ fn parsed_urls(real: &Path, css: bool) -> Option<std::sync::Arc<Vec<PathBuf>>> {
         }
     }
     let (text, meta) = read_small(real)?;
-    let base = real.parent()?;
-    let urls = std::sync::Arc::new(if css {
-        css_urls(&text, base)
-    } else {
-        urls_in(&text, base)
+    let urls = std::sync::Arc::new(match kind {
+        Kind::Page => {
+            let base = real.parent()?;
+            let mut out = Urls::of(urls_in(&text, base));
+            quoted_paths_into(&mut out, &text, base);
+            out.list
+        }
+        Kind::Css => css_urls(&text, real.parent()?),
+        Kind::Script(base) => {
+            let mut out = Urls::default();
+            quoted_paths_into(&mut out, &text, base);
+            out.list
+        }
     });
     let bytes = urls.iter().map(|u| u.as_os_str().len()).sum();
     let mut g = PARSED.lock().unwrap_or_else(|p| p.into_inner());
@@ -1086,6 +1190,38 @@ fn css_urls_into(out: &mut Urls, css: &str, lower: &str, base: &Path) {
     }
 }
 
+/// Quoted paths in `text` (`'shots/a.png'`, `"../assets/b.svg"`, `` `v.mp4` ``) to a file of a
+/// type a page loads ([`ASSET_EXT`]), as a script names the images it puts in the page; relative
+/// ones joined to `base`. A quoted value with white space, a template's `${`, or longer than
+/// [`MAX_URL`] is skipped, and nothing past a line's end, `<` or `>` is taken for a value. Linear
+/// in the length of `text`: from a quote, no search goes past [`MAX_URL`] or the next quote of its
+/// kind.
+fn quoted_paths_into(out: &mut Urls, text: &str, base: &Path) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() && !out.full() {
+        let q = b[i];
+        if !matches!(q, b'"' | b'\'' | b'`') {
+            i += 1;
+            continue;
+        }
+        match ends_within(text, i + 1, |c| matches!(c, b'\n' | b'<' | b'>') || c == q) {
+            Some(end) if b[end] == q => {
+                let v = &text[i + 1..end];
+                let path = v.split(['#', '?']).next().unwrap_or("");
+                let typed = path
+                    .rsplit_once('.')
+                    .is_some_and(|(_, e)| ASSET_EXT.contains(&e.to_ascii_lowercase().as_str()));
+                if typed && !v.contains("${") && !v.bytes().any(|c| c.is_ascii_whitespace()) {
+                    out.push(v, base);
+                }
+                i = end + 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
 /// The index of the first byte from `from` on for which `stop` holds, looking at most
 /// [`MAX_URL`] bytes ahead. `stop` only ever holds for ASCII bytes, so the index is a character
 /// boundary.
@@ -1104,6 +1240,24 @@ fn skip_space(s: &str, from: usize) -> usize {
     ends_within(s, from, |c| !c.is_ascii_whitespace()).unwrap_or(s.len())
 }
 
+/// `s` with its `%XX` escapes decoded; `None` when one is broken or the result isn't UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The local references found so far, each once.
 #[derive(Default)]
 struct Urls {
@@ -1112,6 +1266,12 @@ struct Urls {
 }
 
 impl Urls {
+    /// Those found in `list` already.
+    fn of(list: Vec<PathBuf>) -> Urls {
+        let seen = list.iter().cloned().collect();
+        Urls { list, seen }
+    }
+
     fn full(&self) -> bool {
         self.list.len() >= MAX_PAGE_REFS
     }
@@ -1145,7 +1305,10 @@ impl Urls {
                 (u, u.starts_with('/'))
             }
         };
-        let u = u.split(['#', '?']).next().unwrap_or("").replace("%20", " ");
+        // As the browser asks for it: percent-decoded (`a%20b.png`, `caf%C3%A9.png`).
+        let Some(u) = percent_decode(u.split(['#', '?']).next().unwrap_or("")) else {
+            return;
+        };
         if u.is_empty() {
             return;
         }
@@ -1167,18 +1330,36 @@ fn read_with(
     home: Option<&Path>,
     session: Option<&SessionFiles>,
 ) -> Result<Vec<u8>, String> {
-    use std::io::Read;
+    read_span_with(roots, path, home, session, None).map(|(bytes, _)| bytes)
+}
+
+/// [`read_with`], of the whole file (at most [`MAX_FILE`]) or of a `span` of it (a file of at
+/// most [`MAX_SPANNED_FILE`]); also the file's size.
+fn read_span_with(
+    roots: &[PathBuf],
+    path: &str,
+    home: Option<&Path>,
+    session: Option<&SessionFiles>,
+    span: Option<Span>,
+) -> Result<(Vec<u8>, u64), String> {
+    use std::io::{Read, Seek};
     use std::os::unix::fs::OpenOptionsExt;
 
     const ROOTS: &str = "this machine's repos, temp folders or session job folders";
-    let too_big = |len: u64| {
+    let given = expand_tilde(path, home);
+    let media = |p: &Path| SPAN_EXT.contains(&ext_of(p).as_str());
+    let limit = if span.is_some() && media(&given) {
+        MAX_SPANNED_FILE
+    } else {
+        MAX_FILE
+    };
+    let too_big = |len: u64, limit: u64| {
         format!(
             "{path} is {} MiB; the limit is {} MiB",
             len >> 20,
-            MAX_FILE >> 20
+            limit >> 20
         )
     };
-    let given = expand_tilde(path, home);
     guard(&given, path)?;
     let real = given
         .canonicalize()
@@ -1220,7 +1401,7 @@ fn read_with(
         }
     };
     check(&real)?;
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&real)
@@ -1229,19 +1410,30 @@ fn read_with(
     if !meta.is_file() {
         return Err(format!("{path} is not a file"));
     }
-    if meta.len() > MAX_FILE {
-        return Err(too_big(meta.len()));
+    // What the file really is decides too (a `clip.mp4` that links to a large `dump.sql`).
+    let limit = if media(&real) { limit } else { MAX_FILE };
+    if meta.len() > limit {
+        return Err(too_big(meta.len(), limit));
     }
     let opened = fd_path(&file).ok_or_else(|| format!("can't tell where {path} is"))?;
     check(&opened)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(MAX_FILE + 1)
+    let (from, want) = match span {
+        Some(Span { offset, len }) => (offset.min(meta.len()), len.min(MAX_SPAN)),
+        None => (0, limit + 1),
+    };
+    if from > 0 {
+        file.seek(std::io::SeekFrom::Start(from))
+            .map_err(|e| e.to_string())?;
+    }
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(meta.len().saturating_sub(from).min(want)).unwrap_or(0));
+    file.take(want)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(too_big(bytes.len() as u64));
+    if span.is_none() && bytes.len() as u64 > MAX_FILE {
+        return Err(too_big(bytes.len() as u64, MAX_FILE));
     }
-    Ok(bytes)
+    Ok((bytes, meta.len()))
 }
 
 /// How to open the resolved file `real`, refused for a session, when it is in a hidden folder
@@ -2413,6 +2605,169 @@ mod tests {
         assert!(t.read("mocks/proj-1/x/css/site.css").is_err());
     }
 
+    /// A mock in a git work tree loads what it names elsewhere in that work tree (a sibling
+    /// folder's images, a shared stylesheet, an absolute path, a percent-encoded name, a video
+    /// and its subtitles), but nothing it doesn't name, nothing hidden, and nothing outside the
+    /// work tree.
+    #[test]
+    fn a_named_page_in_a_work_tree_loads_what_it_names_elsewhere_in_it() {
+        // Many other named pages nearer the work tree's top (a coverage report) don't use up
+        // the pages looked into.
+        let mut named: Vec<String> = (0..40)
+            .map(|i| format!("mocks/proj-1/coverage/p{i}.html"))
+            .collect();
+        named.push("mocks/proj-1/design/v2/mock.html".into());
+        let refs: Vec<&str> = named.iter().map(String::as_str).collect();
+        let t = Session::new(&refs, &[]);
+        let top = t.home.join("mocks/proj-1");
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        std::fs::create_dir_all(top.join("coverage")).unwrap();
+        for i in 0..40 {
+            std::fs::write(top.join(format!("coverage/p{i}.html")), "<p>x</p>").unwrap();
+        }
+        let page = format!(
+            r#"<link rel=stylesheet href="../../other.css">
+            <img src="../../assets/logo.svg"><img src="{}/assets/abs.png">
+            <img srcset="../../assets/caf%C3%A9.webp 1x, ../../assets/a%20b.avif 2x">
+            <video src="../../media/demo.mov" poster="../../media/poster.jpg">
+            <track src="../../media/demo.vtt"></video><audio src="../../media/clip.m4a"></audio>
+            <img src="../../.cache/x.png"><img src="../../../outside.png">
+            <img src="../../assets/../.env">"#,
+            s(&top)
+        );
+        for (f, body) in [
+            ("design/v2/mock.html", page.as_str()),
+            ("other.css", "body{background:url(assets/bg.png)}"),
+            ("assets/logo.svg", "<svg/>"),
+            ("assets/abs.png", "x"),
+            ("assets/café.webp", "x"),
+            ("assets/a b.avif", "x"),
+            ("assets/bg.png", "x"),
+            ("assets/unnamed.png", "x"),
+            ("media/demo.mov", "x"),
+            ("media/demo.vtt", "x"),
+            ("media/poster.jpg", "x"),
+            ("media/clip.m4a", "x"),
+            (".cache/x.png", "x"),
+        ] {
+            let p = top.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+        }
+        std::fs::write(t.home.join("mocks/outside.png"), "x").unwrap();
+        for f in [
+            "other.css",
+            "assets/logo.svg",
+            "assets/abs.png",
+            "assets/café.webp",
+            "assets/a b.avif",
+            "media/demo.mov",
+            "media/demo.vtt",
+            "media/poster.jpg",
+            "media/clip.m4a",
+            // From the stylesheet the page names, relative to the stylesheet.
+            "assets/bg.png",
+        ] {
+            assert!(t.read(&format!("mocks/proj-1/{f}")).is_ok(), "{f}");
+        }
+        for f in [
+            "mocks/proj-1/assets/unnamed.png",
+            "mocks/proj-1/.cache/x.png",
+            "mocks/proj-1/.env",
+            "mocks/outside.png",
+        ] {
+            assert!(t.read(f).is_err(), "{f}");
+        }
+        // Without the work tree, the page's folder alone.
+        std::fs::remove_dir(top.join(".git")).unwrap();
+        assert!(t.read("mocks/proj-1/assets/logo.svg").is_err());
+    }
+
+    /// A page's scripts put images in it by name: the quoted paths in its inline scripts and in
+    /// the scripts it loads (relative to the page) open; other quoted text, a template, and
+    /// another type don't.
+    #[test]
+    fn the_images_a_named_pages_scripts_name_are_read() {
+        let t = Session::new(&["mocks/proj-1/x/x.html"], &[]);
+        let x = t.home.join("mocks/proj-1/x");
+        std::fs::write(
+            x.join("x.html"),
+            r#"<script src="js/app.js"></script><script>
+            const shots = ["shots/a.png", 'shots/b.webp', `shots/c.mp4`];
+            const say = "don't show shots/d.png";
+            const t = `shots/${n}.png`; const n = 'notes.txt';
+            </script>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(x.join("js")).unwrap();
+        std::fs::write(x.join("js/app.js"), "img.src = 'shots/e.svg';").unwrap();
+        for f in ["a.png", "b.webp", "c.mp4", "d.png", "e.svg", "1.png"] {
+            std::fs::create_dir_all(x.join("shots")).unwrap();
+            std::fs::write(x.join("shots").join(f), "x").unwrap();
+        }
+        for f in ["a.png", "b.webp", "c.mp4", "e.svg"] {
+            assert!(t.read(&format!("mocks/proj-1/x/shots/{f}")).is_ok(), "{f}");
+        }
+        assert!(t.read("mocks/proj-1/x/js/app.js").is_ok());
+        for f in ["shots/d.png", "shots/1.png", "notes.txt", "js/shots/e.svg"] {
+            assert!(t.read(&format!("mocks/proj-1/x/{f}")).is_err(), "{f}");
+        }
+    }
+
+    /// A part of a file comes with the whole file's size, from a file too big to send whole.
+    #[test]
+    fn a_part_of_a_file_is_read_with_its_size() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let small = root.join("clip.mp3");
+        std::fs::write(&small, b"0123456789").unwrap();
+        let roots = [root.clone()];
+        let part = |path: &Path, offset, len| {
+            read_span_with(&roots, &s(path), None, None, Some(Span { offset, len }))
+        };
+        assert_eq!(part(&small, 2, 3).unwrap(), (b"234".to_vec(), 10));
+        assert_eq!(part(&small, 8, 100).unwrap(), (b"89".to_vec(), 10));
+        assert_eq!(part(&small, 10, 4).unwrap(), (Vec::new(), 10), "at the end");
+        assert_eq!(part(&small, 99, 4).unwrap(), (Vec::new(), 10), "past it");
+        assert_eq!(
+            part(&small, 0, 0).unwrap(),
+            (Vec::new(), 10),
+            "only the size"
+        );
+        // A part is at most MAX_SPAN.
+        let big = root.join("demo.mp4");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_FILE + 1).unwrap();
+        let (bytes, size) = part(&big, 0, u64::MAX).unwrap();
+        assert_eq!((bytes.len() as u64, size), (MAX_SPAN, MAX_FILE + 1));
+        // Too big to send whole, and parts of it still go through every check.
+        let err = read(&roots, &s(&big)).unwrap_err();
+        assert!(err.contains("the limit is 25 MiB"), "{err}");
+        // Only audio, video and pictures may be bigger in parts.
+        let dump = root.join("dump.sql");
+        std::fs::File::create(&dump)
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+        let err = part(&dump, 0, 4).unwrap_err();
+        assert!(err.contains("the limit is 25 MiB"), "{err}");
+        std::os::unix::fs::symlink(&dump, root.join("dump.mp4")).unwrap();
+        let err = part(&root.join("dump.mp4"), 0, 4).unwrap_err();
+        assert!(
+            err.contains("the limit is 25 MiB"),
+            "a link named as a video: {err}"
+        );
+        assert_eq!(
+            part(&small, 0, 2).unwrap().1,
+            10,
+            "a small file of any type in parts"
+        );
+        std::fs::write(root.join(".env"), b"SECRET=1").unwrap();
+        assert!(part(&root.join(".env"), 0, 4).is_err());
+        assert!(part(&d.path().join("elsewhere.mp3"), 0, 4).is_err());
+    }
+
     /// A page of `MAX_PAGE` bytes made of `unit` repeated (`tail` at the end).
     fn hostile(unit: &str, tail: &str) -> String {
         hostile_sized(unit, tail, MAX_PAGE as usize)
@@ -2436,13 +2791,21 @@ mod tests {
             ("src   ", ""),
             ("url(/a", ")"),
             ("url('/a", ")"),
+            ("'a.png", ""),
+            ("'a.png' ", ""),
+            ("\"'`a", ""),
+            ("`", ""),
         ] {
             // Linear, not quadratic: 8x the page may take about 8x as long (64x would be
             // quadratic). Compared against an eighth-size page so a slow CI runner or debug
             // build does not matter; the slack absorbs timer noise on tiny inputs.
             let time = |page: &str| {
                 let started = std::time::Instant::now();
-                let found = (urls_in(page, base), css_urls(page, base));
+                let mut quoted = Urls::default();
+                quoted_paths_into(&mut quoted, page, base);
+                let mut css = css_urls(page, base);
+                css.extend(quoted.list);
+                let found = (urls_in(page, base), css);
                 (started.elapsed(), found)
             };
             let (small, _) = time(&hostile_sized(unit, tail, MAX_PAGE as usize / 8));
@@ -2456,7 +2819,7 @@ mod tests {
                 took < std::time::Duration::from_secs(60),
                 "{unit:?}: {took:?}"
             );
-            assert!(urls.len() <= MAX_PAGE_REFS && css.len() <= MAX_PAGE_REFS);
+            assert!(urls.len() <= MAX_PAGE_REFS && css.len() <= 2 * MAX_PAGE_REFS);
             assert!(
                 urls.iter()
                     .chain(&css)
@@ -2517,7 +2880,7 @@ mod tests {
             used,
             bytes,
         };
-        let key = |n: &str| (PathBuf::from(n), false);
+        let key = |n: &str| (PathBuf::from(n), Kind::Page);
         let mut parsed: Parsed = HashMap::new();
         parsed.insert(key("/a"), entry(1, 40));
         parsed.insert(key("/b"), entry(2, 40));

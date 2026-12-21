@@ -2048,11 +2048,17 @@ pub enum Command {
     /// repos, repo roots and temp dirs, plus what the transcript of `session_id` (when given)
     /// names in the home folder. Older views send no session. With a session, a path in its
     /// folder that isn't there may open the file the session wrote elsewhere (the result's
-    /// `path` says which).
+    /// `path` says which). With `offset` (and `len`), only that part of the file comes back, and
+    /// the result's `size` says how big the whole file is; older agents ignore them and send the
+    /// whole file, without `size`.
     ReadFile {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        len: Option<u64>,
     },
     /// Read the session's transcript: its open question, latest text, recent tool calls.
     Peek {
@@ -2396,6 +2402,10 @@ pub struct CommandResult {
     /// A file's content, base64 (`ReadFile`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
+    /// For a [`Command::ReadFile`] of a part of a file (`offset`), the whole file's size in
+    /// bytes. Older agents send the whole file and leave it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     /// [`Command::Peek`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peek: Option<pooltime_plugin::Peek>,
@@ -2910,7 +2920,9 @@ mod tests {
             old,
             Command::ReadFile {
                 path: "/a.md".into(),
-                session_id: None
+                session_id: None,
+                offset: None,
+                len: None,
             }
         );
         // Without a session the command is what older agents know, word for word.
@@ -2921,10 +2933,36 @@ mod tests {
         let new = Command::ReadFile {
             path: "/a.md".into(),
             session_id: Some("s-1".into()),
+            offset: None,
+            len: None,
         };
         let v = serde_json::to_value(&new).unwrap();
         assert_eq!(v["session_id"], "s-1");
         assert_eq!(serde_json::from_value::<Command>(v).unwrap(), new);
+        // A part of a file: older agents ignore the fields and send it whole.
+        let part = Command::ReadFile {
+            path: "/a.mp4".into(),
+            session_id: None,
+            offset: Some(4),
+            len: Some(8),
+        };
+        let v = serde_json::to_value(&part).unwrap();
+        assert_eq!(
+            v,
+            json!({"kind": "read_file", "path": "/a.mp4", "offset": 4, "len": 8})
+        );
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), part);
+        // The answer's size is left out when there is none, and older views ignore it.
+        let r = CommandResult {
+            ok: true,
+            size: Some(12),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(&r).unwrap()["size"], 12);
+        assert!(serde_json::to_value(CommandResult::default())
+            .unwrap()
+            .get("size")
+            .is_none());
     }
 
     #[test]

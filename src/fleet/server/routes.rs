@@ -700,6 +700,9 @@ async fn command_result(
 /// On a file's answer, the file the agent really read when it is not the one asked for:
 /// absolute, percent-encoded.
 pub const FILE_PATH_HEADER: &str = "x-pooltime-path";
+/// On the answer to a request for part of a file (`offset`), the whole file's size in bytes;
+/// absent when the agent sent the whole file (older agents do).
+pub const FILE_SIZE_HEADER: &str = "x-pooltime-size";
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -707,10 +710,15 @@ struct FileQuery {
     /// The session the view reads, whose transcript's references it may open too.
     #[serde(default)]
     session: Option<String>,
+    /// Only the part of the file from here (and at most `len` bytes of it).
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    len: Option<u64>,
 }
 
-/// `GET /fleet/v1/files/{machine}?path=[&session=]`: a file on that machine (see
-/// `Command::ReadFile`).
+/// `GET /fleet/v1/files/{machine}?path=[&session=][&offset=&len=]`: a file on that machine, or
+/// part of it (see `Command::ReadFile`).
 async fn file(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -721,6 +729,8 @@ async fn file(
     let command = Command::ReadFile {
         path: q.path,
         session_id: q.session.filter(|s| !s.is_empty()),
+        offset: q.offset,
+        len: q.offset.and(q.len),
     };
     let Json(out) = run_command(&state, machine, command).await?;
     let result = out.result;
@@ -735,6 +745,10 @@ async fn file(
         .decode(result.data.unwrap_or_default())
         .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "the agent sent a broken file"))?;
     let mut resp = ([("content-type", "application/octet-stream")], bytes).into_response();
+    if let Some(size) = result.size {
+        resp.headers_mut()
+            .insert(FILE_SIZE_HEADER, HeaderValue::from(size));
+    }
     // The file really read, when the agent found it elsewhere than asked (percent-encoded).
     if let Some(at) = result.path.filter(|p| !p.is_empty()) {
         if let Ok(v) = HeaderValue::from_str(&crate::cli::client::seg(&at)) {

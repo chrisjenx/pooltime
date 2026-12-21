@@ -3462,7 +3462,12 @@ async fn handle(
             cli.move_pin(session_id, *to).await?;
             Ok(done(session_id))
         }
-        Command::ReadFile { path, session_id } => {
+        Command::ReadFile {
+            path,
+            session_id,
+            offset,
+            len,
+        } => {
             // The session the view reads: its folders (for relative references) and transcript.
             let session_id = session_id.as_deref().filter(|s| !s.is_empty());
             let FileScope {
@@ -3478,6 +3483,11 @@ async fn handle(
             let machine = cfg.machine.clone();
             let asked = path.clone();
             let path = path.clone();
+            // A part of the file (a video a page plays, a file the view downloads), when asked.
+            let span = offset.map(|offset| super::files::Span {
+                offset,
+                len: len.unwrap_or(super::files::MAX_SPAN),
+            });
             let found = read_bounded(FILE_READ_WAIT, move || {
                 let home = crate::config::home_dir();
                 roots.extend(super::files::session_roots(
@@ -3513,6 +3523,7 @@ async fn handle(
                     &path,
                     session.as_ref(),
                     with_session.then_some(&lookup),
+                    span,
                 )
             })
             .await
@@ -3534,6 +3545,7 @@ async fn handle(
             Ok(CommandResult {
                 ok: true,
                 data: Some(base64::engine::general_purpose::STANDARD.encode(found.bytes)),
+                size: found.size,
                 path: found.at.map(|p| p.to_string_lossy().into_owned()),
                 ..Default::default()
             })
@@ -4915,6 +4927,8 @@ esac
                 Command::ReadFile {
                     path: t.repo.join("x.md").to_string_lossy().into_owned(),
                     session_id: Some(sid()),
+                    offset: None,
+                    len: None,
                 },
             ] {
                 let err = handle(&t.cfg, &t.set, &cmd).await.err().unwrap();
@@ -5097,6 +5111,8 @@ esac
             let read = Command::ReadFile {
                 path: mock.to_string_lossy().into_owned(),
                 session_id: Some(SA.into()),
+                offset: None,
+                len: None,
             };
             assert!(handle(&t.cfg, &t.set, &read).await.unwrap().ok);
         }
@@ -5114,6 +5130,8 @@ esac
             let read = |path: &str, sid: &str| Command::ReadFile {
                 path: path.into(),
                 session_id: Some(sid.into()),
+                offset: None,
+                len: None,
             };
             assert!(handle(&t.cfg, &t.set, &read(&in_a, SA)).await.unwrap().ok);
             assert!(handle(&t.cfg, &t.set, &read(&in_b, SB)).await.unwrap().ok);

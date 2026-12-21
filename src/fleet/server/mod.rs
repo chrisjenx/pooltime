@@ -876,7 +876,7 @@ impl FleetState {
         wait: Duration,
         wakes: bool,
     ) -> Result<CommandResult, CallError> {
-        // Reads (transcript pages, the 20 s transcript lease renewals, file lists) and the
+        // Reads (transcript pages, the 20 s transcript lease renewals, files and file lists) and the
         // assistant's judge and compare runs, and peer traffic change nothing a view shows, so
         // they do not wake every `/events` stream.
         let reads = matches!(
@@ -884,6 +884,7 @@ impl FleetState {
             Command::Transcript { .. }
                 | Command::TranscriptWatch { .. }
                 | Command::ListFiles { .. }
+                | Command::ReadFile { .. }
                 | Command::RewindPoints { .. }
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Judge { .. }

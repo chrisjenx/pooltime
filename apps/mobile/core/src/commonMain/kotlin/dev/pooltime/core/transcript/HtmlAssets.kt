@@ -25,6 +25,7 @@ object HtmlAssets {
     private val LINK_RE = Regex("""<link\b[^>]*>""", RegexOption.IGNORE_CASE)
     private val SCRIPT_RE = Regex("""<script\b([^>]*)\bsrc\s*=\s*(["'])([^"']+)\2([^>]*)>\s*</script>""", RegexOption.IGNORE_CASE)
     private val SRC_RE = Regex("""(\s(?:src|poster|href|xlink:href)\s*=\s*)(["'])([^"']+)\2""", RegexOption.IGNORE_CASE)
+    private val SRCSET_RE = Regex("""(\ssrcset\s*=\s*)(["'])([^"']+)\2""", RegexOption.IGNORE_CASE)
     private val URL_RE = Regex("""url\(\s*(["']?)([^"')]+)\1\s*\)""", RegexOption.IGNORE_CASE)
     private val ATTR_HREF = Regex("""\bhref\s*=\s*(["'])([^"']+)\1""", RegexOption.IGNORE_CASE)
     private val ATTR_REL = Regex("""\brel\s*=\s*(["'])([^"']+)\1""", RegexOption.IGNORE_CASE)
@@ -38,11 +39,25 @@ object HtmlAssets {
         return scheme.isEmpty() || !scheme.all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' } || r.startsWith("file://")
     }
 
+    /** How many folders above the page's own its assets may be (`../assets/logo.svg`). */
+    const val MAX_UP = 3
+
+    /** What a page loads from out of its own folder: stylesheets, scripts, pictures, fonts, media. */
+    private val OUTSIDE_EXTS = setOf(
+        "css", "js", "mjs", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "heic", "heif",
+        "woff", "woff2", "ttf", "otf", "eot", "mp4", "m4v", "mov", "webm", "mp3", "wav", "ogg", "m4a", "aac", "flac",
+    )
+
     /**
      * [ref] (written in the file at [from]) as a path on the machine, only when it lies inside the
-     * folder of the [page] (or below): a page can't pull in `~/.ssh/id_ed25519`, `/etc/hosts` or
-     * a dotfile by naming it, nor anything on the agent's list of secrets ([sensitivePath]).
-     * Absolute and `file://` references count only when they point inside that folder too.
+     * folder of the [page] (or below), or a folder at most [MAX_UP] above it (a sibling folder of
+     * the page's, as a mock in `design/` names `../assets/logo.svg`) at least three deep
+     * (`/Users/me/project`, never a home or the root) for a stylesheet, script, picture, font or
+     * media file only, through no hidden name below it: a page
+     * can't pull in `~/.ssh/id_ed25519`, `/etc/hosts` or a dotfile by naming it, nor anything on
+     * the agent's list of secrets ([sensitivePath]). Absolute and `file://` references count only
+     * when they point there too. The agent decides the rest (out of the page's folder, only
+     * within its git work tree).
      */
     private fun target(page: String, from: String, ref: String): String? {
         val r = ref.trim()
@@ -51,12 +66,33 @@ object HtmlAssets {
                 relativeFileLink("/x", "." + r.removePrefix("file://").substringBefore('#').substringBefore('?'))
             else -> relativeFileLink(from, r)
         } ?: return null
-        val root = page.substringBeforeLast('/', "")
-        if (root.isEmpty() || !p.startsWith("$root/")) return null
-        val inside = p.removePrefix("$root/").split('/')
-        if (inside.any { it.isEmpty() || it.startsWith('.') }) return null
+        val root = page.substringBeforeLast('/', "").split('/')
+        if (root.size < 2) return null
+        val parts = p.split('/')
+        var common = 0
+        while (common < root.size && common < parts.size - 1 && root[common] == parts[common]) common++
+        // Out of the page's folder, into one at least `/Users/me/project` (["", "Users", "me",
+        // "project"]).
+        val up = root.size - common
+        if (up > MAX_UP || (up > 0 && common < 4)) return null
+        val inside = parts.drop(common)
+        if (inside.isEmpty() || inside.any { it.isEmpty() || it.startsWith('.') }) return null
+        if (up > 0 && p.substringAfterLast('/').substringAfterLast('.', "").lowercase() !in OUTSIDE_EXTS) return null
         return p.takeUnless { sensitivePath(it) }
     }
+
+    /** A URL scheme (`data:`, `https:`) anywhere in a value. */
+    private val SCHEME_RE = Regex("""(?:^|[\s,])[a-zA-Z][a-zA-Z0-9+.-]*:""")
+
+    /**
+     * The URLs of a `srcset` (`a.png 1x, b.png 2x`), each with what follows it; none for a value
+     * with a scheme in it (a `data:` URL holds commas of its own), which is left as it is.
+     */
+    private fun srcsetParts(v: String): List<Pair<String, String>> =
+        if (SCHEME_RE.containsMatchIn(v)) emptyList() else v.split(',').mapNotNull { part ->
+            val t = part.trim()
+            if (t.isEmpty()) null else t.substringBefore(' ') to t.substringAfter(' ', "")
+        }
 
     private fun dataUri(path: String, bytes: ByteArray) = "data:" + mimeOf(path) + ";base64," + Base64.encode(bytes)
 
@@ -86,6 +122,7 @@ object HtmlAssets {
             }
             want(m.groupValues[3])
         }
+        for (m in SRCSET_RE.findAll(html)) srcsetParts(m.groupValues[3]).forEach { want(it.first) }
         for (m in URL_RE.findAll(html)) want(m.groupValues[2])
         val gate = Semaphore(PARALLEL)
         var total = 0
@@ -145,6 +182,18 @@ object HtmlAssets {
             val b = p?.let { all[it] }
             if (p == null || b == null || p.endsWith(".css", true) || p.endsWith(".js", true)) m.value
             else m.groupValues[1] + m.groupValues[2] + dataUri(p, b) + m.groupValues[2]
+        }
+        out = SRCSET_RE.replace(out) { m ->
+            var inlined = false
+            val parts = srcsetParts(m.groupValues[3]).map { (ref, rest) ->
+                val p = if (local(ref)) target(path, path, ref) else null
+                val b = p?.let { all[it] }
+                val url = if (p != null && b != null) dataUri(p, b).also { inlined = true } else ref
+                if (rest.isEmpty()) url else "$url $rest"
+            }
+            // Nothing to inline: as it was.
+            if (!inlined) m.value
+            else m.groupValues[1] + m.groupValues[2] + parts.joinToString(", ") + m.groupValues[2]
         }
         out = cssInlined(path, out)
         Result(out, all.size, refs.filter { it !in all })
