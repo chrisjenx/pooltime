@@ -160,36 +160,12 @@ fn failed(e: &anyhow::Error, err: &mut dyn Write) -> i32 {
     crate::secrets::run::EXIT_FAILED
 }
 
-/// The home folder `pooltime secrets` keeps the login under: this user's, from the password
-/// database (`passwd`), never only `$HOME`, which a session can point at a folder holding a
-/// planted agent.toml or login. A `$HOME` set to anywhere else is refused, so a run with a
-/// stand-in home (a test's, a sandbox's) never touches the real login either.
-fn secrets_home(passwd: Option<PathBuf>, env_home: Option<PathBuf>) -> Result<PathBuf> {
-    let home =
-        passwd.ok_or_else(|| anyhow!("no home folder for this user in the user database"))?;
-    if let Some(env) = env_home {
-        let same = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        if same(&env) != same(&home) {
-            bail!(
-                "HOME ({}) is not your home folder ({}): pooltime secrets uses only the login \
-                 there; run it with HOME unchanged",
-                env.display(),
-                home.display()
-            );
-        }
-    }
-    Ok(home)
-}
-
 fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
     if let SecretsCmd::Guard { profiles, check } = cmd {
         // Settings files only, on any machine: the fleet's tokens are on Linux ones too.
         return guard_cmd(paths, &profiles, check);
     }
-    let home = secrets_home(
-        crate::fleet::ssh::host::passwd_entry().1,
-        crate::config::home_dir(),
-    )?;
+    let home = crate::secrets::home::user_home()?;
     if let SecretsCmd::Add(a) = &cmd {
         // The owner's own bw, wherever it runs.
         return add_with(a, &home, &bw::state_dir(&home));
@@ -303,15 +279,7 @@ fn share_fleet_dir(
              ~/.pooltime/fleet/agent.toml: run it without POOLTIME_HOME"
         );
     }
-    let want = home.join(".pooltime/fleet");
-    if fleet_dir != want {
-        bail!(
-            "pooltime secrets share reads agent.toml only from {}, not {}",
-            want.display(),
-            fleet_dir.display()
-        );
-    }
-    Ok(want)
+    crate::secrets::home::fleet_dir_of(home, fleet_dir)
 }
 
 /// Sends a login, answering whether the server's changed ([`crate::fleet::agent::secrets_login::share`]).
@@ -1339,7 +1307,7 @@ mod tests {
         assert_eq!(c[0].mark, Mark::Ok, "{text}");
         assert!(text.contains(".claude-a/settings.json: present"), "{text}");
         assert!(
-            text.contains(".claude-b/settings.json: partly (17 of 18"),
+            text.contains(".claude-b/settings.json: partly (28 of 29"),
             "{text}"
         );
         assert_eq!(c[1].mark, Mark::Warn, "{text}");
@@ -1698,25 +1666,6 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("agent join"), "{e}");
-    }
-
-    #[test]
-    fn the_login_is_under_the_users_own_home_never_only_home() {
-        let real = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let r = real.path().to_path_buf();
-        assert_eq!(secrets_home(Some(r.clone()), None).unwrap(), r);
-        assert_eq!(secrets_home(Some(r.clone()), Some(r.clone())).unwrap(), r);
-        // The same folder by another path (a link to it) is still it.
-        let link = other.path().join("link");
-        std::os::unix::fs::symlink(&r, &link).unwrap();
-        assert_eq!(secrets_home(Some(r.clone()), Some(link)).unwrap(), r);
-        // HOME pointed elsewhere: refused, never used.
-        let e = secrets_home(Some(r.clone()), Some(other.path().to_path_buf()))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("HOME") && e.contains("unchanged"), "{e}");
-        assert!(secrets_home(None, Some(r)).is_err());
     }
 
     #[test]

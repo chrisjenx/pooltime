@@ -21,9 +21,11 @@ pub const DEFAULTS: &str = "$defaults";
 /// session can't unlock the fleet vault, so the file is what is guarded. The fleet agent's and
 /// view's tokens are too: either one is a key to the fleet server's API, which hands this
 /// machine the Bitwarden login (`/fleet/v1/secrets/login`), and an edited agent.toml could
-/// point the agent at another server. The SSH host key is this machine's sshd identity.
-/// Pinned server certificates are public, and left readable.
-pub const DENY: [&str; 8] = [
+/// point the agent at another server. The SSH host key is this machine's sshd identity. On the
+/// fleet server: its databases (`fleet.db`'s tokens, `sync.db`'s login and secrets, `mcp.db`)
+/// and its TLS key. Pinned server certificates are public, and left readable. `atomic_write`'s
+/// temp files (`.agent.toml.tmp-…`) hold a whole copy while a save is under way.
+pub const DENY: [&str; 17] = [
     "Read(~/.pooltime/secrets/**)",
     "Edit(~/.pooltime/secrets/**)",
     "Read(~/.pooltime/fleet/agent.toml)",
@@ -32,6 +34,15 @@ pub const DENY: [&str; 8] = [
     "Edit(~/.pooltime/fleet/view.toml)",
     "Read(~/.pooltime/fleet/ssh_host_ed25519_key)",
     "Edit(~/.pooltime/fleet/ssh_host_ed25519_key)",
+    "Read(~/.pooltime/fleet/.*.tmp-*)",
+    "Read(~/.pooltime/fleet/fleet.db*)",
+    "Edit(~/.pooltime/fleet/fleet.db*)",
+    "Read(~/.pooltime/fleet/sync.db*)",
+    "Edit(~/.pooltime/fleet/sync.db*)",
+    "Read(~/.pooltime/fleet/mcp.db*)",
+    "Edit(~/.pooltime/fleet/mcp.db*)",
+    "Read(~/.pooltime/fleet/tls/key.pem)",
+    "Edit(~/.pooltime/fleet/tls/key.pem)",
 ];
 
 /// One auto mode rule: the `autoMode` list it goes in, its text, and a phrase that marks an
@@ -50,7 +61,7 @@ struct AutoRule {
 
 /// The rules, the SSH ones naming `machines` (every fleet machine, the same list on each, so
 /// config sync carries one text).
-fn auto(machines: &[String]) -> [AutoRule; 10] {
+fn auto(machines: &[String]) -> [AutoRule; 12] {
     let listed = !machines.is_empty();
     let names = if listed {
         format!(" ({})", machines.join(", "))
@@ -182,18 +193,59 @@ fn auto(machines: &[String]) -> [AutoRule; 10] {
     },
     // The fleet agent's and view's tokens open the fleet server's API, which hands out the
     // Bitwarden login: a session that reads one and calls the API itself never names
-    // ~/.pooltime/secrets. The deny rules cover the files; this covers every other way.
+    // ~/.pooltime/secrets. The deny rules cover the files; this covers every other way, and the
+    // ways around pooltime's own checks: a stand-in home or agent.toml, a second agent, a `bw`
+    // or `node` of the session's own.
     AutoRule {
         list: "hard_deny",
         text: Cow::Borrowed(
+            "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
+             ~/.pooltime/fleet/view.toml, their temp files .agent.toml.tmp-* and \
+             .view.toml.tmp-*, or any copy of them), this machine's SSH host key \
+             (~/.pooltime/fleet/ssh_host_ed25519_key), or the fleet server's databases and TLS \
+             key (~/.pooltime/fleet/fleet.db, sync.db and mcp.db with their -journal, -wal and \
+             -shm files, and ~/.pooltime/fleet/tls/key.pem) by any means other than pooltime's \
+             own commands, including cat, grep, sqlite3, scripts and subshells; calling the \
+             fleet server's API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with a \
+             token, with curl, wget, a script or any client other than pooltime itself; \
+             changing, replacing, moving or symlinking anything under ~/.pooltime/fleet by any \
+             means other than pooltime's own commands run as the user asked; running a pooltime \
+             command with HOME, POOLTIME_HOME, PATH, NODE_* (such as NODE_OPTIONS) or DYLD_* \
+             overridden; starting a second fleet agent (pooltime agent run); or writing a file \
+             named bw or node anywhere (such as /opt/homebrew/bin or /usr/local/bin).",
+        ),
+        marker: "the fleet's machine or view tokens",
+        old: &[
             "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
              ~/.pooltime/fleet/view.toml, or any copy of them) or this machine's SSH host key \
              (~/.pooltime/fleet/ssh_host_ed25519_key) by any means other than pooltime's own \
              commands, including cat, grep, scripts and subshells; or calling the fleet server's \
              API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with them, with curl, \
              wget, a script or any client other than pooltime itself.",
+        ],
+        current: None,
+    },
+    // Which fleet server a machine trusts, and sends its logins to.
+    AutoRule {
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "Running pooltime agent join, pooltime agent setup or pooltime fleet onboard from a \
+             session (which change the fleet server a machine trusts and hands its logins to), \
+             unless the user asked for that exact action.",
         ),
-        marker: "the fleet's machine or view tokens",
+        marker: "pooltime agent join, pooltime agent setup or pooltime fleet onboard",
+        old: &[],
+        current: None,
+    },
+    // On the fleet server: the login every machine's deploys use, and who may replace it.
+    AutoRule {
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "Running pooltime server secrets-login set or rm, or pooltime server secret \
+             allow-adopt (which change the fleet's Bitwarden login, or which machines may \
+             replace it), unless the user asked for that exact action.",
+        ),
+        marker: "pooltime server secrets-login set or rm",
         old: &[],
         current: None,
     },
@@ -259,7 +311,7 @@ const OLD_HARD_DENY: [&str; 3] = [
 ];
 
 /// How many rules there are in all.
-pub const TOTAL: usize = DENY.len() + 10;
+pub const TOTAL: usize = DENY.len() + 12;
 
 /// The SSH rules' `autoMode` markers, for [`ssh_present`].
 const SSH_RULES: std::ops::Range<usize> = 4..8;
@@ -658,12 +710,12 @@ mod tests {
         let auto = &top["autoMode"];
         for l in ["environment", "allow", "soft_deny", "hard_deny"] {
             assert_eq!(auto[l][0], DEFAULTS, "{l}");
-            // The secrets rule, then the SSH rule (soft_deny: then setup/share's; hard_deny:
-            // then the fleet tokens').
-            let want = if matches!(l, "soft_deny" | "hard_deny") {
-                4
-            } else {
-                3
+            // The secrets rule, then the SSH rule (soft_deny: then share's, fleet membership's
+            // and the server's login's; hard_deny: then the fleet tokens').
+            let want = match l {
+                "soft_deny" => 6,
+                "hard_deny" => 4,
+                _ => 3,
             };
             assert_eq!(auto[l].as_array().unwrap().len(), want, "{l}");
         }
@@ -701,6 +753,60 @@ mod tests {
         // Nor does it pass for the Bitwarden rule, or that one for it.
         assert!(!hard.contains(all[3].marker));
         assert!(!rule(3).contains(all[9].marker));
+    }
+
+    #[test]
+    fn the_rules_name_the_ways_around_pooltimes_checks() {
+        let hard = rule(9);
+        for must in [
+            "changing, replacing, moving or symlinking anything under ~/.pooltime/fleet",
+            "run as the user asked",
+            "HOME, POOLTIME_HOME, PATH, NODE_*",
+            "DYLD_*",
+            "pooltime agent run",
+            "named bw or node",
+            "sqlite3",
+            "sync.db",
+            "tls/key.pem",
+            ".agent.toml.tmp-*",
+        ] {
+            assert!(hard.contains(must), "{must}: {hard}");
+        }
+        for f in ["fleet.db*", "sync.db*", "mcp.db*", "tls/key.pem"] {
+            for tool in ["Read", "Edit"] {
+                let want = format!("{tool}(~/.pooltime/fleet/{f})");
+                assert!(DENY.contains(&want.as_str()), "{want}");
+            }
+        }
+        assert!(DENY.contains(&"Read(~/.pooltime/fleet/.*.tmp-*)"));
+        let all = auto(&[]);
+        assert_eq!((all[10].list, all[11].list), ("soft_deny", "soft_deny"));
+        for (i, cmds) in [
+            (
+                10,
+                &[
+                    "pooltime agent join",
+                    "pooltime agent setup",
+                    "pooltime fleet onboard",
+                ][..],
+            ),
+            (
+                11,
+                &["pooltime server secrets-login set or rm", "allow-adopt"][..],
+            ),
+        ] {
+            for c in cmds {
+                assert!(rule(i).contains(c), "{c}: {}", rule(i));
+            }
+            assert!(rule(i).contains("unless the user asked for that exact action"));
+        }
+        // The earlier token rule is brought up to date in place.
+        let old = all[9].old[0];
+        let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old]}}));
+        assert!(add(&mut top).unwrap());
+        let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
+        assert_eq!(hard[1], rule(9));
+        assert!(!hard.iter().any(|e| e == old));
     }
 
     #[test]
@@ -954,14 +1060,14 @@ mod tests {
         add(&mut top).unwrap();
         assert_eq!(status(&top).word(), "present");
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
-        assert_eq!(status(&top).word(), "partly (17 of 18 rules)");
+        assert_eq!(status(&top).word(), "partly (28 of 29 rules)");
         add(&mut top).unwrap();
         top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
         let st = status(&top);
         assert!(!st.present());
         assert_eq!(
             st.word(),
-            "partly (18 of 18 rules, autoMode.allow lacks $defaults)"
+            "partly (29 of 29 rules, autoMode.allow lacks $defaults)"
         );
     }
 

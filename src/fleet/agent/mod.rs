@@ -53,6 +53,29 @@ const CERT_FILE: &str = "agent-server.pem";
 /// the settings of an earlier one, if any). When the server hands out this machine's pool key,
 /// returns it (URL and key) to give to [`point_at_pool`] once the profiles are settled, so it
 /// lands in the default profile actually served.
+/// Refuses a join `code` for another fleet server than the one agent.toml in `fleet_dir`
+/// already names, unless `force`: rejoining elsewhere sends this machine's logins (the
+/// Bitwarden one, its sign-ins) to that server, so it is never done by the way. A code that
+/// doesn't decode is left for the join itself to refuse.
+pub fn check_join_server(fleet_dir: &Path, code: &str, force: bool) -> anyhow::Result<()> {
+    let Ok(jc) = crate::fleet::server::auth::JoinCode::decode(code) else {
+        return Ok(());
+    };
+    let Ok(old) = AgentConfig::load(fleet_dir) else {
+        return Ok(());
+    };
+    let norm = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+    if force || norm(&old.server) == norm(&jc.url) {
+        return Ok(());
+    }
+    bail!(
+        "this machine is already in the fleet of {}, and this code is for {}: to move it to the \
+         other fleet (which then gets its logins), run pooltime agent join --force",
+        old.server,
+        jc.url
+    )
+}
+
 pub async fn join(
     fleet_dir: &Path,
     code: &str,
@@ -181,6 +204,38 @@ pub fn setup_claude_env(
 #[cfg(test)]
 mod join_tests {
     use super::*;
+
+    #[test]
+    fn a_join_code_for_another_server_needs_force() {
+        use crate::fleet::server::auth::JoinCode;
+        let d = tempfile::tempdir().unwrap();
+        let code = |url: &str| {
+            JoinCode {
+                url: url.into(),
+                fingerprint: "ab".repeat(32),
+                code: "FAKE-CODE".into(),
+                trust: None,
+            }
+            .encode()
+        };
+        // Not joined yet: any server.
+        check_join_server(d.path(), &code("https://a.example.com"), false).unwrap();
+        AgentConfig::new(
+            "https://a.example.com/".into(),
+            "t".into(),
+            "m".into(),
+            "/c".into(),
+        )
+        .save(d.path())
+        .unwrap();
+        check_join_server(d.path(), &code("https://A.example.com"), false).unwrap();
+        let e = check_join_server(d.path(), &code("https://b.example.com"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--force") && e.contains("b.example.com"), "{e}");
+        assert!(!e.contains("FAKE"), "{e}");
+        check_join_server(d.path(), &code("https://b.example.com"), true).unwrap();
+    }
 
     #[test]
     fn save_cert_writes_a_pin_and_removes_a_stale_one_under_system_trust() {

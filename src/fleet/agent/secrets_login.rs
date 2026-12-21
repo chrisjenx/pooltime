@@ -86,6 +86,25 @@ pub enum Said {
     Warn(String),
 }
 
+/// What the report shows, and what to log, when this agent may not handle the login at all
+/// (`why`: its `$HOME` or fleet folder isn't this user's own, [`crate::secrets::home::login_home`]).
+/// Nothing is fetched, written or removed.
+pub fn refused(home: &Path, takes: bool, why: String) -> (SecretsLoginStatus, Option<Said>) {
+    let store = FileStore::new(creds_path(home));
+    let status = SecretsLoginStatus {
+        state: fleet_login::local_state(&store).to_owned(),
+        takes,
+        problem: takes.then(|| format!("not taking the fleet's Bitwarden login: {why}")),
+        ..Default::default()
+    };
+    let said = takes.then(|| {
+        Said::Warn(format!(
+            "secrets: not taking the fleet server's Bitwarden login: {why}"
+        ))
+    });
+    (status, said)
+}
+
 /// Brings this machine in line with what the server said (`takes`: this machine takes the
 /// login, [`AgentConfig::takes_secrets_login`]); blocking. `bw_found`: the Bitwarden CLI is
 /// installed. What the report shows, and what to log.
@@ -211,6 +230,18 @@ pub async fn share(cfg: &AgentConfig, c: &Creds) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_with_another_home_never_touches_the_login() {
+        let home = tempfile::tempdir().unwrap();
+        let (st, said) = refused(home.path(), true, "HOME (x) is not your home folder".into());
+        assert!(st.takes);
+        assert!(st.problem.unwrap().contains("not your home folder"));
+        assert!(matches!(said, Some(Said::Warn(_))));
+        assert!(!home.path().join(".pooltime").exists(), "nothing written");
+        let (st, said) = refused(home.path(), false, "x".into());
+        assert_eq!((st.problem, said), (None, None));
+    }
     use crate::secrets::CredStore;
     use std::sync::{Arc, Mutex};
 

@@ -978,7 +978,10 @@ async fn share_loop(
                 next_login = Instant::now() + SECRETS_EVERY;
                 use super::secrets_login::{self as login, Fetched, Said};
                 let takes = fresh.takes_secrets_login(std::env::consts::OS, &state_dir);
-                let fetched = if takes {
+                // Only into this user's own home, and only for the agent.toml there: an agent
+                // run with another HOME or POOLTIME_HOME never fetches or writes the login.
+                let at = crate::secrets::home::login_home(&state_dir);
+                let fetched = if takes && at.is_ok() {
                     login::fetch(link).await
                 } else {
                     Fetched::Failed
@@ -988,8 +991,14 @@ async fn share_loop(
                 if matches!(fetched, Fetched::NotYet) {
                     next_login = Instant::now() + LOGIN_RETRY;
                 }
-                let h = home.clone();
+                let (h, refused) = match at {
+                    Ok(h) => (h, None),
+                    Err(e) => (home.clone(), Some(format!("{e:#}"))),
+                };
                 if let Ok((st, said)) = tokio::task::spawn_blocking(move || {
+                    if let Some(why) = refused {
+                        return login::refused(&h, takes, why);
+                    }
                     let bw = crate::secrets::bw::find_bw().is_some();
                     login::settle(&h, takes, fetched, bw)
                 })

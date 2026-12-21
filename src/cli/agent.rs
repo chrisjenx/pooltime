@@ -20,6 +20,10 @@ pub enum AgentCmd {
         /// list (what `pooltime fleet onboard` does).
         #[arg(long, value_name = "FILE")]
         code_file: Option<PathBuf>,
+        /// Join even though agent.toml already names another fleet server: this machine moves
+        /// to the code's fleet, which then gets its logins.
+        #[arg(long)]
+        force: bool,
     },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
@@ -1378,12 +1382,17 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
     }
     let dir = paths.fleet_dir();
     match cmd {
-        AgentCmd::Join { code, code_file } => {
+        AgentCmd::Join {
+            code,
+            code_file,
+            force,
+        } => {
             let code = match (code, code_file) {
                 (Some(c), _) => c,
                 (None, Some(f)) => read_code_file(&f)?,
                 (None, None) => bail!("give a join code, or --code-file"),
             };
+            agent::check_join_server(&dir, &code, force)?;
             let (mut cfg, inference) = agent::join(&dir, &code).await?;
             println!("joined {} as machine {}", cfg.server, cfg.machine);
             // Profiles first, so the pool lands in the default profile actually served.

@@ -682,7 +682,7 @@ impl AgentConfig {
 
     pub fn load(fleet_dir: &Path) -> anyhow::Result<AgentConfig> {
         let path = Self::path(fleet_dir);
-        let text = std::fs::read_to_string(&path).with_context(|| {
+        let text = crate::fsutil::read_own_file(&path).with_context(|| {
             format!(
                 "read {} (run `pooltime agent join CODE` first)",
                 path.display()
@@ -784,6 +784,36 @@ fn add_folders(all: &mut BTreeMap<String, String>, root: &Path, git_only: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_toml_is_never_read_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        AgentConfig::new(
+            "https://fleet.example.com".into(),
+            "FAKE-T".into(),
+            "m".into(),
+            "/c".into(),
+        )
+        .save(&real)
+        .unwrap();
+        assert_eq!(AgentConfig::load(&real).unwrap().machine, "m");
+        // POOLTIME_HOME=/tmp/p with its agent.toml linked to the real one: refused.
+        let p = d.path().join("p");
+        std::fs::create_dir(&p).unwrap();
+        std::os::unix::fs::symlink(real.join("agent.toml"), p.join("agent.toml")).unwrap();
+        let e = format!("{:#}", AgentConfig::load(&p).unwrap_err());
+        assert!(e.contains("symlink"), "{e}");
+        std::fs::remove_file(p.join("agent.toml")).unwrap();
+        std::fs::hard_link(real.join("agent.toml"), p.join("agent.toml")).unwrap();
+        let e = format!("{:#}", AgentConfig::load(&p).unwrap_err());
+        assert!(e.contains("hard links") && !e.contains("FAKE"), "{e}");
+        assert!(
+            AgentConfig::load(&real).is_err(),
+            "the original has two names too"
+        );
+    }
 
     #[test]
     fn a_sessions_root_must_be_a_plain_folder_away_from_home() {

@@ -166,7 +166,10 @@ pooltime agent run
 that the agent trusts only that certificate. On a terminal it also asks whether to share Claude Code
 files (see [Shared Claude files](#shared-claude-files)); the one-line setup script turns sharing
 through the server on by itself. `--code-file FILE` reads the code from a
-file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history.
+file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history. A machine
+already in a fleet refuses a code for another server (it would hand that server its logins)
+unless you add `--force`; rejoining the same server needs nothing. The agent reads `agent.toml`
+only as a plain file: a symlink or a file with other hard links is refused.
 
 `pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
 
@@ -3754,7 +3757,8 @@ the machine) makes each agent delete the copy it saved, if the file is still tha
 `pooltime secrets share` checks the login works and asks on the terminal, naming the server,
 before it sends anything. Allowing a machine to share is a trust grant: anyone holding its token
 can replace the fleet's login with another of the same account (a login of another account is
-refused; that switch is made on the server). `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
+refused; that switch is made on the server), including a broken one that makes every deploy
+fail until you set a working one. `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
 shows it per machine. A machine outside the fleet still uses `pooltime secrets setup`. Keep
 Claude sessions away from the login, and from the fleet tokens in `agent.toml` and `view.toml`
 that open the server's API, with `pooltime secrets guard` (or `pooltime agent doctor --fix`). See

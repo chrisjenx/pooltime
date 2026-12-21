@@ -295,12 +295,8 @@ pub type RepoList = Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
 /// Reads Bitwarden's Deploy collection here (a blocking call), for a moved session's secrets.
 pub type DeployRead = Arc<dyn Fn() -> Result<crate::secrets::Entries> + Send + Sync>;
 
-/// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`).
-pub fn deploy_reader(home: &Path) -> DeployRead {
-    deploy_reader_with(home, crate::secrets::bw::LOCK_WAIT)
-}
-
-/// [`deploy_reader`], waiting at most `lock_wait` for another `bw` user.
+/// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`),
+/// waiting at most `lock_wait` for another `bw` user.
 pub fn deploy_reader_with(home: &Path, lock_wait: Duration) -> DeployRead {
     let home = home.to_path_buf();
     Arc::new(move || {
@@ -312,6 +308,16 @@ pub fn deploy_reader_with(home: &Path, lock_wait: Duration) -> DeployRead {
             .reload_from(creds_path(&home))
             .with_lock_wait(lock_wait)
             .entries(crate::secrets::DEPLOY)
+    })
+}
+
+/// [`deploy_reader_with`] for the agent whose agent.toml is in `fleet_dir`: the login in this
+/// user's own home only ([`crate::secrets::home::login_home`]), never one under another `HOME`.
+fn deploy_reader_for(fleet_dir: &Path, lock_wait: Duration) -> DeployRead {
+    let fleet_dir = fleet_dir.to_path_buf();
+    Arc::new(move || {
+        let home = crate::secrets::home::login_home(&fleet_dir)?;
+        deploy_reader_with(&home, lock_wait)()
     })
 }
 
@@ -377,6 +383,10 @@ impl MoveCtx {
         profiles: Vec<MoveProfile>,
         nudge: Arc<Notify>,
     ) -> MoveCtx {
+        let (deploy, deploy_compare) = (
+            deploy_reader_for(&state_dir, crate::secrets::bw::LOCK_WAIT),
+            deploy_reader_for(&state_dir, Duration::ZERO),
+        );
         MoveCtx {
             moves,
             link,
@@ -391,8 +401,8 @@ impl MoveCtx {
             active: Mutex::new(HashMap::new()),
             packing: Arc::default(),
             restores: Mutex::default(),
-            deploy: deploy_reader(&home),
-            deploy_compare: deploy_reader_with(&home, Duration::ZERO),
+            deploy,
+            deploy_compare,
             ship: None,
             checks: check::Running::default(),
             home,
