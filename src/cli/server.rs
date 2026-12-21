@@ -319,6 +319,11 @@ pub struct RunArgs {
     /// the list from earlier runs; omit to keep it.
     #[arg(long, value_name = "HOST")]
     pub advertise: Vec<String>,
+    /// The pool machines' inference is relayed to: one on this host (`http://127.0.0.1:PORT`)
+    /// or any over https. Default: this host's pool per `config.toml`, else its `[fleet]
+    /// inference_url` when that is on this host or https.
+    #[arg(long, value_name = "URL")]
+    pub pool: Option<String>,
 }
 
 /// Where a join code tells the joiner to connect.
@@ -585,6 +590,10 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             ];
             for a in &args.advertise {
                 argv.extend(["--advertise".to_string(), a.clone()]);
+            }
+            if let Some(p) = &args.pool {
+                crate::fleet::server::local_pool::LocalPool::new(p)?;
+                argv.extend(["--pool".to_string(), p.clone()]);
             }
             let job = service::Job::new(service::Role::Server);
             let at = match service::install(&job, &argv, paths, Default::default())? {
@@ -1485,6 +1494,11 @@ fn file_fleet_cfg(paths: &Paths) -> FleetCfg {
     }
 }
 
+/// How long a stopping standalone server waits for relayed inference answers to end: within
+/// systemd's default stop timeout (90 s), short enough that a restart (an update) keeps the
+/// fleet's downtime brief. Machines' relays retry while it is down, then Claude Code does.
+const STANDALONE_DRAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
     use std::io::IsTerminal;
     let _ = tracing_subscriber::fmt()
@@ -1513,17 +1527,52 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
         },
     )?
     .with_config(paths);
+    // Machines' inference goes to the pool on this host (or over https), never in plain text
+    // across the network. Without `--pool`, the pool this host runs is looked for (again while
+    // it doesn't answer).
+    use crate::fleet::server::local_pool::LocalPool;
+    let pool = match &args.pool {
+        Some(url) => LocalPool::new(url)?,
+        None => LocalPool::on_this_host(paths),
+    };
+    match pool.url() {
+        Some(url) => println!("relaying machines' inference to the pool at {url}"),
+        None => println!(
+            "no pool found on this host yet: machines' inference is relayed once one answers"
+        ),
+    }
+    let hosted = hosted.with_local_pool(pool, file.inference_url.clone());
+    let in_flight = hosted.relays_in_flight();
     let addr = hosted.addr;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
     println!("fleet server on https://{addr}");
     println!("certificate fingerprint {}", hosted.fingerprint);
+    let signals =
+        crate::server::shutdown::install_signals().context("installing signal handlers")?;
     tokio::select! {
         r = hosted.serve_on(listener) => {
             r.context("fleet server stopped")?;
+            return Ok(0);
         }
-        _ = tokio::signal::ctrl_c() => {}
+        _ = signals.first() => {}
+    }
+    // The accept loop and the port are gone: open connections finish what they serve and take
+    // nothing new. Relayed answers get a bounded time to end: until this process exits, the
+    // service manager can't start the next server, so the whole fleet waits on it.
+    if in_flight.count() > 0 {
+        tracing::info!(
+            relayed = in_flight.count(),
+            "stopping: waiting for relayed inference to finish (signal again to stop now)"
+        );
+        tokio::select! {
+            _ = in_flight.idle() => {}
+            _ = tokio::time::sleep(STANDALONE_DRAIN) => {
+                tracing::warn!(relayed = in_flight.count(), "drain timeout reached, stopping");
+            }
+            _ = signals.second() => {}
+        }
     }
     Ok(0)
 }

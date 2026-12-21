@@ -425,6 +425,52 @@ async fn drain_finishes_inflight_stream_then_exits() {
     }
 }
 
+/// Machines' inference relayed by the pool's own fleet server reaches the pool over the fleet
+/// server's connections, not the pool's listener: the drain (a stop, or a handoff to a newer
+/// generation) waits for it as for a direct stream, within the same budget.
+#[tokio::test]
+async fn drain_waits_for_inference_relayed_by_the_fleet_server() {
+    let pool = Pool::new();
+    let dir = tempfile::tempdir().unwrap();
+    let hosted =
+        pooltime::fleet::server::Hosted::open(dir.path(), &pooltime::config::FleetCfg::default())
+            .unwrap();
+    let relayed = hosted.relays_in_flight();
+    let mut srv = pool
+        .boot(Boot {
+            fleet: Some(hosted),
+            ..Boot::default()
+        })
+        .await;
+    // A machine's stream through the fleet server, still running.
+    let stream = relayed.enter();
+    srv.signal();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!srv.join.is_finished(), "exited with a relayed stream open");
+    drop(stream);
+    assert_eq!(srv.finished(Duration::from_secs(5)).await, Outcome::Drained);
+
+    // The budget bounds it as it bounds direct streams.
+    let dir = tempfile::tempdir().unwrap();
+    let hosted =
+        pooltime::fleet::server::Hosted::open(dir.path(), &pooltime::config::FleetCfg::default())
+            .unwrap();
+    let relayed = hosted.relays_in_flight();
+    let mut srv = pool
+        .boot(Boot {
+            fleet: Some(hosted),
+            drain_timeout: Duration::from_millis(200),
+            ..Boot::default()
+        })
+        .await;
+    let _stream = relayed.enter();
+    srv.signal();
+    assert_eq!(
+        srv.finished(Duration::from_secs(5)).await,
+        Outcome::TimedOut
+    );
+}
+
 #[tokio::test]
 async fn drain_timeout_and_second_signal_force_exit() {
     let pool = Pool::new();

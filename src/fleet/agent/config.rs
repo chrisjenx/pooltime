@@ -117,6 +117,10 @@ pub struct AgentConfig {
     /// `[secrets]`: whether this machine takes the fleet server's Bitwarden login.
     #[serde(default, skip_serializing_if = "SecretsConfig::is_default")]
     pub secrets: SecretsConfig,
+    /// `[inference]`: the loopback relay that carries Claude Code's inference to the pool over
+    /// the fleet server's TLS ([`super::inference`]).
+    #[serde(default, skip_serializing_if = "InferenceConfig::is_default")]
+    pub inference: InferenceConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -320,6 +324,38 @@ impl Default for TunnelConfig {
 impl TunnelConfig {
     fn is_default(&self) -> bool {
         *self == TunnelConfig::default()
+    }
+}
+
+/// `[inference]`: Claude Code's inference to the pool through the fleet server
+/// ([`super::inference`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InferenceConfig {
+    /// Serve the loopback relay and point the profiles using the fleet's pool at it, while the
+    /// server relays inference. Off: profiles use the pool's own URL (`gateway_url`).
+    pub relay: bool,
+    /// The relay's port on 127.0.0.1. Not the pool's 3460, so a pool on this machine keeps it.
+    pub port: u16,
+}
+
+impl Default for InferenceConfig {
+    fn default() -> Self {
+        InferenceConfig {
+            relay: true,
+            port: super::inference::DEFAULT_PORT,
+        }
+    }
+}
+
+impl InferenceConfig {
+    fn is_default(&self) -> bool {
+        *self == InferenceConfig::default()
+    }
+
+    /// The URL profiles use for the relay.
+    pub fn relay_url(&self) -> String {
+        super::inference::relay_url(self.port)
     }
 }
 
@@ -566,6 +602,7 @@ impl AgentConfig {
             peers: PeersConfig::default(),
             secrets: SecretsConfig::default(),
             loaded_from: LoadedFrom::default(),
+            inference: InferenceConfig::default(),
             report_every: default_report_every(),
         }
     }

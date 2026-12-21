@@ -95,7 +95,12 @@ pub struct Shared {
     cc_version: Mutex<Option<String>>,
     /// The last nudge heard, and when an answer last carried one.
     nudge: Mutex<Option<(u64, Instant)>>,
+    /// Run before the agent restarts onto an older pooltime, which may not know what this one
+    /// set up (the inference relay).
+    before_downgrade: Mutex<Option<DowngradeHook>>,
 }
+
+type DowngradeHook = Box<dyn Fn() + Send + Sync>;
 
 impl Shared {
     /// A report's answer came: `update` is what it said (`None`: an older server).
@@ -124,6 +129,25 @@ impl Shared {
             Heard::Target(u) => self.heard(Some(u)),
             Heard::Older => self.heard(None),
             Heard::Unreadable => {}
+        }
+    }
+
+    /// Run `f` before restarting onto an older pooltime.
+    pub fn on_downgrade(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self
+            .before_downgrade
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
+    fn downgrading(&self) {
+        if let Some(f) = self
+            .before_downgrade
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            f();
         }
     }
 
@@ -546,6 +570,9 @@ pub async fn check(
         ..say(status, UpdateState::Updated, Some(&now), Some(detail))
     };
     sys.save(&s);
+    if now < ctx.current {
+        shared.downgrading();
+    }
     let e = sys.restart(&bin);
     failed(s, format!("restarting onto {}: {e:#}", bin.display()))
 }
@@ -1578,6 +1605,64 @@ mod tests {
         };
         check(&sys, &c, &shared, None, &mut since, 2).await;
         assert!(sys.calls().contains(&"restart /x/pooltime".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn the_downgrade_hook_runs_only_before_restarting_onto_an_older_version() {
+        let pinned = |version: &str| {
+            let s = Shared::default();
+            s.heard(Some(FleetUpdate {
+                policy: TargetPolicy::Pinned,
+                version: Some(version.into()),
+                server_version: "1.21.0".into(),
+                ..Default::default()
+            }));
+            s
+        };
+        let hooked = |s: &Shared| {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let r = ran.clone();
+            s.on_downgrade(move || {
+                r.fetch_add(1, Ordering::SeqCst);
+            });
+            ran
+        };
+        // Pinned back from 1.21.0 to 1.20.0: the hook runs, then the restart.
+        let shared = pinned("1.20.0");
+        let ran = hooked(&shared);
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        check(
+            &sys,
+            &ctx(script(), "1.21.0"),
+            &shared,
+            None,
+            &mut None,
+            1_000,
+        )
+        .await;
+        assert!(sys.calls().contains(&"restart /x/pooltime".to_owned()));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        // Forward: no hook.
+        let shared = told("1.21.0");
+        let ran = hooked(&shared);
+        let sys = Fake {
+            installed: Some(v("1.21.0")),
+            ..Default::default()
+        };
+        check(
+            &sys,
+            &ctx(script(), "1.20.0"),
+            &shared,
+            None,
+            &mut None,
+            1_000,
+        )
+        .await;
+        assert!(sys.calls().contains(&"restart /x/pooltime".to_owned()));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

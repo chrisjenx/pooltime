@@ -28,6 +28,7 @@ use crate::server::auth::{bearer_of, FleetClient};
 
 mod assistant;
 mod fleet_mcp;
+pub(crate) mod inference;
 mod mcp;
 mod moves;
 mod peers;
@@ -196,6 +197,10 @@ pub fn router(state: Shared) -> Router {
         .merge(mcp::routes())
         .merge(peers::routes())
         .layer(middleware::from_fn(version_gate))
+        // Machines' inference: its own contract (the machine's bearer token, Claude Code's key
+        // in `x-pooltime-client-authorization`), kept across protocol versions so a rolling
+        // update never stops inference between a server and agents a version apart.
+        .merge(inference::routes())
         // Claude Code's MCP client and a browser: no protocol header.
         .merge(mcp::open_routes())
         // Fetched by plain `curl` on a machine being set up: no protocol header.
@@ -622,6 +627,7 @@ async fn report(
         None => ReportAnswer::default(),
     };
     answer.update = Some(state.fleet_update());
+    (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
     Ok(Json(answer).into_response())
 }
 

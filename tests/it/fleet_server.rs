@@ -2119,6 +2119,151 @@ async fn an_admin_streams_chat_through_the_pool_passthrough() {
     fleet.abort();
 }
 
+/// A machine's Claude Code through its agent's inference relay: the request reaches the pool's
+/// real inference route over the fleet server's TLS with the machine's own pool key, the journal
+/// names the machine as for a direct call, and the pool still refuses a request without the key.
+#[tokio::test]
+async fn a_machine_relays_inference_to_the_pool_as_itself() {
+    use crate::support::fake_anthropic::{FakeAnthropic, Hold, Reply, MESSAGES};
+    use futures_util::StreamExt;
+    use pooltime::fleet::agent::inference::{bind, relay_url, Relay};
+
+    let fake = FakeAnthropic::start().await;
+    let frame =
+        |name: &str, data: Value| (Duration::ZERO, format!("event: {name}\ndata: {data}\n\n"));
+    fake.script(
+        MESSAGES,
+        vec![Reply::sse(vec![
+            frame(
+                "message_start",
+                json!({"type": "message_start", "message": {"id": "msg_r", "type": "message",
+                       "role": "assistant", "model": "claude", "content": [],
+                       "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+            ),
+            frame(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "text_delta", "text": "hello through the relay"}}),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ])
+        // Upstream keeps the body open: only a streamed relay delivers the events now.
+        .hold(Hold::For(Duration::from_secs(10)))],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let hosted = server::Hosted::open(dir.path(), &pooltime::config::FleetCfg::default()).unwrap();
+    let pool = crate::support::Pool::new();
+    let (policy, _) = crate::support::fast_policy();
+    let booted = pool
+        .boot(crate::support::Boot {
+            fleet: Some(hosted.clone()),
+            proxy_key: Some("pool-proxy-key".into()),
+            ..crate::support::Boot::default()
+                .provider(std::sync::Arc::new(pool.provider(&fake, policy)))
+        })
+        .await;
+    hosted.set_pool(
+        pooltime::server::router(booted.app.clone()),
+        booted.app.mgmt_key.clone(),
+        booted.addr.port(),
+        None,
+        false,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let fleet = tokio::spawn(hosted.clone().serve_on(listener));
+    let pem = std::fs::read_to_string(dir.path().join("tls").join("cert.pem")).unwrap();
+    let code = hosted
+        .auth
+        .create_join_code(
+            Role::Machine,
+            "mini",
+            JOIN_TTL,
+            &base,
+            CodeTrust::Pinned(&hosted.fingerprint),
+        )
+        .unwrap();
+    let token = hosted
+        .auth
+        .redeem(&JoinCode::decode(&code).unwrap().code)
+        .unwrap()
+        .0;
+    let pool_key = hosted.auth.issue_proxy_key("mini").unwrap();
+    let relay = Relay::with_client(tls::pinned_client(&pem).unwrap(), &base, &token);
+    let relay_listener = bind(0).await.unwrap();
+    let url = relay_url(relay_listener.local_addr().unwrap().port());
+    let relay_task = tokio::spawn(relay.serve(relay_listener));
+
+    let body = json!({"model": "claude-sonnet-4-5", "max_tokens": 64, "stream": true,
+                      "messages": [{"role": "user", "content": "hi"}]});
+    let http = reqwest::Client::new();
+    let messages = |key: Option<&str>| {
+        let mut r = http
+            .post(format!("{url}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(k) = key {
+            r = r.bearer_auth(k);
+        }
+        r.send()
+    };
+    // Without the machine's pool key the pool itself refuses, and that answer comes back as is.
+    let refused = messages(None).await.unwrap();
+    assert_eq!(refused.status(), 401);
+    assert!(refused.headers().contains_key("x-pooltime-request-id"));
+    assert!(fake.requests_to(MESSAGES).is_empty());
+
+    let resp = messages(Some(&pool_key)).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().contains_key("x-pooltime-request-id"));
+    let mut stream = resp.bytes_stream();
+    let mut got = String::new();
+    while !got.contains("message_stop") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("events before upstream ends its body")
+            .expect("more body")
+            .unwrap();
+        got.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(got.contains("hello through the relay"), "{got}");
+    drop(stream);
+
+    // Upstream got the account's credential, never the machine's key or fleet token.
+    let sent = &fake.requests_to(MESSAGES)[0];
+    let headers = format!("{:?}", sent.headers);
+    assert!(!headers.contains(&token), "{headers}");
+    assert!(!headers.contains(&pool_key), "{headers}");
+    assert!(sent.header(VERSION_HEADER).is_none(), "{headers}");
+    // The journal names the machine, as for a direct call with its key.
+    crate::support::eventually("journal row naming the machine", async || {
+        pool.store
+            .read(|c| pooltime::store::journal::list(c, false, 10))
+            .unwrap()
+            .iter()
+            .any(|r| r.request.client.as_deref() == Some("mini"))
+    })
+    .await;
+    // The pool's health and the model list relay too.
+    let health = http.get(format!("{url}/health")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    let models: Value = http
+        .get(format!("{url}/v1/models"))
+        .bearer_auth(&pool_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(models["data"].is_array(), "{models}");
+    relay_task.abort();
+    fleet.abort();
+}
+
 #[tokio::test]
 async fn an_idle_event_stream_sends_keepalive_comments() {
     use futures_util::StreamExt;

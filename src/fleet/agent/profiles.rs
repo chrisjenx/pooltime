@@ -540,13 +540,17 @@ pub fn pooled(settings_json: &Path, endpoints: &[String]) -> bool {
 
 /// The pooltime endpoints a profile may use: this machine's pool (per the config of the
 /// pooltime home `pooltime_home`, the agent's own), the fleet's inference gateway recorded
-/// at join, and every pool `pooltime agent setup` pointed a profile at.
+/// at join, the agent's inference relay, and every pool `pooltime agent setup` pointed a profile
+/// at.
 pub fn pool_endpoints(cfg: &AgentConfig, pooltime_home: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(c) = crate::config::Config::load(&crate::config::Paths::under(pooltime_home)) {
         out.push(crate::claude_code::pool_base_url(&c));
     }
     out.extend(cfg.gateway_url.clone().filter(|u| !u.trim().is_empty()));
+    // The inference relay reaches the fleet's pool (any configured port: a profile left on it
+    // by a run with the relay on is still the pool's).
+    out.push(cfg.inference.relay_url());
     out.extend(setup_endpoints(&pooltime_home.join("fleet")));
     out
 }
@@ -1269,6 +1273,22 @@ mod tests {
         let all = setup_endpoints(&fleet);
         assert_eq!(all.len(), SETUP_ENDPOINTS_MAX);
         assert!(!all.iter().any(|u| u.contains("pool.example.lan:3460")));
+    }
+
+    #[test]
+    fn a_profile_on_the_inference_relay_counts_as_pooled() {
+        let d = tempfile::tempdir().unwrap();
+        let settings = d.path().join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3466"}}"#,
+        )
+        .unwrap();
+        let mut cfg = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        let home = d.path().join("pooltime");
+        assert!(pooled(&settings, &pool_endpoints(&cfg, &home)));
+        cfg.inference.port = 3999;
+        assert!(!pooled(&settings, &pool_endpoints(&cfg, &home)));
     }
 
     #[test]

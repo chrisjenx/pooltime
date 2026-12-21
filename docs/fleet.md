@@ -41,6 +41,7 @@ pooltime server run --bind 0.0.0.0 --advertise fleet.example.lan
 | `--port` | `3470` | port to listen on |
 | `--bind` | `127.0.0.1` | IP address to bind; loopback only by default |
 | `--advertise HOST` | (kept from the last run) | host or IP machines reach the server by; goes into the certificate (repeatable). Giving it replaces the earlier list; a changed list makes a new certificate, so every machine and view must join again |
+| `--pool URL` | this host's pool, from `config.toml` | the pool machines' inference is relayed to (see [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls)): `http://` only to this host (`127.0.0.1`, `localhost` or one of its own addresses), or any `https://` URL. Without it: the pool `config.toml` under the same pooltime home describes (`http://127.0.0.1:<port>`, or its own address when bound to one), else `[fleet] inference_url` when that is on this host or https; looked for again while it doesn't answer |
 
 The first run creates a self-signed certificate and prints its SHA-256 fingerprint. `127.0.0.1` and
 `localhost` are always in the certificate. The server runs in the foreground; to keep it running as a
@@ -59,19 +60,119 @@ The service logs to `logs/fleet-server.log` under the pooltime home.
 Instead of `pooltime server run`, the pool's daemon can run the fleet server. Add to `config.toml`:
 
 ```toml
-host = "0.0.0.0"                                  # machines must reach inference too
 [fleet]
 enabled = true
 bind = "0.0.0.0"
 advertise = ["fleet.example.lan"]
-inference_url = "http://fleet.example.lan:3460"   # how machines reach this pool
+inference_url = "http://fleet.example.lan:3460"   # this pool's own URL on the network
 ```
 
-A non-loopback `host` still needs the pool's `proxy_key`. With `inference_url` set, each machine
-that joins gets its own proxy key, and `agent join` writes it and the URL into that machine's
-Claude Code `settings.json` (no `agent setup` needed). The journal records which machine sent each
-request (`client`), and `pooltime server revoke NAME` takes the key away with the token. The fleet
-server's session list starts empty after a restart or upgrade and fills from the next agent reports.
+With `inference_url` set, each machine that joins gets its own proxy key, and `agent join` writes
+it and the URL into that machine's Claude Code `settings.json` (no `agent setup` needed). The
+machine's agent then carries that profile's inference to the pool through the fleet server, over
+its TLS: see [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls). The
+journal records which machine sent each request (`client`), and `pooltime server revoke NAME`
+takes the key away with the token. The fleet server's session list starts empty after a restart
+or upgrade and fills from the next agent reports.
+
+The pool itself can then stay on loopback (`host = "127.0.0.1"`, the default): only machines that
+don't relay need its own port on the network (machines outside the fleet, and agents older than
+the relay). For those, `host = "0.0.0.0"` (or the address `inference_url` names), which needs the
+pool's `proxy_key`. Keep `inference_url` the pool's network URL either way: it is how machines
+know which of their profiles use this pool.
+
+#### Inference over the fleet server's TLS
+
+Claude Code request bodies (code, diffs, SQL) crossing the network as plain HTTP can trip an
+intrusion prevention system, which then resets the connection mid-session. So a machine's agent
+serves a relay on its own loopback, `http://127.0.0.1:3466`, and points the profiles that use the
+fleet's pool at it: plain text exists only on that machine's loopback (and the pool's own, on the
+pool's host).
+
+- **The path.** Claude Code → `http://127.0.0.1:3466/v1/messages` (the relay) →
+  `https://<server>/fleet/v1/inference/v1/messages` over the agent's pinned TLS connection (or
+  system trust, as the machine joined), HTTP/2, one kept-alive connection for every request →
+  the pool: its own router, in the server's process, when the server runs inside `pooltime
+  serve`; else, for a standalone `pooltime server run`, the pool on the same host over loopback
+  (`--pool`, or found from `config.toml`; plain HTTP only to this host, any other pool only over
+  https). Answers stream back chunk by chunk; a session
+  that stops a request (Esc, or it goes away) cancels it on the pool too. Relayed paths: `/v1/*`,
+  `/health` and Claude Code's `/api/hello` probe; never the dashboard, the management API or
+  `/mcp`. Each path segment may hold only letters, digits, `-`, `.`, `_` and `~`, with no `.` or
+  `..` segment: a percent-encoded path is refused, at the relay and again at the server, so no
+  encoding can reach anything else. On loopback the relay adds well under a millisecond per
+  request.
+- **Who may use it.** The server route takes machine tokens only (views and admins are refused).
+  The relay itself checks no key: it passes on the key Claude Code sends (`ANTHROPIC_AUTH_TOKEN`:
+  the machine's own pool key from `agent join`, or the pool's `proxy_key` that `agent setup`
+  wrote), and the pool checks it exactly as before, so a request without it is refused and the
+  journal records the request as it did (a machine's own key names the machine; the shared
+  `proxy_key` names none). `server revoke` still cuts a machine off. The relay answers only a loopback `Host` and refuses any `Origin`, so a web page can't use
+  it.
+- **When the server can't be reached** (the pool restarting, the network down), a refused
+  connection is tried again for 15 seconds, then Claude Code gets a `502` `api_error`, which it
+  retries. A refusal by the fleet server (a revoked token, an older server) is a `502` that says
+  so. Never `529`: repeated overloaded answers make Claude Code switch to a fallback model. When
+  the pool hands off to a newer generation, the old fleet server finishes the requests it is
+  serving and takes no new ones, so the next request reaches the new generation; the old
+  generation waits for those relayed answers as for its own (up to its 10-minute drain). A
+  standalone server that stops (`SIGTERM`, an update) closes its port and gives the answers it
+  is relaying up to a minute to finish: until it exits the next server can't start, so the
+  whole fleet waits on it.
+- **Which profiles.** Every profile the agent serves whose `env.ANTHROPIC_BASE_URL` is the pool
+  URL the machine joined with (`gateway_url` in `agent.toml`), a URL the server names for its pool
+  (its advertised names and bind address with the pool's port, and `[fleet] inference_url`), or
+  the server's own host with the pool's port: the URL `pooltime agent setup --base-url` wrote for
+  a pool beside the server. Only that key changes, to the relay's URL, and nothing else of the
+  file; the old URL is remembered in `~/.pooltime/fleet/inference-relay.json`. A profile pointed
+  anywhere else (a pool on its own machine, Anthropic, another pool, a work profile on its own
+  login) is never touched. The switch happens once the server says it relays (in its answer to the
+  agent's reports): a server inside a pool always does; a standalone one once its pool has
+  answered `/health`, and from then on while it runs. A pool restarting or down for a while is a
+  `502` through the relay, no worse than going direct, so profiles don't move back and forth
+  with it. A standalone server checks its pool every 15 seconds; one it found on its host (no
+  `--pool`) that stops answering for a minute is looked for again in `config.toml`, so a pool
+  set up, moved to another port or bound to loopback after the server started is followed
+  without a restart. An older server, or one with no pool to relay to, doesn't relay, and its
+  machines' profiles get their own URL back.
+  The agent looks again every minute, so a profile `agent join` points at the pool's own URL again
+  moves back to the relay. Running sessions keep the URL they started with until they restart.
+- **Settings** in `agent.toml` (restart the agent after changing them):
+
+  ```toml
+  [inference]
+  relay = true    # false: profiles use the pool's own URL (inference_url) directly
+  port = 3466     # the relay's port on 127.0.0.1; not 3460, so a pool on this machine keeps it
+  ```
+
+  If the port is taken (another agent under another `POOLTIME_HOME`, say), the agent logs it,
+  leaves its profiles on the pool's own URL (or moves them back) and tries the port again every
+  30 seconds; profiles are on the relay only while it listens. Sessions started on the relay
+  while it listened keep its URL, and if another program takes the port meanwhile, they send it
+  their pool key: give one of the agents another `port`.
+- **The agent is now on the inference path.** While it restarts (an update takes a few seconds)
+  Claude Code's requests fail to connect and Claude Code retries them. `pooltime agent service
+  uninstall` points the profiles on the relay back at the pool's own URL, and so does an agent
+  about to restart onto an older pooltime (a fleet pinned to an older version), which may not
+  know the relay: such machines need the pool's own port reachable again. Sessions already
+  running on the relay keep its URL, so their requests fail once the downgraded agent no longer
+  serves it, until they restart.
+- **Across versions.** The inference route and its headers are outside the fleet's protocol
+  version check, so a server and agents a protocol version apart (a rolling update) keep
+  relaying.
+- **Rolling it out** on a fleet whose machines reach the pool's own port today: `pooltime fleet
+  update`. The pool's host updates first and starts relaying. With the pool and a standalone
+  fleet server as two services on one host (`pooltime serve` on 3460, `pooltime server run` on
+  3470), the server finds the pool from the `config.toml` they share, or takes `--pool
+  http://127.0.0.1:3460` (`pooltime server service install --pool …`); it relays once the pool
+  answers `/health`. Check its log for "relaying machines' inference to the pool at …" (or "no
+  pool found on this host yet"). Each
+  agent, once updated, listens on its relay and moves its pooled profiles to it after its next
+  report. Sessions started
+  before keep the pool's own URL until they restart, so keep the pool's port open until they
+  have (`pooltime view` lists them); then bind the pool to loopback again (`host =
+  "127.0.0.1"`, `pooltime service install`) and close the port in the firewall, keeping
+  `inference_url`.
 
 Then make a join code for each machine and each view. These commands work on the server's files
 directly, so the server need not be running:
@@ -296,7 +397,9 @@ started with, else `~/.claude`. A profile's id is its folder's name without the 
   protected.
 - Writes go to the default profile only: shared Claude files (`[share]`), plugin installs and the
   pool settings `agent join` writes. The others are only read and driven through their own Claude
-  Code.
+  Code. The one exception: a profile already using the fleet's pool has its base URL moved to the
+  agent's inference relay and back (see
+  [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls)).
 
 #### Headless machines
 
@@ -416,6 +519,10 @@ idle_minutes = 60                 # close one with no data for this long; 0: nev
 # fleet_login = false             # keep whatever Bitwarden login is here; unset: every Mac but a
                                   # light one (or one set up with --no-secrets) takes the fleet
                                   # server's (true: a light one too)
+
+[inference]                       # see "Inference over the fleet server's TLS"
+relay = true                      # false: profiles use the pool's own URL directly
+port = 3466                       # the relay's port on 127.0.0.1
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -3384,8 +3491,11 @@ pooltime agent mcp list                   # the brokered servers and whether thi
 ```
 
 - **Trade-off.** Brokered MCP depends on the fleet server: while it is down, those servers are
-  down on every machine using it. Inference (the pool) doesn't go through it and is unaffected;
-  so are machines and servers that sign in themselves.
+  down on every machine using it. Machines that sign in themselves are unaffected. Inference
+  goes through it too ([the relay](#inference-over-the-fleet-servers-tls)): inside the pool's
+  daemon it restarts with the pool (a handoff keeps both serving); a standalone server is one
+  more service that can be down, and its restarts (an update) are a gap the relay and Claude Code
+  retry through.
 - The proxy (`/fleet/v1/mcp/<profile>/<name>`) takes machine tokens only (no token: 401). It
   passes the request and its `Mcp-Session-Id`, `Mcp-Protocol-Version`, `Accept`, `Content-Type`
   and `Last-Event-Id` headers on, streams the answer (SSE included) back as it comes, and drops
@@ -4521,9 +4631,13 @@ upload completes. Anyone with the server's disk has it until then. When the file
 fleet SSH instead, they cross the server only inside the SSH connection's encryption, and its disk
 holds just the manifest (file names and paths, schedules and the handover; no file content).
 
-Inference is separate: each machine's Claude Code talks to the pool that `agent join` (with
-`inference_url`) or `agent setup` pointed it at. Prompts and replies go straight to that pool, never
-through the fleet server.
+Inference: a machine's Claude Code pointed at the fleet's pool (by `agent join` with
+`inference_url`) sends prompts and gets replies through its agent's loopback relay and the fleet
+server, over the server's TLS (see
+[Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls)). The server passes
+them to its pool (in its own process, or a standalone server's pool on its host over loopback)
+and keeps none of them; it logs nothing of them. A profile
+`agent setup` pointed at another pool talks to that pool directly.
 
 ## Remote test runbook
 
@@ -4604,7 +4718,8 @@ come back when it restarts).
   - usage by project resolves a remote machine's working directories on the pool's host, so
     their requests show no project.
 - **Brokered MCP needs the server.** While the fleet server is down, MCP servers brokered through
-  it are down on the machines that use them (inference is unaffected).
+  it are down on the machines that use them, and so is relayed inference. Inside the pool's
+  daemon the server hands off with the pool; a standalone one is down while it restarts.
 - **One active server.** There is no high availability. To move the server, stop it and start it
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
   address, so tokens and the pinned certificate stay valid. Agents and views keep one server URL

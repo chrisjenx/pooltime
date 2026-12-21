@@ -443,6 +443,24 @@ pub async fn run(
         .parent()
         .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
     let endpoints = super::profiles::pool_endpoints(&cfg, &pooltime_home);
+    // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
+    // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
+    // tried again, and profiles move to the relay once it listens.
+    let relay = start_relay(&cfg).await;
+    let relay_listening = Arc::new(std::sync::atomic::AtomicBool::new(matches!(
+        relay,
+        Some((_, Some(_)))
+    )));
+    let relay_switch = Some(
+        super::inference::Switch::new(
+            &cfg,
+            profiles.all().iter().map(|p| p.dir.clone()).collect(),
+            Some(&pooltime_home),
+            false,
+        )
+        .following(relay_listening.clone()),
+    );
+    let relay_task = run_relay(relay, cfg.inference.port, relay_listening, RELAY_REBIND);
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
     let refs = Arc::new(ClientRefs::default());
@@ -455,6 +473,22 @@ pub async fn run(
         }
     }
     let updates = Arc::new(super::update::Shared::default());
+    {
+        // An older pooltime knows nothing of the inference relay: before the agent restarts onto
+        // one (a fleet pinned to an older version), profiles go back to the pool's own URL.
+        let (cfg, dirs, home) = (
+            cfg.clone(),
+            profiles
+                .all()
+                .iter()
+                .map(|p| p.dir.clone())
+                .collect::<Vec<_>>(),
+            pooltime_home.clone(),
+        );
+        updates.on_downgrade(move || {
+            super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
+        });
+    }
     let peers = match super::peers::ProcessSpawner::new() {
         Ok(spawner) => peer_manager(
             &cfg,
@@ -501,7 +535,8 @@ pub async fn run(
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref()) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), relay_switch) => {}
+        _ = relay_task => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
@@ -517,6 +552,88 @@ pub async fn run(
     }
     tracing::info!("agent stopped");
     Ok(())
+}
+
+/// How often a relay whose port was taken (or whose listener failed) tries to listen again.
+const RELAY_REBIND: Duration = Duration::from_secs(30);
+
+/// Serve the relay, listening again whenever it can't (its port taken by another program, a
+/// failed listener): `listening` says when it does, and profiles follow it. Never ends.
+async fn run_relay(
+    relay: Option<(super::inference::Relay, Option<tokio::net::TcpListener>)>,
+    port: u16,
+    listening: Arc<std::sync::atomic::AtomicBool>,
+    rebind: Duration,
+) {
+    use std::sync::atomic::Ordering;
+    let Some((relay, mut listener)) = relay else {
+        return std::future::pending().await;
+    };
+    let mut warned = listener.is_none();
+    loop {
+        let l = match listener.take() {
+            Some(l) => l,
+            None => {
+                tokio::time::sleep(rebind).await;
+                match super::inference::bind(port).await {
+                    Ok(l) => {
+                        tracing::info!(port, "inference relay listening on 127.0.0.1 now");
+                        l
+                    }
+                    Err(e) => {
+                        if !warned {
+                            tracing::warn!(port, "inference relay: still cannot listen ({e})");
+                            warned = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        listening.store(true, Ordering::Relaxed);
+        let r = relay.clone().serve(l).await;
+        listening.store(false, Ordering::Relaxed);
+        tracing::error!(
+            "inference relay stopped listening ({}); trying again",
+            r.err()
+                .map_or_else(|| "closed".to_owned(), |e| e.to_string())
+        );
+        warned = false;
+    }
+}
+
+/// The inference relay when `[inference] relay` is on, with its listener when it could listen
+/// (logged when not: [`run_relay`] tries again).
+async fn start_relay(
+    cfg: &AgentConfig,
+) -> Option<(super::inference::Relay, Option<tokio::net::TcpListener>)> {
+    if !cfg.inference.relay {
+        return None;
+    }
+    let relay = match super::inference::Relay::new(cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("inference relay off: {e:#}");
+            return None;
+        }
+    };
+    match super::inference::bind(cfg.inference.port).await {
+        Ok(l) => {
+            tracing::info!(
+                port = cfg.inference.port,
+                "inference relay listening on 127.0.0.1"
+            );
+            Some((relay, Some(l)))
+        }
+        Err(e) => {
+            tracing::warn!(
+                port = cfg.inference.port,
+                "inference relay not listening: cannot listen on 127.0.0.1 ({e}); profiles keep \
+                 the pool's own URL until it can (or set another [inference] port in agent.toml)"
+            );
+            Some((relay, None))
+        }
+    }
 }
 
 /// What the move drivers need: the profiles (the default first), the repos and the server.
@@ -565,7 +682,12 @@ async fn report_loop(
     updates: &super::update::Shared,
     moves: &super::moves::Moves,
     peers: Option<&Arc<super::peers::PeerManager>>,
+    mut relay_switch: Option<super::inference::Switch>,
 ) {
+    // A relay that can't listen gives back the profiles a run before left on it, at once.
+    if let Some(s) = &mut relay_switch {
+        s.apply(None);
+    }
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
         host: hostname(&cfg.machine).await,
@@ -665,8 +787,11 @@ async fn report_loop(
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
                     match post_report(link, &report).await {
-                        Ok((assistant, update)) => {
+                        Ok((assistant, update, relays)) => {
                             updates.answer(update);
+                            if let Some(s) = &mut relay_switch {
+                                s.apply(relays);
+                            }
                             // Never fails or delays the loop: a write that fails is tried again
                             // with the next answer.
                             if let Err(e) = status_cache
@@ -2233,6 +2358,7 @@ async fn post_report(
 ) -> anyhow::Result<(
     Option<crate::fleet::proto::MachineAssistant>,
     super::update::Heard,
+    Option<super::inference::Heard>,
 )> {
     let resp = link
         .send(
@@ -2243,14 +2369,26 @@ async fn post_report(
         )
         .await?;
     // An older server, with the assistant off.
-    if resp.status() == reqwest::StatusCode::NO_CONTENT {
-        return Ok((None, super::update::Heard::Older));
+    let status = resp.status();
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok((
+            None,
+            super::update::Heard::Older,
+            super::inference::answer_relays(status, &[]),
+        ));
     }
     // The report itself went through: a body that cannot be read is only "no summary", and says
-    // nothing about the fleet's version (the last target stays).
+    // nothing about the fleet's version (the last target stays) or the relay (the route stays).
     match resp.bytes().await {
-        Ok(body) => Ok(super::status_cache::decode_answer(&body)),
-        Err(_) => Ok((None, super::update::Heard::Unreadable)),
+        Ok(body) => {
+            let (assistant, heard) = super::status_cache::decode_answer(&body);
+            Ok((
+                assistant,
+                heard,
+                super::inference::answer_relays(status, &body),
+            ))
+        }
+        Err(_) => Ok((None, super::update::Heard::Unreadable, None)),
     }
 }
 
@@ -3754,6 +3892,44 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    /// A relay whose port another program holds listens once it is free, and says so: the
+    /// profiles follow that, never a port someone else holds.
+    #[tokio::test]
+    async fn a_relay_whose_port_was_taken_listens_once_it_is_free() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let relay = super::super::inference::Relay::with_client(
+            reqwest::Client::new(),
+            "https://127.0.0.1:9",
+            "ptf_t",
+        );
+        assert!(super::super::inference::bind(port).await.is_err());
+        let listening = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(run_relay(
+            Some((relay, None)),
+            port,
+            listening.clone(),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!listening.load(Ordering::Relaxed));
+        drop(holder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !listening.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "never listened");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // It is ours now: a loopback caller gets the relay's own answer.
+        let r = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/api/v1/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        task.abort();
+    }
 
     #[test]
     fn the_deny_check_reads_the_keychain_at_most_hourly_and_never_while_backing_off() {
