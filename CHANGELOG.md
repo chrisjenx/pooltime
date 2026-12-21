@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.49.0](https://github.com/chrisjenx/pooltime/compare/v1.48.1...v1.49.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a move carries the worktree and the conversation, nothing else ([#295](https://github.com/chrisjenx/pooltime/issues/295)) ([0d4f29f](https://github.com/chrisjenx/pooltime/commit/0d4f29fb71171842d1c2ded1080080bd0117c170))
+* **fleet:** sessions keep every file in their worktree, and the audit asks before it moves any ([#291](https://github.com/chrisjenx/pooltime/issues/291)) ([7cf1d1b](https://github.com/chrisjenx/pooltime/commit/7cf1d1b02cbdf144f9adaefda31b5c350a0590dc))
+
+
+### Bug Fixes
+
+* **statusline:** the pool's address comes from the profile's own settings, never a stale copy ([#297](https://github.com/chrisjenx/pooltime/issues/297)) ([893cc6e](https://github.com/chrisjenx/pooltime/commit/893cc6eaa57a1b71539601279716e77ef83e7d34))
+
 ## [1.48.1](https://github.com/chrisjenx/pooltime/compare/v1.48.0...v1.48.1) (2026-12-21)
 
 
