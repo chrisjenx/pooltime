@@ -20,11 +20,10 @@ model the project must fit (the user's copy, even if they edited it). Without it
   `.claude/` (`rules/`, `agents/`, `skills/`, `commands/`, `settings.json` and
   `settings.local.json` hooks, and the scripts they name). Skip `.claude/worktrees/`,
   `node_modules` and build output. Check the repo's visibility (`gh repo view --json visibility`).
-- **Memory:** `<profile>/projects/<slug>/memory/`, where `<slug>` is the main checkout's path (the
-  parent of `git rev-parse --path-format=absolute --git-common-dir`) with every character that
-  isn't a letter or digit turned into `-`; confirm with `ls <profile>/projects | grep <repo name>`.
-  Older worktree slugs of the same repo (`…--claude-worktrees-…`) may hold memory too. Read
-  `MEMORY.md`, then every file, indexed or not.
+- **Memory:** find the project's folder with `ls <profile>/projects | grep <repo name>` (not the
+  `--claude-worktrees-` ones); read `memory/MEMORY.md` there, then every file, indexed or not.
+  `pooltime agent doctor` lists memory folders whose project folder is gone (a moved repo, a
+  removed worktree).
 - **Secrets by reference only.** Find them in what the instructions and memory say. Don't open
   `.env` or key files, keystores, `~/.ssh` or the Keychain, and don't run `security` or `bw`; for a
   `.env`'s key names use `sed 's/=.*//' <file>`. Never print a secret value.
@@ -66,7 +65,8 @@ pooltime may rely on. Decide the rest yourself and say what you decided.
 - **Work only on this disk:** commit it, attach it to its PR or issue, or move it to storage the
   project already uses.
 - **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first.
-  Merge memory from older worktree slugs into the main one. Rewrite kept files to durable facts
+  Merge memory folders doctor listed with `pooltime agent share --adopt-memory <slug> <repo>`
+  (default profile; merge by hand in another). Rewrite kept files to durable facts
   (decisions with their reason, preferences, gotchas, pointers to docs), dropping what the repo
   or the fleet rule already says. Re-read `MEMORY.md` just before rewriting it as a short grouped
   index, one line per file, with a first line saying `archive/` is history, not guidance.
