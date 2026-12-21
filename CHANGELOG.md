@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.50.0](https://github.com/chrisjenx/pooltime/compare/v1.49.0...v1.50.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** sessions know how to show you a file ([#302](https://github.com/chrisjenx/pooltime/issues/302)) ([0944c51](https://github.com/chrisjenx/pooltime/commit/0944c517d1ef40d6be2cdc2ad4c3b077554dce31))
+
+
+### Bug Fixes
+
+* **secrets:** secrets add --env refuses a value of several lines instead of storing its first ([#301](https://github.com/chrisjenx/pooltime/issues/301)) ([1889beb](https://github.com/chrisjenx/pooltime/commit/1889bebffa613def366d21e4bc0df042fe321c65))
+
 ## [1.49.0](https://github.com/chrisjenx/pooltime/compare/v1.48.1...v1.49.0) (2026-12-21)
 
 
