@@ -1,6 +1,6 @@
 # Automated sessions: one folded group, removed when done
 
-Status: draft, waiting for the owner's approval.
+Status: approved by the owner, 2026-12-21.
 
 ## Why
 
@@ -35,6 +35,10 @@ listed whenever the watcher misses them.
 - a new tool, `fleet_tag`, on any session in the profile, itself included. It takes a session id, job id
   or exact name, and waits briefly for a session just started with `claude --bg` to be listed.
 - the owner, with an action on the row in the terminal view and the app, which also untags.
+
+**Telling agents.** The fleet rules pooltime writes for every session, and the tools' descriptions, say: a
+session that runs on a schedule and starts sessions nobody asked for by hand tags itself and them. Nothing
+is guessed: an untagged session is the owner's.
 
 **Group.** Automated is the last group before Offline, folded at first, in the state and folder views and
 the app. Its header counts what is inside: `Automated 9 · 2 waiting · 5 working · 2 completed`. The
