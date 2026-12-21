@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.46.0](https://github.com/chrisjenx/pooltime/compare/v1.45.0...v1.46.0) (2026-12-21)
+
+
+### Features
+
+* **secrets:** a session asks, then adds a key on the owner's laptop through the tunnel ([#275](https://github.com/chrisjenx/pooltime/issues/275)) ([b391d5c](https://github.com/chrisjenx/pooltime/commit/b391d5ccaf1e1cd31f478a5a8d994034f3f024d5))
+
 ## [1.45.0](https://github.com/chrisjenx/pooltime/compare/v1.44.1...v1.45.0) (2026-12-21)
 
 
