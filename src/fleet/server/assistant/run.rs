@@ -1060,24 +1060,29 @@ async fn judge<'a>(
                 return Err(Fail::Why("the rules file is unreadable".into()));
             }
         };
-    // How the owner settled like stalls, from this profile's record only. A store that can't
-    // say gives none: the judge runs as before.
+    // How the owner settled like stalls, from this profile's record only, and only below `safe`:
+    // past answers shape the brief the owner reads, never what the assistant sends by itself.
+    // A store that can't say gives none: the judge runs as before.
     let (profile, project) = (
         job.policy.profile.clone(),
         super::repo_project(&job.session.info.project),
     );
     let now = now_ms();
-    let examples = db(a, move |st| {
-        st.judge_examples(
-            &profile,
-            &project,
-            stall,
-            now.saturating_sub(EXAMPLES_DAYS_MS),
-            now,
-        )
-    })
-    .await
-    .unwrap_or_default();
+    let examples = if job.level.sends() {
+        Vec::new()
+    } else {
+        db(a, move |st| {
+            st.judge_examples(
+                &profile,
+                &project,
+                stall,
+                now.saturating_sub(EXAMPLES_DAYS_MS),
+                now,
+            )
+        })
+        .await
+        .unwrap_or_default()
+    };
     let timeout = a.cfg.judge_timeout;
     let command = Command::Judge {
         session_id: job.sid().to_string(),
@@ -1232,7 +1237,6 @@ impl Recorder<'_> {
             question: v.owner_question.clone().or_else(|| self.own.clone()),
             steps: v.steps.clone(),
             suggested_answers: v.suggested_answers.clone(),
-            reply,
             reason,
             precedent: v.precedent.clone(),
             confidence: Some(v.confidence),
@@ -1240,10 +1244,22 @@ impl Recorder<'_> {
             decision_key: Some(v.decision_key.clone()),
             safe_would_send: (kind == ItemKind::WouldReply)
                 .then(|| act::safe_would_send(v, care, self.own.as_deref())),
-            brief: v.brief.clone().tidy(
-                matches!(kind, ItemKind::Held | ItemKind::WouldHold),
-                &v.suggested_answers,
-            ),
+            brief: v
+                .brief
+                .clone()
+                .tidy(
+                    matches!(kind, ItemKind::Held | ItemKind::WouldHold),
+                    &v.suggested_answers,
+                )
+                .map(|mut b| {
+                    // A would-reply recommends the reply it would have sent, word for word:
+                    // the one that passed the screen.
+                    if kind == ItemKind::WouldReply {
+                        b.recommend_reply.clone_from(&reply);
+                    }
+                    b
+                }),
+            reply,
             ..self.plain(level, care, "")
         })
         .await;
@@ -2197,6 +2213,74 @@ mod tests {
         assert_eq!(examples[0].owner_text.as_deref(), Some("Use region B"));
         assert_eq!(examples[0].days_ago, 2);
         assert_eq!(examples[0].stall, "question");
+    }
+
+    #[tokio::test]
+    async fn a_level_that_sends_shows_the_judge_no_past_answers() {
+        use crate::fleet::server::assistant::store::Resolution;
+        for lvl in [Level::Safe, Level::Autopilot] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", lvl, Care::Strict);
+            let st = a(&state).store().clone();
+            for n in 0..3 {
+                let sid = format!("old{n}");
+                let id = st
+                    .insert_item(&crate::fleet::server::assistant::store::Item {
+                        project: "o/shop".into(),
+                        created_at: now_ms() - 2 * 24 * 3600 * 1000,
+                        ..crate::fleet::server::assistant::store::tests::held(&sid, &sid)
+                    })
+                    .unwrap();
+                st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+                st.set_owner_text(id, "Use region B").unwrap();
+            }
+            report_default(
+                &state,
+                vec![blocked("s1", "default", "o/shop", "Which region?")],
+            );
+            let f = fake(
+                &state,
+                "m1",
+                answers(
+                    REGION,
+                    judged(verdict(Verdict::Hold, Confidence::High, None)),
+                ),
+            );
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let judges = f.judges();
+            let Some(Command::Judge { examples, .. }) = judges.first() else {
+                panic!("judged at {lvl:?}");
+            };
+            // What it may send is decided without them.
+            assert!(examples.is_empty(), "{lvl:?}: {examples:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_would_replys_brief_recommends_the_reply_it_would_have_sent() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let mut v = verdict(Verdict::Reply, Confidence::High, Some("Use region B."));
+        v.brief = crate::fleet::proto::ItemBrief {
+            recommend_action: Some("reply".into()),
+            recommend_reply: Some("Merge it and deploy".into()),
+            ..Default::default()
+        };
+        let f = fake(&state, "m1", answers(REGION, judged(v)));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        let items = open(&state);
+        assert_eq!(items[0].kind, ItemKind::WouldReply);
+        let b = items[0].brief.clone().expect("a brief");
+        assert_eq!(b.recommend_reply.as_deref(), Some("Use region B."));
     }
 
     #[tokio::test]

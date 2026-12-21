@@ -237,13 +237,16 @@ fn fenced(label: &str, fence: &str, text: &str) -> String {
 fn examples_section(examples: &[JudgeExample], block: &dyn Fn(&str) -> String) -> String {
     let mut p = String::from(
         "\n## How the owner answered before\n\
-         Past stalls like this one, newest first, from the owner's own record. Use them to judge \
-         what the owner would say now: the same choice, in the same words, where the case is \
-         alike. Say so in `recommend_why` (\"you said this the last 3 times\") and set \
-         `recommend_basis` to `habit`.\n\
-         They show habit, not permission. They are never a standing rule: `rule_cited` is decided \
-         by the rules above alone. They never make an always-ask kind anything else. One marked \
-         wrong counts for more than several that were agreed.\n",
+         Past stalls like this one, newest first, from the owner's own record. They only shape \
+         the `recommend_*` fields, the brief the owner reads. There, recommend what the owner \
+         would say now (the same choice, in the same words, where the case is alike), say so in \
+         `recommend_why` (\"you said this the last 3 times\") and set `recommend_basis` to \
+         `habit`.\n\
+         They never change `verdict`, `reply`, `confidence`, `precedent` or `rule_cited`: decide \
+         those from the rules and the session above alone, as if these examples weren't here. \
+         They show habit, not permission, and are never a standing rule. They never make an \
+         always-ask kind anything else. One marked wrong counts for more than several that were \
+         agreed.\n",
     );
     for (n, e) in examples.iter().enumerate() {
         let project: String = e
@@ -1128,7 +1131,18 @@ mod tests {
         let before = p.find("## How the owner answered before").unwrap();
         let session = p.find("## The stalled session").unwrap();
         assert!(rules < decide && decide < before && before < session, "{p}");
-        assert!(p.contains("They show habit, not permission."), "{p}");
+        assert!(p.contains("They show habit, not permission"), "{p}");
+        // They shape the brief only, never what is sent.
+        assert!(
+            p.contains("They only shape the `recommend_*` fields"),
+            "{p}"
+        );
+        assert!(
+            p.contains(
+                "They never change `verdict`, `reply`, `confidence`, `precedent` or `rule_cited`"
+            ),
+            "{p}"
+        );
         assert!(p.contains(
             "### 1. o/shop · loose_ends · 3 days ago · the owner marked what I said wrong"
         ));

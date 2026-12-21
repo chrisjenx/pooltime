@@ -19,6 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::repo_project;
 use crate::config::{Care, Level};
 use crate::fleet::proto::{Confidence, ItemBrief, JudgeExample, StallKind};
 
@@ -264,6 +265,15 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief";
+
+/// Which settled items are like one: [`AssistantStore::settled_items`].
+struct Like<'a> {
+    profile: &'a str,
+    stall: StallKind,
+    project: Option<&'a str>,
+    to_check: Option<bool>,
+    since: u64,
+}
 
 /// The enum as its snake_case string.
 fn enc<T: Serialize>(v: &T) -> anyhow::Result<String> {
@@ -622,26 +632,50 @@ impl AssistantStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Items of `profile` the owner settled ([`owner_settled`]) since `since`, newest first,
-    /// at most `limit` after `keep` picks them. Read in pages, so a long record costs no more
-    /// than it must.
+    /// Items of `profile` for a stall of `stall`, made since `since`, that the owner settled
+    /// ([`owner_settled`]), newest settled first: at most `limit` of those `keep` picks. With
+    /// `project`, only that repo's ([`repo_project`]: rows that named a folder of it count too);
+    /// with `to_check`, only items listed there or not. One query, read row by row until
+    /// `limit`.
     fn settled_items(
         &self,
-        profile: &str,
-        since: u64,
+        like: Like<'_>,
         limit: usize,
         keep: impl Fn(&Item) -> bool,
     ) -> anyhow::Result<Vec<Item>> {
+        let mut sql = format!(
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE profile = ?1 AND stall = ?2 \
+             AND created_at >= ?3 AND resolved_at IS NOT NULL"
+        );
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(like.profile.to_owned()),
+            Box::new(enc(&like.stall)?),
+            Box::new(like.since as i64),
+        ];
+        if let Some(p) = like.project {
+            // The repo itself, or a folder in it ('0' sorts right after '/').
+            args.push(Box::new(p.to_owned()));
+            let n = args.len();
+            sql.push_str(&format!(
+                " AND (project = ?{n} OR (project >= ?{n} || '/' AND project < ?{n} || '0'))"
+            ));
+        }
+        if let Some(t) = like.to_check {
+            args.push(Box::new(t));
+            sql.push_str(&format!(" AND to_check = ?{}", args.len()));
+        }
+        sql.push_str(" ORDER BY resolved_at DESC, id DESC");
         let conn = self.conn();
-        let mut st = conn.prepare(&format!(
-            "SELECT {ITEM_COLS} FROM assistant_items WHERE profile = ?1 AND created_at >= ?2 \
-             AND resolved_at IS NOT NULL ORDER BY resolved_at DESC, id DESC LIMIT 500"
-        ))?;
-        let rows = st.query_map(params![profile, since as i64], item_from_row)?;
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(
+            rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+            item_from_row,
+        )?;
         let mut out = Vec::new();
         for i in rows {
             let i = i?;
-            if owner_settled(&i).is_some() && keep(&i) {
+            let same_repo = like.project.is_none_or(|p| repo_project(&i.project) == p);
+            if same_repo && owner_settled(&i).is_some() && keep(&i) {
                 out.push(i);
                 if out.len() == limit {
                     break;
@@ -656,12 +690,18 @@ impl AssistantStore {
     /// there are none, or one of them was marked wrong or undone (a habit that went wrong once
     /// isn't repeated).
     pub fn habit(&self, item: &Item, since: u64) -> anyhow::Result<Option<Habit>> {
-        let like = self.settled_items(&item.profile, since, HABIT_OF, |i| {
-            i.id != item.id
-                && i.project == item.project
-                && i.stall == item.stall
-                && i.to_check == item.to_check
-        })?;
+        let project = repo_project(&item.project);
+        let like = self.settled_items(
+            Like {
+                profile: &item.profile,
+                stall: item.stall,
+                project: Some(&project),
+                to_check: Some(item.to_check),
+                since,
+            },
+            HABIT_OF,
+            |i| i.id != item.id,
+        )?;
         if like.is_empty()
             || like
                 .iter()
@@ -673,12 +713,12 @@ impl AssistantStore {
             .iter()
             .filter(|i| owner_settled(i) == Some("dismissed"))
             .count() as u32;
-        // The answers in the owner's words, newest first: the most frequent wins, a tie goes to
-        // the newest.
+        // The answers in the owner's own words, newest first: the most frequent wins, a tie goes
+        // to the newest. A reply of the assistant's they let stand is no words of theirs.
         let words: Vec<&str> = like
             .iter()
             .filter(|i| matches!(owner_settled(i), Some("answered" | "agreed")))
-            .filter_map(|i| i.owner_text.as_deref().or(i.reply.as_deref()))
+            .filter_map(|i| i.owner_text.as_deref())
             .filter(|t| !t.trim().is_empty())
             .collect();
         let answered = like
@@ -717,10 +757,25 @@ impl AssistantStore {
         since: u64,
         now: u64,
     ) -> anyhow::Result<Vec<JudgeExample>> {
-        let mut like =
-            self.settled_items(profile, since, 200, |i| i.text_stored && i.stall == stall)?;
+        let project = repo_project(project);
+        let mut like = self.settled_items(
+            Like {
+                profile,
+                stall,
+                project: None,
+                to_check: None,
+                since,
+            },
+            200,
+            |i| i.text_stored,
+        )?;
         // Stable: newest first stays within each group.
-        like.sort_by_key(|i| (owner_settled(i) != Some("wrong"), i.project != project));
+        like.sort_by_key(|i| {
+            (
+                owner_settled(i) != Some("wrong"),
+                repo_project(&i.project) != project,
+            )
+        });
         let cut = |t: &Option<String>| {
             t.as_deref()
                 .map(|t| {
@@ -738,7 +793,7 @@ impl AssistantStore {
             .iter()
             .take(EXAMPLES_OF)
             .map(|i| JudgeExample {
-                project: i.project.clone(),
+                project: repo_project(&i.project),
                 stall: enc(&i.stall).unwrap_or_default(),
                 days_ago: now.saturating_sub(i.created_at) / (24 * 3600 * 1000),
                 asked: cut(&i.question),
@@ -1850,6 +1905,78 @@ pub(crate) mod tests {
         // One marked wrong among the last five: no habit.
         settled(&s, 17, "wrong", Some("Merge it"));
         assert_eq!(s.habit(&open, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_habit_finds_like_items_past_many_newer_ones_and_in_folders_of_the_repo() {
+        let (s, _d) = store();
+        let open = s.insert_item(&held("s-now", "f-now")).unwrap();
+        let open = s.item(open).unwrap().unwrap();
+        // Three like answers, one filed under a folder of the repo (as rows before #234 were).
+        settled(&s, 10, "answered", Some("Close it"));
+        settled(&s, 11, "answered", Some("Close it"));
+        let folder = s
+            .insert_item(&Item {
+                project: "o/shop-app/.claude/worktrees/w1".into(),
+                created_at: 12,
+                ..held("s-f", "f-f")
+            })
+            .unwrap();
+        s.resolve(folder, Resolution::Answered, 12).unwrap();
+        s.set_owner_text(folder, "Close it").unwrap();
+        // Then 600 newer settled items of other projects, and of another stall here.
+        for n in 0..600u64 {
+            let other = if n % 2 == 0 {
+                Item {
+                    project: format!("o/other-{n}"),
+                    created_at: 100 + n,
+                    ..held(&format!("s-o{n}"), &format!("f-o{n}"))
+                }
+            } else {
+                Item {
+                    stall: StallKind::Offer,
+                    created_at: 100 + n,
+                    ..held(&format!("s-o{n}"), &format!("f-o{n}"))
+                }
+            };
+            let id = s.insert_item(&other).unwrap();
+            s.resolve(id, Resolution::Dismissed, 100 + n).unwrap();
+        }
+        // A repo whose name only starts the same: not this one.
+        let lookalike = s
+            .insert_item(&Item {
+                project: "o/shop-app-old".into(),
+                created_at: 900,
+                ..held("s-l", "f-l")
+            })
+            .unwrap();
+        s.resolve(lookalike, Resolution::Dismissed, 900).unwrap();
+        let h = s.habit(&open, 0).unwrap().unwrap();
+        assert_eq!((h.of, h.dismissed, h.top_count), (3, 0, 3), "{h:?}");
+        assert_eq!(h.top_reply.as_deref(), Some("Close it"));
+    }
+
+    #[test]
+    fn a_reply_of_the_assistants_let_stand_is_no_words_of_the_owners() {
+        let (s, _d) = store();
+        let open = s.insert_item(&held("s-now", "f-now")).unwrap();
+        let open = s.item(open).unwrap().unwrap();
+        for at in 10..13 {
+            let id = s
+                .insert_item(&Item {
+                    kind: ItemKind::Handled,
+                    reply: Some("Merge it".into()),
+                    created_at: at,
+                    ..held(&format!("s{at}"), &format!("f{at}"))
+                })
+                .unwrap();
+            s.resolve(id, Resolution::ResolvedWithoutYou, at).unwrap();
+            s.set_outcome(id, Outcome::Kept).unwrap();
+        }
+        let h = s.habit(&open, 0).unwrap().unwrap();
+        assert_eq!(h.of, 3);
+        assert_eq!(h.top_reply, None, "{h:?}");
+        assert_eq!(h.top_count, 0);
     }
 
     #[test]

@@ -359,8 +359,15 @@ async fn overview(
     let since = q.since.unwrap_or_else(|| now_ms().saturating_sub(DAY_MS));
     let snap = state.snapshot();
     let habit_since = now_ms().saturating_sub(HABIT_DAYS_MS);
+    let profiles = filter.clone();
     let (paused, open, handled, habits) = db(&a, move |st| {
-        let open = st.open_items()?;
+        let open: Vec<Item> = st
+            .open_items()?
+            .into_iter()
+            .filter(|i| kept(&profiles, &i.profile))
+            .collect();
+        // Once per kind of like items (profile, repo, stall, to check), not per item.
+        let mut by_like: HashMap<(String, String, StallKind, bool), Option<Habit>> = HashMap::new();
         let mut habits = HashMap::new();
         for i in &open {
             let owners = matches!(
@@ -368,10 +375,25 @@ async fn overview(
                 ItemKind::Held | ItemKind::WouldHold | ItemKind::WouldReply
             ) && i.stall != StallKind::Permission
                 && !i.always_ask;
-            if owners {
-                if let Some(h) = st.habit(i, habit_since)? {
-                    habits.insert(i.id, h);
+            if !owners {
+                continue;
+            }
+            let key = (
+                i.profile.clone(),
+                crate::fleet::server::assistant::repo_project(&i.project),
+                i.stall,
+                i.to_check,
+            );
+            let h = match by_like.get(&key) {
+                Some(h) => h.clone(),
+                None => {
+                    let h = st.habit(i, habit_since)?;
+                    by_like.insert(key, h.clone());
+                    h
                 }
+            };
+            if let Some(h) = h {
+                habits.insert(i.id, h);
             }
         }
         Ok((st.paused()?, open, st.handled_since(since)?, habits))
@@ -380,10 +402,6 @@ async fn overview(
     let mut habits = habits;
     let mut needs_you = Vec::new();
     let mut to_check = Vec::new();
-    let open: Vec<Item> = open
-        .into_iter()
-        .filter(|i| kept(&filter, &i.profile))
-        .collect();
     // The one item per session that needs the owner: a held item before a would-hold before a
     // would-reply, the newest of its kind (`open` is newest first).
     let rank = |k: ItemKind| match k {
@@ -706,12 +724,13 @@ async fn agreed_with(a: &Arc<Assistant>, item: &Item, text: &str) -> bool {
     if !same {
         return false;
     }
+    // Only when it has no outcome yet: one the owner gave by hand (`w`) stands.
     let id = item.id;
     let done = db(a, move |st| {
-        st.set_judged_by_owner(id, Outcome::Matched, Some(false))
+        st.set_compared(id, Outcome::Matched, Some(false))
     })
     .await;
-    if done.is_ok() {
+    if matches!(done, Ok(true)) {
         tracing::info!(item = id, "assistant: owner sent the would-reply as it was");
     }
     done.is_ok()
@@ -2932,6 +2951,78 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(f.compares().is_empty());
         assert_eq!(stored(&state, id).outcome, Some(Outcome::Matched));
+    }
+
+    #[tokio::test]
+    async fn a_generic_reply_of_the_would_reply_as_it_was_counts_as_right_without_a_compare() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        let f = fake(&state, "m1", agent(false));
+        let view = token(&state, Role::View, "phone");
+        let (status, v) = send(
+            &state,
+            "POST",
+            "/fleet/v1/sessions/s1/reply",
+            &view,
+            Some(json!({"text": "Region B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        until("the agreed outcome", || {
+            stored(&state, id).outcome == Some(Outcome::Matched)
+        })
+        .await;
+        assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(f.compares().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agreeing_never_overwrites_an_outcome_the_owner_gave() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &Item {
+                outcome: Some(Outcome::Wrong),
+                ..item(
+                    "default",
+                    "s1",
+                    ItemKind::WouldReply,
+                    Some("Region B"),
+                    true,
+                )
+            },
+        );
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "Region B"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies().len(), 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.outcome, Some(Outcome::Wrong), "the owner's w stands");
+        assert!(f.compares().is_empty());
     }
 
     #[tokio::test]

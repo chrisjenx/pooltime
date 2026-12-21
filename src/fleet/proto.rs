@@ -1435,7 +1435,7 @@ pub struct McpFinishAnswer {
 }
 
 /// What stopped a session, as the assistant's peek classifies it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StallKind {
     Question,

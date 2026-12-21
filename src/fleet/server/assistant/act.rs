@@ -127,7 +127,7 @@ const DROPPED_E_ENDINGS: &[&str] = &["ing", "ion", "ions"];
 /// The first [`KEYWORD_SCREEN`] word in `text`: whole words, case-insensitive, with a simple
 /// ending ([`ENDINGS`], a doubled last letter before `ed`, `ing` or `er`, or
 /// [`DROPPED_E_ENDINGS`] after a dropped final `e`).
-fn screened_word(text: &str) -> Option<&'static str> {
+pub(crate) fn screened_word(text: &str) -> Option<&'static str> {
     let text = text.to_lowercase();
     KEYWORD_SCREEN
         .iter()
