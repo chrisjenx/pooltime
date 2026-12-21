@@ -73,7 +73,7 @@ class HtmlAssetsTest {
         val asked = ArrayList<String>()
         val page = """
             <img src="/Users/me/.ssh/id_ed25519"><img src="file:///etc/hosts"><img src="../../../.aws/credentials">
-            <img src="../../../Pictures/me.png"><img src="../../../../../../x.png"><img src="../.git/a.png">
+            <img src="../../../Pictures/me.png"><img src="../../../../../../x.png"><img src="../.git/a.png"><img src="../notes.txt">
             <img src=".env"><img src="keys/server.pem"><img src=".git/config"><img src="a/.hidden/x.png">
             <img src="/Users/me/src/site/mock/img/ok.png"><img src="file:///Users/me/src/site/mock/img/ok2.png">
             <img src="img/../img/ok3.png"><img src=".env.example"><link rel="stylesheet" href="styles/evil.css">

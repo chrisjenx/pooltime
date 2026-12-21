@@ -755,7 +755,24 @@ impl crate::fleet::agent::files::Referenced for SessionRefs {
         })
     }
 
-    fn pages_under(&self, dir: &Path, depth: usize) -> Vec<PathBuf> {
+    fn pages_in(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut out: Vec<PathBuf> = Vec::new();
+        for r in &self.files {
+            for p in r
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pages_in(dir, &self.cwds)
+            {
+                if seen.insert(p.clone()) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn pages_under(&self, dir: &Path, depth: usize, max: usize) -> Vec<PathBuf> {
         let mut all: Vec<(usize, PathBuf)> = Vec::new();
         for r in &self.files {
             all.extend(
@@ -767,9 +784,13 @@ impl crate::fleet::agent::files::Referenced for SessionRefs {
         // Nearest first, then by folder, each folder's pages in the order they were named, so the
         // same pages are looked into each time.
         all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.parent().cmp(&b.1.parent())));
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut out: Vec<PathBuf> = Vec::new();
         for (_, p) in all {
-            if !out.contains(&p) {
+            if out.len() >= max {
+                break;
+            }
+            if seen.insert(p.clone()) {
                 out.push(p);
             }
         }

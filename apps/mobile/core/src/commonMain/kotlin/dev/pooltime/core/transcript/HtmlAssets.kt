@@ -42,11 +42,18 @@ object HtmlAssets {
     /** How many folders above the page's own its assets may be (`../assets/logo.svg`). */
     const val MAX_UP = 3
 
+    /** What a page loads from out of its own folder: stylesheets, scripts, pictures, fonts, media. */
+    private val OUTSIDE_EXTS = setOf(
+        "css", "js", "mjs", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "heic", "heif",
+        "woff", "woff2", "ttf", "otf", "eot", "mp4", "m4v", "mov", "webm", "mp3", "wav", "ogg", "m4a", "aac", "flac",
+    )
+
     /**
      * [ref] (written in the file at [from]) as a path on the machine, only when it lies inside the
      * folder of the [page] (or below), or a folder at most [MAX_UP] above it (a sibling folder of
      * the page's, as a mock in `design/` names `../assets/logo.svg`) at least three deep
-     * (`/Users/me/project`, never a home or the root), through no hidden name below it: a page
+     * (`/Users/me/project`, never a home or the root) for a stylesheet, script, picture, font or
+     * media file only, through no hidden name below it: a page
      * can't pull in `~/.ssh/id_ed25519`, `/etc/hosts` or a dotfile by naming it, nor anything on
      * the agent's list of secrets ([sensitivePath]). Absolute and `file://` references count only
      * when they point there too. The agent decides the rest (out of the page's folder, only
@@ -70,6 +77,7 @@ object HtmlAssets {
         if (up > MAX_UP || (up > 0 && common < 4)) return null
         val inside = parts.drop(common)
         if (inside.isEmpty() || inside.any { it.isEmpty() || it.startsWith('.') }) return null
+        if (up > 0 && p.substringAfterLast('/').substringAfterLast('.', "").lowercase() !in OUTSIDE_EXTS) return null
         return p.takeUnless { sensitivePath(it) }
     }
 

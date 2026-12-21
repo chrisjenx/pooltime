@@ -449,9 +449,11 @@ pub fn slow_read_error(
 pub trait Referenced {
     /// Whether it names the file at `p` (absolute, `.` and `..` folded, symlinks as written).
     fn names(&self, p: &Path) -> bool;
-    /// The HTML pages it names in the folder `dir` or one at most `depth` below it (absolute,
-    /// folded), nearest first.
-    fn pages_under(&self, dir: &Path, depth: usize) -> Vec<PathBuf>;
+    /// The HTML pages it names directly in the folder `dir` (absolute, folded).
+    fn pages_in(&self, dir: &Path) -> Vec<PathBuf>;
+    /// At most `max` of the HTML pages it names in the folder `dir` or one at most `depth` below
+    /// it (absolute, folded), nearest first.
+    fn pages_under(&self, dir: &Path, depth: usize, max: usize) -> Vec<PathBuf>;
 }
 
 /// The files one session opens besides the roots: those its transcript names, and the assets of
@@ -487,8 +489,10 @@ const MAX_PAGE_REFS: usize = 2_000;
 /// The longest URL taken from a page or stylesheet (a longer one is skipped, and no search for
 /// where a value ends goes further).
 const MAX_URL: usize = 2 << 10;
-/// Most named pages, and most stylesheets, looked into for one request (nearest pages first).
-const MAX_PAGES: usize = 32;
+/// Most named pages looked at for one request (nearest first; each is parsed once per version,
+/// [`parsed_urls`]): enough for a work tree whose other pages (a coverage report) come first.
+const MAX_PAGES: usize = 128;
+/// Most stylesheets and scripts looked into for one request.
 const MAX_STYLESHEETS: usize = 64;
 /// Pages and stylesheets whose parsed references are kept, and the path bytes they may hold in
 /// all (the least recently used go first).
@@ -843,66 +847,69 @@ fn asset_of_named_page(
             || cand == lex
             || (names.contains(&cand.file_name()) && cand.canonicalize().is_ok_and(|c| c == real))
     };
-    // Pages named in the folders above the file as asked for, and above where it really is (or
-    // below those, in the same work tree), nearest first.
-    let mut dirs: Vec<&Path> = Vec::new();
+    // Pages named in the folders above the file as asked for and above where it really is,
+    // nearest first, then those named anywhere in the git work tree it is in (a sibling folder's
+    // page), nearest to that work tree's top first. One look through the named pages per work
+    // tree, however many there are.
+    let mut found: Vec<PathBuf> = Vec::new();
     for (a, b) in lex
         .ancestors()
         .skip(1)
         .zip(real.ancestors().skip(1))
-        .take(MAX_REPO_ASSET_DEPTH)
+        .take(MAX_ASSET_DEPTH)
     {
-        dirs.push(a);
-        dirs.push(b);
+        found.extend(s.refs.pages_in(a));
+        found.extend(s.refs.pages_in(b));
+    }
+    for dir in [lex.parent(), real.parent()].into_iter().flatten() {
+        if let Some(top) = work_tree(dir, place) {
+            found.extend(s.refs.pages_under(&top, MAX_REPO_ASSET_DEPTH, MAX_PAGES));
+        }
     }
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut pages = 0usize;
-    let mut sheets = 0usize;
-    'dirs: for dir in dirs {
-        // The pages in that folder first, then those below it (a sibling folder of the file's).
-        for page in s.refs.pages_under(dir, MAX_REPO_ASSET_DEPTH) {
-            if !seen.insert(page.clone()) {
-                continue;
+    let (mut looked, mut sheets) = (0usize, 0usize);
+    'pages: for page in found {
+        if !seen.insert(page.clone()) {
+            continue;
+        }
+        looked += 1;
+        if looked > MAX_PAGES {
+            break 'pages;
+        }
+        let Some((rp, folder)) = sendable_page(&page, place) else {
+            continue;
+        };
+        let scope = asset_scope(&folder, place);
+        let within = |p: &Path| asset_within(p, &folder, &scope);
+        if !within(real) {
+            continue;
+        }
+        let Some(refs) = parsed_urls(&rp, &Kind::Page) else {
+            continue;
+        };
+        if refs.iter().any(|r| matches(r)) {
+            return true;
+        }
+        // A stylesheet the page names brings what it refers to (relative to itself), and a
+        // script the paths it holds (relative to the page, as the browser takes them).
+        for sub in refs.iter() {
+            let kind = match ext_of(sub).as_str() {
+                "css" => Kind::Css,
+                "js" | "mjs" => Kind::Script(folder.clone()),
+                _ => continue,
+            };
+            if sheets >= MAX_STYLESHEETS {
+                break 'pages;
             }
-            if pages >= MAX_PAGES {
-                break 'dirs;
-            }
-            pages += 1;
-            let Some((rp, folder)) = sendable_page(&page, place) else {
+            sheets += 1;
+            let Ok(sub_real) = sub.canonicalize() else {
                 continue;
             };
-            let scope = asset_scope(&folder, place);
-            let within = |p: &Path| asset_within(p, &folder, &scope);
-            if !within(real) {
+            if !within(&sub_real) || !place(&sub_real) || guard(&sub_real, "").is_err() {
                 continue;
             }
-            let Some(refs) = parsed_urls(&rp, &Kind::Page) else {
-                continue;
-            };
-            if refs.iter().any(|r| matches(r)) {
+            if parsed_urls(&sub_real, &kind).is_some_and(|u| u.iter().any(|r| matches(r))) {
                 return true;
-            }
-            // A stylesheet the page names brings what it refers to (relative to itself), and a
-            // script the paths it holds (relative to the page, as the browser takes them).
-            for sub in refs.iter() {
-                let kind = match ext_of(sub).as_str() {
-                    "css" => Kind::Css,
-                    "js" | "mjs" => Kind::Script(folder.clone()),
-                    _ => continue,
-                };
-                if sheets >= MAX_STYLESHEETS {
-                    break 'dirs;
-                }
-                sheets += 1;
-                let Ok(sub_real) = sub.canonicalize() else {
-                    continue;
-                };
-                if !within(&sub_real) || !place(&sub_real) || guard(&sub_real, "").is_err() {
-                    continue;
-                }
-                if parsed_urls(&sub_real, &kind).is_some_and(|u| u.iter().any(|r| matches(r))) {
-                    return true;
-                }
             }
         }
     }
@@ -914,13 +921,20 @@ fn asset_of_named_page(
 /// open ([`session_place`]: strictly inside home, through no hidden folder, …), so a mock in
 /// `design/` shows `../assets/logo.svg`; else the page's folder alone.
 fn asset_scope(folder: &Path, place: &dyn Fn(&Path) -> bool) -> PathBuf {
-    folder
+    work_tree(folder, place).unwrap_or_else(|| folder.to_path_buf())
+}
+
+/// The top of the git work tree `dir` is in (the nearest folder above it, itself included, that
+/// holds `.git`, at most [`MAX_REPO_ASSET_DEPTH`] up), as `dir` is written (named pages are kept
+/// as the transcript wrote them), when it and `dir`, resolved, are places a session's references
+/// open (so no folder between them is hidden).
+fn work_tree(dir: &Path, place: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let top = dir
         .ancestors()
         .take(MAX_REPO_ASSET_DEPTH)
-        .take_while(|d| place(d))
-        .find(|d| d.join(".git").symlink_metadata().is_ok())
-        .unwrap_or(folder)
-        .to_path_buf()
+        .find(|d| d.join(".git").symlink_metadata().is_ok())?;
+    let (rd, rt) = (dir.canonicalize().ok()?, top.canonicalize().ok()?);
+    (rd.starts_with(&rt) && place(&rd) && place(&rt)).then(|| top.to_path_buf())
 }
 
 /// Whether `p` (resolved) is where a page in `folder` may load from (`scope`, [`asset_scope`]):
@@ -2587,9 +2601,20 @@ mod tests {
     /// work tree.
     #[test]
     fn a_named_page_in_a_work_tree_loads_what_it_names_elsewhere_in_it() {
-        let t = Session::new(&["mocks/proj-1/design/v2/mock.html"], &[]);
+        // Many other named pages nearer the work tree's top (a coverage report) don't use up
+        // the pages looked into.
+        let mut named: Vec<String> = (0..40)
+            .map(|i| format!("mocks/proj-1/coverage/p{i}.html"))
+            .collect();
+        named.push("mocks/proj-1/design/v2/mock.html".into());
+        let refs: Vec<&str> = named.iter().map(String::as_str).collect();
+        let t = Session::new(&refs, &[]);
         let top = t.home.join("mocks/proj-1");
         std::fs::create_dir_all(top.join(".git")).unwrap();
+        std::fs::create_dir_all(top.join("coverage")).unwrap();
+        for i in 0..40 {
+            std::fs::write(top.join(format!("coverage/p{i}.html")), "<p>x</p>").unwrap();
+        }
         let page = format!(
             r#"<link rel=stylesheet href="../../other.css">
             <img src="../../assets/logo.svg"><img src="{}/assets/abs.png">

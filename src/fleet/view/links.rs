@@ -782,7 +782,7 @@ fn parse_range(v: &str) -> Option<ByteRange> {
 fn resolve_range(range: ByteRange, size: u64) -> Option<std::ops::Range<u64>> {
     match range {
         ByteRange::From(a, _) if a >= size => None,
-        ByteRange::From(a, b) => Some(a..b.map_or(size, |b| (b + 1).min(size))),
+        ByteRange::From(a, b) => Some(a..b.map_or(size, |b| b.saturating_add(1).min(size))),
         ByteRange::Last(0) => None,
         ByteRange::Last(n) => Some(size.saturating_sub(n)..size),
     }
@@ -808,7 +808,7 @@ async fn answer_part(
     // The first part: what the range starts with, or (for the last bytes, whose start depends on
     // the size) nothing, only the size.
     let first = match range {
-        Some(ByteRange::From(a, b)) => (a, b.map_or(PART, |b| (b - a + 1).min(PART))),
+        Some(ByteRange::From(a, b)) => (a, b.map_or(PART, |b| (b - a).saturating_add(1).min(PART))),
         Some(ByteRange::Last(_)) => (0, 0),
         None => (0, PART),
     };
@@ -939,8 +939,9 @@ fn part_stream(
 
 /// Whether this request opens its file in an app of this machine ([`Opener`]): a picture,
 /// recording or video ([`OPEN_EXTS`]) opened from outside any page (the terminal, the address
-/// bar: `Sec-Fetch-Site: none` on a top-level navigation, which a web page can't send), with no
-/// `?browser` (the link back to the browser) or `?line`.
+/// bar: `Sec-Fetch-Site: none` on a top-level navigation, which a web page can't send), not a
+/// prerender or prefetch (`Sec-Purpose`), with no `?browser` (the link back to the browser) or
+/// `?line`.
 fn open_in_app<'a>(
     origin: &'a Origin,
     headers: &HeaderMap,
@@ -949,9 +950,12 @@ fn open_in_app<'a>(
 ) -> Option<&'a Opener> {
     let opener = origin.opener.as_ref()?;
     let is = |name: &str, want: &str| headers.get(name).is_some_and(|v| v == want);
+    // A prerender or prefetch (the address bar guessing what you'll open) is not a click.
+    let guessed = headers.contains_key("sec-purpose") || headers.contains_key("purpose");
     let from_outside = is("sec-fetch-dest", "document")
         && is("sec-fetch-mode", "navigate")
-        && is("sec-fetch-site", "none");
+        && is("sec-fetch-site", "none")
+        && !guessed;
     (from_outside
         && !query.contains_key("browser")
         && !query.contains_key("line")
@@ -2298,6 +2302,15 @@ mod tests {
         assert_eq!(resolve_range(From(10, None), 10), None, "past the end");
         assert_eq!(resolve_range(Last(0), 10), None);
         assert_eq!(resolve_range(From(0, None), 0), None, "an empty file");
+        assert_eq!(
+            parse_range("bytes=0-18446744073709551615"),
+            Some(From(0, Some(u64::MAX)))
+        );
+        assert_eq!(
+            resolve_range(From(0, Some(u64::MAX)), 10),
+            Some(0..10),
+            "no overflow"
+        );
         assert_eq!(content_range(&(7..10), 10), "bytes 7-9/10");
     }
 

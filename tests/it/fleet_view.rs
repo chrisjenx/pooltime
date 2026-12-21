@@ -808,6 +808,19 @@ async fn the_link_server_plays_media_in_parts_and_opens_it_in_an_app() {
     assert_eq!((status, &body[..]), (206, &b"234"[..]));
     assert_eq!(h["content-range"], "bytes 2-4/10");
 
+    // A last byte past any size is the end of the file.
+    let req = get(
+        format!("{base}{video}"),
+        range("bytes=8-18446744073709551615"),
+    );
+    assert_eq!(
+        answer_next(&f, &m, part(b"89", Some(10))).await,
+        read(video, Some(8), Some(PART))
+    );
+    let (status, h, body) = req.await.unwrap();
+    assert_eq!((status, &body[..]), (206, &b"89"[..]));
+    assert_eq!(h["content-range"], "bytes 8-9/10");
+
     // Past the end.
     let req = get(format!("{base}{video}"), range("bytes=10-"));
     answer_next(&f, &m, part(b"", Some(10))).await;
@@ -923,6 +936,14 @@ async fn the_link_server_plays_media_in_parts_and_opens_it_in_an_app() {
         ),
         (format!("{base}/Users/me/app/shot.png"), vec![]),
         (format!("{base}/Users/me/app/draw.svg"), from_terminal()),
+        (
+            format!("{base}/Users/me/app/shot.png"),
+            [
+                from_terminal(),
+                vec![("sec-purpose", "prefetch;prerender".to_owned())],
+            ]
+            .concat(),
+        ),
         (format!("{base}/Users/me/app/run.command"), from_terminal()),
     ] {
         let req = get(url.clone(), headers);

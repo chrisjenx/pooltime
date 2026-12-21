@@ -959,7 +959,8 @@ script, installer or anything else that runs, and not PDFs (the browser's viewer
 without a download), SVG (often a page's drawing, and its default app may be a browser or an
 editor), WebM or Ogg (QuickTime doesn't play them), HTML or text. A file opens in its app only
 when the browser says the link came from outside any page (`Sec-Fetch-Site: none` on a top-level
-load, which a web page can't send), so a page can't make the view open anything, and the same
+load, which a web page can't send) and isn't loading it ahead of a click (a prerender's
+`Sec-Purpose`), so a page can't make the view open anything, and the same
 file linked or embedded in a page shows there. On other systems every file shows in the browser.
 
 An HTML page works as it would opened from disk: its scripts run, and it loads its scripts,
@@ -1071,8 +1072,8 @@ and `url(…)` in inline styles) and the quoted paths of such files in its inlin
 plus the `url(…)`s of a stylesheet the page names and the quoted paths in a script it names
 (relative to the page, as the browser takes them; one level: what those files name opens nothing
 more). URLs are percent-decoded as the browser asks for them (`caf%C3%A9.png`). URLs longer than 2 KiB are skipped, at most 2,000 are taken
-from a page or stylesheet, at most the 32 nearest named pages and 64 stylesheets and scripts are looked
-into per request, and each page, stylesheet and script is parsed once per version (it is parsed again when its
+from a page or stylesheet, at most 128 named pages (those in the asset's folders above it, then those
+in its work tree, nearest first) and 64 stylesheets and scripts are looked into per request, and each page, stylesheet and script is parsed once per version (it is parsed again when its
 size, modification or change time, or inode changes; at most 256 files and 64 MB of paths are
 kept). Such an asset must be of a type a page loads (`css`, `js`,
 images, fonts, audio, video, subtitles (`vtt`), `html`), checked on the name asked for and on the
