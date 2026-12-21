@@ -105,12 +105,14 @@ pub enum AgentCmd {
         /// (`.ssh`, `.config`, `.claude*`, …) are refused.
         #[arg(long = "share-hidden", value_name = "DIR")]
         share_hidden: Vec<String>,
-        /// The colour new sessions in a folder (or anywhere under it, git worktrees included)
-        /// get when they have none, e.g. `--project-color ~/git/example-app=green`: red, blue,
-        /// green, yellow, purple, orange, pink or cyan, as `/color` takes them. The deepest
-        /// folder wins; a colour a session already has, or that its user reset, is left alone.
-        /// Repeatable; replaces the list. `""` clears it.
-        #[arg(long = "project-color", value_name = "DIR=COLOR")]
+        /// The colour new sessions in a project (git worktrees included) get when they have none,
+        /// e.g. `--project-color ~/git/example-app=green`: red, blue, green, yellow, purple,
+        /// orange, pink or cyan, as `/color` takes them. A repo, given by its folder or its
+        /// remote (`github.com/acme/app`), is known by its remote, so wherever another machine
+        /// keeps it; any other folder by its path. The deepest match wins; a colour a session
+        /// already has, or that its user reset, is left alone. Repeatable; replaces the list.
+        /// `""` clears it.
+        #[arg(long = "project-color", value_name = "PROJECT=COLOR")]
         project_colors: Vec<String>,
         /// What this machine is for: `heavy` (the default: a desktop or mini) or `light` (a
         /// laptop: heavy projects go elsewhere while a heavy machine has room, light ones
@@ -424,8 +426,8 @@ fn set_share_hidden(
     Ok(())
 }
 
-/// Colour sessions by folder: `DIR=COLOR` entries (replacing the list; a single `""` clears
-/// it), each folder `~`-expanded and resolved and each colour checked. Refused, leaving `cfg` as
+/// Colour sessions by project: `PROJECT=COLOR` entries (replacing the list; a single `""` clears
+/// it), each a repo by its remote or a folder resolved, and each colour checked. Refused, leaving `cfg` as
 /// it was, when one is not valid.
 fn set_project_colors(cfg: &mut AgentConfig, entries: Vec<String>) -> anyhow::Result<()> {
     if entries.len() == 1 && entries[0].is_empty() {
@@ -435,13 +437,16 @@ fn set_project_colors(cfg: &mut AgentConfig, entries: Vec<String>) -> anyhow::Re
     let mut colors = std::collections::BTreeMap::new();
     for e in entries {
         let (dir, color) = agent::colors::parse_project_color(&e)?;
+        if colors.get(&dir).is_some_and(|c| c != color) {
+            anyhow::bail!("--project-color: two colours for {dir}");
+        }
         colors.insert(dir, color.to_owned());
     }
     cfg.colors = colors;
     Ok(())
 }
 
-/// One line saying which folders colour their sessions.
+/// One line saying which projects colour their sessions.
 fn describe_project_colors(cfg: &AgentConfig) -> String {
     if cfg.colors.is_empty() {
         return "no default session colours".into();
@@ -2761,6 +2766,9 @@ mod tests {
             assert!(err.is_err(), "{bad} accepted");
             assert_eq!(c.colors.len(), 2);
         }
+        // Two colours for one project: which one is meant can't be told.
+        let twice = vec!["github.com/a/b=red".into(), "github.com/a/b=blue".into()];
+        assert!(set_project_colors(&mut c, twice).is_err());
         // Replaced, then cleared.
         set_project_colors(&mut c, vec!["/x/b=blue".into()]).unwrap();
         assert_eq!(

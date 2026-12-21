@@ -40,7 +40,7 @@ const PROJECT_FILE: &str = "claude-project.json";
 const TRUST_FILE: &str = "trust.json";
 /// The status line the pooltime wrapper runs inside: the profile snapshot's prior one.
 const PRIOR: &str = "config/statusline-prior.json";
-/// The agent's default session colours by folder (`[colors]` of `agent.toml`).
+/// The agent's default session colours by project (`[colors]` of `agent.toml`).
 const COLORS: &str = "config/project-colors.json";
 /// Where Claude Code's mods keep their own state, in the config dir.
 const MOD_STORES: &str = "plugins/store";
@@ -190,7 +190,7 @@ enum Place {
     Trust { key: String },
     /// This machine's known marketplaces (derived, never written).
     OwnMarkets,
-    /// `[colors]` of the agent's `agent.toml`: default session colours by folder.
+    /// `[colors]` of the agent's `agent.toml`: default session colours by project.
     Colors,
     /// Another machine's file, kept in the fleet dir.
     Cache(PathBuf),

@@ -836,7 +836,7 @@ async fn report_loop(
         updates.set_cc_version(cc_version.clone());
         let mut listing = profiles.list().await;
         let listed = profiles.all().len() - listing.missing.len();
-        // Default colours by folder, each session in its own profile's folder.
+        // Default colours by project, each session in its own profile's folder.
         painter.apply(
             &mut listing.sessions,
             |id| id.and_then(|id| profiles.get(id)).map(|p| p.dir.clone()),
