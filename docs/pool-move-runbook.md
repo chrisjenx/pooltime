@@ -336,8 +336,6 @@ their own. New joins get their own proxy key; an existing machine gets one by jo
   the laptop (no local pool on 3460).
 - Without remote admin, re-logins happen on the host: `ssh pool-host`,
   `pooltime accounts login <name> --mode paste`.
-- Model pins on remote-pointed profiles: re-run `pooltime connect --remote URL <profile>` after a
-  new Claude model ships.
 - Importing a newer export later moves any kept copy of the same account aside to
   `~/.pooltime/superseded/` (never deleted; only when the imported sign-in works).
 - Delete `~/.pooltime/transferred/` on the laptop once the host has run for a day (its sign-ins

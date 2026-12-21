@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use super::safe_write::read_top_key;
 use super::scrub::{
-    context_is_managed, is_pin_value, own_pin_keys, AUTO_COMPACT_KEY, BRO_MARKER_KEY, CONTEXT_KEY,
+    context_is_managed, is_pin_value, release_pins, AUTO_COMPACT_KEY, BRO_MARKER_KEY, CONTEXT_KEY,
     MARKER_KEY, PIN_KEYS,
 };
 use super::snapshot::{self, Snapshot, SnapshotState};
@@ -183,7 +183,8 @@ fn apply_once(
     };
 
     let mut next = env;
-    for k in cleanup_keys() {
+    release_pins(&mut next, &prior);
+    for k in cleanup_keys().filter(|k| !PIN_KEYS.contains(k)) {
         match prior.get(k) {
             Some(Value::Null) => {
                 next.remove(k);
@@ -213,30 +214,22 @@ fn apply_once(
     Ok(true)
 }
 
-/// Remove the model pins an earlier pooltime (or bro) wrote into `p`'s settings, and nothing
-/// else. For profiles no pool daemon keeps in sync (the fleet agent's): [`apply`] does the same
-/// for the others. A pin counts as ours only with our own description beside it.
-pub fn drop_old_pins(p: &Profile) -> anyhow::Result<WriteOutcome> {
-    patch_json(&p.settings_json, |settings| {
-        let Some(Value::Object(env)) = settings.get_mut("env") else {
-            return false;
-        };
-        let own = own_pin_keys(env);
-        let mut changed = false;
-        // Each family's keys: model, name, description.
-        for family in PIN_KEYS.chunks(3) {
-            if !family.last().is_some_and(|d| own.contains(d)) {
-                continue;
-            }
-            for k in family.iter().filter(|k| own.contains(k)) {
-                changed |= env.shift_remove(*k).is_some();
-            }
-        }
-        changed
+/// Remove the model pins an earlier pooltime (or bro) wrote into `p`'s settings, giving back the
+/// user's own from the snapshot, and change nothing else. For profiles no pool daemon keeps in
+/// sync (the fleet agent's): [`apply`] does the same for the others.
+pub fn drop_old_pins(p: &Profile, snaps: &Paths) -> anyhow::Result<WriteOutcome> {
+    let prior = match snapshot::read(&snapshot::snapshot_path(snaps, p)) {
+        SnapshotState::Present(s) => s.prior,
+        _ => Map::new(),
+    };
+    patch_json(&p.settings_json, |settings| match settings.get_mut("env") {
+        Some(Value::Object(env)) => release_pins(env, &prior),
+        _ => false,
     })
 }
 
-/// Undo [`apply`]: restore prior values (`null` -> delete the key), remove
+/// Undo [`apply`]: restore prior values (`null` -> delete the key; a model pin
+/// only where ours is still in place, see [`release_pins`]), remove
 /// managed keys that have no prior entry when they are recognisably ours, drop
 /// `env` if it ends up empty, then delete the snapshot.
 ///
@@ -285,11 +278,11 @@ fn clear_once(
 ) -> anyhow::Result<bool> {
     let original = env_of(settings)?;
     let mut env = original.clone().unwrap_or_default();
-    // Decide "recognisably ours" against the untouched block (Haiku keys depend
-    // on a sibling, the context value on its marker).
+    // Decide "recognisably ours" against the untouched block (the context value
+    // depends on its marker).
     let ctx_ours = context_is_managed(&env);
-    let own_pins = own_pin_keys(&env);
-    for k in cleanup_keys() {
+    release_pins(&mut env, prior);
+    for k in cleanup_keys().filter(|k| !PIN_KEYS.contains(k)) {
         match prior.get(k) {
             Some(Value::Null) => {
                 env.remove(k);
@@ -301,8 +294,7 @@ fn clear_once(
                 let ours = match k {
                     BASE_URL_KEY | AUTH_TOKEN_KEY | MARKER_KEY | BRO_MARKER_KEY => true,
                     CONTEXT_KEY => ctx_ours,
-                    AUTO_COMPACT_KEY => false,
-                    _ => own_pins.contains(&k),
+                    _ => false,
                 };
                 if ours {
                     env.remove(k);

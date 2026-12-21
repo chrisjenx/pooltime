@@ -428,6 +428,7 @@ fn clear_removes_recognisable_pin_without_prior_entry() {
         json!({"env": {
             "ANTHROPIC_BASE_URL": URL,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-6[1m]",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION": "Sonnet 6 with 1M context · Efficient for routine tasks",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
         }}),
     );
@@ -617,6 +618,61 @@ fn a_users_own_pin_stays_in_force() {
     assert_eq!(settings(&p), json!({"env": own}));
 }
 
+/// A pin set, changed or removed after connecting is the user's decision: re-applying (every
+/// minute) and disconnecting both leave it, even in the shape ours had.
+#[test]
+fn a_pin_changed_after_connecting_is_kept() {
+    let f = Fix::new();
+    let p = f.with_settings(
+        ".claude",
+        json!({"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"}}),
+    );
+    apply(&p, &block(), &f.snaps).unwrap();
+    let mut s = settings(&p);
+    s["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] = json!("claude-sonnet-5-5[1m]");
+    s["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ANTHROPIC_DEFAULT_HAIKU_MODEL");
+    fs::write(&p.settings_json, s.to_string()).unwrap();
+    assert_eq!(
+        apply(&p, &block(), &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
+    clear(&p, &f.snaps).unwrap();
+    assert_eq!(
+        settings(&p),
+        json!({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]"}})
+    );
+}
+
+/// A pin of the user's that an earlier pooltime wrote its own over comes back.
+#[test]
+fn drop_old_pins_gives_back_the_users_own() {
+    let f = Fix::new();
+    let p = f.with_settings(
+        ".claude",
+        json!({"env": {
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 5.5 · Fastest for quick answers",
+        }}),
+    );
+    f.write_snap(
+        &p,
+        json!({"managed": true, "prior": {
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": null,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": null,
+        }}),
+    );
+    assert_eq!(drop_old_pins(&p, &f.snaps).unwrap(), WriteOutcome::Written);
+    assert_eq!(
+        env(&p),
+        json!({"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5"})
+    );
+}
+
 /// The fleet agent's clean-up of a profile an earlier pooltime pinned: the pins go, the rest of
 /// the block (the relay URL, the key, the user's own values) stays.
 #[test]
@@ -635,23 +691,32 @@ fn drop_old_pins_removes_only_pooltimes_own() {
             "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 5.5 · Fastest for quick answers",
         }}),
     );
-    assert_eq!(drop_old_pins(&p).unwrap(), WriteOutcome::Written);
+    assert_eq!(drop_old_pins(&p, &f.snaps).unwrap(), WriteOutcome::Written);
     assert_eq!(
         settings(&p),
         json!({"model": "opus", "env": {"ANTHROPIC_BASE_URL": URL, "ANTHROPIC_AUTH_TOKEN": TOKEN}})
     );
-    assert_eq!(drop_old_pins(&p).unwrap(), WriteOutcome::Unchanged);
+    assert_eq!(
+        drop_old_pins(&p, &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
 
     // A pin without our description beside it is the user's, even in the shape ours had.
     let own = json!({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]"}});
     let q = f.with_settings(".claude-own", own.clone());
-    assert_eq!(drop_old_pins(&q).unwrap(), WriteOutcome::Unchanged);
+    assert_eq!(
+        drop_old_pins(&q, &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
     assert_eq!(settings(&q), own);
 
     // A profile without settings gets none.
     let r = f.with_settings(".claude-none", json!({}));
     fs::remove_file(&r.settings_json).unwrap();
-    assert_eq!(drop_old_pins(&r).unwrap(), WriteOutcome::Unchanged);
+    assert_eq!(
+        drop_old_pins(&r, &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
     assert!(!r.settings_json.exists());
 }
 

@@ -26,6 +26,7 @@ pub(crate) const PIN_KEYS: &[&str] = &[
     "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION",
 ];
 
+const SONNET_DESCRIPTION_KEY: &str = "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION";
 const HAIKU_DESCRIPTION_KEY: &str = "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION";
 
 /// Every literal value an earlier bro wrote for a pin key. Closed, historical
@@ -60,6 +61,13 @@ fn is_family_1m_id(value: &str, family: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
+/// The description written beside every derived Sonnet pin.
+fn is_sonnet_description(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.ends_with(" with 1M context · Efficient for routine tasks"))
+}
+
 /// bro's `^Haiku [\d.]+ · Fastest for quick answers$`.
 fn is_haiku_description(value: Option<&Value>) -> bool {
     let Some(s) = value.and_then(Value::as_str) else {
@@ -77,8 +85,8 @@ fn is_haiku_description(value: Option<&Value>) -> bool {
 /// Whether `value` of pin key `k` is one we (or an earlier bro) wrote: a
 /// historical literal, or the shape a catalog-derived pin has for any model
 /// version. `env` is the block the value sits in, for keys only recognisable by
-/// a sibling (Haiku id/name alone are indistinguishable from a user pinning
-/// `claude-haiku-4-5` themselves; our description beside them is not). Keys
+/// a sibling (a Sonnet id or a Haiku id/name alone are indistinguishable from a user
+/// pinning that model themselves; our description beside them is not). Keys
 /// that are not pin keys never match.
 pub(crate) fn is_pin_value(k: &str, value: &Value, env: &Map<String, Value>) -> bool {
     if !PIN_KEYS.contains(&k) {
@@ -95,10 +103,10 @@ pub(crate) fn is_pin_value(k: &str, value: &Value, env: &Map<String, Value>) -> 
         "ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION" => {
             s.ends_with(" · Most capable for your hardest and longest-running tasks")
         }
-        "ANTHROPIC_DEFAULT_SONNET_MODEL" => is_family_1m_id(s, "sonnet"),
-        "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION" => {
-            s.ends_with(" with 1M context · Efficient for routine tasks")
+        "ANTHROPIC_DEFAULT_SONNET_MODEL" => {
+            is_family_1m_id(s, "sonnet") && is_sonnet_description(env.get(SONNET_DESCRIPTION_KEY))
         }
+        SONNET_DESCRIPTION_KEY => is_sonnet_description(Some(value)),
         HAIKU_DESCRIPTION_KEY => is_haiku_description(Some(value)),
         "ANTHROPIC_DEFAULT_HAIKU_MODEL" | "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME" => {
             is_haiku_description(env.get(HAIKU_DESCRIPTION_KEY))
@@ -115,6 +123,24 @@ pub(crate) fn own_pin_keys(env: &Map<String, Value>) -> Vec<&'static str> {
         .copied()
         .filter(|k| env.get(*k).is_some_and(|v| is_pin_value(k, v, env)))
         .collect()
+}
+
+/// Take the pins an earlier bro/pooltime wrote out of `env`: the user's own earlier value (from
+/// the snapshot's `prior`) comes back, else the key goes. Any other pin is the user's, set before
+/// or after connecting, and is left alone. Whether anything changed.
+pub(crate) fn release_pins(env: &mut Map<String, Value>, prior: &Map<String, Value>) -> bool {
+    let own = own_pin_keys(env);
+    for k in &own {
+        match prior.get(*k) {
+            Some(v) if !v.is_null() => {
+                env.insert((*k).to_string(), v.clone());
+            }
+            _ => {
+                env.remove(*k);
+            }
+        }
+    }
+    !own.is_empty()
 }
 
 /// Delete pin values an earlier bro/pooltime wrote; user values stay.
