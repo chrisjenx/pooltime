@@ -733,7 +733,8 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
                     "{machine} may publish its own command-line sign-ins as secrets for every \
                      machine (pooltime agent credentials adopt there), hand its MCP sign-ins to \
                      the broker (pooltime agent mcp adopt there) and share its Bitwarden login \
-                     (pooltime secrets share there); revoking it takes this away"
+                     (pooltime secrets share there), the one every machine's deploys use. \
+                     Anyone holding its token can do the same; revoking it takes this away"
                 );
             }
             Ok(0)

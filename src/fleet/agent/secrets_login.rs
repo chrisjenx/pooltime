@@ -33,6 +33,9 @@ pub enum Fetched {
     Revoked,
     /// It has no such route (an older pooltime, or no config store): nothing changes here.
     Unsupported,
+    /// It hasn't seen this machine report that it takes the login (403: its first report since
+    /// it started taking it is still on its way): nothing changes here, asked again soon.
+    NotYet,
     /// It couldn't be reached, or answered oddly: nothing changes here, tried again later.
     Failed,
 }
@@ -48,6 +51,7 @@ pub async fn fetch(link: &Link) -> Fetched {
             return match retry::refused(&e).map(|r| r.status) {
                 Some(reqwest::StatusCode::UNAUTHORIZED) => Fetched::Revoked,
                 Some(reqwest::StatusCode::NOT_FOUND) => Fetched::Unsupported,
+                Some(reqwest::StatusCode::FORBIDDEN) => Fetched::NotYet,
                 _ => Fetched::Failed,
             }
         }
@@ -109,7 +113,7 @@ pub fn settle(
             let p = "the fleet server can't hand out the Bitwarden login: update pooltime on it";
             return (status(Some(p.into())), None);
         }
-        Fetched::Failed => return (status(None), None),
+        Fetched::Failed | Fetched::NotYet => return (status(None), None),
     };
     let offered = server.is_some();
     let (said, done) =
@@ -261,7 +265,12 @@ mod tests {
         // An incomplete login is never saved.
         answer.lock().unwrap().1 = Some(login(""));
         assert!(matches!(fetch(&link).await, Fetched::Failed));
-        for (code, want) in [(401, "Revoked"), (404, "Unsupported"), (502, "Failed")] {
+        for (code, want) in [
+            (401, "Revoked"),
+            (403, "NotYet"),
+            (404, "Unsupported"),
+            (502, "Failed"),
+        ] {
             answer.lock().unwrap().0 = code;
             let got = format!("{:?}", fetch(&link).await);
             assert_eq!(got, want);

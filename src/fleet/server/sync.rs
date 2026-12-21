@@ -1081,6 +1081,15 @@ pub fn check_login(login: &crate::fleet::proto::SecretsLogin) -> anyhow::Result<
     Ok(())
 }
 
+/// Whether two logins are the same Bitwarden account's: their API keys' `client_id`
+/// (`user.<id>`, which stays when the key's secret is rotated), compared without case.
+pub fn same_account(
+    a: &crate::fleet::proto::SecretsLogin,
+    b: &crate::fleet::proto::SecretsLogin,
+) -> bool {
+    a.client_id.eq_ignore_ascii_case(&b.client_id)
+}
+
 fn split_machines(s: &str) -> Vec<String> {
     s.split(',')
         .filter(|m| !m.is_empty())

@@ -828,6 +828,15 @@ impl FleetState {
     }
 
     /// The Claude Code profile ids `machine` last reported serving.
+    /// Whether `machine`'s last report says it takes the fleet's Bitwarden login (a Mac, not
+    /// light, not opted out). False before its first report, and from older agents.
+    pub fn takes_secrets_login(&self, machine: &str) -> bool {
+        self.registry()
+            .report_of(machine)
+            .and_then(|r| r.resources.secrets_login.as_ref().map(|l| l.takes))
+            .unwrap_or(false)
+    }
+
     pub fn reported_profiles(&self, machine: &str) -> Vec<String> {
         self.registry()
             .report_of(machine)

@@ -2930,7 +2930,10 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
 - **Who may.** Only a machine the owner named with `pooltime server secret allow-adopt MACHINE`
   (`--off` takes it back; `pooltime server revoke MACHINE` does too), so a stolen machine token
   alone can't put values in every machine's settings. `pooltime server secret list` shows
-  `adopted from laptop (gh)`.
+  `adopted from laptop (gh)`. The same grant lets the machine share its Bitwarden login with the
+  fleet (`pooltime secrets share`), so it is a trust grant: anyone holding that machine's token
+  can replace the login every machine's deploys use (with one of the same account; see
+  [Deploy keys](secrets.md)).
 - **The admin's choice wins.** A name set with `pooltime server secret set` (a fine-grained
   `GITHUB_PERSONAL_ACCESS_TOKEN`, say) is never replaced by a published value: `adopt` says it was
   left as set. To let the laptop's sign-in take it over, `pooltime server secret rm` it first and
@@ -3742,16 +3745,20 @@ pooltime secrets share                         # ...on mini-1
 ```
 
 Each minute the agent of every macOS machine but a `light` one fetches it
-(`GET /fleet/v1/secrets/login`, machine tokens only) and saves it in
+(`GET /fleet/v1/secrets/login`, machine tokens only, and only a machine whose last report says
+it takes the login; others get `403`) and saves it in
 `~/.pooltime/secrets/creds` as `pooltime secrets setup` would; the server's login wins over one
 typed on the machine, and `[secrets] fleet_login = false` in `agent.toml` keeps whatever the
 machine has (so does `--no-secrets` at setup). `pooltime server secrets-login rm` (or revoking
 the machine) makes each agent delete the copy it saved, if the file is still that copy.
 `pooltime secrets share` checks the login works and asks on the terminal, naming the server,
-before it sends anything. `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
+before it sends anything. Allowing a machine to share is a trust grant: anyone holding its token
+can replace the fleet's login with another of the same account (a login of another account is
+refused; that switch is made on the server). `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
 shows it per machine. A machine outside the fleet still uses `pooltime secrets setup`. Keep
-Claude sessions away from the login with `pooltime secrets guard` (or
-`pooltime agent doctor --fix`). See [Deploy keys](secrets.md).
+Claude sessions away from the login, and from the fleet tokens in `agent.toml` and `view.toml`
+that open the server's API, with `pooltime secrets guard` (or `pooltime agent doctor --fix`). See
+[Deploy keys](secrets.md).
 
 ### Peers: trust and limits
 

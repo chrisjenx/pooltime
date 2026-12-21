@@ -228,6 +228,11 @@ async fn login(
 ) -> Result<Json<SecretsLoginAnswer>, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
     let store = store(&state)?.clone();
+    // Only to a machine that says it takes it: a token of a light, opted-out or non-macOS
+    // machine (or one that hasn't reported yet) gets nothing.
+    if !state.takes_secrets_login(&p.name) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, NOT_TAKEN));
+    }
     let machine = p.name.clone();
     let (got, first) = tokio::task::spawn_blocking(move || {
         let got = store.secrets_login()?;
@@ -252,10 +257,23 @@ async fn login(
     }))
 }
 
+/// What `PUT /fleet/v1/secrets/login` says to a login of another account than the server's.
+pub const OTHER_ACCOUNT: &str = "the fleet server has another Bitwarden account's login: a \
+     machine may only send one of the same account; to switch accounts, on the fleet server: \
+     pooltime server secrets-login set";
+
+/// What `GET /fleet/v1/secrets/login` says to a machine whose last report doesn't take the login.
+pub const NOT_TAKEN: &str = "this machine's last report doesn't take the fleet's Bitwarden login \
+     (a light, opted-out or non-macOS machine, or none reported yet)";
+
 /// `PUT /fleet/v1/secrets/login`: a machine shares the login it has (`pooltime secrets share`),
 /// so the owner seeds the server without typing it again. Only a machine the owner allowed to
 /// publish its sign-ins (`pooltime server secret allow-adopt`) may: whoever sets this login
-/// chooses what every machine's deploys read. The body holds credentials: never logged.
+/// chooses what every machine's deploys read. The server can't check that a login works (that
+/// needs Bitwarden; `share` checks it before sending), so a well-formed one isn't enough: once
+/// the server has a login, a machine may only send another of the same account (a rotated
+/// key or password), never switch the fleet to another account. That is the owner's, on the
+/// server (`pooltime server secrets-login set`). The body holds credentials: never logged.
 async fn share_login(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -286,11 +304,19 @@ async fn share_login(
     }
     let machine = p.name.clone();
     let changed = tokio::task::spawn_blocking(move || {
-        store.set_secrets_login(&req, &machine, crate::util::now_ms())
+        if let Some((now, _)) = store.secrets_login()? {
+            if !crate::fleet::server::sync::same_account(&now, &req) {
+                return anyhow::Ok(None);
+            }
+        }
+        store
+            .set_secrets_login(&req, &machine, crate::util::now_ms())
+            .map(Some)
     })
     .await
     .map_err(|e| internal(e.into()))?
-    .map_err(internal)?;
+    .map_err(internal)?
+    .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, OTHER_ACCOUNT))?;
     if changed {
         tracing::info!(machine = %p.name, "secrets: Bitwarden login shared");
     }

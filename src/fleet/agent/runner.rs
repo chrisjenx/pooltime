@@ -67,6 +67,9 @@ const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
 pub const SHARE_EVERY: Duration = Duration::from_secs(3);
 /// How often config is synced through the fleet server (`[share] server = true`).
 const SYNC_EVERY: Duration = Duration::from_secs(15);
+/// How soon the Bitwarden login is asked for again after the server said it hasn't seen this
+/// machine take it yet.
+const LOGIN_RETRY: Duration = Duration::from_secs(10);
 /// How often the fleet server's secrets are fetched.
 const SECRETS_EVERY: Duration = Duration::from_secs(60);
 /// A config sync request's limit.
@@ -980,6 +983,11 @@ async fn share_loop(
                 } else {
                     Fetched::Failed
                 };
+                // The server hands it out only once a report says this machine takes it: the
+                // report this pass's status goes into is a few seconds away.
+                if matches!(fetched, Fetched::NotYet) {
+                    next_login = Instant::now() + LOGIN_RETRY;
+                }
                 let h = home.clone();
                 if let Ok((st, said)) = tokio::task::spawn_blocking(move || {
                     let bw = crate::secrets::bw::find_bw().is_some();

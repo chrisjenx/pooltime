@@ -91,13 +91,19 @@ impl FileStore {
         std::fs::symlink_metadata(self.marker()).is_ok()
     }
 
-    /// The marker's salt and digest; `None` when it is missing, a link or not one of ours.
+    /// The marker's salt and digest; `None` when it is missing, a link (symbolic, hard, or a
+    /// folder on its way), another user's, or not one of ours.
     fn read_marker(&self) -> Option<(String, String)> {
+        refuse_links(self.folder()).ok()?;
         let f = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.marker())
             .ok()?;
+        let m = f.metadata().ok()?;
+        if !m.is_file() || m.uid() != crate::fsutil::uid() || m.nlink() > 1 {
+            return None;
+        }
         let mut text = String::new();
         f.take(256).read_to_string(&mut text).ok()?;
         let mut parts = text.split_whitespace();
@@ -148,6 +154,9 @@ impl FileStore {
             }
             Ok(m) if !m.is_file() => bail!("{p} is not a file: remove it"),
             Ok(m) if m.uid() != crate::fsutil::uid() => bail!("{p} isn't owned by you: remove it"),
+            Ok(m) if m.nlink() > 1 => {
+                bail!("{p} has other hard links, which pooltime refuses: remove it")
+            }
             Ok(_) => Ok(()),
         }
     }
@@ -209,9 +218,9 @@ impl FileStore {
 impl CredStore for FileStore {
     fn load(&self) -> Result<Option<Creds>> {
         let p = self.path.display();
-        if refuse_links(self.folder()).is_ok() {
-            remove_stale_temps(self.folder(), self.name());
-        }
+        // A symlinked folder could hand over a file planted anywhere.
+        refuse_links(self.folder())?;
+        remove_stale_temps(self.folder(), self.name());
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -231,6 +240,14 @@ impl CredStore for FileStore {
         }
         if m.uid() != crate::fsutil::uid() {
             bail!("{p} isn't owned by you: {}", self.redo());
+        }
+        // Another name for the same file, which could be anywhere, and stays when this one is
+        // replaced.
+        if m.nlink() > 1 {
+            bail!(
+                "{p} has other hard links, which pooltime refuses: {}",
+                self.redo()
+            );
         }
         if m.mode() & 0o077 != 0 {
             bail!("{p} can be read by others: run chmod 600 {p}");
@@ -547,6 +564,47 @@ mod tests {
                 0,
                 "{link}: created something through the link"
             );
+        }
+    }
+
+    #[test]
+    fn a_hard_linked_login_or_marker_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let s = store(home.path());
+        s.save_from_server(&creds()).unwrap();
+        assert!(s.from_server());
+        // A second name for the marker: it no longer says the login is the server's.
+        let extra = home.path().join("marker-copy");
+        std::fs::hard_link(s.marker(), &extra).unwrap();
+        assert!(!s.from_server());
+        std::fs::remove_file(&extra).unwrap();
+        assert!(s.from_server());
+        // A second name for the login: not read, nor replaced in place.
+        std::fs::hard_link(s.path(), &extra).unwrap();
+        let e = err(&s);
+        assert!(e.contains("hard links") && e.contains("remove"), "{e}");
+        assert!(!e.contains("FAKE"), "{e}");
+        let e = format!("{:#}", s.replaceable().unwrap_err());
+        assert!(e.contains("hard links"), "{e}");
+        assert!(!s.from_server());
+    }
+
+    #[test]
+    fn a_login_behind_a_symlinked_folder_is_never_read() {
+        for link in [".pooltime/secrets", ".pooltime"] {
+            let home = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            // A whole .pooltime/secrets elsewhere, with a login and its marker.
+            let real = store(elsewhere.path());
+            real.save_from_server(&creds()).unwrap();
+            let target = elsewhere.path().join(link);
+            std::fs::create_dir_all(home.path().join(link).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, home.path().join(link)).unwrap();
+            let s = store(home.path());
+            let e = err(&s);
+            assert!(e.contains("symlink"), "{link}: {e}");
+            assert!(!e.contains("FAKE"), "{e}");
+            assert!(!s.from_server(), "{link}");
         }
     }
 

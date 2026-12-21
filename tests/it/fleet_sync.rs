@@ -326,6 +326,39 @@ async fn the_bitwarden_login_goes_to_machines_only() {
     let body =
         json!({"client_id": "user.FAKE-ID", "client_secret": "FAKE-SECRET", "password": "FAKE pw"});
 
+    // Only to a machine whose last report says it takes the login: none before a report, nor
+    // to one that says it doesn't (light, opted out, not a Mac, or an older agent).
+    let r = f.req("GET", path, Some(&mini), None).await;
+    assert_eq!(r.status(), 403);
+    let reporting = |name: &str, takes: Option<bool>| {
+        let mut r = machine(name, &[], 0);
+        r.resources.secrets_login = takes.map(|takes| pooltime::fleet::proto::SecretsLoginStatus {
+            takes,
+            ..Default::default()
+        });
+        r
+    };
+    for takes in [None, Some(false)] {
+        assert_eq!(
+            f.report(&mini, &reporting("mini", takes)).await.status(),
+            200
+        );
+        let r = f.req("GET", path, Some(&mini), None).await;
+        assert_eq!(r.status(), 403, "{takes:?}");
+    }
+    assert_eq!(
+        f.report(&mini, &reporting("mini", Some(true)))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        f.report(&other, &reporting("mini-2", Some(true)))
+            .await
+            .status(),
+        200
+    );
+
     // None yet: an empty answer (agents then keep the login typed on them).
     let a: SecretsLoginAnswer = f
         .req("GET", path, Some(&mini), None)
@@ -371,12 +404,36 @@ async fn the_bitwarden_login_goes_to_machines_only() {
         .unwrap();
     assert!(a.changed);
     let a: SecretsLoginShareAnswer = f
-        .req("PUT", path, Some(&mini), Some(body))
+        .req("PUT", path, Some(&mini), Some(body.clone()))
         .await
         .json()
         .await
         .unwrap();
     assert!(!a.changed, "the same login again changes nothing");
+    // Another account's login: a machine's token never switches the fleet to it.
+    let other_account =
+        json!({"client_id": "user.FAKE-OTHER", "client_secret": "FAKE-S2", "password": "FAKE p2"});
+    let r = f.req("PUT", path, Some(&mini), Some(other_account)).await;
+    assert_eq!(r.status(), 409);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("secrets-login set"), "{text}");
+    assert!(!text.contains("FAKE"), "{text}");
+    // The same account's, rotated, is taken; then put back as it was.
+    let rotated = json!({"client_id": "USER.fake-id", "client_secret": "FAKE-ROTATED", "password": "FAKE pw"});
+    let a: SecretsLoginShareAnswer = f
+        .req("PUT", path, Some(&mini), Some(rotated))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(a.changed);
+    let a: SecretsLoginShareAnswer = f
+        .req("PUT", path, Some(&mini), Some(body))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(a.changed);
 
     // Every machine gets it.
     let a: SecretsLoginAnswer = f
