@@ -1340,6 +1340,8 @@ mod assistant {
         let version = a.snap.assistant.as_ref().map_or(0, |b| b.version);
         a.assistant_loaded(Fetched {
             version,
+            // Asked after anything was stored.
+            seq: u64::MAX,
             profile: a.profile.id().map(str::to_owned),
             overview,
             projects: Some(projects),
@@ -2168,7 +2170,14 @@ mod assistant {
         let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
-        // The server's answer lands (a newer version): it counts from what it says again.
+        // The server stored both, and a fetch asked after that lands: it counts from what it
+        // says again.
+        let scope = Scope::Project {
+            profile: "default".into(),
+            project: "shop-app".into(),
+        };
+        a.assistant_setting_stored(&scope);
+        a.assistant_setting_stored(&scope);
         with_brief(&mut a, |b| b.version += 1);
         let ov = a.assistant.overview.clone().unwrap();
         load(
@@ -2188,11 +2197,159 @@ mod assistant {
         };
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
         // The PUT failed: nothing was stored and no version will bump.
-        a.assistant_level_failed(&scope);
+        a.assistant_setting_failed(&scope);
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
         // Another scope's failure leaves this one's step alone.
-        a.assistant_level_failed(&Scope::Session("other".into()));
+        a.assistant_setting_failed(&Scope::Session("other".into()));
         assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
+    }
+
+    /// The cursor on project `name`'s row.
+    fn to_project(a: &mut App, name: &str) {
+        for _ in 0..10 {
+            if lines_of(a, 140, 30)
+                .iter()
+                .any(|l| l.contains('❯') && l.contains(&format!("{name} ")))
+            {
+                return;
+            }
+            press(a, KeyCode::Down);
+        }
+        panic!("no row for {name}:\n{}", screen(a, 140, 30));
+    }
+
+    /// Project `name`'s level and care, as its row shows them.
+    fn shown_setting(a: &App, name: &str) -> (String, String) {
+        let lines = lines_of(a, 140, 30);
+        let row = lines
+            .iter()
+            .skip_while(|l| !l.trim_start().starts_with("Projects"))
+            .map(|l| {
+                l.split_whitespace()
+                    .filter(|w| *w != "❯")
+                    .collect::<Vec<_>>()
+            })
+            .find(|w| w.first() == Some(&name))
+            .unwrap_or_else(|| panic!("no row for {name}:\n{}", lines.join("\n")));
+        (row[1].to_owned(), row[2].to_owned())
+    }
+
+    fn shop_app() -> Scope {
+        Scope::Project {
+            profile: "default".into(),
+            project: "shop-app".into(),
+        }
+    }
+
+    /// A fetch landing with the server's rows `projects`, asked as `seq`.
+    fn fetched(a: &mut App, seq: u64, projects: Vec<ProjectRow>) {
+        let ov = a.assistant.overview.clone().unwrap();
+        a.assistant_loaded(Fetched {
+            version: a.snap.assistant.as_ref().unwrap().version,
+            seq,
+            profile: None,
+            overview: ov,
+            projects: Some(projects),
+        });
+    }
+
+    #[test]
+    fn a_level_set_from_the_picker_shows_in_its_row_until_a_fetch_shows_it() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        to_project(&mut a, "shop-app");
+        assert_eq!(shown_setting(&a, "shop-app").0, "shadow");
+        let sent = pick(&mut a, 'l');
+        assert_eq!(
+            sent,
+            Action::AssistantSetting {
+                scope: shop_app(),
+                level: Some(Level::Safe),
+                care: None
+            }
+        );
+        // At once, before the server answers.
+        assert_eq!(shown_setting(&a, "shop-app").0, "safe");
+        // A fetch asked before the server stored it still has the old level: the row keeps the
+        // one sent.
+        let asked = a.assistant_wanted(Instant::now());
+        a.assistant_setting_stored(&shop_app());
+        let old = capped("shop-app", "shadow", Some("shadow"), "autopilot");
+        fetched(&mut a, asked.map_or(0, |r| r.seq), vec![old.clone()]);
+        assert_eq!(shown_setting(&a, "shop-app").0, "safe");
+        // The next fetch is asked whatever the version, and from then on the server's word
+        // stands.
+        let req = a
+            .assistant_wanted(Instant::now())
+            .expect("a fetch after the setting was stored");
+        fetched(&mut a, req.seq, vec![old]);
+        assert_eq!(shown_setting(&a, "shop-app").0, "shadow");
+    }
+
+    #[test]
+    fn a_care_set_from_the_picker_shows_in_its_row_and_card_like_a_level() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        to_project(&mut a, "shop-app");
+        assert_eq!(shown_setting(&a, "shop-app").1, "normal");
+        let sent = pick(&mut a, 'c');
+        assert_eq!(
+            sent,
+            Action::AssistantSetting {
+                scope: shop_app(),
+                level: None,
+                care: Some(Care::Relaxed)
+            }
+        );
+        assert_eq!(shown_setting(&a, "shop-app").1, "relaxed");
+        // The picker opens on it again, so a second `c` steps on from there.
+        assert_eq!(
+            pick(&mut a, 'c'),
+            Action::AssistantSetting {
+                scope: shop_app(),
+                level: None,
+                care: Some(Care::Strict)
+            }
+        );
+        assert_eq!(shown_setting(&a, "shop-app").1, "strict");
+        // The item's card says it too.
+        a.assistant_step(-10);
+        press(&mut a, KeyCode::Enter);
+        assert!(a.assistant.card_open());
+        let header = screen(&a, 140, 30);
+        assert!(header.contains("shadow · strict ·"), "{header}");
+        // Both stored, and a fetch asked after that has it: the server's word again.
+        a.assistant_setting_stored(&shop_app());
+        a.assistant_setting_stored(&shop_app());
+        let req = a.assistant_wanted(Instant::now()).expect("a fetch");
+        let mut row = capped("shop-app", "shadow", Some("shadow"), "autopilot");
+        row.care = Care::Strict;
+        fetched(&mut a, req.seq, vec![row]);
+        assert!(a.assistant_wanted(Instant::now()).is_none());
+        assert!(screen(&a, 140, 30).contains("shadow · strict ·"));
+    }
+
+    #[test]
+    fn a_level_set_on_an_item_shows_on_its_card_and_its_projects_row() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        // The cursor starts on the shop-app item: `l` sets its project.
+        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
+        assert_eq!(shown_setting(&a, "shop-app").0, "safe");
+        press(&mut a, KeyCode::Enter);
+        assert!(a.assistant.card_open());
+        let card = screen(&a, 140, 30);
+        assert!(card.contains("safe · normal ·"), "{card}");
+    }
+
+    #[test]
+    fn a_failed_setting_shows_what_the_server_has_again() {
+        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
+        to_project(&mut a, "shop-app");
+        pick(&mut a, 'c');
+        assert_eq!(shown_setting(&a, "shop-app").1, "relaxed");
+        assert!(a.assistant_wanted(Instant::now()).is_none());
+        a.assistant_setting_failed(&shop_app());
+        assert_eq!(shown_setting(&a, "shop-app").1, "normal");
+        // And it reads the server again.
+        assert!(a.assistant_wanted(Instant::now()).is_some());
     }
 
     /// `mode_app()` with the overview's per-session levels set to `sessions`.
@@ -2939,6 +3096,7 @@ mod assistant {
         assert!(a.assistant_wanted(now).is_none(), "one request at a time");
         a.assistant_loaded(Fetched {
             version: 1,
+            seq: 1,
             profile: None,
             overview: overview(vec![], vec![], vec![]),
             projects: None,
@@ -2952,6 +3110,7 @@ mod assistant {
         assert!(req.projects);
         a.assistant_loaded(Fetched {
             version: 1,
+            seq: 1,
             profile: None,
             overview: overview(vec![], vec![], vec![]),
             projects: Some(vec![]),
@@ -5632,4 +5791,274 @@ fn the_machines_screen_shows_open_shells() {
     assert!(shell > mini, "{s}");
     // Only under the machine the shell is on.
     assert_eq!(s.matches("ssh from").count(), 1, "{s}");
+}
+
+// ---- the assistant's settings, end to end: the view's keys, a real server, the fetch back ----
+
+mod assistant_settings {
+    use std::sync::Arc;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+    use crate::config::{AssistantCfg, Level};
+    use crate::fleet::proto::{MachineReport, ProfileInfo, PROTOCOL_VERSION, VERSION_HEADER};
+    use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
+    use crate::fleet::server::{FleetState, Settings};
+    use crate::fleet::view::app::Action;
+    use crate::fleet::view::assistant::Scope;
+    use crate::fleet::view::client::{tests::at, Client, Field};
+    use crate::fleet::view::model::{ProfileFilter, ViewMode};
+
+    struct Server {
+        _dir: tempfile::TempDir,
+        base: String,
+        token: String,
+        view: Client,
+    }
+
+    fn token(state: &FleetState, role: Role, name: &str) -> String {
+        let code = state
+            .auth
+            .create_join_code(
+                role,
+                name,
+                JOIN_TTL,
+                "https://fleet.example",
+                CodeTrust::System,
+            )
+            .unwrap();
+        let code = JoinCode::decode(&code).unwrap().code;
+        state.auth.redeem(&code).unwrap().0
+    }
+
+    /// A fleet server on loopback with the assistant on, and machine `m1` reporting `sessions`
+    /// (profile, session id, project) through its own route.
+    async fn serve(sessions: &[(&str, &str, &str)]) -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+        let settings = Settings {
+            stale_after: Duration::from_secs(3600),
+            assistant: AssistantCfg {
+                enabled: true,
+                ..AssistantCfg::default()
+            },
+            assistant_dir: Some(dir.path().join("assistant")),
+            ..Settings::default()
+        };
+        let state = FleetState::new(auth, settings);
+        let machine = token(&state, Role::Machine, "m1");
+        let view = token(&state, Role::View, "laptop");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let router = crate::fleet::server::router(Arc::clone(&state));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let profiles: Vec<ProfileInfo> = ["default", "claude-personal"]
+            .iter()
+            .map(|id| ProfileInfo {
+                id: (*id).into(),
+                label: (*id).into(),
+                default: *id == "default",
+                pooled: true,
+                ..ProfileInfo::default()
+            })
+            .collect();
+        let report = MachineReport {
+            machine: "m1".into(),
+            capabilities: ["peek", "reply", "judge", "stop"]
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
+            profiles,
+            sessions: sessions
+                .iter()
+                .map(|(profile, id, project)| SessionInfo {
+                    session_id: (*id).into(),
+                    name: format!("{id} work"),
+                    project: (*project).into(),
+                    state: SessionState::Working,
+                    profile: Some((*profile).into()),
+                    ..SessionInfo::default()
+                })
+                .collect(),
+            ..MachineReport::default()
+        };
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/fleet/v1/report"))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&machine)
+            .json(&report)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+        Server {
+            _dir: dir,
+            view: at(base.clone(), view.clone()),
+            token: view,
+            base,
+        }
+    }
+
+    /// The fetch the view asks for, if any, as the event loop runs it.
+    async fn fetch(app: &mut App, s: &Server) {
+        if let Some(req) = app.assistant_wanted(Instant::now()) {
+            let got = super::super::fetch_assistant(&s.view, req).await.unwrap();
+            app.assistant_loaded(got);
+        }
+    }
+
+    /// What the event loop does between keys: take the server's snapshot, then fetch.
+    async fn refresh(app: &mut App, s: &Server) {
+        app.set_snapshot(s.view.snapshot().await.unwrap());
+        fetch(app, s).await;
+    }
+
+    /// What the event loop does with a settings action: the PUT, and its answer back to the
+    /// view, as `mod.rs` does.
+    async fn perform(app: &mut App, s: &Server, action: Action) {
+        let Action::AssistantSetting { scope, level, care } = action else {
+            panic!("not a setting: {action:?}");
+        };
+        let set = s
+            .view
+            .assistant_set(
+                &scope,
+                level.map_or(Field::Keep, Field::Set),
+                care.map_or(Field::Keep, Field::Set),
+            )
+            .await;
+        match set {
+            Ok(_) => app.assistant_setting_stored(&scope),
+            Err(e) => panic!("the PUT failed: {e:#}"),
+        }
+    }
+
+    fn key(app: &mut App, code: KeyCode) -> Action {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
+    }
+
+    /// `c` or `l`, one step right, `enter`.
+    fn pick(app: &mut App, c: char) -> Action {
+        key(app, KeyCode::Char(c));
+        key(app, KeyCode::Right);
+        key(app, KeyCode::Enter)
+    }
+
+    /// The Assistant mode on the server's data under `filter`, the cursor on project `name`.
+    async fn on_project(s: &Server, name: &str, filter: ProfileFilter) -> App {
+        let mut app = App::new(Some("laptop".into()));
+        app.connected = true;
+        app.profile = filter;
+        refresh(&mut app, s).await;
+        app.mode = ViewMode::Assistant;
+        refresh(&mut app, s).await;
+        for _ in 0..20 {
+            if screen(&app, 140, 40)
+                .lines()
+                .any(|l| l.contains('❯') && l.contains(name))
+            {
+                return app;
+            }
+            key(&mut app, KeyCode::Down);
+        }
+        panic!("no row for {name}:\n{}", screen(&app, 140, 40));
+    }
+
+    fn words(row: &str) -> Vec<&str> {
+        row.split_whitespace().filter(|w| *w != "❯").collect()
+    }
+
+    /// Project `name`'s row as shown: its name, level and care.
+    fn row(app: &App, name: &str) -> Vec<String> {
+        let text = screen(app, 140, 40);
+        let row = text
+            .lines()
+            .find(|l| words(l).first() == Some(&name))
+            .unwrap_or_else(|| panic!("no row for {name}:\n{text}"));
+        words(row)[..3].iter().map(|w| w.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_level_and_a_care_set_from_the_picker_show_in_the_projects_row() {
+        let s = serve(&[("default", "s1", "o/homelab"), ("default", "s2", "o/shop")]).await;
+        let mut app = on_project(&s, "o/homelab", ProfileFilter::All).await;
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "watch", "normal"]);
+
+        // watch → shadow: shown at once, and still after the server's snapshot and fetch.
+        let set = pick(&mut app, 'l');
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "normal"]);
+        perform(&mut app, &s, set).await;
+        refresh(&mut app, &s).await;
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "normal"]);
+
+        // normal → relaxed, the same way.
+        let set = pick(&mut app, 'c');
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "relaxed"]);
+        perform(&mut app, &s, set).await;
+        refresh(&mut app, &s).await;
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "relaxed"]);
+        // Nothing sent is left over: the rows are the server's.
+        assert!(app.assistant_wanted(Instant::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stored_setting_is_fetched_without_waiting_for_a_snapshot() {
+        let s = serve(&[("claude-personal", "s1", "o/homelab")]).await;
+        let filter = ProfileFilter::Only("claude-personal".into());
+        let mut app = on_project(&s, "o/homelab", filter).await;
+        let set = pick(&mut app, 'c');
+        perform(&mut app, &s, set).await;
+        // The snapshot stream is slow or down: the brief's version the view has is the old one.
+        // The PUT's answer alone gets the rows fetched again, and they show what was stored.
+        fetch(&mut app, &s).await;
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "watch", "relaxed"]);
+        assert!(app.assistant_wanted(Instant::now()).is_none());
+        let set = pick(&mut app, 'l');
+        perform(&mut app, &s, set).await;
+        fetch(&mut app, &s).await;
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "relaxed"]);
+    }
+
+    #[tokio::test]
+    async fn a_setting_reaches_the_views_stream_as_a_newer_brief() {
+        let s = serve(&[("default", "s1", "o/homelab")]).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = at(s.base.clone(), s.token.clone());
+        let follower = tokio::spawn(async move {
+            c.follow(|snap| {
+                let _ = tx.send(snap);
+            })
+            .await
+        });
+        let first = rx.recv().await.unwrap().expect("a snapshot");
+        let before = first.assistant.expect("the brief").version;
+        let mut app = App::new(None);
+        perform(
+            &mut app,
+            &s,
+            Action::AssistantSetting {
+                scope: Scope::Project {
+                    profile: "default".into(),
+                    project: "o/homelab".into(),
+                },
+                level: Some(Level::Shadow),
+                care: None,
+            },
+        )
+        .await;
+        loop {
+            let snap = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("a newer snapshot in time")
+                .unwrap();
+            if snap
+                .and_then(|s| s.assistant)
+                .is_some_and(|b| b.version > before)
+            {
+                break;
+            }
+        }
+        follower.abort();
+    }
 }

@@ -282,6 +282,8 @@ pub struct ProjectRow {
 pub struct Fetched {
     /// The brief's version it was asked at.
     pub version: u64,
+    /// The request's number ([`Request::seq`]).
+    pub seq: u64,
     /// The profile it was asked for; `None` is every profile.
     pub profile: Option<String>,
     pub overview: Overview,
@@ -293,6 +295,9 @@ pub struct Fetched {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub version: u64,
+    /// Counts the requests handed out: a setting the server stored shows in a fetch asked
+    /// after that ([`App::assistant_setting_stored`]).
+    pub seq: u64,
     pub profile: Option<String>,
     pub projects: bool,
     pub since: u64,
@@ -378,7 +383,10 @@ struct Confirm {
 #[derive(Default)]
 pub struct State {
     pub overview: Option<Overview>,
+    /// The Projects rows as shown: as fetched, with the settings sent and not yet fetched.
     pub projects: Vec<ProjectRow>,
+    /// The Projects rows as last fetched.
+    fetched_projects: Vec<ProjectRow>,
     /// "Handled since": what the handled count and its clock time start from.
     pub since: u64,
     /// Whether the assistant was on at some point (so `since` is worth saving).
@@ -401,13 +409,29 @@ pub struct State {
     driving: HashSet<String>,
     /// The item card that is open (it reuses [`State::draft`] as its reply line).
     card: Option<Card>,
-    /// The level last sent for a scope, at the brief's version then: the next `l` or `L` on it
-    /// steps from there until a later fetch says where it stands.
-    pending: Option<(Scope, Level, u64)>,
+    /// Settings sent from the picker that no fetch has shown yet: the Projects rows, an open
+    /// card and the next `l`, `L` or `c` show them in place of what was last fetched.
+    sent: Vec<Sent>,
+    /// Requests handed out so far ([`Request::seq`]).
+    asked: u64,
+    /// Fetch again whatever the brief's version says: a setting was stored, or failed.
+    refetch: bool,
     /// The level or care picker open in the footer.
     picker: Option<Picker>,
     /// The item `x` just dismissed: `u` as the next key brings it back.
     dismissed: Option<i64>,
+}
+
+/// A level or care sent for a scope (see [`State::sent`]).
+#[derive(Clone, Debug, PartialEq)]
+struct Sent {
+    scope: Scope,
+    level: Option<Level>,
+    care: Option<Care>,
+    /// Its PUTs not answered yet.
+    out: u32,
+    /// The server stored it all: the first fetch numbered this or later shows it.
+    shown_from: Option<u64>,
 }
 
 /// An open item card: which item, and what its own fetch brought.
@@ -449,6 +473,65 @@ impl Card {
 }
 
 impl State {
+    fn sent_to(&self, scope: &Scope) -> Option<&Sent> {
+        self.sent.iter().find(|s| s.scope == *scope)
+    }
+
+    /// The level sent for `scope` that no fetch has shown yet.
+    fn sent_level(&self, scope: &Scope) -> Option<Level> {
+        self.sent_to(scope).and_then(|s| s.level)
+    }
+
+    /// The care sent for `scope` that no fetch has shown yet.
+    fn sent_care(&self, scope: &Scope) -> Option<Care> {
+        self.sent_to(scope).and_then(|s| s.care)
+    }
+
+    /// Note a setting being sent, and show it in its project's row at once.
+    fn send(&mut self, scope: Scope, level: Option<Level>, care: Option<Care>) {
+        match self.sent.iter_mut().find(|s| s.scope == scope) {
+            Some(s) => {
+                s.level = level.or(s.level);
+                s.care = care.or(s.care);
+                s.out += 1;
+                s.shown_from = None;
+            }
+            None => self.sent.push(Sent {
+                scope,
+                level,
+                care,
+                out: 1,
+                shown_from: None,
+            }),
+        }
+        self.show_sent();
+    }
+
+    /// The Projects rows as the settings sent make them: a project's level is stored as sent
+    /// and in effect up to its profile's cap (the pause shows when drawn), as the server does.
+    fn show_sent(&mut self) {
+        self.projects = self.fetched_projects.clone();
+        for s in &self.sent {
+            let Scope::Project { profile, project } = &s.scope else {
+                continue;
+            };
+            let Some(p) = self
+                .projects
+                .iter_mut()
+                .find(|p| p.profile == *profile && p.project == *project)
+            else {
+                continue;
+            };
+            if let Some(l) = s.level {
+                p.stored_level = Some(l);
+                p.level = p.max_level.map_or(l, |max| l.min(max));
+            }
+            if let Some(c) = s.care {
+                p.care = c;
+            }
+        }
+    }
+
     /// Forget everything fetched, as when the server turns the assistant off.
     pub fn reset(&mut self) {
         *self = State {
@@ -1132,12 +1215,16 @@ impl App {
             .and_then(|ov| ov.sessions.get(session_id).copied())
     }
 
-    /// The level shown for a session: the one the server gave for it, else the one the brief
-    /// gives (sessions at shadow or above), else its project's, else what the item was made at.
+    /// The level shown for a session: one just sent for it or its project, else the one the
+    /// server gave for it, else the one the brief gives (sessions at shadow or above), else its
+    /// project's, else what the item was made at.
     fn assistant_level_of(&self, i: &AItem) -> Level {
         let level = self
-            .assistant_session_levels(&i.session_id)
-            .map(|l| l.level)
+            .assistant_sent_level_of(i)
+            .or_else(|| {
+                self.assistant_session_levels(&i.session_id)
+                    .map(|l| l.level)
+            })
             .or_else(|| {
                 self.snap
                     .assistant
@@ -1155,6 +1242,48 @@ impl App {
         } else {
             level
         }
+    }
+
+    /// The level a session of item `i` runs at by what was sent and not yet fetched: its own,
+    /// else (when it has none of its own) its project's, under the profile's cap.
+    fn assistant_sent_level_of(&self, i: &AItem) -> Option<Level> {
+        let own = self.assistant_session_levels(&i.session_id);
+        let cap = |l: Level, max: Option<Level>| max.map_or(l, |max| l.min(max));
+        if let Some(l) = self
+            .assistant
+            .sent_level(&Scope::Session(i.session_id.clone()))
+        {
+            return Some(cap(l, own.and_then(|o| o.max_level)));
+        }
+        if own.is_some_and(|o| o.stored.is_some()) {
+            return None;
+        }
+        let project = Scope::Project {
+            profile: i.profile.clone(),
+            project: i.project.clone(),
+        };
+        let l = self.assistant.sent_level(&project)?;
+        let max = self
+            .assistant_project(&i.profile, &i.project)
+            .and_then(|p| p.max_level)
+            .or_else(|| own.and_then(|o| o.max_level));
+        Some(cap(l, max))
+    }
+
+    /// The care of item `i`'s project: as sent and not yet fetched, else as fetched, else as
+    /// the item was made at.
+    fn assistant_care_of(&self, i: &AItem) -> Care {
+        let project = Scope::Project {
+            profile: i.profile.clone(),
+            project: i.project.clone(),
+        };
+        self.assistant
+            .sent_care(&project)
+            .or_else(|| {
+                self.assistant_project(&i.profile, &i.project)
+                    .map(|p| p.care)
+            })
+            .unwrap_or(i.care)
     }
 
     /// What `l` steps a project from, and the cap it wraps at: its stored level (else the one
@@ -1194,16 +1323,20 @@ impl App {
         if st.in_flight || st.retry_at.is_some_and(|t| now < t) {
             return None;
         }
-        let stale = match &st.fetched {
-            None => true,
-            Some((v, p, with)) => *v != version || *p != profile || (projects && !with),
-        };
+        let stale = st.refetch
+            || match &st.fetched {
+                None => true,
+                Some((v, p, with)) => *v != version || *p != profile || (projects && !with),
+            };
         if !stale {
             return None;
         }
         st.in_flight = true;
+        st.refetch = false;
+        st.asked += 1;
         Some(Request {
             version,
+            seq: st.asked,
             profile,
             projects,
             // Far enough back to know what was answered in the last 10 minutes ("answered 2m
@@ -1218,32 +1351,40 @@ impl App {
         let st = &mut self.assistant;
         st.in_flight = false;
         st.retry_at = None;
-        if st
-            .pending
-            .as_ref()
-            .is_some_and(|(_, _, at)| f.version > *at)
-        {
-            st.pending = None;
-        }
+        // What the server stored before this fetch was asked, it shows now.
+        st.sent
+            .retain(|s| s.shown_from.is_none_or(|from| f.seq < from));
         st.fetched = Some((f.version, f.profile, f.projects.is_some()));
         st.overview = Some(f.overview);
         if let Some(projects) = f.projects {
-            st.projects = projects;
+            st.fetched_projects = projects;
         }
+        // A fetch asked before the server stored a setting shows the old one: keep the new.
+        st.show_sent();
         self.assistant_fix();
     }
 
-    /// A level change failed, so nothing newer was stored (and no version will bump): the next
-    /// `l` or `L` on `scope` steps from what is stored again, not from the level that was sent.
-    pub fn assistant_level_failed(&mut self, scope: &Scope) {
-        if self
-            .assistant
-            .pending
-            .as_ref()
-            .is_some_and(|(s, _, _)| s == scope)
-        {
-            self.assistant.pending = None;
+    /// The server stored the setting sent for `scope`: the next fetch shows it, so one is
+    /// asked for now, whether or not the brief's version reaches the view.
+    pub fn assistant_setting_stored(&mut self, scope: &Scope) {
+        let st = &mut self.assistant;
+        let next = st.asked + 1;
+        if let Some(s) = st.sent.iter_mut().find(|s| s.scope == *scope) {
+            s.out = s.out.saturating_sub(1);
+            if s.out == 0 {
+                s.shown_from = Some(next);
+            }
         }
+        st.refetch = true;
+    }
+
+    /// A setting failed, so nothing newer was stored: the rows go back to what the server has
+    /// (a fetch is asked for), and the next `l`, `L` or `c` on `scope` starts from there.
+    pub fn assistant_setting_failed(&mut self, scope: &Scope) {
+        let st = &mut self.assistant;
+        st.sent.retain(|s| s.scope != *scope);
+        st.show_sent();
+        st.refetch = true;
     }
 
     pub fn assistant_failed(&mut self, text: String, now: Instant) {
@@ -1931,10 +2072,7 @@ impl App {
             );
             return Action::None;
         }
-        let current = match &self.assistant.pending {
-            Some((s, l, _)) if *s == scope => *l,
-            _ => current,
-        };
+        let current = self.assistant.sent_level(&scope).unwrap_or(current);
         self.assistant.picker = Some(Picker {
             scope,
             label,
@@ -1953,8 +2091,7 @@ impl App {
                     project: i.project.clone(),
                 },
                 i.project.clone(),
-                self.assistant_project(&i.profile, &i.project)
-                    .map_or(i.care, |p| p.care),
+                self.assistant_care_of(i),
             ),
             Some(Row::Project(p)) => (
                 Scope::Project {
@@ -1969,6 +2106,7 @@ impl App {
                 return Action::None;
             }
         };
+        let current = self.assistant.sent_care(&scope).unwrap_or(current);
         self.assistant.picker = Some(Picker {
             scope,
             label,
@@ -1999,10 +2137,12 @@ impl App {
                     return Action::None;
                 };
                 if picker.cap.is_none() {
+                    let care = CARES[picker.at];
+                    self.assistant.send(picker.scope.clone(), None, Some(care));
                     return Action::AssistantSetting {
                         scope: picker.scope,
                         level: None,
-                        care: Some(CARES[picker.at]),
+                        care: Some(care),
                     };
                 }
                 if !picker.allowed(picker.at) {
@@ -2010,8 +2150,7 @@ impl App {
                     return Action::None;
                 }
                 let level = LEVELS[picker.at];
-                let version = self.snap.assistant.as_ref().map_or(0, |b| b.version);
-                self.assistant.pending = Some((picker.scope.clone(), level, version));
+                self.assistant.send(picker.scope.clone(), Some(level), None);
                 return Action::AssistantSetting {
                     scope: picker.scope,
                     level: Some(level),
@@ -2193,9 +2332,7 @@ impl App {
         let mut out: Vec<Line<'static>> = Vec::new();
 
         // Header: "project · session" on the left, level · care · how long on the right.
-        let care = self
-            .assistant_project(&i.profile, &i.project)
-            .map_or(i.care, |p| p.care);
+        let care = self.assistant_care_of(&i);
         let how_long = age(now_ms, Some(i.created_at));
         let sent = SENT_KINDS.contains(&i.kind.as_str());
         let when = match i.kind.as_str() {

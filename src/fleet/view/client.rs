@@ -1208,6 +1208,15 @@ pub(super) mod tests {
         assert_eq!(tries.lock().unwrap().len(), 1);
     }
 
+    /// A client of the server at `server` (`http://host:port`) with `token`, as the view has one.
+    pub(crate) fn at(server: String, token: String) -> Client {
+        Client {
+            http: reqwest::Client::new(),
+            server,
+            token,
+        }
+    }
+
     /// A server on loopback answering every request with `status` and `body`, remembering the
     /// last request's method, path and body.
     pub(crate) async fn echo(

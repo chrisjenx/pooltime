@@ -100,8 +100,11 @@ enum Msg {
         id: i64,
         peek: Option<Box<pooltime_plugin::Peek>>,
     },
-    /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
-    AssistantLevelFailed(assistant::Scope),
+    /// A level or care change was stored: the view fetches again to show it.
+    AssistantSettingStored(assistant::Scope),
+    /// A level or care change did not go through: nothing was stored, so what was sent for
+    /// `scope` is shown no longer.
+    AssistantSettingFailed(assistant::Scope),
     /// The server wants the owner's say before sending this answer anyway.
     AssistantConflict {
         id: i64,
@@ -649,16 +652,18 @@ fn ui_loop(
                         assistant::Scope::Session(_) => "session",
                     };
                     let msg = match set {
-                        Ok(v) => Msg::Done {
-                            text: assistant::setting_words(name, &v),
-                            error: false,
-                            open: None,
-                        },
-                        Err(e) => {
-                            // Nothing was stored: the level sent must not be stepped from.
-                            if level.is_some() {
-                                let _ = tx.send(Msg::AssistantLevelFailed(scope));
+                        Ok(v) => {
+                            let _ = tx.send(Msg::AssistantSettingStored(scope.clone()));
+                            Msg::Done {
+                                text: assistant::setting_words(name, &v),
+                                error: false,
+                                open: None,
                             }
+                        }
+                        Err(e) => {
+                            // Nothing was stored: what was sent must not show, or be stepped
+                            // from.
+                            let _ = tx.send(Msg::AssistantSettingFailed(scope));
                             Msg::Done {
                                 text: format!("could not change the setting: {e:#}"),
                                 error: true,
@@ -986,6 +991,7 @@ async fn fetch_assistant(
         })?;
     Ok(assistant::Fetched {
         version: req.version,
+        seq: req.seq,
         profile: req.profile,
         overview: serde_json::from_value(overview).context("decode the assistant's overview")?,
         projects: projects
@@ -1177,7 +1183,8 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
             Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
-            Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
+            Msg::AssistantSettingStored(scope) => app.assistant_setting_stored(&scope),
+            Msg::AssistantSettingFailed(scope) => app.assistant_setting_failed(&scope),
             Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
             Msg::AssistantConflict { id, text, reason } => {
                 app.assistant_conflict(id, text, reason, now);
