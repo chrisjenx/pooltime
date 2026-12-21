@@ -619,6 +619,17 @@ impl World {
         std::fs::write(self.src.fake.join("answer"), format!("{asked}\n{said}\n")).unwrap();
     }
 
+    /// The session has no schedule of its own (another's stays in the file).
+    fn without_schedules(&self) {
+        write(
+            &self.folder.join(".claude/scheduled_tasks.json"),
+            &json!({"tasks": [
+                {"id": "c2", "cron": "0 10 * * *", "prompt": "other's", "createdBySessionId": "someone-else"}
+            ]})
+            .to_string(),
+        );
+    }
+
     /// The session's transcript on the source.
     fn transcript(&self) -> PathBuf {
         self.src
@@ -3046,7 +3057,9 @@ async fn a_move_carries_nothing_from_outside_the_checkout() {
     let line = &calls[index_of(&calls, &format!("--bg --resume {}", w.sid))];
     assert!(
         line.contains(
-            "Files outside the work tree did not come: reinstall or rebuild what you need."
+            "Files outside the work tree did not come: reinstall or rebuild what you need. \
+             The job's tmp folder on laptop is deleted; other files outside the work tree stay \
+             on laptop."
         ),
         "{line}"
     );
@@ -3067,8 +3080,9 @@ async fn a_move_carries_nothing_from_outside_the_checkout() {
 }
 
 /// The pack an older source would have made of the one `up` uploaded: with home folders,
-/// project memory, rules and what its manifest said of them. Uploaded as this one's.
-async fn as_an_older_source(w: &World, up: &AgentMove, rsync: bool) -> PackRef {
+/// (when `homes`), project memory, rules and what its manifest said of them. Uploaded as this
+/// one's.
+async fn as_an_older_source(w: &World, up: &AgentMove, rsync: bool, homes: bool) -> PackRef {
     let (_, dir) = uploaded_pack(w, up, "older");
     let mut m: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
@@ -3084,20 +3098,26 @@ async fn as_an_older_source(w: &World, up: &AgentMove, rsync: bool) -> PackRef {
         "not_carried": [{"path": "~/Documents", "bytes": 0, "why": "not a hidden folder"}],
         "deploy_not_compared": true,
     });
-    let parts = [
-        ("home/.app-state/r1.json", "{}"),
+    let mut parts = vec![
         ("memory/0/MEMORY.md", "- a note\n"),
         ("rules/house.md", "a rule\n"),
     ];
+    if homes {
+        parts.push(("home/.app-state/r1.json", "{}"));
+    } else {
+        for k in ["folders", "home_files", "secret_files"] {
+            m["deps"].as_object_mut().unwrap().remove(k);
+        }
+    }
     if rsync {
         // They came with the other files, into the target's inbox.
         let n = m["sent"]["files"].as_u64().unwrap();
         m["sent"]["files"] = (n + parts.len() as u64).into();
-        for (name, body) in parts {
+        for (name, body) in &parts {
             write(&w.tgt.ctx.file(&up.id, "in").join(name), body);
         }
     } else {
-        for (name, body) in parts {
+        for (name, body) in &parts {
             write(&dir.join(name), body);
         }
     }
@@ -3120,8 +3140,8 @@ async fn as_an_older_source(w: &World, up: &AgentMove, rsync: bool) -> PackRef {
     upload(w, &out).await
 }
 
-/// An older source's home folders, memory, rules and dependencies: passed over, whichever way
-/// they came, and the move goes on.
+/// An older source's memory, rules and other dependencies, with no home folders: passed over,
+/// whichever way they came, and the move goes on.
 #[tokio::test]
 async fn an_older_sources_files_from_outside_the_checkout_are_ignored() {
     for rsync in [false, true] {
@@ -3150,7 +3170,7 @@ async fn an_older_sources_files_from_outside_the_checkout_are_ignored() {
         let up = settle_ctx(&src, &id).await;
         assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
         assert_eq!(up.rsync_done, rsync, "{:?}", up.rsync_skipped);
-        let pack = as_an_older_source(&w, &up, rsync).await;
+        let pack = as_an_older_source(&w, &up, rsync, false).await;
         target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
         let rec = w.tgt.settle(&id).await;
         assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
@@ -3175,6 +3195,142 @@ async fn an_older_sources_files_from_outside_the_checkout_are_ignored() {
         );
         lock::clear_moving(&w.sid);
     }
+}
+
+/// An older source that carried home folders (this machine was updated between its question and
+/// its pack) would rename them after the move, and delete them later: refused before the commit,
+/// so the session runs on there with its folder as it was.
+#[tokio::test]
+async fn an_older_sources_home_folders_are_refused_before_the_commit() {
+    for rsync in [false, true] {
+        if rsync && !have_rsync() {
+            eprintln!("rsync is not installed: skipped");
+            continue;
+        }
+        let w = World::new(true, false, Duration::from_secs(20)).await;
+        let state = w.root.join("home/.app-state");
+        write(&state.join("r1.json"), "{}");
+        let src = shipping(&w.src, rsync.then(|| local_ship(&w, &w.tgt, FAKE_SSH)));
+        start_rsync(&w, &src);
+        let id = w.move_id();
+        let up = settle_ctx(&src, &id).await;
+        assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+        assert_eq!(up.rsync_done, rsync, "{:?}", up.rsync_skipped);
+        let pack = as_an_older_source(&w, &up, rsync, true).await;
+        target::unpack(&w.tgt.ctx, w.unpack_cmd(pack)).unwrap();
+        let rec = w.tgt.settle(&id).await;
+        assert_eq!(rec.step, MoveStep::Failed);
+        let why = rec.error.unwrap();
+        assert!(
+            why.contains("mini-1 was updated while this move was starting; move the session again"),
+            "{why}"
+        );
+        // Nothing of it stays on the target, and no session started there.
+        assert!(!w.tgt.ctx.file(&id, "d").exists() && !w.tgt.ctx.file(&id, "in").exists());
+        assert!(!w.tgt_repo.join(".claude/worktrees/feat").exists());
+        assert!(!w.tgt.calls().iter().any(|c| c.contains("--bg")));
+
+        // The server aborts a move its target failed: the source goes on, as it was.
+        source::abort(&src, &id, Some(&why)).unwrap();
+        let back = settle_ctx(&src, &id).await;
+        assert_eq!(back.step, MoveStep::Aborted, "{:?}", back.error);
+        let calls = w.src.calls();
+        assert!(
+            index_of(&calls, "stop") < index_of(&calls, "respawn"),
+            "{calls:?}"
+        );
+        assert!(!calls.iter().any(|c| c.contains("|rm ")), "{calls:?}");
+        assert!(w.folder.join("notes/plan.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(state.join("r1.json")).unwrap(),
+            "{}"
+        );
+        for (dir, only) in [(&state, "r1.json"), (&w.root.join("home"), ".app-state")] {
+            let names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [only]);
+        }
+        lock::clear_moving(&w.sid);
+    }
+}
+
+/// Files in an idle session's job tmp folder are deleted with the job: it is wound down for them
+/// first, as a busy one is; with the folder empty, or by force, it is not.
+#[tokio::test]
+async fn an_idle_session_with_files_in_its_jobs_tmp_folder_is_wound_down() {
+    for (file, force) in [(true, false), (false, false), (true, true)] {
+        let w = World::new(true, false, Duration::from_secs(20)).await;
+        // Without its schedules, which wind it down too.
+        w.without_schedules();
+        let tmp = w.src.cfg.join("jobs").join(&w.job).join("tmp");
+        std::fs::create_dir_all(tmp.join("empty")).unwrap();
+        if file {
+            write(&tmp.join("run/out.txt"), "x");
+        }
+        w.will_answer("Handover: nothing");
+        w.start(force);
+        let rec = w.src.settle(&w.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+        let told = file && !force;
+        assert_eq!(rec.wind_down_sent, told, "file {file}, force {force}");
+        assert_eq!(rec.handover.is_some(), told);
+        lock::clear_moving(&w.sid);
+    }
+}
+
+/// The check says that the job's tmp folder is deleted when it holds anything: how many files
+/// and their size, no names, never blocking.
+#[tokio::test]
+async fn the_check_says_when_the_jobs_tmp_folder_holds_files() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let tmp = w.src.cfg.join("jobs").join(&w.job).join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    for files in [0, 1, 2] {
+        if files > 0 {
+            write(&tmp.join(format!("private-{files}.txt")), &"x".repeat(1024));
+        }
+        let survey = check::survey_once(
+            &w.src.ctx,
+            "default",
+            &format!("m0123456789abcde{files}"),
+            check::SurveyCmd {
+                move_id: format!("m0123456789abcde{files}"),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                tree: true,
+                git: Some(crate::fleet::proto::GitRoutes {
+                    fetch: false,
+                    push: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        let notes: Vec<_> = survey
+            .findings
+            .iter()
+            .filter(|f| f.text.contains("tmp folder"))
+            .collect();
+        let said = match files {
+            0 => {
+                assert!(notes.is_empty(), "{notes:?}");
+                continue;
+            }
+            1 => "the job's tmp folder on laptop holds 1 file (1 KiB): its files are deleted there",
+            _ => {
+                "the job's tmp folder on laptop holds 2 files (2 KiB): its files are deleted there"
+            }
+        };
+        assert_eq!(notes.len(), 1);
+        assert!(
+            !notes[0].blocking && notes[0].text.starts_with(said),
+            "{notes:?}"
+        );
+        assert!(notes[0].text.contains("`.scratch/`") && !notes[0].text.contains("private"));
+    }
+    lock::clear_moving(&w.sid);
 }
 
 /// Project memory is config sync's: a machine where it is off (or doesn't cover the session's

@@ -15,6 +15,7 @@ use std::time::Duration;
 use anyhow::Context;
 use tokio::sync::watch;
 
+use super::jobtmp::JobTmp;
 use super::secrets::EnvNeed;
 use super::{conversation, git, gitssh, home, pack, ship, source, target, tree, MoveCtx};
 use crate::fleet::claude::rewind::{checkout_top, parse_version, TESTED_BELOW, TESTED_FROM};
@@ -242,6 +243,7 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
             "the session's folder is not on this machine",
         );
     };
+    let (job, from) = (row.job_id.clone(), ctx.machine.clone());
     let (cfg, synced) = (prof.dir.clone(), ctx.memory_syncs_for(&prof.id).await);
     let deploy = ctx.deploy_compare.clone();
     let (routes, to, move_id, at) = (cmd.git, cmd.to.clone(), cmd.move_id.clone(), cwd.clone());
@@ -251,7 +253,10 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
             cfg: &cfg,
             deploy: Some(&deploy),
         };
-        survey_checkout(&places, &cmd, &cwd)
+        let mut s = survey_checkout(&places, &cmd, &cwd);
+        s.findings
+            .extend(job_tmp_note(&JobTmp::count(&cfg, &job), &from));
+        s
     });
     // A blocking task can't be stopped: one over its time is left to end by itself.
     match tokio::time::timeout(STEP_TIMEOUT, run).await {
@@ -273,6 +278,41 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
         }
         Err(_) => only(too_long("reading the checkout", &ctx.machine)),
     }
+}
+
+/// The note that the session's job has files in its tmp folder on `machine`, deleted with the job
+/// once the session moved. How many and their size, never their names.
+fn job_tmp_note(tmp: &JobTmp, machine: &str) -> Option<CheckFinding> {
+    if tmp.is_empty() {
+        return None;
+    }
+    let holds = if tmp.files == 0 {
+        "could not be read".to_owned()
+    } else {
+        format!(
+            "holds {}{} file{} ({}{})",
+            if tmp.more || tmp.unreadable {
+                "at least "
+            } else {
+                ""
+            },
+            tmp.files,
+            if tmp.files == 1 { "" } else { "s" },
+            target::size(tmp.bytes),
+            if tmp.unreadable {
+                "; part of it could not be read"
+            } else {
+                ""
+            },
+        )
+    };
+    Some(CheckFinding::note(
+        CheckKind::Session,
+        format!(
+            "the job's tmp folder on {machine} {holds}: its files are deleted there after the \
+             move, so copy what is needed into `.scratch/` in the checkout"
+        ),
+    ))
 }
 
 /// The note that the session's project memory does not come along: a move leaves it to config

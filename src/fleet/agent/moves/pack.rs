@@ -112,6 +112,18 @@ pub struct Extra {
     /// refuses ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<crate::fleet::proto::GitWay>,
+    /// Only from an older source: what it carried from outside the checkout. Never sent; kept so
+    /// the target refuses home folders ([`OlderDeps`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<OlderDeps>,
+}
+
+/// The part of an older source's `deps` that still matters: the home folders it carried, which it
+/// renames, and deletes later, once the move is done. The rest is passed over ([`older_part`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OlderDeps {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<serde_json::Value>,
 }
 
 /// What a source copied into the target's inbox with rsync, checked there before it is used.
@@ -791,7 +803,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut m = manifest();
         set_files(&mut m, &["a.md"]);
-        // What it says of them is not read either.
+        // Of what it says of them only the home folders are kept, for the target to refuse.
         let mut json = serde_json::to_value(&m).unwrap();
         json["deps"] = serde_json::json!({
             "folders": [{"path": ".st", "files": 1, "bytes": 2}],
@@ -817,7 +829,13 @@ mod tests {
         }
         b.into_inner().unwrap().finish().unwrap();
         let into = tmp.path().join("in");
-        assert_eq!(read(&out, &into).unwrap(), m);
+        let got = read(&out, &into).unwrap();
+        assert_eq!(got.extra.deps.as_ref().unwrap().folders.len(), 1);
+        // Still there after the target's own copy of the manifest is read back.
+        let again: Manifest = serde_json::from_str(&serde_json::to_string(&got).unwrap()).unwrap();
+        assert_eq!(again, got);
+        m.extra.deps = got.extra.deps.clone();
+        assert_eq!(got, m);
         assert_eq!(std::fs::read(into.join("ignored/a.md")).unwrap(), b"notes");
         for part in ["home", "memory", "rules"] {
             assert!(!into.join(part).exists(), "{part}");

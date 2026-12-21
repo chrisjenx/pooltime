@@ -17,6 +17,7 @@ pub mod git;
 pub mod gitssh;
 pub mod home;
 pub mod inbox;
+pub mod jobtmp;
 pub mod pack;
 pub mod record;
 pub mod restore;

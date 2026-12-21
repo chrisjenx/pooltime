@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::jobtmp::JobTmp;
 use super::record::{HeldCron, Snapshot};
 use super::{
     conversation, crons, git, gitssh, home, pack, ship, transfer, tree, AgentMove, MoveCtx,
@@ -43,12 +44,13 @@ pub const WIND_DOWN: &str = "This session is about to move to another machine. F
      what it does, and run it only if it removes build output and nothing else. Never run `git \
      clean -x`, and never delete `.env` files, notes, local settings or untracked project files. \
      If the clean would take more than about 2 minutes or needs downloads, or you are not sure \
-     what is safe to remove, skip the cleaning. Only the work tree and this conversation move: \
-     nothing outside it does (`/tmp`, the job's tmp folder, your home folder). If you still need \
-     files of your own from there, copy them into `.scratch/` at the top of the checkout, but \
-     never secrets: name those in the handover. Save what must last to git, the issue or PR, or \
-     the project's storage. Tools and machine-specific files are installed or rebuilt on the new \
-     machine. Then reply with a short handover: what was \
+     what is safe to remove, skip the cleaning. Only the work tree and this conversation move. \
+     The job's tmp folder is deleted; other files outside the work tree (`/tmp`, your home \
+     folder) stay on this machine. Copy files of your own that you still need from there into \
+     `.scratch/` at the top of the checkout (create it with a `.gitignore` containing `*`), but \
+     never secrets: name those in the handover. Push git clones instead of copying them. Save \
+     what must last to git, the issue or PR, or the project's storage. Tools are installed or \
+     rebuilt on the new machine. Then reply with a short handover: what was \
      running, and what you need to start again on the new machine to carry on (for example \
      'watch CI run 123 for PR 45', 'dev server on :3000').";
 
@@ -514,7 +516,8 @@ pub(super) fn checkout_refusal(cwd: &Path) -> Result<PathBuf> {
     Ok(top)
 }
 
-/// Whether the session should be told to wind down: working, background work, or schedules.
+/// Whether the session should be told to wind down: working, background work, schedules, or files
+/// in its job's tmp folder, which the cleanup deletes ([`super::jobtmp`]).
 async fn needs_wind_down(row: &SessionInfo, cfg: &Path, sid: &str, cwd: &Path) -> bool {
     let a = row.activity.as_ref();
     if busy(row)
@@ -525,6 +528,7 @@ async fn needs_wind_down(row: &SessionInfo, cfg: &Path, sid: &str, cwd: &Path) -
         return true;
     }
     let (cfg, sid, cwd) = (cfg.to_path_buf(), sid.to_owned(), cwd.to_path_buf());
+    let job = row.job_id.clone();
     tokio::task::spawn_blocking(move || {
         let top = checkout_top(&cwd)
             .ok()
@@ -532,6 +536,7 @@ async fn needs_wind_down(row: &SessionInfo, cfg: &Path, sid: &str, cwd: &Path) -
             .unwrap_or_else(|| cwd.clone());
         !live_crons(&cfg, &sid).is_empty()
             || !crons::take_from(&crons::places(&cwd, &top), &sid).is_empty()
+            || JobTmp::any(&cfg, &job)
     })
     .await
     .unwrap_or(true)
@@ -1113,6 +1118,7 @@ fn make_pack(
             sent: None,
             tree: Some(whole),
             git: Some(git_way),
+            deps: None,
         },
     };
     if let Some(farm) = farm {
@@ -2192,8 +2198,9 @@ mod tests {
             "more than about 2 minutes or needs downloads",
             "skip the cleaning",
             // Nothing outside the work tree comes: what it needs from there it brings in.
-            "nothing outside it does (`/tmp`, the job's tmp folder, your home folder)",
-            "copy them into `.scratch/` at the top of the checkout, but never secrets",
+            "The job's tmp folder is deleted; other files outside the work tree (`/tmp`, your home folder) stay on this machine",
+            "into `.scratch/` at the top of the checkout (create it with a `.gitignore` containing `*`), but never secrets",
+            "Push git clones instead of copying them",
             "are installed or rebuilt on the new machine",
         ] {
             assert!(t.contains(must), "{must}: {t}");

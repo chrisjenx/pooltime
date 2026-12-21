@@ -1790,16 +1790,24 @@ session is told to schedule it again.
 
 **Nothing outside the work tree moves.** A move carries the session's work tree and commits, its
 conversation (Claude Code's own files for the session) and its schedules, and nothing else. It
-never looks for, copies, restores or renames anything outside the work tree: not `/tmp`, the
-job's tmp folder, folders or env files in the home folder, tools or toolchains. Such files are
-often one machine's own (a Mac's are no use on a Linux machine), so they are installed or rebuilt
-where they are needed. The wind-down message says so, and asks the session to copy what it still
-needs of its own from outside into `.scratch/` at the checkout's top, which moves with it (never
-secrets: those it names in its handover), and to save what must last to git, the issue or PR, or
-the project's storage. A session that is idle with nothing scheduled is moved without that message,
-and so is any session with `--force`: save such files first. The resume note says again that files
-outside the work tree did not come. The session's own files there stay on the source as they are.
+never copies, restores or renames anything outside the work tree: not `/tmp`, the job's tmp
+folder, folders or env files in the home folder, tools or toolchains. Such files are often one
+machine's own (a Mac's are no use on a Linux machine), so they are installed or rebuilt where they
+are needed. The wind-down message says so, and asks the session to copy what it still needs of its
+own from outside into `.scratch/` at the checkout's top (with a `.gitignore` containing `*`), which
+moves with it. Never secrets, which it names in its handover, nor git clones, which it pushes. What
+must last it saves to git, the issue or PR, or the project's storage. The resume note says again
+that files outside the work tree did not come.
 
+- **The job's tmp folder is deleted on the source.** Claude Code tells a session to put temporary
+  files in `jobs/<id>/tmp` in its profile, and the cleanup's `claude rm` deletes the whole job
+  folder, that one included (a source copy the move keeps keeps its job too). So the check notes
+  how many files are there and their size (never their names, never blocking), and an idle session
+  with a file there is wound down like a busy one. A folder that can't be read counts as holding
+  files; links in it are not followed.
+- **Other files outside the work tree stay on the source** as they are.
+- **Moved without the message:** a session that is idle with nothing scheduled and nothing in its
+  job's tmp folder, one that is stopped, and any with `--force`. Save such files first.
 - **Project memory and the profile's `rules/`** are [config sync](#shared-claude-files)'s. With
   it off on either machine, or for a profile other than the agent's default one, project memory
   does not come along: the check says so and the move goes on.
@@ -1809,9 +1817,12 @@ outside the work tree did not come. The session's own files there stay on the so
   it. The target writes each change to a journal (`<agent folder>/moves/<move id>.deps.journal`)
   first, so an abort, or an agent restart in the middle, takes exactly that back out.
 - **Older agents.** Agents from before this carried home folders, memory and rules when both ends
-  could. None is asked to any more, and what an older source still sends of them is ignored: the
-  move succeeds, and nothing of it is written outside the move's own folder, which goes when the
-  session is ready. An older source also renamed the home folders it had carried to
+  could. None is asked to any more. When a machine is updated while a move to it starts, an older
+  source may still send them. With home folders among them the target refuses before the commit
+  ("<machine> was updated while this move was starting; move the session again"), as that source
+  would rename its folders after the move and later delete them; the session runs on at the source.
+  Memory and rules alone are ignored: the move succeeds, and nothing of them is written outside
+  the move's own folder, which goes when the session is ready. An older source also renamed the home folders it had carried to
   `<name>.moved-<date>`, with a `.pooltime-moved` file, and removed them after 14 days. pooltime
   no longer touches those: delete them, or rename them back, by hand.
 

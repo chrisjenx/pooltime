@@ -246,6 +246,19 @@ async fn unpack_steps(
     let (Some(whole), Some(way)) = (manifest.extra.tree.clone(), manifest.extra.git) else {
         bail!("{}", super::source::newer_needed(&cmd.from));
     };
+    // Home folders come only from an older source that asked this machine before its update. It
+    // would rename them once the session runs here, and delete them later: its only copy.
+    if manifest
+        .extra
+        .deps
+        .as_ref()
+        .is_some_and(|d| !d.folders.is_empty())
+    {
+        bail!(
+            "{} was updated while this move was starting; move the session again",
+            ctx.machine
+        );
+    }
     // What an earlier try (cut off by an agent restart) put back is undone first, so what is
     // here is as the move found it.
     undo_restore(ctx, rec);
@@ -1393,7 +1406,7 @@ async fn armed(ctx: &MoveCtx, prof: &MoveProfile, job: &str) -> bool {
 }
 
 /// `n KiB` / `n MiB`.
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     if bytes >= 1 << 20 {
         format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20))
     } else {
@@ -1555,10 +1568,12 @@ fn resume_note(
             s.push('.');
         }
     }
-    s.push_str(
+    s.push_str(&format!(
         " Your whole work tree came with you, less its git-ignored build output, secrets and \
-         links. Files outside the work tree did not come: reinstall or rebuild what you need.",
-    );
+         links. Files outside the work tree did not come: reinstall or rebuild what you need. \
+         The job's tmp folder on {0} is deleted; other files outside the work tree stay on {0}.",
+        m.from_machine
+    ));
     if let Some(w) = rec.restored.as_ref().filter(|w| !w.checkout_env.is_empty()) {
         let list: Vec<String> = w
             .checkout_env

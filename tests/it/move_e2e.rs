@@ -425,6 +425,47 @@ async fn e2e_handover_waits_for_instructions() {
     rig.records_closed(&id).await;
 }
 
+/// `claude rm` deletes the job's folder with its tmp folder, so an idle session with files there
+/// is wound down first, and what it copies into `.scratch/` comes along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_idle_session_with_job_tmp_files() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let wt = worktree(&rig, "feat");
+    git(&wt, &["push", "-qu", "origin", "feat"]);
+    // No schedule and nothing running: only the files in its tmp folder wind it down.
+    let s = rig.start_session(&wt).await;
+    let row = rig.laptop.row(&s.sid).await.unwrap().expect("the job");
+    let job = rig
+        .laptop
+        .config
+        .join("jobs")
+        .join(row["id"].as_str().unwrap());
+    assert!(job.join("state.json").is_file(), "{}", job.display());
+    // Claude Code puts nothing there itself, which would wind down every session.
+    let own = std::fs::read_dir(job.join("tmp")).map_or(0, |d| d.count());
+    assert_eq!(own, 0, "Claude Code's own files in the job's tmp folder");
+    let outside = rig.laptop.fleet.join("outside.txt");
+    write(&outside, "not the job's\n");
+    write(&job.join("tmp/run/out.txt"), "a result\n");
+    write(&job.join("beside.txt"), "beside tmp\n");
+    std::os::unix::fs::symlink(&outside, job.join("tmp/link")).unwrap();
+    // As the message asks: `.scratch/`, which git ignores by its own `.gitignore`.
+    write(&wt.join(".scratch/.gitignore"), "*\n");
+    write(&wt.join(".scratch/out.txt"), "a result\n");
+
+    // `move_done` sees the handover in the resume's note: it was wound down.
+    let id = move_done(&rig, &s, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    assert_eq!(read(&there.join(".scratch/out.txt")), "a result\n");
+    assert_eq!(read(&there.join(".scratch/.gitignore")), "*\n");
+    rig.records_closed(&id).await;
+    laptop_worktree_gone(&rig, &s, &wt);
+    assert!(!job.join("tmp").exists(), "claude rm left the tmp folder");
+    assert!(!job.exists(), "claude rm left the job's folder");
+    assert_eq!(read(&outside), "not the job's\n");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_whole_tree() {
     let Some(_one) = gate().await else { return };
