@@ -15,6 +15,7 @@ pub mod conversation;
 pub mod crons;
 pub mod deps;
 pub mod git;
+pub mod gitssh;
 pub mod home;
 pub mod ignored;
 pub mod inbox;

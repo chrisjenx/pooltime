@@ -169,6 +169,20 @@ pub enum AgentCmd {
         #[arg(value_name = "MOVE_ID")]
         move_id: String,
     },
+    /// Serve git for a moving session's commits over fleet SSH: `upload-pack` (the source, a
+    /// fetch of the move's pinned ref and branch only), `receive-pack` (the target, a push into
+    /// the move's own refs of repo `--repo`), or `probe`. Run by the other machine's agent
+    /// through `pooltime ssh`, git appending the move id.
+    #[command(hide = true)]
+    MoveGit {
+        #[arg(value_name = "ACTION")]
+        action: String,
+        /// The target's repo a push goes into (`receive-pack`).
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(value_name = "MOVE_ID")]
+        move_id: Option<String>,
+    },
     /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
     /// to start in a folder whose trust prompt nobody accepted.
     Trust {
@@ -2255,6 +2269,31 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let inbox = crate::fleet::agent::moves::inbox::open(&state, &move_id)?;
             println!("{}", inbox.display());
             Ok(0)
+        }
+        AgentCmd::MoveGit {
+            action,
+            repo,
+            move_id,
+        } => {
+            use crate::fleet::agent::moves::gitssh;
+            if action == gitssh::PROBE {
+                println!("{}", gitssh::probe_line()?);
+                return Ok(0);
+            }
+            let cfg = AgentConfig::load(&dir)?;
+            let state = crate::fleet::agent::runner::state_dir(&cfg);
+            let move_id = move_id.context("no move id")?;
+            let mut cmd = match action.as_str() {
+                gitssh::UPLOAD_PACK => gitssh::upload_pack(&state, &move_id)?,
+                gitssh::RECEIVE_PACK => {
+                    let repos = cfg.all_repos();
+                    let repo = repo.context("no repo named")?;
+                    gitssh::receive_pack(&state, &repos, &repo, &move_id)?
+                }
+                other => bail!("no move-git action {other}"),
+            };
+            let status = cmd.status().context("running git")?;
+            Ok(status.code().unwrap_or(1))
         }
         AgentCmd::Mcp(cmd) => agent_mcp(&dir, cmd).await,
         AgentCmd::Credentials(cmd) => agent_credentials(&dir, cmd).await,

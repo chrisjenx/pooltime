@@ -85,6 +85,17 @@ pub fn reason(e: &anyhow::Error) -> String {
     "rsync over ssh could not be set up here (this machine's agent log says why)".into()
 }
 
+/// [`reason`]'s words for `e` without the log line: a [`Fallback`]'s or a failed rsync's own
+/// words, else the error's.
+pub fn reason_of(e: &anyhow::Error) -> String {
+    for c in e.chain() {
+        if let Some(f) = c.downcast_ref::<Fallback>() {
+            return scrub(&f.0);
+        }
+    }
+    scrub(&format!("{e:#}"))
+}
+
 /// `s` with this user's home folder said `~`.
 fn scrub(s: &str) -> String {
     match std::env::var("HOME") {
@@ -326,6 +337,29 @@ impl Ship {
         Ok(files.config)
     }
 
+    /// How git reaches `machine` over fleet SSH ([`super::gitssh`]), with the SSH config written
+    /// into `dir`.
+    pub async fn git_ssh(&self, dir: &Path, machine: &str) -> Result<GitSsh> {
+        let config = self.config(dir, machine).await?;
+        let words = self.ssh_words(&config);
+        if words
+            .iter()
+            .any(|w| w.contains(|c: char| c.is_whitespace() || c == '\'' || c == '"'))
+        {
+            return Err(Fallback(
+                "the agent's folder has a space or a quote in its path, which git can't pass to \
+                 ssh"
+                .into(),
+            )
+            .into());
+        }
+        Ok(GitSsh {
+            command: words.join(" "),
+            alias: config::alias(machine),
+            env: self.env.clone(),
+        })
+    }
+
     /// `ssh -F <config> -o BatchMode=yes`, as one word list.
     fn ssh_words(&self, config: &Path) -> Vec<String> {
         vec![
@@ -432,6 +466,16 @@ impl Ship {
             }
         }
     }
+}
+
+/// How git reaches another machine over fleet SSH: `GIT_SSH_COMMAND` (the move's own config,
+/// through the fleet server) and the machine's host alias in it.
+#[derive(Clone, Debug)]
+pub struct GitSsh {
+    pub command: String,
+    pub alias: String,
+    /// More environment for git and ssh (tests).
+    pub env: Vec<(String, String)>,
 }
 
 /// A failed rsync: its exit code and what it means.
