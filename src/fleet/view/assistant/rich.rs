@@ -295,20 +295,41 @@ fn misleads(label: &str, real: &str) -> bool {
     !goes_there
 }
 
-/// Whether `label` reads as a host, perhaps with a path: `github.com/o/r`, `example.org`.
+/// Whether `label` reads as a host, perhaps with a path: `github.com/o/r`, `example.org`. A
+/// file name (`main.rs`, `README.md`, `Cargo.toml`) is not one: alone it needs a common
+/// top-level domain, and with a path one that isn't a file's extension.
 fn looks_like_host(label: &str) -> bool {
+    /// Top-level domains a label names a host by on its own.
+    const TLDS: &[&str] = &[
+        "com", "org", "net", "io", "dev", "app", "ai", "co", "edu", "gov", "info", "xyz", "uk",
+        "de", "fr", "nl", "eu", "us", "ca", "au", "jp", "cloud", "site", "page", "tech",
+    ];
+    /// Extensions a file name ends in, that a host with a path never has.
+    const FILE_EXTS: &[&str] = &[
+        "rs", "md", "toml", "json", "yaml", "yml", "txt", "lock", "py", "js", "ts", "tsx", "jsx",
+        "kt", "kts", "java", "swift", "go", "rb", "sh", "html", "css", "png", "jpg", "jpeg", "gif",
+        "svg", "pdf", "csv", "log", "sql", "xml", "c", "h", "cpp", "hpp", "m", "mm", "gradle",
+        "lua", "zig", "ex", "exs", "dart", "vue", "env", "cfg", "ini", "conf",
+    ];
     if label.is_empty() || label.contains(char::is_whitespace) {
         return false;
     }
-    let host = label.split('/').next().unwrap_or("");
+    let (host, path) = match label.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (label, None),
+    };
     let parts: Vec<&str> = host.split('.').collect();
-    parts.len() >= 2
+    let Some(tld) = parts.last().map(|t| t.to_ascii_lowercase()) else {
+        return false;
+    };
+    let dotted = parts.len() >= 2
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-        && parts
-            .last()
-            .is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic()))
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic());
+    dotted
+        && (TLDS.contains(&tld.as_str()) || (path.is_some() && !FILE_EXTS.contains(&tld.as_str())))
 }
 
 /// `text` with every `file://` address as the path it names: `file:///a/b` and
@@ -660,6 +681,19 @@ mod tests {
             "github.com/o/r/pull/9"
         );
         assert_eq!(shown("[the PR](https://evil.example)"), "the PR");
+        // A file name is no host: the label shows.
+        for name in ["main.rs", "README.md", "Cargo.toml"] {
+            assert_eq!(
+                shown(&format!(
+                    "[{name}](https://github.com/o/r/blob/main/{name})"
+                )),
+                name
+            );
+        }
+        assert_eq!(
+            shown("[mini.lan/status](https://evil.example)"),
+            "https://evil.example"
+        );
     }
 
     #[test]

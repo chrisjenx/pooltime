@@ -2460,11 +2460,22 @@ Code's own suggested reply, else no lean; an offer to "Yes, go ahead"; a stop af
 "Carry on"; a session waiting on CI to "CI is done, carry on" once the checks passed, "The checks
 failed. Fix them." when they failed, and to leave it while they run; a loose end with failed checks
 to fixing them, with checks running to leaving it, with work still running to leaving it for its
-first hour and then to "Stop what you left running, unless something still needs it.", and with a
-PR ready to no lean: a merge is never a rule of thumb. Nor is anything risky: where what was asked or
-the reply names a merge, a release, a deploy, a delete or the like (the judge's keyword screen), the
-card has no lean ("No lean: it mentions "merge", so it's yours to decide."). A permission prompt
-always leads to opening the session, and an item you always decide has no lean. At `shadow` and above the judge writes the brief in the
+first hour ("Why: it stopped 20m ago and its shells are still working.") and then to "Stop what you
+left running, unless something still needs it.", and with a PR ready to no lean: a merge is never a
+rule of thumb.
+
+Risky replies come in two tiers, so a reply that matters never goes out by reflex. **Acts that can't
+be taken back** (a merge, a release, a deploy, publishing, deleting, a purge, a migration, a
+force-push, paying): where what was asked or the reply names one, a rule of thumb or your habit gives
+no lean ("No lean: a deploy is yours to decide."), with no reply on the line and nothing for `tab`
+to do. **Anything else the keyword screen names** (a message out, a post, a tag, a key or token, a
+price, going public): the lean stays, but `enter` after `tab` asks first, naming what the reply
+would do (`sends a message: send "Yes, go ahead"? y send · n cancel`), and the why-line says so
+("This one sends a message: I'll ask before sending."). Only what was asked and the reply count,
+never the rest of what the session said. A reply the judge read itself may lean even on an act that
+can't be taken back, but when it or the question hits the keyword screen, or the judge held it for
+the screen, sending it always asks first, whatever the item's kind. A permission prompt always leads
+to opening the session, and an item you always decide has no lean from a rule of thumb. At `shadow` and above the judge writes the brief in the
 same run that judges the item (no extra cost): what is going on, what the owner has to decide, what
 it would do in their place (a reply, take it off the list, open the session, wait, or no lean) and
 why, and what that rests on (a standing rule, your past answers, a precedent in memory, the repo or
@@ -2488,17 +2499,20 @@ something open.`); when you took at least 3 off the list, it would take this one
 took the last 4 like this off the list.`, and `tab` does). A question's habit counts only when the
 reply is one of its answers now, and a reply of the assistant's you let stand is no answer of yours.
 One marked wrong or undone among the five, a permission prompt, an item you always decide, or failed
-checks ("The checks failed. Fix them." stays): no habit; and a habit never leans on a risky reply
-(a merge, a release, a deploy, a delete) either. Above `watch` the judge's brief still wins. The
+checks ("The checks failed. Fix them." stays): no habit. A habit for an act that can't be taken
+back is no lean, only a fact beside it: `No lean: merging is yours to decide. You merged the last 4
+like this (1).`, the number being the answer that does it. Above `watch` the judge's brief still wins. The
 judge sees your record too, at `shadow` only: each run below `safe` gets up to 6 past stalls of the
 same profile only (one marked wrong first, with your note; then the same repo; then the same kind of
 stall in its other projects), each text cut to 240 characters and read as data, never as a rule.
 They shape only the brief it writes for you (what it would recommend and why), never its verdict,
-its reply or how sure it is, and a level that sends gets none: they never widen what the assistant
+its reply or how sure it is, and a level that sends gets none (raised to one while such a run is in
+flight, the stall is judged again without them): they never widen what the assistant
 sends by itself, which the hard limits, the keyword screen and the level's rules still decide.
 
 Under the brief, **Or**: the other answers, numbered (the session's options, the assistant's
-suggested answers, or ready-made replies: "Merge it once the checks pass", "Close it" for an open PR,
+suggested answers, or ready-made replies: "Merge it" once its checks passed (else "Merge it once the
+checks pass"), "Close it" for an open PR,
 none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Carry on" when it
 waits on something else; "Yes, go ahead", "No, leave it" for an offer; "Carry on" after an error), the
 recommended one marked `← I'd pick`, then the keys that answer too (`b  look at #412`, `x  take it off
@@ -2531,7 +2545,7 @@ Links in what the session said are links: a markdown link shows its label underl
 address, and bare `https://` addresses, file paths and PR numbers of the session (`#412`) are
 underlined too, all opened with a click (OSC 8) in terminals that support it. A label that looks like
 another address (`https://…`, a path, or a host like `github.com/o/r/pull/9` on a link that goes
-elsewhere) shows the real one. A file of a session on another machine opens through the view's
+elsewhere; a file name like `main.rs` is no host) shows the real one. A file of a session on another machine opens through the view's
 loopback link server, and a `file://` address, bare or as a label, shows as the path it names, never
 as it is.
 
@@ -2550,8 +2564,8 @@ and stay). Where the recommendation is an action, `tab` does it at once: opens t
 permission prompt, keeps a sent reply, or leaves the item on the list and goes back to it; with no
 lean it does nothing and says so. `tab` never replaces words already on the line, is ignored for the
 first 400 ms after the card opens (so a key meant for the list doesn't agree), and never sends by
-itself; a reply agreed to on an item you always decide asks once more, naming the risk, before
-`enter` sends it. Letters are commands (`→` or `o` opens
+itself; a reply agreed to on an item you always decide, or one the keyword screen names, asks once
+more, naming the risk, before `enter` sends it. Letters are commands (`→` or `o` opens
 the session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as
 the list (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe`
 or `autopilot`, `k` / `w` for a shadow reply, `b` opens the PR, `x` takes the item off the list and

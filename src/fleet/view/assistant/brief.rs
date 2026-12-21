@@ -80,6 +80,10 @@ pub(super) struct Brief {
     pub rule_say: Option<String>,
     /// The owner always decides this one: a reply is sent only after a second question.
     pub always_ask: bool,
+    /// What sending the recommended reply would do, when `enter` after `tab` must ask first
+    /// (`deletes data`, `sends a message`): an item the owner always decides, or a reply or
+    /// question the keyword screen hits.
+    pub confirm: Option<String>,
 }
 
 /// What a brief is made from, besides the item.
@@ -116,6 +120,7 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
         basis: None,
         rule_say: None,
         always_ask: i.always_ask,
+        confirm: None,
     };
     if let Rec::Say(s) = &b.rec {
         b.rule_say = Some(s.clone());
@@ -136,7 +141,91 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
             }
         }
     }
+    if let Rec::Say(r) = &b.rec {
+        b.confirm = confirm(i, f, r);
+    }
     b
+}
+
+/// What sending `reply` to item `i` would do, when it must be asked once more: the item's
+/// always-ask risk, else the act the keyword screen finds in what was asked or the reply, else
+/// the one a judge held it for.
+fn confirm(i: &AItem, f: &BriefIn, reply: &str) -> Option<String> {
+    use crate::fleet::server::assistant::act::screened_word;
+    if i.always_ask {
+        return Some(super::risk_tag(i).map_or_else(|| "always yours".to_owned(), |(r, _)| r));
+    }
+    let question = question_text(i, f.peek);
+    let held_for = i
+        .reason
+        .trim()
+        .strip_prefix("keyword screen: ")
+        .and_then(|r| screened_word(r.split(':').next().unwrap_or(r)));
+    question
+        .as_deref()
+        .and_then(screened_word)
+        .or_else(|| screened_word(reply))
+        .or(held_for)
+        .map(|w| act(w).does.to_owned())
+}
+
+/// Acts that can't be taken back: a rule of thumb or a habit never leans on a reply where what
+/// was asked or the reply names one. The rest of the keyword screen keeps the lean, and the send
+/// asks first ([`confirm`]).
+const CANT_UNDO: &[&str] = &[
+    "merge",
+    "release",
+    "deploy",
+    "publish",
+    "delete",
+    "purge",
+    "migrate",
+    "force-push",
+    "push --force",
+    "push -f",
+    "pay",
+    "paid",
+];
+
+/// A screened word in words: the act as a noun ("a merge"), what the owner did ("merged") and
+/// what a reply does ("merges").
+struct Act {
+    noun: &'static str,
+    past: &'static str,
+    does: &'static str,
+}
+
+fn act(word: &str) -> Act {
+    let (noun, past, does) = match word {
+        "merge" => ("a merge", "merged", "merges"),
+        "release" => ("a release", "released", "releases"),
+        "deploy" => ("a deploy", "deployed", "deploys"),
+        "publish" => ("publishing", "published", "publishes"),
+        "delete" => ("deleting", "deleted", "deletes"),
+        "purge" => ("a purge", "purged", "purges data"),
+        "migrate" => ("a migration", "migrated", "migrates data"),
+        "force-push" | "push --force" | "push -f" => {
+            ("a force-push", "force-pushed", "force-pushes")
+        }
+        "pay" | "paid" | "purchase" | "invoice" | "price" => ("paying", "paid", "spends money"),
+        "tag" => ("a tag", "tagged", "tags a release"),
+        "public" => ("going public", "went public", "goes public"),
+        "drop" => ("a drop", "dropped", "drops data"),
+        "rm -rf" | "rm -fr" | "rm -r" => ("deleting files", "deleted files", "deletes files"),
+        "email" | "message" | "slack" | "tweet" | "post" => {
+            ("a message out", "sent a message", "sends a message")
+        }
+        _ => ("a secret", "used a secret", "uses a secret"),
+    };
+    Act { noun, past, does }
+}
+
+/// The act that can't be taken back in what was asked or in the reply.
+fn cant_undo(asked: Option<&str>, reply: &str) -> Option<&'static str> {
+    use crate::fleet::server::assistant::act::first_word;
+    asked
+        .and_then(|a| first_word(a, CANT_UNDO))
+        .or_else(|| first_word(reply, CANT_UNDO))
 }
 
 /// How many times the owner must have done the same for it to be the recommendation.
@@ -145,8 +234,9 @@ const HABIT_AT: u32 = 3;
 /// Lay the owner's habit `h` over the rule of thumb: the reply they gave the last like items,
 /// or taking it off the list as they did, in place of what the rule would do. Never for a
 /// permission prompt, an item they always decide or checks that failed; for a question only a
-/// reply that is one of its answers now; and never a reply that names a merge, deploy, delete,
-/// release or the like ([`risky`]).
+/// reply that is one of its answers now. A reply for an act that can't be taken back
+/// ([`CANT_UNDO`]) is no lean, only a fact on the no-lean line ("You merged the last 4 like this
+/// (1).").
 fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
     if i.stall == "permission" || i.always_ask {
         return;
@@ -164,50 +254,66 @@ fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
         "loose_ends" | "waiting" | "offer" | "silent_end"
     );
     // In the answer's own words where it is one of them (its number then picks it too).
+    let reply = reply.and_then(|r| {
+        let n = f
+            .picks
+            .iter()
+            .position(|p| super::answer_key(p) == super::answer_key(&r));
+        match n {
+            Some(n) => Some((one_line(&f.picks[n]), Some(n + 1))),
+            None if asks => None,
+            None => Some((r, None)),
+        }
+    });
     let question = question_text(i, f.peek);
-    let reply = reply
-        .and_then(|r| {
-            match f
-                .picks
-                .iter()
-                .find(|p| super::answer_key(p) == super::answer_key(&r))
-            {
-                Some(p) => Some(one_line(p)),
-                None if asks => None,
-                None => Some(r),
-            }
-        })
-        .filter(|r| risky(question.as_deref().or(f.said), r).is_none());
     let like = like_phrase(i);
-    if let Some(r) = reply {
-        let times = times(h.top_count, h.of);
-        b.rec = Rec::Say(r);
-        b.why = Some(format!("you said this {times} {like}."));
-    } else if h.dismissed >= HABIT_AT {
-        b.rec = Rec::TakeOff;
-        b.why = Some(if h.dismissed == h.of {
-            format!("you took the last {} like this off the list.", h.of)
-        } else {
-            format!(
-                "you took {} of the last {} like this off the list.",
-                h.dismissed, h.of
-            )
-        });
-    } else {
-        return;
+    match reply {
+        Some((r, n)) => {
+            if let Some(word) = cant_undo(question.as_deref(), &r) {
+                // Not a lean: what they did, as a fact beside "No lean".
+                if let Rec::NoLean(text) = &mut b.rec {
+                    let count = if h.top_count == h.of {
+                        format!("the last {}", h.of)
+                    } else {
+                        format!("{} of the last {}", h.top_count, h.of)
+                    };
+                    let did = if first_in(&r, word) {
+                        format!("You {}", act(word).past)
+                    } else {
+                        format!("You said \"{r}\" to")
+                    };
+                    let number = n.map(|n| format!(" ({n})")).unwrap_or_default();
+                    text.push_str(&format!(" {did} {count} like this{number}."));
+                }
+                return;
+            }
+            b.rec = Rec::Say(r);
+            b.why = Some(format!(
+                "you said this {} {like}.",
+                times(h.top_count, h.of)
+            ));
+        }
+        None if h.dismissed >= HABIT_AT => {
+            b.rec = Rec::TakeOff;
+            b.why = Some(if h.dismissed == h.of {
+                format!("you took the last {} like this off the list.", h.of)
+            } else {
+                format!(
+                    "you took {} of the last {} like this off the list.",
+                    h.dismissed, h.of
+                )
+            });
+        }
+        None => return,
     }
     b.rule = false;
     b.why_is_reason = false;
     b.basis = Some("habit".into());
 }
 
-/// The screened word (a merge, deploy, delete, release, a message out and the like) in what was
-/// asked or in the reply: a rule of thumb or a habit never leans on those.
-fn risky(asked: Option<&str>, reply: &str) -> Option<&'static str> {
-    use crate::fleet::server::assistant::act::screened_word;
-    asked
-        .and_then(screened_word)
-        .or_else(|| screened_word(reply))
+/// Whether `word` (one of [`CANT_UNDO`]) is in `text`.
+fn first_in(text: &str, word: &'static str) -> bool {
+    crate::fleet::server::assistant::act::first_word(text, &[word]).is_some()
 }
 
 /// "the last 3 times", "3 of the last 5 times".
@@ -348,12 +454,19 @@ pub(super) fn why_line(b: &Brief, level_now: Level) -> Option<String> {
         (None, Some(t)) => Some(t.to_owned()),
         (None, None) => None,
     };
-    // A reply to an item the owner always decides is sent only after `y`: say so.
-    if b.always_ask && matches!(b.rec, Rec::Say(_)) {
-        const ASKS: &str = "This one is always yours: I'll ask before sending.";
-        return Some(line.map_or_else(|| ASKS.to_owned(), |l| format!("{l} {ASKS}")));
+    // A reply sent only after `y` (an item the owner always decides, or a screened act): say
+    // so.
+    let asks = match (&b.rec, &b.confirm) {
+        (Rec::Say(_), Some(_)) if b.always_ask => {
+            Some("This one is always yours: I'll ask before sending.".to_owned())
+        }
+        (Rec::Say(_), Some(does)) => Some(format!("This one {does}: I'll ask before sending.")),
+        _ => None,
+    };
+    match (line, asks) {
+        (Some(l), Some(a)) => Some(format!("{l} {a}")),
+        (l, a) => l.or(a),
     }
-    line
 }
 
 /// What the judge would have said, for an item it read (filed at shadow or above): its reply.
@@ -416,15 +529,14 @@ pub(super) fn question_text(i: &AItem, peek: Option<&Peek>) -> Option<String> {
 }
 
 /// The rule of thumb, by the kind of stall and what is open (design table 3.2), with no lean
-/// where what was asked or the reply names a merge, deploy, delete, release or the like.
+/// where what was asked or the reply names an act that can't be taken back ([`CANT_UNDO`]). Only
+/// those two: never the rest of what the session said.
 fn rule_of_thumb(i: &AItem, f: &BriefIn) -> Rule {
     let mut r = rule_by_stall(i, f);
     if let Rec::Say(reply) = &r.rec {
         let question = question_text(i, f.peek);
-        if let Some(word) = risky(question.as_deref().or(f.said), reply) {
-            r.rec = Rec::NoLean(format!(
-                "No lean: it mentions \"{word}\", so it's yours to decide."
-            ));
+        if let Some(word) = cant_undo(question.as_deref(), reply) {
+            r.rec = Rec::NoLean(format!("No lean: {} is yours to decide.", act(word).noun));
             r.why = None;
         }
     }
@@ -600,12 +712,16 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
             )),
         );
     }
-    if o.running.is_some() && age < LEFT_RUNNING_MS {
+    if let Some(r) = o.running.as_deref().filter(|_| age < LEFT_RUNNING_MS) {
         return rule(
             "Nothing. It carries on when the work reports back.",
             false,
             Rec::Leave("Leave it."),
-            None,
+            Some(format!(
+                "it stopped {} ago and {}.",
+                crate::fleet::view::model::age(f.now_ms, Some(i.created_at)),
+                still_working(r)
+            )),
         );
     }
     if let Some(p) = ready.iter().find(|p| p.checks_pending > 0) {
@@ -718,14 +834,24 @@ fn waiting(i: &AItem, f: &BriefIn) -> Rule {
 
 /// "the monitor looks left over", "the background shells look left over".
 fn left_over(running: &str) -> String {
+    of_running(running, "the", "looks left over", "look left over")
+}
+
+/// "its monitor is still working", "its shells are still working".
+fn still_working(running: &str) -> String {
+    of_running(running, "its", "is still working", "are still working")
+}
+
+/// `running` ("2 background shells") as "`the` shells `many`", or with `one` for one.
+fn of_running(running: &str, the: &str, one: &str, many: &str) -> String {
     let mut words = running.split_whitespace();
     let count = words.next().and_then(|n| n.parse::<u32>().ok());
     // "2 background shells" reads as "the shells".
     let rest: Vec<&str> = words.filter(|w| *w != "background").collect();
     match count {
-        Some(1) if !rest.is_empty() => format!("the {} looks left over", rest.join(" ")),
-        Some(_) if !rest.is_empty() => format!("the {} look left over", rest.join(" ")),
-        _ => format!("the {running} looks left over"),
+        Some(1) if !rest.is_empty() => format!("{the} {} {one}", rest.join(" ")),
+        Some(_) if !rest.is_empty() => format!("{the} {} {many}", rest.join(" ")),
+        _ => format!("{the} {running} {one}"),
     }
 }
 

@@ -1272,7 +1272,14 @@ fn ready_made(i: &AItem, open: Option<&Open>) -> Vec<String> {
             if ready.iter().any(|p| p.checks_failed > 0) {
                 w.extend([brief::FIX_CHECKS, "Close it"]);
             } else if !ready.is_empty() {
-                w.extend(["Merge it once the checks pass", "Close it"]);
+                // Once the checks have passed there is nothing to wait for.
+                let passed = ready.iter().all(|p| p.checks_pending == 0);
+                let merge = if passed {
+                    "Merge it"
+                } else {
+                    "Merge it once the checks pass"
+                };
+                w.extend([merge, "Close it"]);
             }
             if o.running.is_some() {
                 w.push(brief::STOP_LEFT_RUNNING);
@@ -2565,16 +2572,20 @@ impl App {
                 self.set_status("already resolved: nothing sent", true, now);
                 return Action::None;
             }
-            // An agreed reply to an always-ask item asks once more, the risk named.
+            // An agreed reply to an always-ask item, or one the keyword screen hits, asks once
+            // more, naming what it would do.
             Some(i)
-                if i.always_ask
-                    && self
-                        .assistant
-                        .card
-                        .as_ref()
-                        .is_some_and(|c| c.agreed_on(&self.assistant.draft.text)) =>
+                if self
+                    .assistant
+                    .card
+                    .as_ref()
+                    .is_some_and(|c| c.agreed_on(&self.assistant.draft.text))
+                    && self.card_brief().is_some_and(|(_, b)| b.confirm.is_some()) =>
             {
-                let risk = risk_tag(&i).map_or_else(|| "always yours".to_owned(), |(r, _)| r);
+                let risk = self
+                    .card_brief()
+                    .and_then(|(_, b)| b.confirm)
+                    .unwrap_or_else(|| "always yours".to_owned());
                 self.assistant.confirm = Some(Confirm {
                     id,
                     label: item_label(&i),
@@ -4612,9 +4623,6 @@ fn risk_tag(i: &AItem) -> Option<(String, bool)> {
     })
 }
 
-/// An item's text in a row `width` wide, padded: what it asks (or what is open, from `open`)
-/// in `style`, a tag (a hard limit, or that the session kept working), then the grey tail
-/// ([`row_parts`]), which is cut first when the row is narrow.
 /// A row's `· I'd say "…"` this wide or less is kept whole (the question is cut instead).
 const SAY_WHOLE: usize = 40;
 /// What a row's question keeps at least when its "I'd say" is kept whole.
@@ -4622,6 +4630,9 @@ const MAIN_AT_LEAST: usize = 20;
 /// Fewer of the reply's characters than this on a row, and its "I'd say" is left off.
 const SAY_AT_LEAST: usize = 12;
 
+/// An item's text in a row `width` wide, padded: what it asks (or what is open, from `open`)
+/// in `style`, a tag (a hard limit, or that the session kept working), then the grey tail
+/// ([`row_parts`]), which is cut first when the row is narrow.
 fn text_spans(
     i: &AItem,
     open: Option<&Open>,

@@ -3527,7 +3527,7 @@ mod assistant {
                 // Its question names a deploy: no lean, however safe the rule.
                 "offer",
                 "offer",
-                "I'd do      No lean: it mentions \"",
+                "I'd do      No lean: a deploy is yours to decide.",
                 "the session stopped on an offer.",
             ),
             (
@@ -3547,7 +3547,7 @@ mod assistant {
             (
                 "silent_end",
                 "stopped partway",
-                "I'd do      No lean: it mentions \"",
+                "I'd do      No lean: a deploy is yours to decide.",
                 "the session stopped after an error, with work left.",
             ),
             (
@@ -5711,7 +5711,12 @@ mod assistant {
         );
         assert!(lean.ends_with("1-2 pick · b look"), "{lean}");
         let or = row_with(&lines, " Or ");
-        assert!(lines[or].contains("1  Merge it once the checks pass      2  Close it"));
+        // Its checks passed: nothing to wait for.
+        assert!(
+            lines[or].contains("1  Merge it      2  Close it"),
+            "{}",
+            lines[or]
+        );
         assert!(text.contains("b  look at #412"), "{text}");
         assert!(text.contains("x  take it off the list"), "{text}");
         row_with(&lines, " ── more ──");
@@ -5811,7 +5816,7 @@ mod assistant {
         );
         press(&mut a, KeyCode::Enter);
         assert_eq!(ch(&mut a, '1'), Action::None, "nothing is sent");
-        assert_eq!(a.assistant.draft.text, "Merge it once the checks pass");
+        assert_eq!(a.assistant.draft.text, "Merge it");
         assert!(a.assistant.writing());
         // A pick left as it was may be swapped for another.
         press(&mut a, KeyCode::Esc);
@@ -6690,9 +6695,11 @@ mod assistant {
         );
         row_with(&lines, "Needs you   Run the purge or hold it.");
         let say = row_with(&lines, "I'd say     \"Hold until Monday\"");
+        // The question names a deploy: sending it asks first, and says so.
         assert_eq!(
             lines[say + 1].trim(),
-            "Why: you held data deletions to a Monday the last 3 times."
+            "Why: you held data deletions to a Monday the last 3 times. This one deploys: I'll ask \
+             before sending."
         );
         assert!(!text.contains("rule of thumb"), "{text}");
         row_with(&lines, "2  Hold until Monday  ← I'd pick");
@@ -6915,7 +6922,7 @@ mod assistant {
         press(&mut a, KeyCode::Enter);
         let (_, lean, why) = brief_rows(&a);
         assert!(
-            lean.starts_with("do No lean: it mentions \"merge\", so it's yours to decide."),
+            lean.starts_with("do No lean: a merge is yours to decide."),
             "{lean}"
         );
         assert!(why.is_empty(), "{why}");
@@ -6936,7 +6943,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek));
         let lean = brief_rows(&a).1;
         assert!(
-            lean.starts_with("do No lean: it mentions \"deploy\""),
+            lean.starts_with("do No lean: a deploy is yours to decide."),
             "{lean}"
         );
         // Claude Code's suggested reply that deletes: none either.
@@ -6952,7 +6959,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek));
         let lean = brief_rows(&a).1;
         assert!(
-            lean.starts_with("do No lean: it mentions \"delete\""),
+            lean.starts_with("do No lean: deleting is yours to decide."),
             "{lean}"
         );
         // A habit to release, even sent the last 5 times: no lean.
@@ -7118,6 +7125,144 @@ mod assistant {
         let input = &lines[row_with(&lines, "❯ ")];
         assert!(!input.contains("All 4 PRs"), "{input}");
         assert!(!input.contains("tab to"), "{input}");
+    }
+
+    // ---- round 3: two tiers of risk ----
+
+    #[test]
+    fn a_habit_for_an_act_that_cant_be_undone_is_a_fact_not_a_lean() {
+        let mut v = stall_item(1, "s-l", "loose_ends");
+        v["habit"] = json!({"of": 4, "dismissed": 0, "answered": 4,
+                            "top_reply": "merge it", "top_count": 4});
+        let mut a = open_app(
+            vec![done_session(
+                "s-l",
+                vec![open_pr(412, "open", 14, 0, 0)],
+                None,
+            )],
+            vec![],
+            vec![v],
+        );
+        press(&mut a, KeyCode::Enter);
+        let (_, lean, why) = brief_rows(&a);
+        assert!(
+            lean.starts_with(
+                "do No lean: merging is yours to decide. You merged the last 4 like this (1)."
+            ),
+            "{lean}"
+        );
+        assert!(why.is_empty(), "{why}");
+        assert_eq!(a.assistant_ghost(), None);
+        assert_eq!(tab(&mut a), Action::None);
+        assert!(a.assistant.draft.is_empty());
+    }
+
+    #[test]
+    fn a_soft_word_keeps_the_lean_and_the_send_asks_first() {
+        let mut v = stall_item(1, "s-o", "offer");
+        v["question"] = json!("Want me to message the reviewers that #431 is ready?");
+        let mut a = open_app(vec![done_session("s-o", vec![], None)], vec![v], vec![]);
+        press(&mut a, KeyCode::Enter);
+        let (_, lean, _) = brief_rows(&a);
+        assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
+        let text: Vec<String> = lines_of(&a, 140, 45)
+            .iter()
+            .map(|l| l.trim().to_owned())
+            .collect();
+        assert!(
+            text.join(" ")
+                .contains("This one sends a message: I'll ask before sending."),
+            "{text:#?}"
+        );
+        assert_eq!(a.assistant_ghost().as_deref(), Some("Yes, go ahead"));
+        tab(&mut a);
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        let lines = lines_of(&a, 140, 45);
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("sends a message: send \"Yes, go ahead\"? y send · n cancel"),
+            "{}",
+            lines.last().unwrap()
+        );
+        assert_eq!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "Yes, go ahead".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_judges_held_reply_that_deploys_asks_before_it_is_sent() {
+        let mut a = card_app_with(
+            vec![card_item(1, "would_hold", |v| {
+                v["question"] = json!("Which way for the cleanup?");
+                v["reply"] = json!("Deploy without the purge");
+                v["reason"] = json!("keyword screen: deploy: the owner decides deploys");
+            })],
+            vec![],
+            vec![],
+        );
+        press(&mut a, KeyCode::Enter);
+        tab(&mut a);
+        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert!(a.assistant.confirming());
+        assert!(lines_of(&a, 140, 45)
+            .last()
+            .unwrap()
+            .contains("deploys: send \"Deploy without the purge\"? y send · n cancel"));
+        // n: nothing sent, the reply back on the line.
+        assert_eq!(ch(&mut a, 'n'), Action::None);
+        assert!(!a.assistant.confirming());
+        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
+        // y sends it.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "Deploy without the purge".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn what_the_session_said_alone_takes_no_lean_away() {
+        use pooltime_plugin::Peek;
+        let mut a = loose_card(vec![], Some("2 background shells"), 120);
+        a.assistant_card_peek(
+            1,
+            Some(Peek {
+                said: vec!["The stack is done: all 11 tickets are merged and deployed.".into()],
+                transcript: true,
+                ..Peek::default()
+            }),
+        );
+        let (_, lean, _) = brief_rows(&a);
+        assert!(
+            lean.starts_with(
+                "say \"Stop what you left running, unless something still needs it.\""
+            ),
+            "{lean}"
+        );
+    }
+
+    #[test]
+    fn leave_it_says_why() {
+        let a = loose_card(vec![], Some("1 monitor"), 12);
+        let (_, lean, why) = brief_rows(&a);
+        assert!(lean.starts_with("do Leave it."), "{lean}");
+        assert_eq!(
+            why,
+            "Why: it stopped 12m ago and its monitor is still working. A rule of thumb: at watch I \
+             haven't read it."
+        );
     }
 
     #[test]
