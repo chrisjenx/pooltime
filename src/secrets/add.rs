@@ -1,7 +1,10 @@
-//! `pooltime secrets add <collection> [--env FILE:NAME,…]… [--file PATH]…`: put keys from env
-//! files, and whole small files, into a collection (normally Deploy), using the **owner's own**
-//! `bw`, unlocked by the owner (`BW_SESSION` in the environment, never stored). It is what a move
-//! that found secrets missing from Deploy asks the owner to run on the source machine.
+//! `pooltime secrets add <collection> [NAME…] [--env FILE:NAME,…]… [--file PATH]…`: put keys
+//! typed in (at a hidden prompt, or one line each on stdin), keys from env files, and whole small
+//! files into a collection (normally Deploy), using the **owner's own** `bw`. With `BW_SESSION`
+//! set, that session is used; without, `add` runs `bw unlock --raw` itself (Touch ID through the
+//! desktop app, or the master password at the terminal), keeps the session in memory only and
+//! runs `bw lock` when done. It is what a move that found secrets missing from Deploy asks the
+//! owner to run on the source machine.
 //!
 //! Values go to `bw` only on its stdin (base64 JSON, as `bw encode` makes), never on argv; what
 //! `bw` prints back (the new item, value included) is never shown. An item already in the
@@ -9,7 +12,7 @@
 //! that is said, by name only (the two are compared by hash, in memory).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -24,13 +27,19 @@ use super::{envfile, file_item_name, valid_name, Secret, FILE_ITEM_MAX};
 /// How long one `bw` step may take.
 const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// What to do when there is no unlocked `bw`.
-pub const UNLOCK_FIRST: &str = "unlock your Bitwarden first: export BW_SESSION=\"$(bw unlock \
-     --raw)\" in this shell, then run this again (the session is never stored)";
+/// How long `bw unlock` may take: the owner touches the sensor or types the master password.
+const UNLOCK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What to do when `bw` says it is locked (a stale `BW_SESSION`).
+pub const UNLOCK_FIRST: &str = "your Bitwarden is locked: unset BW_SESSION and run this again; \
+     pooltime secrets add unlocks it itself (Touch ID or your master password) and locks it \
+     when done";
 
 /// What to add.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Spec {
+    /// Keys whose values are typed in, in order.
+    pub typed: Vec<String>,
     /// Env files (as given, and where they are) and the names to take from each.
     pub env: Vec<(String, PathBuf, Vec<String>)>,
     /// Files (as given, and where they are).
@@ -121,9 +130,105 @@ pub struct OwnerBw {
     pub private_state: PathBuf,
 }
 
+/// The owner's `bw` with its own data folder (never pooltime's private one) and no `BW_*` from
+/// this environment.
+fn owner_cmd(bw: &Path, private_state: &Path) -> Result<Command> {
+    let mut cmd = Command::new(bw);
+    for (k, _) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        if ks.starts_with("BW_") || ks == super::bw::PASSWORD_ENV {
+            cmd.env_remove(&k);
+        }
+    }
+    if std::env::var_os("BITWARDENCLI_APPDATA_DIR")
+        .is_some_and(|d| same_dir(Path::new(&d), private_state))
+    {
+        bail!(
+            "BITWARDENCLI_APPDATA_DIR points at pooltime's own Bitwarden folder: unset it, so \
+             your own bw is used"
+        );
+    }
+    Ok(cmd)
+}
+
+/// `bw unlock --raw` on the owner's own `bw`: Touch ID through the desktop app, or the master
+/// password asked on `tty` (bw asks on stderr, which is the terminal's). The session key it
+/// prints is kept in memory only.
+pub fn unlock(bw: &Path, private_state: &Path, tty: Stdio) -> Result<Secret> {
+    const FAILED: &str = "bw unlock failed (bw says why above): log in with bw login if you \
+         never have, or unlock it yourself (export BW_SESSION=\"$(bw unlock --raw)\") and run \
+         this again";
+    let mut cmd = owner_cmd(bw, private_state)?;
+    cmd.args(["unlock", "--raw"])
+        .stdin(tty)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = crate::util::spawn_retrying(&mut cmd).context("run bw unlock")?;
+    let mut pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(p) = pipe.as_mut() {
+            let _ = p.read_to_end(&mut b);
+        }
+        b
+    });
+    let status =
+        crate::util::wait_with_deadline(&mut child, UNLOCK_TIMEOUT, Duration::from_millis(50))
+            .context("wait for bw unlock")?;
+    let key = Secret::new(
+        String::from_utf8_lossy(&reader.join().unwrap_or_default())
+            .trim()
+            .to_owned(),
+    );
+    match status {
+        None => bail!(
+            "bw unlock did not finish within {}s",
+            UNLOCK_TIMEOUT.as_secs()
+        ),
+        Some(s) if !s.success() => bail!(FAILED),
+        Some(_) => {}
+    }
+    let k = key.expose();
+    if k.is_empty() || k.chars().any(char::is_whitespace) {
+        bail!("bw unlock printed no session key: {FAILED}");
+    }
+    Ok(key)
+}
+
+/// Runs `f` with the owner's `bw`: with `session` (the owner's `BW_SESSION`) when given, else
+/// unlocked here by [`unlock`] (asking on `tty()`) and locked again afterwards, whether `f`
+/// worked or not.
+pub fn with_owner<T>(
+    bw: PathBuf,
+    private_state: PathBuf,
+    session: Option<Secret>,
+    tty: impl FnOnce() -> Stdio,
+    out: &mut dyn Write,
+    f: impl FnOnce(&OwnerBw, &mut dyn Write) -> Result<T>,
+) -> Result<T> {
+    let unlocked = session.is_none();
+    let session = match session {
+        Some(s) => s,
+        None => unlock(&bw, &private_state, tty())?,
+    };
+    let owner = OwnerBw {
+        bw,
+        session,
+        private_state,
+    };
+    let r = f(&owner, out);
+    if unlocked {
+        match owner.step(&["lock"], None, &[]) {
+            Ok(_) => writeln!(out, "locked your Bitwarden again")?,
+            Err(e) => writeln!(out, "{e:#}; run bw lock yourself")?,
+        }
+    }
+    r
+}
+
 impl OwnerBw {
     fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Out> {
-        let mut cmd = Command::new(&self.bw);
+        let mut cmd = owner_cmd(&self.bw, &self.private_state)?;
         cmd.args(args)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -132,20 +237,6 @@ impl OwnerBw {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (k, _) in std::env::vars_os() {
-            let ks = k.to_string_lossy();
-            if ks.starts_with("BW_") || ks == super::bw::PASSWORD_ENV {
-                cmd.env_remove(&k);
-            }
-        }
-        if std::env::var_os("BITWARDENCLI_APPDATA_DIR")
-            .is_some_and(|d| same_dir(Path::new(&d), &self.private_state))
-        {
-            bail!(
-                "BITWARDENCLI_APPDATA_DIR points at pooltime's own Bitwarden folder: unset it, \
-                 so your own bw is used"
-            );
-        }
         cmd.env("BW_SESSION", self.session.expose())
             .env("BW_NOINTERACTION", "true");
         let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
@@ -229,7 +320,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// One thing to put in the collection.
-struct Entry {
+pub struct Entry {
     /// The item's name: a variable, or [`file_item_name`].
     name: String,
     /// What the owner is told it is.
@@ -239,18 +330,87 @@ struct Entry {
     file: bool,
 }
 
-/// Read every value first (so nothing is added when one is missing), then add each entry the
-/// collection lacks. Says what it did, by name only.
-pub fn add(
-    owner: &OwnerBw,
-    collection: &str,
-    spec: &Spec,
-    home: &Path,
-    out: &mut dyn Write,
-) -> Result<()> {
-    if spec.env.is_empty() && spec.files.is_empty() {
-        bail!("nothing to add: give --env FILE:NAME,… or --file PATH");
+/// Where the typed keys' values come from.
+pub enum Values<'a> {
+    /// Asked one by one (`NAME: `, not echoed).
+    Prompt(&'a mut dyn FnMut(&str) -> std::io::Result<String>),
+    /// One line per name, in order (stdin when it is not a terminal).
+    Lines(&'a mut dyn BufRead),
+}
+
+/// The typed names are variable names, and no name is given twice (typed or from an env file).
+fn check_names(spec: &Spec) -> Result<()> {
+    if let Some(bad) = spec.typed.iter().find(|n| !valid_name(n)) {
+        bail!("{bad:?} is not a variable name");
     }
+    let mut seen = BTreeMap::new();
+    let all = spec.env.iter().flat_map(|(_, _, ns)| ns).chain(&spec.typed);
+    for n in all {
+        if seen.insert(n.as_str(), ()).is_some() {
+            bail!("{n} is given twice");
+        }
+    }
+    Ok(())
+}
+
+/// A typed value with only its line ending taken off; never empty.
+fn typed_value(name: &str, raw: String) -> Result<Secret> {
+    let raw = Secret::new(raw);
+    let v = raw.expose();
+    let v = v.strip_suffix('\n').unwrap_or(v);
+    let v = v.strip_suffix('\r').unwrap_or(v);
+    if v.is_empty() {
+        bail!("no value given for {name}: nothing added");
+    }
+    Ok(Secret::new(v))
+}
+
+/// The typed keys' values, from `values`, in `names`' order.
+fn read_typed(names: &[String], values: Values) -> Result<Vec<(String, Secret)>> {
+    let mut got = Vec::with_capacity(names.len());
+    match values {
+        Values::Prompt(ask) => {
+            for n in names {
+                let raw = ask(n).map_err(|e| anyhow!("can't read {n}: {}", e.kind()))?;
+                got.push((n.clone(), typed_value(n, raw)?));
+            }
+        }
+        Values::Lines(r) => {
+            for n in names {
+                let mut buf = String::new();
+                let read = r.read_line(&mut buf);
+                let buf = Secret::new(buf);
+                if read.map_err(|e| anyhow!("can't read {n} from stdin: {}", e.kind()))? == 0 {
+                    bail!(
+                        "stdin has no line for {n}: give one value per name, one per line, in \
+                         order; nothing added"
+                    );
+                }
+                got.push((n.clone(), typed_value(n, buf.expose().to_owned())?));
+            }
+            let mut rest = Vec::new();
+            r.read_to_end(&mut rest)
+                .map_err(|e| anyhow!("can't read stdin: {}", e.kind()))?;
+            let rest = Secret::new(String::from_utf8_lossy(&rest).into_owned());
+            if !rest.expose().trim().is_empty() {
+                bail!(
+                    "stdin has more lines than the {} name(s) given: one value per name, in \
+                     order; nothing added",
+                    names.len()
+                );
+            }
+        }
+    }
+    Ok(got)
+}
+
+/// Every value to add, read before anything is added: env files' keys and files first (so a
+/// missing one fails before anything is asked), then the typed keys' values from `values`.
+pub fn entries(spec: &Spec, home: &Path, values: Values) -> Result<Vec<Entry>> {
+    if spec.typed.is_empty() && spec.env.is_empty() && spec.files.is_empty() {
+        bail!("nothing to add: give NAME…, --env FILE:NAME,… or --file PATH");
+    }
+    check_names(spec)?;
     let mut entries = Vec::new();
     for (shown, path, names) in &spec.env {
         let text = std::fs::read_to_string(path)
@@ -304,13 +464,32 @@ pub fn add(
             file: true,
         });
     }
+    if !spec.typed.is_empty() {
+        for (name, value) in read_typed(&spec.typed, values)? {
+            entries.push(Entry {
+                shown: name.clone(),
+                name,
+                value,
+                file: false,
+            });
+        }
+    }
     let mut seen = BTreeMap::new();
     for e in &entries {
         if seen.insert(e.name.clone(), ()).is_some() {
             bail!("{} is given twice", e.shown);
         }
     }
+    Ok(entries)
+}
 
+/// Adds each of `entries` the collection lacks. Says what it did, by name only.
+pub fn put(
+    owner: &OwnerBw,
+    collection: &str,
+    entries: &[Entry],
+    out: &mut dyn Write,
+) -> Result<()> {
     owner.step(&["sync"], None, &[])?;
     let cols: Vec<Collection> =
         serde_json::from_str(owner.step(&["list", "collections"], None, &[])?.trim())
@@ -351,7 +530,7 @@ pub fn add(
     }
 
     let mut added = 0;
-    for e in &entries {
+    for e in entries {
         if let Some(there) = have.get(&e.name) {
             if there
                 .as_ref()
@@ -398,7 +577,8 @@ pub fn add(
     }
     writeln!(
         out,
-        "done: {added} added. Machines read {collection} at once; move the session again."
+        "done: {added} added. Machines read {collection} at once (move a session again if one \
+         was waiting for these)."
     )?;
     Ok(())
 }
@@ -418,6 +598,8 @@ case "$1 $2" in
   "list collections") cat "$d/collections.json" ;;
   "list items") cat "$d/items.json" ;;
   "create item") n=$(ls "$d" | grep -c '^created'); cat > "$d/created-$n"; echo '{"id":"new"}' ;;
+  "unlock --raw") if [ -e "$d/unlock-fails" ]; then echo "Invalid master password." >&2; exit 1; fi; printf 'UNLOCKED-SESSION-FAKE' ;;
+  "lock "*) echo "Your vault is locked." ;;
   *) echo "unknown" >&2; exit 2 ;;
 esac
 "#;
@@ -443,6 +625,22 @@ esac
             private_state: t.path().join("private"),
         };
         (t, owner)
+    }
+
+    /// `entries` then `put`, as the command does.
+    fn add(
+        owner: &OwnerBw,
+        spec: &Spec,
+        home: &Path,
+        values: Values,
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        let entries = entries(spec, home, values)?;
+        put(owner, "Deploy", &entries, out)
+    }
+
+    fn no_input() -> std::io::Cursor<Vec<u8>> {
+        std::io::Cursor::new(Vec::new())
     }
 
     #[test]
@@ -473,6 +671,7 @@ esac
         .unwrap();
         std::fs::write(home.join(".state/signing.key"), [0u8, 1, 2, 250, 255]).unwrap();
         let spec = Spec {
+            typed: vec![],
             env: vec![(
                 "~/.infra.env".into(),
                 home.join(".infra.env"),
@@ -484,7 +683,14 @@ esac
             )],
         };
         let mut out = Vec::new();
-        add(&owner, "Deploy", &spec, &home, &mut out).unwrap();
+        add(
+            &owner,
+            &spec,
+            &home,
+            Values::Lines(&mut no_input()),
+            &mut out,
+        )
+        .unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(
             out.contains("added A_TOKEN (from ~/.infra.env) to Deploy"),
@@ -541,6 +747,7 @@ esac
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join(".x.env"), "A=1\n").unwrap();
         let spec = Spec {
+            typed: vec![],
             env: vec![(
                 "~/.x.env".into(),
                 home.join(".x.env"),
@@ -548,8 +755,254 @@ esac
             )],
             files: vec![],
         };
-        let err = add(&owner, "Deploy", &spec, &home, &mut Vec::new()).unwrap_err();
+        let err = add(
+            &owner,
+            &spec,
+            &home,
+            Values::Lines(&mut no_input()),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         assert_eq!(err.to_string(), "~/.x.env has no B");
         assert!(!t.path().join("log").exists(), "bw never ran");
+    }
+
+    fn typed(names: &[&str]) -> Spec {
+        Spec {
+            typed: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..Spec::default()
+        }
+    }
+
+    /// What `create item` got, decoded, in order.
+    fn created(t: &Path) -> Vec<serde_json::Value> {
+        (0..)
+            .map_while(|n| std::fs::read_to_string(t.join(format!("created-{n}"))).ok())
+            .map(|b64| {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .unwrap();
+                serde_json::from_slice(&raw).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typed_names_must_be_variables_and_given_once() {
+        let home = Path::new("/nonexistent-home");
+        let err = |spec: &Spec| {
+            entries(spec, home, Values::Lines(&mut no_input()))
+                .err()
+                .expect("refused")
+                .to_string()
+        };
+        assert_eq!(
+            err(&typed(&["my-key"])),
+            "\"my-key\" is not a variable name"
+        );
+        assert_eq!(err(&typed(&["1A"])), "\"1A\" is not a variable name");
+        assert_eq!(err(&typed(&["A", "A"])), "A is given twice");
+        let mut both = typed(&["A"]);
+        both.env
+            .push(("~/.x.env".into(), home.join(".x.env"), vec!["A".into()]));
+        assert_eq!(err(&both), "A is given twice");
+        assert!(err(&Spec::default()).starts_with("nothing to add"));
+    }
+
+    #[test]
+    fn stdin_lines_are_the_values_in_order_through_stdin_never_argv() {
+        let (t, owner) = stub();
+        let mut input = std::io::Cursor::new(b"VALUE-A-FAKE\r\nVALUE-B-FAKE".to_vec());
+        let mut out = Vec::new();
+        add(
+            &owner,
+            &typed(&["B_TOKEN", "A_TOKEN"]),
+            t.path(),
+            Values::Lines(&mut input),
+            &mut out,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("added B_TOKEN to Deploy"), "{out}");
+        assert!(out.contains("added A_TOKEN to Deploy"), "{out}");
+        assert!(!out.contains("VALUE-"), "{out}");
+        let c = created(t.path());
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            (&c[0]["name"], &c[0]["login"]["password"]),
+            (&json!("B_TOKEN"), &json!("VALUE-A-FAKE"))
+        );
+        assert_eq!(
+            (&c[1]["name"], &c[1]["login"]["password"]),
+            (&json!("A_TOKEN"), &json!("VALUE-B-FAKE"))
+        );
+        let log = std::fs::read_to_string(t.path().join("log")).unwrap();
+        assert!(!log.contains("VALUE-"), "no value on argv: {log}");
+    }
+
+    #[test]
+    fn a_typed_key_already_there_is_left_as_it_is() {
+        let (t, owner) = stub();
+        let mut out = Vec::new();
+        let mut ask = |_: &str| Ok("VALUE-NEW-FAKE".to_owned());
+        add(
+            &owner,
+            &typed(&["HAVE_IT"]),
+            t.path(),
+            Values::Prompt(&mut ask),
+            &mut out,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("HAVE_IT is in Deploy already, with a different value; left as it is"),
+            "{out}"
+        );
+        assert!(!out.contains("VALUE-NEW-FAKE"), "{out}");
+        assert!(created(t.path()).is_empty());
+    }
+
+    #[test]
+    fn empty_missing_or_extra_lines_add_nothing_and_never_show_a_value() {
+        let names = typed(&["A", "B", "C"]);
+        for (input, want) in [
+            (
+                &b"VALUE-1-FAKE\n\nVALUE-3-FAKE\n"[..],
+                "no value given for B",
+            ),
+            (
+                &b"VALUE-1-FAKE\n\r\nVALUE-3-FAKE\n"[..],
+                "no value given for B",
+            ),
+            (
+                &b"VALUE-1-FAKE\nVALUE-2-FAKE\n"[..],
+                "stdin has no line for C",
+            ),
+            (
+                &b"VALUE-1-FAKE\nVALUE-2-FAKE\nVALUE-3-FAKE\nVALUE-4-FAKE\n"[..],
+                "stdin has more lines than the 3 name(s) given",
+            ),
+        ] {
+            let mut r = std::io::Cursor::new(input.to_vec());
+            let err = entries(
+                &names,
+                Path::new("/nonexistent-home"),
+                Values::Lines(&mut r),
+            )
+            .err()
+            .expect("refused");
+            let msg = format!("{err:#} {err:?}");
+            assert!(msg.contains(want), "{msg}");
+            assert!(!msg.contains("VALUE-"), "{msg}");
+        }
+        // A trailing blank line is only the end of the input.
+        let mut r = std::io::Cursor::new(b"VALUE-1-FAKE\nVALUE-2-FAKE\nVALUE-3-FAKE\n\n".to_vec());
+        assert_eq!(
+            entries(&names, Path::new("/x"), Values::Lines(&mut r))
+                .unwrap()
+                .len(),
+            3
+        );
+        let mut ask = |n: &str| {
+            Ok(if n == "B" {
+                String::new()
+            } else {
+                "VALUE-FAKE".into()
+            })
+        };
+        let err = entries(&names, Path::new("/x"), Values::Prompt(&mut ask))
+            .err()
+            .expect("refused");
+        assert_eq!(err.to_string(), "no value given for B: nothing added");
+    }
+
+    /// Runs `with_owner` on the stub with `session`, `f` adding one typed key.
+    fn run_with_owner(
+        t: &tempfile::TempDir,
+        owner: &OwnerBw,
+        session: Option<Secret>,
+        fail: bool,
+    ) -> (Result<()>, String, String) {
+        let mut ask = |_: &str| Ok("VALUE-FAKE".to_owned());
+        let e = entries(&typed(&["NEW_KEY"]), t.path(), Values::Prompt(&mut ask)).unwrap();
+        let mut out = Vec::new();
+        let r = with_owner(
+            owner.bw.clone(),
+            owner.private_state.clone(),
+            session,
+            Stdio::null,
+            &mut out,
+            |o, out| {
+                put(o, "Deploy", &e, out)?;
+                if fail {
+                    bail!("failed after adding");
+                }
+                Ok(())
+            },
+        );
+        let log = std::fs::read_to_string(t.path().join("log")).unwrap_or_default();
+        (r, String::from_utf8(out).unwrap(), log)
+    }
+
+    #[test]
+    fn without_bw_session_it_unlocks_then_locks_again() {
+        let (t, owner) = stub();
+        let (r, out, log) = run_with_owner(&t, &owner, None, false);
+        r.unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines[0], "argv: unlock --raw | session=", "{log}");
+        assert!(
+            lines[1..]
+                .iter()
+                .all(|l| l.ends_with("session=UNLOCKED-SESSION-FAKE")),
+            "{log}"
+        );
+        assert_eq!(
+            *lines.last().unwrap(),
+            "argv: lock | session=UNLOCKED-SESSION-FAKE"
+        );
+        assert!(log.contains("argv: create item"), "{log}");
+        assert!(out.contains("added NEW_KEY to Deploy"), "{out}");
+        assert!(out.ends_with("locked your Bitwarden again\n"), "{out}");
+        assert!(!out.contains("UNLOCKED-SESSION-FAKE"), "{out}");
+    }
+
+    #[test]
+    fn it_locks_again_even_when_adding_failed() {
+        let (t, owner) = stub();
+        let (r, _, log) = run_with_owner(&t, &owner, None, true);
+        assert_eq!(r.unwrap_err().to_string(), "failed after adding");
+        assert!(
+            log.ends_with("argv: lock | session=UNLOCKED-SESSION-FAKE\n"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn with_bw_session_it_neither_unlocks_nor_locks() {
+        let (t, owner) = stub();
+        let (r, out, log) =
+            run_with_owner(&t, &owner, Some(Secret::new("OWNER-SESSION-FAKE")), false);
+        r.unwrap();
+        assert!(
+            !log.contains("unlock") && !log.contains("argv: lock"),
+            "{log}"
+        );
+        assert!(
+            log.lines()
+                .all(|l| l.ends_with("session=OWNER-SESSION-FAKE")),
+            "{log}"
+        );
+        assert!(!out.contains("locked"), "{out}");
+    }
+
+    #[test]
+    fn a_failed_unlock_adds_nothing_and_locks_nothing() {
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("unlock-fails"), "").unwrap();
+        let (r, _, log) = run_with_owner(&t, &owner, None, false);
+        let err = r.unwrap_err().to_string();
+        assert!(err.starts_with("bw unlock failed"), "{err}");
+        assert_eq!(log, "argv: unlock --raw | session=\n");
     }
 }

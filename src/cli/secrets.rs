@@ -52,10 +52,11 @@ pub enum SecretsCmd {
     },
     /// Run a command with a collection's keys in its environment, its output masked.
     Run(RunArgs),
-    /// Add keys from env files, and small files (a key file, up to 4 KiB), to a collection with
-    /// your own Bitwarden, unlocked first (BW_SESSION in the environment, never stored). What
-    /// a move that found secrets missing from Deploy asks you to run. Values reach bw only on
-    /// its stdin; an item already there is left as it is.
+    /// Add keys (typed in, or from env files) and small files (a key file, up to 4 KiB) to a
+    /// collection with your own Bitwarden: BW_SESSION when set, else it unlocks Bitwarden
+    /// itself (Touch ID or your master password) and locks it again when done; the session is
+    /// never stored. What a move that found secrets missing from Deploy asks you to run. Values
+    /// reach bw only on its stdin; an item already there is left as it is.
     Add(AddArgs),
     /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
     /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
@@ -84,11 +85,16 @@ pub struct RunArgs {
     pub cmd: Vec<String>,
 }
 
-/// `pooltime secrets add <collection> [--env FILE:NAME,…]… [--file PATH]…`.
+/// `pooltime secrets add <collection> [NAME…] [--env FILE:NAME,…]… [--file PATH]…`.
 #[derive(Debug, Args)]
 pub struct AddArgs {
     /// The collection, e.g. Deploy.
     pub collection: String,
+    /// Keys to type in, e.g. LINODE_TOKEN: each value is asked for at a hidden prompt, or, when
+    /// stdin is not a terminal, read from it, one line per name in order (pbpaste | pooltime
+    /// secrets add Deploy LINODE_TOKEN).
+    #[arg(value_name = "NAME")]
+    pub names: Vec<String>,
     /// An env file and the keys of it to add (repeatable), e.g. '~/.infra.env:API_TOKEN,DB_URL'.
     #[arg(long = "env", value_name = "FILE:NAME,...")]
     pub env: Vec<String>,
@@ -98,16 +104,17 @@ pub struct AddArgs {
     pub files: Vec<String>,
 }
 
-/// `add`: with the owner's unlocked `bw`.
+/// `add`: asks for the typed keys' values (on the terminal, not echoed, or one line each on
+/// stdin when it is not a terminal), then adds with the owner's `bw`, unlocking it here when
+/// `BW_SESSION` isn't set.
 fn add_with(a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
     use crate::secrets::add;
-    let session = std::env::var("BW_SESSION")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(Secret::new)
-        .ok_or_else(|| anyhow!(add::UNLOCK_FIRST))?;
+    use std::io::IsTerminal;
     let bw_bin = bw::find_bw().ok_or_else(|| anyhow!(bw::INSTALL_HINT))?;
-    let mut spec = add::Spec::default();
+    let mut spec = add::Spec {
+        typed: a.names.clone(),
+        ..add::Spec::default()
+    };
     for e in &a.env {
         let (file, names) = add::parse_env_arg(e)?;
         let path = add::expand(&file, home);
@@ -116,17 +123,37 @@ fn add_with(a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
     for f in &a.files {
         spec.files.push((f.clone(), add::expand(f, home)));
     }
-    let owner = add::OwnerBw {
-        bw: bw_bin,
-        session,
-        private_state: private_state.to_path_buf(),
+    let terminal = std::io::stdin().is_terminal();
+    let mut ask = |n: &str| rpassword::prompt_password(format!("{n}: "));
+    let mut lines;
+    let values = if terminal {
+        add::Values::Prompt(&mut ask)
+    } else {
+        lines = std::io::stdin().lock();
+        add::Values::Lines(&mut lines)
     };
-    add::add(
-        &owner,
-        &a.collection,
-        &spec,
-        home,
+    let entries = add::entries(&spec, home, values)?;
+    let session = std::env::var("BW_SESSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(Secret::new);
+    // bw asks for the master password on the terminal, even when the values came on stdin.
+    let tty = || {
+        if terminal {
+            std::process::Stdio::inherit()
+        } else {
+            std::fs::File::open("/dev/tty")
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null())
+        }
+    };
+    add::with_owner(
+        bw_bin,
+        private_state.to_path_buf(),
+        session,
+        tty,
         &mut std::io::stdout().lock(),
+        |owner, out| add::put(owner, &a.collection, &entries, out),
     )?;
     Ok(0)
 }
@@ -1214,6 +1241,30 @@ mod tests {
         );
         assert!(parse(&["run", "Deploy", "--"]).is_err(), "needs a command");
         assert!(parse(&["setup", "--stdin"]).is_ok());
+        let Some(Command::Secrets(SecretsCmd::Add(a))) = parse(&[
+            "add",
+            "Deploy",
+            "LINODE_TOKEN",
+            "B",
+            "--env",
+            "~/.x.env:C",
+            "--file",
+            "~/.k",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not add")
+        };
+        assert_eq!(
+            (a.collection.as_str(), a.names, a.env, a.files),
+            (
+                "Deploy",
+                vec!["LINODE_TOKEN".to_owned(), "B".to_owned()],
+                vec!["~/.x.env:C".to_owned()],
+                vec!["~/.k".to_owned()]
+            )
+        );
         assert!(parse(&["list"]).is_ok());
         assert!(parse(&["list", "Deploy"]).is_ok());
     }

@@ -1628,10 +1628,10 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
 - **Missing from Deploy.** Before it unpacks anything, the target checks Deploy. When something
   is missing, the move fails before its commit (the session carries on at the source) and says
   what by name, never by value, with the one command that adds exactly those from the files on
-  the source machine with your own Bitwarden, for example:
+  the source machine with your own Bitwarden (it unlocks Bitwarden itself, and locks it again),
+  for example:
 
   ```
-  export BW_SESSION="$(bw unlock --raw)"
   pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app-state/signing.key'
   ```
 

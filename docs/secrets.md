@@ -253,23 +253,38 @@ How items become keys:
   such files restored at that path, mode 0600, and the keys of the env files it uses merged into
   its env file there.
 
-**Adding keys and files from your own machine.** A move that finds what a session needs missing
-from Deploy prints the exact command to add it, to run where the files are, with your own
-Bitwarden (not the fleet account, which can only read):
+**Adding keys and files from your own machine.** Add a key by name, with your own Bitwarden (not
+the fleet account, which can only read); pooltime asks for its value without showing it:
 
 ```sh
-export BW_SESSION="$(bw unlock --raw)"     # your own vault, unlocked in this shell only
+pooltime secrets add Deploy LINODE_TOKEN   # LINODE_TOKEN: (hidden), then Touch ID
+pbpaste | pooltime secrets add Deploy LINODE_TOKEN
+```
+
+A move that finds what a session needs missing from Deploy prints the exact command to add it,
+to run where the files are:
+
+```sh
 pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app-state/signing.key'
 ```
 
-- `add <collection> [--env FILE:NAME,…]… [--file PATH]…` reads every value first (a name the
-  env file lacks, or a file over 2 KiB, adds nothing), then makes one Login item per key (named
-  as the key, the value as its password) and one Secure Note per file (`file:~/<path>`), in the
-  collection's organization. An item already there under the same name is left as it is; when
-  its value differs from yours, that is said by name (the two are compared by hash, in memory).
-- It uses your `bw` as it is set up (your own data folder, never pooltime's private one) with
-  the `BW_SESSION` you exported; pooltime never stores it. Values reach `bw` only on its stdin,
-  never on argv, and what `bw` prints back (the new item) is never shown.
+- `add <collection> [NAME…] [--env FILE:NAME,…]… [--file PATH]…` reads every value first (a
+  name the env file lacks, a file over 2 KiB, or an empty value adds nothing), then makes one
+  Login item per key (named as the key, the value as its password) and one Secure Note per file
+  (`file:~/<path>`), in the collection's organization. An item already there under the same name
+  is left as it is; when its value differs from yours, that is said by name (the two are
+  compared by hash, in memory). To change one, edit it in Bitwarden.
+- Each `NAME` (a variable name, such as `LINODE_TOKEN`) is asked for at a `NAME: ` prompt that
+  doesn't echo. When stdin is not a terminal, the values are read from it instead: one line per
+  name, in order (the line ending taken off; an empty line, a missing one or an extra one adds
+  nothing). The env files and files are read before anything is asked.
+- It uses your `bw` as it is set up (your own data folder, never pooltime's private one). With
+  `BW_SESSION` set, it uses that session. Without, it runs `bw unlock --raw` itself: Touch ID
+  through the Bitwarden desktop app when you have turned on biometric unlock for the CLI, else
+  your master password at the terminal (even when the values came on stdin). It keeps that
+  session in memory only and runs `bw lock` when done. pooltime never stores a session. Values
+  reach `bw` only on its stdin, never on argv, the environment, a file or a message, and what
+  `bw` prints back (the new item) is never shown.
 
 **Several projects.** Give each project its own collection (`Deploy-app`, `Deploy-site`) when
 their keys share names, such as two different `PLAY_STORE_KEY`s, and grant the fleet account
