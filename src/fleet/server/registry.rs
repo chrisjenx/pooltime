@@ -916,9 +916,15 @@ impl Registry {
                         .as_deref()
                         .and_then(crate::fleet::ssh::hostkey::valid_public)?,
                     online: self.online(e, now),
+                    location: e.report.location,
                 })
             })
             .collect()
+    }
+
+    /// `machine`'s location, as its agent last reported it.
+    pub fn location(&self, machine: &str) -> Option<crate::fleet::proto::MachineLocation> {
+        self.machines.get(machine).and_then(|e| e.report.location)
     }
 
     /// Whether a view may open an attach stream to `machine`: it is online and its agent opens

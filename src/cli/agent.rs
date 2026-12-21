@@ -2363,7 +2363,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                         );
                     } else if super::client::confirm(&super::secrets::guard_question(&d)).await? {
                         let machines = super::ssh::known_machines(paths);
-                        println!("{}", super::secrets::guard_install(&d, &machines));
+                        let locals = super::ssh::known_locals(paths);
+                        let fleet = crate::secrets::guard::Fleet {
+                            machines: &machines,
+                            locals: locals.as_deref(),
+                        };
+                        println!("{}", super::secrets::guard_install(&d, &fleet));
                     }
                 }
             }

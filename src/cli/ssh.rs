@@ -58,6 +58,15 @@ pub fn known_machines(paths: &Paths) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The fleet machines marked `local` (the owner's laptop) the last generated config lists;
+/// `None` before `pooltime ssh config` or `setup` has run with a pooltime that lists them.
+pub fn known_locals(paths: &Paths) -> Option<Vec<String>> {
+    let files = Files::in_home(&paths.home);
+    std::fs::read_to_string(&files.config)
+        .ok()
+        .and_then(|t| config::fleet_locals(&t))
+}
+
 /// Fetch the machines and write the files; what was written.
 pub async fn refresh(paths: &Paths) -> Result<(Files, Rendered)> {
     let creds = Creds::load(&paths.fleet_dir())?;
@@ -70,6 +79,7 @@ pub async fn refresh(paths: &Paths) -> Result<(Files, Rendered)> {
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
     let me = hosts.me.clone().or(creds.machine.clone());
+    let me_local = hosts.me_location == Some(crate::fleet::proto::MachineLocation::Local);
     let rendered = config::render(
         &hosts.hosts,
         &RenderOpts {
@@ -77,6 +87,8 @@ pub async fn refresh(paths: &Paths) -> Result<(Files, Rendered)> {
             pooltime_home: pooltime_home.as_deref(),
             known_hosts: &files.known_hosts,
             me: me.as_deref(),
+            me_local,
+            locations: hosts.locations,
             taken: &taken,
         },
     );
@@ -159,13 +171,18 @@ async fn setup(paths: &Paths, no_guard: bool) -> Result<i32> {
     }
     let mut code = 0;
     let machines = config::fleet_machines(&r.config);
+    let locals = config::fleet_locals(&r.config);
+    let names = crate::secrets::guard::Fleet {
+        machines: &machines,
+        locals: locals.as_deref(),
+    };
     if !no_guard {
         let fleet = paths.fleet_dir();
         let agent = crate::fleet::agent::config::AgentConfig::path(&fleet);
         if agent.exists() {
             let cfg = crate::fleet::agent::config::AgentConfig::load(&fleet)?;
             for dir in crate::cli::secrets::served_dirs(&cfg) {
-                let line = crate::cli::secrets::guard_install(&dir, &machines);
+                let line = crate::cli::secrets::guard_install(&dir, &names);
                 if line.starts_with('✗') {
                     code = 1;
                 }
