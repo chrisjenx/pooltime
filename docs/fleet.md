@@ -4040,7 +4040,9 @@ once; edit or delete it as you like.
 `src/fleet/agent/share.rs`), which tells every session, in any project, how to live on the fleet:
 machines are temporary, where lasting work goes, every file a session makes in its worktree's
 `.scratch/` and saved elsewhere as it goes when it couldn't be remade (a move carries the worktree
-and the conversation, nothing else), keys (a missing one: ask you,
+and the conversation, nothing else), how to show you a file (left in the worktree on its own
+machine and linked by its full path, in a type both the app and the view open, never copied to
+your laptop), keys (a missing one: ask you,
 then add it on your laptop through the tunnel, the value on stdin, for you to approve with Touch
 ID), sign-ins, sessions, headless tools, cleaning up, and other machines. In a shared folder,
 upgrade the machines together when a release changes the text: an older pooltime takes the newer text for

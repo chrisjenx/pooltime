@@ -58,6 +58,16 @@ run another OS, so be ready to reinstall and rebuild. `.scratch/` dies with the 
 what you couldn't remake to lasting storage (above) as you go, not at the end. Clone other repos
 outside your checkout (one inside blocks a move), and push them.
 
+**Showing the user a file.** They read you in pooltime's app or view, which fetch a file from the
+machine you run on. Your worktree is the only place to show files from (`.scratch/` is fine): make
+or copy it there, check it exists, and link each file by its full path:
+`[Home screen](/full/path/home.png)`. Never copy it to their laptop, link a folder or a path on
+another machine, or use `open` or a local server. Only these open in both: pictures (`png`,
+`jpg`, `gif`, `webp`, `svg`), `pdf`, `md`, text and code, `mp4`, `mp3`, `m4a`, and `html` that
+works without scripts or the web; 25 MB at most. Convert anything else. For more than a few
+pictures, link one `html` page that shows them (its files beside it, 40 and 12 MB at most). Keep
+them while the user may still look.
+
 **Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
 machines. `pooltime secrets list [<collection>]` shows what exists;
 `pooltime secrets run <collection> [--only NAME,...] -- <cmd>` runs a command with them in its
@@ -87,7 +97,8 @@ without Simulator.app, `--headless`).
 
 **Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
 `<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
-the fleet server. Use them for the task at hand, never for secrets (but to add a key, above).
+the fleet server. Use them for the task at hand, never to show the user a file (above), nor for
+secrets (but to add a key, above).
 
 **Blocked by this machine** (a missing key, tool or sign-in)? Check `pooltime secrets list` and
 `pooltime agent doctor` first.
@@ -111,6 +122,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "9d4fdc6716b36604f12ade78c480254e0861f72d55b696ed9f3fc971ec036be4",
     // Before every file a session makes stayed in its worktree (moves carry nothing else).
     "b666d6a2c782b400da52370345b6bacdd6a8655f021630db3ea0fa37816e6ffe",
+    // Before it said how to show the user a file.
+    "c4712c57ad51ceaff065fdb5d9b750851f26f771bc4b68ea39b5183480329f71",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1078,9 +1091,10 @@ mod tests {
     #[test]
     fn the_fleet_rule_stays_short_and_keeps_its_old_text() {
         // Every session reads it: raise this only on purpose (3400 until a missing key was
-        // added through the tunnel, 3800 until every file had to stay in the worktree).
+        // added through the tunnel, 3800 until every file had to stay in the worktree,
+        // 4000 until it said how to show the user a file).
         assert!(
-            FLEET_RULE_TEXT.len() < 4000,
+            FLEET_RULE_TEXT.len() < 4900,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1088,7 +1102,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "c4712c57ad51ceaff065fdb5d9b750851f26f771bc4b68ea39b5183480329f71"
+            "d09b9d1c3318b219d88b391e5ff737421f5b075d5e2906abdf2d1cba82f384db"
         );
     }
 

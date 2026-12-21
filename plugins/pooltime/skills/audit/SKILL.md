@@ -58,6 +58,10 @@ model the project must fit (the user's copy, even if they edited it). Without it
   cleanup, sockets), and installed tools with their own config and caches (`~/.cargo`, `~/.gradle`,
   `~/.config/gh`): they belong to the machine and are reinstalled on another, never moved. List
   the rest by path, size and last change; don't open secret-looking ones.
+- **Results the user can't open:** instructions, scripts, hooks or memory that hand over a file in
+  a way the fleet rule's "Showing the user a file" rules out: copying it to their laptop or
+  Desktop, `open`, a local server, a folder, a type neither viewer shows (an archive, an Office or
+  design file), or a path without checking the file is there.
 - **State with no lasting copy:** results, ledgers, databases or downloads that would be costly to
   remake and exist only on this disk, in `.scratch/` too.
 - **Status in memory:** PR or branch states, "in flight", "next steps", dated progress logs,
@@ -124,14 +128,17 @@ Decide wording and other edits to instruction files yourself and say what you de
   agreed: copy, check the copy, then remove the original. Leave alone, or ask again about, a file
   open in a process (`lsof <file>`), changed in the last day, or under a running session's job
   folder.
+- **Results the user can't open:** rewrite them to leave the file in the worktree and link it by its
+  full path, as the fleet rule says; have a script that makes many pictures also write one
+  `html` page showing them.
 - **State with no lasting copy:** give it a home the project already uses (git, its PR or issue,
   project storage) and have the instructions or the tool save to it periodically while it works,
   not only at the end, and say how to restore it: a session can be killed or its worktree deleted
   at any moment. No such storage: ask the user where.
 - **Running sessions:** message this project's other sessions (`ListAgents`, then `SendMessage`):
-  ask each to keep every new file in its worktree's `.scratch/` from now on; to list the files it
-  made outside its worktree; to ask its user (AskUserQuestion) before it moves or deletes any of
-  them or saves them anywhere others can see; to save what couldn't be remade to lasting storage
+  ask each to keep every new file in its worktree's `.scratch/` from now on, and to show their user
+  files only as the fleet rule says; to list the files it made outside its worktree; to ask its
+  user (AskUserQuestion) before it moves or deletes any of them or saves them anywhere others can see; to save what couldn't be remade to lasting storage
   once agreed; and to reply with what it moved where and what it left. Include these limits: leave
   alone files open in a process or used by another session, and list secret files by path and key
   names only.
