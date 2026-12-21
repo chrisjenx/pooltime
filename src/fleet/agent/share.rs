@@ -64,6 +64,11 @@ moves this one with its conversation, uncommitted work and schedules; `fleet_sto
 something or hand it work, on any machine, `SendMessage` it by the name `ListAgents` prints; it
 can answer the same way.
 
+**Run headless where nobody watches.** On a machine the user isn't at (a `remote` one in
+`fleet_machines`), start emulators, simulators and browsers without a window
+(`emulator -no-window`, `xcrun simctl boot` without opening Simulator.app, `--headless`): nobody
+would see the screen, and it saves memory and CPU. Show a window only where the user watches.
+
 **Other machines.** `pooltime ssh <machine> -- <cmd>` runs a command on another fleet machine, and
 `scp`/`rsync` to `<machine>.pooltime` copy files, for the task at hand and never for secrets.
 
