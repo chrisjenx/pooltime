@@ -249,6 +249,17 @@ pub struct Client {
     token: String,
 }
 
+/// A file, or part of one, from a machine ([`Client::file_part`]).
+#[derive(Clone, Debug)]
+pub struct FilePart {
+    pub bytes: bytes::Bytes,
+    /// The file really read, when the agent found it elsewhere than asked.
+    pub at: Option<String>,
+    /// The whole file's size, when only a part was asked for and sent; `None` means `bytes` is
+    /// the whole file.
+    pub size: Option<u64>,
+}
+
 impl Client {
     pub fn new(cfg: &ViewConfig) -> anyhow::Result<Client> {
         Ok(Client {
@@ -485,6 +496,19 @@ impl Client {
         path: &str,
         session: Option<&str>,
     ) -> anyhow::Result<(bytes::Bytes, Option<String>)> {
+        let got = self.file_part(machine, path, session, None).await?;
+        Ok((got.bytes, got.at))
+    }
+
+    /// [`Self::file`], or with `part` (offset, most bytes) only that part of it, with the whole
+    /// file's size. An older server or agent sends the whole file instead, without its size.
+    pub async fn file_part(
+        &self,
+        machine: &str,
+        path: &str,
+        session: Option<&str>,
+        part: Option<(u64, u64)>,
+    ) -> anyhow::Result<FilePart> {
         let mut path = format!(
             "/files/{}?path={}",
             crate::cli::client::seg(machine),
@@ -492,6 +516,9 @@ impl Client {
         );
         if let Some(s) = session.filter(|s| !s.is_empty()) {
             path += &format!("&session={}", crate::cli::client::seg(s));
+        }
+        if let Some((offset, len)) = part {
+            path += &format!("&offset={offset}&len={len}");
         }
         retry_rate_limited(|| async {
             let resp = self
@@ -501,12 +528,22 @@ impl Client {
                 .await
                 .context("reach the fleet server")?;
             let resp = Self::check(resp).await?;
-            let at = resp
-                .headers()
-                .get(crate::fleet::server::routes::FILE_PATH_HEADER)
-                .and_then(|v| v.to_str().ok())
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let at = header(crate::fleet::server::routes::FILE_PATH_HEADER)
+                .as_deref()
                 .and_then(percent_decoded);
-            Ok((resp.bytes().await?, at))
+            let size =
+                header(crate::fleet::server::routes::FILE_SIZE_HEADER).and_then(|v| v.parse().ok());
+            Ok(FilePart {
+                bytes: resp.bytes().await?,
+                at,
+                size,
+            })
         })
         .await
     }

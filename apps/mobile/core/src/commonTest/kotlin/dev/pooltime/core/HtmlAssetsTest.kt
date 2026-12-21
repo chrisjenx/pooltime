@@ -16,6 +16,8 @@ class HtmlAssetsTest {
         "/Users/me/src/site/mock/styles/fonts/a.woff2" to "FONT",
         "/Users/me/src/site/mock/app.js" to "console.log('</script>')",
         "/Users/me/src/site/shared/hero.jpg" to "JPG",
+        "/Users/me/src/site/mock/img/small.webp" to "WEBP1",
+        "/Users/me/src/site/mock/img/big.webp" to "WEBP2",
     ).mapValues { it.value.encodeToByteArray() }
 
     private val html = """
@@ -25,6 +27,7 @@ class HtmlAssetsTest {
         <script src="app.js"></script>
         </head><body>
         <img src="img/logo.svg" alt="logo"><img src="../shared/hero.jpg">
+        <picture><source srcset="img/small.webp 1x, img/big.webp 2x" type="image/webp"><img src="img/logo.svg"></picture>
         <img src="missing.png">
         <a href="img/bg.png">a link stays a link</a>
         <div style="background-image:url('img/bg.png')"></div>
@@ -40,8 +43,9 @@ class HtmlAssetsTest {
         assertTrue("data:image/png;base64," in r.html, "the stylesheet's background and the inline style")
         assertTrue("data:font/woff2;base64," in r.html, "the stylesheet's font, relative to the stylesheet")
         assertTrue("src=\"data:image/svg+xml;base64," in r.html)
-        assertFalse("data:image/jpeg" in r.html, "outside the page's folder: not fetched")
-        assertFalse("/Users/me/src/site/shared/hero.jpg" in asked)
+        assertTrue("data:image/jpeg" in r.html, "a sibling folder of the page's (the agent decides)")
+        assertTrue("/Users/me/src/site/shared/hero.jpg" in asked)
+        assertTrue(Regex("""srcset="data:image/webp;base64,[^ ]+ 1x, data:image/webp;base64,[^ ]+ 2x"""").containsMatchIn(r.html), r.html)
         assertTrue("https://cdn.example.com/x.css" in r.html, "remote stays (the viewer blocks it)")
         assertTrue("<a href=\"img/bg.png\">" in r.html, "links to pages are not assets")
         assertTrue("<script src=\"app.js\"></script>" in r.html, "scripts off: not fetched")
@@ -65,15 +69,16 @@ class HtmlAssetsTest {
     }
 
     @Test
-    fun onlyFilesInsideThePagesFolderAreFetched() = runTest {
+    fun onlyFilesInOrNearThePagesFolderAreFetched() = runTest {
         val asked = ArrayList<String>()
         val page = """
             <img src="/Users/me/.ssh/id_ed25519"><img src="file:///etc/hosts"><img src="../../../.aws/credentials">
+            <img src="../../../Pictures/me.png"><img src="../../../../../../x.png"><img src="../.git/a.png">
             <img src=".env"><img src="keys/server.pem"><img src=".git/config"><img src="a/.hidden/x.png">
             <img src="/Users/me/src/site/mock/img/ok.png"><img src="file:///Users/me/src/site/mock/img/ok2.png">
             <img src="img/../img/ok3.png"><img src=".env.example"><link rel="stylesheet" href="styles/evil.css">
         """.trimIndent()
-        val css = "a{background:url(/Users/me/.ssh/id_rsa)} b{background:url(../../secret.png)} c{background:url(../img/fine.png)}"
+        val css = "a{background:url(/Users/me/.ssh/id_rsa)} b{background:url(../../../../home.png)} c{background:url(../img/fine.png)} d{background:url(../../near.png)}"
         HtmlAssets.inline(page, this@HtmlAssetsTest.page, scripts = false) { p ->
             asked += p
             if (p.endsWith("evil.css")) css.encodeToByteArray() else "x".encodeToByteArray()
@@ -82,6 +87,7 @@ class HtmlAssetsTest {
             setOf(
                 "/Users/me/src/site/mock/img/ok.png", "/Users/me/src/site/mock/img/ok2.png", "/Users/me/src/site/mock/img/ok3.png",
                 "/Users/me/src/site/mock/styles/evil.css", "/Users/me/src/site/mock/img/fine.png",
+                "/Users/me/src/site/near.png",
             ),
             asked.toSet(),
         )

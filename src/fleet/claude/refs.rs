@@ -138,6 +138,32 @@ impl Refs {
         out
     }
 
+    /// The HTML pages this transcript names in `dir` or a folder at most `depth` below it
+    /// (absolute, folded), directly or relative to one of `cwds`, with how far below `dir` each
+    /// one's folder is.
+    pub fn pages_under(&self, dir: &Path, depth: usize, cwds: &[PathBuf]) -> Vec<(usize, PathBuf)> {
+        let below = |d: &Path| {
+            d.strip_prefix(dir)
+                .ok()
+                .map(|r| r.components().count())
+                .filter(|n| *n <= depth)
+        };
+        let mut out: Vec<(usize, PathBuf)> = Vec::new();
+        for (d, pages) in &self.pages {
+            if let Some(n) = below(d) {
+                out.extend(pages.iter().map(|p| (n, p.clone())));
+            }
+        }
+        for c in cwds {
+            for (rel, pages) in &self.relative_pages {
+                if let Some(n) = below(&c.join(rel)) {
+                    out.extend(pages.iter().map(|p| (n, c.join(p))));
+                }
+            }
+        }
+        out
+    }
+
     fn add_line(&mut self, line: &[u8], home: Option<&Path>) {
         each_ref(line, home, &mut |raw, at, from_text| {
             self.add(raw, at, from_text)
@@ -729,17 +755,22 @@ impl crate::fleet::agent::files::Referenced for SessionRefs {
         })
     }
 
-    fn pages_in(&self, dir: &Path) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = Vec::new();
+    fn pages_under(&self, dir: &Path, depth: usize) -> Vec<PathBuf> {
+        let mut all: Vec<(usize, PathBuf)> = Vec::new();
         for r in &self.files {
-            for p in r
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pages_in(dir, &self.cwds)
-            {
-                if !out.contains(&p) {
-                    out.push(p);
-                }
+            all.extend(
+                r.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pages_under(dir, depth, &self.cwds),
+            );
+        }
+        // Nearest first, then by folder, each folder's pages in the order they were named, so the
+        // same pages are looked into each time.
+        all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.parent().cmp(&b.1.parent())));
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (_, p) in all {
+            if !out.contains(&p) {
+                out.push(p);
             }
         }
         out

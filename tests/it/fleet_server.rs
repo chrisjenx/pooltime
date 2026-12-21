@@ -2859,6 +2859,8 @@ async fn a_file_request_carries_the_session_when_the_view_names_one() {
             FleetCommand::ReadFile {
                 path: "/Users/me/mocks/spec.md".into(),
                 session_id: session.map(str::to_owned),
+                offset: None,
+                len: None,
             },
             "{query}"
         );
