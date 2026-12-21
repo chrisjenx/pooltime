@@ -634,7 +634,10 @@ For a machine whose agent reports the `attach` capability, the view needs only i
 keys, `authorized_keys` or `~/.ssh/config`. The agent runs `claude attach <job>` in a PTY and the
 server relays the terminal between the two (one small frame per keystroke, no batching). The view
 names only the session; the agent picks the command, profile and folder from its own state, and
-nothing the view sends reaches a shell. `[attach] enabled = false` in the machine's `agent.toml`
+nothing the view sends reaches a shell. Of the view's environment only its terminal goes along:
+`TERM`, `COLORTERM=truecolor` when it says so, and `TERM_PROGRAM` with its version (Claude Code
+turns on the keys that tell Shift+Enter from Enter only in a terminal it knows by that name, such
+as iTerm2). `[attach] enabled = false` in the machine's `agent.toml`
 turns it off there (the machine stops reporting `attach` and the view then uses ssh if it has a
 target, else cannot open sessions on it). A machine on an older pooltime, or any machine behind a
 fleet server older than the relay (it doesn't list `attach` in its capabilities), is opened over
