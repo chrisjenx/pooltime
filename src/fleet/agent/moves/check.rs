@@ -12,12 +12,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use tokio::sync::watch;
 
-use super::{conversation, deps, git, home, ignored, pack, ship, source, target, tree, MoveCtx};
+use super::{
+    conversation, deps, git, gitssh, home, ignored, pack, ship, source, target, tree, MoveCtx,
+};
 use crate::fleet::claude::rewind::{checkout_top, parse_version, TESTED_BELOW, TESTED_FROM};
 use crate::fleet::proto::{
-    valid_github_project, CheckFinding, CheckKind, MoveEstimate, MoveSurvey,
+    valid_github_project, CheckFinding, CheckKind, GitRoutes, GitSurvey, MoveEstimate, MoveSurvey,
 };
 
 /// The oldest git the move code runs on (`rev-parse --path-format`).
@@ -114,20 +117,26 @@ impl Running {
 }
 
 /// [`crate::fleet::proto::Command::MoveSurvey`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SurveyCmd {
+    pub move_id: String,
     pub session_id: String,
+    /// The machine it would move to.
+    pub to: String,
     /// The home folders it uses would go too.
     pub deps: bool,
     /// The files would go with rsync.
     pub rsync: bool,
     /// The whole work tree would go ([`super::tree`]).
     pub tree: bool,
+    /// The commits would go with git over these routes ([`super::gitssh`]).
+    pub git: Option<GitRoutes>,
 }
 
 /// [`crate::fleet::proto::Command::MoveCheck`].
 #[derive(Clone, Debug, Default)]
 pub struct CheckCmd {
+    pub move_id: String,
     pub session_id: String,
     pub from: String,
     pub profile: Option<String>,
@@ -137,6 +146,8 @@ pub struct CheckCmd {
     pub rsync: bool,
     /// The whole work tree would go ([`super::tree`]).
     pub tree: bool,
+    /// The commits would go with git over these routes ([`super::gitssh`]).
+    pub git: Option<GitRoutes>,
 }
 
 fn only(f: CheckFinding) -> MoveSurvey {
@@ -222,6 +233,7 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
     };
     let (cfg, home, profiles) = (prof.dir.clone(), ctx.home.clone(), ctx.profile_dirs());
     let deploy = ctx.deploy_compare.clone();
+    let (routes, to, move_id, at) = (cmd.git, cmd.to.clone(), cmd.move_id.clone(), cwd.clone());
     let run = tokio::task::spawn_blocking(move || {
         let _hold = hold;
         let places = SurveyPlaces {
@@ -234,7 +246,12 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
     });
     // A blocking task can't be stopped: one over its time is left to end by itself.
     match tokio::time::timeout(STEP_TIMEOUT, run).await {
-        Ok(Ok(s)) => s,
+        Ok(Ok(mut s)) => {
+            if let Some(routes) = routes {
+                s.git = Some(git_survey(ctx, &to, &move_id, routes, &at).await);
+            }
+            s
+        }
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "move check: the survey stopped");
             only(CheckFinding::note(
@@ -244,6 +261,98 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
         }
         Err(_) => only(too_long("reading the checkout", &ctx.machine)),
     }
+}
+
+/// Whether this machine reaches `machine` over fleet SSH and its agent serves a move's
+/// commits there ([`gitssh::probe`]): why not, for a finding (no paths).
+pub(super) async fn probe_machine(ctx: &MoveCtx, machine: &str) -> Result<(), String> {
+    let Some(ship) = ctx.ship.clone() else {
+        return Err(format!(
+            "ssh is not set up on {} ([shell] is off, or ssh is missing)",
+            ctx.machine
+        ));
+    };
+    let moves = ctx.state_dir.join(super::DIR);
+    let dir = crate::fleet::tls::create_private_dir(&moves)
+        .and_then(|()| {
+            tempfile::Builder::new()
+                .prefix("probe-")
+                .tempdir_in(&moves)
+                .map_err(anyhow::Error::from)
+        })
+        .map_err(|e| super::server_note(&format!("{e:#}")))?;
+    let probed = async {
+        let ssh = ship.git_ssh(dir.path(), machine).await?;
+        gitssh::probe(&ssh).await
+    };
+    match tokio::time::timeout(STEP_TIMEOUT, probed).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            tracing::info!(error = %format!("{e:#}"), "move check: ssh to {machine}");
+            Err(super::server_note(&ship::reason_of(&e)))
+        }
+        Err(_) => Err("ssh did not answer in time".into()),
+    }
+}
+
+/// The source's look at the git ways for a move to `to` over `routes` of the session working
+/// in `cwd`: ssh to the target (when it may push there), whether its commit is on the git
+/// remote, and else whether the remote takes the move's temporary branch (`push --dry-run`).
+async fn git_survey(
+    ctx: &MoveCtx,
+    to: &str,
+    move_id: &str,
+    routes: GitRoutes,
+    cwd: &Path,
+) -> GitSurvey {
+    let mut g = GitSurvey::default();
+    if routes.push {
+        match probe_machine(ctx, to).await {
+            Ok(()) => g.push_ssh = Some(true),
+            Err(e) => {
+                g.push_ssh = Some(false);
+                g.why
+                    .push(format!("{} can't reach {to} over ssh: {e}", ctx.machine));
+            }
+        }
+    }
+    let (c, mid) = (cwd.to_path_buf(), move_id.to_owned());
+    let remote = tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, Option<String>)> {
+        let top = checkout_top(&c)?.context("not in a git checkout")?;
+        let head = super::git_out(&top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let branch = super::git_out(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+        let remote = git::remote_of(&top, branch.as_deref());
+        // As the remote says now: a remote-tracking branch may be stale.
+        if gitssh::on_remote(&top, &head, &remote).unwrap_or(false) {
+            return Ok((true, None));
+        }
+        let pushed = gitssh::push_dry_run(&top, &remote, &head, &mid);
+        Ok((
+            false,
+            Some(pushed.err().map(|e| format!("{e:#}")).unwrap_or_default()),
+        ))
+    });
+    match tokio::time::timeout(STEP_TIMEOUT, remote).await {
+        Ok(Ok(Ok((on, dry)))) => {
+            g.on_remote = on;
+            if let Some(err) = dry {
+                g.remote_push = Some(err.is_empty());
+                if !err.is_empty() {
+                    g.why.push(format!(
+                        "the git remote takes no push from {}: {}",
+                        ctx.machine,
+                        super::server_note(&err)
+                    ));
+                }
+            }
+        }
+        Ok(Ok(Err(e))) => {
+            tracing::info!(error = %format!("{e:#}"), "move check: the git remote");
+            g.why.push("the git remote could not be checked".into());
+        }
+        Ok(Err(_)) | Err(_) => g.why.push("the git remote did not answer in time".into()),
+    }
+    g
 }
 
 /// Where a survey looks.
@@ -486,6 +595,23 @@ pub async fn check(ctx: &MoveCtx, cmd: CheckCmd, hold: Arc<Hold>) -> Vec<CheckFi
             ),
         )),
     }
+    // How the commits would go: the target's ssh to the source first.
+    let git_way = match cmd.git {
+        Some(routes) => {
+            let fetch = match routes.fetch {
+                true => Some(probe_machine(ctx, &cmd.from).await),
+                false => None,
+            };
+            Some(gitssh::way_finding(
+                &cmd.from,
+                &ctx.machine,
+                routes,
+                fetch.as_ref(),
+                cmd.survey.as_ref().and_then(|s| s.git.as_ref()),
+            ))
+        }
+        None => None,
+    };
     let git_version = git_version().await;
     let repos = (ctx.repos)();
     let (machine, clone_root, state_dir, home) = (
@@ -519,6 +645,7 @@ pub async fn check(ctx: &MoveCtx, cmd: CheckCmd, hold: Arc<Hold>) -> Vec<CheckFi
         }
         Err(_) => out.push(too_long("looking at the repo and disk", &ctx.machine)),
     }
+    out.extend(git_way);
     out
 }
 
@@ -1283,9 +1410,7 @@ mod tests {
         };
         let c = SurveyCmd {
             session_id: SID.into(),
-            deps: false,
-            rsync: false,
-            tree: false,
+            ..Default::default()
         };
         let s = survey_checkout(&places, &c, &wt);
         assert_eq!(s.branch.as_deref(), Some("feat"));
@@ -1358,9 +1483,9 @@ notes/
         };
         let c = SurveyCmd {
             session_id: SID.into(),
-            deps: false,
             rsync: true,
             tree: true,
+            ..Default::default()
         };
         let s = survey_checkout(&places, &c, &app);
         assert!(blocking(&s.findings).is_empty(), "{:?}", s.findings);

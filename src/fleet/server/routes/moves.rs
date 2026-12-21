@@ -16,7 +16,8 @@ use super::uploads::uploads;
 use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::claude::rewind::{parse_version, TESTED_BELOW, TESTED_FROM};
 use crate::fleet::proto::{
-    capability, valid_move_id, CheckFinding, CheckKind, MoveStep, UploadRequest, UploadStatus,
+    capability, valid_move_id, CheckFinding, CheckKind, GitRoutes, MoveStep, UploadRequest,
+    UploadStatus,
 };
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::moves::{abort_refusal, new_move_id, MoveEvent, MoveRecord, SOURCE_AWAY};
@@ -202,6 +203,7 @@ pub(crate) fn start_move(
             req.force,
         )?;
         let named = reg.repo_name(&to, &repo);
+        let has_repo = named.is_some();
         let clone = reg.clone_for(&to, &repo);
         if named.is_none() {
             if clone.is_none() {
@@ -249,6 +251,24 @@ pub(crate) fn start_move(
         rec.tree = [&rec.from, &rec.to]
             .iter()
             .all(|m| reg.has_capability(m, capability::MOVE_TREE));
+        // The commits go with git when both ends can. The routes trust allows are what the
+        // check probes (the target fetching from the source, the source pushing into the
+        // target when it has the repo); the way is what the check found, never trust alone.
+        if [&rec.from, &rec.to]
+            .iter()
+            .all(|m| reg.has_capability(m, capability::MOVE_GIT_SSH))
+        {
+            let label = crate::fleet::ssh::machine_label;
+            rec.git = Some(GitRoutes {
+                fetch: reg
+                    .ssh_allowed(&rec.from, Some(&rec.to), &label(&rec.to), now)
+                    .is_ok(),
+                push: has_repo
+                    && reg
+                        .ssh_allowed(&rec.to, Some(&rec.from), &label(&rec.from), now)
+                        .is_ok(),
+            });
+        }
         // Checked before the session is told anything, when the target can.
         rec.check = reg.has_capability(&rec.to, capability::MOVE_CHECK);
         rec.close_target = reg.has_capability(&rec.to, capability::MOVE_CLOSE);

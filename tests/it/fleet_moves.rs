@@ -109,6 +109,8 @@ async fn report_step(
         skipped: Vec::new(),
         started_job: step == MoveStep::Running,
         kept: false,
+        git_ask: false,
+        git_pushed: None,
     }];
     assert_eq!(f.report(token, &r).await.status(), 200);
 }
@@ -196,6 +198,7 @@ async fn move_returns_202_with_id() {
             deps: false,
             rsync: false,
             tree: false,
+            git: None,
         }]
     );
     let (code, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
@@ -251,6 +254,7 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
             deps: true,
             rsync: false,
             tree: false,
+            git: None,
         }]
     );
     // No `to` at all works the same.
@@ -338,6 +342,40 @@ async fn the_whole_tree_goes_only_when_both_ends_can() {
 }
 
 #[tokio::test]
+async fn the_commits_go_with_git_only_when_both_ends_can_and_trust_alone_picks_no_way() {
+    use pooltime::fleet::proto::{GitPlan, GitWay};
+    let git_mover = |name: &str, allow_from: &[&str]| {
+        let mut r = rsync_mover(name, allow_from);
+        r.capabilities.push("move_git_ssh".into());
+        r
+    };
+    // Both take shells from each other, but no check said ssh works: not known (the target
+    // tries ssh, then the git remote, and the pack carries the commits' bundle).
+    for (laptop_from, mini_from) in [(&[][..], &[][..]), (&["mini-2"][..], &["mini-2"][..])] {
+        let (f, laptop, mini, view) = fleet(true).await;
+        f.report(&laptop, &git_mover("laptop", laptop_from)).await;
+        f.report(&mini, &git_mover("mini-1", mini_from)).await;
+        let FleetCommand::MoveStart { git, .. } = start_of(&f, &laptop, &view).await else {
+            panic!("not a start");
+        };
+        assert_eq!(
+            git,
+            Some(GitPlan {
+                way: GitWay::Unknown,
+                repo: Some("app".into())
+            })
+        );
+    }
+
+    // An older target (no move_git_ssh): the bundle, and the field is left out for older agents.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &git_mover("laptop", &[])).await;
+    f.report(&mini, &rsync_mover("mini-1", &[])).await;
+    let start = start_of(&f, &laptop, &view).await;
+    assert!(serde_json::to_value(&start).unwrap().get("git").is_none());
+}
+
+#[tokio::test]
 async fn an_abort_before_the_commit_tells_both_sides() {
     let (f, laptop, mini, view) = fleet(true).await;
     let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
@@ -396,6 +434,8 @@ async fn an_abort_the_source_never_heard_of_ends_by_move_id() {
         skipped: Vec::new(),
         started_job: false,
         kept: false,
+        git_ask: false,
+        git_pushed: None,
     }];
     assert_eq!(f.report(&laptop, &r).await.status(), 200);
     let (_, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
@@ -540,6 +580,8 @@ async fn a_full_move_commits_when_the_target_is_prepared() {
         skipped: Vec::new(),
         started_job: true,
         kept: false,
+        git_ask: false,
+        git_pushed: None,
     }];
     f.report(&mini, &running).await;
     assert_eq!(
@@ -604,6 +646,8 @@ async fn a_failed_move_shows_its_error_on_the_row() {
         skipped: Vec::new(),
         started_job: false,
         kept: false,
+        git_ask: false,
+        git_pushed: None,
     }];
     f.report(&laptop, &r).await;
     report_step(

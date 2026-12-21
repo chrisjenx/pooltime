@@ -125,7 +125,7 @@ fn without_credentials(url: &str) -> String {
 }
 
 /// The remote a branch's upstream is on, else `origin`.
-fn remote_of(top: &Path, branch: Option<&str>) -> String {
+pub(super) fn remote_of(top: &Path, branch: Option<&str>) -> String {
     branch
         .and_then(|b| out(top, &["config", &format!("branch.{b}.remote")]))
         .filter(|r| r != ".")
@@ -291,7 +291,7 @@ pub fn objects_bytes(top: &Path) -> u64 {
 }
 
 /// The moving ref of a session's move.
-fn moving_ref(session_id: &str, move_id: &str) -> String {
+pub(super) fn moving_ref(session_id: &str, move_id: &str) -> String {
     format!("refs/pooltime/moving/{session_id}/{move_id}")
 }
 
@@ -484,6 +484,61 @@ pub fn bundle(state: &CodeState, out_file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Pin the session's commit for a move whose commits go with git
+/// ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]): `state`'s moving ref
+/// (`refs/pooltime/moving/<session>/<move>`) is kept even when the work tree is clean, at HEAD
+/// then, so the target can fetch it by name. The cleanup and an abort remove it as they remove
+/// a WIP ref.
+pub fn pin(state: &mut CodeState, move_id: &str, session_id: &str) -> Result<()> {
+    if !valid_id(move_id) {
+        bail!("not a move id");
+    }
+    if !valid_job_id(session_id) {
+        bail!("not a session id");
+    }
+    let name = moving_ref(session_id, move_id);
+    let at = state.wip.clone().unwrap_or_else(|| state.head.clone());
+    let top = state.top.clone();
+    match out(&top, &["rev-parse", "--verify", "--quiet", &name]) {
+        Some(c) if c == at => {}
+        Some(old) => _ = run(&top, &["update-ref", &name, &at, &old])?,
+        None => _ = run(&top, &["update-ref", &name, &at, ""])?,
+    }
+    state.wip_ref = Some(name);
+    Ok(())
+}
+
+/// Write to `out_file` a `git bundle` of only the session's work-in-progress commit (its
+/// pinned ref, without HEAD's history): what the pack carries when the commits go with git.
+/// `false` (nothing written) when the work tree is clean.
+pub fn bundle_wip(state: &CodeState, out_file: &Path) -> Result<bool> {
+    let Some(wip) = &state.wip else {
+        return Ok(false);
+    };
+    let top = state.top.as_path();
+    let r = state
+        .wip_ref
+        .as_deref()
+        .filter(|r| r.starts_with("refs/pooltime/moving/"))
+        .context("no work-in-progress ref")?;
+    if out(top, &["rev-parse", "--verify", "--quiet", r]).as_deref() != Some(wip.as_str()) {
+        bail!("the work-in-progress ref is gone");
+    }
+    let out_file = std::path::absolute(out_file).context("the bundle's path")?;
+    let out_str = out_file
+        .to_str()
+        .context("a bundle path that isn't UTF-8")?;
+    let not = format!("^{}", state.head);
+    run(top, &["bundle", "create", "-q", out_str, r, &not])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&out_file, std::fs::Permissions::from_mode(0o600))
+            .context("making the bundle private")?;
+    }
+    Ok(true)
+}
+
 /// Whether `branch` is checked out in any worktree of `repo`.
 fn checked_out(repo: &Path, branch: &str) -> Result<bool> {
     let list = run(repo, &["worktree", "list", "--porcelain"])?;
@@ -639,7 +694,17 @@ fn ancestor(repo: &Path, a: &str, b: &str) -> bool {
 
 /// Verify the bundle at `bundle` against `repo` and fetch it, its refs kept under
 /// `refs/pooltime/incoming/<name>/`; the session's HEAD and WIP commits must then be there.
+///
+/// No bundle at `bundle` (the commits came with git, [`super::gitssh`], and the work tree was
+/// clean): the commits must be in `repo` already.
 fn fetch_bundle(repo: &Path, bundle: &Path, state: &CodeState, name: &str) -> Result<()> {
+    if std::fs::symlink_metadata(bundle).is_err() {
+        for c in std::iter::once(&state.head).chain(&state.wip) {
+            run(repo, &["cat-file", "-e", &format!("{c}^{{commit}}")])
+                .context("the session's commits are not in the repo")?;
+        }
+        return Ok(());
+    }
     let bundle = std::path::absolute(bundle).context("the bundle's path")?;
     let bundle = bundle.to_str().context("a bundle path that isn't UTF-8")?;
     let verify = crate::fleet::git::command()
@@ -656,7 +721,11 @@ fn fetch_bundle(repo: &Path, bundle: &Path, state: &CodeState, name: &str) -> Re
         );
     }
     let mut refspecs = vec![format!("+refs/*:refs/pooltime/incoming/{name}/*")];
-    if state.branch.is_none() {
+    // A detached HEAD is in the bundle by name, but for the work-in-progress commit's alone
+    // ([`bundle_wip`]: HEAD's commits came with git).
+    let heads = run(repo, &["bundle", "list-heads", bundle])?;
+    let has_head = heads.lines().any(|l| l.ends_with(" HEAD"));
+    if state.branch.is_none() && has_head {
         refspecs.push(format!("+HEAD:refs/pooltime/incoming/{name}/HEAD"));
     }
     let mut args = vec!["fetch", "-q", "--no-tags", "--no-write-fetch-head", bundle];

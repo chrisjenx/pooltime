@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use super::registry::MoveOverlay;
 use super::FleetState;
 use crate::fleet::proto::{
-    CheckFinding, Command, CommandResult, MoveProgress, MoveSide, MoveStep, MoveSurvey, Moving,
-    PackRef, Skipped, UploadState,
+    CheckFinding, CheckKind, Command, CommandResult, GitPlan, GitPushed, GitRoutes, GitWay,
+    MoveProgress, MoveSide, MoveStep, MoveSurvey, Moving, PackRef, Skipped, UploadState,
 };
 
 /// How long each machine has to answer its part of a move's check, from when it was first
@@ -141,6 +141,22 @@ pub struct MoveRecord {
     /// the source is asked to (and the check measures the whole tree).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tree: bool,
+    /// Both machines send the commits with git
+    /// ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]), over these SSH routes (the git
+    /// remote is always the last way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitRoutes>,
+    /// When the source was last asked to put the commits on the git remote for the target
+    /// ([`Command::MoveGitPush`]).
+    #[serde(
+        default,
+        with = "humantime_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub git_asked_at: Option<SystemTime>,
+    /// The source's answer, passed on to the target ([`Command::MoveGitPushed`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_answer: Option<GitPushed>,
     /// The target checks the move before the session is told anything
     /// ([`crate::fleet::proto::capability::MOVE_CHECK`]): the move starts at
     /// [`MoveStep::Checking`].
@@ -317,6 +333,9 @@ impl MoveRecord {
             deps: false,
             rsync: false,
             tree: false,
+            git: None,
+            git_asked_at: None,
+            git_answer: None,
             check: false,
             close_target: false,
             kept: false,
@@ -376,7 +395,22 @@ impl MoveRecord {
             deps: self.deps,
             rsync: self.rsync,
             tree: self.tree,
+            git: self.git.map(|_| GitPlan {
+                way: self.git_way(),
+                repo: self.repo.clone(),
+            }),
         }
+    }
+
+    /// The way the commits go first: the one the check found, else not known (the target
+    /// tries ssh, then the commits' bundle the pack carries, then the git remote). Trust
+    /// between the machines alone says nothing of whether ssh works.
+    pub fn git_way(&self) -> GitWay {
+        self.findings
+            .iter()
+            .filter(|f| f.kind == CheckKind::GitPath && !f.blocking)
+            .find_map(|f| f.way)
+            .unwrap_or(GitWay::Unknown)
     }
 
     /// The command the move starts with, and the side it goes to: the check's first question
@@ -407,6 +441,7 @@ impl MoveRecord {
             deps: self.deps,
             rsync: self.rsync,
             tree: self.tree,
+            git: self.git,
         }
     }
 
@@ -421,6 +456,7 @@ impl MoveRecord {
             survey: self.survey.clone(),
             rsync: self.rsync,
             tree: self.tree,
+            git: self.git,
         }
     }
 
@@ -841,6 +877,17 @@ fn from_source(
         }
         return;
     }
+    // The source's answer to the target's ask for the commits on the git remote: passed on.
+    if let Some(answer) = p.git_pushed.clone() {
+        if r.git_asked_at.is_some() && r.git_answer.is_none() {
+            r.git_answer = Some(answer.clone());
+            let cmd = Command::MoveGitPushed {
+                move_id: r.id.clone(),
+                answer,
+            };
+            send(r, MoveSide::Target, cmd, now, out);
+        }
+    }
     match p.step {
         MoveStep::WindingDown | MoveStep::Stopping | MoveStep::Packing | MoveStep::Uploading
             if pre_upload(r.state) =>
@@ -962,6 +1009,27 @@ fn from_target(
     if r.uploaded_at.is_none() {
         // It was never asked to unpack.
         return;
+    }
+    // The commits came neither over ssh nor from the git remote: the source is asked to put
+    // them there, and its answer passed on, each again while the target still waits.
+    if p.git_ask && target_progress(p.step) {
+        match r.git_answer.clone() {
+            Some(answer) if due(r.target_sent_at, now, resend) => {
+                let cmd = Command::MoveGitPushed {
+                    move_id: r.id.clone(),
+                    answer,
+                };
+                send(r, MoveSide::Target, cmd, now, out);
+            }
+            None if due(r.git_asked_at, now, resend) => {
+                r.git_asked_at = Some(now);
+                let cmd = Command::MoveGitPush {
+                    move_id: r.id.clone(),
+                };
+                send(r, MoveSide::Source, cmd, now, out);
+            }
+            _ => {}
+        }
     }
     match p.step {
         s if target_progress(s) => {
@@ -1561,6 +1629,8 @@ impl FleetState {
                         skipped: Vec::new(),
                         started_job: side == MoveSide::Target && rec.target_started,
                         kept: false,
+                        git_ask: false,
+                        git_pushed: None,
                     };
                     let ev = match side {
                         MoveSide::Source => MoveEvent::SourceReport(p),
@@ -1750,6 +1820,8 @@ mod tests {
             skipped: Vec::new(),
             started_job: false,
             kept: false,
+            git_ask: false,
+            git_pushed: None,
         }
     }
 
@@ -1792,6 +1864,8 @@ mod tests {
                         Command::MoveGo { .. } => "go",
                         Command::MoveFinish { .. } => "finish",
                         Command::MoveAbort { .. } => "abort",
+                        Command::MoveGitPush { .. } => "git push",
+                        Command::MoveGitPushed { .. } => "git pushed",
                         _ => "other",
                     },
                 )),
@@ -1839,6 +1913,47 @@ mod tests {
         // Reported again: sent once.
         let (_, a) = advance(&r, uploaded_event(), t0() + MIN);
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn a_target_without_the_commits_has_the_source_put_them_on_the_remote() {
+        use crate::fleet::proto::GitRemote;
+        let asking = |at: SystemTime, r: &MoveRecord| {
+            let mut p = progress(MoveSide::Target, MoveStep::Unpacking);
+            p.git_ask = true;
+            advance(r, MoveEvent::TargetReport(p), at)
+        };
+        // The target asks: the source is told to push, once until the resend is due.
+        let (r, a) = asking(t0() + MIN, &uploaded());
+        assert_eq!(sends(&a), vec![s("laptop", "git push")]);
+        assert_eq!(r.git_asked_at, Some(t0() + MIN));
+        let (r, a) = asking(t0() + MIN + Duration::from_secs(5), &r);
+        assert!(sends(&a).is_empty(), "{a:?}");
+        let (r, a) = asking(t0() + MIN + RESEND_EVERY, &r);
+        assert_eq!(sends(&a), vec![s("laptop", "git push")]);
+        // The source's answer goes to the target, once; again only while it still waits.
+        let answer = GitPushed {
+            how: GitRemote::Pushed,
+            note: None,
+        };
+        let mut p = progress(MoveSide::Source, MoveStep::Uploaded);
+        p.git_pushed = Some(answer.clone());
+        let at = t0() + 3 * MIN + RESEND_EVERY;
+        let (r, a) = advance(&r, MoveEvent::SourceReport(p.clone()), at);
+        assert_eq!(sends(&a), vec![s("mini-1", "git pushed")]);
+        assert_eq!(r.git_answer, Some(answer));
+        let (r, a) = advance(&r, MoveEvent::SourceReport(p), at + MIN);
+        assert!(sends(&a).is_empty(), "{a:?}");
+        let (_, a) = asking(at + MIN + RESEND_EVERY, &r);
+        assert_eq!(sends(&a), vec![s("mini-1", "git pushed")]);
+        // An answer nobody asked for goes nowhere.
+        let mut p = progress(MoveSide::Source, MoveStep::Uploaded);
+        p.git_pushed = Some(GitPushed {
+            how: GitRemote::Failed,
+            note: None,
+        });
+        let (r, a) = advance(&uploaded(), MoveEvent::SourceReport(p), t0() + MIN);
+        assert!(sends(&a).is_empty() && r.git_answer.is_none(), "{a:?}");
     }
 
     #[test]
@@ -2638,6 +2753,44 @@ mod tests {
 
     fn note(text: &str) -> CheckFinding {
         CheckFinding::note(crate::fleet::proto::CheckKind::Destination, text)
+    }
+
+    #[test]
+    fn the_commits_go_the_way_the_check_found_else_a_way_not_known() {
+        let git_of = |r: &MoveRecord| match r.start_command() {
+            Command::MoveStart { git, .. } => git,
+            c => panic!("{c:?}"),
+        };
+        // An older end: no git (the bundle).
+        let mut r = rec();
+        assert_eq!(git_of(&r), None);
+        let routes = |fetch, push| GitRoutes { fetch, push };
+        // No check said: not known, whatever trust allows (the bundle goes too).
+        for (fetch, push) in [(true, true), (false, true), (false, false)] {
+            r.git = Some(routes(fetch, push));
+            assert_eq!(git_of(&r).unwrap().way, GitWay::Unknown);
+        }
+        assert_eq!(git_of(&r).unwrap().repo, r.repo);
+        // The check found the target can't fetch, the source can push: pushed.
+        r.git = Some(routes(true, true));
+        r.findings.push(note("a new worktree"));
+        r.findings
+            .push(CheckFinding::git_way(GitWay::Push, "git: laptop pushes"));
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Push);
+        r.findings = vec![CheckFinding::git_way(GitWay::Pack, "git: in the pack")];
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Pack);
+        // A way this build doesn't know is not known.
+        r.findings = vec![CheckFinding::git_way(GitWay::Unknown, "git: ?")];
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Unknown);
+        // The survey and the check are asked about the same routes.
+        let Command::MoveSurvey { git, .. } = r.survey_command() else {
+            panic!()
+        };
+        assert_eq!(git, Some(routes(true, true)));
+        let Command::MoveCheck { git, .. } = r.check_command() else {
+            panic!()
+        };
+        assert_eq!(git, Some(routes(true, true)));
     }
 
     #[test]

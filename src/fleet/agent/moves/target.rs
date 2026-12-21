@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -273,6 +274,47 @@ async fn unpack_steps(
     };
 
     let repo = find_repo(ctx, rec, cmd, code.github.as_deref()).await?;
+    if let Some(way) = manifest.extra.git {
+        // The commits come with git ([`super::gitssh`]): here before anything uses them.
+        rec.step = MoveStep::Unpacking;
+        rec.detail = Some("bringing the session's commits".into());
+        rec.incoming_repo = Some(repo.clone());
+        ctx.save(rec)?;
+        let bundle = dir.join("code.bundle");
+        let b = super::gitssh::Bring {
+            repo: &repo,
+            move_id: &id,
+            code: &code,
+            way,
+            from: &cmd.from,
+            ssh_dir: &ctx.file(&id, "gitssh"),
+            bundle: &bundle,
+        };
+        let how = match super::gitssh::bring(&b, ctx.ship.as_deref()).await? {
+            super::gitssh::Brought::Here(how) => how,
+            super::gitssh::Brought::Ask => {
+                // Not over ssh, not on the git remote: the source is asked to put them there
+                // (through the server), the pack's bundle the last way.
+                let answer = ctx.file(&id, GIT_ANSWER);
+                rec.git_ask = true;
+                rec.detail = Some(format!(
+                    "asking {} to put the session's commits on the git remote",
+                    cmd.from
+                ));
+                ctx.save(rec)?;
+                let got = wait_answer(&answer, ctx.timing.git_answer_wait).await;
+                rec.git_ask = false;
+                rec.detail = Some("bringing the session's commits".into());
+                ctx.save(rec)?;
+                let how = super::gitssh::after_asking(&b, got.as_ref()).await;
+                let _ = std::fs::remove_file(&answer);
+                how?
+            }
+        };
+        tracing::info!(move_id = %id, "the session's commits: {how}");
+        rec.detail = None;
+        ctx.save(rec)?;
+    }
     let root = repo.join(".claude").join("worktrees");
     if let (Some(h), Some(a), false) = (rec.home.clone(), rec.home_applied.clone(), rec.applied) {
         // A return home cut off (an agent restart): undone, then tried again.
@@ -520,6 +562,8 @@ async fn unpack_steps(
         .await?;
     let _ = std::fs::remove_file(&pack_file);
     let _ = std::fs::remove_file(ctx.file(&id, "unpack.json"));
+    // A source's push for it is taken: its note and hooks go (the refs stay with the move's).
+    super::gitssh::forget_push(&ctx.state_dir, &id, false);
     rec.step = MoveStep::Prepared;
     rec.detail = None;
     ctx.save(rec)
@@ -1156,6 +1200,16 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
             tracing::warn!(move_id = %rec.id, "{e:#}");
         }
     }
+    // The commits the move brought ([`super::gitssh`]), and what a source pushed for it.
+    if let Some(repo) = rec.incoming_repo.take() {
+        drop_incoming(&repo, &rec.id);
+        if let Err(e) = ctx.save(rec) {
+            tracing::warn!(move_id = %rec.id, "{e:#}");
+        }
+    }
+    super::gitssh::forget_push(&ctx.state_dir, &rec.id, true);
+    let _ = std::fs::remove_file(ctx.file(&rec.id, GIT_ANSWER));
+    rec.git_ask = false;
     undo_deps(ctx, rec);
     if let Ok(p) = ctx.profile(rec.profile.as_deref()) {
         for f in rec.installed.drain(..) {
@@ -1714,6 +1768,38 @@ fn with_deps_note(note: String, extra: &str) -> String {
     match note.rfind(LAST) {
         Some(i) if !extra.is_empty() => format!("{}{extra}{}", &note[..i], &note[i..]),
         _ => format!("{note}{extra}"),
+    }
+}
+
+/// The target's copy of the source's answer to [`crate::fleet::proto::Command::MoveGitPush`]
+/// (`<id>.gitanswer`), while the unpack waits for it.
+const GIT_ANSWER: &str = "gitanswer";
+
+/// `MoveGitPushed`: the source's answer to the unpack's ask for the commits on the git remote,
+/// kept for the unpack waiting for it ([`wait_answer`]).
+pub fn git_pushed(
+    ctx: &Arc<MoveCtx>,
+    id: &str,
+    answer: &crate::fleet::proto::GitPushed,
+) -> Result<()> {
+    let rec = ctx.moves.get(id).context("this machine has no such move")?;
+    if rec.side != MoveSide::Target || rec.finished() {
+        bail!("this machine is not waiting for the move's commits");
+    }
+    write_json(&ctx.file(id, GIT_ANSWER), answer)
+}
+
+/// Wait at most `limit` for the source's answer at `path` ([`git_pushed`]).
+async fn wait_answer(path: &Path, limit: Duration) -> Option<crate::fleet::proto::GitPushed> {
+    let began = std::time::Instant::now();
+    loop {
+        if let Ok(a) = read_json(path) {
+            return Some(a);
+        }
+        if began.elapsed() >= limit {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

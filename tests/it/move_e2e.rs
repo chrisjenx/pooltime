@@ -13,7 +13,11 @@
 //! checkout, a detached HEAD, a branch with no upstream, a dirty main checkout on the target, a
 //! target main checkout ahead, a repo the target lacks, a round trip home, and a handover asking
 //! to wait for instructions. Both agents are this build, so every one moves the whole work
-//! tree (`move_tree`); `e2e_whole_tree` looks at what that carries, leaves and cleans up.
+//! tree (`move_tree`); `e2e_whole_tree` looks at what that carries, leaves and cleans up. The
+//! commits go with git (`move_git_ssh`). Neither agent takes shells, so they come in the pack's
+//! bundle (`e2e_commits_in_the_pack_when_no_git_way_works`, the remote unreachable too), or,
+//! when that bundle can't apply on the mini, through the rig's bare remote on a temporary
+//! branch the mini asks for (`e2e_commits_through_the_remote`).
 
 mod rig;
 
@@ -180,6 +184,102 @@ async fn e2e_no_upstream() {
     assert_eq!(git(&there, &["rev-parse", "HEAD"]), head);
     laptop_worktree_gone(&rig, &s, &wt);
     rig.records_closed(&id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_commits_through_the_remote() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    // Without `[shell]`, and the pack's bundle can't apply on the mini: the laptop's view of
+    // the remote's `main` is stale, at an unpushed commit neither the mini nor the remote has,
+    // and the bundle is cut there. So the mini asks the laptop (through the server) for the
+    // remote: the unpushed commits go on a temporary branch the mini deletes once it has them;
+    // the work in progress never goes there.
+    let origin = PathBuf::from(git(rig.laptop.repo(), &["remote", "get-url", "origin"]));
+    let wt = worktree(&rig, "feat");
+    let first = commit(&wt, "first.txt");
+    let head = commit(&wt, "local.txt");
+    let repo = rig.laptop.repo();
+    git(repo, &["update-ref", "refs/remotes/origin/main", &first]);
+    git(
+        repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let s = rig.start_session(&wt).await;
+    rig.add_wip(&s);
+
+    let id = move_done(&rig, &s, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    rig.has_wip(&there);
+    assert_eq!(git(&there, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(
+            &origin,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+        ),
+        "refs/heads/main",
+        "a temporary branch, or the session's own, is left on the remote"
+    );
+    // That is the way they came: the mini says so.
+    let said = read(&rig.mini.log);
+    assert!(
+        said.contains(
+            "the session's commits: fetched from the git remote's temporary branch, pushed when \
+             asked"
+        ),
+        "the commits did not come through the remote:\n{}",
+        tail_of(&said)
+    );
+    laptop_worktree_gone(&rig, &s, &wt);
+    rig.records_closed(&id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_commits_in_the_pack_when_no_git_way_works() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    // The laptop's remote can't be reached, and no ssh: the check says the commits go in the
+    // pack, and the mini takes them from its bundle.
+    let origin = PathBuf::from(git(rig.laptop.repo(), &["remote", "get-url", "origin"]));
+    let wt = worktree(&rig, "feat");
+    let head = commit(&wt, "local.txt");
+    let gone = rig.laptop.repo().with_file_name("gone.git");
+    git(
+        rig.laptop.repo(),
+        &["remote", "set-url", "origin", gone.to_str().unwrap()],
+    );
+    let s = rig.start_session(&wt).await;
+    rig.add_wip(&s);
+
+    let id = move_done(&rig, &s, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    rig.has_wip(&there);
+    assert_eq!(git(&there, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(
+            &origin,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+        ),
+        "refs/heads/main"
+    );
+    let said = read(&rig.mini.log);
+    assert!(
+        said.contains("the session's commits: in the pack's bundle"),
+        "the commits did not come in the pack:\n{}",
+        tail_of(&said)
+    );
+    laptop_worktree_gone(&rig, &s, &wt);
+    rig.records_closed(&id).await;
+}
+
+/// The last lines of a log, for a failure.
+fn tail_of(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(60)..].join("\n")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

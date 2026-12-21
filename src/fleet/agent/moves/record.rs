@@ -178,6 +178,28 @@ pub struct AgentMove {
     /// ([`super::stale`]), for the note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homes_note: Option<String>,
+    /// Source: the commits go with git ([`crate::fleet::proto::capability::MOVE_GIT_SSH`] on
+    /// both ends: [`super::gitssh`]), first the way this plan says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<crate::fleet::proto::GitPlan>,
+    /// Source: the pack carries the commits' bundle as for an older agent, a safety net: the
+    /// session's commit could not be seen on the git remote, or no way was known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_bundle: bool,
+    /// Source: what it did when the target asked it to put the commits on the git remote
+    /// ([`crate::fleet::proto::Command::MoveGitPush`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_pushed: Option<crate::fleet::proto::GitPushed>,
+    /// Target: it waits for the source to put the commits on the git remote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_ask: bool,
+    /// Source: how the commits went, said with the upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_note: Option<String>,
+    /// Target: the repo the move fetched the session's commits into (its
+    /// `refs/pooltime/incoming/<move>/` refs go when the move is undone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_repo: Option<PathBuf>,
     /// When this agent first heard of the move (older records: the epoch).
     #[serde(default = "epoch")]
     pub created_at: SystemTime,
@@ -273,6 +295,12 @@ impl AgentMove {
             kept: false,
             kept_job: None,
             homes_note: None,
+            git: None,
+            git_bundle: false,
+            git_pushed: None,
+            git_ask: false,
+            git_note: None,
+            incoming_repo: None,
             created_at: SystemTime::now(),
             updated_at: SystemTime::now(),
         }
@@ -313,6 +341,8 @@ impl AgentMove {
             skipped: self.skipped.clone(),
             started_job: self.started_job,
             kept: self.kept,
+            git_ask: self.git_ask,
+            git_pushed: self.git_pushed.clone(),
         }
     }
 }
@@ -360,6 +390,14 @@ pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
         // Files a source sent with rsync that the move never took.
         dir.join(format!("{id}.{}", super::inbox::EXT)),
     ]
+}
+
+/// The record of move `id` in `dir`, when there is one that reads.
+pub(super) fn load(dir: &Path, id: &str) -> Option<AgentMove> {
+    let bytes = std::fs::read(path_of(dir, id).ok()?).ok()?;
+    serde_json::from_slice::<AgentMove>(&bytes)
+        .ok()
+        .filter(|m| m.id == id)
 }
 
 /// Every record in `dir`; one that can't be read is skipped (and said once in the log).

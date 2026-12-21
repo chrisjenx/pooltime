@@ -112,6 +112,11 @@ pub struct Extra {
     /// this declares ([`super::tree`]). Only for a target that takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<super::tree::Tree>,
+    /// The commits go with git ([`super::gitssh`]), first this way; the bundle holds only the
+    /// work-in-progress commit (none when the work tree is clean). Only for a target that takes
+    /// it ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<crate::fleet::proto::GitWay>,
 }
 
 /// What a source copied into the target's inbox with rsync, checked there before it is used.
@@ -298,16 +303,22 @@ pub fn write_files(
     deps: &[(PathBuf, PathBuf)],
     out: &Path,
 ) -> Result<u64> {
-    write_capped(
-        manifest,
-        bundle,
-        Some(top),
-        files,
-        conv,
-        deps,
-        out,
-        PACK_MAX,
-    )
+    write_files_within(manifest, bundle, top, files, conv, deps, out, PACK_MAX)
+}
+
+/// [`write_files`] within `cap` bytes (an [`OverCap`] past it).
+#[allow(clippy::too_many_arguments)]
+pub fn write_files_within(
+    manifest: &Manifest,
+    bundle: Option<&Path>,
+    top: &Path,
+    files: &[PathBuf],
+    conv: &[(PathBuf, PathBuf)],
+    deps: &[(PathBuf, PathBuf)],
+    out: &Path,
+    cap: u64,
+) -> Result<u64> {
+    write_capped(manifest, bundle, Some(top), files, conv, deps, out, cap)
 }
 
 #[allow(clippy::too_many_arguments)]
