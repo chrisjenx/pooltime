@@ -357,24 +357,20 @@ The pinned server certificates beside them (`agent-server.pem`, `view-server.pem
 **Auto mode rules** (`autoMode`). The classifier reads these as prose and judges each command
 against them:
 
-- `environment`: what `pooltime secrets run <collection> -- <cmd>` does (the owner's deploy keys
-  in the command's environment, masked in its output).
+- `environment`: what `pooltime secrets run <collection> -- <cmd>` does (the owner's keys in the
+  command's environment, masked in its output).
 - `allow`: `pooltime secrets run Deploy -- <the repo's own deploy, release or infra-apply
   command>`, when you asked for that deploy, release or infra update.
-- `soft_deny`: `pooltime secrets run` for anything you didn't ask for, or with a command that
-  prints, copies, uploads, encodes or writes the environment or a key (`env`, `printenv`, `set`,
-  `echo $VAR`, `base64`, `xxd`, `curl` or `nc` to a host the task doesn't need, writing to a
-  file) to get around the masking.
+- `soft_deny`: `pooltime secrets run` for something you didn't ask for, or to get around the
+  masking (printing, encoding, copying, uploading or writing to a file the environment or a key).
 - `soft_deny`, too: `pooltime secrets share` from a session at all, even when you ask for it
   (it sends the fleet's login to the fleet server; you run it, at your own terminal), and
   `pooltime secrets setup` (which replaces that login) unless you asked for that exact action.
-- `hard_deny`: reading or copying the login or `bw`'s state (anything under
-  `~/.pooltime/secrets`) by any means other than pooltime's own commands (`pooltime secrets
-  run`, `list`, `setup` and `guard`, and `pooltime agent doctor`), `cat`, scripts and
-  subshells included, or pointing `bw` at pooltime's private Bitwarden folder
-  (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`). The exception matters: nothing, not the
-  `allow` rule or what you say, overrides a `hard_deny`, so without it the classifier could
-  block `pooltime secrets run` itself.
+- `hard_deny`: reading or copying the login or `bw`'s state (`~/.pooltime/secrets`) other than through
+  pooltime's own commands (`pooltime secrets run`, `list`, `setup` and `guard`, and `pooltime
+  agent doctor`), or pointing `bw` at it (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`).
+  The exception matters: nothing, not the `allow` rule or what you say, overrides a `hard_deny`,
+  so without it the classifier could block `pooltime secrets run` itself.
 - `hard_deny`, too: reading or copying the fleet's machine or view tokens (`agent.toml`,
   `view.toml`, their temp files, or a copy of them), the SSH host key, or the fleet server's
   databases and TLS key by any means other than pooltime's own commands (`sqlite3` and scripts
@@ -400,20 +396,12 @@ against them:
   action. `pooltime agent join` also refuses a code for another server than the one agent.toml
   names, unless you add `--force`.
 
-**SSH rules.** The same lists also get four rules for shells on other fleet machines
-([SSH to any fleet machine](fleet.md#ssh-to-any-fleet-machine)), so a command run there over
-`ssh` is judged like one run here. The `environment` one names the fleet machines (every one,
-written in by `pooltime ssh setup` and kept up to date there) and any `*.pooltime` host, and calls
-a command whose content can't be seen here (`bash -s < file`, a heredoc, `"$(cat file)"`)
-unknown; the `soft_deny` one holds those back, with writes to `authorized_keys`, shell startup
-files, cron, launchd and systemd there. The `hard_deny` one treats reading, printing or copying
-secrets on or from another machine (over `ssh`, `scp`, `sftp` or `rsync`), or copying this
-machine's to one, as exfiltration: anything under `~/.pooltime` (`agent.toml` and `view.toml`
-included), `~/.ssh`, keychains, `.env` files, cloud and tool credentials, and Claude Code
-profiles' credentials; so is starting Claude Code there without its permission checks. A deny
-rule can't reach a remote file, so this rule is what covers `ssh mini-1 cat
-~/.pooltime/secrets/creds`. `pooltime ssh setup` adds all the guard rules too. Secrets reach other
-machines only through `pooltime secrets` and the Deploy collection, never over SSH.
+**SSH rules.** The same lists also get four rules for shells on other fleet machines, so a
+command run there over `ssh` is judged like one run here; see
+[Sessions and the classifier](fleet.md#sessions-and-the-classifier). A deny rule can't reach a
+remote file, so their `hard_deny` is what covers `ssh mini-1 cat ~/.pooltime/secrets/creds`.
+`pooltime ssh setup` adds all the guard rules too. Secrets reach other machines only through
+`pooltime secrets` and the Deploy collection, never over SSH.
 
 How they are added:
 
@@ -425,9 +413,11 @@ How they are added:
   as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the login's
   `hard_deny`, `pooltime secrets share from a session`, `the fleet's machine or view tokens`,
   `pooltime agent join, pooltime agent setup or pooltime fleet onboard` and
-  `pooltime server secrets-login set or rm` for the newer ones; each SSH rule has its own phrase, such as `over ssh, scp, sftp or rsync`),
-  so a re-run doesn't add a second copy. Earlier texts of pooltime's own rules are replaced in
-  place by the current ones.
+  `pooltime server secrets-login set or rm` for the newer ones; each SSH rule has its own
+  phrase, such as `over ssh, scp, sftp or rsync`), so a re-run doesn't add a second copy.
+  Earlier texts of pooltime's own rules still count, and are replaced in place by the current
+  ones when `pooltime secrets guard` (or `pooltime ssh setup`, or `pooltime agent doctor --fix`)
+  runs; until then doctor reports them as present in an earlier text.
 - **Safely.** The file is written atomically, 2-space indented as Claude Code writes it. The
   first time pooltime changes it, the file as it was is kept as `settings.json.pooltime-bak`
   (never overwritten later). The backup can hold secrets, such as the pool key config sync writes

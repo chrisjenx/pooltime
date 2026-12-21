@@ -1481,7 +1481,7 @@ mod tests {
                 .success());
         };
         git(&["init", "-q"]);
-        git(&["add", ".claude/settings.local.json"]);
+        git(&["add", "-f", ".claude/settings.local.json"]);
         assert!(pending(&l, &l.json, B).is_some());
     }
 
