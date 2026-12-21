@@ -860,6 +860,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         fp: String::new(),
         own: None,
         standing: false,
+        examples: false,
     };
     let Some(stall) = stall::confirm(&job.session, &peek) else {
         rec.sweep().await;
@@ -911,7 +912,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     }
     // `_judging` keeps the session marked (and its pushes deferred) until the job ends,
     // through the send.
-    let (mut verdict, standing, _judging) = match judge(&state, &a, &job, stall).await {
+    let (mut verdict, standing, examples, _judging) = match judge(&state, &a, &job, stall).await {
         Ok(v) => v,
         Err(Fail::Offline) => return End::Retry(RETRY),
         Err(Fail::Paused(why)) => {
@@ -936,7 +937,11 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         "assistant: judged"
     );
     verdict.stall = acting_stall(stall, verdict.stall);
-    let rec = Recorder { standing, ..rec };
+    let rec = Recorder {
+        standing,
+        examples,
+        ..rec
+    };
     // The owner may have changed the level (or taken the session) while the judge ran.
     match rec.decide_now(&verdict).await {
         Decided::Send {
@@ -1047,7 +1052,7 @@ async fn judge<'a>(
     a: &'a Arc<Assistant>,
     job: &'a Job,
     stall: StallKind,
-) -> Result<(JudgeVerdict, bool, Judging<'a>), Fail> {
+) -> Result<(JudgeVerdict, bool, bool, Judging<'a>), Fail> {
     if !job.judges {
         return Err(Fail::Why("the agent cannot judge".into()));
     }
@@ -1083,6 +1088,7 @@ async fn judge<'a>(
         .await
         .unwrap_or_default()
     };
+    let examples_sent = !examples.is_empty();
     let timeout = a.cfg.judge_timeout;
     let command = Command::Judge {
         session_id: job.sid().to_string(),
@@ -1124,7 +1130,7 @@ async fn judge<'a>(
             .judge
             .ok_or_else(|| Fail::Why("the judge gave no verdict".into())),
     }?;
-    Ok((verdict, standing, judging))
+    Ok((verdict, standing, examples_sent, judging))
 }
 
 /// The session's own question: its `needs`, else its open question prompt, else the last
@@ -1160,6 +1166,9 @@ struct Recorder<'a> {
     /// Whether the profile's rules file has a standing rule to cite: only then may a cited rule
     /// let a reply past the keyword screen.
     standing: bool,
+    /// The judge was shown the owner's past answers: its verdict may lean on them, so it is
+    /// never acted on at a level that sends.
+    examples: bool,
 }
 
 /// An item's parts that differ by outcome.
@@ -1279,6 +1288,15 @@ impl Recorder<'_> {
         if !level.judges() {
             self.listed(level, care).await;
             return Decided::Done(End::Settled);
+        }
+        // Raised to a level that sends while a judge shown the owner's past answers ran: judged
+        // again, without them, before anything is sent or filed.
+        if self.examples && level.sends() {
+            tracing::info!(
+                session = self.job.sid(),
+                "assistant: level now sends; judging again without past answers"
+            );
+            return Decided::Done(End::Again);
         }
         let (action, kind) = act::decide_with(v, level, care, self.own.as_deref(), self.standing);
         match action {
@@ -2256,6 +2274,72 @@ mod tests {
             // What it may send is decided without them.
             assert!(examples.is_empty(), "{lvl:?}: {examples:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_raise_to_a_sending_level_mid_judge_judges_again_without_past_answers() {
+        use crate::fleet::server::assistant::store::Resolution;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let st = a(&state).store().clone();
+        let id = st
+            .insert_item(&crate::fleet::server::assistant::store::Item {
+                project: "o/shop".into(),
+                created_at: now_ms() - 2 * 24 * 3600 * 1000,
+                ..crate::fleet::server::assistant::store::tests::held("old", "old")
+            })
+            .unwrap();
+        st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+        st.set_owner_text(id, "Use region B").unwrap();
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let store = st.clone();
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { examples, .. } => {
+                if !examples.is_empty() {
+                    // The owner raises the project while the judge (shown past answers) runs.
+                    store
+                        .set(
+                            &Scope::Project {
+                                profile: "default".into(),
+                                project: "o/shop".into(),
+                            },
+                            &Setting {
+                                level: Some(Level::Autopilot),
+                                care: Some(Care::Normal),
+                                set_at: 3,
+                            },
+                        )
+                        .unwrap();
+                }
+                judged(verdict(
+                    Verdict::Reply,
+                    Confidence::High,
+                    Some("Use region B."),
+                ))
+            }
+            _ => ok(),
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        // The verdict made with past answers sends and files nothing.
+        let judges = f.judges();
+        assert!(
+            matches!(&judges[..], [Command::Judge { examples, .. }, ..] if !examples.is_empty())
+        );
+        assert!(f.replies().is_empty(), "{:?}", f.replies());
+        assert!(open(&state).is_empty(), "{:?}", open(&state));
+        // Judged again, without them, at the level that sends.
+        run(&mut sup, &state).await;
+        let judges = f.judges();
+        assert!(judges.len() >= 2, "{judges:?}");
+        assert!(
+            matches!(judges.last(), Some(Command::Judge { examples, .. }) if examples.is_empty())
+        );
     }
 
     #[tokio::test]
