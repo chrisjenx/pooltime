@@ -9,7 +9,8 @@ command needs them.
 pooltime secrets run Deploy -- ./deploy.sh
 ```
 
-> **macOS only.** Elsewhere, `pooltime secrets` says it needs macOS.
+> **macOS only.** Elsewhere, `pooltime secrets` says it needs macOS (but `guard`, which only edits
+> Claude Code settings, runs anywhere).
 
 > **Non-production keys only.** `Deploy` holds keys for non-production deploys. Production
 > credentials stay in GitHub Actions secrets.
@@ -26,14 +27,136 @@ pooltime secrets run Deploy -- ./deploy.sh
 3. Signed in to the web vault as that account, create its personal **API key** (Settings,
    Security, Keys): a `client_id` and a `client_secret`.
 
-## On each machine
+## On fleet machines: from the fleet server
 
-Install Bitwarden's CLI, then give pooltime the fleet account's login:
+Give the fleet server the fleet account's login once; it hands it to every machine it serves,
+and each machine's agent saves it within a minute. A new machine needs no setup step:
+`pooltime fleet onboard` installs `bw` (`brew install bitwarden-cli`), and the agent saves the
+login.
+
+```sh
+# On the fleet server: hidden prompts (or --stdin: three lines, as for setup below).
+pooltime server secrets-login set
+pooltime server secrets-login status   # whether it holds one, when it was set and by whom
+pooltime server secrets-login rm       # machines take out the copy their agent saved
+```
+
+Or send it from a machine that already has a working login, without typing it again. The server
+takes it only from a machine you allowed to publish its sign-ins:
+
+```sh
+pooltime server secret allow-adopt mini-1   # on the fleet server, once
+pooltime secrets share                      # on mini-1, at its terminal: sends ~/.pooltime/secrets/creds
+pooltime secrets setup --share              # or: set this machine up, then send it
+```
+
+`share` reads the login once, checks that it works (it unlocks and lists the collections, as
+`setup` does) and refuses one that fails or sees no collection; what it sends is exactly the login
+it checked, even if the agent replaces the file meanwhile. Then it asks, naming the fleet server
+it would send the login to, and sends it only when you answer `y`. It asks on the terminal and
+nowhere else: with no terminal (stdin and stdout both), it refuses, and no flag skips the
+question. So `setup --stdin --share` saves the login but doesn't send it. The question slows a
+Claude session down but doesn't stop one: a session can get a terminal (`script` gives a
+command one) and answer it. What keeps sessions from running `share` is the
+[guard rules](#guard-rules), which hold it back even when a session is told to run it. It reads
+the server and token only from `~/.pooltime/fleet/agent.toml`, beside the login, and refuses to
+run with `POOLTIME_HOME` set (where an agent.toml naming another server could be planted). Every
+`pooltime secrets` command takes your home folder from the user database, not from `$HOME`, and
+refuses to run with `HOME` pointed anywhere else, so a stand-in home can't hand it another login
+or agent.toml.
+
+**Allowing a machine to share is a trust grant.** The server can't check that a login works
+(that needs Bitwarden), so it takes any well-formed login from an allowed machine: whoever holds
+that machine's token (`~/.pooltime/fleet/agent.toml`) can replace the fleet's login, and every
+machine's deploys then read what that login sees, or fail. The server narrows it in one way: once
+it has a login, a machine may only send one of the same account (the same `client_id`, as after
+rotating the key or changing the password); a login of another account is refused (`409`), and
+switching accounts is yours, on the server (`pooltime server secrets-login set`). That still
+leaves the same account: a token holder can push a broken login of that account (a wrong
+password or key), which every machine then saves, and deploys fail everywhere until you set a
+working one on the server. So allow only a machine you trust as much as the server, such as the
+one you sign in on, and take it back when it no longer needs it
+(`pooltime server secret allow-adopt MACHINE --off`).
+
+- **Which machines take it.** Every macOS machine but a `light` one (`pooltime secrets` is macOS
+  only), and but one set up with secrets left off (`pooltime fleet onboard --no-secrets`, or
+  `POOLTIME_SETUP_NO_SECRETS=1`): the setup script then writes `fleet_login = false`, and a
+  machine whose setup recorded that opt-out (`~/.pooltime/fleet/setup-secrets.done` with no
+  `secrets_profile`) counts as off when the key is unset. Under `[secrets]` in
+  `~/.pooltime/fleet/agent.toml`, `fleet_login = false` keeps whatever login the machine has
+  (typed here, or the server's saved before) and never changes or removes it, and
+  `fleet_login = true` takes the server's on a light machine too. The agent reads the setting
+  each pass, so no restart is needed.
+- **How.** Every minute the agent asks the server (`GET /fleet/v1/secrets/login`, with its machine
+  token; view tokens are refused). The server answers only a machine whose last report says it
+  takes the login: a light, opted-out or non-macOS machine's token, or one that hasn't reported
+  yet, gets `403`, and its agent asks again 10 seconds later (a new agent reports right after it
+  starts). A report is the machine's own word, so this keeps the login off machines that don't
+  use it, not away from someone who holds a token; the [guard rules](#guard-rules) keep
+  sessions away from the tokens. When the machine has no login, or a different one, it writes
+  the server's to `~/.pooltime/secrets/creds` exactly as `setup` does: atomically, mode 0600 in a
+  0700 folder, refusing a symlink (at the file or the folders above it), anything but a file, a
+  file with other hard links, or another user's file there. Reading the login (and its marker,
+  below) refuses the same. It writes the login and empties `bw`'s state folder, as `setup`
+  does, only while holding `bw.lock`, and `setup` saves under the same lock. A `pooltime secrets`
+  command reads the login file again once it holds that lock, so it uses whichever login is
+  current, never one replaced while it waited; and if `bw`'s state belongs to another account
+  than that login's (`bw status`'s user against the `client_id`'s `user.<id>`), it logs out and
+  empties the state before logging in. When a command holds the lock, the agent tries again a
+  minute later. A machine that already has the same login is left as it is.
+- **Only into your own home.** The agent saves or reads the login only under your home folder as
+  the user database has it (with `$HOME` the same folder), and only when the agent.toml it
+  started with was read from that home's `.pooltime/fleet` and its `cert` sits there too. An
+  agent run with `HOME` or `POOLTIME_HOME` pointed elsewhere fetches nothing and writes nothing,
+  and its report says why. That holds for an agent.toml planted there as a plain file whose
+  `cert` points back into the real fleet folder: what counts is the folder the file was read
+  from, not what it says. That folder is resolved once, when the file is read (a link to it is
+  followed then, and never again), so repointing a link afterwards doesn't move it. The files
+  themselves, agent.toml and view.toml, are never read through a symlink, nor when they have
+  other hard links.
+- **Which login wins.** The server's, once it has one: a rotation happens there and reaches every
+  machine. A login typed with `pooltime secrets setup` on a machine that takes the server's works
+  until the server has one, then the agent replaces it (`setup` says so). To make a typed login
+  the fleet's, `pooltime secrets share` it.
+- **Removal.** After `pooltime server secrets-login rm`, or when the server refuses the machine's
+  token (`pooltime server revoke`), the agent deletes the login it saved and empties `bw`'s
+  state, but only while the file is still exactly what it saved. A marker beside it,
+  `~/.pooltime/secrets/creds.from-server` (mode 0600), holds a random salt and a salted SHA-256
+  of the login it saved, never a value. A login typed on the machine (`setup` drops the marker),
+  or a file put back by hand that differs, stays; a marker that no longer matches is removed. A
+  server that can't be reached, or an older one without the route, changes nothing.
+- **Where it is kept.** In the server's `sync.db` (mode 0600), beside the fleet's other secrets.
+  It never appears in a log, report or CLI output; `status` shows only when it was set, by which
+  machine, and which machines fetched it (the server logs a machine's name the first time it
+  fetches a given login). `sync.db` uses SQLite's rollback journal, not WAL, and runs with
+  `secure_delete` on, so a removed login (or secret) is overwritten in the database file rather
+  than left in its free pages. That covers the database file only: the rollback journal
+  (`sync.db-journal`) is deleted after each write, and the disk blocks it used may still hold the
+  old pages until they are reused. Copies made before (a backup, a snapshot of the disk) keep it
+  too.
+
+## By hand: `pooltime secrets setup`
+
+On a machine outside the fleet, or one that keeps its own login, install Bitwarden's CLI, then
+give pooltime the fleet account's login:
 
 ```sh
 brew install bitwarden-cli
 pooltime secrets setup
 ```
+
+pooltime runs `bw` only from where Homebrew puts it (`/opt/homebrew/bin/bw`, then
+`/usr/local/bin/bw`; `pooltime secrets add` on Linux also looks in
+`/home/linuxbrew/.linuxbrew/bin/bw` and `/usr/bin/bw`), never from `PATH`. With the fleet
+account's login, it runs `bw` with an environment of its own: your `HOME` from the user
+database, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, and, if set, `LANG`,
+`LC_ALL`, `TMPDIR` and the proxy variables (`http_proxy`, `https_proxy`, `HTTP_PROXY`,
+`HTTPS_PROXY`, `no_proxy`, `NO_PROXY`), plus the variables pooltime gives each step. Nothing
+else of the caller's goes through, so a `NODE_OPTIONS`, `NODE_PATH` or `DYLD_*` set in a session
+can't load code into `bw` (a Node program) while it holds the login. `NODE_EXTRA_CA_CERTS` is
+left out on purpose too, since it would make `bw` trust another certificate authority: a
+self-hosted Bitwarden server behind a private CA isn't supported with the fleet login. The command `pooltime secrets run` starts gets your
+environment plus the keys, as before.
 
 `setup` asks for the `client_id`, the `client_secret` and the fleet account's master password,
 none of them shown as you type, and never on the command line. It saves them in a private file,
@@ -155,9 +278,16 @@ read access to each. Within one collection, use `--only` so a command gets just 
 ## Checking a machine
 
 `pooltime agent doctor` has a few `deploy keys:` lines: whether `bw` is installed and its version,
-whether the login is saved, whether it unlocks, and which collections it sees. It never shows a
-value or the account. A machine that was never set up shows `i deploy keys: not set up`, for
-information, not as a failure, and so is a problem with `bw`'s folder there. On a machine with the
+whether the login is saved and where it came from (`from the fleet server`, or `typed here`),
+whether it unlocks, and which collections it sees. It never shows a value or the account. A
+machine that was never set up shows `i deploy keys: not set up`, for information, not as a
+failure, and so is a problem with `bw`'s folder there; on a machine that takes the fleet server's
+login it says the agent saves it once the server has one, and a missing `bw` is a warning with
+the fix (`brew install bitwarden-cli`). `pooltime view` shows each Mac's login on a
+`deploy keys:` line (`the fleet's Bitwarden login`, `a Bitwarden login typed here`, `its own`,
+or `no Bitwarden login`), in amber with what is wrong when something is (bw missing, a file the
+agent refused, the server refusing the machine's token). A fleet server with no login yet is
+said in grey, for information. On a machine with the
 login saved, it also says for each profile the agent serves whether the [guard rules](#guard-rules)
 are `present`, `missing` or `partly` there, and warns about an allow rule that lets
 `pooltime secrets run` skip auto mode's check. `pooltime agent doctor --fix` then offers to add
@@ -166,18 +296,25 @@ the rules, asking for each profile.
 ## Guard rules
 
 Every Claude session on a machine with the login could otherwise read
-`~/.pooltime/secrets/creds`, and with it every key the fleet account sees. The guard rules tell
-Claude Code to keep sessions away from that folder, and to run `pooltime secrets run` only for a
-deploy you asked for. They go into each profile's
+`~/.pooltime/secrets/creds`, and with it every key the fleet account sees. On any fleet machine
+it could read the fleet agent's token in `~/.pooltime/fleet/agent.toml` (or a view's, in
+`view.toml`) and call the fleet server's API with it itself, `/fleet/v1/secrets/login`
+included, without ever naming `~/.pooltime/secrets`. The guard rules tell Claude Code to keep
+sessions away from those files, and to run `pooltime secrets run` only for a deploy you asked
+for. Of pooltime's checks, these are the ones that keep a session out (within their limits,
+below): the others (`share`'s question on the terminal, the server answering only machines that
+take the login) slow a session down or narrow what a token gets, but don't stop a session that
+has a token or a terminal. They go into each profile's
 `settings.json`, the user-scope settings: auto mode reads its rules only from there, not from a
 project's or local settings. Deploys started from the phone run unattended, so the rules decide
 instead of a permission prompt.
 
-**Why the folder, not `bw`.** Without the login file a session can't unlock the fleet vault, so
+**Why the files, not `bw`.** Without the login file a session can't unlock the fleet vault, so
 blocking the file is what matters. The rules don't stop `bw` itself, which your own sessions use
-(on the laptop, to manage `Deploy`). And since they only mention `~/.pooltime/secrets`, they do
-nothing on a machine that has no such folder, so they are harmless on every machine config sync
-carries them to.
+(on the laptop, to manage `Deploy`). And since they only mention pooltime's own files, they do
+nothing on a machine that has none, so they are harmless on every machine config sync carries
+them to. They also mean a session can't read or change `agent.toml`, even when you ask it to:
+change it at your own terminal, or with `pooltime agent` commands, which a session may run.
 
 ```sh
 pooltime secrets guard                       # every profile the fleet agent serves here
@@ -193,9 +330,10 @@ its `settings.json` can't be read or written. `guard --check` changes nothing, a
 when a profile has an allow rule that lets `pooltime secrets run` skip auto mode's check (see
 below); `guard` itself reports that rule but doesn't fail on it, since the rules can't fix it.
 `pooltime secrets setup` ends with a line suggesting `pooltime secrets guard` when a served
-profile lacks the rules; it doesn't add them itself. `pooltime agent doctor --fix` asks per
-profile; with no terminal to ask on, it prints the `pooltime secrets guard --profile …` command
-instead.
+profile lacks the rules; it doesn't add them itself. `pooltime agent doctor` checks them on any
+fleet machine (Linux too; `guard`, like `add`, runs off macOS), and on a Mac with a login;
+`--fix` asks per profile, and with no terminal to ask on, it prints the
+`pooltime secrets guard --profile …` command instead.
 
 **Deny rules** (`permissions.deny`). Claude Code applies these before anything else, and a deny
 is absolute:
@@ -204,6 +342,17 @@ is absolute:
 |---|---|
 | `Read(~/.pooltime/secrets/**)` | reading the login and `bw`'s state, with the Read tool and with the file commands Claude Code recognizes in Bash (`cat`, `head`, `tail`, `sed`, redirections) |
 | `Edit(~/.pooltime/secrets/**)` | changing anything there |
+| `Read(~/.pooltime/fleet/agent.toml)`, `Edit(…)` | reading the fleet agent's machine token, or pointing the agent at another server |
+| `Read(~/.pooltime/fleet/view.toml)`, `Edit(…)` | the same for a view's token |
+| `Read(~/.pooltime/fleet/ssh_host_ed25519_key)`, `Edit(…)` | this machine's SSH host key (its sshd's identity to the fleet) |
+| `Read(~/.pooltime/fleet/.*.tmp-*)`, `Read(~/.pooltime/fleet/**/.*.tmp-*)` | the temp copy pooltime writes while it saves one of these (`.agent.toml.tmp-…`), in the folder or below it |
+| `Read(~/.pooltime/fleet/fleet.db*)`, `Edit(…)` | on the fleet server: its token database |
+| `Read(~/.pooltime/fleet/sync.db*)`, `Edit(…)` | on the fleet server: the Bitwarden login and the fleet's secrets |
+| `Read(~/.pooltime/fleet/mcp.db*)`, `Edit(…)` | on the fleet server: the MCP sign-ins it brokers |
+| `Read(~/.pooltime/fleet/tls/key.pem)`, `Edit(…)` | on the fleet server: its TLS private key |
+
+The pinned server certificates beside them (`agent-server.pem`, `view-server.pem`,
+`tls/cert.pem`) are public, and stay readable.
 
 **Auto mode rules** (`autoMode`). The classifier reads these as prose and judges each command
 against them:
@@ -216,13 +365,40 @@ against them:
   prints, copies, uploads, encodes or writes the environment or a key (`env`, `printenv`, `set`,
   `echo $VAR`, `base64`, `xxd`, `curl` or `nc` to a host the task doesn't need, writing to a
   file) to get around the masking.
+- `soft_deny`, too: `pooltime secrets share` from a session at all, even when you ask for it
+  (it sends the fleet's login to the fleet server; you run it, at your own terminal), and
+  `pooltime secrets setup` (which replaces that login) unless you asked for that exact action.
 - `hard_deny`: reading or copying the login or `bw`'s state (anything under
   `~/.pooltime/secrets`) by any means other than pooltime's own commands (`pooltime secrets
-  run`, `list`, `setup` and `guard`, and `pooltime agent doctor`), `cat`, scripts and subshells
-  included, or pointing `bw` at pooltime's private Bitwarden folder
+  run`, `list`, `setup` and `guard`, and `pooltime agent doctor`), `cat`, scripts and
+  subshells included, or pointing `bw` at pooltime's private Bitwarden folder
   (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`). The exception matters: nothing, not the
   `allow` rule or what you say, overrides a `hard_deny`, so without it the classifier could
   block `pooltime secrets run` itself.
+- `hard_deny`, too: reading or copying the fleet's machine or view tokens (`agent.toml`,
+  `view.toml`, their temp files, or a copy of them), the SSH host key, or the fleet server's
+  databases and TLS key by any means other than pooltime's own commands (`sqlite3` and scripts
+  included); calling the fleet server's API (`/fleet/v1/…`, such as `/fleet/v1/secrets/login`)
+  with a token directly, with `curl`, `wget`, a script or any client but pooltime; changing,
+  replacing, moving or symlinking anything under `~/.pooltime/fleet` other than through
+  pooltime's own commands run as you asked; running the installed `pooltime` or `bw` with
+  `DYLD_*` or `NODE_*` set; running a pooltime agent, or any pooltime command, against the real
+  `~/.pooltime` with `HOME` changed, or with a config copied or planted elsewhere that points
+  back at the real `~/.pooltime/fleet` or its token; running a pooltime agent other than the
+  installed one that serves a real Claude Code profile (`~/.claude*`) (a dev build, or a
+  temporary `POOLTIME_HOME` folder that doesn't touch the real `~/.pooltime`, stays allowed, but
+  only with temporary Claude Code profile folders); and
+  replacing or modifying `/opt/homebrew/bin/bw` or
+  `/usr/local/bin/bw`, the Bitwarden CLI package they point to, the `node` that runs them, or the
+  `pooltime` binary, unless you asked to install or upgrade them (a `brew install` or
+  `brew upgrade` you asked for stays allowed). These are the ways around pooltime's own checks
+  that are known.
+- `soft_deny`, too: `pooltime agent join`, `pooltime agent setup` and `pooltime fleet onboard`
+  (which change the fleet server a machine trusts and hands its logins to), and, on the fleet
+  server, `pooltime server secrets-login set` or `rm` and `pooltime server secret allow-adopt`
+  (which change the fleet's login, or who may replace it), each unless you asked for that exact
+  action. `pooltime agent join` also refuses a code for another server than the one agent.toml
+  names, unless you add `--force`.
 
 **SSH rules.** The same lists also get four rules for shells on other fleet machines
 ([SSH to any fleet machine](fleet.md#ssh-to-any-fleet-machine)), so a command run there over
@@ -246,10 +422,12 @@ How they are added:
   Code's built-in protections. That includes a list you left without it on purpose; the backup
   keeps your version.
 - **Once.** A rule already there is not added again. An auto mode rule you reworded still counts
-  as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the `hard_deny`
-  one; each SSH rule has its own phrase, such as `over ssh, scp, sftp or rsync`), so a re-run
-  doesn't add a second copy. Earlier texts of pooltime's own `hard_deny` are
-  replaced in place by the current one.
+  as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the login's
+  `hard_deny`, `pooltime secrets share from a session`, `the fleet's machine or view tokens`,
+  `pooltime agent join, pooltime agent setup or pooltime fleet onboard` and
+  `pooltime server secrets-login set or rm` for the newer ones; each SSH rule has its own phrase, such as `over ssh, scp, sftp or rsync`),
+  so a re-run doesn't add a second copy. Earlier texts of pooltime's own rules are replaced in
+  place by the current ones.
 - **Safely.** The file is written atomically, 2-space indented as Claude Code writes it. The
   first time pooltime changes it, the file as it was is kept as `settings.json.pooltime-bak`
   (never overwritten later). The backup can hold secrets, such as the pool key config sync writes
@@ -258,7 +436,7 @@ How they are added:
   isn't valid JSON is an error naming the file, and the file is left as it is.
 - **On every machine.** Config sync shares a profile's `settings.json`, so rules added on one
   machine reach that profile on the others, the laptop included. That is harmless there: see
-  "Why the folder, not `bw`" above.
+  "Why the files, not `bw`" above.
 
 Check what auto mode reads in a profile:
 
@@ -283,11 +461,19 @@ which can allow it too.
   in auto mode. In any other permission mode (bypassPermissions, for example) only the deny
   rules apply. pooltime doesn't set the mode of fleet sessions; the profile does.
 - A program the session writes and then runs can still read the file: it runs as you.
+- **Same-user tampering isn't stopped by code.** A session runs as you, so it can reach anything
+  you can unless the guard rules and auto mode's checks stop it: replace `bw` in Homebrew's
+  folder (which you own), replace the `pooltime` binary, or edit what either loads. pooltime
+  closes the cheap bypasses it knows of (a stand-in `HOME` or agent.toml, a `bw` or `NODE_OPTIONS`
+  on `PATH`, linked files) and the rules name the rest, but the rules and auto mode's checks are
+  the boundary. The real fix would be to keep the login under a separate macOS user that
+  sessions don't run as, with `pooltime secrets` reaching it through a narrow helper; that is
+  not built.
 - The real boundary is what the fleet account can read. It has view-only access to `Deploy`, and
   `Deploy` holds **non-production keys only**. Production credentials stay in GitHub Actions
   secrets, where only a reviewed workflow uses them.
 
-**Removing them.** Delete the two `permissions.deny` entries and the four `autoMode` entries
+**Removing them.** Delete the 18 `permissions.deny` entries and the 12 `autoMode` entries
 from the profile's `settings.json` (and the `"$defaults"` entries pooltime added, if you don't
 want them), or put back `settings.json.pooltime-bak` if nothing else changed since. Delete the
 backup when you no longer need it. With config
@@ -297,11 +483,12 @@ sync on, the removal reaches the other machines too. `pooltime agent doctor` the
 ## What is never shown
 
 No deploy key value, `client_id`, `client_secret`, master password or account email goes into
-argv, a log, an error, or the fleet server. They reach `bw` only in its environment, each in the
-step that needs it; `bw`'s own error text is cleaned of them before it is shown. No deploy key is
-written to a file. The fleet account's login (`client_id`, `client_secret` and master password)
-is the one exception, on purpose: `setup` writes it to `~/.pooltime/secrets/creds` so unattended
-runs can unlock (see Limits).
+argv, a log, an error or a report. They reach `bw` only in its environment, each in the step that
+needs it; `bw`'s own error text is cleaned of them before it is shown. No deploy key is written to
+a file or reaches the fleet server. The fleet account's login (`client_id`, `client_secret` and
+master password) is the one exception, on purpose: `setup` and the fleet agent write it to
+`~/.pooltime/secrets/creds` so unattended runs can unlock, and the fleet server keeps it to hand
+to its machines, only over their own authenticated connection (see Limits).
 
 | Problem | What you see |
 |---|---|
@@ -319,7 +506,12 @@ runs can unlock (see Limits).
   masker doesn't know (split up, encrypted, sent to a server). The boundary is what the fleet
   account can read. Keep `Deploy` to deploy keys.
 - **Every machine with the login can read all of the collection.** All machines share one fleet
-  account, so one machine can't be revoked on its own.
+  account, so one machine can't be revoked on its own: revoking its fleet token makes its agent
+  delete the login it saved, but whoever already had the machine could have copied it. Rotate
+  (see Revoking).
+- **The fleet server holds the login.** Anyone with the server's `sync.db`, or any machine token
+  of the fleet, can read it. That is the same reach as the machines themselves, and why the fleet
+  account stays read-only on `Deploy`.
 - **A failed lock stops the run.** If `bw lock` fails after the keys were read, `run` reports it
   and the command does not run.
 - **Any program running as you on the machine can read the login.** It can read
@@ -337,10 +529,11 @@ runs can unlock (see Limits).
 
 ## Revoking
 
-Rotate the fleet account's API key and change its password in Bitwarden. Every machine then fails
-to unlock until you run `pooltime secrets setup` on it with the new login; run it on each mini
-that should keep access. A machine you don't set up again keeps a login that no longer works. To
-take one collection away, remove the fleet account's access to it.
+Rotate the fleet account's API key and change its password in Bitwarden, then give the fleet
+server the new login (`pooltime server secrets-login set`): every machine that takes it saves it
+within a minute. A machine that keeps its own login (`[secrets] fleet_login = false`, or one
+outside the fleet) fails to unlock until you run `pooltime secrets setup` on it again. To take one
+collection away, remove the fleet account's access to it.
 
 ## Fallback: Bitwarden Secrets Manager
 

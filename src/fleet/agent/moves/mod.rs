@@ -296,12 +296,8 @@ pub type RepoList = Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
 /// Reads Bitwarden's Deploy collection here (a blocking call), for a moved session's secrets.
 pub type DeployRead = Arc<dyn Fn() -> Result<crate::secrets::Entries> + Send + Sync>;
 
-/// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`).
-pub fn deploy_reader(home: &Path) -> DeployRead {
-    deploy_reader_with(home, crate::secrets::bw::LOCK_WAIT)
-}
-
-/// [`deploy_reader`], waiting at most `lock_wait` for another `bw` user.
+/// [`DeployRead`] through `pooltime secrets`' login in `home` (`~/.pooltime/secrets/creds`),
+/// waiting at most `lock_wait` for another `bw` user.
 pub fn deploy_reader_with(home: &Path, lock_wait: Duration) -> DeployRead {
     let home = home.to_path_buf();
     Arc::new(move || {
@@ -310,8 +306,24 @@ pub fn deploy_reader_with(home: &Path, lock_wait: Duration) -> DeployRead {
             "this machine has no Bitwarden login for the fleet: run pooltime secrets setup here"
         })?;
         BwSource::new(bw::state_dir(&home), creds)?
+            .reload_from(creds_path(&home))
             .with_lock_wait(lock_wait)
             .entries(crate::secrets::DEPLOY)
+    })
+}
+
+/// [`deploy_reader_with`] for the agent whose agent.toml was read from `loaded_from`, its state
+/// in `state_dir`: the login in this user's own home only, and only for an agent.toml read
+/// from there ([`crate::secrets::home::agent_login_home`]).
+fn deploy_reader_for(
+    loaded_from: Option<PathBuf>,
+    state_dir: &Path,
+    lock_wait: Duration,
+) -> DeployRead {
+    let state_dir = state_dir.to_path_buf();
+    Arc::new(move || {
+        let home = crate::secrets::home::agent_login_home(loaded_from.as_deref(), &state_dir)?;
+        deploy_reader_with(&home, lock_wait)()
     })
 }
 
@@ -380,6 +392,11 @@ impl MoveCtx {
         profiles: Vec<MoveProfile>,
         nudge: Arc<Notify>,
     ) -> MoveCtx {
+        // Until [`MoveCtx::with_login_from`] says where agent.toml was read: none.
+        let (deploy, deploy_compare) = (
+            deploy_reader_for(None, &state_dir, crate::secrets::bw::LOCK_WAIT),
+            deploy_reader_for(None, &state_dir, Duration::ZERO),
+        );
         MoveCtx {
             moves,
             link,
@@ -394,13 +411,25 @@ impl MoveCtx {
             active: Mutex::new(HashMap::new()),
             packing: Arc::default(),
             restores: Mutex::default(),
-            deploy: deploy_reader(&home),
-            deploy_compare: deploy_reader_with(&home, Duration::ZERO),
+            deploy,
+            deploy_compare,
             ship: None,
             checks: check::Running::default(),
             lsof: stale::find_lsof(),
             home,
         }
+    }
+
+    /// Deploy keys through the login, for an agent whose agent.toml was read from
+    /// `loaded_from` ([`crate::fleet::agent::config::AgentConfig::loaded_from`]).
+    pub fn with_login_from(mut self, loaded_from: Option<PathBuf>) -> MoveCtx {
+        self.deploy = deploy_reader_for(
+            loaded_from.clone(),
+            &self.state_dir,
+            crate::secrets::bw::LOCK_WAIT,
+        );
+        self.deploy_compare = deploy_reader_for(loaded_from, &self.state_dir, Duration::ZERO);
+        self
     }
 
     /// The profile `id` (the default one for `None`).

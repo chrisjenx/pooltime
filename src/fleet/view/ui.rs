@@ -1043,6 +1043,22 @@ fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<
     line
 }
 
+/// A machine's Bitwarden login for `pooltime secrets`, in words, and whether it needs a look.
+fn secrets_login_text(l: &crate::fleet::proto::SecretsLoginStatus) -> (String, bool) {
+    let has = match l.state.as_str() {
+        "fleet" => "the fleet's Bitwarden login",
+        "own" if l.pending => "a Bitwarden login typed here (the fleet's replaces it)",
+        "own" if l.takes => "a Bitwarden login typed here",
+        "own" => "its own Bitwarden login",
+        _ => "no Bitwarden login",
+    };
+    match (&l.problem, &l.note) {
+        (Some(p), _) => (format!("deploy keys: {has} · {p}"), true),
+        (None, Some(n)) => (format!("deploy keys: {has} · {n}"), false),
+        (None, None) => (format!("deploy keys: {has}"), false),
+    }
+}
+
 /// A machine's shared Claude files in a line, and whether it needs a look.
 fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
     let role = if sh.seed { "seed" } else { "shared" };
@@ -1237,6 +1253,13 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
         }
         if let Some(sh) = &r.share {
             let (text, warn) = share_text(sh);
+            out.push(Line::styled(
+                format!("{indent}{text}"),
+                if warn { Style::new().fg(AMBER) } else { grey() },
+            ));
+        }
+        if let Some(l) = &r.secrets_login {
+            let (text, warn) = secrets_login_text(l);
             out.push(Line::styled(
                 format!("{indent}{text}"),
                 if warn { Style::new().fg(AMBER) } else { grey() },
@@ -1774,6 +1797,48 @@ pub fn render_opening(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machines_bitwarden_login_is_one_line() {
+        use crate::fleet::proto::SecretsLoginStatus;
+        let st = |state: &str, takes, problem: Option<&str>| SecretsLoginStatus {
+            state: state.into(),
+            takes,
+            problem: problem.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(
+            secrets_login_text(&st("fleet", true, None)),
+            ("deploy keys: the fleet's Bitwarden login".into(), false)
+        );
+        assert_eq!(
+            secrets_login_text(&st("own", false, None)).0,
+            "deploy keys: its own Bitwarden login"
+        );
+        let (text, warn) = secrets_login_text(&st("none", true, Some("no bw")));
+        assert_eq!(text, "deploy keys: no Bitwarden login · no bw");
+        assert!(warn);
+        // The server having none is information, not amber.
+        let mut none = st("none", true, None);
+        none.note = Some("the fleet server has no Bitwarden login".into());
+        assert_eq!(
+            secrets_login_text(&none),
+            (
+                "deploy keys: no Bitwarden login · the fleet server has no Bitwarden login".into(),
+                false
+            )
+        );
+        // "Replaces it" only while the server's differs and isn't saved yet.
+        let mut own = st("own", true, None);
+        assert_eq!(
+            secrets_login_text(&own).0,
+            "deploy keys: a Bitwarden login typed here"
+        );
+        own.pending = true;
+        assert!(secrets_login_text(&own)
+            .0
+            .contains("the fleet's replaces it"));
+    }
 
     #[test]
     fn a_long_prompt_wraps_at_spaces_and_the_cursor_follows() {
