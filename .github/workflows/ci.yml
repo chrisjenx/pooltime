@@ -23,8 +23,10 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # No Intel Mac: pooltime has no Intel Mac build. macos-latest is Apple silicon and moves to
+      # new macOS versions on GitHub's schedule.
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

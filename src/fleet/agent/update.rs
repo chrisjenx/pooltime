@@ -848,7 +848,7 @@ impl UpdateSys for RealSys {
             &base,
             &crate::release::ReleaseKeys::official(),
             &version,
-            crate::release::this_target().context("no release builds for this platform")?,
+            crate::release::require_target()?,
         )
         .await?;
         tokio::task::spawn_blocking(move || {
