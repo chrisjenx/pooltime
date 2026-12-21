@@ -15,8 +15,8 @@
 //! port: what Claude Code does for it, so a server that accepts Claude Code accepts this, and
 //! the fleet server's public URL need not be reachable from the browser.
 //!
-//! 1. The port is bound first (busy: a clear error before anything starts), on `127.0.0.1` as
-//!    every pooltime callback listener.
+//! 1. The port is bound first (busy: a clear error before anything starts), on `127.0.0.1`
+//!    (and `[::1]` at the same port where it can be, so `localhost` lands either way).
 //! 2. The fleet server starts the sign-in (`POST …/login` with `callback_port` and `repo`) and
 //!    answers the link; the browser opens it.
 //! 3. [`catch`] takes the one `/callback` carrying the sign-in's `state` (any other is answered
@@ -24,7 +24,9 @@
 //!    (`POST /fleet/v1/mcp-broker/finish`, this machine's token), shows a plain page and stops.
 //!    It gives up after [`LOCAL_WAIT`].
 //!
-//! Codes and states are never logged or printed.
+//! The authorization code never reaches a log or the terminal. The sign-in link (whose
+//! `state` names the pending sign-in) is printed for the owner to open, and nothing else of
+//! the exchange is.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -52,6 +54,8 @@ pub enum Tier {
     Local,
     /// A project's tracked `.mcp.json`.
     Project,
+    /// Not configured here: only on the broker (which can't use its sign-in).
+    Broker,
 }
 
 impl Tier {
@@ -61,6 +65,7 @@ impl Tier {
             Tier::User => "user scope".into(),
             Tier::Local => "local scope".into(),
             Tier::Project => "project .mcp.json".into(),
+            Tier::Broker => "brokered, not configured here".into(),
         }
     }
 }
@@ -77,8 +82,9 @@ pub struct Target {
     pub path: Option<PathBuf>,
     pub client_id: Option<String>,
     pub callback_port: Option<u16>,
-    /// `false`: a plugin installed but not turned on.
-    pub active: bool,
+    /// Why Claude Code doesn't use it here (a plugin not turned on, a `.mcp.json` server not
+    /// approved or rejected, one turned off in a project): `--all` leaves it.
+    pub off: Option<String>,
 }
 
 impl Target {
@@ -110,6 +116,67 @@ pub struct Sources<'a> {
     pub extra_folders: &'a [PathBuf],
     /// Config sync's repo key of a folder.
     pub repo_key: &'a dyn Fn(&Path) -> Option<String>,
+    /// The profile's `settings.json` (approvals of `.mcp.json` servers).
+    pub user_settings: &'a Value,
+    /// Only these repos' servers (`--all`: the repos config sync tracks and the current one);
+    /// `None`: every project `.claude.json` knows.
+    pub repos: Option<&'a [String]>,
+}
+
+fn read_json(p: &Path) -> Value {
+    std::fs::read(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn names_in(v: &Value, key: &str, name: &str) -> bool {
+    v.get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(name)))
+}
+
+/// Whether Claude Code connects the `.mcp.json` server `name` of `folder`, from the approvals
+/// in the folder's `.claude/settings.local.json` and `.claude/settings.json`, its
+/// `.claude.json` entry (`project`) and the user's `settings.json`: `disabledMcpjsonServers` in
+/// any of them rejects it; else `enabledMcpjsonServers` in any, or `enableAllProjectMcpServers`,
+/// approves it. In a trusted folder the most specific file that sets
+/// `enableAllProjectMcpServers` decides (local, shared, `.claude.json`, user); in one not
+/// trusted the shared file's is ignored and a `true` in any other is enough. Else it waits for
+/// approval, and isn't used. `Err`: why not.
+fn mcpjson_approved(
+    name: &str,
+    folder: &Path,
+    project: &Value,
+    user: &Value,
+) -> Result<(), String> {
+    let local = read_json(&folder.join(".claude/settings.local.json"));
+    let shared = read_json(&folder.join(".claude/settings.json"));
+    let files = [&local, &shared, project, user];
+    if files
+        .iter()
+        .any(|f| names_in(f, "disabledMcpjsonServers", name))
+    {
+        return Err("rejected in Claude Code (disabledMcpjsonServers)".into());
+    }
+    if files
+        .iter()
+        .any(|f| names_in(f, "enabledMcpjsonServers", name))
+    {
+        return Ok(());
+    }
+    let all = |f: &Value| f.get("enableAllProjectMcpServers").and_then(Value::as_bool);
+    let trusted = project.get("hasTrustDialogAccepted") == Some(&Value::Bool(true));
+    let approved = if trusted {
+        files.iter().find_map(|f| all(f)).unwrap_or(false)
+    } else {
+        [&local, project, user].iter().any(|f| all(f) == Some(true))
+    };
+    if approved {
+        Ok(())
+    } else {
+        Err("not approved in Claude Code here (its .mcp.json servers wait for approval)".into())
+    }
 }
 
 /// A definition's URL when it is a remote server that may sign in with OAuth: not a command
@@ -143,38 +210,52 @@ fn servers_of(v: &Value) -> Vec<(String, Value)> {
 }
 
 /// Every remote server configured here, each tier: projects' local scopes and tracked
-/// `.mcp.json` (bound to their repo), the user scope, plugins. One per name and repo: a
-/// project's local scope outranks its `.mcp.json` (as in Claude Code), and checkouts of one
-/// repo (worktrees) count once; a plugin's server is left out for a user-scope one of the same
-/// name at another URL (the broker serves a name once).
+/// `.mcp.json` (bound to their repo), the user scope, plugins. One per name and repo: a local
+/// scope outranks a `.mcp.json` (as in Claude Code), in every checkout of the repo; checkouts of
+/// one repo (worktrees) count once, one where Claude Code uses the server over one where it
+/// doesn't; a plugin's server is left out for a user-scope one of the same name at another URL
+/// (the broker serves a name once). Servers Claude Code doesn't use here are kept with the
+/// reason ([`Target::off`]).
 pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
+    fn note(n: Note, notes: &mut Vec<Note>) {
+        if !notes.contains(&n) {
+            notes.push(n);
+        }
+    }
     fn add(t: Target, out: &mut Vec<Target>, notes: &mut Vec<Note>) {
         if !valid_name(&t.name) {
             return;
         }
-        match out.iter().find(|o| o.name == t.name && o.repo == t.repo) {
+        match out
+            .iter_mut()
+            .find(|o| o.name == t.name && o.repo == t.repo)
+        {
             None => out.push(t),
-            Some(o) if same_url(&o.url, &t.url) => {}
+            Some(o) if same_url(&o.url, &t.url) => {
+                // A checkout (or a turned-on plugin) where it is used wins.
+                if o.off.is_some() && t.off.is_none() && o.tier == t.tier {
+                    *o = t;
+                }
+            }
             Some(o) => {
                 let why = format!(
                     "another server of the same name ({}) is used: {}",
                     o.tier.describe(),
                     o.url
                 );
-                let n = Note {
-                    label: t.label(),
-                    why,
-                };
-                if !notes.contains(&n) {
-                    notes.push(n);
-                }
+                note(
+                    Note {
+                        label: t.label(),
+                        why,
+                    },
+                    notes,
+                );
             }
         }
     }
     let (mut out, mut notes): (Vec<Target>, Vec<Note>) = (Vec::new(), Vec::new());
-    let mut folders: Vec<PathBuf> = s
-        .claude_json
-        .get("projects")
+    let projects = s.claude_json.get("projects");
+    let mut folders: Vec<PathBuf> = projects
         .and_then(Value::as_object)
         .map(|m| m.keys().map(PathBuf::from).collect())
         .unwrap_or_default();
@@ -183,21 +264,17 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
             folders.push(f.clone());
         }
     }
+    let (mut locals, mut shared): (Vec<Target>, Vec<Target>) = (Vec::new(), Vec::new());
     for folder in &folders {
         if !folder.is_dir() {
             continue;
         }
-        let local = s
-            .claude_json
-            .get("projects")
+        let entry = projects
             .and_then(|p| p.get(folder.to_string_lossy().as_ref()))
-            .map(servers_of)
-            .unwrap_or_default();
-        let project = std::fs::read(folder.join(".mcp.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .map(|v| servers_of(&v))
-            .unwrap_or_default();
+            .cloned()
+            .unwrap_or(Value::Null);
+        let local = servers_of(&entry);
+        let project = servers_of(&read_json(&folder.join(".mcp.json")));
         let found: Vec<(Tier, String, Value)> = local
             .into_iter()
             .map(|(n, v)| (Tier::Local, n, v))
@@ -209,33 +286,51 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
         }
         let Some(repo) = (s.repo_key)(folder) else {
             for (tier, n, _) in found {
-                let n = Note {
-                    label: format!("{n} ({})", tier.describe()),
-                    why: format!(
-                        "configured for {}, which config sync can't key (no git origin there?)",
-                        folder.display()
-                    ),
-                };
-                if !notes.contains(&n) {
-                    notes.push(n);
-                }
+                let why = format!(
+                    "configured for {}, which config sync can't key (no git origin there?)",
+                    folder.display()
+                );
+                note(
+                    Note {
+                        label: format!("{n} ({})", tier.describe()),
+                        why,
+                    },
+                    &mut notes,
+                );
             }
             continue;
         };
+        if s.repos.is_some_and(|r| !r.contains(&repo)) {
+            continue;
+        }
         for (tier, name, def) in found {
             let (client_id, callback_port) = oauth_block(&def);
+            let off = if names_in(&entry, "disabledMcpServers", &name) {
+                Some("turned off in Claude Code for this project (/mcp)".to_owned())
+            } else if tier == Tier::Project {
+                mcpjson_approved(&name, folder, &entry, s.user_settings).err()
+            } else {
+                None
+            };
             let t = Target {
                 name,
                 url: oauth_url(&def).unwrap_or_default().to_owned(),
-                tier,
+                tier: tier.clone(),
                 repo: Some(repo.clone()),
                 path: Some(folder.clone()),
                 client_id,
                 callback_port,
-                active: true,
+                off,
             };
-            add(t, &mut out, &mut notes);
+            if tier == Tier::Local {
+                locals.push(t);
+            } else {
+                shared.push(t);
+            }
         }
+    }
+    for t in locals.into_iter().chain(shared) {
+        add(t, &mut out, &mut notes);
     }
     for (name, def) in servers_of(s.claude_json) {
         let Some(url) = oauth_url(&def) else {
@@ -250,7 +345,7 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
             path: None,
             client_id,
             callback_port,
-            active: true,
+            off: None,
         };
         add(t, &mut out, &mut notes);
     }
@@ -269,7 +364,7 @@ pub fn targets(s: &Sources<'_>) -> (Vec<Target>, Vec<Note>) {
             path: None,
             client_id: p.client_id.clone(),
             callback_port: p.callback_port,
-            active: p.enabled,
+            off: (!p.enabled).then(|| "its plugin is installed but not turned on".to_owned()),
         };
         add(t, &mut out, &mut notes);
     }
@@ -347,7 +442,7 @@ pub fn resolve(
     let target = targets
         .iter()
         .filter(mine)
-        .find(|t| t.active)
+        .find(|t| t.off.is_none())
         .or_else(|| targets.iter().find(mine));
     let on_broker = brokered
         .iter()
@@ -376,7 +471,7 @@ pub fn resolve(
         .or_else(|| {
             targets
                 .iter()
-                .find(|t| same_url(&t.url, &url) && t.active && t.client_id.is_some())
+                .find(|t| same_url(&t.url, &url) && t.off.is_none() && t.client_id.is_some())
         })
         .filter(|t| t.client_id.is_some() || t.callback_port.is_some());
     let mut from_config = false;
@@ -408,7 +503,7 @@ pub fn resolve(
     })
 }
 
-/// What `agent mcp login --all` does with a configured server, given what the broker has.
+/// What `agent mcp login --all` does with a server, given what the broker has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
     SignIn,
@@ -416,12 +511,14 @@ pub enum Plan {
     Skip(String),
 }
 
-/// `--all`: sign in every turned-on server the broker lacks or can't use; leave the ones it
-/// brokers and that work, ones brokered at another URL (the owner's to change), and names this
-/// machine keeps to itself.
+/// `--all` for one server: sign in what Claude Code uses here and the broker lacks or can't
+/// use; leave ones Claude Code doesn't use here, the ones the broker has and that work (for a
+/// repo's, also when the broker's sign-in for every repo works at the same URL: machines already
+/// reach it), ones brokered at another URL (the owner's to change), and names this machine keeps
+/// to itself.
 pub fn plan_all(t: &Target, brokered: &[McpBrokered], skip: &[String]) -> Plan {
-    if !t.active {
-        return Plan::Skip("its plugin is installed but not turned on".into());
+    if let Some(why) = &t.off {
+        return Plan::Skip(why.clone());
     }
     if skip.iter().any(|s| s == &t.name) {
         return Plan::Skip("kept on this machine ([mcp_broker] skip)".into());
@@ -435,8 +532,59 @@ pub fn plan_all(t: &Target, brokered: &[McpBrokered], skip: &[String]) -> Plan {
             b.url
         )),
         Some(b) if b.status == "ok" => Plan::Skip("brokered and working".into()),
-        _ => Plan::SignIn,
+        Some(_) => Plan::SignIn,
+        None if t.repo.is_some()
+            && brokered.iter().any(|b| {
+                b.name == t.name && b.repo.is_none() && b.status == "ok" && same_url(&b.url, &t.url)
+            }) =>
+        {
+            Plan::Skip(format!(
+                "the broker's sign-in for every repo works at this URL (for another account in \
+                 this repo: pooltime agent mcp login {} --repo {})",
+                t.name,
+                t.repo.as_deref().unwrap_or("")
+            ))
+        }
+        None => Plan::SignIn,
     }
+}
+
+/// `--all`'s list: each configured server planned ([`plan_all`]), then every name the broker
+/// has for the profile that doesn't work (`needs_login`, `error`) and isn't configured here, to
+/// sign in again at its URL. What to sign in, and what is left with why.
+pub fn plan_everything(
+    targets: &[Target],
+    brokered: &[McpBrokered],
+    skip: &[String],
+) -> (Vec<Target>, Vec<(String, String)>) {
+    let (mut todo, mut left) = (Vec::new(), Vec::new());
+    for t in targets {
+        match plan_all(t, brokered, skip) {
+            Plan::SignIn => todo.push(t.clone()),
+            Plan::Skip(why) => left.push((t.label(), why)),
+        }
+    }
+    for b in brokered {
+        if b.status == "ok" || targets.iter().any(|t| t.name == b.name && t.repo == b.repo) {
+            continue;
+        }
+        let t = Target {
+            name: b.name.clone(),
+            url: b.url.clone(),
+            tier: Tier::Broker,
+            repo: b.repo.clone(),
+            path: None,
+            client_id: None,
+            callback_port: None,
+            off: None,
+        };
+        if skip.iter().any(|s| s == &b.name) {
+            left.push((t.label(), "kept on this machine ([mcp_broker] skip)".into()));
+        } else {
+            todo.push(t);
+        }
+    }
+    (todo, left)
 }
 
 /// The `state` of a sign-in link (the last one: the broker appends its own).
@@ -455,13 +603,14 @@ pub fn state_of(authorize_url: &str) -> anyhow::Result<String> {
 
 /// Bind `127.0.0.1:port` for the callback, or say what holds it.
 pub fn bind(port: u16) -> anyhow::Result<BoundCallback> {
-    crate::signin::callback::bind_first(&[port], crate::fleet::server::mcp::LOCAL_CALLBACK_PATH)
+    crate::signin::callback::bind_loopback(port, crate::fleet::server::mcp::LOCAL_CALLBACK_PATH)
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
                 anyhow!(
                     "port {port} is in use on this machine (a Claude Code sign-in to the same \
                      server waiting for its browser, say): close it and try again, or run with \
-                     --no-listen and finish with `pooltime agent mcp finish`"
+                     --no-listen and finish with `pooltime agent mcp finish` (it asks for the \
+                     address the browser ends on)"
                 )
             } else {
                 anyhow!("can't listen on port {port} for the sign-in's callback: {e}")
@@ -510,7 +659,15 @@ pub async fn catch(
     let handler: Handler = Arc::new(move |ev| {
         let (relay, slot, req) = (relay.clone(), slot.clone(), request(&st, ev));
         Box::pin(async move {
-            let got = relay(req).await;
+            // The code wasn't used if the fleet server never got it: the browser's address
+            // still holds it.
+            let got = relay(req).await.map_err(|e| {
+                e.context(
+                    "handing the sign-in to the fleet server failed; the browser's address bar \
+                     still holds it: within 10 minutes, run `pooltime agent mcp finish` and paste \
+                     that whole address",
+                )
+            });
             let (status, msg) = match &got {
                 Ok(a) if a.outcome == "signed-in" => (
                     StatusCode::OK,
@@ -522,9 +679,14 @@ pub async fn catch(
                     "This sign-in is unknown to the fleet server, already used or expired: \
                      start it again.",
                 ),
-                _ => (
+                Ok(_) => (
                     StatusCode::BAD_GATEWAY,
                     "The sign-in failed: the terminal says why. Start it again.",
+                ),
+                Err(_) => (
+                    StatusCode::BAD_GATEWAY,
+                    "This machine couldn't reach the fleet server. Keep this tab: within 10 \
+                     minutes, run pooltime agent mcp finish and paste this page's whole address.",
                 ),
             };
             if let Some(tx) = slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -624,12 +786,19 @@ mod tests {
     }
 
     /// Two repos, each with its own `sentry` (another org each) in its tracked `.mcp.json`, a
-    /// worktree of the first, a local-scope server, user-scope ones and a plugin.
+    /// worktree of the first, a local-scope server, user-scope ones and a plugin. app-a approves
+    /// its sentry by name in `.claude.json` and leaves `pending` waiting; app-b (trusted)
+    /// approves every server in its local settings but rejects `rejected` in its shared ones.
     struct Laptop {
         _d: tempfile::TempDir,
         app_a: PathBuf,
         app_b: PathBuf,
         json: Value,
+    }
+
+    fn write(p: &Path, v: Value) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, v.to_string()).unwrap();
     }
 
     fn laptop() -> Laptop {
@@ -640,17 +809,24 @@ mod tests {
             d.path().join("app-a-wt"),
         );
         for (dir, org) in [(&app_a, "org-a"), (&app_b, "org-b"), (&wt, "org-a")] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(
-                dir.join(".mcp.json"),
+            write(
+                &dir.join(".mcp.json"),
                 json!({"mcpServers": {
                     "sentry": {"type": "http", "url": format!("https://mcp.sentry.example/{org}")},
+                    "pending": {"type": "http", "url": "https://pending.example/mcp"},
+                    "rejected": {"type": "http", "url": "https://rejected.example/mcp"},
                     "tool": {"command": "run-me"},
-                }})
-                .to_string(),
-            )
-            .unwrap();
+                }}),
+            );
         }
+        write(
+            &app_b.join(".claude/settings.local.json"),
+            json!({"enableAllProjectMcpServers": true}),
+        );
+        write(
+            &app_b.join(".claude/settings.json"),
+            json!({"disabledMcpjsonServers": ["rejected"]}),
+        );
         let json = json!({
             "mcpServers": {
                 "linear": {"type": "http", "url": "https://mcp.linear.example/mcp"},
@@ -661,12 +837,15 @@ mod tests {
                 "slack": {"type": "http", "url": "https://other-slack.example/mcp"},
             },
             "projects": {
-                app_a.to_string_lossy(): {"mcpServers": {
-                    "notes": {"type": "http", "url": "https://notes.example/mcp",
-                              "oauth": {"clientId": "notes-client", "callbackPort": 4100}},
-                }},
+                app_a.to_string_lossy(): {
+                    "enabledMcpjsonServers": ["sentry"],
+                    "mcpServers": {
+                        "notes": {"type": "http", "url": "https://notes.example/mcp",
+                                  "oauth": {"clientId": "notes-client", "callbackPort": 4100}},
+                    },
+                },
                 wt.to_string_lossy(): {},
-                app_b.to_string_lossy(): {},
+                app_b.to_string_lossy(): {"hasTrustDialogAccepted": true},
                 d.path().join("gone").to_string_lossy(): {},
             },
         });
@@ -690,46 +869,53 @@ mod tests {
         }
     }
 
+    const A: &str = "git__example.com__acme__app-a";
+    const B: &str = "git__example.com__acme__app-b";
+
+    fn sources<'a>(
+        l: &'a Laptop,
+        key: &'a dyn Fn(&Path) -> Option<String>,
+        plugins: &'a [PluginServer],
+        repos: Option<&'a [String]>,
+    ) -> Sources<'a> {
+        Sources {
+            claude_json: &l.json,
+            plugins,
+            extra_folders: &[],
+            repo_key: key,
+            user_settings: &Value::Null,
+            repos,
+        }
+    }
+
+    fn find<'a>(t: &'a [Target], name: &str, repo: Option<&str>) -> &'a Target {
+        t.iter()
+            .find(|t| t.name == name && t.repo.as_deref() == repo)
+            .unwrap_or_else(|| panic!("{name} {repo:?} in {t:?}"))
+    }
+
     #[test]
     fn every_tier_is_found_and_each_repos_server_stays_its_own() {
         let l = laptop();
         let key = key_of(&l);
         let plugins = [slack(true)];
-        let (t, notes) = targets(&Sources {
-            claude_json: &l.json,
-            plugins: &plugins,
-            extra_folders: &[],
-            repo_key: &key,
-        });
-        let got: Vec<(String, Option<String>, String)> = t
-            .iter()
-            .map(|t| (t.name.clone(), t.repo.clone(), t.tier.describe()))
-            .collect();
-        let a = Some("git__example.com__acme__app-a".to_owned());
-        let b = Some("git__example.com__acme__app-b".to_owned());
-        for want in [
-            ("notes".to_owned(), a.clone(), "local scope".to_owned()),
-            (
-                "sentry".to_owned(),
-                a.clone(),
-                "project .mcp.json".to_owned(),
-            ),
-            (
-                "sentry".to_owned(),
-                b.clone(),
-                "project .mcp.json".to_owned(),
-            ),
-            ("linear".to_owned(), None, "user scope".to_owned()),
-            ("slack".to_owned(), None, "user scope".to_owned()),
-        ] {
-            assert!(got.contains(&want), "{want:?} in {got:?}");
+        let (t, notes) = targets(&sources(&l, &key, &plugins, None));
+        assert_eq!(find(&t, "notes", Some(A)).tier, Tier::Local);
+        assert_eq!(find(&t, "sentry", Some(A)).tier, Tier::Project);
+        assert_eq!(find(&t, "linear", None).tier, Tier::User);
+        assert_eq!(find(&t, "slack", None).tier, Tier::User);
+        // Each repo's sentry is its own, at its own org; the worktree of app-a counts once, and
+        // as approved (app-a's checkout approves it, the worktree's doesn't).
+        let (sa, sb) = (find(&t, "sentry", Some(A)), find(&t, "sentry", Some(B)));
+        assert_eq!(sa.url, "https://mcp.sentry.example/org-a");
+        assert_eq!(sb.url, "https://mcp.sentry.example/org-b");
+        assert_eq!((&sa.off, &sb.off), (&None, &None));
+        assert_eq!(t.iter().filter(|x| x.name == "sentry").count(), 2);
+        // No stdio server, no broker entry, no server with its own Authorization header.
+        for n in ["tool", "keyed", "brokered"] {
+            assert!(!t.iter().any(|x| x.name == n), "{n}");
         }
-        // The worktree of app-a is the same repo: one sentry for it. No stdio server, no
-        // broker entry, no server with its own Authorization header.
-        assert_eq!(t.len(), 5, "{got:?}");
-        let sentry_b = t.iter().find(|t| t.repo == b).unwrap();
-        assert_eq!(sentry_b.url, "https://mcp.sentry.example/org-b");
-        let notes_a = t.iter().find(|t| t.name == "notes").unwrap();
+        let notes_a = find(&t, "notes", Some(A));
         assert_eq!(
             (notes_a.client_id.as_deref(), notes_a.callback_port),
             (Some("notes-client"), Some(4100))
@@ -744,46 +930,125 @@ mod tests {
     }
 
     #[test]
+    fn a_project_server_claude_code_doesnt_use_is_never_planned() {
+        let l = laptop();
+        let key = key_of(&l);
+        let (t, _) = targets(&sources(&l, &key, &[], None));
+        // app-a: waiting for approval. app-b: approved by enableAllProjectMcpServers in its
+        // local settings, but rejected by its shared settings.
+        let pa = find(&t, "pending", Some(A));
+        assert!(
+            pa.off.as_deref().unwrap().contains("not approved"),
+            "{pa:?}"
+        );
+        assert_eq!(find(&t, "pending", Some(B)).off, None);
+        let rb = find(&t, "rejected", Some(B));
+        assert!(rb.off.as_deref().unwrap().contains("rejected"), "{rb:?}");
+        let (todo, left) = plan_everything(&t, &[], &[]);
+        let planned: Vec<String> = todo.iter().map(Target::label).collect();
+        assert!(
+            !planned.iter().any(|p| p.starts_with("rejected")),
+            "{planned:?}"
+        );
+        assert!(
+            !planned
+                .iter()
+                .any(|p| p.starts_with("pending") && p.contains(A)),
+            "{planned:?}"
+        );
+        assert!(planned
+            .iter()
+            .any(|p| p.starts_with("pending") && p.contains(B)));
+        assert!(left
+            .iter()
+            .any(|(l, w)| l.starts_with("rejected") && w.contains("disabledMcpjsonServers")));
+        // Turned off with /mcp in a project: off too, a local-scope one included.
+        let mut json = l.json.clone();
+        json["projects"][l.app_a.to_string_lossy().as_ref()]["disabledMcpServers"] =
+            json!(["notes", "sentry"]);
+        let (t, _) = targets(&Sources {
+            claude_json: &json,
+            ..sources(&l, &key, &[], None)
+        });
+        assert!(find(&t, "notes", Some(A)).off.is_some());
+        // The worktree doesn't turn it off, but doesn't approve it either.
+        assert!(find(&t, "sentry", Some(A)).off.is_some());
+        // An untrusted folder ignores enableAllProjectMcpServers in its shared settings.
+        write(
+            &l.app_a.join(".claude/settings.json"),
+            json!({"enableAllProjectMcpServers": true}),
+        );
+        let (t, _) = targets(&sources(&l, &key, &[], None));
+        assert!(find(&t, "pending", Some(A)).off.is_some());
+        // The user's settings count anywhere.
+        let user = json!({"enableAllProjectMcpServers": true});
+        let (t, _) = targets(&Sources {
+            user_settings: &user,
+            ..sources(&l, &key, &[], None)
+        });
+        assert_eq!(find(&t, "pending", Some(A)).off, None);
+    }
+
+    #[test]
+    fn all_reads_only_tracked_repos_and_local_scope_wins_in_every_checkout() {
+        let l = laptop();
+        let key = key_of(&l);
+        let only_b = [B.to_owned()];
+        let (t, _) = targets(&sources(&l, &key, &[], Some(&only_b)));
+        assert!(t.iter().all(|x| x.repo.as_deref() != Some(A)), "{t:?}");
+        assert!(t.iter().any(|x| x.repo.as_deref() == Some(B)));
+        // A local-scope sentry in the worktree outranks app-a's .mcp.json one, whatever order
+        // the checkouts come in.
+        let mut json = l.json.clone();
+        let wt = l.app_a.with_file_name("app-a-wt");
+        json["projects"][wt.to_string_lossy().as_ref()]["mcpServers"] =
+            json!({"sentry": {"type": "http", "url": "https://mcp.sentry.example/org-a-local"}});
+        let (t, _) = targets(&Sources {
+            claude_json: &json,
+            ..sources(&l, &key, &[], None)
+        });
+        let s = find(&t, "sentry", Some(A));
+        assert_eq!(
+            (s.tier.clone(), s.url.as_str()),
+            (Tier::Local, "https://mcp.sentry.example/org-a-local")
+        );
+    }
+
+    #[test]
     fn inside_a_repo_its_own_server_is_meant() {
         let l = laptop();
         let key = key_of(&l);
-        let (t, _) = targets(&Sources {
-            claude_json: &l.json,
-            plugins: &[],
-            extra_folders: &[],
-            repo_key: &key,
-        });
-        let b = "git__example.com__acme__app-b";
-        let r = resolve("sentry", &Flags::default(), Some(b), &[], &t).unwrap();
-        assert_eq!(r.repo.as_deref(), Some(b));
+        let (t, _) = targets(&sources(&l, &key, &[], None));
+        let r = resolve("sentry", &Flags::default(), Some(B), &[], &t).unwrap();
+        assert_eq!(r.repo.as_deref(), Some(B));
         assert_eq!(r.url, "https://mcp.sentry.example/org-b");
         assert_eq!(
             r.label("sentry"),
-            format!("sentry (project .mcp.json, repo {b})")
+            format!("sentry (project .mcp.json, repo {B})")
         );
         // --repo picks the other one from anywhere.
         let f = Flags {
-            repo: Some("git__example.com__acme__app-a".into()),
+            repo: Some(A.into()),
             ..Flags::default()
         };
-        let r = resolve("sentry", &f, Some(b), &[], &t).unwrap();
+        let r = resolve("sentry", &f, Some(B), &[], &t).unwrap();
         assert_eq!(r.url, "https://mcp.sentry.example/org-a");
         // Outside a repo that defines it, a user-scope name is meant; sentry is nowhere then.
-        let r = resolve("linear", &Flags::default(), Some(b), &[], &t).unwrap();
+        let r = resolve("linear", &Flags::default(), Some(B), &[], &t).unwrap();
         assert_eq!((r.repo, r.tier), (None, Some(Tier::User)));
         let e = resolve("sentry", &Flags::default(), None, &[], &t).unwrap_err();
         assert!(e.to_string().contains("--repo"), "{e}");
         // A repo-bound name the broker has for this repo counts too.
         let on_broker = [brokered(
             "wiki",
-            Some(b),
+            Some(B),
             "https://wiki.example/mcp",
             "needs_login",
         )];
-        let r = resolve("wiki", &Flags::default(), Some(b), &on_broker, &t).unwrap();
+        let r = resolve("wiki", &Flags::default(), Some(B), &on_broker, &t).unwrap();
         assert_eq!(
             (r.repo.as_deref(), r.url.as_str()),
-            (Some(b), "https://wiki.example/mcp")
+            (Some(B), "https://wiki.example/mcp")
         );
     }
 
@@ -795,6 +1060,8 @@ mod tests {
             plugins: &plugins,
             extra_folders: &[],
             repo_key: &|_| None,
+            user_settings: &Value::Null,
+            repos: None,
         });
         let r = resolve("slack", &Flags::default(), None, &[], &t).unwrap();
         assert_eq!(
@@ -852,40 +1119,81 @@ mod tests {
             name: "sentry".into(),
             url: "https://mcp.sentry.example/org-a".into(),
             tier: Tier::Project,
-            repo: Some("git__example.com__acme__app-a".into()),
+            repo: Some(A.into()),
             path: None,
             client_id: None,
             callback_port: None,
-            active: true,
+            off: None,
         };
-        let a = Some("git__example.com__acme__app-a");
         assert_eq!(plan_all(&t, &[], &[]), Plan::SignIn);
-        // Another repo's sentry, or the unbound one, is another sign-in.
+        // Another repo's sentry, or a broken unbound one, is another sign-in.
         let other = [
-            brokered(
-                "sentry",
-                Some("git__example.com__acme__app-b"),
-                &t.url,
-                "ok",
-            ),
-            brokered("sentry", None, &t.url, "ok"),
+            brokered("sentry", Some(B), &t.url, "ok"),
+            brokered("sentry", None, &t.url, "needs_login"),
         ];
         assert_eq!(plan_all(&t, &other, &[]), Plan::SignIn);
-        let ok = [brokered("sentry", a, &t.url, "ok")];
+        // A working unbound one at the same URL already serves the repo.
+        let every = [brokered("sentry", None, &t.url, "ok")];
+        assert!(matches!(plan_all(&t, &every, &[]), Plan::Skip(w) if w.contains("every repo")));
+        let ok = [brokered("sentry", Some(A), &t.url, "ok")];
         assert!(matches!(plan_all(&t, &ok, &[]), Plan::Skip(w) if w.contains("working")));
-        let lost = [brokered("sentry", a, &t.url, "needs_login")];
+        let lost = [brokered("sentry", Some(A), &t.url, "needs_login")];
         assert_eq!(plan_all(&t, &lost, &[]), Plan::SignIn);
-        let moved = [brokered("sentry", a, "https://elsewhere.example/mcp", "ok")];
+        let moved = [brokered(
+            "sentry",
+            Some(A),
+            "https://elsewhere.example/mcp",
+            "ok",
+        )];
         assert!(matches!(plan_all(&t, &moved, &[]), Plan::Skip(w) if w.contains("another URL")));
         assert!(matches!(
             plan_all(&t, &[], &["sentry".into()]),
             Plan::Skip(_)
         ));
         let off = Target {
-            active: false,
+            off: Some("its plugin is installed but not turned on".into()),
             ..t.clone()
         };
         assert!(matches!(plan_all(&off, &[], &[]), Plan::Skip(w) if w.contains("not turned on")));
+    }
+
+    #[test]
+    fn all_also_signs_in_broken_names_only_the_broker_has() {
+        let on = [
+            brokered("wiki", None, "https://wiki.example/mcp", "needs_login"),
+            brokered("docs", Some(B), "https://docs.example/mcp", "error"),
+            brokered("fine", None, "https://fine.example/mcp", "ok"),
+            brokered("mine", None, "https://mine.example/mcp", "needs_login"),
+        ];
+        let (todo, left) = plan_everything(&[], &on, &["mine".into()]);
+        let got: Vec<(String, Option<String>, Tier)> = todo
+            .iter()
+            .map(|t| (t.name.clone(), t.repo.clone(), t.tier.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("wiki".into(), None, Tier::Broker),
+                ("docs".into(), Some(B.into()), Tier::Broker),
+            ]
+        );
+        assert!(left.iter().any(|(l, _)| l.starts_with("mine")));
+        // resolve signs such a name in at the broker's URL, for its repo.
+        let r = resolve(
+            "docs",
+            &Flags {
+                repo: Some(B.into()),
+                ..Flags::default()
+            },
+            None,
+            &on,
+            &todo,
+        )
+        .unwrap();
+        assert_eq!(
+            (r.url.as_str(), r.repo.as_deref()),
+            ("https://docs.example/mcp", Some(B))
+        );
     }
 
     #[test]
@@ -973,6 +1281,44 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("no browser came back"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_fails_says_how_to_finish_by_hand() {
+        let bound = bind(0).unwrap();
+        let port = bound.port();
+        let relay: Relay = Arc::new(|_| Box::pin(async { anyhow::bail!("connection refused") }));
+        let wait = tokio::spawn(catch(bound, "st".into(), relay, Duration::from_secs(10)));
+        let (status, body) = hit(port, "?code=c&state=st").await;
+        assert_eq!(status, 502);
+        assert!(body.contains("pooltime agent mcp finish"), "{body}");
+        let e = format!("{:#}", wait.await.unwrap().unwrap_err());
+        assert!(
+            e.contains("pooltime agent mcp finish") && e.contains("connection refused"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn localhost_lands_on_either_loopback_address() {
+        let bound = bind(0).unwrap();
+        let port = bound.port();
+        let v6 = std::net::TcpStream::connect(("::1", port)).is_ok();
+        let relay: Relay = Arc::new(|_| {
+            Box::pin(async {
+                Ok(McpFinishAnswer {
+                    outcome: "signed-in".into(),
+                    ..Default::default()
+                })
+            })
+        });
+        let wait = tokio::spawn(catch(bound, "st".into(), relay, Duration::from_secs(10)));
+        let host = if v6 { "[::1]" } else { "127.0.0.1" };
+        let r = reqwest::get(format!("http://{host}:{port}/callback?code=c&state=st"))
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert!(wait.await.unwrap().is_ok());
     }
 
     #[tokio::test]

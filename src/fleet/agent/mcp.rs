@@ -1385,7 +1385,7 @@ pub fn self_test(entry: &Value) -> std::result::Result<(), String> {
 /// warning: its deny entry may not catch the server meant.
 pub fn plugin_urls(config_dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for s in plugin_servers(config_dir) {
+    for s in plugin_servers(config_dir, None) {
         if let Some(u) = deny_url(&s.url) {
             let pair = (s.plugin, u);
             if !out.contains(&pair) {
@@ -1430,9 +1430,113 @@ pub struct PluginServer {
     pub callback_port: Option<u16>,
 }
 
-/// Every installed plugin's remote MCP server (`plugins/cache/<market>/<plugin>/<version>/
-/// .mcp.json`), the most recently installed version first.
-pub fn plugin_servers(config_dir: &Path) -> Vec<PluginServer> {
+/// The remote servers in a plugin's `.mcp.json` (`{"mcpServers": {…}}` or the servers at the
+/// top).
+fn plugin_mcp_json(file: &Path, plugin: &str, enabled: bool) -> Vec<PluginServer> {
+    let Some(v) = std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    else {
+        return Vec::new();
+    };
+    let servers = v.get("mcpServers").unwrap_or(&v);
+    let mut out = Vec::new();
+    for (server, def) in servers.as_object().into_iter().flatten() {
+        let Some(url) = def.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let (client_id, callback_port) = oauth_block(def);
+        out.push(PluginServer {
+            plugin: plugin.to_owned(),
+            enabled,
+            name: server.clone(),
+            url: url.to_owned(),
+            client_id,
+            callback_port,
+        });
+    }
+    out
+}
+
+/// `enabledPlugins` of the user's settings, overlaid by `here`'s (a repo's
+/// `.claude/settings.json`, then `.claude/settings.local.json`), as Claude Code reads them there:
+/// a plugin with no entry is off.
+fn enabled_plugins(
+    config_dir: &Path,
+    here: Option<&Path>,
+) -> std::collections::BTreeMap<String, bool> {
+    let mut files = vec![config_dir.join("settings.json")];
+    if let Some(h) = here {
+        files.push(h.join(".claude/settings.json"));
+        files.push(h.join(".claude/settings.local.json"));
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for f in files {
+        let v = std::fs::read(&f)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .unwrap_or(Value::Null);
+        for (k, on) in v
+            .get("enabledPlugins")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(on) = on.as_bool() {
+                out.insert(k.clone(), on);
+            }
+        }
+    }
+    out
+}
+
+/// Every installed plugin's remote MCP server: each install `plugins/installed_plugins.json`
+/// lists (the version Claude Code uses; one installed for a project only when `here` is in that
+/// project), whether its settings turn it on (the user's, overlaid by `here`'s). With no such
+/// file (an older Claude Code), every version in `plugins/cache/<market>/<plugin>/`, the most
+/// recently installed first.
+pub fn plugin_servers(config_dir: &Path, here: Option<&Path>) -> Vec<PluginServer> {
+    let enabled = enabled_plugins(config_dir, here);
+    let on = |id: &str| enabled.get(id).copied().unwrap_or(false);
+    let mut out: Vec<PluginServer> = Vec::new();
+    let push = |v: Vec<PluginServer>, out: &mut Vec<PluginServer>| {
+        for s in v {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    };
+    let installed = std::fs::read(config_dir.join("plugins/installed_plugins.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    if let Some(plugins) = installed
+        .as_ref()
+        .and_then(|j| j.get("plugins"))
+        .and_then(Value::as_object)
+    {
+        for (id, installs) in plugins {
+            let name = id.split('@').next().unwrap_or(id);
+            for i in installs.as_array().into_iter().flatten() {
+                let Some(root) = i.get("installPath").and_then(Value::as_str) else {
+                    continue;
+                };
+                if i.get("scope").and_then(Value::as_str) != Some("user") {
+                    let Some(project) = i.get("projectPath").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let project = Path::new(project);
+                    if !here.is_some_and(|h| h.starts_with(project) || project.starts_with(h)) {
+                        continue;
+                    }
+                }
+                push(
+                    plugin_mcp_json(&Path::new(root).join(".mcp.json"), name, on(id)),
+                    &mut out,
+                );
+            }
+        }
+        return out;
+    }
     let cache = config_dir.join("plugins").join("cache");
     let dirs = |p: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(p)
@@ -1443,12 +1547,7 @@ pub fn plugin_servers(config_dir: &Path) -> Vec<PluginServer> {
             .filter(|p| p.is_dir())
             .collect()
     };
-    let enabled_plugins = std::fs::read(config_dir.join("settings.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("enabledPlugins").cloned())
-        .unwrap_or(Value::Null);
-    let mut found: Vec<(std::time::SystemTime, PluginServer)> = Vec::new();
+    let mut found: Vec<(std::time::SystemTime, Vec<PluginServer>)> = Vec::new();
     for market in dirs(&cache) {
         let market_name = market
             .file_name()
@@ -1459,48 +1558,19 @@ pub fn plugin_servers(config_dir: &Path) -> Vec<PluginServer> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let enabled = enabled_plugins
-                .get(format!("{name}@{market_name}"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let enabled = on(&format!("{name}@{market_name}"));
             for version in dirs(&plugin) {
                 let file = version.join(".mcp.json");
-                let Ok(b) = std::fs::read(&file) else {
-                    continue;
-                };
-                let Ok(v) = serde_json::from_slice::<Value>(&b) else {
-                    continue;
-                };
                 let at = std::fs::metadata(&file)
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::UNIX_EPOCH);
-                let servers = v.get("mcpServers").unwrap_or(&v);
-                for (server, def) in servers.as_object().into_iter().flatten() {
-                    let Some(url) = def.get("url").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let (client_id, callback_port) = oauth_block(def);
-                    found.push((
-                        at,
-                        PluginServer {
-                            plugin: name.clone(),
-                            enabled,
-                            name: server.clone(),
-                            url: url.to_owned(),
-                            client_id,
-                            callback_port,
-                        },
-                    ));
-                }
+                found.push((at, plugin_mcp_json(&file, &name, enabled)));
             }
         }
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
-    let mut out: Vec<PluginServer> = Vec::new();
-    for (_, s) in found {
-        if !out.contains(&s) {
-            out.push(s);
-        }
+    for (_, v) in found {
+        push(v, &mut out);
     }
     out
 }
@@ -1952,7 +2022,7 @@ mod tests {
             r#"{"enabledPlugins": {"slack@market": true, "linear@market": false}}"#,
         )
         .unwrap();
-        let mut got = plugin_servers(d.path());
+        let mut got = plugin_servers(d.path(), None);
         got.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(
             got,
@@ -1974,6 +2044,66 @@ mod tests {
                     callback_port: Some(3118),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn installed_plugins_json_names_the_version_and_a_repo_may_turn_one_on() {
+        let d = tempfile::tempdir().unwrap();
+        let (old, cur, proj) = (
+            d.path().join("plugins/cache/mkt/slack/1.0.0"),
+            d.path().join("plugins/cache/mkt/slack/0.9.0"),
+            d.path().join("plugins/cache/mkt/notes/1.0.0"),
+        );
+        for (dir, url) in [
+            (&old, "https://new-but-unused.example/mcp"),
+            (&cur, "https://mcp.slack.example/mcp"),
+            (&proj, "https://notes.example/mcp"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join(".mcp.json"),
+                serde_json::json!({"mcpServers": {"s": {"type": "http", "url": url}}}).to_string(),
+            )
+            .unwrap();
+        }
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(
+            d.path().join("plugins/installed_plugins.json"),
+            serde_json::json!({"version": 2, "plugins": {
+                "slack@mkt": [{"scope": "user", "installPath": cur.to_string_lossy()}],
+                "notes@mkt": [{"scope": "project", "projectPath": repo.to_string_lossy(),
+                               "installPath": proj.to_string_lossy()}],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"enabledPlugins": {"slack@mkt": true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"enabledPlugins": {"notes@mkt": true, "slack@mkt": false}}"#,
+        )
+        .unwrap();
+        // Away from the repo: the installed slack version only, turned on; no project plugin.
+        let got = plugin_servers(d.path(), None);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].url.as_str(), got[0].enabled),
+            ("https://mcp.slack.example/mcp", true)
+        );
+        // In the repo: its plugin, turned on there, and slack turned off there.
+        let mut got = plugin_servers(d.path(), Some(&repo));
+        got.sort_by(|a, b| a.plugin.cmp(&b.plugin));
+        assert_eq!(
+            got.iter()
+                .map(|p| (p.plugin.as_str(), p.enabled))
+                .collect::<Vec<_>>(),
+            vec![("notes", true), ("slack", false)]
         );
     }
 

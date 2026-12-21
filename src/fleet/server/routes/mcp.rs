@@ -167,6 +167,7 @@ async fn list(
         servers,
         pool_mcp,
         pool_mcp_off,
+        local_callbacks: true,
     }))
 }
 
@@ -290,9 +291,12 @@ async fn login(
         Some(port) => mcp::local_redirect_uri(port),
         None => mcp::redirect_uri(&public_base(&state)?),
     };
-    let (authorize_url, expires_ms) = mcp::start_login(b, &profile, &name, &req, &redirect)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    // The URL the decision above was made on: the sign-in replaces only that.
+    let replaces_url = existing.map(|g| g.url);
+    let (authorize_url, expires_ms) =
+        mcp::start_login(b, &profile, &name, &req, &redirect, replaces_url)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     tracing::info!(by = %p.name, profile = %profile, server = %name, repo = %repo, local = req.callback_port.is_some(), "mcp broker: sign-in started");
     Ok(Json(McpLoginAnswer {
         authorize_url,

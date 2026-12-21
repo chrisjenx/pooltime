@@ -54,6 +54,8 @@ pub type Handler =
 /// A bound, not yet serving listener (so the port is known before the authorize URL is built).
 pub struct BoundCallback {
     listener: TcpListener,
+    /// `[::1]` on the same port, where [`bind_loopback`] could bind it.
+    v6: Option<TcpListener>,
     port: u16,
     path: &'static str,
 }
@@ -82,9 +84,25 @@ fn bind_port(port: u16, path: &'static str) -> io::Result<BoundCallback> {
     let port = std.local_addr()?.port();
     Ok(BoundCallback {
         listener: TcpListener::from_std(std)?,
+        v6: None,
         port,
         path,
     })
+}
+
+/// [`bind_first`] for one port (`0`: any free one) on `127.0.0.1`, and on `[::1]` at the same
+/// port where that can be bound too: a redirect to `http://localhost:PORT/…` then lands
+/// whichever address the browser resolves `localhost` to. Errors only when `127.0.0.1` can't
+/// be bound. Must be called inside a tokio runtime.
+pub fn bind_loopback(port: u16, path: &'static str) -> io::Result<BoundCallback> {
+    let mut b = bind_port(port, path)?;
+    b.v6 = std::net::TcpListener::bind(("::1", b.port))
+        .and_then(|l| {
+            l.set_nonblocking(true)?;
+            TcpListener::from_std(l)
+        })
+        .ok();
+    Ok(b)
 }
 
 struct Shared {
@@ -114,10 +132,31 @@ impl BoundCallback {
         let app = Router::new()
             .route(self.path, get(callback))
             .with_state(shared);
+        let Some(v6) = self.v6 else {
+            return tokio::spawn(async move {
+                let _ = axum::serve(self.listener, app)
+                    .with_graceful_shutdown(shutdown)
+                    .await;
+            });
+        };
+        // Both listeners stop on the one shutdown.
+        let (tx, rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
-            let _ = axum::serve(self.listener, app)
-                .with_graceful_shutdown(shutdown)
-                .await;
+            shutdown.await;
+            let _ = tx.send(true);
+        });
+        let stop = move || {
+            let mut rx = rx.clone();
+            async move {
+                let _ = rx.wait_for(|v| *v).await;
+            }
+        };
+        let (a, b) = (
+            axum::serve(self.listener, app.clone()).with_graceful_shutdown(stop()),
+            axum::serve(v6, app).with_graceful_shutdown(stop()),
+        );
+        tokio::spawn(async move {
+            let _ = tokio::join!(a, b);
         })
     }
 }

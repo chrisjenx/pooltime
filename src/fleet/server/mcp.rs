@@ -1465,13 +1465,17 @@ pub struct Discovered {
 }
 
 /// Start a sign-in to `req.url` as `profile`/`name`: discover, register (unless a client id is
-/// given), and store the pending sign-in. The link to open.
+/// given), and store the pending sign-in. The link to open. `replaces_url` is the name's URL
+/// when the caller decided the sign-in may start (`None`: not brokered then), read before
+/// anything slow: the callback completes only while it is still that, so a name pointed
+/// elsewhere meanwhile is never pointed back.
 pub async fn start_login(
     b: &Broker,
     profile: &str,
     name: &str,
     req: &McpLoginRequest,
     redirect_uri: &str,
+    replaces_url: Option<String>,
 ) -> anyhow::Result<(String, u64)> {
     anyhow::ensure!(
         valid_name(name),
@@ -1539,15 +1543,6 @@ pub async fn start_login(
             q.append_pair("scope", s);
         }
     }
-    let (s, p, n, r) = (
-        b.store.clone(),
-        profile.to_owned(),
-        name.to_owned(),
-        repo.clone(),
-    );
-    let replaces_url = tokio::task::spawn_blocking(move || s.grant_at(&p, &n, &r))
-        .await??
-        .map(|g| g.url);
     let pending = Pending {
         profile: profile.to_owned(),
         name: name.to_owned(),
@@ -2481,25 +2476,27 @@ async fn token_request(
             },
         );
     }
-    // Slack's token endpoint answers every error with a 200 `{"ok": false, "error": …}`.
+    // Slack's token endpoint answers every error with a 200 `{"ok": false, "error": …}`: any of
+    // them is a refusal (the grant, the client or the code is no good), but a rate limit and
+    // Slack's own trouble, which pass.
     if v.get("ok") == Some(&Value::Bool(false)) && v.get("access_token").is_none() {
         let code = short(v.get("error").and_then(Value::as_str).unwrap_or(""));
         return Err(
             if matches!(
                 code.as_str(),
-                "invalid_grant"
-                    | "invalid_client"
-                    | "unauthorized_client"
-                    | "invalid_refresh_token"
-                    | "invalid_code"
-                    | "invalid_client_id"
-                    | "bad_client_secret"
-                    | "token_revoked"
-                    | "token_expired"
+                "ratelimited"
+                    | "internal_error"
+                    | "fatal_error"
+                    | "service_unavailable"
+                    | "request_timeout"
+                    | "team_added_to_org"
+                    | "org_login_required"
+                    | "accesslimited"
+                    | ""
             ) {
-                OAuthError::Refused(code)
-            } else {
                 OAuthError::Other(format!("error {code}"))
+            } else {
+                OAuthError::Refused(code)
             },
         );
     }

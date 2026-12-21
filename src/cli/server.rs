@@ -193,12 +193,13 @@ pub enum McpCmd {
         /// Sign in like a Claude Code plugin whose client is registered with a localhost
         /// redirect (its `.mcp.json` `oauth.callbackPort`): the browser comes back to
         /// `http://localhost:PORT/callback` on the device it runs on, where nothing listens;
-        /// copy the address it ended on into `pooltime server mcp finish`.
+        /// run `pooltime server mcp finish` and paste the address it ended on.
         #[arg(long, value_name = "PORT")]
         callback_port: Option<u16>,
     },
-    /// Finish a sign-in started with --callback-port: give the whole address the browser ended
-    /// on (`http://localhost:PORT/callback?code=…&state=…`), or nothing to paste it (hidden).
+    /// Finish a sign-in started with --callback-port: asks for the whole address the browser
+    /// ended on (`http://localhost:PORT/callback?code=…&state=…`; hidden, or read from stdin),
+    /// or takes it as an argument.
     Finish { url: Option<String> },
     /// List brokered servers: status, when the access token expires and when it was refreshed.
     List,
@@ -793,7 +794,11 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                 Some(port) => broker::local_redirect_uri(port),
                 None => broker::redirect_uri(&base),
             };
-            let (link, expires) = broker::start_login(&b, &profile, &name, &req, &redirect).await?;
+            let replaces_url = store
+                .grant_at(&profile, &name, req.repo.as_deref().unwrap_or(""))?
+                .map(|g| g.url);
+            let (link, expires) =
+                broker::start_login(&b, &profile, &name, &req, &redirect, replaces_url).await?;
             if callback_port.is_some() {
                 println!(
                     "Open this link in a browser to sign the fleet server in to {name} (until {}):\n\n{link}\n",
@@ -801,7 +806,8 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                 );
                 println!(
                     "The browser then ends on {redirect}?code=… (a page that doesn't load here): \
-                     copy that whole address and run: pooltime server mcp finish '<address>'\n\
+                     copy that whole address, run pooltime server mcp finish and paste it when it \
+                     asks (within 10 minutes).\n\
                      (On a machine with the browser, `pooltime agent mcp login {name}` does all \
                      of this in one step.)"
                 );

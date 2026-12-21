@@ -651,8 +651,8 @@ pub enum AgentMcpCmd {
         no_listen: bool,
     },
     /// Finish a sign-in whose browser came back to a localhost address nothing listened on:
-    /// give the whole address the browser ended on (`http://localhost:PORT/callback?code=…`),
-    /// or nothing to paste it (hidden).
+    /// asks for the whole address the browser ended on (`http://localhost:PORT/callback?code=…`;
+    /// hidden, or read from stdin), or takes it as an argument.
     Finish { url: Option<String> },
     /// List the fleet server's brokered MCP servers and which this machine uses.
     List,
@@ -1002,10 +1002,20 @@ async fn agent_credentials(dir: &std::path::Path, cmd: AgentCredentialsCmd) -> a
     }
 }
 
+/// How one `agent mcp login` sign-in ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginOutcome {
+    SignedIn,
+    /// Only the link was printed (`--no-listen`, an SSH session): it ends in the browser.
+    LinkPrinted,
+    Failed,
+}
+
 /// One broker sign-in from this machine (`agent mcp login`): with a localhost callback (the
 /// config's port, else a free one), bind it, have the fleet server start the sign-in, open the
-/// browser and relay what comes back; with `no_listen`, only print the link. Whether it signed
-/// in (a printed link counts).
+/// browser and relay what comes back; with `no_listen`, only print the link. `local_ok`: the
+/// fleet server takes localhost callbacks (checked before anything is sent, so an older one
+/// never registers a client for nothing).
 async fn broker_login(
     cfg: &AgentConfig,
     profile: &str,
@@ -1013,7 +1023,8 @@ async fn broker_login(
     mut req: crate::fleet::proto::McpLoginRequest,
     r: &agent::mcp_login::Resolved,
     no_listen: bool,
-) -> anyhow::Result<bool> {
+    local_ok: bool,
+) -> anyhow::Result<LoginOutcome> {
     use crate::fleet::proto::{McpFinishAnswer, McpLoginAnswer};
     use agent::mcp_login;
     if r.from_config {
@@ -1024,6 +1035,13 @@ async fn broker_login(
                 .unwrap_or_default()
         );
     }
+    let local = !no_listen || req.callback_port.is_some();
+    anyhow::ensure!(
+        !local || local_ok,
+        "the fleet server is too old to sign in with a localhost callback: update pooltime there \
+         (pooltime fleet update), or sign in with --no-listen (the browser then comes back to the \
+         fleet server, for a server with no oauth block)"
+    );
     // Bound before the sign-in starts: a busy port stops it before anything happens. With no
     // port of the config's, a free one (the client is registered dynamically with it).
     let bound = if no_listen {
@@ -1043,7 +1061,7 @@ async fn broker_login(
     let a: McpLoginAnswer = serde_json::from_slice(&body)?;
     let Some(port) = req.callback_port else {
         super::server::print_login_link(name, &a.authorize_url, a.expires_ms);
-        return Ok(true);
+        return Ok(LoginOutcome::LinkPrinted);
     };
     let want = crate::fleet::server::mcp::local_redirect_uri(port);
     anyhow::ensure!(
@@ -1057,11 +1075,11 @@ async fn broker_login(
             a.authorize_url
         );
         println!(
-            "The browser then ends on {want}?code=… (a page that doesn't load): copy that whole \
-             address and run pooltime agent mcp finish (or pooltime server mcp finish) with it, \
-             within 10 minutes."
+            "The browser then ends on {want}?code=… (a page that doesn't load): within 10 \
+             minutes, run `pooltime agent mcp finish` (or `pooltime server mcp finish` on the \
+             fleet server) and paste that whole address when it asks."
         );
-        return Ok(true);
+        return Ok(LoginOutcome::LinkPrinted);
     };
     let state = mcp_login::state_of(&a.authorize_url)?;
     println!(
@@ -1091,10 +1109,11 @@ async fn broker_login(
     let (ok, msg) = mcp_login::describe(&a, name);
     if ok {
         println!("{msg}");
+        Ok(LoginOutcome::SignedIn)
     } else {
         eprintln!("{msg}");
+        Ok(LoginOutcome::Failed)
     }
-    Ok(ok)
 }
 
 async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i32> {
@@ -1158,10 +1177,20 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             let home = crate::config::home_dir().unwrap_or_default();
             let set = agent::profiles::ProfileSet::new(&cfg, &cfg.claude_cli(), &home)?;
             let prof = match &profile {
-                Some(p) => set.get(p).unwrap_or(set.default()),
+                Some(p) => set.get(p).with_context(|| {
+                    format!(
+                        "this machine doesn't serve the profile {p} (it serves {}): run this \
+                         where it is served",
+                        set.all()
+                            .iter()
+                            .map(|x| x.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?,
                 None => set.default(),
             };
-            let profile = profile.unwrap_or_else(|| prof.id.clone());
+            let profile = prof.id.clone();
             let cj = crate::claude_code::Profile::from_dir(&prof.dir, &home).claude_json;
             let json = match std::fs::read(&cj) {
                 Ok(b) => serde_json::from_slice(&b)
@@ -1169,9 +1198,12 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
                 Err(e) => return Err(e).with_context(|| format!("reading {}", cj.display())),
             };
-            let plugins = agent::mcp::plugin_servers(&prof.dir);
+            let user_settings: serde_json::Value = std::fs::read(prof.dir.join("settings.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(serde_json::Value::Null);
             // The repo this runs in: its `.mcp.json` is read too, and its servers are meant.
-            let roots = cfg.sync_folders().1;
+            let (tracked, roots) = cfg.sync_folders();
             let here_dir = std::env::current_dir().ok().and_then(|d| {
                 let o = crate::fleet::git::git(&d, &["rev-parse", "--show-toplevel"]).ok()?;
                 o.status
@@ -1181,13 +1213,28 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             let here = here_dir
                 .as_deref()
                 .and_then(|d| agent::sync::repo_key(d, &roots));
+            let plugins = agent::mcp::plugin_servers(&prof.dir, here_dir.as_deref());
             let key = |d: &std::path::Path| agent::sync::repo_key(d, &roots);
+            // --all: only the repos config sync tracks, and the current one.
+            let allowed: Option<Vec<String>> = all.then(|| {
+                let mut keys: Vec<String> = tracked
+                    .iter()
+                    .filter(|d| d.is_dir())
+                    .filter_map(|d| agent::sync::repo_key(d, &roots))
+                    .collect();
+                keys.extend(here.clone());
+                keys.sort();
+                keys.dedup();
+                keys
+            });
             let extra: Vec<std::path::PathBuf> = here_dir.into_iter().collect();
             let (targets, notes) = mcp_login::targets(&mcp_login::Sources {
                 claude_json: &json,
                 plugins: &plugins,
                 extra_folders: &extra,
                 repo_key: &key,
+                user_settings: &user_settings,
+                repos: allowed.as_deref(),
             });
             let body = fleet_call(
                 &cfg,
@@ -1196,7 +1243,8 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 None,
             )
             .await?;
-            let on_broker: Vec<_> = serde_json::from_slice::<McpBrokerList>(&body)?.servers;
+            let list = serde_json::from_slice::<McpBrokerList>(&body)?;
+            let (on_broker, local_ok) = (list.servers, list.local_callbacks);
             let req_for =
                 |r: &mcp_login::Resolved, client_secret: Option<String>| McpLoginRequest {
                     url: r.url.clone(),
@@ -1228,15 +1276,19 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                 };
                 println!("signing the fleet server in to {}", r.label(&name));
                 let req = req_for(&r, client_secret);
-                let ok = broker_login(&cfg, &profile, &name, req, &r, no_listen).await?;
-                return Ok(if ok { 0 } else { 1 });
+                let out = broker_login(&cfg, &profile, &name, req, &r, no_listen, local_ok).await?;
+                return Ok(if out == LoginOutcome::Failed { 1 } else { 0 });
             }
-            let mut todo = Vec::new();
-            for t in &targets {
-                match mcp_login::plan_all(t, &on_broker, &cfg.mcp_broker.skip) {
-                    mcp_login::Plan::SignIn => todo.push(t.clone()),
-                    mcp_login::Plan::Skip(why) => println!("  skip {}: {why}", t.label()),
-                }
+            // An older fleet server: stop before anything registers a client there.
+            anyhow::ensure!(
+                no_listen || local_ok,
+                "the fleet server is too old to sign in with a localhost callback: update \
+                 pooltime there first (pooltime fleet update)"
+            );
+            let (todo, left) =
+                mcp_login::plan_everything(&targets, &on_broker, &cfg.mcp_broker.skip);
+            for (label, why) in &left {
+                println!("  skip {label}: {why}");
             }
             for n in &notes {
                 println!("  skip {}: {}", n.label, n.why);
@@ -1256,7 +1308,7 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
             if dry_run {
                 return Ok(0);
             }
-            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            let (mut done, mut printed, mut failed) = (Vec::new(), Vec::new(), Vec::new());
             for (i, t) in todo.iter().enumerate() {
                 println!("\n[{}/{}] {}  {}", i + 1, todo.len(), t.label(), t.url);
                 let r = mcp_login::resolve(
@@ -1269,30 +1321,43 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
                     &on_broker,
                     &targets,
                 );
-                let ok = match r {
-                    Ok(r) => {
-                        broker_login(&cfg, &profile, &t.name, req_for(&r, None), &r, no_listen)
-                            .await
-                            .unwrap_or_else(|e| {
-                                eprintln!("{e:#}");
-                                false
-                            })
-                    }
+                let out = match r {
+                    Ok(r) => broker_login(
+                        &cfg,
+                        &profile,
+                        &t.name,
+                        req_for(&r, None),
+                        &r,
+                        no_listen,
+                        local_ok,
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("{e:#}");
+                        LoginOutcome::Failed
+                    }),
                     Err(e) => {
                         eprintln!("{e:#}");
-                        false
+                        LoginOutcome::Failed
                     }
                 };
-                if ok { &mut done } else { &mut failed }.push(t.label());
-            }
-            println!(
-                "\nsigned in: {}",
-                if done.is_empty() {
-                    "none".into()
-                } else {
-                    done.join(", ")
+                match out {
+                    LoginOutcome::SignedIn => &mut done,
+                    LoginOutcome::LinkPrinted => &mut printed,
+                    LoginOutcome::Failed => &mut failed,
                 }
-            );
+                .push(t.label());
+            }
+            println!();
+            if !done.is_empty() {
+                println!("signed in: {}", done.join(", "));
+            }
+            if !printed.is_empty() {
+                println!(
+                    "link printed (finish each in the browser): {}",
+                    printed.join(", ")
+                );
+            }
             if !failed.is_empty() {
                 println!("not signed in: {}", failed.join(", "));
                 return Ok(1);

@@ -1238,6 +1238,11 @@ pub struct McpBrokerList {
     /// Why it doesn't, when it doesn't (for `pooltime agent doctor`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_mcp_off: Option<String>,
+    /// The server takes sign-ins with a localhost callback ([`McpLoginRequest::callback_port`])
+    /// and their relay ([`McpFinishRequest`]); `false` from an older server, which would
+    /// ignore the port and register a client with its own callback instead.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_callbacks: bool,
 }
 
 /// Where the fleet server proxies the pool's MCP for machines (machine tokens only).

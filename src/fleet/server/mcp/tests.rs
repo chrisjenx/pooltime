@@ -2191,17 +2191,23 @@ async fn a_pending_localhost_sign_in_keeps_its_redirect_and_finishes_from_a_past
         ..McpLoginRequest::default()
     };
     // The redirect must be the port's.
-    assert!(
-        start_login(b, "claude-personal", "linear", &req, &redirect_uri(PUBLIC))
-            .await
-            .is_err()
-    );
+    assert!(start_login(
+        b,
+        "claude-personal",
+        "linear",
+        &req,
+        &redirect_uri(PUBLIC),
+        None
+    )
+    .await
+    .is_err());
     let (link, _) = start_login(
         b,
         "claude-personal",
         "linear",
         &req,
         &local_redirect_uri(3118),
+        None,
     )
     .await
     .unwrap();
@@ -2258,7 +2264,11 @@ async fn a_machine_adds_a_name_by_signing_in_only_with_the_owners_grant() {
     let sync = fx.state.sync.as_ref().unwrap();
     assert!(sync.allow_secret_adopter("mini-1", true, 1).unwrap());
     assert_eq!(fx.start_local(&fx.machine, &f, "slack").await.status(), 200);
-    // Never the work profile.
+    // Never the work profile: not even for a machine that serves it and is allowed it by name.
+    fx.serves("mini-1", &["claude-personal", "claude-work"]);
+    b.store
+        .allow_adopter("mini-1", Some("claude-work"), true)
+        .unwrap();
     let r = fx
         .call(
             "POST",
@@ -2270,6 +2280,7 @@ async fn a_machine_adds_a_name_by_signing_in_only_with_the_owners_grant() {
         )
         .await;
     assert_eq!(r.status(), 403);
+    assert!(String::from_utf8_lossy(&text(r).await).contains("work profile"));
     // Nor (outside tests) a private address.
     b.loopback_for_machines.store(false, Ordering::SeqCst);
     let r = fx.start_local(&fx.machine, &f, "slack").await;
@@ -2461,4 +2472,125 @@ async fn a_machine_signs_a_repos_name_in_again_without_a_grant_but_adds_one_only
         403,
         "the unbound name doesn't stand for a repo's"
     );
+}
+
+#[tokio::test]
+async fn a_sign_in_replaces_only_the_url_its_start_was_decided_on() {
+    // A sign-in started while the name pointed at A (as the route saw it) doesn't complete once
+    // the owner pointed it at B, even if B was stored before discovery finished.
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    let url = format!("{}/mcp", f.base.lock().unwrap());
+    let req = McpLoginRequest {
+        url: url.clone(),
+        client_id: Some("cid-1".into()),
+        callback_port: Some(3118),
+        ..McpLoginRequest::default()
+    };
+    // The name already points at B when start_login runs, but the caller decided on A.
+    let mut g = Grant {
+        profile: "claude-personal".into(),
+        name: "linear".into(),
+        repo: String::new(),
+        url: "https://b.example/mcp".into(),
+        client: Client {
+            client_id: "c".into(),
+            client_secret: None,
+            auth_method: "none".into(),
+            token_endpoint: "https://b.example/token".into(),
+            resource: "https://b.example/mcp".into(),
+            scope: None,
+        },
+        access_token: "x".into(),
+        refresh_token: None,
+        expires_ms: 0,
+        status: Status::Ok,
+        error: None,
+        updated_ms: 1,
+    };
+    b.store.save(&g).unwrap();
+    let (link, _) = start_login(
+        b,
+        "claude-personal",
+        "linear",
+        &req,
+        &local_redirect_uri(3118),
+        Some(url.clone()),
+    )
+    .await
+    .unwrap();
+    let q: std::collections::HashMap<_, _> = reqwest::Url::parse(&link)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    *f.challenge.lock().unwrap() = q["code_challenge"].clone();
+    match finish_login(b, &q["state"], Some("code-1"), None).await {
+        Callback::Failed(why) => assert!(why.contains("changed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    assert_eq!(g.url, "https://b.example/mcp", "B stays");
+}
+
+#[tokio::test]
+async fn slack_style_errors_are_refusals_but_a_rate_limit() {
+    let f = fake_upstream().await;
+    let fx = fleet();
+    let b = fx.state.mcp.as_ref().unwrap();
+    fx.sign_in(&f).await;
+    let l: Value = serde_json::from_slice(
+        &text(
+            fx.call(
+                "GET",
+                "/fleet/v1/mcp-broker",
+                Some(&fx.machine),
+                true,
+                &[],
+                None,
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(l["local_callbacks"], true, "the capability is listed");
+    let net = b.net_for(&format!("{}/mcp", f.base.lock().unwrap()));
+    let g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    // A token endpoint answering 200 with ok:false.
+    let app = Router::new().route(
+        "/token",
+        post(|body: Bytes| async move {
+            let q = form(&body);
+            axum::Json(json!({"ok": false, "error": q["refresh_token"].clone()})).into_response()
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = format!("http://127.0.0.1:{}/token", l.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut client = g.client.clone();
+    client.token_endpoint = ep;
+    for (code, refused) in [
+        ("invalid_refresh_token", true),
+        ("token_revoked", true),
+        ("some_new_error", true),
+        ("ratelimited", false),
+        ("internal_error", false),
+    ] {
+        let r = token_request(
+            net,
+            &client,
+            vec![
+                ("grant_type", "refresh_token".to_owned()),
+                ("refresh_token", code.to_owned()),
+            ],
+        )
+        .await;
+        match r {
+            Err(OAuthError::Refused(c)) => assert!(refused && c == code, "{code}"),
+            Err(OAuthError::Other(_)) => assert!(!refused, "{code}"),
+            _ => panic!("{code}"),
+        }
+    }
 }
