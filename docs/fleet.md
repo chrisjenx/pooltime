@@ -4433,7 +4433,8 @@ removing a helper once its pull request is merged.
   relies on secrets on disk, keeps files outside the worktree (`/tmp`, `~/Downloads`, a folder of
   the project's own in the home folder), keeps status in memory or is duplicated, and then
   (without `report`) fixes it. It moves or deletes no file without your yes, offers to add the
-  secrets it found to `pooltime secrets` for you, and has costly state saved to lasting storage
+  keys it found in env files on your laptop to `pooltime secrets` for you (secrets elsewhere it
+  lists for you to add), and has costly state saved to lasting storage
   as sessions work. It also asks the project's other running sessions to keep their files in
   their worktree's `.scratch/`. Its checklist is
   [`plugins/pooltime/skills/audit/SKILL.md`](../plugins/pooltime/skills/audit/SKILL.md).

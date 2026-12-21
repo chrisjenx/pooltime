@@ -11,7 +11,9 @@ extra instruction; confirm what you take it to mean before fixing).
 The goal: from now on nothing this project makes lives outside its worktrees. A move carries the
 worktree and the conversation, nothing else, and the next machine may run another OS.
 
-Nothing is moved, deleted or added to Bitwarden until the user said yes to it in step 4.
+Nothing is moved, deleted, uploaded (committed, attached to a PR or issue, copied to storage) or
+added to Bitwarden until the user said yes to it in step 4. Edits to instruction files in your
+worktree, and their PR, need no yes.
 
 ## 1. Baseline
 
@@ -50,7 +52,8 @@ model the project must fit (the user's copy, even if they edited it). Without it
   `~/Downloads`, a folder of the project's own in the home folder (`~/.<project>/`,
   `~/.config/<project>/`) or loose in it, instead of the worktree's `.scratch/`; and such files on
   this machine now: the ones those name, entries in `/tmp`, `$TMPDIR` and `~/Downloads` named after
-  the project, and `~/.*.moved-*` copies an older pooltime's move left. Never a whole shared folder
+  the project, and `<name>.moved-<date>` copies of this project's folders that an older pooltime's
+  move left. Never a whole shared folder
   (`/tmp` itself). Leave out temp files a script or test makes and removes itself (`mktemp` with a
   cleanup, sockets), and installed tools with their own config and caches (`~/.cargo`, `~/.gradle`,
   `~/.config/gh`): they belong to the machine and are reinstalled on another, never moved. List
@@ -72,8 +75,10 @@ Otherwise ask with the AskUserQuestion tool. Group the questions so there are fe
 stand alone: the user may see only the question, so name in it every path and what happens to it
 (a long list: several questions). Without a yes, leave it as it is. Ask about:
 
-- **every file outside the worktree:** which to move into `.scratch/`, which to save to lasting
-  storage (and where), which to delete;
+- **every file outside the worktree:** which to move into `.scratch/` (say that it goes when the
+  worktree does), which to save to lasting storage (and where), which to delete;
+- **state with no lasting copy, and work only on this disk:** where each is saved, and whether that
+  place is public;
 - **every secret found on disk:** whether you should add it to pooltime secrets for them, and to
   which collection (`pooltime secrets list`); name the file and keys, never the values;
 - memory files to remove or merge (they are archived first, step 5);
@@ -87,31 +92,35 @@ Decide wording and other edits to instruction files yourself and say what you de
 
 - **Secrets the user said yes to:** add them for the user, never printing a value or reading one
   into the conversation. They approve Touch ID on their laptop, so not while they're away.
-  - On their laptop (`local` in `fleet_machines`): keys of an env file with
+  - Keys of an env file on their laptop (`local` in `fleet_machines`), run there:
     `pooltime secrets add <collection> --env '<file>:NAME,...'`.
-  - On another machine: one key at a time, the value on stdin only, from a command that prints just
-    that value: `<cmd> | pooltime ssh <laptop> -- pooltime secrets add <collection> NAME`.
-  - A key file or a value of several lines: list it for the user to add in Bitwarden themselves.
+  - Anything else (a file on another machine, a key file, a value of several lines): never copy it
+    between machines. List the file and names for the user to add in Bitwarden themselves.
 
-  Check the name with `pooltime secrets list <collection>`, rewrite what used the file to
-  `pooltime secrets run <collection> [--only NAME,...] -- <cmd>` and see that work. Only then ask
-  whether to delete the copy on disk. A secret that was in memory, git or a transcript also needs
-  rotating: tell the user. Take its value out of the memory or repo file, and never archive it.
+  Read what `add` answers for each name. "with a different value" means Bitwarden kept its old one:
+  the file may hold the only copy of the newer value, so leave it and tell the user. For the rest,
+  rewrite what used the file to `pooltime secrets run <collection> [--only NAME,...] -- <cmd>` and
+  test that with a harmless read-only command, never a deploy (none: ask the user). Only once the
+  key is confirmed there and works, ask whether to delete the copy on disk.
+- **A secret value in memory, a repo file or git** also needs rotating: tell the user. Take it out
+  of the file only once it is confirmed in Bitwarden, or the user says it is no longer needed;
+  until then leave that file as it is, don't archive or commit it, and list it in step 6.
 - **Secrets they said no to:** leave the file, and list the keys and where each is used.
 - **Repo files:** in a worktree, fix the instruction files, and move helper scripts into the repo
   once scrubbed of home paths, hostnames and account names; commit, push, open a PR with a
   conventional title. Never commit gitignored files.
 - **Follow-ups:** search the tracker first, then file what is worth keeping, without names,
   emails, paths or hosts.
-- **Work only on this disk:** commit it, attach it to its PR or issue, or move it to storage the
-  project already uses.
+- **Work only on this disk:** save it where the user agreed: a commit, its PR or issue, or storage
+  the project already uses.
 - **Files outside the worktree:** first stop new ones: point instructions, settings and scripts at
   the worktree's `.scratch/` (created with `mkdir -p .scratch && echo '*' > .scratch/.gitignore`);
   a repo script that writes there adds `/.scratch/` to the repo's `.gitignore`. A tool of the
-  project's that keeps state in the home folder gets a setting or variable for its folder,
-  defaulting to `.scratch/<tool>/`. Clones of other repos stay outside (one inside the checkout
-  blocks a move). Then do with each file what the user agreed: copy, check the copy, then remove
-  the original. Leave alone, or ask again about, a file open in a process (`lsof <file>`), changed
+  project's that keeps state in the home folder gets a setting or variable for its folder in
+  `.scratch/<tool>/`; when worktrees share that state or it must outlive one, first set up saving
+  it to and restoring it from lasting storage (next point), and check a restore. Clones of other
+  repos stay outside (one inside the checkout blocks a move). Then do with each file what the user
+  agreed: copy, check the copy, then remove the original. Leave alone, or ask again about, a file open in a process (`lsof <file>`), changed
   in the last day, or under a running session's job folder.
 - **State with no lasting copy:** give it a home the project already uses (git, its PR or issue,
   project storage) and have the instructions or the tool save to it periodically while it works,
@@ -120,11 +129,11 @@ Decide wording and other edits to instruction files yourself and say what you de
 - **Running sessions:** message this project's other sessions (`ListAgents`, then `SendMessage`):
   ask each to keep every new file in its worktree's `.scratch/` from now on; to list the files it
   made outside its worktree; to ask its user (AskUserQuestion) before it moves or deletes any of
-  them; to save what couldn't be remade to lasting storage; and to reply with what it moved where
-  and what it left. Include these limits: leave alone files open in a process or used by another
+  them or saves them anywhere others can see; to save what couldn't be remade to lasting storage
+  once agreed; and to reply with what it moved where and what it left. Include these limits: leave alone files open in a process or used by another
   session, and list secret files by path and key names only.
-- **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first,
-  with any secret value already taken out.
+- **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first
+  (one still holding a secret value waits, above).
   Merge memory folders doctor listed with `pooltime agent share --adopt-memory <slug> <repo>`
   (default profile; merge by hand in another). Rewrite kept files to durable facts
   (decisions with their reason, preferences, gotchas, pointers to docs), dropping what the repo
