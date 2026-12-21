@@ -2115,8 +2115,14 @@ pooltime view assistant level SESSION-ID off              # leave this one sessi
 Raising a level to `shadow` or above looks again at what is already listed for the sessions it
 covers: an item filed at a lower level (listed at `watch`, say) is judged at the new level on the
 next pass, within the budget, and what it comes to replaces the item (a would-reply at `shadow`;
-at `safe` or `autopilot` it may be sent). Lowering a level, the pause being lifted, or a level
-found raised after a server restart never does: those apply to what comes next.
+at `safe` or `autopilot` it may be sent). When the judge leaves it to you, the item stays (what it
+is about is still there), now at the new level and with the judge's reason, and it does not push
+your phone a second time. An item filed at `safe` or above is never looked at again: a reply may
+have gone for it. A session you are driving, or one the assistant is judging, is looked at once
+that ends. Lowering a level, or the pause being lifted, never does: those apply to what comes
+next. After a server restart (or a session back from offline) only items listed at `watch` under
+a level that judges are looked at again; a raise from `shadow` made while the server was down is
+not seen.
 
 A level above the profile's `max_level` is stored but has no effect beyond the cap. `pooltime view
 assistant pause` (or `P` in the view) is the global Pause: everything is capped at `shadow`, so the

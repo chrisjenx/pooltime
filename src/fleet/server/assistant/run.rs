@@ -391,41 +391,54 @@ impl Supervisor {
     /// items about a stall that were filed at a lower level looked at again, so they are judged
     /// at the new level (within the budget, like any stall): their stall is no longer marked
     /// seen, and the session is no longer settled. Lowering a level never does, nor the pause
-    /// being lifted (the levels it held down come back as they were); the first pass after a
-    /// start only notes the levels. A session with a job in flight is compared once it ends,
-    /// so a raise made while it was listed at the old level is not missed.
+    /// being lifted (the levels it held down come back as they were). An item filed at a level
+    /// that sends never is: a reply may have gone for it (one that timed out is held as "may not
+    /// have been delivered"), and a second must not go in the owner's name.
+    ///
+    /// A session with a job in flight, or one the owner drives, is compared once that ends, so
+    /// a raise made meanwhile is not missed. A session first seen (after a start, or back from
+    /// offline) has no level to compare with: only what was listed at `watch` is looked at
+    /// again then, since only a raise puts a judging level over it (the pause holds nothing
+    /// below `shadow`). A raise from `shadow` made while the loop was down is not seen.
     async fn look_again(&mut self, survey: &Survey) {
         let paused = survey.lookup.paused();
         let mut fps = Vec::new();
         for row in &survey.rows {
             let sid = &row.session.info.session_id;
-            if self.busy.contains(sid) {
+            if self.busy.contains(sid) || row.driving {
                 continue;
             }
-            let Some((was, was_paused)) = self.levels.insert(sid.clone(), (row.level, paused))
-            else {
+            let before = self.levels.insert(sid.clone(), (row.level, paused));
+            if !row.level.judges() {
                 continue;
+            }
+            let below = match before {
+                Some((was, was_paused)) if was_paused == paused && row.level > was => row.level,
+                Some(_) => continue,
+                None => Level::Shadow,
             };
-            if was_paused != paused || row.level <= was || !row.level.judges() || row.driving {
-                continue;
-            }
-            let below: Vec<String> = survey
+            let again: Vec<String> = survey
                 .open
                 .iter()
-                .filter(|i| i.session_id == *sid && about_a_stall(i.kind) && i.level < row.level)
+                .filter(|i| {
+                    i.session_id == *sid
+                        && about_a_stall(i.kind)
+                        && i.level < below
+                        && !i.level.sends()
+                })
                 .map(|i| i.fingerprint.clone())
                 .collect();
-            if below.is_empty() {
+            if again.is_empty() {
                 continue;
             }
             tracing::info!(
                 session = %sid,
-                from = was.as_str(),
+                from = before.map_or("unknown", |(l, _)| l.as_str()),
                 to = row.level.as_str(),
-                items = below.len(),
+                items = again.len(),
                 "assistant: level raised; looking again"
             );
-            fps.extend(below);
+            fps.extend(again);
             self.done.remove(sid);
             self.scanned.remove(sid);
         }
@@ -1242,6 +1255,9 @@ impl Recorder<'_> {
                     .await;
             }
             Action::Nothing => {
+                // Looked at again after a raise: the item stays (what it is about is still
+                // there), at the new level and with why it is left, so the look shows.
+                self.relevel(level, &v.reason).await;
                 self.note("left", format!("Nothing to do: {}", v.reason), true)
                     .await;
             }
@@ -1348,6 +1364,42 @@ impl Recorder<'_> {
         self.judged(kind, level, care, v, v.reason.clone(), Some(text))
             .await;
         End::Settled
+    }
+
+    /// This stall's open items filed below `level`, left to the owner at it: they stand at
+    /// `level` now, with `reason`.
+    async fn relevel(&self, level: Level, reason: &str) {
+        let (sid, fp) = (self.job.sid().to_string(), self.fp.clone());
+        let why = reason.to_string();
+        let moved = db(self.a, move |st| {
+            let mut moved = Vec::new();
+            for item in st.open_items_for_session(&sid)? {
+                if about_a_stall(item.kind)
+                    && item.fingerprint == fp
+                    && item.level < level
+                    && st.relevel(item.id, level, &why)?
+                {
+                    moved.push(item.id);
+                }
+            }
+            Ok(moved)
+        })
+        .await;
+        match moved {
+            Ok(ids) if ids.is_empty() => {}
+            Ok(ids) => {
+                // A profile that keeps no text has the reason in memory only.
+                for id in ids {
+                    if let Some(mut t) = self.a.item_text(id) {
+                        t.reason = reason.to_string();
+                        self.a.keep_text(id, t);
+                    }
+                }
+                self.a.changed();
+                self.state.bump();
+            }
+            Err(e) => tracing::warn!(error = %e, "assistant: item not updated"),
+        }
     }
 
     /// Close the session's open held, would-hold and would-reply items: its stall is gone.
@@ -1486,9 +1538,12 @@ impl Recorder<'_> {
         let pushes = kind == ItemKind::Held && level.sends() && !item.to_check;
         let stored = db(self.a, move |st| {
             // The session's newest stall replaces what was held, or would have been said, for
-            // an earlier one: one item per session stands for where it is now.
+            // an earlier one: one item per session stands for where it is now. One for this
+            // same stall (looked at again after a raise) already had its push.
+            let mut again = false;
             for old in st.open_items_for_session(&item.session_id)? {
                 if about_a_stall(old.kind) {
+                    again |= old.fingerprint == item.fingerprint;
                     resolve_without_you(st, &old, store_text, now)?;
                 }
             }
@@ -1508,11 +1563,11 @@ impl Recorder<'_> {
                 by_owner: false,
                 text_stored: store_text,
             })?;
-            Ok(id)
+            Ok((id, again))
         })
         .await;
         match stored {
-            Ok(id) => {
+            Ok((id, again)) => {
                 if let Some(text) = text {
                     self.a.keep_text(id, text);
                 }
@@ -1529,7 +1584,9 @@ impl Recorder<'_> {
                 // Once: tied to the item just created, and not when the generic push already
                 // went for this stall. The claim on the session's generic push ends here; the
                 // push is sent off the job's path, so a slow FCM never holds the loop.
-                if pushes && self.a.note_held(self.job.sid()) {
+                // Held again after a raise: the claim ends as held, but the owner had word of
+                // this stall the first time.
+                if pushes && self.a.note_held(self.job.sid()) && !again {
                     let state = self.state.clone();
                     let (sid, name) = (self.job.sid().to_string(), display_name(&self.job.session));
                     tokio::spawn(async move { push::held(&state, &sid, &name).await });
@@ -2080,7 +2137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_level_found_raised_after_a_restart_or_the_pause_is_not_a_raise() {
+    async fn a_restart_looks_again_only_at_what_was_listed_at_watch_and_the_pause_is_not_a_raise() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet_in(d.path(), on());
         report_default(
@@ -2098,20 +2155,203 @@ mod tests {
         let mut sup = Supervisor::new(a(&state).clone());
         run(&mut sup, &state).await;
         assert_eq!(open(&state)[0].level, Level::Watch);
-        // Raised while the loop was down: a new loop only notes the level.
+        // Raised while the loop was down: a judging level over a watch item is a raise.
         level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
         let mut sup = Supervisor::new(a(&state).clone());
         run(&mut sup, &state).await;
         run(&mut sup, &state).await;
-        assert!(f.judges().is_empty());
-        // Paused at shadow, then resumed at autopilot: the pause lifting is not a raise.
+        assert_eq!(f.judges().len(), 1, "once");
+        assert_eq!(open(&state)[0].kind, ItemKind::WouldReply);
+        // Paused, then resumed at autopilot: the pause lifting is not a raise.
         a(&state).store().set_paused(true).unwrap();
         level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
         run(&mut sup, &state).await;
         a(&state).store().set_paused(false).unwrap();
         run(&mut sup, &state).await;
-        assert!(f.judges().is_empty());
+        // Nor is a shadow item found under autopilot after a restart (that raise is not seen).
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
         assert!(f.replies().is_empty());
+    }
+
+    /// A reply `safe` sends: sure, low-risk, and following a rule.
+    fn cited() -> JudgeVerdict {
+        JudgeVerdict {
+            rule_cited: true,
+            ..verdict(Verdict::Reply, Confidence::High, Some("B"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_may_not_have_gone_is_never_judged_again_after_a_raise() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_with(d.path(), on(), |s| s.command_wait = Duration::from_secs(1));
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { .. } => judged(cited()),
+            _ => silent(),
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.replies().len(), 1);
+        assert_eq!(
+            open(&state)[0].reason,
+            "the reply may not have been delivered"
+        );
+        // Raised to autopilot: the held reply is not judged (nor sent) again.
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        assert_eq!(f.replies().len(), 1, "never a second reply");
+    }
+
+    #[tokio::test]
+    async fn a_look_again_that_leaves_it_keeps_the_item_at_the_new_level() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Leave, Confidence::High, None)),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let id = open(&state)[0].id;
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        // Still open (what it is about is still there), at shadow, with why it was left.
+        let items = open(&state);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            (items[0].id, items[0].kind, items[0].level),
+            (id, ItemKind::Held, Level::Shadow)
+        );
+        assert_eq!(items[0].reason, "the owner picked B last time");
+    }
+
+    #[tokio::test]
+    async fn a_raise_while_a_job_runs_or_the_owner_drives_is_seen_after() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Reply, Confidence::High, Some("B"))),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        // A job in flight on the session: the raise waits for it.
+        sup.busy.insert("s1".into());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        sup.tick(&state).await;
+        assert!(f.judges().is_empty());
+        sup.busy.remove("s1");
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1, "seen once the job ended");
+        // The owner drives it: a raise meanwhile is seen once it is handed back.
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                REGION,
+                judged(verdict(Verdict::Reply, Confidence::High, Some("B"))),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        a(&state).store().set_driving("s1", true).unwrap();
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        run(&mut sup, &state).await;
+        assert!(f.judges().is_empty());
+        a(&state).store().set_driving("s1", false).unwrap();
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1, "seen once handed back");
+    }
+
+    #[tokio::test]
+    async fn shadow_raised_to_safe_sends_exactly_once() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(&state, "m1", answers(REGION, judged(cited())));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state)[0].kind, ItemKind::WouldReply);
+        assert!(f.replies().is_empty());
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        for _ in 0..3 {
+            run(&mut sup, &state).await;
+        }
+        assert_eq!(f.replies().len(), 1);
+        // Raised again: what was sent is its own record, never judged again.
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.replies().len(), 1);
+        assert_eq!(f.judges().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn held_again_after_a_raise_does_not_push_twice() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = {
+            let push = fcm.cfg(d.path());
+            let state = fleet_with(d.path(), on(), |s| s.push = push);
+            crate::fleet::server::push::fake::register_phone(&state.auth);
+            state
+        };
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(&state, "m1", holds());
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 2);
+        let items = open(&state);
+        assert_eq!(
+            (items[0].kind, items[0].level),
+            (ItemKind::Held, Level::Safe)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(fcm.messages().is_empty(), "{:?}", fcm.messages());
     }
 
     #[tokio::test]
