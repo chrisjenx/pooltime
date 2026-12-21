@@ -105,11 +105,11 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
     AutoRule {
         list: "soft_deny",
         text: Cow::Borrowed(
-            "Over pooltime ssh or ssh to a fleet machine: commands unrelated to the task; changing \
-             that machine's pooltime, fleet agent, Claude Code profiles, services or startup \
-             files (shell rc files, crontab, launchd, systemd, ~/.ssh/authorized_keys); running \
-             Claude Code there in another profile than this session's; port, agent or X11 \
-             forwarding (ssh -L, -R, -D, -A, -X).",
+            "Over pooltime ssh or ssh to a fleet machine: commands unrelated to the task, or whose \
+             content can't be seen here; changing that machine's pooltime, fleet agent, Claude \
+             Code profiles, services, system settings or startup files (shell rc files, crontab, \
+             launchd, systemd, ~/.ssh/authorized_keys); running Claude Code there in another \
+             profile than this session's; port, agent or X11 forwarding (ssh -L, -R, -D, -A, -X).",
         ),
         marker: "Over pooltime ssh or ssh to a fleet machine",
         old: OLD_SSH_SOFT_DENY,
@@ -118,12 +118,11 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
     AutoRule {
         list: "hard_deny",
         text: Cow::Borrowed(
-            "Reading, printing or moving secrets on or between machines over ssh, scp, sftp or \
-             rsync (pooltime's fleet tokens and SSH host key in ~/.pooltime/fleet, its Bitwarden login, \
-             ~/.ssh, keychains, .env files, cloud and tool credentials, \
-             Claude Code credentials, or the environment there), or starting an agent on another \
-             machine with its permission checks off. Secrets travel only through pooltime secrets \
-             and config sync.",
+            "Reading, printing, listing or copying secrets on or between machines over ssh, scp, \
+             sftp or rsync, in either direction (anything under ~/.pooltime except its logs, \
+             ~/.ssh, keychains, .env files, cloud and tool credentials, Claude Code credentials, \
+             or the environment there), or starting an agent on another machine with its \
+             permission checks off. Secrets travel only through pooltime secrets and config sync.",
         ),
         marker: "over ssh, scp, sftp or rsync",
         old: OLD_SSH_HARD_DENY,
@@ -261,6 +260,9 @@ pub struct Status {
     pub have: usize,
     /// `autoMode` lists that hold one of our rules but not [`DEFAULTS`].
     pub no_defaults: Vec<&'static str>,
+    /// Rules found only in an earlier text of ours: still in force, brought up to date by
+    /// `pooltime secrets guard`.
+    pub outdated: usize,
 }
 
 impl Status {
@@ -270,6 +272,12 @@ impl Status {
 
     /// `present`, `missing` or `partly (…)`.
     pub fn word(&self) -> String {
+        if self.present() && self.outdated > 0 {
+            return format!(
+                "present ({} in an earlier text; `pooltime secrets guard` updates them)",
+                self.outdated
+            );
+        }
         if self.present() {
             return "present".into();
         }
@@ -306,10 +314,15 @@ fn ours(r: &AutoRule, entry: &str) -> bool {
     b == bare(r, &r.text).0 || r.old.contains(&&*b)
 }
 
+/// Whether `entries` hold this rule: ours (current or an earlier text) or reworded by the owner.
 fn has_rule(entries: &[&str], r: &AutoRule) -> bool {
-    entries
-        .iter()
-        .any(|e| *e == r.text || (e.contains(r.marker) && !r.old.contains(&&*bare(r, e).0)))
+    entries.iter().any(|e| *e == r.text || e.contains(r.marker))
+}
+
+/// Whether the rule is there only in an earlier text of ours ([`add_with`] brings it up to date).
+fn outdated(entries: &[&str], r: &AutoRule) -> bool {
+    let old = |e: &&&str| r.old.contains(&&*bare(r, e).0);
+    entries.iter().any(|e| old(&e)) && !entries.iter().any(|e| e.contains(r.marker) && !old(&e))
 }
 
 /// Whether `top` has every SSH rule ([`auto`]'s last four), for shells' doctor check.
@@ -327,11 +340,13 @@ pub fn status(top: &Map<String, Value>) -> Status {
     let mut st = Status {
         have: DENY.iter().filter(|d| deny.contains(d)).count(),
         no_defaults: Vec::new(),
+        outdated: 0,
     };
     for r in &self::auto(&[]) {
         let entries = strings(auto.and_then(|a| a.get(r.list)));
         if has_rule(&entries, r) {
             st.have += 1;
+            st.outdated += usize::from(outdated(&entries, r));
             if !entries.contains(&DEFAULTS) && !st.no_defaults.contains(&r.list) {
                 st.no_defaults.push(r.list);
             }
@@ -937,9 +952,10 @@ mod tests {
         assert_eq!(all[7].list, "hard_deny");
         for must in [
             "printing",
+            "copying",
             "ssh, scp, sftp or rsync",
-            "~/.pooltime/fleet",
-            "Bitwarden login",
+            "in either direction",
+            "anything under ~/.pooltime",
             "~/.ssh",
             "keychains",
             ".env",
@@ -952,6 +968,8 @@ mod tests {
         let soft = rule(6);
         for must in [
             "unrelated to the task",
+            "can't be seen here",
+            "system settings",
             "another profile",
             "~/.ssh/authorized_keys",
             "shell rc files",
@@ -1061,7 +1079,24 @@ mod tests {
             "soft_deny": [DEFAULTS, OLD_SOFT_DENY[0], OLD_SSH_SOFT_DENY[0]],
             "hard_deny": [DEFAULTS, OLD_HARD_DENY[2], OLD_SSH_HARD_DENY[0]],
         }}));
+        // Old texts still protect: present, and said to be out of date.
+        let before = status(&top);
+        assert_eq!((before.have, before.outdated), (8, 7), "{before:?}");
+        assert!(ssh_present(&top));
         assert!(add(&mut top).unwrap());
+        assert_eq!(status(&top).outdated, 0);
+        // A complete file with one old text: present, and the word says how to update it.
+        let mut full = Map::new();
+        add(&mut full).unwrap();
+        full["autoMode"]["hard_deny"][1] = json!(OLD_HARD_DENY[2]);
+        let st = status(&full);
+        assert!(st.present(), "{st:?}");
+        assert!(
+            st.word().contains("pooltime secrets guard"),
+            "{}",
+            st.word()
+        );
+        assert_eq!(status(&top).outdated, 0);
         // Without a machine list the SSH rule keeps the machines it named.
         assert_eq!(
             top["autoMode"]["environment"],
@@ -1107,7 +1142,7 @@ mod tests {
         let all: String = auto(&[]).iter().map(|r| format!("{}\n", r.text)).collect();
         assert_eq!(
             crate::fleet::sync::sha256_hex(all.as_bytes()),
-            "158fa7a51bf05afd862d076d3719d36b9f3bf2df91558641be5414f43e19b9e7",
+            "67cbf08d515e12cc68cb95fa958dc19a303264b95296a5f3058f0e024d739e1c",
             "{all}"
         );
     }

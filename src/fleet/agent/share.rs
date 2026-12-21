@@ -52,14 +52,15 @@ at any moment, nobody is at the machine, and the user can't set things up on it 
 **Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
 machines. `pooltime secrets list [<collection>]` shows what exists;
 `pooltime secrets run <collection> [--only NAME,...] -- <cmd>` runs a command with them in its
-environment, masked in its output (an SSH key: `ssh-agent bash -c 'ssh-add - <<<\"$KEY\" && ./deploy.sh'`).
+environment, masked in its output; an SSH key: `pooltime secrets run <collection> --only KEY --
+ssh-agent bash -c 'ssh-add - <<<\"$KEY\" && ./deploy.sh'`.
 A missing key: ask the user to add it from their own machine (`pooltime secrets add`).
 
 **Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
-**Sessions.** The `pooltime-fleet` tools start, move (`/pooltime:move`) and end sessions on any
-machine, and `SendMessage` reaches a session on any machine: ask it for something or hand it work.
+**Sessions.** The `pooltime-fleet` tools (when this profile has them) start, move
+(`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any machine: ask it for something or hand it work.
 
 **Clean up after yourself.** When a piece of work is done or merged, first keep what should last
 (above), then remove what you made: your worktrees and branches, build output, scratch files,
@@ -1050,7 +1051,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "a495963a85e95301b9a39b732a08355b737ae757144a536ae86129c1337c225c"
+            "fc2c1ccaf6920567427c8e47d296478304868767d54cd3f9c031cba06e6b3d8a"
         );
     }
 

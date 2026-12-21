@@ -236,9 +236,10 @@ How they are added:
 - **Once.** A rule already there is not added again. An auto mode rule you reworded still counts
   as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the `hard_deny`
   one; each SSH rule has its own phrase, such as `over ssh, scp, sftp or rsync`), so a re-run
-  doesn't add a second copy. Earlier texts of pooltime's own rules are replaced in place by
-  the current ones. Until `pooltime secrets guard` (or `pooltime ssh setup`, or `pooltime agent
-  doctor --fix`) runs after an upgrade that changed them, doctor reports the rules as partly there.
+  doesn't add a second copy. Earlier texts of pooltime's own rules still count, and
+  are replaced in place by the current ones when `pooltime secrets guard` (or `pooltime ssh
+  setup`, or `pooltime agent doctor --fix`) runs; until then doctor reports them as present in an
+  earlier text.
 - **Safely.** The file is written atomically, 2-space indented as Claude Code writes it. The
   first time pooltime changes it, the file as it was is kept as `settings.json.pooltime-bak`
   (never overwritten later). The backup can hold secrets, such as the pool key config sync writes
