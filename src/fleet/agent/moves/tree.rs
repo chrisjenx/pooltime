@@ -8,9 +8,10 @@
 //! - build output: only folders git ignores whole, by name ([`BUILD_DIRS`], [`BUILD_PREFIXES`],
 //!   [`BUILD_SUFFIXES`]), the generic names ([`MARKED`]) only beside their ecosystem's marker
 //!   file. Not carried: the target rebuilds it. Notes-like files and secrets in one (`*.md`,
-//!   `*.txt`, `.env*`, [`crate::fleet::agent::files::sensitive`]) are listed and stay on the
-//!   source, with its worktree ([`Gathered::stays`]), never lost with it; dependency stores
-//!   ([`DEP_STORES`]) are not looked into, and the rest goes with the worktree,
+//!   `*.txt` at its top but `CMakeCache.txt`, `.env*`,
+//!   [`crate::fleet::agent::files::sensitive`]) are listed and stay on the source, with its
+//!   worktree ([`Gathered::stays`]), never lost with it; dependency stores ([`DEP_STORES`]) are
+//!   not looked into, and the rest goes with the worktree,
 //! - the project's own exclude list, the `-pattern` lines of `.pooltime/move` at the checkout's
 //!   top ([`Leaves`]): what they name stays on the source, and so does the source's worktree
 //!   while it is there ([`Gathered::stays`]). `+pattern` lines of older versions are ignored
@@ -329,15 +330,19 @@ pub fn build_folder(top: &Path, rel: &Path) -> bool {
     }
 }
 
-/// Whether a file in build output stays on the source rather than going with the worktree:
-/// notes (`*.md`, `*.txt`), env files (`.env*`) and secrets by name.
-fn notes_like(rel: &Path) -> bool {
+/// Whether the file `rel` in the build folder `dir` stays on the source rather than going with
+/// the worktree: notes (`*.md` anywhere in it, `*.txt` at its top), env files (`.env*`) and
+/// secrets by name.
+fn notes_like(dir: &Path, rel: &Path) -> bool {
     let n = rel
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    // A `*.txt` is a note only at the build folder's top: deeper, and `CMakeCache.txt`, it is
+    // generated (Gradle's `R.txt`, reports, `CMakeFiles/`).
+    let top_txt = n.ends_with(".txt") && rel.parent() == Some(dir) && n != "cmakecache.txt";
     n.ends_with(".md")
-        || n.ends_with(".txt")
+        || top_txt
         || n.starts_with(".env")
         || crate::fleet::agent::files::sensitive(rel)
 }
@@ -486,7 +491,7 @@ impl Walk<'_> {
                 }
                 continue;
             }
-            if m.is_file() && notes_like(&at) && self.seen.insert(at.clone()) {
+            if m.is_file() && notes_like(dir, &at) && self.seen.insert(at.clone()) {
                 self.leave(&at, m.len(), LEFT_IN_BUILD, true);
             }
         }
@@ -1176,6 +1181,35 @@ mod tests {
         assert!(g.unsent.is_empty());
         assert!(any_size(Path::new("logs/run.log")));
         assert!(!any_size(Path::new("notes/plan.md")));
+    }
+
+    #[test]
+    fn only_notes_stay_from_build_output_never_what_a_build_generates() {
+        // `build/` at the top holds a tracked file ([`repo`]): an Android module's is output.
+        let (_t, top) = repo("build/\ntarget/\n");
+        put(&top, "android/build.gradle", "// the marker beside build/");
+        git(&top, &["add", "android/build.gradle"]);
+        git(&top, &["commit", "-qm", "android"]);
+        put(&top, "android/build/intermediates/x/R.txt", "int id 1");
+        put(&top, "android/build/CMakeFiles/a.txt", "generated");
+        put(
+            &top,
+            "android/build/CMakeCache.txt",
+            "CMAKE_BUILD_TYPE:STRING=Debug",
+        );
+        put(&top, "android/build/deep/notes.md", "a note");
+        put(&top, "target/notes.txt", "a note at the top");
+        put(&top, "target/debug/out.txt", "generated deeper");
+        let g = gather(&top).unwrap();
+        let mut stays = g.stays.clone();
+        stays.sort();
+        assert_eq!(
+            stays,
+            [
+                PathBuf::from("android/build/deep/notes.md"),
+                PathBuf::from("target/notes.txt")
+            ]
+        );
     }
 
     #[test]

@@ -1707,8 +1707,8 @@ out of the git-ignored files:
   beside `build.gradle`, `build.gradle.kts`, `CMakeLists.txt` or `package.json`. (The list is in
   `src/fleet/agent/moves/tree.rs`.) A folder with tracked files in it, or one git ignores only
   file by file, is not build output: its ignored files go. Build output is not carried: the
-  target rebuilds it. Notes and secrets in it (`*.md`, `*.txt`, `.env*`, keys) are listed and
-  keep the source's worktree when it cleans up, so they are never lost with it; dependency
+  target rebuilds it. Notes and secrets in it (`*.md`, a `*.txt` directly in the build folder
+  other than `CMakeCache.txt`, `.env*`, keys) are listed and keep the source's worktree when it cleans up, so they are never lost with it; dependency
   folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like) are not looked into for
   them, and the rest of the build output goes with the worktree;
 - what a `-` line of `.pooltime/move` (below) leaves, git-ignored or not (it keeps the source's
