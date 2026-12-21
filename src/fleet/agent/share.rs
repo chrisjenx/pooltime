@@ -59,14 +59,15 @@ what you couldn't remake to lasting storage (above) as you go, not at the end. C
 outside your checkout (one inside blocks a move), and push them.
 
 **Showing the user a file.** They read you in pooltime's app or view, which fetch a file from the
-machine you run on. Your worktree is the only place to show files from (`.scratch/` is fine): make
-or copy it there, check it exists, and link each file by its full path:
-`[Home screen](/full/path/home.png)`. Never copy it to their laptop, link a folder or a path on
-another machine, or use `open` or a local server. Only these open in both: pictures (`png`,
-`jpg`, `gif`, `webp`, `svg`), `pdf`, `md`, text and code, `mp4`, `mp3`, `m4a`, and `html` that
-works without scripts or the web; 25 MB at most. Convert anything else. For more than a few
-pictures, link one `html` page that shows them (its files beside it, 40 and 12 MB at most). Keep
-them while the user may still look.
+machine you run on. Your worktree is the only place to show files from: make or copy it there
+(`.scratch/` is fine; with no git repo, straight in your folder, not a hidden one), check it
+exists, and link each file by its full path: `[Home screen](/full/path/home.png)`. Never copy it
+to their laptop, link a folder or a path on another machine, or use `open` or a local server. Only
+these open in both: pictures (`png`, `jpg`, `gif`, `webp`, `svg`), `pdf`, `md`, text and code,
+`mp4`, `mp3`, `m4a`, and `html` that works without scripts or the web; 25 MB at most. Convert
+anything else. For more than a few pictures, link one `html` page that shows them (its files
+beside it: 40 at most, 5 MB each, 12 MB in all). Links die with the worktree: also save what
+should last (above).
 
 **Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
 machines. `pooltime secrets list [<collection>]` shows what exists;
@@ -1102,7 +1103,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "d09b9d1c3318b219d88b391e5ff737421f5b075d5e2906abdf2d1cba82f384db"
+            "4ace45a32cff49b9facaf2c6c8cc74575417b964e262bdd8e5482402deed7be4"
         );
     }
 

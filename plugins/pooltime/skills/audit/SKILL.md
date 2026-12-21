@@ -136,11 +136,14 @@ Decide wording and other edits to instruction files yourself and say what you de
   not only at the end, and say how to restore it: a session can be killed or its worktree deleted
   at any moment. No such storage: ask the user where.
 - **Running sessions:** message this project's other sessions (`ListAgents`, then `SendMessage`):
-  ask each to keep every new file in its worktree's `.scratch/` from now on, and to show their user
-  files only as the fleet rule says; to list the files it made outside its worktree; to ask its
-  user (AskUserQuestion) before it moves or deletes any of them or saves them anywhere others can see; to save what couldn't be remade to lasting storage
-  once agreed; and to reply with what it moved where and what it left. Include these limits: leave
-  alone files open in a process or used by another session, and list secret files by path and key
+  ask each to re-read `rules/pooltime-fleet.md` in its profile folder (it may have started before
+  the rule changed); to keep every new file in its worktree's `.scratch/` from now on, and to show
+  its user files only from the worktree, linked by full path, never copied to their laptop;
+  to list the files it made outside its worktree; to ask its user (AskUserQuestion) before it
+  moves or deletes any of them or saves them anywhere others can see; to save what couldn't be
+  remade to lasting storage once agreed; and to reply with what it moved where and what it left.
+  Include these limits: leave alone files open in a process or used by another session, and list
+  secret files by path and key
   names only.
 - **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first
   (one still holding a secret value waits, above).
