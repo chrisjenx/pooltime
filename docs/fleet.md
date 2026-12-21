@@ -1506,9 +1506,12 @@ file it overwrites is kept in the move's folder first, so an abort puts it back.
 source keeps what was left (above) in `moves/<move id>.left/`, with the sent files that changed
 since, checks the worktree against the captured tree again (its untracked secrets aside) and
 removes it with `git worktree remove --force` (a main checkout stays as it is), then the job with
-`claude rm`. A worktree holding another checkout anywhere, build output and
-`.claude/worktrees/` included, is kept instead, with its job, and the move says so: that
-checkout may have work of its own.
+`claude rm`. A worktree holding another checkout is kept instead, with its job, and the move
+says so: any checkout outside build output (another session's worktree under
+`.claude/worktrees/`, a nested clone), and one in build output that holds work (changes,
+untracked files, or commits on no remote; any commit when it has no remote). A clean
+dependency checkout on its remote (SwiftPM's `.build/checkouts/…`) goes with the worktree. When
+the check fails, the worktree stays.
 
 **Schedules.** Crons and loops made with `CronCreate` or `/loop` live in the session's transcript,
 so Claude Code arms them again by itself on the resume; slots missed while the session was moving

@@ -634,6 +634,96 @@ pub fn gather(top: &Path) -> Result<Gathered> {
     Ok(g)
 }
 
+/// How long [`holds_work`] gives each git command.
+const WORK_CHECK: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `git -C dir args…`'s output, `None` on an error or past [`WORK_CHECK`].
+fn git_within(dir: &Path, args: &[&str]) -> Option<String> {
+    use std::io::Read as _;
+    let mut cmd = crate::fleet::git::command();
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        out.read_to_string(&mut s).map(|_| s)
+    });
+    let status = crate::util::wait_with_deadline(
+        &mut child,
+        WORK_CHECK,
+        std::time::Duration::from_millis(20),
+    )
+    .ok()??;
+    let text = reader.join().ok()?.ok()?;
+    status.success().then_some(text)
+}
+
+/// Whether the checkout `dir` holds work of its own: changes or untracked files, or commits on
+/// no remote-tracking ref (with no remote, any commit). A check that fails counts as work.
+fn holds_work(dir: &Path) -> bool {
+    let Some(status) = git_within(dir, &["status", "--porcelain"]) else {
+        return true;
+    };
+    if !status.trim().is_empty() {
+        return true;
+    }
+    let Some(remotes) = git_within(dir, &["remote"]) else {
+        return true;
+    };
+    let has_commits = git_within(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some();
+    if !has_commits {
+        return false;
+    }
+    if remotes.trim().is_empty() {
+        return true;
+    }
+    match git_within(dir, &["rev-list", "-n1", "HEAD", "--not", "--remotes"]) {
+        Some(o) => !o.trim().is_empty(),
+        None => true,
+    }
+}
+
+/// The other checkouts inside the worktree `top` that keep it from being removed with
+/// everything in it (a whole-tree move's cleanup): any one outside build output (another
+/// session's worktree under `.claude/worktrees/`, a nested clone), and one inside build output
+/// ([`build_folder`]) only when it holds work ([`holds_work`]: a clean dependency checkout on
+/// its remote goes). Not looked into: `.git` folders and the checkouts found.
+pub fn cleanup_blockers(top: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    // A folder (relative to `top`) and whether it is in build output.
+    let mut stack: Vec<(PathBuf, bool)> = vec![(PathBuf::new(), false)];
+    while let Some((rel, in_build)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(top.join(&rel)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            // Only real folders (a link's target is not in the checkout).
+            if name == ".git" || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let child = rel.join(&name);
+            let abs = top.join(&child);
+            if std::fs::symlink_metadata(abs.join(".git")).is_ok() {
+                if !in_build || holds_work(&abs) {
+                    found.push(child);
+                }
+                continue;
+            }
+            let build = in_build || build_folder(top, &child);
+            stack.push((child, build));
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Why the env files `envs` of the checkout `top` can't have their keys restored from Deploy
 /// (`read`) on the target: a key Deploy lacks, or holds with another value than the file here,
 /// names the files and keys (never a value). `None`: every key is there as it is here.
@@ -1097,6 +1187,67 @@ mod tests {
         assert_eq!(
             deploy_refusal(&top, &g.env_files, &|| panic!("Deploy read")),
             None
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_a_worktree_only_for_checkouts_with_work_or_outside_build_output() {
+        let (t, top) = repo(".build/\n.claude/worktrees/\n");
+        // A dependency's remote, with one commit.
+        let origin = t.path().join("dep-origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q"]);
+        put(&origin, "Package.swift", "// dep\n");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", "dep"]);
+        let dep = top.join(".build/checkouts/dep");
+        std::fs::create_dir_all(dep.parent().unwrap()).unwrap();
+        git(
+            &top,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                dep.to_str().unwrap(),
+            ],
+        );
+        // Clean and on its remote: a dependency, removed with the worktree.
+        assert!(cleanup_blockers(&top).is_empty());
+        // A dirty file: kept.
+        put(&dep, "Sources/patch.swift", "// local\n");
+        assert_eq!(
+            cleanup_blockers(&top),
+            [PathBuf::from(".build/checkouts/dep")]
+        );
+        // A local commit (clean again): kept.
+        git(&dep, &["add", "-A"]);
+        git(&dep, &["commit", "-qm", "local"]);
+        assert_eq!(git(&dep, &["status", "--porcelain"]), "");
+        assert_eq!(
+            cleanup_blockers(&top),
+            [PathBuf::from(".build/checkouts/dep")]
+        );
+        // No remote at all, with a commit: kept.
+        let lone = top.join(".build/checkouts/lone");
+        std::fs::create_dir_all(&lone).unwrap();
+        git(&lone, &["init", "-q"]);
+        put(&lone, "a.txt", "a");
+        git(&lone, &["add", "-A"]);
+        git(&lone, &["commit", "-qm", "a"]);
+        git(&dep, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert_eq!(
+            cleanup_blockers(&top),
+            [PathBuf::from(".build/checkouts/lone")]
+        );
+        std::fs::remove_dir_all(&lone).unwrap();
+        // Another session's worktree, clean or not, always keeps it.
+        git(
+            &top,
+            &["worktree", "add", "-q", "-b", "w", ".claude/worktrees/w"],
+        );
+        assert_eq!(
+            cleanup_blockers(&top),
+            [PathBuf::from(".claude/worktrees/w")]
         );
     }
 

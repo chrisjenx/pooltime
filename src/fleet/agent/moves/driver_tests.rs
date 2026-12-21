@@ -1788,6 +1788,31 @@ async fn a_whole_tree_move_keeps_a_worktree_with_a_checkout_in_its_build_output(
     lock::clear_moving(&w.sid);
 }
 
+#[tokio::test]
+async fn a_whole_tree_move_removes_a_worktree_whose_build_output_holds_a_clean_dependency() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.whole_tree();
+    // A dependency checked out in build output, clean and on its remote.
+    let dep = w.folder.join("target/dep");
+    git(
+        &w.root,
+        &[
+            "clone",
+            "-q",
+            w.root.join("origin.git").to_str().unwrap(),
+            dep.to_str().unwrap(),
+        ],
+    );
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert!(!rec.kept, "{:?}", rec.detail);
+    assert!(!w.folder.exists());
+    lock::clear_moving(&w.sid);
+}
+
 /// An assistant row calling tool `name` (use id `id`) with `input`.
 fn tool_use(name: &str, id: &str, input: serde_json::Value) -> serde_json::Value {
     json!({"type": "assistant", "message": {"role": "assistant", "content": [

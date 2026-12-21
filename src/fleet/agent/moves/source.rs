@@ -1769,9 +1769,16 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         // Another clone or worktree inside it would go too, unpushed work and all. A whole-tree
         // move goes with `git worktree remove --force`, which takes build folders too (its
         // gather passed over checkouts in them and in `.claude/worktrees/`): looked for there.
+        // In build output, a clean dependency checkout on its remote goes; one with work stays.
         let (t, whole) = (top.clone(), rec.tree);
-        let nested =
-            tokio::task::spawn_blocking(move || ignored::nested_checkouts_in(&t, !whole)).await?;
+        let nested = tokio::task::spawn_blocking(move || {
+            if whole {
+                tree::cleanup_blockers(&t).len()
+            } else {
+                ignored::nested_checkouts(&t)
+            }
+        })
+        .await?;
         if nested > 0 {
             return Ok(Cleaned::Kept(format!(
                 "the session's worktree holds another checkout ({nested})"
