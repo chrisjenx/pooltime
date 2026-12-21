@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.48.0](https://github.com/chrisjenx/pooltime/compare/v1.47.0...v1.48.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** moves use only the v2 paths, and an older machine is refused ([#286](https://github.com/chrisjenx/pooltime/issues/286)) ([6282e6f](https://github.com/chrisjenx/pooltime/commit/6282e6fa7ba6602d31add04df947d8844ec63c1f))
+
 ## [1.47.0](https://github.com/chrisjenx/pooltime/compare/v1.46.0...v1.47.0) (2026-12-21)
 
 
