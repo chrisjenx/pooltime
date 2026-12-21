@@ -3072,7 +3072,7 @@ keeps the only refresh token and refreshes it, and every machine reaches the ser
 # On the fleet server:
 pooltime server mcp login linear --url https://mcp.linear.app/mcp
 pooltime server mcp login home-assistant --url https://ha.example.com/mcp_server/sse
-pooltime server mcp list                # status, token expiry, last refresh; never a token
+pooltime server mcp list                # status, token expiry, last refresh; never a token, nor a URL's query
 pooltime server mcp logout linear       # machines take it out within a minute
 ```
 
@@ -3185,13 +3185,14 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
   `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
   any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
-  `allowManagedMcpServersOnly`). A URL pattern is matched part by part: the scheme; the host in
-  any case, a trailing dot aside, `*` within the host only (`https://*.example.com/*` never
-  matches `https://evil.net/a.example.com/x`); the port (none: the scheme's own, `:*`: any); the
-  path with `*`. Where it can't tell, a deny entry catches the server and an allow entry
-  doesn't: a deny pattern with no path covers every path, an allow pattern with no path the root
-  only. On an allowlist with `serverUrl` entries, a `serverName` entry doesn't let a remote
-  server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
+  `allowManagedMcpServersOnly`). A URL pattern is matched part by part, as Claude Code's
+  [managed MCP docs](https://code.claude.com/docs/en/managed-mcp) say: the scheme (`*`: any);
+  the host in any case, a trailing dot aside, `*` within the host only
+  (`https://*.example.com/*` never matches `https://evil.net/a.example.com/x`); the port (`:*`:
+  any; none given: every port for a host with a `*` in it, the scheme's default port only for a
+  hostname written out in full); the path with `*`, case-sensitive (none given: any path). A
+  pattern or URL that can't be read is denied, never allowed. On an allowlist with `serverUrl`
+  entries, a `serverName` entry doesn't let a remote server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
   `/etc/claude-code/` on Linux. `--all` leaves these, and says why. `login NAME` says why too and asks before signing one in (the broker would hand it to
   every machine, where Claude Code connects it without asking); without a terminal it refuses
   unless `--yes`. A turned-off server never hides a usable one of the same name in another
@@ -3241,14 +3242,15 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   printed (`--no-listen`, an SSH session) and what wasn't signed in.
 - **An organisation's policy.** Where an admin policy on the machine says anything about MCP
   servers or plugins (`allowedMcpServers`, `deniedMcpServers`, `allowManagedMcpServersOnly`,
-  `managedMcpServers`, `strictPluginOnlyCustomization`, `enabledPlugins`, the `.mcp.json`
-  approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
+  `managedMcpServers`, `strictPluginOnlyCustomization`, `strictKnownMarketplaces`,
+  `enabledPlugins`, a `policyHelper`, the `.mcp.json` approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
   servers one at a time (`login NAME`), which checks what it can of the policy and says so
   before signing in. The sources read: `managed-settings.json` and `managed-settings.d/*.json`,
   a `managed-mcp.json`, the managed preferences `com.anthropic.claudecode` on macOS (the
   device's and the user's, in `/Library/Managed Preferences/`), and the settings Claude Code
   keeps from an organisation's server-managed policy (`remote-settings.json` in the profile's
-  folder). One that can't be read counts as saying something.
+  folder). One that can't be read, or whose folder can't be looked in, counts as saying
+  something.
 - **The laptop's own sign-in** is a separate grant: the laptop keeps using its own unless it uses
   the broker (`pooltime agent mcp use on`, or move its sign-in with `agent mcp adopt`). Should a
   server sign one out when the other signs in (one grant per user and client), have the laptop
