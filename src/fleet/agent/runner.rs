@@ -3417,7 +3417,16 @@ async fn handle(
                 let mut repos = cfg.all_repos();
                 if !repos.contains_key(repo) {
                     if let Some(project) = clone {
-                        let dir = super::clone::clone(&cfg.clone_root(), project).await?;
+                        let dir = match super::clone::clone(&cfg.clone_root(), project).await {
+                            Ok(dir) => dir,
+                            // Nothing started: the server may start it where a copy is.
+                            Err(e) => {
+                                return Ok(CommandResult {
+                                    clone_failed: true,
+                                    ..CommandResult::err(format!("{e:#}"))
+                                })
+                            }
+                        };
                         super::clone::remember(&state, &dir)?;
                         repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
                     }

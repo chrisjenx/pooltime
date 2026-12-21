@@ -852,8 +852,8 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
   grant, never synced as yours: nobody is at the machine to accept the trust prompt). An older agent can't clone: the hint line names the machines that have the repo,
   and `Enter` keeps the prompt.
 - `@remote` / `@local` lets the server pick among the online machines at that location (the
-  agent's `location`; a machine that never set one is `remote`), by the rules below, and clones
-  the repo there when none of them has it. Completions offer both while the online machines are
+  agent's `location`; a machine that never set one is `remote`), by the rules below; it clones the
+  repo first when it has no copy. Completions offer both while the online machines are
   at both. The hint line shows the machine it would most likely pick (`@remote → mini-1 (least
   loaded remote machine · busy 2/8 …)`), or `no remote machine online`. A machine named `remote`
   or `local` is meant by the word only while no machine is tagged with that location.
@@ -2731,9 +2731,16 @@ The lowest score wins, equal scores take turns, after these rules:
   takes short, light work while it can; a mini still wins when the laptop is full or short of memory.
 - **Medium projects:** the least loaded machine.
 
+**A machine doesn't need the repo.** Every online machine that can clone it (from the GitHub project
+another machine's copy comes from) counts, so a machine new to the fleet takes work before anyone
+sets its repos up. It clones the repo before the session starts; that adds 0.1 to its score, which
+only settles near ties. When the start names a Claude Code profile, a machine without the repo counts
+only if it serves that profile. If the clone fails (no access to a private repo, say), the session
+starts on a machine that has the repo instead, when there is one.
+
 There is no queue: when every machine is over capacity, the session still starts on the least bad
 one, with a warning. A machine asked for (`@machine`, `Ctrl+O`, a machine picked in the app) is
-always used when it is online, has the repo and can start sessions, with the same warning when it
+always used when it is online, has the repo or can clone it, and can start sessions, with the same warning when it
 is over capacity or short of memory. `@remote` / `@local` keeps the machines at that location and
 applies the rules above among them (rule `location`).
 

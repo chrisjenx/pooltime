@@ -1039,30 +1039,6 @@ impl Registry {
         now: Instant,
         allowed: &dyn Fn(&MachineReport) -> bool,
     ) -> Result<Placement, PlacementError> {
-        self.place_with(repo, requested, needs, now, allowed, false)
-    }
-
-    /// [`Registry::place_among`] for a moved session: an automatic pick takes the machines that
-    /// can clone the repo too ([`placement::choose_cloning`]).
-    pub fn place_move(
-        &mut self,
-        repo: &str,
-        needs: &[&str],
-        now: Instant,
-        allowed: &dyn Fn(&MachineReport) -> bool,
-    ) -> Result<Placement, PlacementError> {
-        self.place_with(repo, placement::Target::Auto, needs, now, allowed, true)
-    }
-
-    fn place_with(
-        &mut self,
-        repo: &str,
-        requested: placement::Target<'_>,
-        needs: &[&str],
-        now: Instant,
-        allowed: &dyn Fn(&MachineReport) -> bool,
-        cloning: bool,
-    ) -> Result<Placement, PlacementError> {
         let candidates: Vec<Candidate<'_>> = self
             .machines
             .iter()
@@ -1085,12 +1061,7 @@ impl Registry {
                     .sum(),
             })
             .collect();
-        let choose = if cloning {
-            placement::choose_cloning
-        } else {
-            placement::choose
-        };
-        let chosen = choose(
+        let chosen = placement::choose(
             &candidates,
             &placement::Request {
                 repo,

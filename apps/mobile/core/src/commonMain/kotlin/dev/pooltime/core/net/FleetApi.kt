@@ -255,6 +255,7 @@ class FleetApi(
             DispatchRequest.serializer(),
             DispatchRequest(repo, subdir.takeUnless { folder }, name, prompt, machine, false, images, profile, folder.takeIf { it }, model, effort),
         ),
+        timeoutMs = START_TIMEOUT,
     )
 
     suspend fun stop(sessionId: String) = command("/sessions/${seg(sessionId)}/stop", null)
@@ -597,6 +598,11 @@ class FleetApi(
     companion object {
         const val CONNECT_TIMEOUT = 10_000L
         const val COMMAND_TIMEOUT = 75_000L
+        /**
+         * A new session: the machine picked may clone the repo first. Longer than the server's
+         * `CLONE_WAIT` (5 minutes), so its answer comes first.
+         */
+        const val START_TIMEOUT = 310_000L
         /**
          * A real rewind. Tied to the server's `claude::rewind::ANSWER_WAIT` (the agent's budget plus a
          * minute, about 8.7 minutes): longer than that, so the server's answer (or its timeout) comes

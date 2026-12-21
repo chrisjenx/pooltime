@@ -2741,6 +2741,10 @@ pub struct CommandResult {
     /// [`Command::MoveCheck`]'s answer: what the target found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub move_check: Option<Vec<CheckFinding>>,
+    /// A [`Command::Dispatch`] that failed while cloning the repo, before anything started: the
+    /// server may start the session on another machine. Older agents leave it out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clone_failed: bool,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
