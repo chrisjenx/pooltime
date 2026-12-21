@@ -496,6 +496,25 @@ fn refusal(e: &anyhow::Error) -> String {
     refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
 }
 
+/// What `pooltime fleet move` says when it gave up on a move's check and could not cancel it
+/// (`e`): an older fleet server has no `cancel-check` (`404`), so the move was not cancelled and
+/// may still start.
+fn give_up_failed(name: &str, waited: u64, move_id: &str, e: &anyhow::Error) -> String {
+    if refused(e).is_some_and(|r| r.status == reqwest::StatusCode::NOT_FOUND) {
+        format!(
+            "the move of {name} is still checking after {waited} s, and the fleet server is too \
+             old to cancel only a check: the move was not cancelled and may still start; abort \
+             it with pooltime fleet move --abort {move_id}"
+        )
+    } else {
+        format!(
+            "the move of {name} is still checking after {waited} s and could not be aborted \
+             ({}); it may still start; abort it with pooltime fleet move --abort {move_id}",
+            refusal(e)
+        )
+    }
+}
+
 /// `pooltime fleet move`.
 async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
     use crate::fleet::proto::{server_capability, MoveStep};
@@ -608,13 +627,7 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
                             break Some(r);
                         }
                         Err(e) => {
-                            println!(
-                                "the move of {name} is still checking after {waited} s and \
-                                 could not be aborted ({}); abort it with pooltime fleet move \
-                                 --abort {}",
-                                refusal(&e),
-                                accepted.move_id
-                            );
+                            println!("{}", give_up_failed(&name, waited, &accepted.move_id, &e));
                             return Ok(1);
                         }
                     }
@@ -759,6 +772,31 @@ fn follow_end(name: &str, rec: &MoveRecord, took_over: Duration) -> Option<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn giving_up_on_an_older_server_says_the_move_was_not_cancelled() {
+        let refusal = |status: u16| -> anyhow::Error {
+            crate::fleet::retry::Refused {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                retry_after: None,
+                message: "no".into(),
+            }
+            .into()
+        };
+        let old = give_up_failed("fix-login", 95, "m0123456789abcdef", &refusal(404));
+        assert!(
+            old.contains(
+                "too old to cancel only a check: the move was not cancelled and may \
+                          still start"
+            ) && old.ends_with("pooltime fleet move --abort m0123456789abcdef"),
+            "{old}"
+        );
+        let other = give_up_failed("fix-login", 95, "m0123456789abcdef", &refusal(500));
+        assert!(
+            other.contains("could not be aborted (no); it may still start"),
+            "{other}"
+        );
+    }
 
     #[test]
     fn the_profile_defaults_to_this_shells_at_the_same_place_in_the_machines_home() {

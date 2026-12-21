@@ -108,6 +108,7 @@ async fn report_step(
         pack,
         skipped: Vec::new(),
         started_job: step == MoveStep::Running,
+        kept: false,
     }];
     assert_eq!(f.report(token, &r).await.status(), 200);
 }
@@ -369,6 +370,7 @@ async fn an_abort_the_source_never_heard_of_ends_by_move_id() {
         pack: None,
         skipped: Vec::new(),
         started_job: false,
+        kept: false,
     }];
     assert_eq!(f.report(&laptop, &r).await.status(), 200);
     let (_, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
@@ -512,6 +514,7 @@ async fn a_full_move_commits_when_the_target_is_prepared() {
         pack: None,
         skipped: Vec::new(),
         started_job: true,
+        kept: false,
     }];
     f.report(&mini, &running).await;
     assert_eq!(
@@ -575,6 +578,7 @@ async fn a_failed_move_shows_its_error_on_the_row() {
         pack: None,
         skipped: Vec::new(),
         started_job: false,
+        kept: false,
     }];
     f.report(&laptop, &r).await;
     report_step(

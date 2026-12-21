@@ -650,6 +650,7 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                moves.sweep_kept();
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {
                     report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);

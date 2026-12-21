@@ -1785,6 +1785,11 @@ pub struct MoveProgress {
     /// The target started the session's Claude Code job (it needs stopping to abort).
     #[serde(default)]
     pub started_job: bool,
+    /// Source, done: its cleanup gave up and the session's old copy (its stopped job) is still
+    /// there; reported until it is gone. The server keeps the target as the session's holder
+    /// meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// A session's move as the server and views see it ([`SessionInfo::moving`]).
@@ -2477,6 +2482,7 @@ mod tests {
                     why: "over 5 MiB".into(),
                 }],
                 started_job: false,
+                kept: false,
             }],
             ..Default::default()
         };

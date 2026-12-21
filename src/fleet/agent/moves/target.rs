@@ -1010,10 +1010,10 @@ pub fn cut_off(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     let mut rec = ctx.moves.get(id).context("this machine has no such move")?;
     undo(ctx, &mut rec);
     rec.step = MoveStep::Failed;
-    rec.error = Some(format!(
+    rec.error = Some(super::server_note(&format!(
         "the agent on {} restarted while unpacking",
         ctx.machine
-    ));
+    )));
     ctx.save(&mut rec)
 }
 
@@ -1528,7 +1528,7 @@ pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
             "the session already started (or is starting) on {}; the move can't be undone there",
             ctx.machine
         );
-        rec.error = Some(why.clone());
+        rec.error = Some(super::server_note(&why));
         ctx.save(&mut rec)?;
         bail!("{why}");
     }

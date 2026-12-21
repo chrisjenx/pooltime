@@ -1352,14 +1352,37 @@ async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
     assert!(
         detail.starts_with("the session's old copy here is kept: cleaning up failed 3 times (")
             && detail.contains("the background service is busy")
-            && detail.ends_with("remove it by hand"),
+            && detail.ends_with(&format!(
+                "; remove it by hand (claude rm {} on laptop)",
+                w.job
+            )),
         "{detail}"
     );
     assert!(!detail.contains(&*w.root.to_string_lossy()), "{detail}");
     assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
-    // Unmarked, so the owner can remove it; its work is kept in the moved ref.
-    assert_eq!(lock::moving_to(&w.sid), None);
-    assert!(rec.ref_name.unwrap().starts_with("refs/pooltime/moved/"));
+    // Still marked: nothing here restarts the old copy or claims the session back; the
+    // report says a copy is kept. Its work is kept in the moved ref too.
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    assert!(lock::refuse_reply_if_stopped(&[&w.sid]).is_err());
+    assert!(rec.kept);
+    assert!(w
+        .src
+        .ctx
+        .moves
+        .progress()
+        .iter()
+        .any(|p| p.move_id == id && p.kept));
+    assert!(rec
+        .ref_name
+        .clone()
+        .unwrap()
+        .starts_with("refs/pooltime/moved/"));
+    // Kept past the time finished moves are forgotten.
+    w.src.ctx.moves.prune(
+        Duration::ZERO,
+        std::time::SystemTime::now() + Duration::from_secs(60),
+    );
+    assert!(w.src.ctx.moves.get(&id).is_some());
     // The server's finish again only reports.
     source::finish(&w.src.ctx, &id).unwrap();
     assert_eq!(w.src.settle(&id).await.step, MoveStep::Done);
@@ -1371,6 +1394,19 @@ async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
             .count(),
         3
     );
+    // The owner removes the job by hand: the next sweep lets the session go and says so.
+    w.src.ctx.moves.sweep_kept();
+    assert!(w.src.ctx.moves.get(&id).unwrap().kept);
+    std::fs::remove_dir_all(w.src.cfg.join("jobs").join(&w.job)).unwrap();
+    w.src.ctx.moves.sweep_kept();
+    let rec = w.src.ctx.moves.get(&id).unwrap();
+    assert!(!rec.kept && rec.kept_job.is_none());
+    assert_eq!(
+        rec.detail.as_deref(),
+        Some("the session's old copy here was removed")
+    );
+    assert_eq!(lock::moving_to(&w.sid), None);
+    assert!(!w.src.ctx.moves.progress().iter().any(|p| p.kept));
 }
 
 #[tokio::test]
@@ -1381,8 +1417,12 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
     write(&w.folder.join("later.txt"), "after the move\n");
     git(&w.folder, &["add", "later.txt"]);
     git(&w.folder, &["commit", "-qm", "after the move"]);
-    source::finish(&w.src.ctx, &id).unwrap();
-    let rec = w.src.settle(&id).await;
+    // Another try would wait longer than the settle below allows.
+    let mut ctx = clone_ctx(&w.src.ctx);
+    ctx.timing.cleanup_backoff = Duration::from_secs(60);
+    let ctx = Arc::new(ctx);
+    source::finish(&ctx, &id).unwrap();
+    let rec = settle_ctx(&ctx, &id).await;
     assert_eq!(rec.step, MoveStep::Done);
     let detail = rec.detail.unwrap();
     assert!(
@@ -1407,6 +1447,11 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
     assert!(w.folder.join("later.txt").is_file());
     // The moved work is kept all the same.
     assert!(rec.ref_name.unwrap().starts_with("refs/pooltime/moved/"));
+    // Nothing another try could change: given up at once, the session kept marked.
+    assert!(rec.kept && p.kept);
+    assert!(!detail.contains("try 1"), "{detail}");
+    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
@@ -1645,10 +1690,15 @@ async fn nested_checkout_keeps_the_worktree() {
     assert_eq!(
         rec.detail.as_deref(),
         Some(
-            "the session's old copy here is kept: the session's worktree holds another \
-             checkout (1); remove it by hand"
+            format!(
+                "the session's old copy here is kept: the session's worktree holds another \
+                 checkout (1); remove it by hand (claude rm {} on laptop)",
+                w.job
+            )
+            .as_str()
         )
     );
+    assert!(rec.kept);
     assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
     assert!(inner.join("wip.txt").is_file());
     lock::clear_moving(&w.sid);

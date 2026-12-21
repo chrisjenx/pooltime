@@ -229,7 +229,8 @@ fn tree_misfit(top: &Path, expected: &str, sent: &[Sent]) -> Result<Vec<String>>
             paths.insert(p.to_vec());
         }
     }
-    // A folder is a submodule (or one left by it): not compared.
+    // A folder is a submodule (or one left by it), or a file the session replaced by a folder
+    // (its files are listed themselves): not compared as such.
     paths.retain(|p| {
         !std::fs::symlink_metadata(top.join(std::ffi::OsStr::from_bytes(p)))
             .is_ok_and(|m| m.is_dir())
@@ -265,7 +266,19 @@ fn tree_misfit(top: &Path, expected: &str, sent: &[Sent]) -> Result<Vec<String>>
     git(
         top,
         Some(&index),
-        &["update-index", "-q", "--add", "--remove", "-z", "--stdin"],
+        // `--replace`: a file the session made where a folder was (or the other way round)
+        // takes the place of what the index had there. Skip-worktree entries (a sparse
+        // checkout) stay as they are: their files are absent on purpose.
+        &[
+            "update-index",
+            "-q",
+            "--add",
+            "--remove",
+            "--replace",
+            "--ignore-skip-worktree-entries",
+            "-z",
+            "--stdin",
+        ],
         Some(&input),
     )
     .context("hashing the checkout's files")?;
@@ -419,6 +432,74 @@ mod tests {
             kept_theirs: false,
         });
         assert!(check(&top, &wip, &sent, &[]).unwrap().is_empty());
+    }
+
+    /// The work tree of `top` as the source captures it: the checkout's own index copied (its
+    /// skip-worktree bits kept), every change added.
+    fn capture(top: &Path) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = tmp.path().join("index");
+        std::fs::copy(top.join(".git/index"), &index).unwrap();
+        let run = |args: &[&str]| {
+            let out = crate::fleet::git::command()
+                .arg("-C")
+                .arg(top)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .env("GIT_INDEX_FILE", &index)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["add", "-A"]);
+        let tree = run(&["write-tree"]);
+        git_t(top, &["commit-tree", &tree, "-p", "HEAD", "-m", "wip"])
+    }
+
+    #[test]
+    fn a_file_that_became_a_folder_or_a_folder_that_became_a_file_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("app");
+        std::fs::create_dir_all(&top).unwrap();
+        git_t(&top, &["init", "-q"]);
+        put(&top.join("a"), "a file\n");
+        put(&top.join("d/x"), "in a folder\n");
+        git_t(&top, &["add", "-A"]);
+        git_t(&top, &["commit", "-qm", "one"]);
+        std::fs::remove_file(top.join("a")).unwrap();
+        put(&top.join("a/b"), "now a folder\n");
+        std::fs::remove_dir_all(top.join("d")).unwrap();
+        put(&top.join("d"), "now a file\n");
+        let wip = capture(&top);
+        assert_eq!(check(&top, &wip, &[], &[]).unwrap(), Mismatch::default());
+        // And a real difference under the swap is still seen.
+        put(&top.join("a/b"), "changed\n");
+        assert_eq!(check(&top, &wip, &[], &[]).unwrap().files, ["a/b"]);
+    }
+
+    #[test]
+    fn a_sparse_checkout_compares_only_what_it_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().join("app");
+        std::fs::create_dir_all(&top).unwrap();
+        git_t(&top, &["init", "-q"]);
+        put(&top.join("in/x"), "x\n");
+        put(&top.join("out/y"), "y\n");
+        put(&top.join("out/z"), "z\n");
+        git_t(&top, &["add", "-A"]);
+        git_t(&top, &["commit", "-qm", "one"]);
+        git_t(&top, &["sparse-checkout", "set", "in"]);
+        assert!(!top.join("out/y").exists());
+        put(&top.join("in/x"), "x, changed\n");
+        let wip = capture(&top);
+        assert_eq!(check(&top, &wip, &[], &[]).unwrap(), Mismatch::default());
+        put(&top.join("in/x"), "x, changed again\n");
+        assert_eq!(check(&top, &wip, &[], &[]).unwrap().files, ["in/x"]);
     }
 
     #[test]

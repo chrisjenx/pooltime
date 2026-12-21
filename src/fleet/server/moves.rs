@@ -147,6 +147,11 @@ pub struct MoveRecord {
     /// [`Command::MoveFinish`] too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub close_target: bool,
+    /// The source's cleanup gave up and the session's old copy (a stopped job) is still there:
+    /// the record is kept, and with it the target as the session's holder, until the source
+    /// reports the copy gone (else that stopped job could take the session's row back).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// The source checks its side first (it lists `move_check` too).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub survey_source: bool,
@@ -306,6 +311,7 @@ impl MoveRecord {
             rsync: false,
             check: false,
             close_target: false,
+            kept: false,
             survey_source: false,
             check_only: false,
             survey: None,
@@ -744,6 +750,12 @@ fn from_source(
         match p.step {
             MoveStep::Done => {
                 r.source_done = true;
+                // An old copy kept there: the owner hears of it once; it holds the record until
+                // the source says it is gone.
+                if p.kept && !r.kept {
+                    out.push(MoveAction::Notify);
+                }
+                r.kept = p.kept;
                 if r.target_done {
                     r.state = MoveStep::Done;
                     // Cleaned up: its notes go; the target's warning and what the source says
@@ -1141,12 +1153,19 @@ impl MoveStore {
         }
         moves
             .iter()
-            .find(|r| r.committed() && !r.source_done && r.from == to)
-            .map(|_| {
-                format!(
-                    "machine {to} has not cleaned up after the session's last move away from it \
-                     (it may be offline); move it there once it has"
-                )
+            .find(|r| r.committed() && (!r.source_done || r.kept) && r.from == to)
+            .map(|r| {
+                if r.kept {
+                    format!(
+                        "machine {to} still has the session's old copy from its last move away \
+                         (its cleanup gave up); remove it there first"
+                    )
+                } else {
+                    format!(
+                        "machine {to} has not cleaned up after the session's last move away \
+                         from it (it may be offline); move it there once it has"
+                    )
+                }
             })
     }
 
@@ -1220,7 +1239,7 @@ pub const KEEP_UNCONFIRMED: Duration = Duration::from_secs(30 * 24 * 3600);
 
 fn keep(r: &MoveRecord, now: SystemTime) -> bool {
     let age = since(r.updated_at, now);
-    !r.ended() || age < KEEP_ENDED || (!r.source_done && age < KEEP_UNCONFIRMED)
+    !r.ended() || r.kept || age < KEEP_ENDED || (!r.source_done && age < KEEP_UNCONFIRMED)
 }
 
 /// Held by the one waiting for a move's check (see [`FleetState::wait_check`]) until its answer
@@ -1501,6 +1520,7 @@ impl FleetState {
                         pack: None,
                         skipped: Vec::new(),
                         started_job: side == MoveSide::Target && rec.target_started,
+                        kept: false,
                     };
                     let ev = match side {
                         MoveSide::Source => MoveEvent::SourceReport(p),
@@ -1667,6 +1687,7 @@ mod tests {
             pack: None,
             skipped: Vec::new(),
             started_job: false,
+            kept: false,
         }
     }
 
@@ -2398,6 +2419,68 @@ mod tests {
         assert_eq!(o["s1"].holder.as_deref(), Some("mini-1"));
         assert_eq!(o["s1"].moved_from.as_deref(), Some("laptop"));
         assert_eq!(o["s1"].moving.as_ref().unwrap().step, MoveStep::Committed);
+    }
+
+    #[test]
+    fn a_kept_old_copy_holds_the_record_until_it_is_gone() {
+        let mut store = MoveStore::open(None);
+        let r = running(None);
+        let mut kept = progress(MoveSide::Source, MoveStep::Done);
+        kept.kept = true;
+        kept.detail = Some("the session's old copy here is kept: busy; remove it by hand".into());
+        let (r, actions) = advance(&r, MoveEvent::SourceReport(kept.clone()), t0() + 3 * MIN);
+        assert_eq!(r.state, MoveStep::Done);
+        assert!(r.kept);
+        // The owner hears of it once, not on every report after.
+        assert!(
+            actions.iter().any(|a| matches!(a, MoveAction::Notify)),
+            "{actions:?}"
+        );
+        let n = crate::fleet::server::push::move_notice(&r, false);
+        assert_eq!(
+            (n.title.as_str(), n.event.as_str()),
+            ("Old copy kept", "move_kept")
+        );
+        assert_eq!(
+            n.body,
+            "A session moved to mini-1, but its old copy stays on laptop: remove it there by hand"
+        );
+        let (r, again) = advance(&r, MoveEvent::SourceReport(kept), t0() + 4 * MIN);
+        assert!(
+            !again.iter().any(|a| matches!(a, MoveAction::Notify)),
+            "{again:?}"
+        );
+        // Long past the time ended moves are forgotten: still held, its target still the
+        // session's holder, and no move back to the old copy's machine.
+        let late = t0() + KEEP_UNCONFIRMED + KEEP_ENDED;
+        assert!(keep(&r, late));
+        store.hold(r.clone());
+        store.prune(late);
+        assert_eq!(
+            store
+                .overlay(late)
+                .get("s1")
+                .and_then(|o| o.holder.as_deref()),
+            Some("mini-1")
+        );
+        let why = store.refuse_new("s1", "laptop").unwrap();
+        assert!(why.contains("still has the session's old copy"), "{why}");
+        assert_eq!(store.refuse_new("s1", "mini-2"), None);
+        // The source says the copy is gone: let go of, then forgotten in time.
+        let mut gone = progress(MoveSide::Source, MoveStep::Done);
+        gone.detail = Some("the session's old copy here was removed".into());
+        let (r, actions) = advance(&r, MoveEvent::SourceReport(gone), t0() + 5 * MIN);
+        assert!(!r.kept);
+        assert!(!actions.iter().any(|a| matches!(a, MoveAction::Notify)));
+        assert_eq!(
+            r.detail.as_deref(),
+            Some("the session's old copy here was removed")
+        );
+        assert!(!keep(&r, late));
+        store.hold(r);
+        assert_eq!(store.refuse_new("s1", "laptop"), None);
+        store.prune(late);
+        assert!(store.overlay(late).is_empty());
     }
 
     #[test]

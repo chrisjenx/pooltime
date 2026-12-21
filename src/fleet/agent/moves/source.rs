@@ -1416,8 +1416,8 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             Err(e) => Err(e),
         };
         let why = match &res {
-            Ok(Cleaned::Done | Cleaned::CameBack) => break res,
-            Ok(Cleaned::Kept(why)) => why.clone(),
+            Ok(Cleaned::Done | Cleaned::CameBack | Cleaned::Kept(_)) => break res,
+            Ok(Cleaned::Retry(why)) => why.clone(),
             Err(e) => format!("{e:#}"),
         };
         if tried >= tries {
@@ -1442,37 +1442,46 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             peers.unhold(&rec.session_id).await;
         }
     }
-    // Done unmarks the session. Given up, its stopped job and folder stay here, the move's
-    // ref holding its work: the owner removes them by hand (unmarked, so they can).
-    match res {
+    // Done unmarks the session. Given up, its stopped job and folder stay here, the move's ref
+    // holding its work: the move is done, but the session stays marked while its job is here (no
+    // reply restarts it, and the server keeps the target as its holder) until the owner removes
+    // it by hand.
+    let given_up = match res {
         Ok(Cleaned::Done) => {
-            rec.step = MoveStep::Done;
             rec.detail = done_note(ctx, &rec);
-            rec.error = None;
+            None
         }
         Ok(Cleaned::CameBack) => {
-            rec.step = MoveStep::Done;
             rec.detail = Some(CAME_BACK.into());
-            rec.error = None;
+            None
         }
-        Ok(Cleaned::Kept(why)) => {
-            tracing::warn!(move_id = %id, "a moved session's source is kept: {why}");
-            rec.step = MoveStep::Done;
-            rec.detail = Some(super::server_note(&format!(
-                "the session's old copy here is kept: {why}"
-            )));
-            rec.error = None;
-        }
-        Err(e) => {
-            tracing::warn!(move_id = %id, error = %format!("{e:#}"), tries, "a moved session's cleanup failed; its old copy is kept");
-            rec.step = MoveStep::Done;
-            rec.detail = Some(super::server_note(&format!(
-                "the session's old copy here is kept: cleaning up failed {tries} time{} \
-                 ({e:#}); remove it by hand",
-                if tries == 1 { "" } else { "s" }
-            )));
-            rec.error = None;
-        }
+        Ok(Cleaned::Kept(why) | Cleaned::Retry(why)) => Some(why),
+        Err(e) => Some(format!(
+            "cleaning up failed {tries} time{} ({e:#})",
+            if tries == 1 { "" } else { "s" }
+        )),
+    };
+    rec.step = MoveStep::Done;
+    rec.error = None;
+    if let Some(why) = given_up {
+        tracing::warn!(move_id = %id, "a moved session's old copy is kept here: {why}");
+        let job = rec.job_id.as_deref().and_then(|j| {
+            ctx.profile(rec.profile.as_deref())
+                .ok()
+                .and_then(|p| crate::fleet::claude::jobfiles::job_path(&p.dir, j))
+                .filter(|p| p.is_dir())
+                .map(|p| (j.to_owned(), p))
+        });
+        let how = match &job {
+            Some((j, _)) => format!("remove it by hand (claude rm {j} on {})", ctx.machine),
+            None => "remove what is left by hand".into(),
+        };
+        let why = why.trim_end_matches("; remove it by hand");
+        rec.detail = Some(super::server_note(&format!(
+            "the session's old copy here is kept: {why}; {how}"
+        )));
+        rec.kept = job.is_some();
+        rec.kept_job = job.map(|(_, p)| p);
     }
     let _ = std::fs::remove_file(ctx.file(id, "pack"));
     if rec.step == MoveStep::Done {
@@ -1488,8 +1497,11 @@ enum Cleaned {
     Done,
     /// The session was moved back here by a newer move: nothing of it is touched.
     CameBack,
-    /// The job and its folder stay (why): removing them would lose work.
+    /// The job and its folder stay (why): removing them would lose work, and trying again
+    /// changes nothing (the worktree changed after the move, say).
     Kept(String),
+    /// The job and its folder stay for now (why); another try may get past it.
+    Retry(String),
 }
 
 /// Keep the moved work in `refs/pooltime/moved/…`, then remove the moved durable crons and the
@@ -1598,10 +1610,11 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 }
             }
             Err(e) => {
-                return Ok(Cleaned::Kept(format!(
+                // A full disk or a file in use may clear: tried again.
+                return Ok(Cleaned::Retry(format!(
                     "the ignored files the move did not carry could not be kept ({e:#}); the \
                      session's worktree stays: remove it by hand"
-                )))
+                )));
             }
         }
     }

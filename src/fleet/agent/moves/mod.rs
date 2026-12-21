@@ -177,6 +177,27 @@ impl Moves {
             .collect()
     }
 
+    /// Let go of the old copies kept after a cleanup gave up whose job is gone now (the owner
+    /// removed it): the session is no longer marked, and the report says the copy is gone.
+    pub fn sweep_kept(&self) {
+        let gone: Vec<AgentMove> = self
+            .lock()
+            .values()
+            .map(|h| &h.rec)
+            .filter(|r| r.kept && r.kept_job.as_deref().is_none_or(|j| !j.is_dir()))
+            .cloned()
+            .collect();
+        for mut rec in gone {
+            rec.kept = false;
+            rec.kept_job = None;
+            rec.detail = Some("the session's old copy here was removed".into());
+            rec.updated_at = SystemTime::now();
+            if let Err(e) = self.put(&rec) {
+                tracing::warn!(move_id = %rec.id, "{e:#}");
+            }
+        }
+    }
+
     /// Every move held, for the report (by move id, so an unchanged set reads the same).
     pub fn progress(&self) -> Vec<MoveProgress> {
         self.lock().values().map(|h| h.rec.progress()).collect()
@@ -193,6 +214,7 @@ impl Moves {
                 .values()
                 .filter(|h| {
                     h.rec.finished()
+                        && !h.rec.kept
                         && now.duration_since(h.rec.updated_at).unwrap_or_default() > keep
                 })
                 .map(|h| h.rec.id.clone())
@@ -573,19 +595,23 @@ pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Result<String> {
 const SAID_MAX: usize = 200;
 
 /// What a failed command said, for a failure note: the first meaningful line of its `stderr`
-/// (else its `stdout`), trimmed, git's `error: ` / `fatal: ` dropped and its `hint:` lines
-/// skipped, at most [`SAID_MAX`] characters; `(no output)` when it said nothing.
+/// (else its `stdout`), trimmed: a git `fatal:` or `error:` line first wherever it is (the
+/// `warning:` and `hint:` lines before it skipped), else the first that isn't a hint; that
+/// prefix dropped; at most [`SAID_MAX`] characters; `(no output)` when it said nothing.
 pub(crate) fn said(stderr: &str, stdout: &str) -> String {
-    let line = [stderr, stdout]
+    let lines: Vec<&str> = [stderr, stdout]
         .into_iter()
         .flat_map(str::lines)
         .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("hint:"))
-        .map(|l| {
-            l.strip_prefix("error: ")
-                .or_else(|| l.strip_prefix("fatal: "))
-                .unwrap_or(l)
-        });
+        .filter(|l| !l.is_empty())
+        .collect();
+    let line = lines
+        .iter()
+        .find_map(|l| {
+            l.strip_prefix("fatal: ")
+                .or_else(|| l.strip_prefix("error: "))
+        })
+        .or_else(|| lines.iter().copied().find(|l| !l.starts_with("hint:")));
     match line {
         Some(l) => bounded(l, SAID_MAX),
         None => "(no output)".into(),
@@ -616,51 +642,110 @@ pub fn server_note(text: &str) -> String {
 }
 
 fn server_note_in(text: &str, home: &str) -> String {
-    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let words: Vec<String> =
-        one.split(' ')
-            .map(|w| {
-                // A path in quotes, backticks or brackets is still a path.
-                let bare = w.trim_start_matches(['"', '\'', '`', '(', '[', '<']);
-                let lead = &w[..w.len() - bare.len()];
-                let in_home = home.len() > 1
-                    && bare.strip_prefix(home).is_some_and(|rest| {
-                        rest.chars().next().is_none_or(|c| {
-                            c == '/' || !(c.is_alphanumeric() || "_-+@.".contains(c))
-                        }) || rest == "."
-                    });
-                if in_home {
-                    format!("{lead}~{}", &bare[home.len()..])
-                } else if bare.starts_with('/') {
-                    let tail: String = bare
-                        .chars()
-                        .rev()
-                        .take_while(|c| {
-                            matches!(
-                                c,
-                                '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | ':' | '.'
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
-                    format!("{lead}<path>{tail}")
-                } else {
-                    w.to_owned()
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i];
+        let Some(at) = path_start(t) else {
+            out.push(t.to_owned());
+            i += 1;
+            continue;
+        };
+        let (lead, path) = t.split_at(at);
+        if let Some(rest) = under_home(path, home) {
+            // The home folder is said `~`; the rest of a home path may stay (it names nobody).
+            out.push(format!("{lead}~{rest}"));
+            i += 1;
+            continue;
+        }
+        // Masked to its end: in quotes, to the closing quote (a path may hold spaces); else to
+        // the end of the word and any following words that go on like a path (`My Drive/x`).
+        let mut j = i;
+        let tail = match lead.chars().rev().find(|c| matches!(c, '"' | '\'' | '`')) {
+            Some(q) => loop {
+                let seg = if j == i { &path[1..] } else { toks[j] };
+                if let Some(p) = seg.find(q) {
+                    break seg[p..].to_owned();
                 }
-            })
-            .collect();
-    bounded(&words.join(" "), NOTE_MAX)
+                if j + 1 == toks.len() {
+                    break trailing(seg);
+                }
+                j += 1;
+            },
+            None => {
+                let mut tail = trailing(path);
+                while j + 1 < toks.len()
+                    && toks[j + 1].contains('/')
+                    && path_start(toks[j + 1]).is_none()
+                {
+                    j += 1;
+                    tail = trailing(toks[j]);
+                }
+                tail
+            }
+        };
+        out.push(format!("{lead}<path>{tail}"));
+        i = j + 1;
+    }
+    bounded(&out.join(" "), NOTE_MAX)
 }
 
-/// The unfinished source move of `session_id`, while there is one (and the session did not
-/// come back here since: see [`came_back`]).
+/// Where an absolute path starts in the word `t`: a `/` at its start or after `=`, `:`, a quote
+/// or a bracket (`--git-dir=/x`, `host:/x`, `file:///x`, `"/x"`); not a URL's `//host` nor the
+/// `/` inside a name (`origin/main`, `owner/repo`).
+fn path_start(t: &str) -> Option<usize> {
+    let b = t.as_bytes();
+    (0..b.len()).find(|&i| {
+        if b[i] != b'/' {
+            return false;
+        }
+        let after_sep = i == 0 || b"=:\"'`([<,".contains(&b[i - 1]);
+        // `scheme://host/…`: a host follows, not a path.
+        let url_host = b.get(i + 1) == Some(&b'/') && b.get(i + 2).is_some_and(|c| *c != b'/');
+        after_sep && !url_host
+    })
+}
+
+/// `path` without the home folder `home` it starts with (as a whole: `/Users/me` is not in
+/// `/Users/meg`).
+fn under_home<'a>(path: &'a str, home: &str) -> Option<&'a str> {
+    if home.len() < 2 {
+        return None;
+    }
+    let rest = path.strip_prefix(home)?;
+    let whole = rest.chars().next().is_none_or(|c| {
+        c == '/'
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | ':' | '.'
+            )
+    });
+    whole.then_some(rest)
+}
+
+/// The punctuation that ends the word `w` (`").`), kept after a masked path.
+fn trailing(w: &str) -> String {
+    let n = w
+        .chars()
+        .rev()
+        .take_while(|c| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | ':' | '.'
+            )
+        })
+        .count();
+    w.chars().skip(w.chars().count() - n).collect()
+}
+
+/// The unfinished source move of `session_id`, or a done one whose old copy is kept here, while
+/// there is one (and the session did not come back here since: see [`came_back`]).
 fn marked<'a>(held: &'a BTreeMap<String, Held>, session_id: &str) -> Option<&'a AgentMove> {
     held.values().map(|h| &h.rec).find(|r| {
         r.side == MoveSide::Source
             && r.session_id == session_id
-            && !r.finished()
+            && (!r.finished() || r.kept)
             && !came_back(held, r)
     })
 }
@@ -693,6 +778,18 @@ mod tests {
             said("\nhint: try this\nfatal: not a git repository\n", "x"),
             "not a git repository"
         );
+        // A warning before the error is not what failed.
+        assert_eq!(
+            said(
+                "warning: refname is ambiguous\nerror: pathspec 'x' did not match\n",
+                ""
+            ),
+            "pathspec 'x' did not match"
+        );
+        assert_eq!(
+            said("warning: only a warning\n", ""),
+            "warning: only a warning"
+        );
         assert_eq!(
             said("  \n", "kept abcd1234: it has changes\n"),
             "kept abcd1234: it has changes"
@@ -715,16 +812,39 @@ mod tests {
         );
         assert_eq!(
             note("reading `/opt/data/x.bin` (in \"/tmp/a b\")\nand more"),
-            "reading `<path>` (in \"<path> b\") and more"
+            "reading `<path>` (in \"<path>\") and more"
         );
         assert_eq!(
             note("kept in ~/notes and /Users/me. Also /Users/meg/x."),
             "kept in ~/notes and ~. Also <path>."
         );
-        // Branch names and remotes are not paths.
+        // Inside a word: after `=`, `:` and in a `file://` URL.
         assert_eq!(
-            note("fetching origin/main failed: owner/repo not found"),
-            "fetching origin/main failed: owner/repo not found"
+            note("git --git-dir=/srv/repo.git failed"),
+            "git --git-dir=<path> failed"
+        );
+        assert_eq!(note("ssh host:/srv/x failed"), "ssh host:<path> failed");
+        assert_eq!(
+            note("fetching file:///srv/x.git failed"),
+            "fetching file:<path> failed"
+        );
+        assert_eq!(
+            note("--work-tree=/Users/me/app: no"),
+            "--work-tree=~/app: no"
+        );
+        // A path with spaces is masked whole.
+        assert_eq!(
+            note("copying /Volumes/My Drive/proj/f failed"),
+            "copying <path> failed"
+        );
+        assert_eq!(
+            note("reading '/Volumes/My Drive' failed"),
+            "reading '<path>' failed"
+        );
+        // Branch names, remotes and URLs are not paths.
+        assert_eq!(
+            note("fetching origin/main from https://github.com/owner/repo failed: owner/repo"),
+            "fetching origin/main from https://github.com/owner/repo failed: owner/repo"
         );
         let long = note(&"word ".repeat(200));
         assert_eq!(long.chars().count(), NOTE_MAX + 1);
