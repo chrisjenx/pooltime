@@ -107,7 +107,10 @@ Local sessions are unchanged: `claude attach <job>` runs directly, no hop.
   `CLAUDE_CONFIG_DIR`) plus `attach <job>`, run with no shell, in the session's folder (home when the folder is
   gone), in a new PTY of the given size, in its own session with the PTY as its controlling terminal.
 - `TERM` comes from `start` when it is plain (`[A-Za-z0-9._+-]`, ≤ 64), else `xterm-256color`. `COLORTERM=truecolor`
-  is set when the view's own `COLORTERM` says so. Nothing else from the view reaches the environment.
+  is set when the view's own `COLORTERM` says so. `TERM_PROGRAM` and `TERM_PROGRAM_VERSION` come from `start` when
+  plain (same rule; the version only with a name) and are removed otherwise: Claude Code enables the kitty keyboard
+  flags and modifyOtherKeys, which tell Shift+Enter from Enter, only for a terminal it knows by `TERM_PROGRAM`.
+  Nothing else from the view reaches the environment.
 - Output: each read of the PTY (up to 16 KiB) goes out as one binary frame at once. Input: binary frames are
   written to the PTY in order.
 - Link lost (websocket closed or silent for 15 s): the child is hung up (`SIGHUP`, then killed after 2 s), as sshd

@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::client::{Client, ViewConfig};
-use crate::fleet::attach::frame::{plain_session_id, plain_term, Control};
+use crate::fleet::attach::frame::{plain_session_id, plain_term, plain_word, Control};
 use crate::fleet::server::tunnel::NO_ANSWER;
 use crate::fleet::tunnel::client::{Dialer, Ws};
 
@@ -75,6 +75,12 @@ fn colorterm(env: Option<&str>) -> Option<String> {
     matches!(env, Some("truecolor" | "24bit")).then(|| "truecolor".to_owned())
 }
 
+/// This terminal's `var` (`TERM_PROGRAM`, `TERM_PROGRAM_VERSION`) as passed on: when plain.
+fn env_word(var: &str) -> Option<String> {
+    let v = std::env::var(var).ok()?;
+    plain_word(&v).map(str::to_owned)
+}
+
 /// Open `session` (`None`: a spare, which connects first and then reads the session id as one
 /// line from stdin) on `machine`. The session's exit code; 1 when it could not be opened, the
 /// link could not be got back within `give_up` ([`GIVE_UP`]), or the terminal went (stdin
@@ -103,6 +109,8 @@ pub async fn run(
         },
         term: plain_term(&std::env::var("TERM").unwrap_or_default()).to_owned(),
         colorterm: colorterm(std::env::var("COLORTERM").ok().as_deref()),
+        term_program: env_word("TERM_PROGRAM"),
+        term_program_version: env_word("TERM_PROGRAM_VERSION"),
         session: session.map(str::to_owned),
         line: Vec::new(),
         wrote: false,
@@ -210,6 +218,9 @@ struct Helper<'a> {
     tty: Tty,
     term: String,
     colorterm: Option<String>,
+    /// Which terminal this is: Claude Code tells Shift+Enter from Enter only in one it knows.
+    term_program: Option<String>,
+    term_program_version: Option<String>,
     /// The session, once known (a spare's comes from its first line).
     session: Option<String>,
     /// A spare's line so far.
@@ -417,6 +428,8 @@ impl Helper<'_> {
             rows,
             term: self.term.clone(),
             colorterm: self.colorterm.clone(),
+            term_program: self.term_program.clone(),
+            term_program_version: self.term_program_version.clone(),
         };
         send(tx, Message::Text(start.to_text().into())).await
     }
