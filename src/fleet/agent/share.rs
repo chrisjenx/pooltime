@@ -49,6 +49,13 @@ is at the machine, and the user can't set things up on it for you.
 - Anything else worth keeping (artifacts, data): storage the project already uses, never only
   this disk.
 
+**Scratch files go in your checkout**, in `.scratch/` at its top
+(`mkdir -p .scratch && echo '*' > .scratch/.gitignore`; leave the repo's `.gitignore` alone),
+never in `/tmp`, the job's `tmp` folder, `~/Downloads` or loose in your home: a move carries
+the checkout (less secrets and build output) and the hidden tool folders you used, not those,
+and they may be deleted to free disk. `.scratch/` is as temporary as the checkout. Clone other
+repos outside it: a checkout inside yours blocks a move.
+
 **Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
 machines. `pooltime secrets list [<collection>]` shows what exists;
 `pooltime secrets run <collection> [--only NAME,...] -- <cmd>` runs a command with them in its
@@ -61,8 +68,7 @@ login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh
 
 **Sessions.** The `pooltime-fleet` tools (when this profile has them) start, move
 (`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any
-machine: ask it for something or hand it work. A move brings files from outside the worktree
-only as its note lists them; the rest stays on the old machine.
+machine: ask it for something or hand it work.
 
 **Clean up after yourself.** When a piece of work is done or merged, first keep what should last
 (above), then remove what you made: your worktrees and branches, build output, scratch files,
@@ -93,6 +99,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "daf66151d72dc8fa353c79dc1f74d17132c550f1f264516c30c5adb37779b13e",
     // Before it said how `ssh` reaches every machine.
     "240689e188248cc68a642a31febdc6e2de74206200bc63e2e365a7307e237a14",
+    // Before scratch files went in the checkout's `.scratch/`.
+    "ea02f14fdd678174586f2a00e0bcc831800f4b0b7b43ee3c3673c1858826539a",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1061,7 +1069,7 @@ mod tests {
     fn the_fleet_rule_stays_short_and_keeps_its_old_text() {
         // Every session reads it.
         assert!(
-            FLEET_RULE_TEXT.len() < 3000,
+            FLEET_RULE_TEXT.len() < 3400,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1069,7 +1077,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "ea02f14fdd678174586f2a00e0bcc831800f4b0b7b43ee3c3673c1858826539a"
+            "eaaaba450cc59323f4a1f590041b9e8735494d7e967cf892ce867f906a4212a2"
         );
     }
 

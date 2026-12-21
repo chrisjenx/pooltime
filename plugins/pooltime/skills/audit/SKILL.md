@@ -1,6 +1,6 @@
 ---
 name: audit
-description: Audit this project's Claude Code setup (CLAUDE.md, AGENTS.md, .claude/ files, .mcp.json, project memory) against the pooltime fleet rule, and clean up what assumes one machine, relies on secrets on disk or uses memory as a status log.
+description: Audit this project's Claude Code setup (CLAUDE.md, AGENTS.md, .claude/ files, .mcp.json, project memory) against the pooltime fleet rule, and clean up what assumes one machine, relies on secrets on disk, keeps files outside the checkout or uses memory as a status log.
 argument-hint: "[report]"
 disable-model-invocation: true
 ---
@@ -37,9 +37,15 @@ model the project must fit (the user's copy, even if they edited it). Without it
   `~/.ssh`, the Keychain, `bw unlock` written to a file, recipes that `source` an env file, tokens
   in `.mcp.json`. They belong in Bitwarden, used through `pooltime secrets run`.
 - **One-machine assumptions:** absolute home paths, "on the laptop" or "on the Mac", a fixed
-  device or emulator, `~/Downloads`, `/tmp`, job tmp dirs, the main checkout instead of the
-  session's worktree, helper scripts outside the repo, emulators, simulators or browsers started
-  with a window by default (they should run headless unless the user watches).
+  device or emulator, the main checkout instead of the session's worktree, helper scripts outside
+  the repo, emulators, simulators or browsers started with a window by default (they should run
+  headless unless the user watches).
+- **Files outside the checkout:** instructions, scripts, settings or memory that put scratch
+  files, downloads, reports or tool output in `/tmp`, `$TMPDIR`, a job's `tmp` folder,
+  `~/Downloads` or loose in the home folder, instead of the checkout's `.scratch/`; and such
+  files on this machine now: the paths those name, and entries in `/tmp`, `$TMPDIR` and
+  `~/Downloads` named after the project. Not a tool's own state or config folder (`~/.<tool>/`):
+  a move carries those. List them by path and size; don't open secret-looking ones.
 - **Status in memory:** PR or branch states, "in flight", "next steps", dated progress logs,
   handoff dumps, "READ FIRST" snapshots, deploy histories. Status lives in the tracker and PRs.
 - **Cruft:** duplicates (`*.from-*` copies), superseded or contradicting entries, guidance the
@@ -52,7 +58,8 @@ Show the findings grouped as above: file, a short quote (a secret by its key nam
 in one line. With `report`, stop
 here. Otherwise ask with the AskUserQuestion tool about what is the user's to decide: filing
 issues or moving scripts into a public repo, deleting instead of archiving, changing user-level
-files, other sessions' worktrees, and removing guidance from repo files that teammates without
+files, other sessions' worktrees, deleting files outside the checkout that may matter to the user,
+and removing guidance from repo files that teammates without
 pooltime may rely on. Decide the rest yourself and say what you decided.
 
 ## 5. Fix (memory last)
@@ -68,6 +75,18 @@ pooltime may rely on. Decide the rest yourself and say what you decided.
   emails, paths or hosts.
 - **Work only on this disk:** commit it, attach it to its PR or issue, or move it to storage the
   project already uses.
+- **Files outside the checkout:** point instructions at the checkout's `.scratch/` (created with
+  `mkdir -p .scratch && echo '*' > .scratch/.gitignore`); a repo script that writes there adds
+  `/.scratch/` to the repo's `.gitignore`. Clones of other repos stay outside (a checkout inside
+  the checkout blocks a move). Each file found: still needed goes into its session's `.scratch/`;
+  worth keeping goes where it lasts (git, its PR or issue, project storage; a fact worth knowing
+  into memory); a secret is listed by path and key names only, for the user to add to Bitwarden
+  (`pooltime secrets add`), and its copy deleted only once they confirm it is there; the rest is
+  deleted. Leave alone, or ask about, a file open in a process (`lsof`), changed in the last day,
+  or under a running session's job folder.
+- **Running sessions:** message this project's other sessions (`ListAgents`, then `SendMessage`):
+  ask each to move its scratch files from outside its checkout into its `.scratch/`, put what is
+  worth keeping where it lasts, delete the rest, and reply with what it moved where.
 - **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first,
   with any secret value already taken out.
   Merge memory folders doctor listed with `pooltime agent share --adopt-memory <slug> <repo>`
@@ -78,5 +97,6 @@ pooltime may rely on. Decide the rest yourself and say what you decided.
 
 ## 6. Finish
 
-Report what changed (files, PR, issues), what was archived and where, and what is left for the
+Report what changed (files, PR, issues), what was archived and where, which files moved out of
+`/tmp` and the home folder and where to, what the other sessions replied, and what is left for the
 user (keys to add or rotate, decisions they deferred).

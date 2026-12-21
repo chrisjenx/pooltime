@@ -74,7 +74,7 @@
 
 **Files:** `SessionDetailScreen.kt` (Ports chip row `5173 · node`), new `ui/.../screens/BrowserScreen.kt` (WebView reusing the file preview's setup; header "laptop · localhost:5173 via pooltime"; reload; error page for an unavailable primary port), navigation route, Android `network_security_config.xml` allowing cleartext only to `127.0.0.1`/`localhost`, "Open another port…" (only when machine has `tunnel_any_port`); background: stop after 10 min; `docs/mobile.md`.
 - [ ] Tests (ui): `ports_chip_lists_session_ports`; `tapping_a_port_opens_the_browser_at_loopback`; `another_port_entry_only_with_any_port_capability`; `closing_the_browser_stops_the_tunnels`. FAIL → implement → PASS.
-- [ ] Emulator check (own throwaway emulator only, never 5556/5562 or the physical phone) against a scratch server/agent and a host dev server with an HMR websocket: page loads, a form POSTs, editing a file hot-reloads. Screenshots to `$CLAUDE_JOB_DIR/tmp/screens/tunnel-*`.
+- [ ] Emulator check (own throwaway emulator only, never 5556/5562 or the physical phone) against a scratch server/agent and a host dev server with an HMR websocket: page loads, a form POSTs, editing a file hot-reloads. Screenshots to `.scratch/screens/tunnel-*`.
 - [ ] Commit `feat(app): open session ports in the in-app browser`.
 
 ### Task 8: Docs
