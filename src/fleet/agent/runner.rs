@@ -443,6 +443,7 @@ pub async fn run(
         .parent()
         .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
     let endpoints = super::profiles::pool_endpoints(&cfg, &pooltime_home);
+    drop_old_pins(profiles.all().iter().map(|p| p.dir.as_path()), &home);
     // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
     // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
     // tried again, and profiles move to the relay once it listens.
@@ -568,6 +569,27 @@ pub async fn run(
     }
     tracing::info!("agent stopped");
     Ok(())
+}
+
+/// Remove the Sonnet and Haiku pins an earlier pooltime wrote into the profiles when they were
+/// connected. No pool daemon keeps these profiles in sync, so their pins would name an old model
+/// forever.
+fn drop_old_pins<'a>(dirs: impl Iterator<Item = &'a Path>, home: &Path) {
+    for dir in dirs {
+        let p = crate::claude_code::Profile::from_dir(dir, home);
+        match crate::claude_code::drop_old_pins(&p) {
+            Ok(crate::fsutil::WriteOutcome::Written) => tracing::info!(
+                profile = %p.id,
+                "removed an earlier pooltime's model pins: Claude Code picks the current models"
+            ),
+            Ok(crate::fsutil::WriteOutcome::Unchanged) => {}
+            Ok(crate::fsutil::WriteOutcome::GaveUp) => tracing::warn!(
+                profile = %p.id,
+                "old model pins not removed: settings.json kept changing (tried again at the next start)"
+            ),
+            Err(e) => tracing::warn!(profile = %p.id, "old model pins not removed: {e:#}"),
+        }
+    }
 }
 
 /// How often a relay whose port was taken (or whose listener failed) tries to listen again.

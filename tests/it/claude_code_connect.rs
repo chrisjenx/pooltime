@@ -175,9 +175,8 @@ async fn connect_writes_env_pins_fable_and_records_profiles() {
         );
         assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], key.as_str());
         assert_eq!(env["KEEP"], "1");
-        assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "claude-sonnet-5[1m]");
-        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-4-5");
-        assert!(env.get("ANTHROPIC_DEFAULT_FABLE_MODEL").is_none());
+        // No model is pinned: Claude Code's own aliases follow new releases.
+        assert_no_pins(p);
         // The default model table carries Codex rows, so a context fallback is written.
         assert!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
             .as_str()
@@ -411,11 +410,6 @@ async fn unreachable_catalog_changes_nothing() {
     assert_eq!(synced, vec![(p.id.clone(), WriteOutcome::Unchanged)]);
     assert_eq!(fs::read(&p.settings_json).unwrap(), settings);
     assert_eq!(fs::read(&p.claude_json).unwrap(), claude_json);
-    assert_eq!(
-        env_of(&p)["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-        "claude-sonnet-5[1m]",
-        "the Sonnet pin survives"
-    );
 
     // Connecting without a catalog applies only the base URL and token.
     let q = fx.profile(".claude-personal");
@@ -447,19 +441,18 @@ impl Fix {
 }
 
 #[tokio::test]
-async fn reconnect_with_blind_catalog_keeps_pins() {
+async fn reconnect_with_blind_catalog_keeps_context() {
     let fx = Fix::new().await;
     let p = fx.profile(".claude-work");
     connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
     let env = env_of(&p);
-    assert!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION"].is_string());
     assert!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"].is_string());
     let claude_json = fs::read(&p.claude_json).unwrap();
 
     let blind = fx.blind(Some(fx.srv.addr.port())).await;
     let out = connect(&blind.app, std::slice::from_ref(&p)).await.unwrap();
     assert_eq!(out, vec![(p.id.clone(), WriteOutcome::Unchanged)]);
-    assert_eq!(env_of(&p), env, "pins and context unchanged");
+    assert_eq!(env_of(&p), env, "context unchanged");
     assert_eq!(fs::read(&p.claude_json).unwrap(), claude_json);
     // Still releasable to the user's original env.
     disconnect(&fx.paths(), std::slice::from_ref(&p)).unwrap();
@@ -467,7 +460,7 @@ async fn reconnect_with_blind_catalog_keeps_pins() {
 }
 
 #[tokio::test]
-async fn blind_sync_after_port_change_updates_url_keeps_pins() {
+async fn blind_sync_after_port_change_updates_url_keeps_context() {
     let fx = Fix::new().await;
     let p = fx.profile(".claude-work");
     connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
@@ -485,7 +478,7 @@ async fn blind_sync_after_port_change_updates_url_keeps_pins() {
     );
     let mut expected = before.clone();
     expected["ANTHROPIC_BASE_URL"] = after["ANTHROPIC_BASE_URL"].clone();
-    assert_eq!(after, expected, "token, pins and context unchanged");
+    assert_eq!(after, expected, "token and context unchanged");
     assert_eq!(fable_row(&p)["value"], "claude-fable-5[1m]");
 }
 
@@ -506,10 +499,6 @@ async fn corrupt_claude_json_does_not_block_connect() {
         ]
     );
     assert!(env_of(&bad)["ANTHROPIC_BASE_URL"].is_string());
-    assert_eq!(
-        env_of(&bad)["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-        "claude-sonnet-5[1m]"
-    );
     assert_eq!(
         fs::read_to_string(&bad.claude_json).unwrap(),
         "{not json-SECRET-CONTENT"
@@ -591,16 +580,7 @@ async fn sync_updates_all_connected_profiles() {
         ]
     );
     for p in [&a, &b] {
-        let env = env_of(p);
-        assert_eq!(
-            env["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-            "claude-sonnet-5-5[1m]"
-        );
-        assert_eq!(
-            env["ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION"],
-            "Sonnet 5.5 with 1M context · Efficient for routine tasks"
-        );
-        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-5-5");
+        assert_no_pins(p);
         assert_eq!(
             fable_row(p),
             json!({"value": "claude-fable-5-1[1m]", "label": "Fable", "description": "Fable 5.1 · Most capable"})
@@ -625,10 +605,7 @@ async fn sync_skips_profiles_that_are_no_longer_connected() {
     fx.newer.store(true, Ordering::SeqCst);
     let out = sync_once(fx.app()).await.unwrap();
     assert_eq!(out, vec![(b.id.clone(), WriteOutcome::Written)]);
-    assert_eq!(
-        env_of(&a)["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-        "claude-sonnet-5[1m]"
-    );
+    assert_eq!(fable_row(&a)["value"], "claude-fable-5[1m]");
 }
 
 #[tokio::test]
@@ -708,11 +685,46 @@ async fn spawn_profile_sync_runs_a_pass_immediately() {
     fx.newer.store(true, Ordering::SeqCst);
     let handle = pooltime::claude_code::spawn_profile_sync(fx.srv.app.clone());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while env_of(&p)["ANTHROPIC_DEFAULT_SONNET_MODEL"] != "claude-sonnet-5-5[1m]" {
+    while fable_row(&p)["value"] != "claude-fable-5-1[1m]" {
         assert!(tokio::time::Instant::now() < deadline, "no sync pass ran");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     handle.abort();
+}
+
+/// Pins an earlier pooltime wrote go on the next sync, with or without a catalog.
+#[tokio::test]
+async fn sync_removes_pins_an_earlier_pooltime_wrote() {
+    let fx = Fix::new().await;
+    let p = fx.profile(".claude-work");
+    connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
+    let clean = env_of(&p);
+    let pin = || {
+        let mut s = json_of(&p.settings_json);
+        s["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] = json!("claude-sonnet-5-5[1m]");
+        s["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"] = json!("Sonnet");
+        s["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION"] =
+            json!("Sonnet 5.5 with 1M context · Efficient for routine tasks");
+        fs::write(&p.settings_json, serde_json::to_vec_pretty(&s).unwrap()).unwrap();
+    };
+    pin();
+    sync_once(fx.app()).await.unwrap();
+    assert_eq!(env_of(&p), clean);
+    pin();
+    let blind = fx.blind(Some(fx.srv.addr.port())).await;
+    sync_once(&blind.app).await.unwrap();
+    assert_eq!(env_of(&p), clean);
+}
+
+fn assert_no_pins(p: &Profile) {
+    let env = env_of(p);
+    let pins: Vec<&String> = env
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("ANTHROPIC_DEFAULT_"))
+        .collect();
+    assert!(pins.is_empty(), "{pins:?}");
 }
 
 fn set_statusline(p: &Profile, v: Value) {

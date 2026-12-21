@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 use super::safe_write::read_top_key;
 use super::scrub::{
     context_is_managed, is_pin_value, own_pin_keys, AUTO_COMPACT_KEY, BRO_MARKER_KEY, CONTEXT_KEY,
-    MARKER_KEY,
+    MARKER_KEY, PIN_KEYS,
 };
 use super::snapshot::{self, Snapshot, SnapshotState};
 use super::{patch_json, Profile};
@@ -28,7 +28,8 @@ const BASE_URL_KEY: &str = "ANTHROPIC_BASE_URL";
 const AUTH_TOKEN_KEY: &str = "ANTHROPIC_AUTH_TOKEN";
 
 /// Every `env` key pooltime manages (INV §6): the connection pair, the context
-/// fallback and its marker, the pin keys, and the retired auto-compact window.
+/// fallback and its marker, the model pin keys (no longer written; an earlier
+/// version's pins are removed), and the retired auto-compact window.
 /// bro's own marker (`BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS`) is additionally
 /// treated as managed for snapshot/cleanup, but is never written.
 pub const MANAGED_KEYS: &[&str] = &[
@@ -56,29 +57,12 @@ fn cleanup_keys() -> impl Iterator<Item = &'static str> {
     MANAGED_KEYS.iter().copied().chain([BRO_MARKER_KEY])
 }
 
-/// One model pin: `ANTHROPIC_DEFAULT_<FAMILY>_MODEL{,_NAME,_DESCRIPTION}`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Pin {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-}
-
-/// Catalog-derived pins. Only Sonnet and Haiku are ever written: a Fable pin
-/// would add a second picker row, and a user-set Fable pin is left alone.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Pins {
-    pub sonnet: Option<Pin>,
-    pub haiku: Option<Pin>,
-}
-
 /// The full `env` mutation, in one place so apply and any dry-run report agree.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EnvBlock {
     pub base_url: String,
     /// The proxy key or a placeholder. A credential: never logged (see `Debug`).
     pub auth_token: String,
-    pub pins: Pins,
     /// `Some(n)` writes `CLAUDE_CODE_MAX_CONTEXT_TOKENS=n` plus the marker that
     /// proves it is ours; `None` (or 0) writes neither.
     pub max_context: Option<u32>,
@@ -89,20 +73,9 @@ impl std::fmt::Debug for EnvBlock {
         f.debug_struct("EnvBlock")
             .field("base_url", &self.base_url)
             .field("auth_token", &"<redacted>")
-            .field("pins", &self.pins)
             .field("max_context", &self.max_context)
             .finish()
     }
-}
-
-fn set_pin(env: &mut Map<String, Value>, family: &str, pin: &Pin) {
-    let base = format!("ANTHROPIC_DEFAULT_{family}_MODEL");
-    env.insert(base.clone(), Value::String(pin.id.clone()));
-    env.insert(format!("{base}_NAME"), Value::String(pin.name.clone()));
-    env.insert(
-        format!("{base}_DESCRIPTION"),
-        Value::String(pin.description.clone()),
-    );
 }
 
 /// The `env` object of a settings file: `None` when absent, an error (never a
@@ -226,12 +199,6 @@ fn apply_once(
         AUTH_TOKEN_KEY.into(),
         Value::String(block.auth_token.clone()),
     );
-    if let Some(pin) = &block.pins.sonnet {
-        set_pin(&mut next, "SONNET", pin);
-    }
-    if let Some(pin) = &block.pins.haiku {
-        set_pin(&mut next, "HAIKU", pin);
-    }
     if let Some(n) = block.max_context.filter(|n| *n > 0) {
         next.insert(CONTEXT_KEY.into(), Value::String(n.to_string()));
         next.insert(MARKER_KEY.into(), Value::String(n.to_string()));
@@ -244,6 +211,29 @@ fn apply_once(
     }
     settings.insert("env".into(), Value::Object(next));
     Ok(true)
+}
+
+/// Remove the model pins an earlier pooltime (or bro) wrote into `p`'s settings, and nothing
+/// else. For profiles no pool daemon keeps in sync (the fleet agent's): [`apply`] does the same
+/// for the others. A pin counts as ours only with our own description beside it.
+pub fn drop_old_pins(p: &Profile) -> anyhow::Result<WriteOutcome> {
+    patch_json(&p.settings_json, |settings| {
+        let Some(Value::Object(env)) = settings.get_mut("env") else {
+            return false;
+        };
+        let own = own_pin_keys(env);
+        let mut changed = false;
+        // Each family's keys: model, name, description.
+        for family in PIN_KEYS.chunks(3) {
+            if !family.last().is_some_and(|d| own.contains(d)) {
+                continue;
+            }
+            for k in family.iter().filter(|k| own.contains(k)) {
+                changed |= env.shift_remove(*k).is_some();
+            }
+        }
+        changed
+    })
 }
 
 /// Undo [`apply`]: restore prior values (`null` -> delete the key), remove
@@ -352,7 +342,6 @@ pub fn is_connected(p: &Profile, snaps: &Paths) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude_code::scrub::PIN_KEYS;
 
     #[test]
     fn managed_keys_cover_every_pin_key_and_both_markers() {
@@ -371,7 +360,6 @@ mod tests {
         let b = EnvBlock {
             base_url: "http://127.0.0.1:3460".into(),
             auth_token: "sk-secret".into(),
-            pins: Pins::default(),
             max_context: None,
         };
         assert!(!format!("{b:?}").contains("sk-secret"));

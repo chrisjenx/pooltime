@@ -29,7 +29,7 @@ pub(crate) const PIN_KEYS: &[&str] = &[
 const HAIKU_DESCRIPTION_KEY: &str = "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION";
 
 /// Every literal value an earlier bro wrote for a pin key. Closed, historical
-/// list: pins written today are recognised by shape in [`is_pin_value`].
+/// list: pins pooltime wrote (up to 1.48) are recognised by shape in [`is_pin_value`].
 const LEGACY_PIN_VALUES: &[&str] = &[
     "claude-sonnet-5[1m]",
     "claude-opus-5[1m]",

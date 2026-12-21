@@ -39,11 +39,12 @@ What `connect` writes, in the `env` block of `<profile>/settings.json`:
 |---|---|
 | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:<port>` |
 | `ANTHROPIC_AUTH_TOKEN` | the pool's proxy key (random, generated once) |
-| `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` (+ `_NAME`, `_DESCRIPTION`) | the newest Sonnet (1M context) and Haiku in the live Claude catalog |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | the smallest Codex context window, when Codex routes are served |
 | `POOLTIME_MANAGED_MAX_CONTEXT_TOKENS` | marker written next to it, so pooltime can tell its own context value from one you set (bro's `BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS` is recognised and cleaned up too) |
 
-Pins an earlier bro wrote (including Opus/Fable ones) are recognised and removed; pins you set yourself are left alone.
+No model is pinned: `opus`, `sonnet` and `haiku` are Claude Code's own aliases, so they move to a new
+Claude release with Claude Code. Pins that bro or pooltime up to 1.48 wrote are recognised and removed
+(on the next sync, or when a machine's fleet agent starts); pins you set yourself are left alone.
 
 It also refreshes Claude Code's cached Fable model rows in `.claude.json`. The values it replaces are
 saved first in a per-profile snapshot (`~/.pooltime/run/profiles/<id>.json`) and the profile is
