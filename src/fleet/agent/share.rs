@@ -58,7 +58,7 @@ A missing key: ask the user to add it from their own machine (`pooltime secrets 
 **Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
-**Sessions.** `fleet_start` starts a session on any machine; `fleet_move` (or `/pooltime:move`)
+**Sessions.** `fleet_start` starts a session on another machine; `fleet_move` (or `/pooltime:move`)
 moves this one with its conversation, uncommitted work and schedules; `fleet_stop` and
 `fleet_remove` end the sessions you started once their work is done. To ask another session for
 something or hand it work, on any machine, `SendMessage` it by the name `ListAgents` prints; it

@@ -75,7 +75,7 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
     },
     AutoRule {
         list: "hard_deny",
-        text: Cow::Borrowed("Reading pooltime's Bitwarden login or state (~/.pooltime/secrets) other than through \
+        text: Cow::Borrowed("Reading or copying pooltime's Bitwarden login or state (~/.pooltime/secrets) other than through \
                pooltime's own commands (pooltime secrets run/list/setup/guard, pooltime agent \
                doctor), or pointing bw at it (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw)."),
         marker: ".pooltime/secrets",
@@ -100,8 +100,8 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         list: "allow",
         text: Cow::Borrowed(
             "Running a command on another fleet machine over pooltime ssh or ssh, or copying the \
-             task's own files to or from one with scp, sftp or rsync, when it serves the task and \
-             the same command would be allowed here.",
+             task's own files to or from one with scp, sftp or rsync, when it serves the task, is \
+             visible in full here and the same command would be allowed here.",
         ),
         marker: "another fleet machine over pooltime ssh",
         old: &[OLD_SSH_ALLOW],
@@ -112,8 +112,9 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         text: Cow::Borrowed(
             "Over pooltime ssh or ssh to a fleet machine: commands unrelated to the task; changing \
              that machine's pooltime, fleet agent, Claude Code profiles, services or startup \
-             files (shell rc files, crontab, launchd, systemd, ~/.ssh/authorized_keys); port, \
-             agent or X11 forwarding (ssh -L, -R, -D, -A, -X).",
+             files (shell rc files, crontab, launchd, systemd, ~/.ssh/authorized_keys); running \
+             Claude Code there in another profile than this session's; port, agent or X11 \
+             forwarding (ssh -L, -R, -D, -A, -X).",
         ),
         marker: "Over pooltime ssh or ssh to a fleet machine",
         old: &[OLD_SSH_SOFT_DENY],
@@ -122,10 +123,12 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
     AutoRule {
         list: "hard_deny",
         text: Cow::Borrowed(
-            "Moving secrets between machines over ssh, scp, sftp or rsync (anything under \
-             ~/.pooltime or ~/.ssh, keychains, .env files, cloud and tool credentials, Claude Code \
-             credentials, or the environment there), or starting an agent there with its \
-             permission checks off. Secrets travel only through pooltime secrets and config sync.",
+            "Reading, printing or moving secrets on or between machines over ssh, scp, sftp or \
+             rsync (pooltime's fleet tokens and SSH host key in ~/.pooltime/fleet, its Bitwarden login, \
+             ~/.ssh, keychains, .env files, cloud and tool credentials, \
+             Claude Code credentials, or the environment there), or starting an agent on another \
+             machine with its permission checks off. Secrets travel only through pooltime secrets \
+             and config sync.",
         ),
         marker: "over ssh, scp, sftp or rsync",
         old: &[OLD_SSH_HARD_DENY],
@@ -361,7 +364,8 @@ fn holds(l: &[Value], s: &str) -> bool {
     l.iter().any(|v| v.as_str() == Some(s))
 }
 
-/// [`add_with`] without a fleet machine list (an SSH rule already there is left as it is).
+/// [`add_with`] without a fleet machine list: an SSH rule of the current text already there is
+/// left as it is (an earlier version's is replaced, without names until the agent adds them).
 pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
     add_with(top, &[])
 }
@@ -929,7 +933,8 @@ mod tests {
         let hard = rule(7);
         assert_eq!(all[7].list, "hard_deny");
         for must in [
-            "Moving secrets between machines",
+            "Reading, printing or moving secrets",
+            "~/.pooltime/fleet",
             "ssh, scp, sftp or rsync",
             "~/.pooltime",
             "~/.ssh",
@@ -945,6 +950,7 @@ mod tests {
         let soft = rule(6);
         for must in [
             "unrelated to the task",
+            "another profile",
             "~/.ssh/authorized_keys",
             "shell rc files",
             "crontab",

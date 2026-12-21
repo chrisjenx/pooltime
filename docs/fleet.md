@@ -3954,15 +3954,17 @@ every profile it serves) and `pooltime secrets guard` add these `autoMode` rules
   as `NAME` or `NAME.pooltime` or through `~/.pooltime/ssh/config`; a command run there is judged
   exactly as if it ran here, and one whose content can't be seen here (`bash -s < script`, a
   heredoc, a script copied there first) is an unknown command.
-- **allow:** running there what would be allowed here and serves the task, and copying the task's
-  own files with `scp`, `rsync` or `sftp`.
+- **allow:** running there what would be allowed here, serves the task and is visible in full
+  here, and copying the task's own files with `scp`, `rsync` or `sftp`.
 - **soft deny:** commands there unrelated to the task; changing that machine's pooltime, fleet
   agent, Claude Code profiles, services or startup files (shell rc files, crontab, launchd,
-  systemd, `authorized_keys`); port, agent or X11 forwarding.
-- **hard deny:** moving secrets between machines over `ssh`, `scp`, `sftp` or `rsync` (anything
-  under `~/.pooltime` or `~/.ssh`, keychains, `.env` files, cloud and tool credentials, Claude Code
-  credentials, or the environment there), and starting an agent there with its permission checks
-  off. A `Read(...)` deny rule can't reach a file on another machine, so this rule is what stops
+  systemd, `authorized_keys`); running Claude Code there in another profile; port, agent or X11
+  forwarding.
+- **hard deny:** reading, printing or moving secrets on or between machines over `ssh`, `scp`,
+  `sftp` or `rsync` (the fleet tokens and SSH host key in `~/.pooltime/fleet`, the Bitwarden
+  login, `~/.ssh`, keychains, `.env` files, cloud and tool credentials, Claude Code
+  credentials, or the environment there), and starting an agent on another machine with its
+  permission checks off. A `Read(...)` deny rule can't reach a file on another machine, so this rule is what stops
   it.
 
 The rules are deliberately short: auto mode's own defaults already cover the rest, and these only

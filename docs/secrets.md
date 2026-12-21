@@ -221,12 +221,12 @@ against them:
   so without it the classifier could block `pooltime secrets run` itself.
 
 **SSH rules.** The same lists also get four rules for shells on other fleet machines
-([SSH to any fleet machine](fleet.md#sessions-and-the-classifier)), so a command run there over
+([Sessions and the classifier](fleet.md#sessions-and-the-classifier)), so a command run there over
 `ssh` is judged like one run here: the `environment` one names the fleet machines (every one,
 written in by `pooltime ssh setup` and kept up to date there), the `allow` one lets commands
 there serve the task, the `soft_deny` one holds back commands unrelated to the task and changes
-to that machine's setup, and the `hard_deny` one treats moving secrets between machines over SSH
-as exfiltration. A deny rule can't reach a remote file, so that rule is what covers `ssh mini-1
+to that machine's setup (and running Claude Code there in another profile), and the `hard_deny`
+one treats reading, printing or moving secrets on or between machines over SSH as exfiltration. A deny rule can't reach a remote file, so that rule is what covers `ssh mini-1
 cat ~/.pooltime/secrets/creds`. `pooltime ssh setup` adds all the guard rules too. Secrets reach
 other machines only through `pooltime secrets` and the Deploy collection, never over SSH.
 
@@ -242,8 +242,9 @@ How they are added:
 - **Once.** A rule already there is not added again. An auto mode rule you reworded still counts
   as there while it names `pooltime secrets run` (or `.pooltime/secrets` for the `hard_deny`
   one; each SSH rule has its own phrase, such as `over ssh, scp, sftp or rsync`), so a re-run
-  doesn't add a second copy. Earlier texts of pooltime's own `hard_deny` are
-  replaced in place by the current one.
+  doesn't add a second copy. Earlier texts of pooltime's own rules are replaced in place by
+  the current ones. Until `pooltime secrets guard` (or `pooltime ssh setup`, or `pooltime agent
+  doctor --fix`) runs after an upgrade that changed them, doctor reports the rules as partly there.
 - **Safely.** The file is written atomically, 2-space indented as Claude Code writes it. The
   first time pooltime changes it, the file as it was is kept as `settings.json.pooltime-bak`
   (never overwritten later). The backup can hold secrets, such as the pool key config sync writes
