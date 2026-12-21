@@ -65,6 +65,8 @@ works with gh's token:
 **Other machines.** `pooltime ssh <machine> -- <command>` runs a command on another fleet machine,
 and `scp`/`rsync` to `<machine>.pooltime` copy files, only when the user asked for that machine
 and never for secrets. To carry on elsewhere, move the session (the `pooltime:move` skill).
+Files outside the worktree come with a move only as the move's note lists them; anything
+else stays on the old machine.
 
 **Before you report being blocked by this machine** (a missing key, tool or sign-in), check what
 pooltime already gives you (`pooltime secrets list`, `pooltime agent doctor`) and offer that route.
@@ -75,7 +77,10 @@ const FLEET_RULE_MARKER: &str = ".pooltime-fleet-rule";
 
 /// sha256 of earlier [`FLEET_RULE_TEXT`]s: a copy still holding one is pooltime's to update.
 /// Add the old text's hash here whenever the text changes.
-const FLEET_RULE_PAST: &[&str] = &[];
+const FLEET_RULE_PAST: &[&str] = &[
+    // Before the line on what a move carries from outside the worktree.
+    "19ea0c71103905a4dbe0fcdd346faafd41191b539aa9b17b6d8269eefcc0195d",
+];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
 /// (`None`: never offered on this machine); the result is the value to keep for next time.
@@ -1533,6 +1538,30 @@ machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
         let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
         keep_fleet_rule(rules, last.as_deref()).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn an_unedited_copy_of_the_earlier_fleet_rule_gets_the_line_on_moves() {
+        let line = "Files outside the worktree come with a move only as the move's note lists \
+                    them; anything\nelse stays on the old machine.\n";
+        assert!(FLEET_RULE_TEXT.contains(line));
+        let earlier = FLEET_RULE_TEXT.replacen(line, "", 1);
+        let hash = crate::fleet::sync::sha256_hex(earlier.as_bytes());
+        assert_eq!(FLEET_RULE_PAST.last(), Some(&hash.as_str()));
+        // A machine that never wrote it (its copy came through sync) still updates it.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FLEET_RULE);
+        std::fs::write(&file, &earlier).unwrap();
+        let now = crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes());
+        let last = keep_fleet_rule(dir.path(), None).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), FLEET_RULE_TEXT);
+        assert_eq!(last.as_deref(), Some(now.as_str()));
+        // One edited by hand stays as it is.
+        std::fs::write(&file, format!("{earlier}my own line\n")).unwrap();
+        keep_fleet_rule(dir.path(), None).unwrap();
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .ends_with("my own line\n"));
     }
 
     #[test]

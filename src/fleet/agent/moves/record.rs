@@ -162,6 +162,10 @@ pub struct AgentMove {
     pub kept: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_job: Option<PathBuf>,
+    /// Source: what became of the home folders the move carried, once the target had them
+    /// ([`super::stale`]), for the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homes_note: Option<String>,
     /// When this agent first heard of the move (older records: the epoch).
     #[serde(default = "epoch")]
     pub created_at: SystemTime,
@@ -253,6 +257,7 @@ impl AgentMove {
             ff_to: None,
             kept: false,
             kept_job: None,
+            homes_note: None,
             created_at: SystemTime::now(),
             updated_at: SystemTime::now(),
         }
@@ -330,6 +335,8 @@ pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
     };
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
+    // A source's list of the home folders it carried, should the move have ended without it.
+    let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::stale::HOMES)));
     vec![
         // A target's copies of the files the move replaced, kept until the record goes.
         dir.join(format!("{id}.replaced")),
