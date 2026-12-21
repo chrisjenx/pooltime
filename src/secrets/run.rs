@@ -119,8 +119,9 @@ fn pipe(mut from: impl Read, mut masker: Masker, mut to: impl Write) {
     emit(&masker.finish(), &mut writing);
 }
 
-/// One `run` at a time in this process: [`CHILD`] and the signal handlers are process-wide.
-static RUNNING: Mutex<()> = Mutex::new(());
+/// One `run` at a time in this process: [`CHILD`] and the signal handlers are process-wide
+/// (`add` holds it too while it ignores SIGINT).
+pub(super) static RUNNING: Mutex<()> = Mutex::new(());
 /// The running command's pid, or 0.
 static CHILD: AtomicI32 = AtomicI32::new(0);
 /// The first signal to pass on that arrived before the command's pid was known, or 0.

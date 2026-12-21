@@ -762,9 +762,9 @@ fn missing_message(files: &[PathBuf], keys: &[(PathBuf, Vec<String>)], from: &st
     }
     format!(
         "the session needs secrets that are not in Bitwarden's {DEPLOY} collection: {}. \
-         Nothing was copied, and the session stays on {from}. On {from}, unlock your Bitwarden \
-         (export BW_SESSION=\"$(bw unlock --raw)\") and run: {cmd} ; then move the session \
-         again",
+         Nothing was copied, and the session stays on {from}. On {from}, in your own terminal, run: \
+         {cmd} ; it unlocks your Bitwarden itself (Touch ID or your master password). Then move \
+         the session again",
         what.join("; ")
     )
 }
@@ -1198,6 +1198,12 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("stays on laptop"), "{err}");
+        assert!(
+            err.contains("in your own terminal, run: pooltime secrets add")
+                && err.contains("it unlocks your Bitwarden itself")
+                && !err.contains("BW_SESSION"),
+            "{err}"
+        );
         assert!(!err.contains("A,") && !err.contains("VALUE-FAKE") && !err.contains("here"));
         assert!(!home.join(".st/signing").exists());
         // All there already: Deploy is not even read.
