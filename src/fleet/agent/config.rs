@@ -82,6 +82,9 @@ pub struct AgentConfig {
     /// Whether sessions may be rewound here.
     #[serde(default, skip_serializing_if = "RewindConfig::is_default")]
     pub rewind: RewindConfig,
+    /// Whether idle sessions move to a newly installed Claude Code by themselves.
+    #[serde(default, skip_serializing_if = "RespawnConfig::is_default")]
+    pub respawn: RespawnConfig,
     /// Whether files views upload are fetched into sessions' folders here.
     #[serde(default, skip_serializing_if = "UploadsConfig::is_default")]
     pub uploads: UploadsConfig,
@@ -299,6 +302,37 @@ impl RewindConfig {
             enabled: self.enabled,
             any_version: self.any_claude_version,
         }
+    }
+}
+
+/// `[respawn]`: idle sessions restarted on a newly installed Claude Code (`docs/fleet.md`,
+/// [`crate::fleet::claude::refresh`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RespawnConfig {
+    pub enabled: bool,
+    /// How long a session must have done nothing.
+    pub idle_minutes: u64,
+}
+
+impl Default for RespawnConfig {
+    fn default() -> Self {
+        RespawnConfig {
+            enabled: true,
+            idle_minutes: 10,
+        }
+    }
+}
+
+impl RespawnConfig {
+    fn is_default(&self) -> bool {
+        *self == RespawnConfig::default()
+    }
+
+    /// How long a session must be idle to be respawned; `None` when only asked-for ones are.
+    pub fn idle(&self) -> Option<std::time::Duration> {
+        self.enabled
+            .then(|| std::time::Duration::from_secs(self.idle_minutes.saturating_mul(60)))
     }
 }
 
@@ -591,6 +625,7 @@ impl AgentConfig {
             cleanup: CleanupConfig::default(),
             share: Default::default(),
             rewind: RewindConfig::default(),
+            respawn: RespawnConfig::default(),
             uploads: UploadsConfig::default(),
             profile_labels: BTreeMap::new(),
             tunnel: TunnelConfig::default(),

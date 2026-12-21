@@ -853,6 +853,18 @@ async fn report_loop(
                             .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
                     );
                 }
+                // Sessions on an older Claude Code than their profile's: marked, and respawned
+                // when asked for or idle.
+                for p in profiles.all() {
+                    let default = profiles.default().id.as_str();
+                    p.cli.respawn_pass(
+                        sessions
+                            .iter_mut()
+                            .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
+                        by_id.get(&p.id).cloned().flatten().as_deref(),
+                        cfg.respawn.idle(),
+                    );
+                }
                 refs.apply(&mut sessions);
                 if cfg.tunnel.enabled {
                     ports.fill(&mut sessions, &home).await;
@@ -2723,6 +2735,7 @@ async fn execute(
         Command::Dispatch { .. }
             | Command::Reply { .. }
             | Command::SetModel { .. }
+            | Command::Respawn { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
     );
@@ -3517,6 +3530,13 @@ async fn handle(
                 ..done(session_id)
             })
         }
+        Command::Respawn { session_id } => {
+            let change = cli.respawn_session(session_id).await?;
+            Ok(CommandResult {
+                model_change: Some(change.to_owned()),
+                ..done(session_id)
+            })
+        }
         Command::MovePin { session_id, to } => {
             cli.move_pin(session_id, *to).await?;
             Ok(done(session_id))
@@ -3808,6 +3828,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -3851,6 +3872,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -3922,6 +3944,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
         Command::SetModel { .. } => "set_model",
+        Command::Respawn { .. } => "respawn",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
         Command::Peek { .. } => "peek",
@@ -3988,6 +4011,7 @@ fn target_of(command: &Command) -> &str {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::SetModel { session_id, .. }
+        | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }

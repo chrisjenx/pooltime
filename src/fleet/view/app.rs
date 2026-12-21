@@ -107,6 +107,8 @@ pub enum Action {
     Stop(FleetSession),
     Remove(Vec<FleetSession>),
     Pin(FleetSession, bool),
+    /// Restart it on its machine's installed Claude Code.
+    Respawn(FleetSession),
     Rename(FleetSession, String),
     /// New `stateOrder` stamps, one per session.
     Reorder(Vec<(FleetSession, u64)>),
@@ -2020,6 +2022,15 @@ impl App {
                 Action::None
             }
             KeyCode::Char('t') if ctrl => self.toggle_pin(now),
+            KeyCode::Char('l') if ctrl => match self.selected_session().cloned() {
+                Some(s) if self.can_respawn() => Action::Respawn(s),
+                Some(_) => {
+                    let why = "the fleet server can't respawn sessions: update pooltime there";
+                    self.set_status(why, true, now);
+                    Action::None
+                }
+                None => Action::None,
+            },
             KeyCode::Char('r') if ctrl => {
                 if let Some(s) = self.selected_session() {
                     let mut name = Input::default();
@@ -2782,6 +2793,14 @@ impl App {
             .server_capabilities
             .iter()
             .any(|c| c == server_capability::MOVE)
+    }
+
+    /// The fleet server respawns sessions: with an older one ctrl+l is hidden.
+    pub fn can_respawn(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::RESPAWN)
     }
 
     /// Ctrl+G on a session: where it can move to, or the abort of the move it is in.

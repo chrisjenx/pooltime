@@ -8,6 +8,39 @@ use crate::fleet::proto::{
     PrInfo, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
 
+/// What a respawn's answer says.
+pub fn respawn_words(r: &crate::fleet::proto::CommandResult) -> &'static str {
+    use crate::fleet::proto::model_change;
+    match r.model_change.as_deref() {
+        Some(model_change::AFTER_TURN) => "respawns when its work ends",
+        Some(model_change::NEXT_START) => {
+            "not running; its next message starts it on the installed Claude Code"
+        }
+        _ => "respawned",
+    }
+}
+
+/// The line saying a session runs an older Claude Code than its machine has; `None` on the
+/// installed one.
+pub fn claude_line(s: &SessionInfo) -> Option<String> {
+    let c = s.claude.as_ref()?;
+    let next = match (&c.error, c.pending) {
+        (Some(e), _) => e.clone(),
+        (None, true) => "respawns when its work ends".into(),
+        (None, false) => "ctrl+l to respawn".into(),
+    };
+    match &c.update {
+        Some(to) => Some(format!(
+            "Claude Code {} · {to} installed · {next}",
+            c.version
+        )),
+        None if c.pending || c.error.is_some() => {
+            Some(format!("Claude Code {} · {next}", c.version))
+        }
+        None => None,
+    }
+}
+
 const NAME_WORDS: usize = 5;
 pub const SCROLL_PAD: usize = 2;
 const SPINNER: [char; 6] = ['✻', '✽', '✶', '✳', '✢', '·'];

@@ -13,7 +13,7 @@ use crate::fleet::server::moves::MoveRecord;
 use crate::fleet::setup::{self, SetupOptions};
 use crate::fleet::tls::Trust;
 use crate::fleet::view::client::{Client, ViewConfig};
-use crate::fleet::view::model::step_words;
+use crate::fleet::view::model::{respawn_words, step_words};
 
 #[derive(Debug, Subcommand)]
 pub enum FleetCmd {
@@ -32,6 +32,20 @@ pub enum FleetCmd {
     /// follow the move until it is done (or `--abort` one before it is committed). Any joined
     /// view may.
     Move(MoveArgs),
+    /// Restart a session on its machine's installed Claude Code (or, with `--all`, every session
+    /// still on an older one). A busy session is restarted when its work ends. Machines do this
+    /// for idle sessions by themselves; this is for sooner. Any joined view may.
+    Respawn(RespawnArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RespawnArgs {
+    /// The session: its id, the start of its id, or its name.
+    #[arg(required_unless_present = "all")]
+    pub session: Option<String>,
+    /// Every running session on an older Claude Code than its machine has installed.
+    #[arg(long, conflicts_with = "session")]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -192,6 +206,7 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
     match cmd {
         FleetCmd::Update(args) => update(paths, args).await,
         FleetCmd::Move(args) => move_session(paths, args).await,
+        FleetCmd::Respawn(args) => respawn(paths, args).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
             let system = cfg.trust == Trust::System;
@@ -480,6 +495,46 @@ fn pick_session<'a>(snap: &'a Snapshot, arg: &str) -> anyhow::Result<&'a FleetSe
             )
         }
     }
+}
+
+/// The sessions `--all` respawns: those that run an older Claude Code than their machine has.
+fn outdated(snap: &Snapshot) -> Vec<&FleetSession> {
+    let old = |s: &&FleetSession| {
+        s.offline_since.is_none() && s.info.claude.as_ref().is_some_and(|c| c.update.is_some())
+    };
+    snap.sessions.iter().filter(old).collect()
+}
+
+async fn respawn(paths: &Paths, args: RespawnArgs) -> anyhow::Result<i32> {
+    use crate::fleet::proto::server_capability;
+    let client = Client::new(&ViewConfig::load(&paths.fleet_dir())?)?;
+    let snap = client.snapshot().await?;
+    anyhow::ensure!(
+        snap.server_capabilities
+            .iter()
+            .any(|c| c == server_capability::RESPAWN),
+        "the fleet server can't respawn sessions: update pooltime there"
+    );
+    let targets = match &args.session {
+        Some(s) => vec![pick_session(&snap, s)?],
+        None => outdated(&snap),
+    };
+    if targets.is_empty() {
+        println!("every running session is on its machine's Claude Code");
+        return Ok(0);
+    }
+    let mut code = 0;
+    for s in targets {
+        let (name, on) = (&s.info.name, &s.machine);
+        match client.session_action(&s.info.session_id, "respawn").await {
+            Ok((_, r)) => println!("{name} on {on}: {}", respawn_words(&r)),
+            Err(e) => {
+                println!("{name} on {on}: can't respawn: {}", refusal(&e));
+                code = 1;
+            }
+        }
+    }
+    Ok(code)
 }
 
 /// A move's progress line: its step, then its detail and error when it has them.

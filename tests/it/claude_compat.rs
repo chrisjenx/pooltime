@@ -196,6 +196,7 @@ async fn real_claude_code_matches_what_the_agent_reads() {
         "the session dropped the colour pooltime set: {row:?}"
     );
 
+    respawns_an_idle_session(&cli, &config, &d.session_id).await;
     attach_leaves_on_left_arrow(&config, &repo, &d.job_id);
     agent_view_shows_what_the_view_mirrors(&config, &repo);
     slash_commands_match_cc_commands_json(&config, &repo);
@@ -207,6 +208,56 @@ async fn real_claude_code_matches_what_the_agent_reads() {
         (!rows.iter().any(|s| s.session_id == d.session_id)).then_some(())
     })
     .await;
+}
+
+/// The session's row says which version its process runs, and `claude respawn` (asked for, and by
+/// the agent itself when a newer version is installed) gives it a new process.
+async fn respawns_an_idle_session(cli: &ClaudeCli, config: &Path, sid: &str) {
+    let up = |why: &'static str, not: Option<u32>| async move {
+        until(why, async || {
+            let rows = cli.list().await.ok()?;
+            let s = rows.into_iter().find(|s| s.session_id == sid)?;
+            let idle = s.status == Some(SessionStatus::Idle);
+            (idle && s.claude.is_some() && s.pid != not).then_some(s)
+        })
+        .await
+    };
+    let before = up("the running session's version", None).await;
+    let version = before.claude.unwrap().version;
+    let installed = std::process::Command::new("claude")
+        .arg("--version")
+        .output()
+        .unwrap();
+    let installed = String::from_utf8_lossy(&installed.stdout).into_owned();
+    assert!(
+        installed.starts_with(&version),
+        "{version} is not {installed}"
+    );
+    let how = until("the asked-for respawn", async || {
+        let how = cli.respawn_session(sid).await.expect("respawn");
+        (how == "applied").then_some(how)
+    })
+    .await;
+    assert_eq!(how, "applied");
+    let asked = up("the session after the asked-for respawn", before.pid).await;
+    // A session counts as active for a while after its transcript was written: make it old.
+    let state = config.join("jobs").join(&asked.job_id).join("state.json");
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(state).unwrap()).unwrap();
+    std::fs::File::options()
+        .append(true)
+        .open(state["linkScanPath"].as_str().expect("linkScanPath"))
+        .and_then(|f| f.set_modified(std::time::SystemTime::now() - Duration::from_secs(600)))
+        .expect("age the transcript");
+    let t0 = Instant::now();
+    let after = until("the automatic respawn", async || {
+        let mut rows = cli.list().await.ok()?;
+        cli.respawn_pass(&mut rows, Some("999.0.0"), Some(Duration::ZERO));
+        rows.into_iter()
+            .find(|s| s.session_id == sid && s.pid.is_some() && s.pid != asked.pid)
+    })
+    .await;
+    assert!(after.claude.is_some());
+    eprintln!("an idle session was respawned in {:?}", t0.elapsed());
 }
 
 fn dump() -> bool {

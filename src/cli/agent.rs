@@ -134,6 +134,10 @@ pub enum AgentCmd {
         /// (`off`): see `pooltime agent doctor` for where it stands.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         auto_update: Option<bool>,
+        /// Restart idle sessions on a newly installed Claude Code by itself (`on`, the default)
+        /// or not (`off`: only when asked, with `pooltime fleet respawn`).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        auto_respawn: Option<bool>,
         /// List the sessions on the other machines as local peers here, so `SendMessage`
         /// reaches them (`on`, the default; macOS only), or not (`off`). See `[peers]` in
         /// docs/fleet.md.
@@ -2141,11 +2145,15 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             capacity,
             trust,
             auto_update,
+            auto_respawn,
             peers,
         } => {
             let mut cfg = AgentConfig::load(&dir)?;
             if let Some(on) = auto_update {
                 cfg.auto_update = on;
+            }
+            if let Some(on) = auto_respawn {
+                cfg.respawn.enabled = on;
             }
             if let Some(on) = peers {
                 cfg.peers.enabled = on;
@@ -2222,6 +2230,16 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             if placing {
                 println!("{}", describe_placement(&cfg));
+            }
+            if let Some(on) = auto_respawn {
+                println!(
+                    "{}",
+                    if on {
+                        "auto-respawn on: idle sessions move to a newly installed Claude Code by themselves (restart the agent to apply)"
+                    } else {
+                        "auto-respawn off: respawn sessions yourself with `pooltime fleet respawn` (restart the agent to apply)"
+                    }
+                );
             }
             if let Some(on) = auto_update {
                 println!(

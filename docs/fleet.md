@@ -507,6 +507,10 @@ folder_trash_days = 2             # and is deleted from the trash this much late
 enabled = true                    # false: refuse rewinds on this machine
 any_claude_version = false        # true: try on Claude Code versions outside the tested range
 
+[respawn]                         # see "Sessions on an older Claude Code"
+enabled = true                    # false: respawn sessions only when asked
+idle_minutes = 10                 # how long a session must have done nothing
+
 [uploads]                         # see "Uploads from the phone app"
 enabled = true                    # false: take no uploads (the app offers no File for this machine)
 
@@ -682,6 +686,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
 | `Ctrl+R` | rename |
 | `Ctrl+T` | pin or unpin |
+| `Ctrl+L` | respawn the session on its machine's installed Claude Code ([Sessions on an older Claude Code](#sessions-on-an-older-claude-code)) |
 | `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it |
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
 | `Ctrl+C` | clear typed text; on an empty prompt press it twice to quit |
@@ -3140,6 +3145,35 @@ the stable channel (`autoUpdatesChannel`, which updates on that channel's schedu
 with Homebrew, the agent leaves it alone and says why once in its log. `pooltime agent doctor` warns
 when this machine's Claude Code is older than the fleet's newest and could update, or when its
 updates are off; on the stable channel or a Homebrew cask it only says so.
+
+#### Sessions on an older Claude Code
+
+A background session keeps running the Claude Code it started on until `claude respawn` restarts it.
+The agent does that by itself once a newer version is installed, for a session that has done nothing
+for 10 minutes. It leaves a session alone while a turn, subagent, background shell, MCP task or
+monitor runs, while it waits for your answer, while a terminal has it open, while it moves, and when
+its folder is gone. Session crons and `/loop` wake-ups carry on after a respawn; MCP servers
+reconnect, and the next message may have to fill the prompt cache again.
+
+One session at a time is respawned on a machine, once per installed version. When an automatic
+respawn fails, or leaves the session on its old version, the agent stops respawning that profile's
+sessions by itself until a newer version is installed or the agent restarts, and says why in its log
+and on the outdated sessions.
+
+`[respawn]` in `agent.toml` sets the idle time and turns this off, as does
+`pooltime agent set --auto-respawn off`. To respawn sooner, whatever the setting:
+
+```sh
+pooltime fleet respawn my-session    # its id, the start of its id, or its name
+pooltime fleet respawn --all         # every running session on an older version
+```
+
+`Ctrl+L` in the view does it for the selected session, and
+`POST /fleet/v1/sessions/{id}/respawn` for any client (the answer's `model_change` is `applied`,
+`after_turn` or `next_start`). A busy session is respawned when its work ends (it is given up after a
+day). Peeking at a session on an older version shows both versions. Agents and servers with the
+`respawn` capability do this; each running session's row carries `claude`: the `version` it runs, the
+newer installed one (`update`), `pending` and `error`.
 
 A daily CI job (`.github/workflows/claude-compat.yml`) runs the latest Claude Code release, with a
 fake model upstream, against what fleet mode depends on: what the agent reads (`claude agents

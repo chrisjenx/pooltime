@@ -418,7 +418,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
 /// this machine: a terminal, or a fleet view over ssh, has the session open. Job ids are only
 /// unique within a profile, so a job id matches only an attach running in this profile (per
 /// its `CLAUDE_CONFIG_DIR`, `~/.claude` without one); a session id matches anywhere.
-async fn attached(config_dir: &Path, job_id: &str, session_id: &str) -> bool {
+pub(super) async fn attached(config_dir: &Path, job_id: &str, session_id: &str) -> bool {
     // `e`: each command line followed by its environment (only this user's processes).
     let out = tokio::process::Command::new("ps")
         .args(["axeww", "-o", "command"])

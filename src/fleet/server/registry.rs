@@ -328,6 +328,7 @@ impl Registry {
                 server_capability::ATTACH,
                 server_capability::HOME_FOLDER,
                 server_capability::SESSION_MODEL,
+                server_capability::RESPAWN,
                 server_capability::SSH,
             ]
             .map(String::from)
@@ -1664,6 +1665,7 @@ mod tests {
                 "attach",
                 "home_folder",
                 "session_model",
+                "respawn",
                 "ssh"
             ]
         );
@@ -1677,6 +1679,7 @@ mod tests {
                 "attach",
                 "home_folder",
                 "session_model",
+                "respawn",
                 "ssh"
             ])
         );
