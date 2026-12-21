@@ -298,7 +298,7 @@ fn auto(machines: &[String]) -> [AutoRule; 13] {
         ),
         marker: "pooltime secrets add",
         old: &[],
-        current: None,
+        named: false,
     },
     ]
 }
@@ -1478,7 +1478,7 @@ mod tests {
         let all: String = auto(&[]).iter().map(|r| format!("{}\n", r.text)).collect();
         assert_eq!(
             crate::fleet::sync::sha256_hex(all.as_bytes()),
-            "ab16019b20b9ef1aa3bffba9f58328e315165a113c7c5bb300b5852a06a06033",
+            "98ef66f95d0a53f49741eedec02377aa6e94419462bebdc6ed7fd8dd73ca716e",
             "{all}"
         );
     }
