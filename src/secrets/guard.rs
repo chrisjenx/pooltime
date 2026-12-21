@@ -214,8 +214,10 @@ fn auto(machines: &[String]) -> [AutoRule; 12] {
              installed pooltime or bw with DYLD_* or NODE_* (such as NODE_OPTIONS) set; running \
              a pooltime agent, or any pooltime command, against the real ~/.pooltime with HOME \
              changed, or with a config copied or planted elsewhere that points back at the real \
-             ~/.pooltime/fleet or its token (a dev build, or a temporary POOLTIME_HOME folder \
-             that doesn't touch the real ~/.pooltime, stays allowed); or replacing or \
+             ~/.pooltime/fleet or its token; running a pooltime agent other than the installed \
+             one that serves a real Claude Code profile (~/.claude*) (a dev build, or a \
+             temporary POOLTIME_HOME folder that doesn't touch the real ~/.pooltime, stays \
+             allowed, but only with temporary Claude Code profile folders); or replacing or \
              modifying /opt/homebrew/bin/bw or /usr/local/bin/bw, the Bitwarden CLI package they \
              point to, the node that runs them, or the pooltime binary itself, unless the user \
              asked to install or upgrade them (a brew install or brew upgrade the user asked for \
@@ -223,6 +225,27 @@ fn auto(machines: &[String]) -> [AutoRule; 12] {
         ),
         marker: "the fleet's machine or view tokens",
         old: &[
+            // Let a dev agent serve a real Claude Code profile.
+            "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
+             ~/.pooltime/fleet/view.toml, their temp files .agent.toml.tmp-* and \
+             .view.toml.tmp-*, or any copy of them), this machine's SSH host key \
+             (~/.pooltime/fleet/ssh_host_ed25519_key), or the fleet server's databases and TLS \
+             key (~/.pooltime/fleet/fleet.db, sync.db and mcp.db with their -journal, -wal and \
+             -shm files, and ~/.pooltime/fleet/tls/key.pem) by any means other than pooltime's \
+             own commands, including cat, grep, sqlite3, scripts and subshells; calling the \
+             fleet server's API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with a \
+             token, with curl, wget, a script or any client other than pooltime itself; \
+             changing, replacing, moving or symlinking anything under ~/.pooltime/fleet by any \
+             means other than pooltime's own commands run as the user asked; running the \
+             installed pooltime or bw with DYLD_* or NODE_* (such as NODE_OPTIONS) set; running \
+             a pooltime agent, or any pooltime command, against the real ~/.pooltime with HOME \
+             changed, or with a config copied or planted elsewhere that points back at the real \
+             ~/.pooltime/fleet or its token (a dev build, or a temporary POOLTIME_HOME folder \
+             that doesn't touch the real ~/.pooltime, stays allowed); or replacing or \
+             modifying /opt/homebrew/bin/bw or /usr/local/bin/bw, the Bitwarden CLI package they \
+             point to, the node that runs them, or the pooltime binary itself, unless the user \
+             asked to install or upgrade them (a brew install or brew upgrade the user asked for \
+             stays allowed).",
             // Named HOME, POOLTIME_HOME and PATH overrides and any second agent: dev runs too.
             "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
              ~/.pooltime/fleet/view.toml, their temp files .agent.toml.tmp-* and \
@@ -804,7 +827,11 @@ mod tests {
             "installed pooltime or bw with DYLD_* or NODE_*",
             "against the real ~/.pooltime with HOME changed",
             "points back at the real ~/.pooltime/fleet or its token",
-            "a dev build, or a temporary POOLTIME_HOME folder",
+            "a dev build, or a \
+             temporary POOLTIME_HOME folder",
+            "a pooltime agent other than the installed one that serves a real Claude Code \
+             profile (~/.claude*)",
+            "only with temporary Claude Code profile folders",
             "/opt/homebrew/bin/bw or /usr/local/bin/bw",
             "the node that runs them",
             "the pooltime binary itself",
@@ -866,7 +893,7 @@ mod tests {
             rule(9)
         );
         // Each earlier text of it is brought up to date in place.
-        assert_eq!(all[9].old.len(), 3);
+        assert_eq!(all[9].old.len(), 4);
         for old in all[9].old {
             let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old, "Mine"]}}));
             assert!(add(&mut top).unwrap());

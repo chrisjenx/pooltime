@@ -169,8 +169,11 @@ through the server on by itself. `--code-file FILE` reads the code from a
 file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history. A machine
 already in a fleet refuses a code for another server (it would hand that server its logins)
 unless you add `--force`, and so does one whose agent.toml is there but can't be read (or is a
-link); rejoining the same server needs nothing. The agent reads `agent.toml`
-only as a plain file: a symlink or a file with other hard links is refused.
+link, or can't even be looked at); rejoining the same server needs nothing. The agent reads
+`agent.toml` only as a plain file: the file itself is never read through a symlink, and one with
+other hard links is refused. The folder it is in is resolved once, when the file is read, and
+the agent goes by that folder from then on, so a link on the way that is repointed later changes
+nothing.
 
 `pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
 

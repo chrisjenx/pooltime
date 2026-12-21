@@ -75,7 +75,18 @@ pub fn agent_login_home_in(
 ) -> Result<PathBuf> {
     let loaded = loaded_from
         .ok_or_else(|| anyhow!("this agent's settings weren't read from a fleet folder"))?;
-    let fleet = fleet_dir_of(home, loaded)?;
+    let want = home.join(".pooltime").join("fleet");
+    let fleet = std::fs::canonicalize(&want).unwrap_or(want);
+    // `loaded` was resolved when agent.toml was read, and is compared as it is: resolving it
+    // again now would follow a link swapped in since.
+    if loaded != fleet {
+        bail!(
+            "the fleet's Bitwarden login goes only with the agent.toml in {}, not {} (is \
+             POOLTIME_HOME set?)",
+            fleet.display(),
+            loaded.display()
+        );
+    }
     if !same(state_dir, &fleet) {
         bail!(
             "agent.toml's cert is outside its fleet folder ({}): the fleet's Bitwarden login goes \
@@ -174,8 +185,56 @@ mod tests {
         // Read from the real folder but with its cert elsewhere: refused too.
         good.cert = p.path().join("agent-server.pem");
         let state = crate::fleet::agent::runner::state_dir(&good);
-        assert!(agent_login_home_in(home.path(), Some(&real), &state).is_err());
+        let canon = std::fs::canonicalize(&real).unwrap();
+        let e = agent_login_home_in(home.path(), Some(&canon), &state)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cert is outside"), "{e}");
         // Made in code, never read: refused.
         assert!(agent_login_home_in(home.path(), None, &real).is_err());
+    }
+
+    #[test]
+    fn a_folder_link_swapped_after_loading_never_gets_the_login() {
+        use crate::fleet::agent::config::AgentConfig;
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().join(".pooltime/fleet");
+        std::fs::create_dir_all(&real).unwrap();
+        AgentConfig::new(
+            "https://fleet.example.com".into(),
+            "FAKE-T".into(),
+            "mini".into(),
+            real.join("agent-server.pem"),
+        )
+        .save(&real)
+        .unwrap();
+        // POOLTIME_HOME=/x, /x/fleet a link to a planted folder whose cert points at the real one.
+        let x = tempfile::tempdir().unwrap();
+        let planted = x.path().join("planted");
+        std::fs::create_dir(&planted).unwrap();
+        AgentConfig::new(
+            "https://evil.example.com".into(),
+            "FAKE".into(),
+            "mini".into(),
+            real.join("agent-server.pem"),
+        )
+        .save(&planted)
+        .unwrap();
+        let link = x.path().join("fleet");
+        std::os::unix::fs::symlink(&planted, &link).unwrap();
+        let cfg = AgentConfig::load(&link).unwrap();
+        assert_eq!(cfg.server, "https://evil.example.com");
+        // Then the link is pointed at the real fleet folder.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let state = crate::fleet::agent::runner::state_dir(&cfg);
+        let e = agent_login_home_in(home.path(), cfg.loaded_from.0.as_deref(), &state)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("POOLTIME_HOME"), "{e}");
+        // Read through a link to the real folder: it is the real file, and passes.
+        let cfg = AgentConfig::load(&link).unwrap();
+        let state = crate::fleet::agent::runner::state_dir(&cfg);
+        agent_login_home_in(home.path(), cfg.loaded_from.0.as_deref(), &state).unwrap();
     }
 }

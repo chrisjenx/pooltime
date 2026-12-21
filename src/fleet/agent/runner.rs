@@ -3932,6 +3932,64 @@ esac
 "#;
 
     #[tokio::test]
+    async fn the_agents_moves_read_deploy_keys_only_for_the_folder_agent_toml_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("claude.sh"), FAKE_CLAUDE).unwrap();
+        std::fs::create_dir(dir.path().join("config")).unwrap();
+        let mut cli = ClaudeCli::new(vec![
+            "sh".into(),
+            dir.path().join("claude.sh").to_string_lossy().into(),
+        ]);
+        cli.config_dir = Some(dir.path().join("config"));
+        cli.env
+            .insert("FAKE_DIR".into(), dir.path().to_string_lossy().into());
+        let fleet = dir.path().join("fleet");
+        std::fs::create_dir(&fleet).unwrap();
+        let made = AgentConfig::new(
+            "http://127.0.0.1:9".into(),
+            "t".into(),
+            "m".into(),
+            fleet.join("cert.pem"),
+        );
+        made.save(&fleet).unwrap();
+        // Read from a folder: the production move context knows it (and, it not being this
+        // user's own fleet folder, refuses there instead). Made in code: it knows none.
+        for (cfg, knows) in [(AgentConfig::load(&fleet).unwrap(), true), (made, false)] {
+            let link = Link {
+                http: reqwest::Client::new(),
+                server: cfg.server.clone(),
+                token: cfg.token.clone(),
+                dialer: None,
+                tunnels: TunnelLimit::default(),
+                attaches: TunnelLimit::new(MAX_ATTACHES),
+                shells: Default::default(),
+            };
+            let profiles = Arc::new(ProfileSet::new(&cfg, &cli, dir.path()).unwrap());
+            let moves = Arc::new(super::super::moves::Moves::load(
+                dir.path(),
+                Arc::new(super::super::update::Shared::default()),
+            ));
+            let ctx = move_ctx(
+                &cfg,
+                &profiles,
+                &link,
+                &moves,
+                &Arc::new(Notify::new()),
+                dir.path(),
+            );
+            for read in [&ctx.deploy, &ctx.deploy_compare] {
+                let e = format!("{:#}", read().unwrap_err());
+                assert_eq!(
+                    !e.contains("weren't read from a fleet folder"),
+                    knows,
+                    "{e}"
+                );
+                assert!(!e.contains("FAKE"), "{e}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_command_whose_result_was_rate_limited_runs_once_and_its_result_arrives() {
         use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post};
         let posts = Arc::new(AtomicUsize::new(0));

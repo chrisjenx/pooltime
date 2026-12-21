@@ -120,8 +120,9 @@ pub struct AgentConfig {
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
-    /// The fleet folder this agent.toml was read from ([`AgentConfig::load`]), never a field of
-    /// the file: `cert`'s folder is the file's own word.
+    /// The fleet folder this agent.toml was read from ([`AgentConfig::load`]), resolved (no
+    /// links) when it was read; never a field of the file: `cert`'s folder is the file's own
+    /// word.
     #[serde(skip)]
     pub loaded_from: LoadedFrom,
 }
@@ -697,7 +698,10 @@ impl AgentConfig {
     }
 
     pub fn load(fleet_dir: &Path) -> anyhow::Result<AgentConfig> {
-        let path = Self::path(fleet_dir);
+        // Resolved once, here: the folder the file is read from is the one recorded, whatever
+        // a link on the way points at later.
+        let dir = std::fs::canonicalize(fleet_dir).unwrap_or_else(|_| fleet_dir.to_path_buf());
+        let path = Self::path(&dir);
         let text = crate::fsutil::read_own_file(&path).with_context(|| {
             format!(
                 "read {} (run `pooltime agent join CODE` first)",
@@ -706,7 +710,7 @@ impl AgentConfig {
         })?;
         let mut cfg: AgentConfig =
             toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        cfg.loaded_from = LoadedFrom(Some(fleet_dir.to_path_buf()));
+        cfg.loaded_from = LoadedFrom(Some(dir));
         Ok(cfg)
     }
 

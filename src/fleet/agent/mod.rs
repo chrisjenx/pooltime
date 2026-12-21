@@ -69,7 +69,15 @@ pub fn check_join_server(fleet_dir: &Path, code: &str, force: bool) -> anyhow::R
     // name another server just the same.
     let old = match AgentConfig::load(fleet_dir) {
         Ok(old) => old,
-        Err(_) if AgentConfig::path(fleet_dir).symlink_metadata().is_err() => return Ok(()),
+        // Only a file that isn't there lets the join through; anything else (no permission to
+        // look, say) is refused like a file that can't be read.
+        Err(_)
+            if AgentConfig::path(fleet_dir)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(())
+        }
         Err(e) => bail!(
             "{:#}\nthis machine may already be in another fleet: to join this one anyway, run \
              pooltime agent join --force",

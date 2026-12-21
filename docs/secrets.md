@@ -110,8 +110,10 @@ one you sign in on, and take it back when it no longer needs it
   agent run with `HOME` or `POOLTIME_HOME` pointed elsewhere fetches nothing and writes nothing,
   and its report says why. That holds for an agent.toml planted there as a plain file whose
   `cert` points back into the real fleet folder: what counts is the folder the file was read
-  from, not what it says. agent.toml and view.toml are never read through a symlink, nor when
-  the file has other hard links.
+  from, not what it says. That folder is resolved once, when the file is read (a link to it is
+  followed then, and never again), so repointing a link afterwards doesn't move it. The files
+  themselves, agent.toml and view.toml, are never read through a symlink, nor when they have
+  other hard links.
 - **Which login wins.** The server's, once it has one: a rotation happens there and reaches every
   machine. A login typed with `pooltime secrets setup` on a machine that takes the server's works
   until the server has one, then the agent replaces it (`setup` says so). To make a typed login
@@ -382,8 +384,10 @@ against them:
   pooltime's own commands run as you asked; running the installed `pooltime` or `bw` with
   `DYLD_*` or `NODE_*` set; running a pooltime agent, or any pooltime command, against the real
   `~/.pooltime` with `HOME` changed, or with a config copied or planted elsewhere that points
-  back at the real `~/.pooltime/fleet` or its token (a dev build, or a temporary
-  `POOLTIME_HOME` folder that doesn't touch the real `~/.pooltime`, stays allowed); and
+  back at the real `~/.pooltime/fleet` or its token; running a pooltime agent other than the
+  installed one that serves a real Claude Code profile (`~/.claude*`) (a dev build, or a
+  temporary `POOLTIME_HOME` folder that doesn't touch the real `~/.pooltime`, stays allowed, but
+  only with temporary Claude Code profile folders); and
   replacing or modifying `/opt/homebrew/bin/bw` or
   `/usr/local/bin/bw`, the Bitwarden CLI package they point to, the `node` that runs them, or the
   `pooltime` binary, unless you asked to install or upgrade them (a `brew install` or
