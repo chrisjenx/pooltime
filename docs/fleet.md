@@ -1943,14 +1943,15 @@ line, stored on the fleet server and logged in the activity feed (`GET /fleet/v1
 ### In `pooltime view`
 
 With the assistant on, the session list gains a few quiet touches: the header's counts end with
-"· 3 need you · 7 handled since 23:40 · ctrl+s" (each part only when there is something; the count in
+"· 3 need you · 7 handled since 23:40 · ctrl+n" (each part only when there is something; the count in
 amber, "· paused" in amber while paused), a session the assistant is judging says "answering…" ("answered
 2m ago · …" before its summary for ten minutes after it replied), a session with an item waiting on you
 that the list doesn't show under Needs input says "needs you: …" in amber, and a session at `shadow` or
 above shows its level at the right edge (left out for the frame when it would cut what a session needing
 input asks). With it off, the view looks and behaves as before.
 
-`ctrl+s` also cycles to the **Assistant** mode (after Machines, only when the server runs the assistant):
+`ctrl+n` opens the **Assistant** mode from any list mode (only when the server runs the assistant), and
+`ctrl+n`, `esc` or `ctrl+s` there goes back to the list mode it was opened from; `ctrl+s` cycles only the list modes:
 Needs you (in amber; a shadow item reads `question · I'd say "…"`), To check, the collapsed Handled and
 Working counts, then each project's level, care and track record since its level was set (with "move to
 autopilot?" when the figures argue for it, and "capped at off by the profile (set: safe)" when the
