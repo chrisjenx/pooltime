@@ -34,8 +34,8 @@ pub(super) const FLEET_RULE: &str = "pooltime-fleet.md";
 pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet
 
 You run on one machine of the user's pooltime fleet, and can be moved to another at any time.
-Treat every machine as temporary, the user's laptop too (being there only means the user can
-watch your screen or emulator): this checkout, `/tmp` and anything else on disk can be deleted
+Treat every machine as temporary, the user's laptop too (there the user can also watch your
+screen): this checkout, `/tmp` and anything else on disk can be deleted
 at any moment, nobody is at the machine, and the user can't set things up on it for you.
 `hostname -s` says where you are; the `fleet_machines` tool lists the others.
 
@@ -73,11 +73,12 @@ pooltime's own cleanup is only a backstop.
 emulators, simulators and browsers without a window (`emulator -no-window`, `xcrun simctl boot`
 without Simulator.app, `--headless`); it saves memory and CPU.
 
-**Other machines.** `pooltime ssh <machine> -- <cmd>` runs a command on another fleet machine, and
-`scp`/`rsync` to `<machine>.pooltime` copy files, for the task at hand and never for secrets.
+**Other machines.** `ssh <machine>` (or `pooltime ssh <machine> -- <cmd>`), `scp` and `rsync`
+reach every fleet machine, the laptop too: the fleet server has the machine dial back, so it
+works from anywhere. Use them for the task at hand, never for secrets.
 
 **Blocked by this machine** (a missing key, tool or sign-in)? Check `pooltime secrets list` and
-`pooltime agent doctor` first, and offer that route.
+`pooltime agent doctor` first.
 ";
 
 /// In a shared folder: the sha256 of the fleet rule as last written (`""`: the user's own).
@@ -90,6 +91,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "19ea0c71103905a4dbe0fcdd346faafd41191b539aa9b17b6d8269eefcc0195d",
     // Before the rule was rewritten for lasting work, sessions, headless tools and cleanup.
     "daf66151d72dc8fa353c79dc1f74d17132c550f1f264516c30c5adb37779b13e",
+    // Before it said how `ssh` reaches every machine.
+    "240689e188248cc68a642a31febdc6e2de74206200bc63e2e365a7307e237a14",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1066,7 +1069,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "240689e188248cc68a642a31febdc6e2de74206200bc63e2e365a7307e237a14"
+            "13124ec7bf4396d00687c084cad3453eac11840cad9d60d6995ad90400961a07"
         );
     }
 
