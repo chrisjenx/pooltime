@@ -321,10 +321,8 @@ struct World {
     store: Shared,
     src: Machine,
     tgt: Machine,
-    /// The move takes the whole work tree (both ends advertise `move_tree`).
-    tree: std::sync::atomic::AtomicBool,
-    /// The commits go with git (both ends advertise `move_git_ssh`), first this way.
-    git: Mutex<Option<crate::fleet::proto::GitPlan>>,
+    /// The commits go first this way (the pack's bundle unless a test says otherwise).
+    git: Mutex<crate::fleet::proto::GitPlan>,
 }
 
 fn timing(wind_down: Duration) -> Timing {
@@ -581,30 +579,20 @@ impl World {
             store,
             src,
             tgt,
-            tree: Default::default(),
-            git: Mutex::default(),
+            git: Mutex::new(crate::fleet::proto::GitPlan {
+                way: crate::fleet::proto::GitWay::Pack,
+                repo: Some("app".into()),
+            }),
         }
-    }
-
-    /// Moves of this world take the whole work tree.
-    fn whole_tree(&self) {
-        self.tree.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Moves of this world send the commits with git, first `way`.
     fn git_first(&self, way: crate::fleet::proto::GitWay) {
-        *self.git.lock().unwrap() = Some(crate::fleet::proto::GitPlan {
-            way,
-            repo: Some("app".into()),
-        });
+        self.git.lock().unwrap().way = way;
     }
 
     fn git_plan(&self) -> Option<crate::fleet::proto::GitPlan> {
-        self.git.lock().unwrap().clone()
-    }
-
-    fn is_tree(&self) -> bool {
-        self.tree.load(std::sync::atomic::Ordering::Relaxed)
+        Some(self.git.lock().unwrap().clone())
     }
 
     fn move_id(&self) -> String {
@@ -618,7 +606,7 @@ impl World {
 
     /// The session answers the wind-down message with `rows` (what it did), then `text`.
     fn will_answer_with(&self, rows: &[serde_json::Value], text: &str) {
-        let asked = json!({"type": "user", "uuid": "u2", "message": {"role": "user", "content": source::wind_down_text(self.is_tree())}});
+        let asked = json!({"type": "user", "uuid": "u2", "message": {"role": "user", "content": source::WIND_DOWN}});
         let said = json!({"type": "assistant", "uuid": "a2", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}});
         let body: String = std::iter::once(&asked)
             .chain(rows)
@@ -671,7 +659,7 @@ impl World {
                 force,
                 deps: false,
                 rsync: false,
-                tree: self.is_tree(),
+                tree: true,
                 git: self.git_plan(),
             },
         )
@@ -818,8 +806,8 @@ async fn wind_down_timeout_fails_and_unlocks() {
             force: false,
             deps: false,
             rsync: false,
-            tree: false,
-            git: None,
+            tree: true,
+            git: w.git_plan(),
         },
     )
     .is_err());
@@ -974,7 +962,10 @@ async fn go_removes_stale_job_record_first() {
     let src = w.src.rec(&id);
     assert_eq!(
         src.detail.as_deref(),
-        Some("other branches with unpushed commits stay on this machine, not moved: stacked")
+        Some(
+            "the commits go in the pack; other branches with unpushed commits stay on this \
+             machine, not moved: stacked"
+        )
     );
     write(
         &w.tgt.cfg.join("jobs").join(&w.job).join("state.json"),
@@ -1554,73 +1545,47 @@ async fn go_counts_a_started_job_when_the_resume_errs() {
 }
 
 #[tokio::test]
-async fn ignored_files_that_cannot_be_kept_keep_the_worktree_saying_so_once() {
+async fn files_the_target_cannot_get_back_keep_the_worktree_saying_so_once() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     write(&w.folder.join(".pooltime/move"), "-notes/private/\n");
     write(&w.folder.join("notes/private/secret.md"), "mine\n");
     w.uploaded().await;
     let id = w.move_id();
-    // Where they would go is taken by a file: every try fails.
-    write(&w.src.ctx.file(&id, "left"), "in the way\n");
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
     assert_eq!(rec.step, MoveStep::Done);
     let detail = rec.detail.unwrap();
-    assert!(
-        detail.starts_with(
-            "the session's old copy here is kept: the ignored files the move did not carry \
-             could not be kept ("
-        ) && detail.ends_with(&format!(
-            "the session's worktree stays; remove it by hand (claude rm {} on laptop)",
+    assert_eq!(
+        detail,
+        format!(
+            "the session's old copy here is kept: the session's worktree holds files the move \
+             did not carry (1: secrets, or what .pooltime/move leaves); keep what you need of \
+             them, then remove it by hand (claude rm {} on laptop)",
             w.job
-        )),
-        "{detail}"
+        )
     );
-    assert_eq!(detail.matches("by hand").count(), 1, "{detail}");
     assert!(rec.kept);
     assert!(w.folder.join("notes/private/secret.md").is_file());
+    // Nothing is copied aside any more.
+    assert!(!w.src.ctx.file(&id, "left").exists());
     lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
-async fn skipped_ignored_files_survive_source_cleanup() {
-    use std::os::unix::fs::PermissionsExt;
+async fn a_verified_worktree_goes_whole_with_nothing_kept_aside() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
-    // A recording too big to carry, a file a `-` rule leaves, and build output.
+    // A big file goes along (no caps), build output goes with the worktree.
     std::fs::write(w.folder.join("notes/recording.bin"), vec![7u8; 6 << 20]).unwrap();
-    write(&w.folder.join("notes/private/secret.md"), "mine\n");
-    write(&w.folder.join(".pooltime/move"), "-notes/private/\n");
     let rec = w.uploaded().await;
-    assert!(
-        rec.skipped.iter().any(|s| s.path == "notes/recording.bin"),
-        "{:?}",
-        rec.skipped
-    );
+    assert!(rec.skipped.is_empty(), "{:?}", rec.skipped);
     let id = w.move_id();
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
     assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
     assert!(!w.folder.exists());
-    let left = w.src.ctx.file(&id, "left");
-    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&left), 0o700);
-    assert_eq!(mode(&left.join("notes")), 0o700);
-    let kept = left.join("notes/recording.bin");
-    assert_eq!(std::fs::metadata(&kept).unwrap().len(), 6 << 20);
-    assert_eq!(mode(&kept), 0o600);
-    assert_eq!(
-        std::fs::read_to_string(left.join("notes/private/secret.md")).unwrap(),
-        "mine\n"
-    );
-    // What went with the pack, and build output, are not kept.
-    assert!(!left.join("notes/plan.md").exists());
-    assert!(!left.join("target").exists());
-    assert_eq!(rec.left_files, 2);
-    let detail = rec.detail.unwrap();
-    assert_eq!(
-        detail,
-        format!("2 ignored files not carried were kept in this machine's pooltime agent folder, moves/{id}.left")
-    );
+    assert!(!rec.kept);
+    assert!(!w.src.ctx.file(&id, "left").exists());
+    assert_eq!(rec.detail, None);
     assert!(!w.src.ctx.file(&id, "carried").exists());
 }
 
@@ -1750,31 +1715,32 @@ async fn go_after_a_resume_counts_a_job_without_its_folder_yet() {
 }
 
 #[tokio::test]
-async fn nested_checkout_keeps_the_worktree() {
+async fn a_nested_checkout_outside_build_output_refuses_the_move_up_front() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     // An ignored clone inside the session's worktree, with work of its own.
     let inner = w.folder.join("notes/lib");
     std::fs::create_dir_all(&inner).unwrap();
     git(&inner, &["init", "-q"]);
     write(&inner.join("wip.txt"), "not pushed anywhere\n");
-    w.uploaded().await;
-    let id = w.move_id();
-    source::finish(&w.src.ctx, &id).unwrap();
-    let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Done);
-    assert_eq!(
-        rec.detail.as_deref(),
-        Some(
-            format!(
-                "the session's old copy here is kept: the session's worktree holds another \
-                 checkout (1); remove it by hand (claude rm {} on laptop)",
-                w.job
-            )
-            .as_str()
-        )
+    w.start(true);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(
+        rec.error
+            .as_deref()
+            .is_some_and(|e| e.contains("holds 1 other checkout")
+                && e.ends_with("the session was left as it was")),
+        "{:?}",
+        rec.error
     );
-    assert!(rec.kept);
-    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
+    // Never stopped, nothing removed.
+    let calls = w.src.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("stop") || c.starts_with("rm")),
+        "{calls:?}"
+    );
     assert!(inner.join("wip.txt").is_file());
     lock::clear_moving(&w.sid);
 }
@@ -1782,7 +1748,6 @@ async fn nested_checkout_keeps_the_worktree() {
 #[tokio::test]
 async fn a_whole_tree_move_keeps_a_worktree_with_a_checkout_in_its_build_output() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
-    w.whole_tree();
     // A checkout in ignored build output: the move goes, but the worktree (and the checkout's
     // unpushed work) stays.
     let inner = w.folder.join("target/dep");
@@ -1810,7 +1775,6 @@ async fn a_whole_tree_move_keeps_a_worktree_with_a_checkout_in_its_build_output(
 #[tokio::test]
 async fn a_whole_tree_move_removes_a_worktree_whose_build_output_holds_a_clean_dependency() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
-    w.whole_tree();
     // A dependency checked out in build output, clean and on its remote.
     let dep = w.folder.join("target/dep");
     git(
@@ -1844,6 +1808,35 @@ fn tool_result(id: &str, text: &str, result: serde_json::Value) -> serde_json::V
     json!({"type": "user", "toolUseResult": result, "message": {"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": id, "content": text}
     ]}})
+}
+
+/// Put the pack at `file` in the stub server as a finished upload of `w`'s move.
+async fn upload(w: &World, file: &Path) -> PackRef {
+    use sha2::Digest;
+    let bytes = std::fs::read(file).unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+    let mut s = w.store.lock().unwrap();
+    let id = format!("u{:031}", s.uploads.len() + 1);
+    let chunks = bytes
+        .chunks(CHUNK as usize)
+        .enumerate()
+        .map(|(i, c)| (u32::try_from(i).unwrap(), c.to_vec()))
+        .collect();
+    s.uploads.insert(
+        id.clone(),
+        Up {
+            move_id: w.move_id(),
+            size: bytes.len() as u64,
+            sha256: sha256.clone(),
+            chunks,
+            complete: true,
+        },
+    );
+    PackRef {
+        upload_id: id,
+        size: bytes.len() as u64,
+        sha256,
+    }
 }
 
 /// The manifest the target kept for move `id`.
@@ -2137,6 +2130,7 @@ async fn restart_in_wind_down_does_not_resend_the_message() {
     rec.step = MoveStep::WindingDown;
     rec.wind_down_sent = true;
     rec.wind_down_mark = mark;
+    rec.git = w.git_plan();
     w.src.ctx.moves.put(&rec).unwrap();
     w.append(&[
         json!({"type": "user", "message": {"role": "user", "content": source::WIND_DOWN}}),
@@ -2390,8 +2384,6 @@ async fn leaving_a_main_checkout_remembers_it_as_home() {
         )
     );
     assert!(h.home.index_tree.is_some());
-    assert!(h.carried.contains(&PathBuf::from("notes/plan.md")));
-    assert!(h.picked_at.is_some());
 
     // A session that left a worktree Claude Code made (removed with it) has no home.
     let w = World::new(true, false, Duration::from_secs(20)).await;
@@ -2409,15 +2401,8 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
     let w = World::new(false, false, Duration::from_secs(20)).await;
     // The mini's main checkout as the session left it there before: clean, at origin/main.
     let head = git(&w.tgt_repo, &["rev-parse", "HEAD"]);
-    let picked = std::time::SystemTime::now() + Duration::from_secs(5);
     write(&w.tgt_repo.join("notes/plan.md"), "an older plan\n");
     write(&w.tgt_repo.join("notes/written.md"), "the owner's edit\n");
-    std::fs::File::options()
-        .write(true)
-        .open(w.tgt_repo.join("notes/written.md"))
-        .unwrap()
-        .set_modified(picked + Duration::from_secs(60))
-        .unwrap();
     home::put(
         &w.tgt.ctx.state_dir,
         &w.sid,
@@ -2432,8 +2417,6 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
                 index_tree: None,
                 leave: Vec::new(),
             },
-            carried: vec!["notes/plan.md".into(), "notes/written.md".into()],
-            picked_at: Some(picked),
             left_at: std::time::SystemTime::now(),
         },
     )
@@ -2459,15 +2442,11 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
     );
     assert_eq!(read("README.md").as_deref(), Some("hello, moved\n"));
     assert_eq!(read("new.txt").as_deref(), Some("untracked\n"));
-    assert_eq!(
-        read("notes/plan.md").as_deref(),
-        Some("the plan\n"),
-        "unchanged since: replaced"
-    );
+    // The whole work tree comes over what was there (the old copies kept for an abort).
+    assert_eq!(read("notes/plan.md").as_deref(), Some("the plan\n"));
     assert_eq!(
         read("notes/written.md").as_deref(),
-        Some("the owner's edit\n"),
-        "changed since: kept"
+        Some("the session wrote this\n")
     );
     assert!(
         !w.tgt_repo.join(".claude/worktrees").exists(),
@@ -2482,6 +2461,11 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
     assert_eq!(git(&w.tgt_repo, &["rev-parse", "HEAD"]), head);
     assert_eq!(read("README.md").as_deref(), Some("hello\n"));
     assert_eq!(read("new.txt"), None);
+    assert_eq!(read("notes/plan.md").as_deref(), Some("an older plan\n"));
+    assert_eq!(
+        read("notes/written.md").as_deref(),
+        Some("the owner's edit\n")
+    );
     assert_eq!(git(&w.tgt_repo, &["status", "--porcelain"]), "");
     assert_eq!(
         git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
@@ -2880,8 +2864,6 @@ async fn a_changed_home_gets_a_new_worktree() {
                 index_tree: None,
                 leave: Vec::new(),
             },
-            carried: vec![],
-            picked_at: None,
             left_at: std::time::SystemTime::now(),
         },
     )
@@ -2992,8 +2974,8 @@ async fn a_move_carries_what_the_session_uses_outside_its_checkout() {
             force: true,
             deps: true,
             rsync: false,
-            tree: false,
-            git: None,
+            tree: true,
+            git: w.git_plan(),
         },
     )
     .unwrap();
@@ -3144,8 +3126,8 @@ async fn an_abort_undoes_restored_dependencies() {
             force: true,
             deps: true,
             rsync: false,
-            tree: false,
-            git: None,
+            tree: true,
+            git: w.git_plan(),
         },
     )
     .unwrap();
@@ -3242,8 +3224,8 @@ async fn the_source_renames_or_marks_a_carried_home_folder_once_the_target_has_i
                 force: true,
                 deps: true,
                 rsync: false,
-                tree: false,
-                git: None,
+                tree: true,
+                git: w.git_plan(),
             },
         )
         .unwrap();
@@ -3349,8 +3331,8 @@ async fn a_session_back_on_the_source_keeps_its_home_folders() {
                 force: true,
                 deps: true,
                 rsync: false,
-                tree: false,
-                git: None,
+                tree: true,
+                git: w.git_plan(),
             },
         )
         .unwrap();
@@ -3480,8 +3462,8 @@ fn start_rsync(w: &World, src: &Arc<MoveCtx>, deps: bool) {
             force: true,
             deps,
             rsync: true,
-            tree: false,
-            git: None,
+            tree: true,
+            git: w.git_plan(),
         },
     )
     .unwrap();
@@ -3729,12 +3711,11 @@ async fn files_sent_for_a_move_the_target_gives_up_go_and_no_more_come() {
 #[tokio::test]
 async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old_worktree() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
-    w.whole_tree();
     // Not git-ignored: goes whatever its name. Ignored build output (target/, a node_modules
     // in the ignored notes) stays.
     write(&w.folder.join("build/keep.txt"), "not ignored\n");
     write(&w.folder.join("notes/node_modules/x.js"), "built\n");
-    // A note in build output stays on the source and is kept there.
+    // A note in build output is build output: it goes with the old worktree.
     write(
         &w.folder.join("target/notes.md"),
         "a note in build output\n",
@@ -3753,7 +3734,6 @@ async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old
     assert!(!wt.join("target").exists());
     assert!(!wt.join("notes/node_modules").exists());
     let m = target_manifest(&w.tgt, &id);
-    assert!(m.ignored.is_empty(), "{:?}", m.ignored);
     let t = m.extra.tree.unwrap();
     assert!(t
         .files
@@ -3774,18 +3754,10 @@ async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old
     source::finish(&w.src.ctx, &id).unwrap();
     let done = w.src.settle(&id).await;
     assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
-    assert!(
-        done.detail
-            .as_deref()
-            .is_some_and(|d| d.starts_with("1 ignored file not carried was kept")),
-        "{:?}",
-        done.detail
-    );
+    assert_eq!(done.detail, None);
     assert!(!w.folder.exists());
     assert!(!git(&w.repo, &["worktree", "list"]).contains(".claude/worktrees/feat"));
-    let left = w.src.ctx.file(&id, "left");
-    assert!(left.join("target/notes.md").is_file());
-    assert!(!left.join("target/big.bin").exists());
+    assert!(!w.src.ctx.file(&id, "left").exists());
     assert!(w.src.calls().iter().any(|c| *c == format!("rm {}", w.job)));
     lock::clear_moving(&w.sid);
 }
@@ -3793,7 +3765,6 @@ async fn a_whole_tree_move_takes_the_files_less_build_output_and_removes_the_old
 #[tokio::test]
 async fn a_whole_tree_move_asks_the_session_to_clean_first() {
     let w = World::new(true, true, Duration::from_secs(20)).await;
-    w.whole_tree();
     w.will_answer("Handover: nothing running");
     w.start(false);
     let rec = w.src.settle(&w.move_id()).await;
@@ -3806,14 +3777,141 @@ async fn a_whole_tree_move_asks_the_session_to_clean_first() {
 }
 
 #[tokio::test]
-async fn an_older_peer_gets_todays_ignored_files() {
+async fn a_move_from_an_older_server_or_peer_is_refused_naming_it() {
+    use crate::fleet::proto::{CheckKind, GitRoutes, MoveSurvey};
     let w = World::new(true, false, Duration::from_secs(20)).await;
-    w.prepared().await;
-    let m = target_manifest(&w.tgt, &w.move_id());
-    assert!(m.extra.tree.is_none());
-    assert!(m.ignored.contains(&PathBuf::from("notes/plan.md")));
-    // The old ask: no clean.
-    assert!(!source::wind_down_text(false).contains("clean"));
+    let newer = |m: &str| format!("{m} needs a newer pooltime (update the fleet)");
+    // A start without the whole tree or the commits' plan (an older server): refused before
+    // anything is done, and the session is untouched.
+    for (tree, git) in [(false, w.git_plan()), (true, None)] {
+        let err = source::start(
+            &w.src.ctx,
+            "default",
+            StartCmd {
+                move_id: w.move_id(),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                force: false,
+                deps: false,
+                rsync: false,
+                tree,
+                git,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), newer("the fleet server"));
+        assert!(w.src.ctx.moves.get(&w.move_id()).is_none());
+        assert!(w.src.calls().is_empty(), "{:?}", w.src.calls());
+    }
+    // Its check says so: the source's survey…
+    let routes = GitRoutes {
+        fetch: false,
+        push: false,
+    };
+    let survey = |tree, git| {
+        check::survey_once(
+            &w.src.ctx,
+            "default",
+            "m0123456789abcdef",
+            check::SurveyCmd {
+                move_id: "m0123456789abcdef".into(),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                tree,
+                git,
+                ..Default::default()
+            },
+        )
+    };
+    let s = survey(false, Some(routes)).await;
+    assert_eq!(s.findings.len(), 1, "{:?}", s.findings);
+    assert!(s.findings[0].blocking && s.findings[0].kind == CheckKind::Agent);
+    assert_eq!(s.findings[0].text, newer("the fleet server"));
+    // …and the target's check, of a source too old to survey, or an older server.
+    let check = |survey, tree, git| {
+        check::check_once(
+            &w.tgt.ctx,
+            "m0123456789abcdef",
+            check::CheckCmd {
+                move_id: "m0123456789abcdef".into(),
+                session_id: w.sid.clone(),
+                from: "laptop".into(),
+                repo: Some("app".into()),
+                survey,
+                tree,
+                git,
+                ..Default::default()
+            },
+        )
+    };
+    let f = check(None, true, Some(routes)).await;
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert!(f[0].blocking);
+    assert_eq!(f[0].text, newer("laptop"));
+    let f = check(Some(MoveSurvey::default()), true, None).await;
+    assert_eq!(f[0].text, newer("the fleet server"));
+    // A pack from an older source (no whole tree, no git plan) is refused by the target.
+    let up = w.uploaded().await;
+    let pack = up.pack.unwrap();
+    let mut m = {
+        let bytes = w.store.lock().unwrap().uploads[&pack.upload_id].bytes();
+        let pf = w.root.join("pack-old.zst");
+        std::fs::write(&pf, bytes).unwrap();
+        super::pack::read(&pf, &w.root.join("pack-old")).unwrap()
+    };
+    m.extra.tree = None;
+    m.extra.git = None;
+    let out = w.root.join("pack-older.zst");
+    super::pack::write_files(&m, None, &w.root, &[], &[], &[], &out).unwrap();
+    let old = upload(&w, &out).await;
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(old)).unwrap();
+    let rec = w.tgt.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(
+        rec.error
+            .as_deref()
+            .is_some_and(|e| e.contains(&newer("laptop"))),
+        "{:?}",
+        rec.error
+    );
+    assert!(!w.tgt_repo.join(".claude/worktrees").exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_plus_line_in_the_move_file_is_ignored_and_never_fails_the_move() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // `+` lines of older versions, one naming build output: no error, nothing more carried.
+    write(
+        &w.folder.join(".pooltime/move"),
+        "+target/\n+target/big.bin\n-notes/private/\n",
+    );
+    let s = check::survey_checkout(
+        &check::SurveyPlaces {
+            cfg: &w.src.cfg,
+            home: &w.root.join("home"),
+            deploy: None,
+            profiles: &[],
+        },
+        &check::SurveyCmd {
+            session_id: w.sid.clone(),
+            tree: true,
+            ..Default::default()
+        },
+        &w.folder,
+    );
+    assert!(!s.findings.iter().any(|f| f.blocking), "{:?}", s.findings);
+    assert!(
+        s.findings
+            .iter()
+            .any(|f| f.text.contains("`+` lines") && f.text.contains("are ignored")),
+        "{:?}",
+        s.findings
+    );
+    let rec = w.prepared().await;
+    let wt = rec.workdir.clone().unwrap();
+    assert!(!wt.join("target").exists(), "build output stays");
+    assert!(wt.join("notes/plan.md").is_file());
     lock::clear_moving(&w.sid);
 }
 
@@ -3822,7 +3920,6 @@ async fn an_older_peer_gets_todays_ignored_files() {
 async fn tree_world_with_env(deploy: &[(&str, &str)]) -> World {
     use crate::secrets::{Entries, Keys, Secret};
     let mut w = World::new(true, false, Duration::from_secs(20)).await;
-    w.whole_tree();
     write(
         &w.folder.join(".gitignore"),
         ".claude/worktrees/\nnotes/\ntarget/\n.env\n",
@@ -3912,7 +4009,8 @@ async fn a_checkout_env_file_never_travels_and_its_keys_come_from_deploy() {
     );
     assert!(!wt.join("config/release.properties").exists());
 
-    // The source keeps both secrets, and its worktree (its secrets aside, as captured) goes.
+    // The secret the target can't get back (not an env file) keeps the source's worktree,
+    // both secrets in it.
     let id = w.move_id();
     source::finish(&w.src.ctx, &id).unwrap();
     let done = w.src.settle(&id).await;
@@ -3923,10 +4021,18 @@ async fn a_checkout_env_file_never_travels_and_its_keys_come_from_deploy() {
         done.error,
         done.detail
     );
-    assert!(!w.folder.exists());
-    let left = w.src.ctx.file(&id, "left");
-    assert!(left.join(".env").is_file());
-    assert!(left.join("config/release.properties").is_file());
+    assert!(done.kept);
+    assert!(
+        done.detail
+            .as_deref()
+            .is_some_and(|d| d
+                .contains("the session's worktree holds files the move did not carry (1: secrets")),
+        "{:?}",
+        done.detail
+    );
+    assert!(w.folder.join(".env").is_file());
+    assert!(w.folder.join("config/release.properties").is_file());
+    assert!(!w.src.ctx.file(&id, "left").exists());
     lock::clear_moving(&w.sid);
 }
 
@@ -3970,7 +4076,6 @@ async fn a_checkout_env_key_missing_or_different_in_deploy_refuses_before_the_wi
 #[tokio::test]
 async fn a_whole_tree_into_a_main_checkout_keeps_what_it_overwrites_for_an_abort() {
     let w = World::new(false, false, Duration::from_secs(20)).await;
-    w.whole_tree();
     // The mini's main checkout has its own ignored plan.
     write(&w.tgt_repo.join("notes/plan.md"), "the mini's plan\n");
     let rec = w.prepared().await;
@@ -4012,6 +4117,7 @@ fn git_ship(w: &World, other: &str, pooltime: &str) -> ship::Ship {
                 name: other.into(),
                 host_key: crate::fleet::ssh::hostkey::public_from_bytes([7; 32]),
                 online: true,
+                location: None,
             }],
             "me".into(),
         ),
@@ -4202,7 +4308,7 @@ async fn git_the_source_pushes_into_the_target_when_it_cannot_fetch() {
             force: true,
             deps: false,
             rsync: false,
-            tree: false,
+            tree: true,
             git: w.git_plan(),
         },
     )
@@ -4432,7 +4538,7 @@ async fn git_a_bundle_too_big_for_the_pack_goes_with_git_alone() {
             force: true,
             deps: false,
             rsync: false,
-            tree: false,
+            tree: true,
             git: w.git_plan(),
         },
     )
@@ -4623,6 +4729,7 @@ async fn git_the_check_says_which_way_the_commits_go() {
             move_id: id.clone(),
             session_id: w.sid.clone(),
             to: "mini-1".into(),
+            tree: true,
             git: Some(routes),
             ..Default::default()
         },
@@ -4647,6 +4754,7 @@ async fn git_the_check_says_which_way_the_commits_go() {
                     from: "laptop".into(),
                     repo: Some("app".into()),
                     survey: Some(survey),
+                    tree: true,
                     git: Some(routes),
                     ..Default::default()
                 },

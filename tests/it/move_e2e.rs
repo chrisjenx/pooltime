@@ -432,9 +432,9 @@ async fn e2e_whole_tree() {
     let wt = worktree(&rig, "feat");
     git(&wt, &["push", "-qu", "origin", "feat"]);
     let s = rig.start_session(&wt).await;
-    // An ignored note (carried), build output (left: `target/` git ignores whole), a note in
-    // that build output (kept on the laptop) and an ignored secret with an ordinary name (kept
-    // on the laptop and listed, never sent).
+    // Build output (left: `target/` git ignores whole), a note in that build output (left with
+    // it) and an ignored secret with an ordinary name (listed, never sent, and it keeps the
+    // laptop's worktree).
     rig.add_wip(&s);
     write(&wt.join("target/notes.md"), "a note in build output\n");
     write(
@@ -455,25 +455,26 @@ async fn e2e_whole_tree() {
     let tgt = rig.mini.record(&id).expect("the mini's record");
     assert!(!tgt.to_string().contains("ghp_"), "{tgt}");
 
-    // The laptop's worktree went with `git worktree remove`, then its job with real Claude
-    // Code's `claude rm`; what was left is kept in the agent's folder.
-    laptop_worktree_gone(&rig, &s, &wt);
+    // The secret the mini can't get back keeps the laptop's worktree, with its job, and the
+    // move says so; nothing is copied aside.
     rig.records_closed(&id).await;
     let src = rig.laptop.record(&id).expect("the laptop's record");
-    assert_ne!(src["kept"], true, "{src}");
-    assert!(src["kept_job"].is_null(), "{src}");
-    assert!(rig.laptop.row(&s.sid).await.unwrap().is_none());
-    assert!(!git(rig.laptop.repo(), &["worktree", "list"]).contains(".claude/worktrees/feat"));
-    let left = rig.laptop.fleet.join(format!("moves/{id}.left"));
+    assert_eq!(src["kept"], true, "{src}");
+    assert!(
+        src["detail"].as_str().is_some_and(
+            |d| d.contains("the session's worktree holds files the move did not carry")
+        ),
+        "{src}"
+    );
     assert_eq!(
-        read(&left.join("notes/deploy.local.sh")),
+        read(&wt.join("notes/deploy.local.sh")),
         "#!/bin/sh\nexport GITHUB_TOKEN=ghp_placeholderplaceholder\n"
     );
     assert_eq!(
-        read(&left.join("target/notes.md")),
+        read(&wt.join("target/notes.md")),
         "a note in build output\n"
     );
-    assert!(!left.join("target/out.bin").exists());
+    assert!(!rig.laptop.fleet.join(format!("moves/{id}.left")).exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

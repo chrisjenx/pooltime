@@ -99,10 +99,6 @@ pub struct AgentMove {
     /// so a half-made one's new branch is told from the owner's).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches_before: Vec<String>,
-    /// Source: how many ignored files the pack did not carry were kept in
-    /// `<agent folder>/moves/<id>.left/` before the session's worktree was removed.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub left_files: usize,
     /// Source: a warning for the owner about what the move leaves here (other branches with
     /// unpushed commits), reported with the move's later steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,10 +145,6 @@ pub struct AgentMove {
     /// and the target takes shells from here: [`crate::fleet::proto::capability::MOVE_RSYNC`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rsync: bool,
-    /// Source: move the whole work tree, the session asked to clean its build output first
-    /// ([`crate::fleet::proto::capability::MOVE_TREE`] on both ends: [`super::tree`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tree: bool,
     /// Source: why they went as the whole pack instead (rsync failed, …), said with the upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rsync_skipped: Option<String>,
@@ -182,8 +174,8 @@ pub struct AgentMove {
     /// both ends: [`super::gitssh`]), first the way this plan says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<crate::fleet::proto::GitPlan>,
-    /// Source: the pack carries the commits' bundle as for an older agent, a safety net: the
-    /// session's commit could not be seen on the git remote, or no way was known.
+    /// Source: the pack carries the commits' bundle, a safety net: the session's commit could
+    /// not be seen on the git remote, or no way was known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_bundle: bool,
     /// Source: what it did when the target asked it to put the commits on the git remote
@@ -204,10 +196,6 @@ pub struct AgentMove {
     #[serde(default = "epoch")]
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
-}
-
-fn is_zero(n: &usize) -> bool {
-    *n == 0
 }
 
 fn is_zero_u64(n: &u64) -> bool {
@@ -273,7 +261,6 @@ impl AgentMove {
             created_branch: false,
             applied: false,
             branches_before: Vec::new(),
-            left_files: 0,
             warning: None,
             snapshot: None,
             wind_down_sent: false,
@@ -286,7 +273,6 @@ impl AgentMove {
             deps_not_compared: false,
             deps_written: None,
             rsync: false,
-            tree: false,
             rsync_skipped: None,
             sent: None,
             rsync_done: false,

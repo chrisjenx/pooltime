@@ -1,10 +1,10 @@
 //! A moved session's commits with git ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]),
-//! instead of only a `git bundle` in the pack:
+//! with a `git bundle` in the pack as the safety net:
 //!
 //! - The source pins the session's commit (its work-in-progress commit, else HEAD) in
 //!   `refs/pooltime/moving/<session>/<move>` ([`super::git::pin`]). The pack carries the
 //!   work-in-progress commit ([`super::git::bundle_wip`]), never through a shared remote, and
-//!   also the commits' bundle as for an older agent, a safety net, unless `git ls-remote` shows
+//!   also the commits' bundle ([`super::git::bundle`]), a safety net, unless `git ls-remote` shows
 //!   the session's commit on the git remote ([`on_remote`]).
 //! - First ([`GitWay::Fetch`]): the target fetches that ref and the session's branch, and only
 //!   those, from the source's repo over fleet SSH ([`fetch_from_source`]), the way rsync reaches

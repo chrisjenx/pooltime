@@ -92,8 +92,9 @@ pub mod capability {
     /// when both ends list it and the target takes shells from the source.
     pub const MOVE_RSYNC: &str = "move_rsync";
     /// Checks a move before the session is told anything ([`super::Command::MoveSurvey`] on
-    /// the source, [`super::Command::MoveCheck`] on the target): the server runs the check only
-    /// when the target lists it, and asks the source first only when it lists it too.
+    /// the source, [`super::Command::MoveCheck`] on the target). The server moves a session
+    /// only between machines listing it, [`MOVE_TREE`] and [`MOVE_GIT_SSH`]; it refuses any
+    /// other move, saying which machine needs a newer pooltime. Still listed for older servers.
     pub const MOVE_CHECK: &str = "move_check";
     /// Closes its record of a move it took a session in (`running` to `done`) once the server
     /// confirms the session runs there ([`super::Command::MoveFinish`] to the target); older
@@ -103,15 +104,15 @@ pub mod capability {
     /// output, secrets and links, checks it against the source's file list and tree hash before
     /// the switch, and asks the session to clean its build output first; the source removes the
     /// verified worktree with `git worktree remove` ([`super::Command::MoveStart`]'s `tree`).
-    /// Used only when both ends list it; otherwise a move carries the selected ignored files.
+    /// Required on both ends ([`MOVE_CHECK`]).
     pub const MOVE_TREE: &str = "move_tree";
     /// A moved session's commits go between the machines with git over fleet SSH: the target
     /// fetches them from the source's repo, else the source pushes them into the target's,
     /// else they go through the git remote (a temporary branch `pooltime/move/<move id>`,
     /// commits only); the pack then carries only the uncommitted work. The source pins the
-    /// session's commit in `refs/pooltime/moving/<session>/<move>` for it. Used only when both
-    /// ends list it ([`super::Command::MoveStart`]'s `git`); otherwise a `git bundle` in the
-    /// pack carries the commits.
+    /// session's commit in `refs/pooltime/moving/<session>/<move>` for it, and the pack carries
+    /// the commits' bundle as one more way ([`super::Command::MoveStart`]'s `git`). Required on
+    /// both ends ([`MOVE_CHECK`]).
     pub const MOVE_GIT_SSH: &str = "move_git_ssh";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
@@ -1996,9 +1997,8 @@ pub struct GitSurvey {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MoveEstimate {
-    /// The checkout's files written on the target, before compression: the ignored files
-    /// carried and the work tree's changes (the whole work tree after its excludes, when it
-    /// goes whole: [`capability::MOVE_TREE`]).
+    /// The checkout's files written on the target, before compression: the whole work tree
+    /// after its excludes, its git-ignored files and its changes ([`capability::MOVE_TREE`]).
     pub files_bytes: u64,
     /// The conversation's files (written in the profile's folder, in the home folder).
     pub conversation_bytes: u64,
@@ -2052,7 +2052,8 @@ pub struct MoveProgress {
     /// Set by the source once it uploaded the pack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack: Option<PackRef>,
-    /// Ignored files left out of the pack, at most 50, biggest first.
+    /// Files the move left out (secrets, what `.pooltime/move` leaves, links), at most 50,
+    /// biggest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<Skipped>,
     /// The target started the session's Claude Code job (it needs stopping to abort).
@@ -2322,12 +2323,13 @@ pub enum Command {
         /// the source.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rsync: bool,
-        /// Move the whole work tree, and ask the session to clean its build output first: both
-        /// ends list [`capability::MOVE_TREE`].
+        /// Move the whole work tree, and ask the session to clean its build output first
+        /// ([`capability::MOVE_TREE`]): always set; a start without it (an older server) is
+        /// refused.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tree: bool,
-        /// Send the commits with git over fleet SSH or the git remote, the pack carrying only
-        /// the uncommitted work: both ends list [`capability::MOVE_GIT_SSH`].
+        /// How the commits go ([`capability::MOVE_GIT_SSH`]): always set; a start without it
+        /// (an older server) is refused.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         git: Option<GitPlan>,
     },
@@ -2871,9 +2873,9 @@ mod tests {
                 error: None,
                 pack: None,
                 skipped: vec![Skipped {
-                    path: ".env.local".into(),
+                    path: "notes/deploy.local.sh".into(),
                     bytes: 9 << 20,
-                    why: "over 5 MiB".into(),
+                    why: "a secret".into(),
                 }],
                 started_job: false,
                 kept: false,

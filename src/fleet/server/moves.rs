@@ -240,7 +240,7 @@ pub struct MoveRecord {
 pub enum CheckMiss {
     /// Its agent refused the check (said why in its error, kept in the server's log): blocks.
     Refused,
-    /// Its agent answered without a check (too old to check): not checked.
+    /// Its agent answered without a check (too old to check): blocks, naming it.
     Unsupported,
 }
 
@@ -674,14 +674,21 @@ fn surveyed(
             end_check(r, None, out);
         }
         Err(CheckMiss::Unsupported) => {
-            not_checked(r, MoveSide::Source, UNSUPPORTED);
-            ask_target(r, now, out);
+            let f = too_old(&r.from);
+            r.findings.push(f);
+            end_check(r, None, out);
         }
     }
 }
 
-/// Why a side whose agent answered without a check is not checked.
-const UNSUPPORTED: &str = "its agent can't check moves: it needs a newer pooltime";
+/// The blocking finding of a machine whose agent answered without a check: too old to move a
+/// session the only way there is now.
+fn too_old(machine: &str) -> CheckFinding {
+    CheckFinding::block(
+        crate::fleet::proto::CheckKind::Agent,
+        format!("{machine} needs a newer pooltime (update the fleet)"),
+    )
+}
 
 /// The blocking finding of a machine that refused the check (its words are in the server's
 /// log: they may name paths).
@@ -734,7 +741,10 @@ fn checked(
             let f = refused(&r.to);
             r.findings.push(f);
         }
-        Err(CheckMiss::Unsupported) => not_checked(r, MoveSide::Target, UNSUPPORTED),
+        Err(CheckMiss::Unsupported) => {
+            let f = too_old(&r.to);
+            r.findings.push(f);
+        }
     }
     after_check(r, now, out);
 }
@@ -749,6 +759,13 @@ fn after_check(r: &mut MoveRecord, now: SystemTime, out: &mut Vec<MoveAction>) {
     r.detail = None;
     let cmd = r.start_command();
     send(r, MoveSide::Source, cmd, now, out);
+}
+
+/// End a dry run's check before anyone is asked (a machine too old to move the session, its
+/// finding on the record): failed, nothing sent.
+pub(crate) fn end_check_now(r: &mut MoveRecord) {
+    let mut out = Vec::new();
+    end_check(r, None, &mut out);
 }
 
 /// End a move at its check, nothing having been said to the session or done anywhere: failed
@@ -1420,9 +1437,11 @@ impl FleetState {
                 return Err(why);
             }
             let mut rec = rec;
-            match rec.first_command().0 {
-                MoveSide::Source => rec.source_sent_at = Some(rec.created_at),
-                _ => rec.target_sent_at = Some(rec.created_at),
+            if !rec.ended() {
+                match rec.first_command().0 {
+                    MoveSide::Source => rec.source_sent_at = Some(rec.created_at),
+                    _ => rec.target_sent_at = Some(rec.created_at),
+                }
             }
             store
                 .put(rec.clone())
@@ -1431,6 +1450,10 @@ impl FleetState {
             rec
         };
         self.bump();
+        if rec.ended() {
+            // Ended before it began (a dry run refused at once): nobody is asked anything.
+            return Ok(());
+        }
         let (side, first) = rec.first_command();
         let machine = if side == MoveSide::Source {
             &rec.from
@@ -2184,7 +2207,7 @@ mod tests {
         assert_eq!((r.detail.as_deref(), r.error.as_deref()), (None, None));
         // What the done source says it left stays on the record, after the target's warning.
         let mut left = progress(MoveSide::Source, MoveStep::Done);
-        left.detail = Some("2 ignored files not carried were kept in /Users/me/x.left".into());
+        left.detail = Some("~/.example-state/ stays here, marked as moved to mini-1".into());
         let (r, _) = advance(
             &running(Some("schedule not restored")),
             MoveEvent::SourceReport(left),
@@ -2192,10 +2215,7 @@ mod tests {
         );
         assert_eq!(
             r.detail.as_deref(),
-            Some(
-                "schedule not restored; 2 ignored files not carried were kept in \
-                 /Users/me/x.left"
-            )
+            Some("schedule not restored; ~/.example-state/ stays here, marked as moved to mini-1")
         );
     }
 
@@ -2879,21 +2899,30 @@ mod tests {
         assert_eq!(same.state, MoveStep::Failed);
         assert!(a.is_empty());
 
-        // A machine that can't answer the check (an error) is not checked: a real move goes
-        // on, with a note; only findings block.
+        // A machine whose agent can't check moves is too old to move with: it blocks, naming
+        // the machine, on either side.
         let (r, a) = advance(
             &checking(false),
             MoveEvent::Checked(Err(CheckMiss::Unsupported)),
             t0(),
         );
-        assert_eq!(r.state, MoveStep::Requested);
-        assert_eq!(sends(&a), [s("laptop", "start")]);
-        assert_eq!(r.not_checked, ["mini-1"]);
+        assert_eq!(r.state, MoveStep::Failed);
         assert_eq!(
-            r.findings[0].text,
-            "not checked on mini-1 (its agent can't check moves: it needs a newer pooltime)"
+            r.error.as_deref(),
+            Some("the move can't go ahead: mini-1 needs a newer pooltime (update the fleet)")
         );
-        assert!(!r.findings[0].blocking);
+        assert_eq!(a, vec![MoveAction::Notify]);
+        let (r, a) = advance(
+            &checking(true),
+            MoveEvent::Surveyed(Err(CheckMiss::Unsupported)),
+            t0(),
+        );
+        assert_eq!(r.state, MoveStep::Failed);
+        assert_eq!(
+            r.error.as_deref(),
+            Some("the move can't go ahead: laptop needs a newer pooltime (update the fleet)")
+        );
+        assert!(sends(&a).is_empty(), "{a:?}");
         // An explicit refusal blocks, in plain words, on either side.
         let (r, a) = advance(
             &checking(false),

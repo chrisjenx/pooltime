@@ -2,9 +2,9 @@
 //! server's side, with the test playing both agents.
 
 use pooltime::fleet::proto::{
-    CheckFinding, CheckKind, Command as FleetCommand, CommandResult, MachineReport, MoveEstimate,
-    MoveProgress, MoveSide, MoveStep, MoveSurvey, PackRef, QueuedCommand, Snapshot,
-    PROTOCOL_VERSION, VERSION_HEADER,
+    CheckFinding, CheckKind, Command as FleetCommand, CommandResult, GitPlan, GitWay,
+    MachineReport, MoveEstimate, MoveProgress, MoveSide, MoveStep, MoveSurvey, PackRef,
+    QueuedCommand, Snapshot, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use pooltime::fleet::server::auth::Role;
 use pooltime::fleet::server::uploads::UploadSettings;
@@ -16,13 +16,16 @@ use crate::fleet_server::{machine, start_in, Fleet};
 
 const SID: &str = "laptop-s0";
 
-/// A machine with the `move` capability (unless `can_move` is false), on a tested Claude Code,
-/// with repo `app` and, on the laptop, session [`SID`] working in it.
+/// The capabilities of an agent that moves sessions today.
+const MOVES: [&str; 4] = ["move", "move_check", "move_tree", "move_git_ssh"];
+
+/// A machine that moves sessions (unless `can_move` is false), on a tested Claude Code, with
+/// repo `app` and, on the laptop, session [`SID`] working in it.
 fn mover(name: &str, can_move: bool) -> MachineReport {
     let mut r = machine(name, &["app"], usize::from(name == "laptop"));
     r.cc_version = Some("2.1.353".into());
     if can_move {
-        r.capabilities.push("move".into());
+        r.capabilities.extend(MOVES.map(String::from));
     }
     for s in &mut r.sessions {
         s.project = "acme/app".into();
@@ -119,6 +122,35 @@ async fn snapshot(f: &Fleet, view: &str) -> Snapshot {
     serde_json::from_value(get(f, view, "/fleet/v1/sessions").await.1).unwrap()
 }
 
+/// Move [`SID`] to `mini-1` and pass its check with nothing found, playing both agents: the
+/// move's id, with its start queued for the laptop.
+async fn checked_move(f: &Fleet, laptop: &str, mini: &str, view: &str) -> String {
+    let (code, out) = ask_move(f, view, "mini-1").await;
+    assert_eq!(code, 202, "{out}");
+    let id = out["move_id"].as_str().unwrap().to_owned();
+    pass_check(f, laptop, mini).await;
+    record_until(f, view, &id, |r| r["state"] == "requested").await;
+    id
+}
+
+/// Answer the source's survey and the target's check with nothing found.
+async fn pass_check(f: &Fleet, laptop: &str, mini: &str) {
+    let q = next_command(f, laptop).await;
+    assert!(
+        matches!(q.command, FleetCommand::MoveSurvey { .. }),
+        "{:?}",
+        q.command
+    );
+    answer(f, laptop, &q.id, &surveyed(vec![])).await;
+    let q = next_command(f, mini).await;
+    assert!(
+        matches!(q.command, FleetCommand::MoveCheck { .. }),
+        "{:?}",
+        q.command
+    );
+    answer(f, mini, &q.id, &checked(vec![])).await;
+}
+
 #[tokio::test]
 async fn move_refused_to_same_machine() {
     let (f, _, _, view) = fleet(true).await;
@@ -141,6 +173,50 @@ async fn move_refused_without_capability() {
         out["error"],
         "machine mini-1's agent can't move sessions (update pooltime there)"
     );
+}
+
+/// A machine that moves sessions but runs a pooltime from before move v2 (no check, whole
+/// tree or git over ssh).
+fn old_mover(name: &str) -> MachineReport {
+    let mut r = mover(name, false);
+    r.capabilities.push("move".into());
+    r
+}
+
+#[tokio::test]
+async fn a_peer_too_old_to_move_with_is_refused_naming_it_and_a_check_says_so() {
+    // An older target, then an older source.
+    for (older, name) in [(false, "mini-1"), (true, "laptop")] {
+        let (f, laptop, mini, view) = fleet(true).await;
+        if older {
+            f.report(&laptop, &old_mover("laptop")).await;
+        } else {
+            f.report(&mini, &old_mover("mini-1")).await;
+        }
+        let why = format!("{name} needs a newer pooltime (update the fleet)");
+        // A move: refused up front, nothing started.
+        let (code, out) = ask_move(&f, &view, "mini-1").await;
+        assert_eq!(code, 409, "{out}");
+        assert_eq!(out["error"], why.as_str());
+        // A check: answered at once with the blocking finding, nobody asked anything.
+        let (code, rec) = post(
+            &f,
+            &view,
+            &format!("/fleet/v1/sessions/{SID}/move"),
+            Some(json!({"to": "mini-1", "check": true})),
+        )
+        .await;
+        assert_eq!(code, 200, "{rec}");
+        assert_eq!(rec["check_only"], true, "{rec}");
+        assert_eq!(rec["state"], "failed", "{rec}");
+        assert_eq!(rec["findings"][0]["text"], why.as_str(), "{rec}");
+        assert_eq!(rec["findings"][0]["blocking"], true, "{rec}");
+        assert!(queued(&f, &laptop).await.is_empty());
+        assert!(queued(&f, &mini).await.is_empty());
+        // Placement never picks it.
+        let (code, out) = ask_move(&f, &view, "@remote").await;
+        assert_eq!(code, 409, "{out}");
+    }
 }
 
 #[tokio::test]
@@ -181,12 +257,16 @@ async fn move_refused_where_the_profile_is_not_served() {
 
 #[tokio::test]
 async fn move_returns_202_with_id() {
-    let (f, laptop, _, view) = fleet(true).await;
+    let (f, laptop, mini, view) = fleet(true).await;
     let (code, out) = ask_move(&f, &view, "@remote").await;
     assert_eq!(code, 202, "{out}");
     assert_eq!(out["to"], "mini-1");
     let id = out["move_id"].as_str().unwrap().to_owned();
     assert!(pooltime::fleet::proto::valid_move_id(&id), "{id}");
+    let (_, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
+    assert_eq!(rec["state"], "checking", "{rec}");
+    pass_check(&f, &laptop, &mini).await;
+    record_until(&f, &view, &id, |r| r["state"] == "requested").await;
     let cmds = commands(&f, &laptop).await;
     assert_eq!(
         cmds,
@@ -197,8 +277,11 @@ async fn move_returns_202_with_id() {
             force: false,
             deps: false,
             rsync: false,
-            tree: false,
-            git: None,
+            tree: true,
+            git: Some(GitPlan {
+                way: GitWay::Unknown,
+                repo: Some("app".into()),
+            }),
         }]
     );
     let (code, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
@@ -244,6 +327,8 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
     assert_eq!(code, 202, "{out}");
     assert_eq!(out["to"], "mini-1", "the only other machine, by load");
     let id = out["move_id"].as_str().unwrap().to_owned();
+    pass_check(&f, &laptop, &mini).await;
+    record_until(&f, &view, &id, |r| r["state"] == "requested").await;
     assert_eq!(
         commands(&f, &laptop).await,
         vec![FleetCommand::MoveStart {
@@ -253,8 +338,11 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
             force: false,
             deps: true,
             rsync: false,
-            tree: false,
-            git: None,
+            tree: true,
+            git: Some(GitPlan {
+                way: GitWay::Unknown,
+                repo: Some("app".into()),
+            }),
         }]
     );
     // No `to` at all works the same.
@@ -280,9 +368,8 @@ fn rsync_mover(name: &str, allow_from: &[&str]) -> MachineReport {
     r
 }
 
-async fn start_of(f: &Fleet, laptop: &str, view: &str) -> FleetCommand {
-    let (code, out) = ask_move(f, view, "mini-1").await;
-    assert_eq!(code, 202, "{out}");
+async fn start_of(f: &Fleet, laptop: &str, mini: &str, view: &str) -> FleetCommand {
+    checked_move(f, laptop, mini, view).await;
     let mut cmds = commands(f, laptop).await;
     assert_eq!(cmds.len(), 1, "{cmds:?}");
     cmds.remove(0)
@@ -294,7 +381,8 @@ async fn files_go_with_rsync_only_when_both_ends_can_and_the_target_takes_shells
     let (f, laptop, mini, view) = fleet(true).await;
     f.report(&laptop, &rsync_mover("laptop", &[])).await;
     f.report(&mini, &rsync_mover("mini-1", &[])).await;
-    let FleetCommand::MoveStart { rsync, deps, .. } = start_of(&f, &laptop, &view).await else {
+    let FleetCommand::MoveStart { rsync, deps, .. } = start_of(&f, &laptop, &mini, &view).await
+    else {
         panic!("not a start");
     };
     assert!(rsync && deps);
@@ -303,7 +391,7 @@ async fn files_go_with_rsync_only_when_both_ends_can_and_the_target_takes_shells
     let (f, laptop, mini, view) = fleet(true).await;
     f.report(&laptop, &rsync_mover("laptop", &[])).await;
     f.report(&mini, &rsync_mover("mini-1", &["mini-2"])).await;
-    let FleetCommand::MoveStart { rsync, .. } = start_of(&f, &laptop, &view).await else {
+    let FleetCommand::MoveStart { rsync, .. } = start_of(&f, &laptop, &mini, &view).await else {
         panic!("not a start");
     };
     assert!(!rsync);
@@ -314,48 +402,19 @@ async fn files_go_with_rsync_only_when_both_ends_can_and_the_target_takes_shells
     let mut old = rsync_mover("mini-1", &[]);
     old.capabilities.retain(|c| c != "move_rsync");
     f.report(&mini, &old).await;
-    let start = start_of(&f, &laptop, &view).await;
+    let start = start_of(&f, &laptop, &mini, &view).await;
     assert!(serde_json::to_value(&start).unwrap().get("rsync").is_none());
 }
 
 #[tokio::test]
-async fn the_whole_tree_goes_only_when_both_ends_can() {
-    let tree_mover = |name: &str| {
-        let mut r = rsync_mover(name, &[]);
-        r.capabilities.push("move_tree".into());
-        r
-    };
-    let (f, laptop, mini, view) = fleet(true).await;
-    f.report(&laptop, &tree_mover("laptop")).await;
-    f.report(&mini, &tree_mover("mini-1")).await;
-    let FleetCommand::MoveStart { tree, .. } = start_of(&f, &laptop, &view).await else {
-        panic!("not a start");
-    };
-    assert!(tree);
-
-    // An older target: today's path, and the field is left out for older agents.
-    let (f, laptop, mini, view) = fleet(true).await;
-    f.report(&laptop, &tree_mover("laptop")).await;
-    f.report(&mini, &rsync_mover("mini-1", &[])).await;
-    let start = start_of(&f, &laptop, &view).await;
-    assert!(serde_json::to_value(&start).unwrap().get("tree").is_none());
-}
-
-#[tokio::test]
-async fn the_commits_go_with_git_only_when_both_ends_can_and_trust_alone_picks_no_way() {
-    use pooltime::fleet::proto::{GitPlan, GitWay};
-    let git_mover = |name: &str, allow_from: &[&str]| {
-        let mut r = rsync_mover(name, allow_from);
-        r.capabilities.push("move_git_ssh".into());
-        r
-    };
+async fn trust_alone_picks_no_git_way() {
     // Both take shells from each other, but no check said ssh works: not known (the target
     // tries ssh, then the git remote, and the pack carries the commits' bundle).
     for (laptop_from, mini_from) in [(&[][..], &[][..]), (&["mini-2"][..], &["mini-2"][..])] {
         let (f, laptop, mini, view) = fleet(true).await;
-        f.report(&laptop, &git_mover("laptop", laptop_from)).await;
-        f.report(&mini, &git_mover("mini-1", mini_from)).await;
-        let FleetCommand::MoveStart { git, .. } = start_of(&f, &laptop, &view).await else {
+        f.report(&laptop, &rsync_mover("laptop", laptop_from)).await;
+        f.report(&mini, &rsync_mover("mini-1", mini_from)).await;
+        let FleetCommand::MoveStart { git, .. } = start_of(&f, &laptop, &mini, &view).await else {
             panic!("not a start");
         };
         assert_eq!(
@@ -366,22 +425,12 @@ async fn the_commits_go_with_git_only_when_both_ends_can_and_trust_alone_picks_n
             })
         );
     }
-
-    // An older target (no move_git_ssh): the bundle, and the field is left out for older agents.
-    let (f, laptop, mini, view) = fleet(true).await;
-    f.report(&laptop, &git_mover("laptop", &[])).await;
-    f.report(&mini, &rsync_mover("mini-1", &[])).await;
-    let start = start_of(&f, &laptop, &view).await;
-    assert!(serde_json::to_value(&start).unwrap().get("git").is_none());
 }
 
 #[tokio::test]
 async fn an_abort_before_the_commit_tells_both_sides() {
     let (f, laptop, mini, view) = fleet(true).await;
-    let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = checked_move(&f, &laptop, &mini, &view).await;
     commands(&f, &laptop).await;
     let (code, rec) = post(&f, &view, &format!("/fleet/v1/moves/{id}/abort"), None).await;
     assert_eq!(code, 200, "{rec}");
@@ -413,10 +462,7 @@ async fn an_abort_before_the_commit_tells_both_sides() {
 #[tokio::test]
 async fn an_abort_the_source_never_heard_of_ends_by_move_id() {
     let (f, laptop, mini, view) = fleet(true).await;
-    let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = checked_move(&f, &laptop, &mini, &view).await;
     // The start never reached the laptop.
     commands(&f, &laptop).await;
     post(&f, &view, &format!("/fleet/v1/moves/{id}/abort"), None).await;
@@ -445,10 +491,7 @@ async fn an_abort_the_source_never_heard_of_ends_by_move_id() {
 #[tokio::test]
 async fn a_full_move_commits_when_the_target_is_prepared() {
     let (f, laptop, mini, view) = fleet(true).await;
-    let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = checked_move(&f, &laptop, &mini, &view).await;
     commands(&f, &laptop).await;
     report_step(
         &f,
@@ -629,11 +672,8 @@ async fn a_full_move_commits_when_the_target_is_prepared() {
 
 #[tokio::test]
 async fn a_failed_move_shows_its_error_on_the_row() {
-    let (f, laptop, _, view) = fleet(true).await;
-    let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let (f, laptop, mini, view) = fleet(true).await;
+    let id = checked_move(&f, &laptop, &mini, &view).await;
     let mut r = mover("laptop", true);
     r.moves = vec![MoveProgress {
         move_id: id.clone(),
@@ -675,11 +715,8 @@ async fn a_failed_move_shows_its_error_on_the_row() {
 
 #[tokio::test]
 async fn a_second_pack_is_refused_once_one_is_in() {
-    let (f, laptop, _, view) = fleet(true).await;
-    let id = ask_move(&f, &view, "mini-1").await.1["move_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let (f, laptop, mini, view) = fleet(true).await;
+    let id = checked_move(&f, &laptop, &mini, &view).await;
     let pack = b"pack bytes".to_vec();
     let sha = hex::encode(Sha256::digest(&pack));
     let body = json!({"name": "pack.tar", "size": pack.len(), "sha256": sha});
@@ -721,13 +758,6 @@ async fn a_second_pack_is_refused_once_one_is_in() {
     let (code, out) = post(&f, &laptop, &path, Some(body)).await;
     assert_eq!(code, 409, "{out}");
     assert_eq!(out["error"], "the move's pack is already uploaded");
-}
-
-/// `name` as [`mover`] with the `move_check` capability.
-fn checker(name: &str) -> MachineReport {
-    let mut r = mover(name, true);
-    r.capabilities.push("move_check".into());
-    r
 }
 
 /// The commands queued for a machine now, with their ids.
@@ -792,8 +822,6 @@ fn checked(findings: Vec<CheckFinding>) -> CommandResult {
 #[tokio::test]
 async fn a_target_that_checks_is_asked_before_the_source_is_told() {
     let (f, laptop, mini, view) = fleet(true).await;
-    f.report(&laptop, &checker("laptop")).await;
-    f.report(&mini, &checker("mini-1")).await;
     let (code, out) = ask_move(&f, &view, "mini-1").await;
     assert_eq!(code, 202, "{out}");
     let id = out["move_id"].as_str().unwrap().to_owned();
@@ -836,8 +864,6 @@ async fn a_target_that_checks_is_asked_before_the_source_is_told() {
 #[tokio::test]
 async fn giving_up_on_a_check_aborts_only_a_move_still_checking() {
     let (f, laptop, mini, view) = fleet(true).await;
-    f.report(&laptop, &checker("laptop")).await;
-    f.report(&mini, &checker("mini-1")).await;
     // Still checking: aborted, and nobody is told anything (nothing was done).
     let (code, out) = ask_move(&f, &view, "mini-1").await;
     assert_eq!(code, 202, "{out}");
@@ -892,8 +918,6 @@ async fn giving_up_on_a_check_aborts_only_a_move_still_checking() {
 #[tokio::test]
 async fn a_blocking_finding_ends_the_move_and_the_source_is_never_told() {
     let (f, laptop, mini, view) = fleet(true).await;
-    f.report(&laptop, &checker("laptop")).await;
-    f.report(&mini, &checker("mini-1")).await;
     let (_, out) = ask_move(&f, &view, "mini-1").await;
     let id = out["move_id"].as_str().unwrap().to_owned();
     let q = next_command(&f, &laptop).await;
@@ -915,51 +939,34 @@ async fn a_blocking_finding_ends_the_move_and_the_source_is_never_told() {
 }
 
 #[tokio::test]
-async fn a_dry_run_answers_the_findings_and_needs_a_target_that_checks() {
+async fn a_dry_run_answers_the_findings() {
     let (f, laptop, mini, view) = fleet(true).await;
     let ask_check = || async {
-        let r = f
-            .req(
-                "POST",
-                &format!("/fleet/v1/sessions/{SID}/move"),
-                Some(&view),
-                Some(json!({"to": "mini-1", "check": true})),
-            )
-            .await;
-        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        post(
+            &f,
+            &view,
+            &format!("/fleet/v1/sessions/{SID}/move"),
+            Some(json!({"to": "mini-1", "check": true})),
+        )
+        .await
     };
-    // An older target: said, and nothing is started.
-    let (code, out) = ask_check().await;
-    assert_eq!(code, 409, "{out}");
-    assert_eq!(
-        out["error"],
-        "checking a move needs a newer pooltime on mini-1"
-    );
-    assert!(queued(&f, &laptop).await.is_empty());
-
-    // A target that checks, the source older: only the target is asked, and the record says
-    // the source's side wasn't checked.
-    f.report(&mini, &checker("mini-1")).await;
-    let agent = async {
+    let agents = async {
+        let q = next_command(&f, &laptop).await;
+        answer(&f, &laptop, &q.id, &surveyed(vec![])).await;
         let q = next_command(&f, &mini).await;
         let FleetCommand::MoveCheck { survey, .. } = &q.command else {
             panic!("{:?}", q.command)
         };
-        assert_eq!(*survey, None);
-        answer(&f, &mini, &q.id, &checked(vec![])).await;
+        assert!(survey.is_some());
+        let note = CheckFinding::note(CheckKind::Destination, "a new worktree");
+        answer(&f, &mini, &q.id, &checked(vec![note])).await;
     };
-    let ((code, rec), ()) = tokio::join!(ask_check(), agent);
+    let ((code, rec), ()) = tokio::join!(ask_check(), agents);
     assert_eq!(code, 200, "{rec}");
     assert_eq!(rec["state"], "done", "{rec}");
     assert_eq!(rec["check_only"], true);
-    assert!(
-        rec["findings"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("needs a newer pooltime on laptop"),
-        "{rec}"
-    );
-    // Nothing went to the source, and the session's row never showed it.
+    assert_eq!(rec["findings"][0]["text"], "a new worktree", "{rec}");
+    // No start went to the source, and the session's row never showed it.
     assert!(queued(&f, &laptop).await.is_empty());
     let snap = snapshot(&f, &view).await;
     let row = snap

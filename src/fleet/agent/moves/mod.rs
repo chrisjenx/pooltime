@@ -17,7 +17,6 @@ pub mod deps;
 pub mod git;
 pub mod gitssh;
 pub mod home;
-pub mod ignored;
 pub mod inbox;
 pub mod pack;
 pub mod record;

@@ -1,9 +1,9 @@
 //! The pack: one `tar` archive, zstd-compressed (level 3), carrying a moved session from the
 //! source to the target. Entries: `manifest.json` ([`Manifest`]), `code.bundle` (see
-//! [`super::git::bundle`]), `ignored/<path in the checkout>` (see [`super::ignored`]),
-//! `conversation/<name>` (see [`super::conversation::files`]) and, for a target that takes them,
-//! `home/<path in the home folder>`, `memory/<file>` and `rules/<file>` (see [`super::deps`];
-//! never a secret). The pack is 0600.
+//! [`super::git::bundle`]), `ignored/<path in the checkout>` (the work tree's git-ignored files:
+//! [`super::tree`]), `conversation/<name>` (see [`super::conversation::files`]) and, for a target
+//! that takes them, `home/<path in the home folder>`, `memory/<file>` and `rules/<file>` (see
+//! [`super::deps`]; never a secret). The pack is 0600.
 //!
 //! When the files went to the target with rsync over fleet SSH ([`super::ship`]), the pack holds
 //! only the manifest, whose [`Extra::sent`] says so; the files wait in the target's inbox
@@ -48,9 +48,7 @@ pub struct Manifest {
     /// The checkout's state; `None` for a session outside git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<CodeState>,
-    /// The ignored files carried, relative to the checkout.
-    #[serde(default)]
-    pub ignored: Vec<PathBuf>,
+    /// What stayed on the source, and why.
     #[serde(default)]
     pub skipped: Vec<Skipped>,
     /// The conversation files' names in the pack (under `conversation/`).
@@ -107,14 +105,15 @@ pub struct Extra {
     /// manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Sent>,
-    /// The whole work tree goes ([`crate::fleet::proto::capability::MOVE_TREE`]): its
-    /// git-ignored files are in the `ignored/` part, and the target checks them by the sizes
-    /// this declares ([`super::tree`]). Only for a target that takes it.
+    /// The whole work tree ([`crate::fleet::proto::capability::MOVE_TREE`]): its git-ignored
+    /// files are in the `ignored/` part, and the target checks them by the sizes this declares
+    /// ([`super::tree`]). `None` only from an older source, which the target refuses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<super::tree::Tree>,
-    /// The commits go with git ([`super::gitssh`]), first this way; the bundle holds only the
-    /// work-in-progress commit (none when the work tree is clean). Only for a target that takes
-    /// it ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]).
+    /// The commits go with git ([`super::gitssh`]), first this way; the bundle holds the
+    /// commits too unless the git remote has them, else only the work-in-progress commit (none
+    /// when the work tree is clean). `None` only from an older source, which the target
+    /// refuses ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<crate::fleet::proto::GitWay>,
 }
@@ -248,52 +247,11 @@ fn mib(bytes: u64) -> String {
 }
 
 /// Write the pack to `out` (0600, replacing it): the manifest, `bundle` (when there is one),
-/// `manifest.ignored` read from the checkout `top`, and the conversation files `conv` (where
-/// they are, their name). A file gone since it was chosen is left out. The pack's size is
-/// returned; one over [`PACK_MAX`] is deleted and the error names its three biggest parts.
-pub fn write(
-    manifest: &Manifest,
-    bundle: Option<&Path>,
-    top: Option<&Path>,
-    conv: &[(PathBuf, PathBuf)],
-    out: &Path,
-) -> Result<u64> {
-    write_capped(
-        manifest,
-        bundle,
-        top,
-        &manifest.ignored,
-        conv,
-        &[],
-        out,
-        PACK_MAX,
-    )
-}
-
-/// [`write`] with the session's dependencies' files `deps` too (where they are, their name in
-/// the pack: under `home/`, `memory/` or `rules/`).
-pub fn write_with(
-    manifest: &Manifest,
-    bundle: Option<&Path>,
-    top: Option<&Path>,
-    conv: &[(PathBuf, PathBuf)],
-    deps: &[(PathBuf, PathBuf)],
-    out: &Path,
-) -> Result<u64> {
-    write_capped(
-        manifest,
-        bundle,
-        top,
-        &manifest.ignored,
-        conv,
-        deps,
-        out,
-        PACK_MAX,
-    )
-}
-
-/// [`write_with`], the checkout's files `files` (relative to `top`) in its `ignored/` part
-/// instead of the manifest's ignored files (the whole work tree: [`super::tree`]).
+/// the checkout's files `files` (relative to `top`) in its `ignored/` part (the whole work
+/// tree's git-ignored files: [`super::tree`]), the conversation files `conv` and the session's
+/// dependencies' files `deps` (where they are, their name in the pack: under `home/`, `memory/`
+/// or `rules/`). A file gone since it was chosen is left out. The pack's size is returned; one
+/// over [`PACK_MAX`] is deleted and the error names its three biggest parts.
 pub fn write_files(
     manifest: &Manifest,
     bundle: Option<&Path>,
@@ -570,7 +528,7 @@ fn read_capped(pack: &Path, into: &Path, max: u64) -> Result<Manifest> {
             .map(|f| &f.path)
             .chain(t.env_files.iter().map(|e| &e.path))
     });
-    let checkout: Vec<&PathBuf> = m.ignored.iter().chain(tree_files).collect();
+    let checkout: Vec<&PathBuf> = tree_files.collect();
     if !checkout
         .iter()
         .copied()
@@ -595,6 +553,40 @@ mod tests {
         std::fs::write(p, body).unwrap();
     }
 
+    /// The work tree's files the manifest lists.
+    fn files(m: &Manifest) -> Vec<PathBuf> {
+        m.extra
+            .tree
+            .iter()
+            .flat_map(|t| t.files.iter().map(|f| f.path.clone()))
+            .collect()
+    }
+
+    /// `m` listing the work tree's files `paths`.
+    fn set_files(m: &mut Manifest, paths: &[&str]) {
+        m.extra.tree = Some(super::super::tree::Tree {
+            files: paths
+                .iter()
+                .map(|p| super::super::tree::TreeFile {
+                    path: PathBuf::from(p),
+                    size: 0,
+                })
+                .collect(),
+            env_files: Vec::new(),
+        });
+    }
+
+    /// The pack of `m` with the files it lists, read from `top`.
+    fn write(
+        m: &Manifest,
+        bundle: Option<&Path>,
+        top: &Path,
+        conv: &[(PathBuf, PathBuf)],
+        out: &Path,
+    ) -> Result<u64> {
+        write_files(m, bundle, top, &files(m), conv, &[], out)
+    }
+
     fn manifest() -> Manifest {
         Manifest {
             version: VERSION,
@@ -617,11 +609,10 @@ mod tests {
                 wip_ref: Some(format!("refs/pooltime/moving/{SID}/mv-1")),
                 other_unpushed: vec!["stacked".into()],
             }),
-            ignored: vec![".env".into(), "docs/plans/p.md".into()],
             skipped: vec![Skipped {
-                path: "weird-out/big.bin".into(),
-                bytes: 6 << 20,
-                why: "over 5 MiB".into(),
+                path: ".env".into(),
+                bytes: 30,
+                why: "an env file: never copied".into(),
             }],
             conversation: vec![format!("projects/{SID}.jsonl").into()],
             durable_crons: vec![serde_json::from_value(json!({
@@ -641,7 +632,18 @@ mod tests {
                 what: "npm run dev".into(),
             }],
             handover: Some("halfway through the login fix".into()),
-            extra: Extra::default(),
+            extra: Extra {
+                tree: Some(super::super::tree::Tree {
+                    files: ["local.cfg", "docs/plans/p.md"]
+                        .map(|p| super::super::tree::TreeFile {
+                            path: p.into(),
+                            size: 0,
+                        })
+                        .to_vec(),
+                    env_files: Vec::new(),
+                }),
+                ..Extra::default()
+            },
         }
     }
 
@@ -654,7 +656,7 @@ mod tests {
     fn pack_round_trip() {
         let tmp = tempfile::tempdir().unwrap();
         let top = tmp.path().join("top");
-        put(&top.join(".env"), b"KEY=placeholder\n");
+        put(&top.join("local.cfg"), b"port = 1\n");
         put(&top.join("docs/plans/p.md"), b"# plan\n");
         let bundle = tmp.path().join("code.bundle");
         put(&bundle, b"bundle bytes");
@@ -666,7 +668,7 @@ mod tests {
         )];
         let out = tmp.path().join("pack.tar.zst");
         let m = manifest();
-        let size = write(&m, Some(&bundle), Some(&top), &conv, &out).unwrap();
+        let size = write(&m, Some(&bundle), &top, &conv, &out).unwrap();
         assert_eq!(size, std::fs::metadata(&out).unwrap().len());
         assert_eq!(mode(&out), 0o600);
 
@@ -679,8 +681,8 @@ mod tests {
             b"bundle bytes"
         );
         assert_eq!(
-            std::fs::read(into.join("ignored/.env")).unwrap(),
-            b"KEY=placeholder\n"
+            std::fs::read(into.join("ignored/local.cfg")).unwrap(),
+            b"port = 1\n"
         );
         assert_eq!(
             std::fs::read(into.join("ignored/docs/plans/p.md")).unwrap(),
@@ -699,16 +701,16 @@ mod tests {
     fn a_file_swapped_for_a_link_is_never_packed() {
         let tmp = tempfile::tempdir().unwrap();
         let top = tmp.path().join("top");
-        put(&top.join(".env"), b"KEY=placeholder\n");
+        put(&top.join("local.cfg"), b"port = 1\n");
         put(&top.join("docs/plans/p.md"), b"# plan\n");
         put(&tmp.path().join("key"), b"secret");
         std::os::unix::fs::symlink(tmp.path().join("key"), top.join("docs/swapped.md")).unwrap();
         let mut m = manifest();
-        m.ignored.push(PathBuf::from("docs/swapped.md"));
+        set_files(&mut m, &["local.cfg", "docs/plans/p.md", "docs/swapped.md"]);
         let bundle = tmp.path().join("code.bundle");
         put(&bundle, b"b");
         let out = tmp.path().join("pack.tar.zst");
-        write(&m, Some(&bundle), Some(&top), &[], &out).unwrap();
+        write(&m, Some(&bundle), &top, &[], &out).unwrap();
         let into = tmp.path().join("unpacked");
         read(&out, &into).unwrap();
         assert!(into.join("ignored/docs/plans/p.md").is_file());
@@ -720,12 +722,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let top = tmp.path().join("top");
-        put(&top.join(".env"), b"KEY=placeholder\n");
+        put(&top.join("local.cfg"), b"port = 1\n");
         put(&top.join("docs/plans/p.md"), b"#!/bin/sh\n");
         put(&top.join("docs/notes.md"), b"notes\n");
         put(&top.join("docs/shared.md"), b"shared\n");
         for (rel, m) in [
-            (".env", 0o600),
+            ("local.cfg", 0o600),
             ("docs/plans/p.md", 0o755),
             ("docs/notes.md", 0o644),
             ("docs/shared.md", 0o666),
@@ -737,27 +739,34 @@ mod tests {
         let conv = vec![(transcript, PathBuf::from(format!("projects/{SID}.jsonl")))];
         let out = tmp.path().join("pack.tar.zst");
         let mut m = manifest();
-        m.ignored.push(PathBuf::from("docs/notes.md"));
-        m.ignored.push(PathBuf::from("docs/shared.md"));
+        set_files(
+            &mut m,
+            &[
+                "local.cfg",
+                "docs/plans/p.md",
+                "docs/notes.md",
+                "docs/shared.md",
+            ],
+        );
         m.extra.pinned = true;
         m.extra.color = Some("green".into());
         m.extra.stashes = 2;
         let bundle = tmp.path().join("code.bundle");
         put(&bundle, b"b");
-        write(&m, Some(&bundle), Some(&top), &conv, &out).unwrap();
+        write(&m, Some(&bundle), &top, &conv, &out).unwrap();
         let into = tmp.path().join("unpacked");
         let got = read(&out, &into).unwrap();
         assert_eq!(got, m, "the later fields round-trip");
         // The file's own mode is carried, less group/other write.
         assert_eq!(mode(&into.join("ignored/docs/plans/p.md")), 0o755);
-        assert_eq!(mode(&into.join("ignored/.env")), 0o600);
+        assert_eq!(mode(&into.join("ignored/local.cfg")), 0o600);
         assert_eq!(mode(&into.join("ignored/docs/notes.md")), 0o644);
         assert_eq!(mode(&into.join("ignored/docs/shared.md")), 0o644);
         // An older manifest (without them) still reads.
         let mut v: serde_json::Value = serde_json::to_value(manifest()).unwrap();
         v.as_object_mut().unwrap().remove("pinned");
         let old: Manifest = serde_json::from_value(v).unwrap();
-        assert_eq!(old.extra, Extra::default());
+        assert_eq!(old.extra, manifest().extra);
     }
 
     #[test]
@@ -767,7 +776,7 @@ mod tests {
         put(&st.join("results/r.json"), b"{}");
         put(&tmp.path().join("mem/MEMORY.md"), b"- note");
         let mut m = manifest();
-        m.ignored.clear();
+        set_files(&mut m, &[]);
         m.extra.deps = Some(super::super::deps::Deps {
             home_files: vec![".st/results/r.json".into()],
             memory: vec!["MEMORY.md".into()],
@@ -784,7 +793,7 @@ mod tests {
             ),
         ];
         let out = tmp.path().join("p.tar.zst");
-        write_with(&m, None, None, &[], &deps, &out).unwrap();
+        write_files(&m, None, tmp.path(), &[], &[], &deps, &out).unwrap();
         let into = tmp.path().join("in");
         assert_eq!(read(&out, &into).unwrap(), m);
         assert_eq!(
@@ -798,7 +807,7 @@ mod tests {
         // A key under `home/` is refused both ways.
         put(&st.join("id_ed25519"), b"KEY");
         let bad = vec![(st.join("id_ed25519"), PathBuf::from("home/.st/id_ed25519"))];
-        assert!(write_with(&m, None, None, &[], &bad, &out).is_err());
+        assert!(write_files(&m, None, tmp.path(), &[], &[], &bad, &out).is_err());
         raw_pack(&out, b"home/.st/server.pem", tar::EntryType::Regular);
         assert!(read(&out, &tmp.path().join("in2")).is_err());
     }
@@ -847,8 +856,8 @@ mod tests {
 
         // A manifest naming a path outside.
         let mut m = manifest();
-        m.ignored = vec!["../x".into()];
-        assert!(write(&m, None, Some(tmp.path()), &[], &out).is_err());
+        set_files(&mut m, &["../x"]);
+        assert!(write(&m, None, tmp.path(), &[], &out).is_err());
         let json = serde_json::to_vec(&m).unwrap();
         let enc = zstd::Encoder::new(File::create(&out).unwrap(), 3).unwrap();
         let mut b = tar::Builder::new(enc);
@@ -866,17 +875,17 @@ mod tests {
         put(&top.join("a"), &[0u8; 6000]);
         put(&top.join("b"), &[0u8; 6000]);
         let mut m = manifest();
-        m.ignored = vec!["a".into(), "b".into()];
+        set_files(&mut m, &["a", "b"]);
         let out = tmp.path().join("p.tar.zst");
-        write(&m, None, Some(&top), &[], &out).unwrap();
+        write(&m, None, &top, &[], &out).unwrap();
         let err = read_capped(&out, &tmp.path().join("in"), 10_000).unwrap_err();
         assert!(err.to_string().contains("unpacks to more than"), "{err}");
         assert!(read_capped(&out, &tmp.path().join("in2"), 20_000).is_ok());
         // A manifest naming a file in a .git folder.
-        m.ignored = vec![".git/config".into()];
+        set_files(&mut m, &[".git/config"]);
         put(&top.join(".git/config"), b"x");
-        let err = write(&m, None, Some(&top), &[], &out)
-            .and_then(|_| read(&out, &tmp.path().join("in3")));
+        let err =
+            write(&m, None, &top, &[], &out).and_then(|_| read(&out, &tmp.path().join("in3")));
         assert!(err.is_err());
     }
 
@@ -908,13 +917,13 @@ mod tests {
             (t, PathBuf::from(format!("projects/{SID}.jsonl"))),
         ];
         let mut m = manifest();
-        m.ignored = vec!["data.bin".into()];
+        set_files(&mut m, &["data.bin"]);
         let out = tmp.path().join("p.tar.zst");
         let err = write_capped(
             &m,
             Some(&bundle),
             Some(&top),
-            &m.ignored,
+            &files(&m),
             &conv,
             &[],
             &out,
@@ -933,7 +942,7 @@ mod tests {
             &m,
             Some(&bundle),
             Some(&top),
-            &m.ignored,
+            &files(&m),
             &conv,
             &[],
             &out,

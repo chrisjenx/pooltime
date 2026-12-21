@@ -1496,7 +1496,14 @@ mod tests {
         let version = format!("{a}.{b}.{c}");
         let caps = [
             STARTS,
-            &[capability::STOP, capability::REMOVE, capability::MOVE],
+            &[
+                capability::STOP,
+                capability::REMOVE,
+                capability::MOVE,
+                capability::MOVE_CHECK,
+                capability::MOVE_TREE,
+                capability::MOVE_GIT_SSH,
+            ],
         ]
         .concat();
         let mut m1 = machine(&caps, true);
@@ -1505,11 +1512,37 @@ mod tests {
         m1.sessions = vec![s];
         m1.cc_version = Some(version.clone());
         let mut m2 = machine(&caps, true);
-        m2.cc_version = Some(version);
+        m2.cc_version = Some(version.clone());
+        // mini-3 runs a pooltime from before move v2.
+        let mut m3 = machine(
+            &[
+                STARTS,
+                &[capability::STOP, capability::REMOVE, capability::MOVE],
+            ]
+            .concat(),
+            true,
+        );
+        m3.cc_version = Some(version);
         {
             let mut reg = state.registry();
             reg.report("mini-1", m1, Instant::now());
             reg.report("mini-2", m2, Instant::now());
+            reg.report("mini-3", m3, Instant::now());
+        }
+        // To a machine too old to move with: refused, naming it (an error when moving; a
+        // check answers its blocking finding).
+        for check in [false, true] {
+            let r = move_call(
+                &state,
+                &laptop,
+                json!({"to": "mini-3", "session": "s-1111", "check": check}),
+            )
+            .await;
+            assert_eq!(r["isError"], !check, "{r}");
+            assert!(
+                result_text(&r).contains("mini-3 needs a newer pooltime (update the fleet)"),
+                "{r}"
+            );
         }
         let r = move_call(
             &state,
@@ -1531,18 +1564,6 @@ mod tests {
         )
         .await;
         assert_eq!(r["isError"], true, "{r}");
-        // Only checking, against a machine that can't check: said, never passed.
-        let r = move_call(
-            &state,
-            &laptop,
-            json!({"to": "mini-2", "session": "s-1111", "check": true}),
-        )
-        .await;
-        assert_eq!(r["isError"], true, "{r}");
-        assert!(
-            result_text(&r).contains("checking a move needs a newer pooltime on mini-2"),
-            "{r}"
-        );
     }
 
     /// Answer every command queued for `machine` with `answer`, until the test ends.
@@ -1581,6 +1602,8 @@ mod tests {
                 capability::REMOVE,
                 capability::MOVE,
                 capability::MOVE_CHECK,
+                capability::MOVE_TREE,
+                capability::MOVE_GIT_SSH,
             ],
         ]
         .concat();
@@ -1649,7 +1672,16 @@ mod tests {
         let _laptop = with_sessions(&state);
         let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
         let version = format!("{a}.{b}.{c}");
-        let caps = [STARTS, &[capability::MOVE, capability::MOVE_CHECK]].concat();
+        let caps = [
+            STARTS,
+            &[
+                capability::MOVE,
+                capability::MOVE_CHECK,
+                capability::MOVE_TREE,
+                capability::MOVE_GIT_SSH,
+            ],
+        ]
+        .concat();
         let mut m1 = machine(&caps, true);
         let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
         s.cwd = "/Users/me/git/app".into();
@@ -1721,7 +1753,16 @@ mod tests {
         let _laptop = with_sessions(&state);
         let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
         let version = format!("{a}.{b}.{c}");
-        let caps = [STARTS, &[capability::MOVE, capability::MOVE_CHECK]].concat();
+        let caps = [
+            STARTS,
+            &[
+                capability::MOVE,
+                capability::MOVE_CHECK,
+                capability::MOVE_TREE,
+                capability::MOVE_GIT_SSH,
+            ],
+        ]
+        .concat();
         let mut m1 = machine(&caps, true);
         let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
         s.cwd = "/Users/me/git/app".into();
