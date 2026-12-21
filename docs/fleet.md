@@ -1599,12 +1599,15 @@ that works:
    target says so through the fleet server, and the source pushes the commits, never the work in
    progress, to a temporary branch `pooltime/move/<move id>` (named after the move, never the
    session, since the repo may be public), with `--no-verify`, forced only onto that branch. It
-   never touches the session's own branches on the remote. The target waits up to 5 minutes for
-   the answer, fetches the branch, checks the session's commit is there and deletes the branch.
+   never touches the session's own branches on the remote. The target waits for the answer up
+   to 9 minutes, longer than the source may take to push, fetches the branch, checks the
+   session's commit is there and deletes the branch.
    A source whose pack couldn't carry the commits and that has no ssh way pushes the branch at
    once. The source notes every temporary branch it pushes, with its repo, and deletes any that
    is left before it removes the session's worktree, when the move is given up, and each time
-   its agent starts, until it is gone; one it can't delete is named in the move's note.
+   its agent starts, until it is gone; one it can't delete is named in the move's note. A push
+   still under way when the move ends or is given up keeps its note, and deletes the branch
+   itself once it lands.
 
 The step's detail says how the commits went: `mini-1 fetches the commits from here over ssh`,
 `commits pushed to mini-1 over ssh`, `the commits go in the pack`, `the commits are on the git

@@ -4463,6 +4463,64 @@ async fn git_a_bundle_too_big_for_the_pack_goes_with_git_alone() {
 }
 
 #[tokio::test]
+async fn git_an_abort_during_a_slow_push_deletes_the_branch_once_it_lands() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    assert_eq!(up.step, MoveStep::Uploaded);
+    let id = w.move_id();
+    // The remote holds a push (not a delete) until the gate opens, and notes one that landed.
+    let (gate, landed) = (w.root.join("gate"), w.root.join("landed"));
+    let hooks = origin(&w).join("hooks");
+    for (name, body) in [
+        (
+            "pre-receive",
+            format!(
+                "#!/bin/sh\nwhile read old new ref; do\n  case \"$new\" in\n    0000000000000000000000000000000000000000) ;;\n    *) while [ ! -f '{}' ]; do sleep 0.05; done ;;\n  esac\ndone\n",
+                gate.display()
+            ),
+        ),
+        (
+            "post-receive",
+            format!(
+                "#!/bin/sh\nwhile read old new ref; do\n  case \"$new\" in\n    0000000000000000000000000000000000000000) ;;\n    *) touch '{}' ;;\n  esac\ndone\n",
+                landed.display()
+            ),
+        ),
+    ] {
+        std::fs::write(hooks.join(name), body).unwrap();
+        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    // The target asked; the source's push hangs on the remote.
+    source::git_push(&w.src.ctx, &id).unwrap();
+    let ledger = w.src.ctx.state_dir.join("moves/temp-branches.ledger");
+    let began = std::time::Instant::now();
+    while !ledger.exists() {
+        assert!(began.elapsed() < Duration::from_secs(10), "no ledger entry");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Given up meanwhile: its sweep finds nothing yet, and keeps the entry of the push.
+    abort(&w.src.ctx, &id).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Aborted);
+    assert!(ledger.exists(), "the entry of a push under way was dropped");
+    assert_eq!(temp_branches(&w), "");
+    assert!(!landed.exists());
+    // The push lands late: it sweeps its own branch, and the entry goes only once it is gone.
+    std::fs::write(&gate, "").unwrap();
+    let began = std::time::Instant::now();
+    while ledger.exists() {
+        assert!(began.elapsed() < Duration::from_secs(15), "never swept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(landed.exists(), "the push never landed");
+    assert_eq!(temp_branches(&w), "");
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
 async fn git_a_failed_fetch_fails_the_unpack_and_leaves_nothing() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     // On the remote when packed (no bundle of the commits), gone from it since.

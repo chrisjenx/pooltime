@@ -417,6 +417,7 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                                     seen: packed.seen_on_remote,
                                     in_pack: packed.commits_in_pack,
                                 },
+                                Box::new(move_over(ctx, &rec.id)),
                             )
                             .await
                         }
@@ -1534,15 +1535,35 @@ pub fn git_push(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether move `id` is over here, or being given up: a push of its temporary branch that ends
+/// then sweeps it at once ([`gitssh::push_temp_then`]), as the move's own sweep may have run.
+fn move_over(ctx: &MoveCtx, id: &str) -> impl Fn() -> bool + Send + 'static {
+    let (moves, id) = (ctx.moves.clone(), id.to_owned());
+    move || {
+        moves
+            .get(&id)
+            .is_none_or(|r| r.finished() || r.step == MoveStep::Aborting)
+    }
+}
+
 async fn git_push_drive(ctx: &MoveCtx, id: &str) {
     let Some(rec) = ctx.moves.get(id) else {
         return;
     };
     let answer = match rec.code.clone().filter(|c| c.top.is_dir()) {
         Some(code) => {
-            let (state, mid) = (ctx.state_dir.clone(), id.to_owned());
+            let (state, mid, over) = (ctx.state_dir.clone(), id.to_owned(), move_over(ctx, id));
+            // Not cut off by an abort (a blocking task): it sweeps its branch itself if the move
+            // is over when it ends.
             tokio::task::spawn_blocking(move || {
-                gitssh::remote_push(&state, &code.top, &code.head, code.branch.as_deref(), &mid)
+                gitssh::remote_push(
+                    &state,
+                    &code.top,
+                    &code.head,
+                    code.branch.as_deref(),
+                    &mid,
+                    &over,
+                )
             })
             .await
             .unwrap_or_else(|e| GitPushed {

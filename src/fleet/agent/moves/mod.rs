@@ -300,7 +300,9 @@ impl Default for Timing {
             // Three tries over about a minute (20 s, then 40 s).
             cleanup_tries: 3,
             cleanup_backoff: Duration::from_secs(20),
-            git_answer_wait: Duration::from_secs(5 * 60),
+            // Longer than the source may take to answer, so the target never gives up on a
+            // push still under way.
+            git_answer_wait: gitssh::ANSWER_WITHIN,
             pack_max: pack::PACK_MAX,
         }
     }

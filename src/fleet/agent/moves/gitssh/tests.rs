@@ -469,7 +469,7 @@ fn on_the_remote_is_what_the_remote_says_now_not_a_stale_tracking_branch() {
     assert!(!on_remote(&t.wt, &code.head, "origin").unwrap());
     assert!(!seen_on_remote(&t.wt, &code.head, Some("feat")));
     // So the source pushes the temporary branch when asked.
-    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID);
+    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID, &|| false);
     assert_eq!(a.how, GitRemote::Pushed, "{a:?}");
     assert_eq!(
         git(
@@ -488,7 +488,7 @@ fn a_commit_on_the_remote_needs_no_push_and_a_remote_that_takes_none_is_said() {
     let code = t.pinned(false);
     git(&t.wt, &["push", "-q", "origin", "feat"]);
     assert!(on_remote(&t.wt, &code.head, "origin").unwrap());
-    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID);
+    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID, &|| false);
     assert_eq!(a.how, GitRemote::OnRemote);
     assert!(refs(&t.origin, "refs/heads/pooltime/").is_empty());
     // No such remote: no push, said.
@@ -639,6 +639,7 @@ async fn the_source_publishes_nothing_while_the_fleet_carries_the_commits() {
                 &t.wt,
                 &plan(way),
                 Carried { seen, in_pack },
+                Box::new(|| false),
             )
             .await
         }
@@ -755,7 +756,7 @@ async fn ssh_failing_the_target_asks_for_the_remote_then_takes_the_bundle() {
     let b = bring_for(&t, &code, GitWay::Fetch, &dir, &none);
     assert!(matches!(bring(&b, None).await.unwrap(), Brought::Ask));
     // It pushed the temporary branch: fetched from there, and deleted.
-    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID);
+    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID, &|| false);
     assert_eq!(a.how, GitRemote::Pushed);
     let how = after_asking(&b, Some(&a)).await.unwrap();
     assert!(

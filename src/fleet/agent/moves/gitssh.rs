@@ -446,6 +446,11 @@ const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The longest a delete of a temporary branch (or a dry run) may take.
 const REMOTE_SHORT: Duration = Duration::from_secs(60);
+/// The longest the source may take to answer the target's ask for the commits on the git
+/// remote ([`remote_push`]: `ls-remote`, then the push), with room for the answer's way through
+/// the server: the target waits this long ([`super::Timing::git_answer_wait`]).
+pub const ANSWER_WITHIN: Duration =
+    Duration::from_secs(LS_REMOTE_TIMEOUT.as_secs() + REMOTE_TIMEOUT.as_secs() + 3 * 60);
 
 /// git for the git remote in `dir`: never prompting, ssh in batch mode.
 fn remote_git(dir: &Path) -> std::process::Command {
@@ -689,6 +694,26 @@ fn ledger_write(path: &Path, list: &[Pushed]) -> Result<()> {
         .context("keeping the list of temporary branches")
 }
 
+/// The temporary branches being pushed now, by agent folder and move: a sweep leaves their
+/// ledger entries alone (the branch may land after it looked). In memory only: after a restart
+/// no push is under way.
+fn in_flight() -> std::sync::MutexGuard<'static, std::collections::HashSet<(PathBuf, String)>> {
+    static SET: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    SET.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Add `entry` to the ledger at `path` unless it is there (the ledger lock held).
+fn ledger_add(path: &Path, entry: &Pushed) -> Result<()> {
+    let mut list = ledger_read(path);
+    if !list.contains(entry) {
+        list.push(entry.clone());
+        ledger_write(path, &list)?;
+    }
+    Ok(())
+}
+
 /// Push `head` of the checkout `top` to move `move_id`'s temporary branch on the git remote
 /// `remote` (`--no-verify`; forced, as the branch is the move's own), noted first in the
 /// agent's ledger (`state_dir`) so it is swept even if this is cut off.
@@ -699,36 +724,63 @@ pub fn push_temp(
     head: &str,
     move_id: &str,
 ) -> Result<()> {
+    push_temp_then(state_dir, top, remote, head, move_id, &|| false)
+}
+
+/// [`push_temp`], marked in flight while it runs (a [`sweep`] keeps its ledger entry), and
+/// noted again once it ended, whatever came of it. When `over` then says the move is over (it
+/// ended or is being given up while the push ran, its sweep maybe done already), the branch is
+/// swept at once, so one that landed late doesn't stay.
+pub fn push_temp_then(
+    state_dir: &Path,
+    top: &Path,
+    remote: &str,
+    head: &str,
+    move_id: &str,
+    over: &dyn Fn() -> bool,
+) -> Result<()> {
     if !record::valid_id(move_id) {
         bail!("not a move id");
     }
     if !remote_name_ok(remote) {
         bail!("not a remote's name");
     }
-    let git_dir = common_dir(top)?;
+    let entry = Pushed {
+        move_id: move_id.to_owned(),
+        git_dir: common_dir(top)?,
+        remote: remote.to_owned(),
+    };
+    let dir = state_dir.join(DIR);
+    let path = dir.join(LEDGER);
+    let key = (state_dir.to_path_buf(), move_id.to_owned());
     {
         let _l = ledger_lock();
-        let dir = state_dir.join(DIR);
         crate::fleet::tls::create_private_dir(&dir)?;
-        let path = dir.join(LEDGER);
-        let mut list = ledger_read(&path);
-        let entry = Pushed {
-            move_id: move_id.to_owned(),
-            git_dir,
-            remote: remote.to_owned(),
-        };
-        if !list.contains(&entry) {
-            list.push(entry);
-            ledger_write(&path, &list)?;
-        }
+        ledger_add(&path, &entry)?;
+        in_flight().insert(key.clone());
     }
     let spec = format!("+{head}:refs/heads/{}", temp_branch(move_id));
-    remote_run(
+    let pushed = remote_run(
         top,
         &["push", "-q", "--no-verify", "--", remote, &spec],
         REMOTE_TIMEOUT,
     )
-    .map(drop)
+    .map(drop);
+    {
+        let _l = ledger_lock();
+        in_flight().remove(&key);
+        // A sweep that ran meanwhile may have dropped it.
+        if let Err(e) = ledger_add(&path, &entry) {
+            tracing::warn!(move_id, "{e:#}");
+        }
+    }
+    if over() {
+        let swept = sweep(state_dir, &|m| m == move_id);
+        if !swept.left.is_empty() {
+            tracing::warn!(move_id, branch = %temp_branch(move_id), "a move given up while its commits were pushed: its temporary branch stays until the agent's next start");
+        }
+    }
+    pushed
 }
 
 /// Delete move `move_id`'s temporary branch on the git remote named `remote` of `dir`: done
@@ -769,7 +821,13 @@ pub fn sweep(state_dir: &Path, done: &dyn Fn(&str) -> bool) -> Swept {
     };
     let mut swept = Swept::default();
     let mut gone = Vec::new();
+    let pushing = |p: &Pushed| in_flight().contains(&(state_dir.to_path_buf(), p.move_id.clone()));
     for p in list.iter().filter(|p| done(&p.move_id)) {
+        if pushing(p) {
+            // Its push sweeps it once it ends, if the move is over by then.
+            tracing::info!(move_id = %p.move_id, "a move's temporary branch is being pushed: swept once the push ends");
+            continue;
+        }
         let deleted = if p.git_dir.is_dir() {
             delete_temp(&p.git_dir, &p.remote, &p.move_id)
         } else {
@@ -787,7 +845,8 @@ pub fn sweep(state_dir: &Path, done: &dyn Fn(&str) -> bool) -> Swept {
     if !gone.is_empty() {
         let _l = ledger_lock();
         let mut now = ledger_read(&path);
-        now.retain(|p| !gone.contains(p));
+        // One pushed again since it was deleted stays.
+        now.retain(|p| !gone.contains(p) || pushing(p));
         if let Err(e) = ledger_write(&path, &now) {
             tracing::warn!("{e:#}");
         }
@@ -832,6 +891,7 @@ pub async fn send(
     top: &Path,
     plan: &crate::fleet::proto::GitPlan,
     carried: Carried,
+    over: Box<dyn Fn() -> bool + Send>,
 ) -> String {
     let in_pack = if carried.in_pack {
         "; they are in the pack too"
@@ -891,7 +951,7 @@ pub async fn send(
     let branch = code.branch.clone();
     let pushed = tokio::task::spawn_blocking(move || {
         let remote = super::git::remote_of(&t, branch.as_deref());
-        push_temp(&s, &t, &remote, &head, &mid)
+        push_temp_then(&s, &t, &remote, &head, &mid, &*over)
     })
     .await
     .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
@@ -918,6 +978,7 @@ pub fn remote_push(
     head: &str,
     branch: Option<&str>,
     move_id: &str,
+    over: &dyn Fn() -> bool,
 ) -> GitPushed {
     if seen_on_remote(top, head, branch) {
         return GitPushed {
@@ -926,7 +987,7 @@ pub fn remote_push(
         };
     }
     let remote = super::git::remote_of(top, branch);
-    match push_temp(state_dir, top, &remote, head, move_id) {
+    match push_temp_then(state_dir, top, &remote, head, move_id, over) {
         Ok(()) => GitPushed {
             how: GitRemote::Pushed,
             note: None,
