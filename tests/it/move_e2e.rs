@@ -443,7 +443,7 @@ async fn e2e_whole_tree() {
     );
 
     let id = move_done(&rig, &s, "mini-1").await;
-    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    let there = rig.runs_there(&s.sid, &rig.mini).await;
     assert_eq!(there, rig.mini.repo().join(".claude/worktrees/feat"));
     rig.has_wip(&there);
     assert!(!there.join("notes/deploy.local.sh").exists());
@@ -475,6 +475,9 @@ async fn e2e_whole_tree() {
         "a note in build output\n"
     );
     assert!(!rig.laptop.fleet.join(format!("moves/{id}.left")).exists());
+    // The kept copy's stopped job is still listed on the laptop, never running again.
+    let row = rig.laptop.row(&s.sid).await.unwrap().expect("the kept job");
+    assert!(!row["pid"].is_number(), "{row}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

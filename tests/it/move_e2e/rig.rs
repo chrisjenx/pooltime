@@ -787,6 +787,19 @@ impl Rig {
     /// The session runs on `to` (per `claude agents` there: a row with a process) and is no
     /// longer listed on `from`; the folder it runs in on `to`.
     pub async fn runs_on(&self, sid: &str, to: &Machine, from: &Machine) -> PathBuf {
+        let folder = self.runs_there(sid, to).await;
+        self.wait(
+            &format!("the session gone from {}", from.name),
+            SESSION_WAIT,
+            async |_| from.row(sid).await.ok()?.is_none().then_some(()),
+        )
+        .await;
+        folder
+    }
+
+    /// The session runs on `to` (a row with a process there); the folder it runs in. The old
+    /// machine may still list it (a kept copy).
+    pub async fn runs_there(&self, sid: &str, to: &Machine) -> PathBuf {
         let row = self
             .wait(
                 &format!("the session running on {}", to.name),
@@ -800,12 +813,6 @@ impl Rig {
                 },
             )
             .await;
-        self.wait(
-            &format!("the session gone from {}", from.name),
-            SESSION_WAIT,
-            async |_| from.row(sid).await.ok()?.is_none().then_some(()),
-        )
-        .await;
         PathBuf::from(row["cwd"].as_str().unwrap_or_default())
     }
 
