@@ -167,15 +167,19 @@ pooltime puts text into every Claude Code session it serves. When a change alter
 can do or should do, update the text that describes it in the same PR, and keep each piece short:
 it is read by every session, in every project.
 
-| Text | Where | Notes |
-|---|---|---|
-| Fleet rule (`rules/pooltime-fleet.md`) | `FLEET_RULE_TEXT`, `src/fleet/agent/share.rs` | add the old text's sha256 to `FLEET_RULE_PAST` whenever it changes, or installed copies stop updating |
-| Paths rule (`rules/portable-paths.md`) | `PATHS_RULE_TEXT`, same file | written once; never updated |
-| Auto mode guard rules | `auto()`, `src/secrets/guard.rs` | put the old text in the rule's `old` list (or a v1 template for the SSH environment rule) so it is replaced in place |
-| Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` | |
-| Pool MCP instructions | `src/mcp/mod.rs` | |
-| Plugin skills (`/pooltime:*`) | `plugins/pooltime/skills/` | `audit` checks projects against the fleet rule: keep its checks in step |
-| Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) | |
+| Text | Where |
+|---|---|
+| Fleet rule (`rules/pooltime-fleet.md`) | `FLEET_RULE_TEXT`, `src/fleet/agent/share.rs` |
+| Paths rule (`rules/portable-paths.md`, written once) | `PATHS_RULE_TEXT`, same file |
+| Auto mode guard rules | `auto()`, `src/secrets/guard.rs` |
+| Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` |
+| Pool MCP instructions | `src/mcp/mod.rs` |
+| Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
+| Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
+
+Installed copies of the fleet rule and the guard rules are upgraded only from texts pooltime
+knows: a test pins each current text and fails when it changes, saying where the old one goes
+(`FLEET_RULE_PAST`, or the rule's `old` list).
 
 ## Releasing
 

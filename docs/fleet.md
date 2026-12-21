@@ -3427,15 +3427,10 @@ marker and filled back in on each machine, so paths fit every machine.
 lasting paths relative to the repo or with `~`/`$HOME`, never as an absolute home path. It is added
 once; edit or delete it as you like.
 
-**Fleet rule:** sharing also adds `rules/pooltime-fleet.md`, so every session, in any project,
-knows how to live on the fleet: every machine and checkout is temporary, the owner's laptop too
-(local only means the owner can watch); what must outlast the session goes to git, the project's
-issue tracker, project memory or Bitwarden; keys come from [`pooltime secrets`](secrets.md)
-rather than the machine's disk; sign-ins arrive from the laptop; the fleet tools start, move and
-end sessions, and `SendMessage` reaches a session on any machine; emulators, simulators and
-browsers run headless where nobody watches; a session cleans up what it made (worktrees, build
-output, processes, the sessions it started) once it has kept what should last; and `pooltime ssh`
-reaches the other machines. A new pooltime brings its newer text while the file still holds text
+**Fleet rule:** sharing also adds `rules/pooltime-fleet.md` (`FLEET_RULE_TEXT` in
+`src/fleet/agent/share.rs`), which tells every session, in any project, how to live on the fleet:
+machines are temporary, where lasting work goes, keys, sign-ins, sessions, headless tools,
+cleaning up, and other machines. A new pooltime brings its newer text while the file still holds text
 pooltime wrote; once you edit or delete it, it is left alone, also by a machine that joins or is
 rebuilt later. Through the fleet server only the seed writes it (the others get it through sync),
 once its profile has a `rules` folder (`pooltime agent share --server --seed`, and answering
@@ -3966,8 +3961,8 @@ every profile it serves) and `pooltime secrets guard` add these `autoMode` rules
   `sftp` or `rsync` (the fleet tokens and SSH host key in `~/.pooltime/fleet`, the Bitwarden
   login, `~/.ssh`, keychains, `.env` files, cloud and tool credentials, Claude Code
   credentials, or the environment there), and starting an agent on another machine with its
-  permission checks off. A `Read(...)` deny rule can't reach a file on another machine, so this rule is what stops
-  it.
+  permission checks off. A `Read(...)` deny rule can't reach a file on another machine, so this
+  rule is what stops it.
 
 The rules are deliberately short: auto mode's own defaults already cover the rest, and these only
 add what it can't know (which hosts are fleet machines, and that a command there counts as one

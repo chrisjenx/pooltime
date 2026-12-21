@@ -220,18 +220,12 @@ against them:
   The exception matters: nothing, not the `allow` rule or what you say, overrides a `hard_deny`,
   so without it the classifier could block `pooltime secrets run` itself.
 
-**SSH rules.** The same lists also get four rules for shells on other fleet machines
-([Sessions and the classifier](fleet.md#sessions-and-the-classifier)), so a command run there over
-`ssh` is judged like one run here: the `environment` one names the fleet machines (every one,
-written in by `pooltime ssh setup` and kept up to date there), the `allow` one lets commands
-there serve the task, the `soft_deny` one holds back commands unrelated to the task and changes
-to that machine's setup (and running Claude Code there in another profile), and the `hard_deny`
-one treats reading, printing or moving secrets on or between machines over SSH as exfiltration. A deny rule can't reach a remote file, so that rule is what covers `ssh mini-1
-cat ~/.pooltime/secrets/creds`. `pooltime ssh setup` adds all the guard rules too. Secrets reach
-other machines only through `pooltime secrets` and the Deploy collection, never over SSH.
-
-All the rules are kept short on purpose: auto mode's defaults cover the rest. An older, longer
-text pooltime wrote is replaced in place.
+**SSH rules.** The same lists also get four rules for shells on other fleet machines, so a
+command run there over `ssh` is judged like one run here; see
+[Sessions and the classifier](fleet.md#sessions-and-the-classifier). A deny rule can't reach a
+remote file, so their `hard_deny` is what covers `ssh mini-1 cat ~/.pooltime/secrets/creds`.
+`pooltime ssh setup` adds all the guard rules too. Secrets reach other machines only through
+`pooltime secrets` and the Deploy collection, never over SSH.
 
 How they are added:
 

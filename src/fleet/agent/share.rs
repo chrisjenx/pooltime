@@ -58,20 +58,17 @@ A missing key: ask the user to add it from their own machine (`pooltime secrets 
 **Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
-**Sessions.** `fleet_start` starts a session on another machine; `fleet_move` (or `/pooltime:move`)
-moves this one with its conversation, uncommitted work and schedules; `fleet_stop` and
-`fleet_remove` end sessions. To ask another session for something or hand it work, on any
-machine, `SendMessage` it by the name `ListAgents` prints; it can answer the same way.
+**Sessions.** The `pooltime-fleet` tools start, move (`/pooltime:move`) and end sessions on any
+machine, and `SendMessage` reaches a session on any machine: ask it for something or hand it work.
 
 **Clean up after yourself.** When a piece of work is done or merged, first keep what should last
 (above), then remove what you made: your worktrees and branches, build output, scratch files,
 background processes, emulators and dev servers, and the sessions you started (`fleet_remove`).
-pooltime's own cleanup is only a backstop: you know what was worth keeping, it doesn't.
+pooltime's own cleanup is only a backstop.
 
-**Run headless where nobody watches.** On a machine the user isn't at (a `remote` one in
-`fleet_machines`), start emulators, simulators and browsers without a window
-(`emulator -no-window`, `xcrun simctl boot` without opening Simulator.app, `--headless`): nobody
-would see the screen, and it saves memory and CPU. Show a window only where the user watches.
+**Run headless where nobody watches.** On a `remote` machine (see `fleet_machines`), run
+emulators, simulators and browsers without a window (`emulator -no-window`, `xcrun simctl boot`
+without Simulator.app, `--headless`); it saves memory and CPU.
 
 **Other machines.** `pooltime ssh <machine> -- <cmd>` runs a command on another fleet machine, and
 `scp`/`rsync` to `<machine>.pooltime` copy files, for the task at hand and never for secrets.
@@ -1040,6 +1037,22 @@ pub(super) fn set_key(v: &mut Value, key: &str, x: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fleet_rule_stays_short_and_keeps_its_old_text() {
+        // Every session reads it.
+        assert!(
+            FLEET_RULE_TEXT.len() < 3000,
+            "{} bytes",
+            FLEET_RULE_TEXT.len()
+        );
+        // Changed the text? Add the old text's sha256 (this value) to `FLEET_RULE_PAST`, or
+        // installed copies stop updating; then update the hash here.
+        assert_eq!(
+            crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
+            "a495963a85e95301b9a39b732a08355b737ae757144a536ae86129c1337c225c"
+        );
+    }
 
     struct Fx {
         _tmp: tempfile::TempDir,
