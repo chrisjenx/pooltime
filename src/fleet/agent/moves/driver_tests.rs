@@ -4012,6 +4012,7 @@ fn git_ship(w: &World, other: &str, pooltime: &str) -> ship::Ship {
                 name: other.into(),
                 host_key: crate::fleet::ssh::hostkey::public_from_bytes([7; 32]),
                 online: true,
+                location: None,
             }],
             "me".into(),
         ),
