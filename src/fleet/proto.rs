@@ -1952,7 +1952,8 @@ pub struct GitPushed {
 /// What a move's source asks of the git transport ([`Command::MoveStart`]'s `git`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitPlan {
-    /// The way to take first; the source falls back to the git remote by itself.
+    /// The way to take first, as the check found it ([`GitWay::Unknown`] when no check said);
+    /// the move falls back to the git remote, then the pack's bundle, by itself.
     pub way: GitWay,
     /// The target's name for the session's repo (where [`GitWay::Push`] pushes).
     #[serde(default, skip_serializing_if = "Option::is_none")]

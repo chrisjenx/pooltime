@@ -251,9 +251,9 @@ pub(crate) fn start_move(
         rec.tree = [&rec.from, &rec.to]
             .iter()
             .all(|m| reg.has_capability(m, capability::MOVE_TREE));
-        // The commits go with git when both ends can: fetched by the target when the source
-        // takes shells from it, pushed by the source when the target takes shells from it and
-        // has the repo, else through the git remote.
+        // The commits go with git when both ends can. The routes trust allows are what the
+        // check probes (the target fetching from the source, the source pushing into the
+        // target when it has the repo); the way is what the check found, never trust alone.
         if [&rec.from, &rec.to]
             .iter()
             .all(|m| reg.has_capability(m, capability::MOVE_GIT_SSH))
