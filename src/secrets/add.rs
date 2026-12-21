@@ -461,7 +461,8 @@ const STEPS_WAIT: u32 = 300;
 /// The watchdog: the session key read from the pipe and put in the environment only for `bw lock`
 /// and `bw status`, never in an argv or a long-lived process's environment. Then `+PID` and
 /// `-PID` lines ([`Steps`]) until this process's end of the pipe closes (on its exit, or its
-/// death). `$0` is `bw`, `$1` the wait in tenths of a second.
+/// death). `$0` is `bw`, `$1` the wait in tenths of a second. Plain POSIX sh: `/bin/sh` is
+/// dash on Debian and Ubuntu, whose `kill` takes no `--` and no `-s` before a process group.
 const WATCHDOG: &str = r#"IFS= read -r s
 p=' '
 while IFS= read -r l; do
@@ -472,8 +473,8 @@ while IFS= read -r l; do
 done
 n=0
 for x in $p; do
-  while kill -0 -- "-$x" 2>/dev/null; do
-    if [ "$n" -ge "$1" ]; then kill -s KILL -- "-$x" 2>/dev/null; break; fi
+  while kill -0 "-$x" 2>/dev/null; do
+    if [ "$n" -ge "$1" ]; then kill -9 "-$x" 2>/dev/null; break; fi
     sleep 0.1; n=$((n+1))
   done
 done
@@ -488,8 +489,12 @@ impl LockWatchdog {
     }
 
     fn start_waiting(owner: &OwnerBw, tenths: u32) -> Option<LockWatchdog> {
+        Self::start_in(owner, tenths, Path::new("/bin/sh"))
+    }
+
+    fn start_in(owner: &OwnerBw, tenths: u32, sh: &Path) -> Option<LockWatchdog> {
         use std::os::unix::process::CommandExt;
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new(sh);
         owner_env(&mut cmd, &owner.private_state).ok()?;
         cmd.args(["-c", WATCHDOG])
             .arg(&owner.bw)
@@ -1649,40 +1654,81 @@ esac
         assert!(!log.contains("create item"), "{log}");
     }
 
+    /// The shells the watchdog may meet: `/bin/sh` here, and dash and bash where installed
+    /// (`/bin/sh` is dash on Debian and Ubuntu, bash on macOS).
+    fn shells() -> Vec<&'static Path> {
+        ["/bin/sh", "/bin/dash", "/bin/bash"]
+            .into_iter()
+            .map(Path::new)
+            .filter(|p| p.exists())
+            .collect()
+    }
+
     /// A step still running after the wait is killed, and the vault locked all the same.
     #[test]
     fn a_step_that_never_ends_is_killed_after_the_wait_then_the_vault_locked() {
-        let (t, mut owner) = stub();
-        std::fs::write(t.path().join("slow-step"), "60").unwrap();
-        owner.session = Secret::new("UNLOCKED-SESSION-FAKE");
-        owner.given = false;
-        let dog = LockWatchdog::start_waiting(&owner, 10).expect("started");
-        let started = std::time::Instant::now();
-        let log = std::thread::scope(|s| {
-            let step = s.spawn(|| owner.run(&["list", "items"], None));
-            log_until(&t, "list items waiting");
-            // This process "dies" with the step running.
-            owner.steps.close();
-            let log = log_until(&t, "argv: status");
-            // Killed (in its group, the stub's sleep with it), so the step's wait ends at once.
-            assert!(!step.join().unwrap().unwrap().ok);
-            log
-        });
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "{:?}",
-            started.elapsed()
-        );
-        assert!(!log.contains("list items ended"), "{log}");
-        assert!(
-            log.ends_with(
-                "argv: lock | session=UNLOCKED-SESSION-FAKE\n\
-             argv: status | session=UNLOCKED-SESSION-FAKE\n"
-            ),
-            "{log}"
-        );
-        assert!(t.path().join("vault-locked").exists());
-        drop(dog);
+        for sh in shells() {
+            let (t, mut owner) = stub();
+            std::fs::write(t.path().join("slow-step"), "60").unwrap();
+            owner.session = Secret::new("UNLOCKED-SESSION-FAKE");
+            owner.given = false;
+            let dog = LockWatchdog::start_in(&owner, 10, sh).expect("started");
+            let started = std::time::Instant::now();
+            let (log, ok) = std::thread::scope(|s| {
+                let step = s.spawn(|| owner.run(&["list", "items"], None));
+                log_until(&t, "list items waiting");
+                // This process "dies" with the step running.
+                owner.steps.close();
+                let log = log_until(&t, "argv: status");
+                // Killed (in its group, the stub's sleep with it), so the step's wait ends.
+                (log, step.join().unwrap().unwrap().ok)
+            });
+            let sh = sh.display();
+            assert!(!ok, "{sh}: the step was not killed: {log}");
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{sh}: {:?}",
+                started.elapsed()
+            );
+            assert!(!log.contains("list items ended"), "{sh}: {log}");
+            assert!(
+                log.ends_with(
+                    "argv: lock | session=UNLOCKED-SESSION-FAKE\n\
+                     argv: status | session=UNLOCKED-SESSION-FAKE\n"
+                ),
+                "{sh}: {log}"
+            );
+            assert!(t.path().join("vault-locked").exists(), "{sh}");
+            drop(dog);
+        }
+    }
+
+    /// The watchdog waits for a running step to end before it locks, in every shell.
+    #[test]
+    fn the_watchdog_waits_for_a_running_step_in_every_shell() {
+        for sh in shells() {
+            let (t, mut owner) = stub();
+            std::fs::write(t.path().join("slow-step"), "1").unwrap();
+            owner.session = Secret::new("UNLOCKED-SESSION-FAKE");
+            owner.given = false;
+            let dog = LockWatchdog::start_in(&owner, 300, sh).expect("started");
+            let log = std::thread::scope(|s| {
+                let step = s.spawn(|| owner.run(&["list", "items"], None));
+                log_until(&t, "list items waiting");
+                owner.steps.close();
+                let log = log_until(&t, "argv: status");
+                assert!(step.join().unwrap().unwrap().ok);
+                log
+            });
+            let sh = sh.display();
+            let at = |s: &str| {
+                log.find(s)
+                    .unwrap_or_else(|| panic!("{sh}: no {s:?} in {log}"))
+            };
+            assert!(at("list items ended") < at("argv: lock"), "{sh}: {log}");
+            assert!(t.path().join("vault-locked").exists(), "{sh}");
+            drop(dog);
+        }
     }
 
     #[test]
