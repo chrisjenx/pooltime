@@ -12,6 +12,7 @@
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::super::links::{self, Target};
 use super::super::ui::{safe_url, tone_color};
@@ -39,8 +40,9 @@ impl Piece {
         }
     }
 
+    /// Its width on screen, as ratatui draws it (a wide character takes two columns).
     fn width(&self) -> usize {
-        self.text.chars().count()
+        self.text.width()
     }
 }
 
@@ -90,11 +92,11 @@ impl Linker<'_> {
             let to = link.as_ref().and_then(|addr| self.address(addr));
             let shown = match (&to, &link) {
                 // A label that looks like an address of its own shows where it really goes.
-                (Some((_, real)), Some(_)) if looks_like_address(&seg) && seg.trim() != real => {
-                    real.clone()
-                }
+                (Some((_, real)), Some(_)) if misleads(&seg, real) => real.clone(),
                 _ => seg,
             };
+            // A `file://` address is never shown as it is, only the path it names.
+            let shown = no_file_scheme(&shown);
             let to = to.map(|(to, _)| to);
             for (n, part) in shown.split(char::is_whitespace).enumerate() {
                 if n > 0 {
@@ -136,6 +138,8 @@ impl Linker<'_> {
     /// A word outside any markdown link: a web address, one of the session's PR numbers, or
     /// the file paths it holds, linked; the rest plain.
     fn bare(&self, word: &str) -> Word {
+        // A `file://` address shows as the path it names (and links as that path).
+        let word = &no_file_scheme(word);
         let lead_len = word
             .char_indices()
             .find(|(_, c)| !matches!(c, '(' | '<' | '"' | '\'' | '`'))
@@ -265,6 +269,67 @@ fn looks_like_address(label: &str) -> bool {
     l.contains("://") || l.starts_with('/') || l.starts_with("~/") || l.starts_with("www.")
 }
 
+/// Whether a link's label would mislead about where it goes (`real`, the address or the path
+/// it names): it reads as an address that isn't that one. A label like a host and path
+/// (`github.com/o/r/pull/9`) on a web link counts unless the link goes there.
+fn misleads(label: &str, real: &str) -> bool {
+    let l = label.trim();
+    if l == real {
+        return false;
+    }
+    if looks_like_address(l) {
+        return true;
+    }
+    let web = real.starts_with("https://") || real.starts_with("http://");
+    if !(web && looks_like_host(l)) {
+        return false;
+    }
+    let bare = |s: &str| {
+        let s = s.split_once("://").map_or(s, |(_, r)| r);
+        s.strip_prefix("www.").unwrap_or(s).to_ascii_lowercase()
+    };
+    let (l, real) = (bare(l), bare(real));
+    let goes_there = real.strip_prefix(&l).is_some_and(|rest| {
+        rest.is_empty() || l.ends_with('/') || rest.starts_with(['/', '?', '#'])
+    });
+    !goes_there
+}
+
+/// Whether `label` reads as a host, perhaps with a path: `github.com/o/r`, `example.org`.
+fn looks_like_host(label: &str) -> bool {
+    if label.is_empty() || label.contains(char::is_whitespace) {
+        return false;
+    }
+    let host = label.split('/').next().unwrap_or("");
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && parts
+            .last()
+            .is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// `text` with every `file://` address as the path it names: `file:///a/b` and
+/// `file://host/a/b` read `/a/b`.
+fn no_file_scheme(text: &str) -> String {
+    const SCHEME: &str = "file://";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.to_ascii_lowercase().find(SCHEME) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + SCHEME.len()..];
+        // The host, if any, up to the path.
+        let path_at = after
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(after.len());
+        rest = &after[path_at..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `text` with its markdown links as their labels, for reading (a sentence of it in a brief).
 pub fn plain_text(text: &str) -> String {
     segments(text).into_iter().map(|(t, _)| t).collect()
@@ -309,7 +374,8 @@ pub fn wrap(words: &[Word], width: usize, max: Option<usize>) -> Vec<Vec<Piece>>
             let mut row_used = 0;
             for p in word {
                 for c in p.text.chars() {
-                    if row_used == width {
+                    let cw = c.width().unwrap_or(0);
+                    if row_used + cw > width && !row.is_empty() {
                         lines.push(std::mem::take(&mut row));
                         row_used = 0;
                     }
@@ -320,7 +386,7 @@ pub fn wrap(words: &[Word], width: usize, max: Option<usize>) -> Vec<Vec<Piece>>
                             to: p.to.clone(),
                         }),
                     }
-                    row_used += 1;
+                    row_used += cw;
                 }
             }
             line = row;
@@ -346,8 +412,16 @@ pub fn wrap(words: &[Word], width: usize, max: Option<usize>) -> Vec<Vec<Piece>>
                 if room == 0 {
                     break;
                 }
-                let text: String = p.text.chars().take(room).collect();
-                room -= text.chars().count();
+                let mut text = String::new();
+                for c in p.text.chars() {
+                    let cw = c.width().unwrap_or(0);
+                    if cw > room {
+                        room = 0;
+                        break;
+                    }
+                    room -= cw;
+                    text.push(c);
+                }
                 kept.push(Piece { text, to: p.to });
             }
             // No dangling space before the mark.
@@ -560,6 +634,82 @@ mod tests {
         let words = l.words("[https://good.example](https://evil.example/x)");
         let shown: String = words.iter().flatten().map(|p| p.text.as_str()).collect();
         assert_eq!(shown, "https://evil.example/x");
+    }
+
+    #[test]
+    fn a_label_like_a_host_shows_the_real_address_unless_it_goes_there() {
+        let l = Linker::default();
+        let shown = |text: &str| -> String {
+            wrap(&l.words(text), 80, None)
+                .remove(0)
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect()
+        };
+        assert_eq!(
+            shown("[github.com/o/r/pull/9](https://evil.example)"),
+            "https://evil.example"
+        );
+        assert_eq!(
+            shown("[github.com](https://github.com.evil.example/)"),
+            "https://github.com.evil.example/"
+        );
+        // Where it goes: the label stays.
+        assert_eq!(
+            shown("[github.com/o/r/pull/9](https://github.com/o/r/pull/9)"),
+            "github.com/o/r/pull/9"
+        );
+        assert_eq!(shown("[the PR](https://evil.example)"), "the PR");
+    }
+
+    #[test]
+    fn a_file_address_never_shows_as_it_is() {
+        // Bare, and as a label with no link target to open it; then with a target.
+        let shown: String = Linker::default()
+            .words("see file:///home/u/a.txt and [file:///home/u/b.txt](file:///home/u/b.txt)")
+            .iter()
+            .flatten()
+            .map(|p| p.text.as_str())
+            .collect();
+        assert!(!shown.contains("file://"), "{shown}");
+        assert!(shown.contains("/home/u/a.txt"), "{shown}");
+        assert!(shown.contains("/home/u/b.txt"), "{shown}");
+        let target = Target::local("/home/u");
+        let l = Linker {
+            target: Some(&target),
+            prs: &[],
+        };
+        let words = l.words("see file:///home/u/a.txt now");
+        assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
+        assert_eq!(no_file_scheme("file://mini.lan/tmp/a.html"), "/tmp/a.html");
+    }
+
+    #[test]
+    fn link_columns_count_wide_characters_as_two() {
+        let l = Linker::default();
+        let words = l.words("✅ 完了 see [the PR](https://example.com/pull/9)");
+        let mut out = CardLines::default();
+        out.rich(
+            vec![Span::raw(" ")],
+            wrap(&words, 80, None).remove(0),
+            Style::new(),
+        );
+        let link = &out.links[0];
+        assert_eq!(link.text, "the PR");
+        // " " 1, "✅" 2, " " 1, "完了" 4, " see " 5.
+        assert_eq!(link.col, 13);
+        // Where ratatui draws it.
+        let before: usize = out.lines[0]
+            .spans
+            .iter()
+            .take_while(|s| s.content != "the PR")
+            .map(Span::width)
+            .sum();
+        assert_eq!(before, link.col);
+        // Wrapping counts them the same: 10 columns of wide characters are 5 of them.
+        let words = l.words("完了完了完了完了完了完了");
+        let lines = wrap(&words, 10, None);
+        assert_eq!(lines[0][0].text.chars().count(), 5);
     }
 
     #[test]

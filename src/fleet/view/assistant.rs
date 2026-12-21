@@ -49,7 +49,7 @@ pub const CARD_TRANSCRIPT_FETCH: u32 = 40;
 /// can't agree.
 const AGREE_AFTER: Duration = Duration::from_millis(400);
 /// The card is laid out no wider than this, however wide the terminal: prose stays readable.
-const CARD_WIDTH: usize = 120;
+pub(super) const CARD_WIDTH: usize = 120;
 /// Where the brief's text starts, after its labels (`Going on`, `Needs you`, …).
 const LABEL_W: usize = 13;
 /// What stands in the card for text the profile does not keep.
@@ -703,7 +703,9 @@ impl State {
 
     /// The input line's hint while a question, a note or a card is open, if any. `open`: what
     /// the card's session has open now; `rec`: what the card recommends.
-    fn hint(&self, open: Option<&Open>, rec: Option<&Rec>) -> Option<String> {
+    fn hint(&self, open: Option<&Open>, b: Option<&Brief>) -> Option<String> {
+        // `tab` steps the footer's picker while it is open: no "tab to …" then.
+        let rec = b.map(|b| &b.rec).filter(|_| self.picker.is_none());
         if let Some(c) = &self.confirm {
             // The reply that is waiting for `y`, so it is plain what would be sent.
             return Some(one_line(&c.text));
@@ -720,7 +722,7 @@ impl State {
         let Some(i) = item else {
             return Some("esc to go back".into());
         };
-        let (list, source) = self.card_picks(&i, open);
+        let (list, source) = self.card_picks(&i, open, b);
         match rec {
             Some(Rec::Say(_)) => {
                 return Some(match list.len() {
@@ -775,8 +777,9 @@ impl State {
         &self,
         open: Option<&Open>,
         level: Option<Level>,
-        rec: Option<&Rec>,
+        b: Option<&Brief>,
     ) -> Option<String> {
+        let rec = b.map(|b| &b.rec);
         self.card.as_ref()?;
         let item = self.card_item();
         let driving = item
@@ -807,7 +810,7 @@ impl State {
                 if !typed && rec.is_some_and(Rec::acts) {
                     keys.push("tab agree".into());
                 }
-                match self.card_picks(i, open).0.len() {
+                match self.card_picks(i, open, b).0.len() {
                     0 => {}
                     1 => keys.push("1 pick".into()),
                     n => keys.push(format!("1-{n} pick")),
@@ -842,9 +845,16 @@ impl State {
         Some(keys.join(" · "))
     }
 
-    /// [`picks`] for the open card's item.
-    fn card_picks(&self, i: &AItem, open: Option<&Open>) -> (Vec<String>, Source) {
-        picks(i, self.card.as_ref().and_then(|c| c.peek.as_ref()), open)
+    /// [`picks`] for the open card's item, with the reply its brief `b` recommends
+    /// ([`with_rec`]).
+    fn card_picks(
+        &self,
+        i: &AItem,
+        open: Option<&Open>,
+        b: Option<&Brief>,
+    ) -> (Vec<String>, Source) {
+        let (list, source) = picks(i, self.card.as_ref().and_then(|c| c.peek.as_ref()), open);
+        (with_rec(list, source, b), source)
     }
 
     /// Whether a reply is being written: on the card, or a "wrong" note.
@@ -972,6 +982,31 @@ fn picks(i: &AItem, peek: Option<&Peek>, open: Option<&Open>) -> (Vec<String>, S
         );
     }
     (ready_made(i, open), Source::ReadyMade)
+}
+
+/// The numbered answers with the reply brief `b` recommends: first, when it is none of them
+/// (not for the session's own options, which keep its numbers), and then without the ready-made
+/// reply the rule of thumb would have given in its place.
+fn with_rec(mut list: Vec<String>, source: Source, b: Option<&Brief>) -> Vec<String> {
+    let Some(Brief {
+        rec: Rec::Say(r),
+        rule_say,
+        ..
+    }) = b
+    else {
+        return list;
+    };
+    let key = answer_key(r);
+    if source == Source::Options || list.iter().any(|a| answer_key(a) == key) {
+        return list;
+    }
+    if let (Source::ReadyMade, Some(rs)) = (source, rule_say) {
+        let rule_key = answer_key(rs);
+        list.retain(|a| answer_key(a) != rule_key);
+    }
+    list.insert(0, r.clone());
+    list.truncate(9);
+    list
 }
 
 /// The card's peek when it is about this item, else `None`: never for a reply already sent;
@@ -1812,27 +1847,21 @@ impl App {
     }
 
     /// The recommended reply the empty reply line shows dim, as Claude Code shows its prompt
-    /// suggestion, and the hint after it: on a card that has one, while nothing is typed.
-    pub fn assistant_ghost(&self) -> Option<(String, String)> {
+    /// suggestion: on a card that has one, while nothing is typed and `tab` would agree (not
+    /// while the footer's picker, which `tab` steps, is open).
+    pub fn assistant_ghost(&self) -> Option<String> {
         let st = &self.assistant;
-        if st.confirm.is_some() || st.compose.is_some() || !st.draft.is_empty() {
+        if st.confirm.is_some()
+            || st.compose.is_some()
+            || st.picker.is_some()
+            || !st.draft.is_empty()
+        {
             return None;
         }
-        let (i, b) = self.card_brief()?;
-        let Rec::Say(text) = b.rec else {
-            return None;
-        };
-        let typing = st.card.as_ref().is_some_and(|c| c.typing);
-        let open = self.assistant_open_of(&i);
-        let n = st.card_picks(&i, open.as_ref()).0.len();
-        let tail = if typing {
-            "tab to agree".to_owned()
-        } else if n > 1 {
-            format!("tab to agree · 1-{n} to pick another · space to write your own")
-        } else {
-            "tab to agree · space to write your own".to_owned()
-        };
-        Some((text, tail))
+        match self.card_brief()?.1.rec {
+            Rec::Say(text) => Some(text),
+            _ => None,
+        }
     }
 
     /// Whether item `id` is listed under To check.
@@ -2636,7 +2665,8 @@ impl App {
         let open = self.assistant_open_of(&i);
         if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
             // A number fills the line with that answer (it isn't sent) and starts writing.
-            let (list, _) = self.assistant.card_picks(&i, open.as_ref());
+            let b = self.card_brief().map(|(_, b)| b);
+            let (list, _) = self.assistant.card_picks(&i, open.as_ref(), b.as_ref());
             if d as usize > list.len() {
                 return None;
             }
@@ -3270,10 +3300,10 @@ impl App {
     /// The input line's hint in the mode: what is being asked or written, else what `space`
     /// and `enter` do on the row under the cursor.
     pub fn assistant_placeholder(&self) -> String {
-        let rec = self.card_brief().map(|(_, b)| b.rec);
+        let b = self.card_brief().map(|(_, b)| b);
         if let Some(h) = self
             .assistant
-            .hint(self.assistant_card_open().as_ref(), rec.as_ref())
+            .hint(self.assistant_card_open().as_ref(), b.as_ref())
         {
             return h;
         }
@@ -3304,10 +3334,10 @@ impl App {
             .assistant
             .card_item()
             .map(|i| self.assistant_level_of(&i));
-        let rec = self.card_brief().map(|(_, b)| b.rec);
+        let b = self.card_brief().map(|(_, b)| b);
         if let Some(h) =
             self.assistant
-                .card_hint(self.assistant_card_open().as_ref(), level, rec.as_ref())
+                .card_hint(self.assistant_card_open().as_ref(), level, b.as_ref())
         {
             return h;
         }
@@ -3550,7 +3580,7 @@ impl App {
         );
 
         // What the assistant would say or do, `tab` to agree, and why.
-        let (list, source) = self.assistant.card_picks(&i, open.as_ref());
+        let (list, source) = self.assistant.card_picks(&i, open.as_ref(), Some(&b));
         let rec_key = match &b.rec {
             Rec::Say(t) => Some(answer_key(t)),
             _ => None,
@@ -3814,6 +3844,8 @@ impl App {
             format!(" ── more {}", "─".repeat(cw.saturating_sub(10))),
             Style::new().fg(DARK_GREY),
         ));
+        // Right under the line, the first section needs no blank line above it.
+        let more_at = out.len();
         let waits = (i.stall == "waiting" && !sent)
             .then(|| peek.and_then(|p| p.said.last().or(p.last_text.as_ref())))
             .flatten()
@@ -3832,7 +3864,8 @@ impl App {
             }
             message_lines(&mut out, text, room, linker);
         }
-        self.card_recent(&mut out, card, &i, cw, linker);
+        let gap = out.len() > more_at;
+        self.card_recent(&mut out, card, &i, cw, linker, gap);
 
         let mut notes: Vec<String> = Vec::new();
         let reason = Some(one_line(&i.reason)).filter(|r| !r.is_empty());
@@ -3859,7 +3892,7 @@ impl App {
                         "would_reply" => "Why I'd say that",
                         _ => "Why I left it to you",
                     };
-                    format!("{why}: {}", sentence(&plain))
+                    format!("{why}: {}", brief::after_colon(&sentence(&plain)))
                 };
                 if note != AT_WATCH {
                     notes.push(note);
@@ -3885,7 +3918,9 @@ impl App {
             }
         }
         if !notes.is_empty() {
-            out.push(Line::raw(""));
+            if out.len() > more_at {
+                out.push(Line::raw(""));
+            }
             out.push(Line::styled(" Notes", bold));
             for n in notes {
                 for l in wrap(&n, room) {
@@ -3906,6 +3941,7 @@ impl App {
         i: &AItem,
         width: usize,
         linker: Linker,
+        gap: bool,
     ) {
         let grey = Style::new().fg(GREY);
         let mut rows: Vec<(Option<u64>, &'static str, String, bool)> = Vec::new();
@@ -3946,7 +3982,9 @@ impl App {
         if rows.is_empty() {
             return;
         }
-        out.push(Line::raw(""));
+        if gap {
+            out.push(Line::raw(""));
+        }
         out.push(Line::styled(
             format!(" {title}"),
             Style::new().add_modifier(Modifier::BOLD),
@@ -4577,6 +4615,13 @@ fn risk_tag(i: &AItem) -> Option<(String, bool)> {
 /// An item's text in a row `width` wide, padded: what it asks (or what is open, from `open`)
 /// in `style`, a tag (a hard limit, or that the session kept working), then the grey tail
 /// ([`row_parts`]), which is cut first when the row is narrow.
+/// A row's `· I'd say "…"` this wide or less is kept whole (the question is cut instead).
+const SAY_WHOLE: usize = 40;
+/// What a row's question keeps at least when its "I'd say" is kept whole.
+const MAIN_AT_LEAST: usize = 20;
+/// Fewer of the reply's characters than this on a row, and its "I'd say" is left off.
+const SAY_AT_LEAST: usize = 12;
+
 fn text_spans(
     i: &AItem,
     open: Option<&Open>,
@@ -4585,9 +4630,7 @@ fn text_spans(
     style: Style,
 ) -> Vec<Span<'static>> {
     let (main, tail) = row_parts(i, open, say);
-    let main = truncate(&main, width);
-    let mut used = main.chars().count();
-    let mut out = vec![Span::styled(main, style)];
+    let says = say.is_some() && tail.is_some();
     let tag = risk_tag(i)
         .map(|(tag, red)| {
             let style = if red {
@@ -4606,12 +4649,40 @@ fn text_spans(
                     )
                 })
         });
+    // A short "I'd say" is kept whole and the question cut instead; one that would show fewer
+    // than SAY_AT_LEAST of its reply's characters is left off.
+    let tail_w = tail.as_ref().map_or(0, |t| t.chars().count());
+    let tag_w = tag.as_ref().map_or(0, |(t, _)| t.chars().count() + 2);
+    let keep_tail = says
+        && tail_w <= SAY_WHOLE
+        && width >= tail_w + tag_w + MAIN_AT_LEAST
+        && main.chars().count() + tag_w + tail_w > width;
+    let main = truncate(
+        &main,
+        if keep_tail {
+            width - tail_w - tag_w
+        } else {
+            width
+        },
+    );
+    let mut used = main.chars().count();
+    let mut out = vec![Span::styled(main, style)];
     if let Some((tag, tag_style)) = tag.filter(|_| width.saturating_sub(used) >= 6) {
         let tag = truncate(&format!("  {tag}"), width - used);
         used += tag.chars().count();
         out.push(Span::styled(tag, tag_style));
     }
-    if let Some(t) = tail.filter(|_| width.saturating_sub(used) >= 6) {
+    let tail_at_least = if says {
+        // ` · I'd say "`, the reply's characters, `…`.
+        " · I'd say \"".chars().count() + SAY_AT_LEAST + 1
+    } else {
+        6
+    };
+    let tail = tail.filter(|t| {
+        let room = width.saturating_sub(used);
+        room >= t.chars().count() || room >= tail_at_least
+    });
+    if let Some(t) = tail {
         let t = truncate(&t, width - used);
         used += t.chars().count();
         out.push(Span::styled(t, Style::new().fg(GREY)));

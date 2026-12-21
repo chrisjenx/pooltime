@@ -916,15 +916,12 @@ fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     };
     if input.is_empty() && !app.finding && app.mode == ViewMode::Assistant {
         // The recommended reply, dim, as Claude Code shows its prompt suggestion.
-        if let Some((ghost, tail)) = app.assistant_ghost() {
-            let room = input_room(width);
-            let tail = truncate(&tail, room.saturating_sub(12).max(1));
-            let ghost = truncate(&ghost, room.saturating_sub(tail.chars().count() + 2).max(1));
+        // Only the reply: the footer has the keys.
+        if let Some(ghost) = app.assistant_ghost() {
+            let ghost = truncate(&ghost, input_room(width));
             let line = Line::from(vec![
                 Span::styled(prefix, lead),
                 Span::styled(ghost, grey().add_modifier(Modifier::DIM)),
-                Span::raw("  "),
-                Span::styled(tail, grey()),
             ]);
             return (vec![line], (0, 2));
         }
@@ -1716,9 +1713,11 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                 down,
             }) => {
                 frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), body);
+                // At the card's right edge, not the terminal's.
+                let right = a.list.x + a.list.width.min(super::assistant::CARD_WIDTH as u16);
                 let mark = |frame: &mut Frame, text: &str, y: u16| {
                     let w = (text.chars().count() as u16).min(a.list.width);
-                    let at = Rect::new(a.list.right().saturating_sub(w + 1), y, w, 1);
+                    let at = Rect::new(right.saturating_sub(w + 1), y, w, 1);
                     frame.render_widget(
                         Paragraph::new(Line::styled(
                             text.to_owned(),

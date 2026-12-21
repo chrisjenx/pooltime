@@ -75,6 +75,11 @@ pub(super) struct Brief {
     /// What the judge's recommendation rests on: `rule`, `habit`, `precedent`, `session` or
     /// `guess`.
     pub basis: Option<String>,
+    /// The reply the rule of thumb would give, when it gives one: a ready-made reply of the
+    /// same kind leaves the numbered answers when something else is recommended.
+    pub rule_say: Option<String>,
+    /// The owner always decides this one: a reply is sent only after a second question.
+    pub always_ask: bool,
 }
 
 /// What a brief is made from, besides the item.
@@ -109,7 +114,12 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
         rule: true,
         why_is_reason: false,
         basis: None,
+        rule_say: None,
+        always_ask: i.always_ask,
     };
+    if let Rec::Say(s) = &b.rec {
+        b.rule_say = Some(s.clone());
+    }
     if let Some((rec, why)) = judged(i) {
         b.why_is_reason = why.is_some();
         b.rec = rec;
@@ -132,20 +142,18 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
 /// How many times the owner must have done the same for it to be the recommendation.
 const HABIT_AT: u32 = 3;
 
-/// Lay the owner's habit `h` over a rule of thumb that has no lean (or only says to leave it):
-/// the reply they gave the last like items, or taking it off the list as they did. Never for a
-/// permission prompt or an item they always decide, and for a question only a reply that is one
-/// of its answers now.
+/// Lay the owner's habit `h` over the rule of thumb: the reply they gave the last like items,
+/// or taking it off the list as they did, in place of what the rule would do. Never for a
+/// permission prompt, an item they always decide or checks that failed; for a question only a
+/// reply that is one of its answers now; and never a reply that names a merge, deploy, delete,
+/// release or the like ([`risky`]).
 fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
     if i.stall == "permission" || i.always_ask {
         return;
     }
-    let open_to = match &b.rec {
-        Rec::NoLean(_) => true,
-        Rec::Leave(_) => false,
-        _ => return,
-    };
-    let like = like_phrase(i, f.open);
+    if matches!(&b.rec, Rec::Say(s) if s == FIX_CHECKS) {
+        return;
+    }
     let reply = h
         .top_reply
         .as_deref()
@@ -156,18 +164,22 @@ fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
         "loose_ends" | "waiting" | "offer" | "silent_end"
     );
     // In the answer's own words where it is one of them (its number then picks it too).
-    let reply = reply.and_then(|r| {
-        match f
-            .picks
-            .iter()
-            .find(|p| super::answer_key(p) == super::answer_key(&r))
-        {
-            Some(p) => Some(one_line(p)),
-            None if asks => None,
-            None => Some(r),
-        }
-    });
-    if let (true, Some(r)) = (open_to, reply) {
+    let question = question_text(i, f.peek);
+    let reply = reply
+        .and_then(|r| {
+            match f
+                .picks
+                .iter()
+                .find(|p| super::answer_key(p) == super::answer_key(&r))
+            {
+                Some(p) => Some(one_line(p)),
+                None if asks => None,
+                None => Some(r),
+            }
+        })
+        .filter(|r| risky(question.as_deref().or(f.said), r).is_none());
+    let like = like_phrase(i);
+    if let Some(r) = reply {
         let times = times(h.top_count, h.of);
         b.rec = Rec::Say(r);
         b.why = Some(format!("you said this {times} {like}."));
@@ -189,6 +201,15 @@ fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
     b.basis = Some("habit".into());
 }
 
+/// The screened word (a merge, deploy, delete, release, a message out and the like) in what was
+/// asked or in the reply: a rule of thumb or a habit never leans on those.
+fn risky(asked: Option<&str>, reply: &str) -> Option<&'static str> {
+    use crate::fleet::server::assistant::act::screened_word;
+    asked
+        .and_then(screened_word)
+        .or_else(|| screened_word(reply))
+}
+
 /// "the last 3 times", "3 of the last 5 times".
 fn times(n: u32, of: u32) -> String {
     if n == of {
@@ -198,25 +219,21 @@ fn times(n: u32, of: u32) -> String {
     }
 }
 
-/// The like items, in words: "a pooltime PR was left open".
-fn like_phrase(i: &AItem, open: Option<&Open>) -> String {
+/// The like items, in words true of each of them (they share the project and the kind of
+/// stall, nothing more): "a pooltime session left something open".
+fn like_phrase(i: &AItem) -> String {
     let p = if i.project.is_empty() {
         "the"
     } else {
         i.project.as_str()
     };
     match i.stall.as_str() {
-        "loose_ends" if open.is_some_and(|o| !o.prs.is_empty()) => {
-            format!("a {p} PR was left open")
-        }
-        "loose_ends" if open.is_some_and(|o| o.running.is_some()) => {
-            format!("{p} work was left running")
-        }
         "loose_ends" => format!("a {p} session left something open"),
-        "waiting" => format!("a {p} session waited like this"),
+        "waiting" => format!("a {p} session was waiting"),
         "offer" => format!("a {p} session offered more"),
         "silent_end" => format!("a {p} session stopped partway"),
-        _ => format!("a {p} session asked like this"),
+        "buried_ask" => format!("a {p} session asked and kept working"),
+        _ => format!("a {p} session asked you something"),
     }
 }
 
@@ -245,19 +262,14 @@ fn from_judge(b: &mut Brief, i: &AItem, jb: &ItemBrief) {
         b.needs_amber = !n.starts_with("Nothing");
         b.needs = n;
     }
-    // It follows "Why: ": lower-cased, unless it opens on a name ("CI", "PR #412").
-    let why = clean(jb.recommend_why.as_deref(), 160).map(|w| {
-        let mut c = w.chars();
-        match (c.next(), c.next()) {
-            (Some(_), Some(second)) if second.is_lowercase() => lower_first(&w),
-            _ => w,
-        }
-    });
-    let reply = clean(jb.recommend_reply.as_deref(), 500).or_else(|| {
-        (i.kind == "would_reply")
-            .then(|| clean(i.reply.as_deref(), 500))
-            .flatten()
-    });
+    let why = clean(jb.recommend_why.as_deref(), 160).map(|w| after_colon(&w));
+    // A would-reply recommends the reply it would have sent, word for word: that is the one
+    // that passed the screen, and agreeing to it counts as right.
+    let reply = if i.kind == "would_reply" {
+        clean(i.reply.as_deref(), 500)
+    } else {
+        clean(jb.recommend_reply.as_deref(), 500)
+    };
     let permission = i.stall == "permission";
     let rec = match jb.recommend_action.as_deref() {
         _ if permission => Some(Rec::Open),
@@ -282,6 +294,16 @@ fn from_judge(b: &mut Brief, i: &AItem, jb: &ItemBrief) {
     b.basis = jb.recommend_basis.clone();
 }
 
+/// `s` to follow "Why: " or another lead-in: lower-cased, unless it opens on a name ("CI",
+/// "PR #412").
+pub(super) fn after_colon(s: &str) -> String {
+    let mut c = s.chars();
+    match (c.next(), c.next()) {
+        (Some(_), Some(second)) if second.is_lowercase() => lower_first(s),
+        _ => s.to_owned(),
+    }
+}
+
 /// `s` with its first letter lower-cased, to follow "No lean: ".
 fn lower_first(s: &str) -> String {
     let mut c = s.chars();
@@ -301,10 +323,11 @@ pub(super) fn rests_on(b: &Brief, confidence: Option<&str>) -> Option<String> {
         "guess" => "a guess",
         _ => return None,
     };
-    Some(match confidence {
-        Some(c @ ("high" | "medium" | "low")) => format!("How sure: {c}. It rests on {on}."),
-        _ => format!("It rests on {on}."),
-    })
+    // Only with how sure it was: alone it repeats the why-line.
+    match confidence {
+        Some(c @ ("high" | "medium" | "low")) => Some(format!("How sure: {c}. It rests on {on}.")),
+        _ => None,
+    }
 }
 
 /// The why-line: why, and (for a rule of thumb) that it is one. None for no lean.
@@ -319,12 +342,18 @@ pub(super) fn why_line(b: &Brief, level_now: Level) -> Option<String> {
     } else {
         "A rule of thumb."
     });
-    match (&b.why, tail) {
+    let line = match (&b.why, tail) {
         (Some(w), Some(t)) => Some(format!("Why: {} {t}", sentence(w))),
         (Some(w), None) => Some(format!("Why: {}", sentence(w))),
         (None, Some(t)) => Some(t.to_owned()),
         (None, None) => None,
+    };
+    // A reply to an item the owner always decides is sent only after `y`: say so.
+    if b.always_ask && matches!(b.rec, Rec::Say(_)) {
+        const ASKS: &str = "This one is always yours: I'll ask before sending.";
+        return Some(line.map_or_else(|| ASKS.to_owned(), |l| format!("{l} {ASKS}")));
     }
+    line
 }
 
 /// What the judge would have said, for an item it read (filed at shadow or above): its reply.
@@ -386,8 +415,23 @@ pub(super) fn question_text(i: &AItem, peek: Option<&Peek>) -> Option<String> {
         .map(|q| strip_question(q, &labels))
 }
 
-/// The rule of thumb, by the kind of stall and what is open (design table 3.2).
+/// The rule of thumb, by the kind of stall and what is open (design table 3.2), with no lean
+/// where what was asked or the reply names a merge, deploy, delete, release or the like.
 fn rule_of_thumb(i: &AItem, f: &BriefIn) -> Rule {
+    let mut r = rule_by_stall(i, f);
+    if let Rec::Say(reply) = &r.rec {
+        let question = question_text(i, f.peek);
+        if let Some(word) = risky(question.as_deref().or(f.said), reply) {
+            r.rec = Rec::NoLean(format!(
+                "No lean: it mentions \"{word}\", so it's yours to decide."
+            ));
+            r.why = None;
+        }
+    }
+    r
+}
+
+fn rule_by_stall(i: &AItem, f: &BriefIn) -> Rule {
     let question = question_text(i, f.peek);
     if SENT_KINDS.contains(&i.kind.as_str()) {
         return if sent_and_open(i) {
@@ -579,9 +623,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
                 format!("Nothing was asked. #{} is ready and not merged.", p.number),
                 false,
                 // A merge is never a rule of thumb: only the owner's habit or the judge.
-                Rec::NoLean(
-                    "No lean yet: merging is yours until I've seen what you do here.".into(),
-                ),
+                Rec::NoLean("No lean: merging is yours to decide.".into()),
                 None,
             );
         }
@@ -589,9 +631,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
             return rule(
                 "Nothing was asked. Its pull requests are ready and not merged.",
                 false,
-                Rec::NoLean(
-                    "No lean yet: merging is yours until I've seen what you do here.".into(),
-                ),
+                Rec::NoLean("No lean: merging is yours to decide.".into()),
                 None,
             )
         }

@@ -2382,7 +2382,9 @@ input asks). With it off, the view looks and behaves as before.
 
 `ctrl+n` opens the **Assistant** mode from any list mode (only when the server runs the assistant), and
 `ctrl+n`, `esc` or `ctrl+s` there goes back to the list mode it was opened from; `ctrl+s` cycles only the list modes:
-Needs you (in amber; a shadow item reads `question · I'd say "…"`), To check, the collapsed Handled and
+Needs you (in amber; an item with a reply to agree to reads `question · I'd say "…"`: a short one
+is kept whole and the question cut instead, and one that would show fewer than 12 characters of
+its reply is left off), To check, the collapsed Handled and
 Working counts, then each project's level, care and track record since its level was set (with "move to
 autopilot?" when the figures argue for it, and "capped at off by the profile (set: safe)" when the
 profile's `max_level` holds a stored level down). An item you always decide is tagged in red, in plain words, with the
@@ -2459,33 +2461,41 @@ Code's own suggested reply, else no lean; an offer to "Yes, go ahead"; a stop af
 failed. Fix them." when they failed, and to leave it while they run; a loose end with failed checks
 to fixing them, with checks running to leaving it, with work still running to leaving it for its
 first hour and then to "Stop what you left running, unless something still needs it.", and with a
-PR ready to no lean: a merge is never a rule of thumb. A permission prompt always leads to opening
-the session, and an item you always decide has no lean. At `shadow` and above the judge writes the brief in the
+PR ready to no lean: a merge is never a rule of thumb. Nor is anything risky: where what was asked or
+the reply names a merge, a release, a deploy, a delete or the like (the judge's keyword screen), the
+card has no lean ("No lean: it mentions "merge", so it's yours to decide."). A permission prompt
+always leads to opening the session, and an item you always decide has no lean. At `shadow` and above the judge writes the brief in the
 same run that judges the item (no extra cost): what is going on, what the owner has to decide, what
 it would do in their place (a reply, take it off the list, open the session, wait, or no lean) and
 why, and what that rests on (a standing rule, your past answers, a precedent in memory, the repo or
 the transcript, the session's own recommendation, or a guess; Notes says so, with how sure it was).
 The server tidies it before keeping it (one line each, cut to length; on a held item a reply to
-agree to must be one of its suggested answers) and keeps it like the item's other text: not at all
+agree to must be one of its suggested answers, and on a shadow reply it is that reply, word for
+word) and keeps it like the item's other text: not at all
 for a profile that keeps no text, where it lives in memory only. A permission prompt is still
 opened, whatever the judge says, and an agreed reply to an item you always decide asks once more
-before it goes (`deletes data: send "…"? y send · n cancel`). An older server or agent writes no
+before it goes (the why-line ends "This one is always yours: I'll ask before sending.", and `enter`
+asks `deletes data: send "…"? y send · n cancel`; `n` or `esc` sends nothing). An older server or agent writes no
 brief, and the card shows the rule of thumb; a shadow reply from one is still the recommendation.
 Sending a shadow reply as it was (`tab` then `enter`) counts as "I'd have been right", as `k` does,
 and runs no compare.
 
-Where the rule of thumb has no lean, **your habit** can be one, at any level and without a model:
-each open item carries what you did with the last 5 like items (same profile, project, kind of
-stall and to-check flag, within 60 days). When you sent the same reply at least 3 times, the card
-says it (`I'd say "Merge it once the checks pass"`, `Why: you said this the last 3 times a pooltime
-PR was left open.`); when you took at least 3 off the list, it would take this one off too (`tab`
-does). A question's habit counts only when the reply is one of its answers now. One marked wrong or
-undone among the five, a permission prompt, or an item you always decide: no habit. The judge sees
-your record too: each run gets up to 6 past stalls of the same profile only (one marked wrong
-first, with your note; then the same project; then the same kind of stall in its other projects),
-each text cut to 240 characters and read as data, never as a rule. They make its suggestion
-better; they never widen what the assistant sends by itself, which the hard limits, the keyword
-screen and the level's rules still decide.
+Where the card has a rule of thumb, **your habit** takes its place, without a model: each open
+item carries what you did with the last 5 like items (same profile, repo, kind of stall and
+to-check flag, within 60 days). When you sent the same reply in your own words at least 3 times, the
+card says it (`I'd say "Close it"`, `Why: you said this the last 3 times a pooltime session left
+something open.`); when you took at least 3 off the list, it would take this one off too (`Why: you
+took the last 4 like this off the list.`, and `tab` does). A question's habit counts only when the
+reply is one of its answers now, and a reply of the assistant's you let stand is no answer of yours.
+One marked wrong or undone among the five, a permission prompt, an item you always decide, or failed
+checks ("The checks failed. Fix them." stays): no habit; and a habit never leans on a risky reply
+(a merge, a release, a deploy, a delete) either. Above `watch` the judge's brief still wins. The
+judge sees your record too, at `shadow` only: each run below `safe` gets up to 6 past stalls of the
+same profile only (one marked wrong first, with your note; then the same repo; then the same kind of
+stall in its other projects), each text cut to 240 characters and read as data, never as a rule.
+They shape only the brief it writes for you (what it would recommend and why), never its verdict,
+its reply or how sure it is, and a level that sends gets none: they never widen what the assistant
+sends by itself, which the hard limits, the keyword screen and the level's rules still decide.
 
 Under the brief, **Or**: the other answers, numbered (the session's options, the assistant's
 suggested answers, or ready-made replies: "Merge it once the checks pass", "Close it" for an open PR,
@@ -2493,6 +2503,9 @@ none for a draft; "CI is done, carry on" only when it waits on CI or the checks;
 waits on something else; "Yes, go ahead", "No, leave it" for an offer; "Carry on" after an error), the
 recommended one marked `← I'd pick`, then the keys that answer too (`b  look at #412`, `x  take it off
 the list`, `space  your own words`, and `k  I'd have been right`, `w  wrong` for a shadow reply).
+A recommended reply that is none of the numbered answers comes first, as `1  <reply>  ← I'd pick`,
+the ready-made replies after it (without the ready-made one it stands in for: the judge's "Stop the
+2 background shells." leaves out "Stop what you left running, …").
 Options with descriptions take a line each, the description beside the label in grey; Claude Code's
 "(Recommended)" mark is left off, since `← I'd pick` says it. Several questions, a question with
 several answers to pick, or assistant answers that aren't among the options list the session's
@@ -2517,8 +2530,10 @@ I answered: …" in Notes; its "The session said" is the line the reply answered
 Links in what the session said are links: a markdown link shows its label underlined and hides its
 address, and bare `https://` addresses, file paths and PR numbers of the session (`#412`) are
 underlined too, all opened with a click (OSC 8) in terminals that support it. A label that looks like
-another address shows the real one. A file of a session on another machine opens through the view's
-loopback link server, never as a raw `file://` address.
+another address (`https://…`, a path, or a host like `github.com/o/r/pull/9` on a link that goes
+elsewhere) shows the real one. A file of a session on another machine opens through the view's
+loopback link server, and a `file://` address, bare or as a label, shows as the path it names, never
+as it is.
 
 The card uses what it reads only while it is about this item: not once you have written to the
 session since, and for a question only while the session still has it open. Otherwise, or when the
@@ -2526,15 +2541,17 @@ session can't be read (its machine is offline, or an older agent), the card show
 the server has it.
 
 The card opens for **reading**: nothing you type goes to the session. On a card with a reply to
-agree to, the empty reply line shows it dim, as Claude Code shows its prompt suggestion (`❯ CI is
-done, carry on  tab to agree · space to write your own`). **`tab` agrees**: it puts the reply on the
+agree to, the empty reply line shows only that reply, dim, as Claude Code shows its prompt
+suggestion (`❯ CI is done, carry on`; the footer has the keys), and not while the level picker,
+which `tab` steps, is open. **`tab` agrees**: it puts the reply on the
 line and starts writing (`to homelab · backup-check · enter send · esc don't send · type to change
 it`); `enter` then sends it, and `esc` takes it back off the line (once changed, the words are yours
 and stay). Where the recommendation is an action, `tab` does it at once: opens the session for a
 permission prompt, keeps a sent reply, or leaves the item on the list and goes back to it; with no
 lean it does nothing and says so. `tab` never replaces words already on the line, is ignored for the
 first 400 ms after the card opens (so a key meant for the list doesn't agree), and never sends by
-itself; an item you always decide has no reply to agree to. Letters are commands (`→` or `o` opens
+itself; a reply agreed to on an item you always decide asks once more, naming the risk, before
+`enter` sends it. Letters are commands (`→` or `o` opens
 the session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as
 the list (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe`
 or `autopilot`, `k` / `w` for a shadow reply, `b` opens the PR, `x` takes the item off the list and
@@ -2553,7 +2570,7 @@ writing and keeps the line: `enter` then goes back to writing it (the footer say
 writing"), a `w` note leaves it alone, and a second `esc` goes back to the list with the cursor where
 it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card when it is taller than the
 screen (the reply line stays put), and a dim `↑ more` / `↓ more` on a row of its own above and below
-says there is more. If the server refuses a reply, the words come back on the line. A profile that
+says there is more (at the card's right edge, however wide the terminal). If the server refuses a reply, the words come back on the line. A profile that
 keeps no text shows "(text isn't kept for this profile)" in place of what it doesn't have (the live
 question, when the session still shows it).
 
