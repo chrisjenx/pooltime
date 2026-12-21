@@ -1,0 +1,82 @@
+---
+name: audit
+description: Audit this project's Claude Code setup (CLAUDE.md, AGENTS.md, .claude/ files, .mcp.json, project memory) against the pooltime fleet rule, and clean up what assumes one machine, relies on secrets on disk or uses memory as a status log.
+argument-hint: "[report]"
+disable-model-invocation: true
+---
+
+Mode: `$ARGUMENTS` (`report`: report only; empty: report, then fix; anything else: a scope or an
+extra instruction; confirm what you take it to mean before fixing).
+
+## 1. Baseline
+
+Find the profile folder with `echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"` and read its
+`rules/pooltime-fleet.md`, its other `rules/` files and its `CLAUDE.md`. The fleet rule is the
+model the project must fit (the user's copy, even if they edited it). Without it, say so and stop.
+
+## 2. Gather (read only)
+
+- **Repo:** `CLAUDE.md` (also in subfolders), `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`,
+  `.claude/` (`rules/`, `agents/`, `skills/`, `commands/`, `settings.json` and
+  `settings.local.json` hooks, and the scripts they name). Skip `.claude/worktrees/`,
+  `node_modules` and build output. Check the repo's visibility (`gh repo view --json visibility`).
+- **Memory:** `<profile>/projects/<slug>/memory/`, with the slug from
+  `dirname "$(git rev-parse --path-format=absolute --git-common-dir)" | sed 's/[^A-Za-z0-9]/-/g'`.
+  Read `MEMORY.md`, then every file, indexed or not.
+  `pooltime agent doctor` lists memory folders whose project folder is gone (a moved repo, a
+  removed worktree).
+- **Secrets by reference only.** Find them in what the instructions and memory say. Don't open
+  `.env` or key files, keystores, `~/.ssh` or the Keychain, and don't run `security` or `bw`; for a
+  `.env`'s key names use
+  `grep -oE '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' <file> | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/=$//'`.
+  Never print a secret value.
+
+## 3. Find
+
+- **Secrets on disk:** instructions that rely on a `.env` or other local file, a keystore,
+  `~/.ssh`, the Keychain, `bw unlock` written to a file, recipes that `source` an env file, tokens
+  in `.mcp.json`. They belong in Bitwarden, used through `pooltime secrets run`.
+- **One-machine assumptions:** absolute home paths, "on the laptop" or "on the Mac", a fixed
+  device or emulator, `~/Downloads`, `/tmp`, job tmp dirs, the main checkout instead of the
+  session's worktree, helper scripts outside the repo, emulators, simulators or browsers started
+  with a window by default (they should run headless unless the user watches).
+- **Status in memory:** PR or branch states, "in flight", "next steps", dated progress logs,
+  handoff dumps, "READ FIRST" snapshots, deploy histories. Status lives in the tracker and PRs.
+- **Cruft:** duplicates (`*.from-*` copies), superseded or contradicting entries, guidance the
+  fleet rule already gives, index lines that don't match their files.
+- **Work only on this disk:** untracked reports, artifacts or notes in this session's worktree.
+
+## 4. Report and agree
+
+Show the findings grouped as above: file, a short quote (a secret by its key name only), the fix
+in one line. With `report`, stop
+here. Otherwise ask with the AskUserQuestion tool about what is the user's to decide: filing
+issues or moving scripts into a public repo, deleting instead of archiving, changing user-level
+files, other sessions' worktrees, and removing guidance from repo files that teammates without
+pooltime may rely on. Decide the rest yourself and say what you decided.
+
+## 5. Fix (memory last)
+
+- **Secret values** found in memory or repo files: remove them (never archive them), and tell
+  the user to add the key to Bitwarden (`pooltime secrets add`) and rotate it. Rewrite the
+  instructions to `pooltime secrets run <collection> [--only NAME,...] -- <cmd>`, and list the keys
+  the user must add, with where each one is used today.
+- **Repo files:** in a worktree, fix the instruction files, and move helper scripts into the repo
+  once scrubbed of home paths, hostnames and account names; commit, push, open a PR with a
+  conventional title. Never commit gitignored files.
+- **Follow-ups:** search the tracker first, then file what is worth keeping, without names,
+  emails, paths or hosts.
+- **Work only on this disk:** commit it, attach it to its PR or issue, or move it to storage the
+  project already uses.
+- **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first,
+  with any secret value already taken out.
+  Merge memory folders doctor listed with `pooltime agent share --adopt-memory <slug> <repo>`
+  (default profile; merge by hand in another). Rewrite kept files to durable facts
+  (decisions with their reason, preferences, gotchas, pointers to docs), dropping what the repo
+  or the fleet rule already says. Re-read `MEMORY.md` just before rewriting it as a short grouped
+  index, one line per file, with a first line saying `archive/` is history, not guidance.
+
+## 6. Finish
+
+Report what changed (files, PR, issues), what was archived and where, and what is left for the
+user (keys to add or rotate, decisions they deferred).

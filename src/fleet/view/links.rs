@@ -1,18 +1,24 @@
 //! Clickable files from remote sessions. A session shows paths on its own machine; while it is
 //! open, [`Rewrite`] points its `file://` links, its links to relative paths and the file paths
 //! it prints (absolute, `~/…`, or relative to the session's folder, with an optional `:LINE`) at
-//! a loopback server in the view ([`serve`]), which fetches the file through the fleet server and
-//! hands it to the browser. Any terminal opens an `http://` link, so no custom URL scheme is
-//! needed. The peek box links the paths it shows the same way ([`refs`]).
+//! a loopback server in the view ([`Links`]: one port per session, each its own origin), which
+//! fetches the file through the fleet server and hands it to the browser. Any terminal opens an
+//! `http://` link, so no custom URL scheme is needed. The peek box links the paths it shows the
+//! same way ([`refs`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use rand::RngExt;
+use tokio::sync::oneshot;
 
 use super::client::Client;
 
@@ -37,7 +43,7 @@ const TAIL_MAX: usize = 1024;
 /// Where a session's file references point.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Target {
-    /// The view's link server for the session's machine and the session ([`base`]); none for a
+    /// The session's links' base on the view's link server ([`Links::base`]); none for a
     /// session on the view's own machine, whose links are plain `file://` ones.
     pub base: Option<String>,
     /// The session's folder, which relative paths are joined to; empty leaves them alone.
@@ -45,14 +51,6 @@ pub struct Target {
 }
 
 impl Target {
-    /// A session on another machine: links go to the view's server (`served`, [`serve`]'s base).
-    pub fn remote(served: &str, machine: &str, session: &str, cwd: &str) -> Target {
-        Target {
-            base: Some(base(served, machine, session)),
-            cwd: cwd.to_owned(),
-        }
-    }
-
     /// A session on the view's own machine.
     pub fn local(cwd: &str) -> Target {
         Target {
@@ -92,62 +90,444 @@ impl Target {
     }
 }
 
-/// Serve fetched files on `127.0.0.1` until the runtime ends. Returns the links' base,
-/// `http://127.0.0.1:<port>/<token>`; a link is `<base>/<machine>/<session><absolute path>`
-/// ([`base`]), the session being the one shown (`-` for none), whose transcript's references the
-/// agent opens too. `?line=N` shows a text file with numbered lines, at line N. The token is new
-/// each run and only requests naming `127.0.0.1:<port>` as their host are answered, so other
-/// users, web pages and names rebound to the loopback address can't read through it.
-pub async fn serve(client: Client) -> std::io::Result<String> {
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
-    let port = listener.local_addr()?.port();
-    let token = crate::util::random_hex(16);
-    let host = format!("127.0.0.1:{port}");
-    let app = Router::new()
-        .route(
-            &format!("/{token}/{{machine}}/{{session}}/{{*path}}"),
-            get(fetch),
-        )
-        .with_state(Served {
-            client,
-            token: token.clone(),
-            host: host.clone(),
-        });
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    Ok(format!("http://{host}/{token}"))
-}
-
+/// The view's link server: one loopback listener per remote session (machine and session), so
+/// each session's files are their own origin (`http://127.0.0.1:<port>`) with their own token.
+/// A page from a session then runs as it would opened locally (its scripts, sibling files,
+/// `fetch()`, `localStorage`), and the browser keeps it out of other sessions' origins, whose
+/// tokens it never sees. A session's listener starts the first time its links are made
+/// ([`Links::target`]); it closes [`GRACE`] after its session left the snapshot ([`Links::keep`]),
+/// or when [`MAX_ORIGINS`] others were used since, and with the view.
 #[derive(Clone)]
-struct Served {
-    client: Client,
-    token: String,
-    /// `127.0.0.1:<port>`, the only `Host` answered.
-    host: String,
+pub struct Links {
+    inner: Arc<LinksInner>,
 }
 
-/// The links' base for `session` on `machine` ([`serve`]'s base given).
-pub fn base(served: &str, machine: &str, session: &str) -> String {
-    let session = if session.is_empty() { "-" } else { session };
+struct LinksInner {
+    how: How,
+    slots: Mutex<Slots>,
+    /// How many listeners were started (the tests count them).
+    #[cfg(test)]
+    listens: std::sync::atomic::AtomicUsize,
+}
+
+enum How {
+    Serve {
+        client: Client,
+        rt: tokio::runtime::Handle,
+    },
+    /// Bases under one fixed prefix, nothing served (tests); a machine named `fail…` fails.
+    #[cfg(test)]
+    Fixed(String),
+}
+
+/// How long a session's listener outlives its session in the snapshot.
+pub const GRACE: Duration = Duration::from_secs(600);
+/// Most listeners open at once; the least recently used closes first.
+pub const MAX_ORIGINS: usize = 128;
+/// Wait after a listener failed to start, doubling to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// Where listeners' ports are picked, at random so a port rarely comes back for another session.
+const PORTS: std::ops::RangeInclusive<u16> = 20000..=60000;
+/// The soft open-files limit the view raises itself to ([`raise_open_files`]).
+const OPEN_FILES: u64 = 8192;
+/// Ports tried before giving up when they are all taken.
+const PORT_TRIES: usize = 64;
+
+#[derive(Default)]
+struct Slots {
+    map: HashMap<(String, String), Slot>,
+    /// Bumped on every use, for least-recently-used order.
+    tick: u64,
+}
+
+enum Slot {
+    Live {
+        base: String,
+        /// [`Slots::tick`] when last used or seen in the snapshot.
+        used: u64,
+        /// When last used or seen in the snapshot.
+        seen: Instant,
+        /// Dropping it shuts the listener down.
+        _stop: Option<oneshot::Sender<()>>,
+    },
+    /// The listener failed to start; not tried again before `retry_at`.
+    Failed {
+        retry_at: Instant,
+        backoff: Duration,
+    },
+}
+
+/// The view's link server, serving on the current runtime. Nothing listens until a session's
+/// links are first made.
+pub fn serve(client: Client) -> std::io::Result<Links> {
+    let rt = tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?;
+    Ok(Links::with(How::Serve { client, rt }))
+}
+
+impl Links {
+    fn with(how: How) -> Links {
+        Links {
+            inner: Arc::new(LinksInner {
+                how,
+                slots: Mutex::new(Slots::default()),
+                #[cfg(test)]
+                listens: Default::default(),
+            }),
+        }
+    }
+
+    /// Links whose bases are `<prefix>/<machine>/<session>`, with nothing behind them.
+    #[cfg(test)]
+    pub fn fixed(prefix: &str) -> Links {
+        Links::with(How::Fixed(prefix.to_owned()))
+    }
+
+    /// Where a remote `session`'s files on `machine` link to, its relative paths joined to
+    /// `cwd`; none when its listener could not start.
+    pub fn target(&self, machine: &str, session: &str, cwd: &str) -> Option<Target> {
+        Some(Target {
+            base: Some(self.base(machine, session)?),
+            cwd: cwd.to_owned(),
+        })
+    }
+
+    /// The links' base for `session` (`-` for none) on `machine`,
+    /// `http://127.0.0.1:<port>/<token>/<machine>/<session>`, starting its listener the first
+    /// time. A link is the base and an absolute path (or `/~/…` for the machine's home).
+    pub fn base(&self, machine: &str, session: &str) -> Option<String> {
+        self.base_at(machine, session, Instant::now())
+    }
+
+    fn base_at(&self, machine: &str, session: &str, now: Instant) -> Option<String> {
+        let key = (machine.to_owned(), session_seg(session).to_owned());
+        let mut slots = self.inner.slots.lock().ok()?;
+        slots.tick += 1;
+        let tick = slots.tick;
+        let backoff = match slots.map.get_mut(&key) {
+            Some(Slot::Live {
+                base, used, seen, ..
+            }) => {
+                (*used, *seen) = (tick, now);
+                return Some(base.clone());
+            }
+            Some(Slot::Failed { retry_at, .. }) if now < *retry_at => return None,
+            Some(Slot::Failed { backoff, .. }) => (*backoff * 2).min(RETRY_MAX),
+            None => RETRY_FIRST,
+        };
+        match self.open(&key.0, &key.1) {
+            Ok((base, stop)) => {
+                slots.make_room(&key);
+                let slot = Slot::Live {
+                    base: base.clone(),
+                    used: tick,
+                    seen: now,
+                    _stop: stop,
+                };
+                slots.map.insert(key, slot);
+                Some(base)
+            }
+            Err(_) => {
+                let retry_at = now + backoff;
+                slots.map.insert(key, Slot::Failed { retry_at, backoff });
+                None
+            }
+        }
+    }
+
+    /// The fleet's snapshot came: the listeners of its `sessions` (machine, session) and of its
+    /// `machines` (their links outside a session) stay; any other closes once unseen for
+    /// [`GRACE`], and a failed one is forgotten.
+    pub fn keep<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = (&'a str, &'a str)>,
+        machines: impl IntoIterator<Item = &'a str>,
+        now: Instant,
+    ) {
+        let live: HashSet<(&str, &str)> = sessions
+            .into_iter()
+            .map(|(m, s)| (m, session_seg(s)))
+            .chain(machines.into_iter().map(|m| (m, "-")))
+            .collect();
+        let Ok(mut slots) = self.inner.slots.lock() else {
+            return;
+        };
+        slots.tick += 1;
+        let tick = slots.tick;
+        slots.map.retain(|(m, s), slot| {
+            let here = live.contains(&(m.as_str(), s.as_str()));
+            match slot {
+                Slot::Live { used, seen, .. } => {
+                    if here {
+                        (*used, *seen) = (tick, now);
+                    }
+                    now.saturating_duration_since(*seen) < GRACE
+                }
+                Slot::Failed { .. } => here,
+            }
+        });
+    }
+
+    /// Start a listener for `session` on `machine`: its links' base, and what stops it.
+    fn open(
+        &self,
+        machine: &str,
+        session: &str,
+    ) -> std::io::Result<(String, Option<oneshot::Sender<()>>)> {
+        #[cfg(test)]
+        self.inner
+            .listens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match &self.inner.how {
+            How::Serve { client, rt } => {
+                let links = Arc::downgrade(&self.inner);
+                let (base, stop) = listen(client.clone(), rt, links, machine, session)?;
+                Ok((base, Some(stop)))
+            }
+            #[cfg(test)]
+            How::Fixed(_) if machine.starts_with("fail") => Err(std::io::Error::other("test")),
+            #[cfg(test)]
+            How::Fixed(prefix) => Ok((format!("{prefix}/{}", path_base(machine, session)), None)),
+        }
+    }
+
+    /// The bases of the listeners open now.
+    #[cfg(test)]
+    fn open_bases(&self) -> Vec<String> {
+        let slots = self.inner.slots.lock().unwrap();
+        let mut bases: Vec<String> = slots
+            .map
+            .values()
+            .filter_map(|s| match s {
+                Slot::Live { base, .. } => Some(base.clone()),
+                Slot::Failed { .. } => None,
+            })
+            .collect();
+        bases.sort();
+        bases
+    }
+}
+
+impl LinksInner {
+    /// `session`'s listener on `machine` was just used: it is the most recently used, and seen.
+    fn touch(&self, machine: &str, session: &str, now: Instant) {
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        slots.tick += 1;
+        let tick = slots.tick;
+        let key = (machine.to_owned(), session_seg(session).to_owned());
+        if let Some(Slot::Live { used, seen, .. }) = slots.map.get_mut(&key) {
+            (*used, *seen) = (tick, now);
+        }
+    }
+}
+
+impl Slots {
+    /// Close the least recently used listeners until one more fits under [`MAX_ORIGINS`].
+    fn make_room(&mut self, for_key: &(String, String)) {
+        loop {
+            let live = self.map.iter().filter_map(|(k, s)| match s {
+                Slot::Live { used, .. } if k != for_key => Some((k, *used)),
+                _ => None,
+            });
+            let (count, oldest) = live.fold((0, None), |(n, old), (k, used)| {
+                let old = match old {
+                    Some((_, u)) if u <= used => old,
+                    _ => Some((k, used)),
+                };
+                (n + 1, old)
+            });
+            match oldest {
+                Some((k, _)) if count >= MAX_ORIGINS => {
+                    let k = k.clone();
+                    self.map.remove(&k);
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// A session's path segment: `-` for none.
+fn session_seg(session: &str) -> &str {
+    if session.is_empty() {
+        "-"
+    } else {
+        session
+    }
+}
+
+/// `<machine>/<session>`, each percent-encoded.
+fn path_base(machine: &str, session: &str) -> String {
     format!(
-        "{served}/{}/{}",
+        "{}/{}",
         crate::cli::client::seg(machine),
         crate::cli::client::seg(session)
     )
 }
 
+/// Raise this process's soft limit on open files to [`OPEN_FILES`] (never past the hard limit,
+/// never lowered; 4096 where the system takes no more): each session's listener holds a socket,
+/// and the browser opens several connections to each.
+pub fn raise_open_files() {
+    // SAFETY: getrlimit/setrlimit only read and write the `rlimit` passed by reference.
+    unsafe {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        // Never past the hard limit; past what the kernel takes (macOS's unlimited hard limit),
+        // the smaller value.
+        for want in [OPEN_FILES, 4096] {
+            let want = (want as libc::rlim_t).min(lim.rlim_max);
+            if lim.rlim_cur >= want {
+                return;
+            }
+            let raised = libc::rlimit {
+                rlim_cur: want,
+                rlim_max: lim.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// A loopback listener on a port `pick` chooses, trying another while ports are taken (up to
+/// `tries`). The socket doesn't reuse addresses, so a port another program listens on at
+/// `127.0.0.1` or every IPv4 address is never taken over (one listening only on IPv6 can share
+/// the number).
+fn bind_loopback(
+    rt: &tokio::runtime::Handle,
+    mut pick: impl FnMut() -> u16,
+    tries: usize,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let _rt = rt.enter();
+    let mut last = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+    for _ in 0..tries {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        match socket.bind(SocketAddr::from(([127, 0, 0, 1], pick()))) {
+            Ok(()) => return socket.listen(1024),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// Start serving `session`'s files on `machine` on a new loopback port with a new token;
+/// returns the links' base and what stops it. `?line=N` shows a text file with numbered lines,
+/// at line N. Only requests under the token naming `127.0.0.1:<this port>` as their host, for
+/// this machine and session, are answered, so other users, other sessions' pages, web pages and
+/// names rebound to the loopback address can't read through it.
+fn listen(
+    client: Client,
+    rt: &tokio::runtime::Handle,
+    links: std::sync::Weak<LinksInner>,
+    machine: &str,
+    session: &str,
+) -> std::io::Result<(String, oneshot::Sender<()>)> {
+    let listener = bind_loopback(rt, || rand::rng().random_range(PORTS), PORT_TRIES)?;
+    let port = listener.local_addr()?.port();
+    let token = crate::util::random_hex(16);
+    let app = Router::new()
+        .route(
+            &format!("/{token}/{{machine}}/{{session}}/{{*path}}"),
+            get(fetch),
+        )
+        .with_state(Origin {
+            client,
+            token: token.clone(),
+            port,
+            machine: machine.to_owned(),
+            session: session.to_owned(),
+            cleared: Arc::new(AtomicBool::new(false)),
+            links,
+        });
+    let (stop, stopped) = oneshot::channel::<()>();
+    rt.spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    Ok((
+        format!(
+            "http://127.0.0.1:{port}/{token}/{}",
+            path_base(machine, session)
+        ),
+        stop,
+    ))
+}
+
+/// One session's listener.
+#[derive(Clone)]
+struct Origin {
+    client: Client,
+    token: String,
+    port: u16,
+    machine: String,
+    /// The session, `-` for none.
+    session: String,
+    /// Whether the origin's storage was cleared yet ([`fetch`]).
+    cleared: Arc<AtomicBool>,
+    /// The link server it belongs to, told of each request it serves ([`LinksInner::touch`]).
+    links: std::sync::Weak<LinksInner>,
+}
+
 async fn fetch(
-    State(served): State<Served>,
+    State(origin): State<Origin>,
     headers: HeaderMap,
     Path((machine, session, path)): Path<(String, String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     // A page served under another name (DNS rebinding) cannot read these.
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    if host != Some(served.host.as_str()) {
+    if host != Some(&format!("127.0.0.1:{}", origin.port)) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // No service worker: it would outlive the view and answer for whatever later gets this port.
+    if headers.get("service-worker").is_some_and(|v| v == "script") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // This port serves its own session's files only.
+    if machine != origin.machine || session != origin.session {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // A page in use keeps its listener open.
+    if let Some(links) = origin.links.upgrade() {
+        links.touch(&machine, &session, Instant::now());
+    }
+    // The first page opened here clears what an earlier listener on this port (an earlier view
+    // run, or a closed session's) left in the browser's storage for it. Cookies are per host,
+    // not per port, so clearing them would hit every other service on 127.0.0.1.
+    let clear = headers
+        .get("sec-fetch-dest")
+        .is_some_and(|v| v == "document")
+        && !origin.cleared.swap(true, Ordering::Relaxed);
+    let mut res = answer(&origin, &machine, &session, path, &query).await;
+    if clear {
+        res.headers_mut().insert(
+            HeaderName::from_static("clear-site-data"),
+            HeaderValue::from_static("\"storage\""),
+        );
+    }
+    res
+}
+
+async fn answer(
+    origin: &Origin,
+    machine: &str,
+    session: &str,
+    path: String,
+    query: &HashMap<String, String>,
+) -> Response {
     // `~/…` is the machine's home; anything else is absolute.
     let path = if path.starts_with("~/") {
         path
@@ -158,16 +538,15 @@ async fn fetch(
         .get("line")
         .and_then(|l| l.parse::<u32>().ok())
         .filter(|n| *n > 0);
-    let sid = Some(session.as_str()).filter(|s| *s != "-");
-    match served.client.file(&machine, &path, sid).await {
+    let sid = Some(session).filter(|s| *s != "-");
+    match origin.client.file(machine, &path, sid).await {
         // Found elsewhere (a name the session wrote in another folder): shown from where it is,
         // so a page's relative links resolve there.
         Ok((_, Some(at))) if at != path && at.starts_with('/') => {
             let mut to = format!(
-                "/{}/{}/{}{}",
-                served.token,
-                crate::cli::client::seg(&machine),
-                crate::cli::client::seg(&session),
+                "/{}/{}{}",
+                origin.token,
+                path_base(machine, session),
                 String::from_utf8_lossy(&encode(at.as_bytes()))
             );
             if let Some(n) = line {
@@ -183,14 +562,18 @@ async fn fetch(
                 Err(_) => StatusCode::NOT_FOUND.into_response(),
             }
         }
-        Ok((bytes, _)) => match (content_type(&path, &bytes), line) {
-            ("text/plain; charset=utf-8", Some(n)) => (
-                file_headers("text/html; charset=utf-8"),
-                numbered(&path, &String::from_utf8_lossy(&bytes), n),
-            )
-                .into_response(),
-            (ct, _) => (file_headers(ct), bytes).into_response(),
-        },
+        Ok((bytes, _)) => {
+            let ct = content_type(&path, &bytes);
+            match line {
+                // Source at a line (`notes.md:12`, `app.js:40`): numbered lines.
+                Some(n) if is_source(ct) && std::str::from_utf8(&bytes).is_ok() => (
+                    numbered_headers(),
+                    numbered(&path, &String::from_utf8_lossy(&bytes), n),
+                )
+                    .into_response(),
+                _ => (file_headers(ct), bytes).into_response(),
+            }
+        }
         Err(e) => (
             StatusCode::NOT_FOUND,
             file_headers("text/plain; charset=utf-8"),
@@ -200,12 +583,11 @@ async fn fetch(
     }
 }
 
-/// Headers for a file from a machine. Every machine's files share this one origin, so a page
-/// must not run as it (its scripts could read other machines' files): `sandbox` gives HTML and
-/// SVG an opaque origin without scripts, and `nosniff` keeps text from being taken for HTML.
-/// PDFs are left unsandboxed because browsers refuse to show them so; their viewer runs in its
-/// own origin, not this one. No referrer leaves with a link a page follows (the URL holds the
-/// token), and nothing is cached.
+/// Headers for a file from a session. Its session's port is its own origin, so a page runs as
+/// it would from disk (no sandbox: its scripts run and read its sibling files). `nosniff` keeps
+/// text from being taken for HTML or a script, `Cross-Origin-Resource-Policy: same-origin` keeps
+/// another origin (another session's page) from loading it as a script, image or style, no
+/// referrer leaves with a link a page follows (the URL holds the token), and nothing is cached.
 fn file_headers(content_type: &'static str) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -218,12 +600,21 @@ fn file_headers(content_type: &'static str) -> HeaderMap {
         HeaderValue::from_static("no-referrer"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if content_type != "application/pdf" {
-        h.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("sandbox"),
-        );
-    }
+    h.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    h
+}
+
+/// Headers for pooltime's own page of numbered lines ([`numbered`]): it has no scripts and
+/// loads nothing, and its policy keeps it so.
+fn numbered_headers() -> HeaderMap {
+    let mut h = file_headers("text/html; charset=utf-8");
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
     h
 }
 
@@ -275,17 +666,49 @@ fn content_type(path: &str, bytes: &[u8]) -> &'static str {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
         Some("svg") => "image/svg+xml",
         Some("pdf") => "application/pdf",
         Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("css") => "text/css",
-        Some("js" | "mjs") => "text/javascript",
-        Some("json") => "application/json",
-        Some("mp4") => "video/mp4",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs" | "cjs") => "text/javascript; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("webmanifest") => "application/manifest+json",
+        Some("xml") => "application/xml",
+        Some("wasm") => "application/wasm",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
         Some("mov") => "video/quicktime",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg" | "oga") => "audio/ogg",
+        Some("m4a") => "audio/mp4",
+        Some("flac") => "audio/flac",
+        Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
         _ if std::str::from_utf8(bytes).is_ok() => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
+}
+
+/// Whether a file of type `ct` is source a `:LINE` link shows as numbered lines.
+fn is_source(ct: &str) -> bool {
+    matches!(
+        ct,
+        "text/plain; charset=utf-8"
+            | "text/css; charset=utf-8"
+            | "text/javascript; charset=utf-8"
+            | "application/json"
+            | "application/xml"
+            | "application/manifest+json"
+            | "model/gltf+json"
+    )
 }
 
 /// A session's output on its way to the terminal, its file references pointed at a [`Target`]:
@@ -681,21 +1104,40 @@ mod tests {
 
     #[test]
     fn a_links_base_names_the_machine_and_the_session() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
         assert_eq!(
-            base("http://127.0.0.1:9/t", "mini 1", "s-1"),
+            l.base("mini 1", "s-1").unwrap(),
             "http://127.0.0.1:9/t/mini%201/s-1"
         );
+        assert_eq!(l.base("mini", "").unwrap(), "http://127.0.0.1:9/t/mini/-");
         assert_eq!(
-            base("http://127.0.0.1:9/t", "mini", ""),
-            "http://127.0.0.1:9/t/mini/-"
-        );
-        assert_eq!(
-            Target::remote("http://127.0.0.1:9/t", "mini", "s-1", "/w"),
-            Target {
-                base: Some(at("")),
+            l.target("mini", "s-1", "/w"),
+            Some(Target {
+                base: Some("http://127.0.0.1:9/t/mini/s-1".into()),
                 cwd: "/w".into()
-            }
+            })
         );
+    }
+
+    /// A page's relative URLs (its scripts, styles, `fetch()`es) resolve beside it, under its
+    /// session's base, as they would opened from disk.
+    #[test]
+    fn a_pages_relative_urls_stay_under_its_sessions_base() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let t = l.target("mini", "s-1", "/w").unwrap();
+        let page = reqwest::Url::parse(&t.url(b"/Users/me/app/mock.html", None).unwrap()).unwrap();
+        for (rel, path) in [
+            ("app.js", "/Users/me/app/app.js"),
+            ("./data/x.json", "/Users/me/app/data/x.json"),
+            ("../style.css", "/Users/me/style.css"),
+            ("img/a%20b.png", "/Users/me/app/img/a%20b.png"),
+        ] {
+            assert_eq!(
+                page.join(rel).unwrap().as_str(),
+                format!("http://127.0.0.1:9/t/mini/s-1{path}"),
+                "{rel}"
+            );
+        }
     }
 
     #[test]
@@ -1003,23 +1445,33 @@ mod tests {
         );
     }
 
+    /// A session's files run as they would from disk (its port is its own origin), never
+    /// sniffed, loaded by no other origin, and sending no referrer; pooltime's own numbered page
+    /// runs nothing.
     #[test]
-    fn served_files_are_sandboxed_never_sniffed_and_send_no_referrer() {
+    fn served_files_run_in_their_origin_never_sniffed_and_send_no_referrer() {
         for ct in [
             "text/html; charset=utf-8",
             "image/svg+xml",
+            "text/javascript; charset=utf-8",
             "text/plain; charset=utf-8",
+            "application/pdf",
         ] {
             let h = file_headers(ct);
             assert_eq!(h[header::CONTENT_TYPE], ct);
-            assert_eq!(h[header::CONTENT_SECURITY_POLICY], "sandbox", "{ct}");
+            assert!(h.get(header::CONTENT_SECURITY_POLICY).is_none(), "{ct}");
             assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
             assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
             assert_eq!(h[header::CACHE_CONTROL], "no-store");
+            assert_eq!(h["cross-origin-resource-policy"], "same-origin");
         }
-        let pdf = file_headers("application/pdf");
-        assert!(pdf.get(header::CONTENT_SECURITY_POLICY).is_none());
-        assert_eq!(pdf[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let page = numbered_headers();
+        assert_eq!(page[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(
+            page[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        );
+        assert_eq!(page[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
     #[test]
@@ -1045,6 +1497,195 @@ mod tests {
             content_type("/a/b.bin", &[0xff, 0xfe]),
             "application/octet-stream"
         );
+        // What a web page loads gets the type a browser needs to use it.
+        for (name, ct) in [
+            ("app.wasm", "application/wasm"),
+            ("a.mjs", "text/javascript; charset=utf-8"),
+            ("a.cjs", "text/javascript; charset=utf-8"),
+            ("a.js.map", "application/json"),
+            ("s.css", "text/css; charset=utf-8"),
+            ("f.woff", "font/woff"),
+            ("f.woff2", "font/woff2"),
+            ("f.ttf", "font/ttf"),
+            ("favicon.ico", "image/x-icon"),
+            ("i.avif", "image/avif"),
+            ("feed.xml", "application/xml"),
+            ("site.webmanifest", "application/manifest+json"),
+            ("s.mp3", "audio/mpeg"),
+            ("s.wav", "audio/wav"),
+            ("s.ogg", "audio/ogg"),
+            ("v.webm", "video/webm"),
+            ("m.glb", "model/gltf-binary"),
+        ] {
+            assert_eq!(content_type(name, &[0xff]), ct, "{name}");
+        }
+        assert!(is_source(content_type("a.js", b"x")));
+        assert!(is_source(content_type("a.xml", b"x")));
+        assert!(!is_source(content_type("a.html", b"x")));
+        assert!(!is_source(content_type("a.svg", b"x")));
+    }
+
+    /// A session's listener stays while its session is in the snapshot, and closes [`GRACE`]
+    /// after it left; a machine's links outside a session stay while the machine is listed.
+    #[test]
+    fn a_listener_closes_a_grace_period_after_its_session_left() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let t0 = Instant::now();
+        l.base_at("mini", "s-1", t0).unwrap();
+        l.base_at("mini", "s-2", t0).unwrap();
+        l.base_at("mini", "", t0).unwrap();
+        let min = Duration::from_secs(60);
+        l.keep([("mini", "s-1")], ["mini"], t0 + GRACE - min);
+        assert_eq!(l.open_bases().len(), 3, "within the grace period");
+        l.keep([("mini", "s-1")], ["mini"], t0 + GRACE);
+        assert_eq!(
+            l.open_bases(),
+            [
+                "http://127.0.0.1:9/t/mini/-",
+                "http://127.0.0.1:9/t/mini/s-1"
+            ],
+            "s-2 left the snapshot a grace period ago"
+        );
+        l.keep([], [], t0 + GRACE * 2 - min);
+        assert_eq!(l.open_bases().len(), 2, "last seen at t0 + GRACE");
+        l.keep([], [], t0 + GRACE * 2);
+        assert!(l.open_bases().is_empty());
+        let made = l.inner.listens.load(std::sync::atomic::Ordering::Relaxed);
+        l.base_at("mini", "s-1", t0 + GRACE * 2).unwrap();
+        assert_eq!(
+            l.inner.listens.load(std::sync::atomic::Ordering::Relaxed),
+            made + 1,
+            "a closed one starts again when its links are made"
+        );
+    }
+
+    /// At most [`MAX_ORIGINS`] listeners: the least recently used closes first.
+    #[test]
+    fn listeners_past_the_cap_close_least_recently_used_first() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let t0 = Instant::now();
+        for i in 0..MAX_ORIGINS {
+            l.base_at("mini", &format!("s-{i}"), t0).unwrap();
+        }
+        l.base_at("mini", "s-0", t0).unwrap();
+        assert_eq!(l.open_bases().len(), MAX_ORIGINS);
+        l.base_at("mini", "new", t0).unwrap();
+        let open = l.open_bases();
+        assert_eq!(open.len(), MAX_ORIGINS);
+        assert!(
+            open.contains(&"http://127.0.0.1:9/t/mini/s-0".to_owned()),
+            "used lately"
+        );
+        assert!(
+            !open.contains(&"http://127.0.0.1:9/t/mini/s-1".to_owned()),
+            "the oldest"
+        );
+        assert!(open.contains(&"http://127.0.0.1:9/t/mini/new".to_owned()));
+    }
+
+    /// A listener that fails to start is not tried again on every frame: it waits, doubling.
+    #[test]
+    fn a_failed_listener_is_retried_after_a_growing_wait() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let tries = || l.inner.listens.load(std::sync::atomic::Ordering::Relaxed);
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(l.base_at("fail-1", "s", t0), None);
+        assert_eq!(l.target("fail-1", "s", "/w"), None);
+        assert_eq!(tries(), 1);
+        assert_eq!(l.base_at("fail-1", "s", t0 + ms(999)), None);
+        assert_eq!(tries(), 1, "waiting");
+        assert_eq!(l.base_at("fail-1", "s", t0 + ms(1000)), None);
+        assert_eq!(tries(), 2, "after a second");
+        assert_eq!(l.base_at("fail-1", "s", t0 + ms(2999)), None);
+        assert_eq!(tries(), 2, "now two seconds");
+        assert_eq!(l.base_at("fail-1", "s", t0 + ms(3000)), None);
+        assert_eq!(tries(), 3);
+        // A failed one is forgotten once its session is gone.
+        l.keep([], [], t0 + ms(3000));
+        assert_eq!(l.base_at("fail-1", "s", t0 + ms(3001)), None);
+        assert_eq!(tries(), 4, "tried afresh");
+    }
+
+    /// A port taken (by anything, on any address) is skipped for the next pick; ports come from
+    /// [`PORTS`].
+    #[tokio::test]
+    async fn a_listener_takes_a_free_port_and_never_a_taken_one() {
+        let rt = tokio::runtime::Handle::current();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut picks = vec![free_port, taken.local_addr().unwrap().port()];
+        // A port held on every address. Only on Linux: on macOS a listener on a non-loopback
+        // address can raise the firewall's "accept incoming connections?" dialog.
+        #[cfg(target_os = "linux")]
+        let _wild = {
+            let wild = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            picks.insert(1, wild.local_addr().unwrap().port());
+            wild
+        };
+        let tries = picks.len();
+        let l = bind_loopback(&rt, || picks.pop().unwrap(), tries).unwrap();
+        assert_eq!(l.local_addr().unwrap().port(), free_port);
+        let busy = taken.local_addr().unwrap().port();
+        let e = bind_loopback(&rt, || busy, 2).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        for _ in 0..20 {
+            let p = rand::rng().random_range(PORTS);
+            assert!((20000..=60000).contains(&p));
+        }
+    }
+
+    #[test]
+    fn the_open_files_limit_is_raised() {
+        let get = || {
+            let mut lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: reads into the rlimit passed.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+            lim
+        };
+        let before = get();
+        raise_open_files();
+        let lim = get();
+        assert!(lim.rlim_cur >= (4096 as libc::rlim_t).min(lim.rlim_max));
+        assert!(lim.rlim_cur <= before.rlim_cur.max(OPEN_FILES as libc::rlim_t));
+        assert!(lim.rlim_cur <= lim.rlim_max);
+        assert_eq!(
+            lim.rlim_max, before.rlim_max,
+            "the hard limit is left alone"
+        );
+    }
+
+    /// A request a listener serves keeps it open: it counts as used and seen.
+    #[test]
+    fn a_served_request_keeps_its_listener() {
+        let l = Links::fixed("http://127.0.0.1:9/t");
+        let t0 = Instant::now();
+        for i in 0..MAX_ORIGINS {
+            l.base_at("mini", &format!("s-{i}"), t0).unwrap();
+        }
+        l.inner.touch("mini", "s-0", t0 + GRACE);
+        l.keep([], [], t0 + GRACE);
+        assert_eq!(
+            l.open_bases(),
+            ["http://127.0.0.1:9/t/mini/s-0"],
+            "the rest were unseen for the grace period"
+        );
+        for i in 1..MAX_ORIGINS {
+            l.base_at("mini", &format!("s-{i}"), t0 + GRACE).unwrap();
+        }
+        l.inner.touch("mini", "s-0", t0 + GRACE);
+        l.base_at("mini", "new", t0 + GRACE).unwrap();
+        let open = l.open_bases();
+        assert!(
+            open.contains(&"http://127.0.0.1:9/t/mini/s-0".to_owned()),
+            "used last"
+        );
+        assert!(!open.contains(&"http://127.0.0.1:9/t/mini/s-1".to_owned()));
     }
 
     #[test]

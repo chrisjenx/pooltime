@@ -9,7 +9,12 @@
 # The checksums come from the release's SHA256SUMS asset, fetched from
 # $POOLTIME_RELEASE_BASE/v<version>/SHA256SUMS (default base:
 # https://github.com/chrisjenx/pooltime/releases/download), or read from the local file
-# $POOLTIME_SHA256SUMS when that is set. Fails unless all four targets are listed.
+# $POOLTIME_SHA256SUMS when that is set. Fails unless all three targets are listed (macOS on Apple
+# silicon, Linux musl on arm64 and x86_64; there is no Intel Mac build).
+#
+# A formula from before Intel Macs were dropped (an on_macos block with on_arm and on_intel) gets
+# its on_macos block replaced with the template's shape: the Apple silicon url and sha256, and
+# `depends_on arch: :arm64`.
 set -eu
 
 die() {
@@ -37,12 +42,37 @@ else
         die "could not download ${base}/v${version}/SHA256SUMS"
 fi
 
-for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+for target in aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
     asset="pooltime-${version}-${target}.tar.gz"
     sum=$(awk -v a="$asset" '$2 == a || $2 == "*" a { print $1 }' "$tmp/SHA256SUMS")
     printf '%s' "$sum" | grep -Eq '^[0-9a-f]{64}$' || die "no sha256 for $asset in SHA256SUMS"
     printf '%s %s\n' "$target" "$sum" >>"$tmp/sums"
 done
+
+# Drop the Intel Mac build from an older formula: its on_macos block (two-space indent, as
+# `brew style` keeps it) becomes the Apple silicon url and sha256 (filled below) and the arm64
+# requirement. A formula already in that shape passes through unchanged.
+if grep -q 'x86_64-apple-darwin\.tar\.gz"' "$formula"; then
+    awk '
+        $0 == "  on_macos do" {
+            print
+            print "    url \"https://github.com/chrisjenx/pooltime/releases/download/v0/pooltime-0-aarch64-apple-darwin.tar.gz\""
+            print "    sha256 \"\" # sha256 filled by release"
+            print ""
+            print "    depends_on arch: :arm64"
+            skip = 1
+            replaced = 1
+            next
+        }
+        skip && $0 == "  end" { skip = 0 }
+        !skip { print }
+        END { if (!replaced) exit 1 }
+    ' "$formula" >"$tmp/migrated.rb" || die "$formula names an Intel Mac build but has no '  on_macos do' block to replace"
+    grep -q 'x86_64-apple-darwin' "$tmp/migrated.rb" && die "could not drop the Intel Mac build from $formula"
+    src="$tmp/migrated.rb"
+else
+    src="$formula"
+fi
 
 # Rewrite every release URL (the formula's version comes from them), then the sha256 that follows each URL
 # (matched by the target in that URL).
@@ -73,12 +103,12 @@ awk -v version="$version" -v sums="$tmp/sums" '
     { print }
     END {
         if (bad) exit 1
-        if (filled != 4) {
-            print "update-formula: error: filled " filled + 0 " sha256 lines, expected 4" > "/dev/stderr"
+        if (filled != 3) {
+            print "update-formula: error: filled " filled + 0 " sha256 lines, expected 3" > "/dev/stderr"
             exit 1
         }
     }
-' "$formula" >"$tmp/pooltime.rb" || die "could not update $formula"
+' "$src" >"$tmp/pooltime.rb" || die "could not update $formula"
 
 cp "$tmp/pooltime.rb" "$formula"
 printf 'update-formula: %s now installs pooltime %s\n' "$formula" "$version"

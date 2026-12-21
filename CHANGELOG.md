@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.41.1](https://github.com/chrisjenx/pooltime/compare/v1.41.0...v1.41.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **fleet:** MCP policy URL patterns match the way Claude Code documents them ([#260](https://github.com/chrisjenx/pooltime/issues/260)) ([7b85e9a](https://github.com/chrisjenx/pooltime/commit/7b85e9a084297339ab19e589b8b964c4ba0f0cec))
+* **view:** a remote session's HTML pages run their scripts, each session in its own origin ([#256](https://github.com/chrisjenx/pooltime/issues/256)) ([16f893e](https://github.com/chrisjenx/pooltime/commit/16f893e2fc0201749c71035a2152d4ca0c2509c1))
+* **view:** Shift+Enter adds a line in sessions opened from pooltime view ([#259](https://github.com/chrisjenx/pooltime/issues/259)) ([528c808](https://github.com/chrisjenx/pooltime/commit/528c8088fbb45f266c1368b61b5036ca3fa21fb3))
+
+## [1.41.0](https://github.com/chrisjenx/pooltime/compare/v1.40.0...v1.41.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** a shorter fleet rule that covers sessions and lasting work, and shorter guard rules ([#250](https://github.com/chrisjenx/pooltime/issues/250)) ([eba9239](https://github.com/chrisjenx/pooltime/commit/eba92391b90de71dc553c2de2426f456cd483d0d))
+* **fleet:** the broker signs in like Claude Code's plugins, with their client id and a localhost callback ([#248](https://github.com/chrisjenx/pooltime/issues/248)) ([1e8b347](https://github.com/chrisjenx/pooltime/commit/1e8b3472d785e2450c35d0a58b2e6ad4f38df61e))
+* **view:** Assistant cards say what is open and what you can do ([#254](https://github.com/chrisjenx/pooltime/issues/254)) ([883abff](https://github.com/chrisjenx/pooltime/commit/883abff029c9568a17f8d286842671a4594a6cf7))
+
 ## [1.40.0](https://github.com/chrisjenx/pooltime/compare/v1.39.0...v1.40.0) (2026-12-21)
 
 

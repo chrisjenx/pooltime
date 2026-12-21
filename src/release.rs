@@ -55,15 +55,35 @@ pub fn try_lock(dir: &Path, fallback: &Path) -> anyhow::Result<Option<crate::fsu
     }
 }
 
-/// The release target this binary was built for, as asset names spell it.
+/// The release target this binary was built for, as asset names spell it. `None` where releases
+/// have no build, Intel Macs included (releases are built for Apple silicon only).
 pub fn this_target() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    target_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn target_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
-        ("macos", "x86_64") => Some("x86_64-apple-darwin"),
         ("linux", "aarch64") => Some("aarch64-unknown-linux-musl"),
         ("linux", "x86_64") => Some("x86_64-unknown-linux-musl"),
         _ => None,
     }
+}
+
+/// [`this_target`], or why there is no release to install here.
+pub fn require_target() -> anyhow::Result<&'static str> {
+    require_target_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn require_target_for(os: &str, arch: &str) -> anyhow::Result<&'static str> {
+    target_for(os, arch).ok_or_else(|| match (os, arch) {
+        ("macos", "x86_64") => anyhow!(
+            "Intel Macs aren't supported: releases are built for Apple silicon only. Build from \
+             source with: {}",
+            crate::cli::update::CARGO_INSTALL
+        ),
+        _ => anyhow!("no release builds for this platform ({os} {arch})"),
+    })
 }
 
 /// `pooltime-1.2.3-aarch64-unknown-linux-musl.tar.gz`.
@@ -408,7 +428,7 @@ pub async fn install_release(
     version: &Version,
     probe: Probe<'_>,
 ) -> anyhow::Result<Installed> {
-    let target = this_target().ok_or_else(|| anyhow!("no release builds for this platform"))?;
+    let target = require_target()?;
     // Already there (an earlier run installed it, then couldn't restart): installing again would
     // keep the new binary as `pooltime.previous` and lose the one to go back to.
     let bin = dir.join("pooltime");
@@ -431,6 +451,34 @@ pub(crate) mod tests {
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
+    }
+
+    #[test]
+    fn release_targets_are_apple_silicon_and_linux_musl() {
+        assert_eq!(target_for("macos", "aarch64"), Some("aarch64-apple-darwin"));
+        assert_eq!(
+            target_for("linux", "aarch64"),
+            Some("aarch64-unknown-linux-musl")
+        );
+        assert_eq!(
+            target_for("linux", "x86_64"),
+            Some("x86_64-unknown-linux-musl")
+        );
+        assert_eq!(target_for("macos", "x86_64"), None);
+        assert_eq!(target_for("windows", "x86_64"), None);
+    }
+
+    #[test]
+    fn an_intel_mac_is_told_to_build_from_source() {
+        let e = require_target_for("macos", "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Intel Macs aren't supported"), "{e}");
+        assert!(e.contains("cargo install --locked --git"), "{e}");
+        let e = require_target_for("windows", "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no release builds for this platform"), "{e}");
     }
 
     /// Serves fixed bodies by URL and records what was asked for.

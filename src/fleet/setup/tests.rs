@@ -175,7 +175,11 @@ esac"#,
     ),
     (
         "uname",
-        r#"case "${1:-}" in -m) echo arm64 ;; *) echo "$FAKE_OS" ;; esac"#,
+        // An Apple silicon or arm64 machine, or with the `intel` flag an x86_64 one.
+        r#"case "${1:-}" in
+-m) if [ -f "$HOME/.fake/intel" ]; then echo x86_64; else echo arm64; fi ;;
+*) echo "$FAKE_OS" ;;
+esac"#,
     ),
     (
         "xcode-select",
@@ -909,6 +913,28 @@ fn no_brew_installs_into_the_home_and_puts_it_on_path() {
     );
     let rc = std::fs::read_to_string(&zprofile).unwrap();
     assert_eq!(rc.matches(".local/bin").count(), 1, "{rc}");
+}
+
+/// An Intel Mac has no release build: setup stops before Homebrew or the installer and says how
+/// to build pooltime from source; with pooltime already there (built from source) it carries on.
+#[test]
+fn an_intel_mac_is_told_to_build_pooltime_from_source() {
+    let sb = Sandbox::new("Darwin");
+    sb.flag("intel");
+    sb.with_brew();
+    sb.with_claude();
+    release(&sb);
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(out.contains("this is an Intel Mac"), "{out}");
+    assert!(out.contains("cargo install --locked --git"), "{out}");
+    assert_eq!(sb.calls("brew install"), 0, "{}", sb.log());
+    assert!(!sb.home.join(".local/bin/pooltime").exists());
+
+    sb.with_pooltime();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(!out.contains("this is an Intel Mac"), "{out}");
 }
 
 /// Nothing installed in ~/.local/bin: no shell profile is touched.
