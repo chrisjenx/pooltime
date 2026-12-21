@@ -1,6 +1,8 @@
 # Session move v2: check first, move the worktree whole, verify before switching
 
-Status: approved by the owner 12-20, after a design review (Fable, 12-20) whose answers are folded in below. Replaces the code transport and checkout rules of
+Status: approved by the owner 12-20, after a design review (Fable, 12-20) whose answers are folded in below.
+Built (12-21): 1a #239, 1b #243, 1c #249, 1d #251, the end-to-end tests #255, 3a `move_tree` #262, 3b git over
+ssh #279. Left: PR 4, the removal, once the whole fleet runs 3b's version. Replaces the code transport and checkout rules of
 `2026-12-19-session-move-design.md`. Keeps `2026-12-20-move-dependencies.md` (memory, rules, state
 folders, secrets) unchanged.
 
