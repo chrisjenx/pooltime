@@ -3946,8 +3946,9 @@ once; edit or delete it as you like.
 
 **Fleet rule:** sharing also adds `rules/pooltime-fleet.md` (`FLEET_RULE_TEXT` in
 `src/fleet/agent/share.rs`), which tells every session, in any project, how to live on the fleet:
-machines are temporary, where lasting work goes, keys, sign-ins, sessions (and what a move
-brings), headless tools, cleaning up, and other machines. In a shared folder, upgrade the
+machines are temporary, where lasting work goes, scratch files in the checkout's `.scratch/`
+(a move carries the checkout, not `/tmp` or the job's `tmp` folder), keys, sign-ins, sessions,
+headless tools, cleaning up, and other machines. In a shared folder, upgrade the
 machines together when a release changes the text: an older pooltime takes the newer text for
 one it wrote and puts its own back, until every machine has the new one. A new pooltime brings
 its newer text while the file still holds text
@@ -4229,8 +4230,10 @@ removing a helper once its pull request is merged.
   The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
 - `/pooltime:audit [report]` brings an older project in line with the fleet rule: it reads the
   project's instruction files, `.claude/` files and memory, reports what assumes one machine,
-  relies on secrets on disk, keeps status in memory or is duplicated, and then (without
-  `report`) fixes it, asking first about anything that is yours to decide. Its checklist is
+  relies on secrets on disk, keeps files outside the checkout (`/tmp`, `~/Downloads`, loose in
+  the home folder), keeps status in memory or is duplicated, and then (without `report`) fixes
+  it, asking first about anything that is yours to decide. It also asks the project's other running
+  sessions to move their scratch files into their checkout's `.scratch/`. Its checklist is
   [`plugins/pooltime/skills/audit/SKILL.md`](../plugins/pooltime/skills/audit/SKILL.md).
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
