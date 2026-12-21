@@ -34,9 +34,9 @@ pub(super) const FLEET_RULE: &str = "pooltime-fleet.md";
 pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet
 
 You run on one machine of the user's pooltime fleet, and can be moved to another at any time.
-Treat every machine as temporary, the user's laptop too (there the user can also watch your
-screen): this checkout, `/tmp` and anything else on disk can be deleted
-at any moment, nobody is at the machine, and the user can't set things up on it for you.
+Treat every machine as temporary, the user's laptop too (being there only means the user can
+watch): this checkout, `/tmp` and anything else on disk can be deleted at any moment, nobody
+is at the machine, and the user can't set things up on it for you.
 `hostname -s` says where you are; the `fleet_machines` tool lists the others.
 
 **Keep what matters where it lasts.**
@@ -73,9 +73,9 @@ pooltime's own cleanup is only a backstop.
 emulators, simulators and browsers without a window (`emulator -no-window`, `xcrun simctl boot`
 without Simulator.app, `--headless`); it saves memory and CPU.
 
-**Other machines.** `ssh <machine>` (or `pooltime ssh <machine> -- <cmd>`), `scp` and `rsync`
-reach every fleet machine, the laptop too: the fleet server has the machine dial back, so it
-works from anywhere. Use them for the task at hand, never for secrets.
+**Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
+`<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
+the fleet server. Use them for the task at hand, never for secrets.
 
 **Blocked by this machine** (a missing key, tool or sign-in)? Check `pooltime secrets list` and
 `pooltime agent doctor` first.
@@ -1069,7 +1069,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "13124ec7bf4396d00687c084cad3453eac11840cad9d60d6995ad90400961a07"
+            "ea02f14fdd678174586f2a00e0bcc831800f4b0b7b43ee3c3673c1858826539a"
         );
     }
 
