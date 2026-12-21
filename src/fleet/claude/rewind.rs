@@ -435,7 +435,7 @@ pub fn survey(
                 match missing {
                     Some(p) => Err(format!(
                         "Claude Code's backup of {p} is gone (backups are removed after about 30 \
-                         days)"
+                         days, and one that holds a secret stays behind when a session moves)"
                     )),
                     None => Ok(()),
                 }
@@ -617,8 +617,9 @@ pub fn snapshot_ref(
     snapshot_ref_leaving(top, cwd, ref_name, message, files, &[])
 }
 
-/// [`snapshot_ref`] leaving out the untracked files `leave` (paths relative to `top`: a moved
-/// session's secrets, which never go in a commit).
+/// [`snapshot_ref`] leaving out the files `leave` that HEAD does not have, untracked or staged
+/// (paths relative to `top`: a moved session's secrets, which never go in a commit). They are
+/// not read either, so one that can't be is no error.
 pub fn snapshot_ref_leaving(
     top: &Path,
     cwd: &Path,
@@ -702,11 +703,18 @@ pub fn snapshot_ref_leaving(
             None => run(&["read-tree", "--empty"])?,
         };
     }
-    run(&["add", "-A", "--", "."])?;
+    // Each a name, never a pattern (`creds[1].yml` is not `creds1.yml`).
+    let but: Vec<String> = leave
+        .iter()
+        .map(|p| format!(":(exclude,literal){p}"))
+        .collect();
+    let mut add = vec!["add", "-A", "--", "."];
+    add.extend(but.iter().map(String::as_str));
+    run(&add)?;
     for chunk in leave.chunks(100) {
-        // Each a name, never a pattern (`creds[1].yml` is not `creds1.yml`).
         let specs: Vec<String> = chunk.iter().map(|p| format!(":(literal){p}")).collect();
-        let mut args = vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"];
+        // `-f`: a staged one may differ from both its file and HEAD. Only the temporary index.
+        let mut args = vec!["rm", "--cached", "-f", "-q", "--ignore-unmatch", "--"];
         args.extend(specs.iter().map(String::as_str));
         run(&args)?;
     }

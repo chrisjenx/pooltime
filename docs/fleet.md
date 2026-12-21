@@ -1694,7 +1694,8 @@ files, before compression); over it, the move sends the pack instead.
 checks its checkout and refuses when the folder is in no git checkout, when the checkout is in the
 middle of a rebase, merge, cherry-pick or revert (finish or abort it first), when a submodule has
 commits on none of its remotes, or when files Git LFS tracks have changes or unpushed commits (LFS
-isn't carried: push them first). The move fails at once and the session is left as it was.
+isn't carried: push them first), when what is staged or edited in it adds a secret, or when Deploy
+lacks an env file's key (both below). The move fails at once and the session is left as it was.
 
 **The whole work tree.** The move takes the whole work tree: git carries what it sees (tracked
 and untracked files, in the bundle and the WIP commit), and every git-ignored file goes beside it
@@ -1715,24 +1716,18 @@ out of the git-ignored files:
   `src/fleet/agent/moves/tree.rs`.) A folder with tracked files in it, or one git ignores only
   file by file, is not build output: its ignored files go. Build output is not carried: the
   target rebuilds it. Notes and secrets in it (`*.md`, a `*.txt` directly in the build folder
-  other than `CMakeCache.txt`, `.env*`, keys) are listed and keep the source's worktree when it cleans up, so they are never lost with it; dependency
-  folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like), `CMakeFiles` and
-  `*.egg-info` are not looked into for them, and the rest of the build output goes with the worktree;
+  other than `CMakeCache.txt`, `.env*`, a name like a key's or a token's, such as `release.jks` or
+  `api_token`, unless it is code or compiled output) are listed and keep the source's worktree when it cleans up, so they are never lost with it; dependency
+  folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like) and folders of generated files
+  (`CMakeFiles`, `*.egg-info`, cargo's `.fingerprint` and `incremental`, Android's
+  `intermediates`) are not looked into for them, and the rest of the build output goes with the worktree;
 - what a `-` line of `.pooltime/move` (below) leaves, git-ignored or not (it keeps the source's
   worktree when it cleans up; an untracked file it leaves stays out of the WIP commit too);
 - `.DS_Store`;
-- secrets: any file git does not track (ignored or not) that is named like one (`.env*`,
-  `secrets.yml`, `*.pem`, a name with `token`, `secret`, `password` and the like; untracked
-  source code that git does not ignore, such as a new `auth.ts`, goes unless it holds a
-  credential), holds key material or a credential anywhere (`ghp_…`, `-----BEGIN`), or, in a
-  config file, has a line whose key names a credential (`storePassword`, `api_token`, not
-  `max_tokens`) set to a real value: for a password, secret or PIN any value, numbers too, but
-  an empty one, a boolean, a whole placeholder such as `${VAR}`, `$VAR` or `{{ var }}` (one
-  with a default, `${VAR:-dev}`, counts as real), or exactly a stand-in word such as
-  `changeme` or `xxxx`; for a token or key, a non-number of 12 characters or more. They are
-  listed, never sent, and keep the source's worktree when it cleans up; an
-  untracked one is left out of the WIP commit, and out of the commit kept for a move back, so a
-  return home leaves it where it is;
+- secrets (**Secrets a move holds back**, below): listed, never sent, and they keep the source's
+  worktree when it cleans up. An untracked one is left out of the WIP commit, and out of the
+  commit kept for a move back, so a return home leaves it where it is;
+- a folder that can't be read: listed, and it keeps the source's worktree;
 - symlinks git ignores, listed and not sent.
 
 To leave more out for one repo, add `.pooltime/move` at the checkout's top: one pattern per line
@@ -1751,7 +1746,63 @@ number of folders, a trailing `/` matches folders only, a pattern with a `/` at 
 is anchored at the checkout's top, and one without matches that name at any depth. A pattern that
 matches a folder matches everything in it. There is no `!`, no character class and no escape.
 
-An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
+**Secrets a move holds back.** Everything that differs from the session's commit is looked at before it goes: git-ignored and
+untracked files, staged ones, and local edits to tracked files. What is committed already moves
+with the commits, whatever it holds.
+
+- **An untracked or git-ignored secret** stays on the source and is listed.
+- **A staged secret, or an edit that adds one to a tracked file,** refuses the move before the
+  session is told anything (and in `--check`), naming the files, never what they hold. Left out
+  quietly, the target would work on without the edit. Take the secret out, or unstage a new file
+  (it then stays, listed), or commit it if it is no secret. A credential the file has in the
+  session's commit already doesn't count, wherever the edit moves it. In a tracked file that is a
+  secret by its name (a committed `.env.test`), any changed line does, but blank ones and comments.
+- **A staged env file** is treated like an unstaged one: it stays, and its keys must be in Deploy
+  with the same values (below). So is a staged file a `-` line of `.pooltime/move` names: it stays.
+- After the WIP commit is built, the source checks that it holds only files it looked at, unchanged
+  since; if not, it looks again, and gives up after three tries.
+
+What counts as a secret:
+
+- **By name:** `.env*`, `secrets.yml`, `*.pem`, `*.jks`, a name with `token`, `secret`, `password`,
+  `key`, `session` and the like as a word. Not source code git doesn't ignore (a new `auth.ts`), and
+  in a document (`*.md`, `*.rst`, `*.html`) `session`, `auth`, `oauth`, `cookie`, `jwt` and `pass`
+  don't count alone: `2026-session-move.md` goes, `passwords.md` stays.
+- **By what it holds,** in a file of any size, as UTF-8, another ASCII-based encoding or UTF-16:
+  - what [config sync](#shared-claude-files) looks for: known token prefixes (`ghp_…`, `sk_test_…`),
+    JWTs, passwords in URLs, and a value that looks random beside a credential's name;
+  - a private key, `Bearer` and a real token (not `Bearer <token>`), a password in a database
+    connection string;
+  - in a config file, a line whose key names a credential (`storePassword`, `api_token`; not
+    `max_tokens` or `secretName`) set to a real value: for a password, secret or PIN any value,
+    numbers too, but an empty one, a boolean, a whole placeholder such as `${VAR}`, `$VAR`,
+    `{{ var }}` or `${{ secrets.VAR }}` (one with a default, `${VAR:-dev}`, counts as real), or
+    exactly a stand-in word such as `changeme` or `xxxx`; for a token or key, a non-number of 12
+    characters or more. JSON pairs (`"db_password": "…"`) and XML (`<password>…</password>`,
+    `<add key="DbPassword" value="…"/>`) are read the same way;
+  - in code, quoted text set to such a name (`dbPassword = "…"`) with letters and digits. Code and
+    documents often name a marker such as `-----BEGIN`, so there it counts only with a key after it.
+- **As nothing but a key,** whatever its name or mode: one random-looking word of 32 characters or
+  more, or exactly 16, 24, 32, 48 or 64 bytes that are not text. Checksums and ids look the same, so
+  not a file named like one (`app.sha256`, `BUILD_ID`, `REVISION`), a UUID, or 40 hex digits (a git
+  commit). A private file (no access for others) that looks like a raw key counts at any size up to
+  64 KiB.
+
+A file that can't be read, or a config file that isn't text, counts as one. A secret inside a
+compressed file or a database's own format can be missed.
+
+**The conversation.** The transcript, its subagents' transcripts and its task list move as they are,
+**with any secret the conversation showed**: one you pasted, or a file or output the session read.
+Earlier copies of files (`file-history`, which rewinds use) and saved tool output are checked as
+above, by what they hold and, for a copy, by the file it was; an env file's always stays. They are
+listed, and a rewind on the target whose code needs a copy that stayed says so (the conversation
+can still be rewound). What the session's hooks exported (`session-env`) doesn't move: its start
+hooks run again.
+
+**What stayed** is in `--check`'s findings, in what `pooltime fleet move` prints when the move is
+done, and in the session's first message on the target (its first five).
+
+**Env files and Deploy.** An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
 file in the checkout. Deploy's keys are shared by name, so before the session is told anything
 the source reads Deploy itself: every key of every such env file must be there with the same
 value as here. A key that is missing or different refuses the move up front, naming the files

@@ -4013,6 +4013,59 @@ async fn a_checkout_env_key_missing_or_different_in_deploy_refuses_before_the_wi
 }
 
 #[tokio::test]
+async fn a_staged_secret_refuses_before_the_wind_down_and_the_check_says_so() {
+    let w =
+        tree_world_with_env(&[("API_KEY", "VALUE-A-FAKE"), ("OTHER_KEY", "VALUE-B-FAKE")]).await;
+    std::fs::write(
+        w.src.fake.join("agents.json"),
+        std::fs::read_to_string(w.src.fake.join("agents-idle.json")).unwrap(),
+    )
+    .unwrap();
+    let survey = || {
+        check::survey_checkout(
+            &check::SurveyPlaces {
+                cfg: &w.src.cfg,
+                deploy: None,
+            },
+            &check::SurveyCmd {
+                session_id: w.sid.clone(),
+                tree: true,
+                ..Default::default()
+            },
+            &w.folder,
+        )
+    };
+    // Untracked: a note says it stays.
+    let s = survey();
+    assert!(!s.findings.iter().any(|f| f.blocking), "{:?}", s.findings);
+    assert!(
+        s.findings.iter().any(|f| f
+            .text
+            .starts_with("stays on this machine, not moved: config/release.properties (")),
+        "{:?}",
+        s.findings
+    );
+    git(&w.folder, &["add", "config/release.properties"]);
+    let says = |t: &str| t.contains("config/release.properties") && !t.contains("VALUE-");
+    assert!(survey()
+        .findings
+        .iter()
+        .any(|f| f.blocking && says(&f.text)));
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(says(&rec.error.unwrap()));
+    let calls = w.src.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("respawn") || c.starts_with("stop")),
+        "{calls:?}"
+    );
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
 async fn a_whole_tree_into_a_main_checkout_keeps_what_it_overwrites_for_an_abort() {
     let w = World::new(false, false, Duration::from_secs(20)).await;
     // The mini's main checkout has its own ignored plan.

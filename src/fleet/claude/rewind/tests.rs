@@ -316,6 +316,44 @@ async fn a_missing_backup_or_snapshot_makes_code_unavailable() {
     assert!(fake.steps().is_empty(), "refused before anything ran");
 }
 
+/// A session that moved here without an earlier copy that held a secret: no code rewind over it
+/// (it says why), and the conversation still rewinds.
+#[tokio::test]
+async fn a_backup_a_move_held_back_only_stops_the_code_rewinds_that_need_it() {
+    use crate::fleet::agent::moves::conversation;
+    let fake = Fake::new("done", true);
+    let sid = fake.sid.as_str();
+    let cfg = fake.dir.path().join("cfg");
+    let backup = cfg
+        .join("file-history")
+        .join(sid)
+        .join("aaaaaaaaaaaaaaaa@v2");
+    std::fs::write(&backup, "API_TOKEN=VALUE-A-FAKE\n").unwrap();
+    let conv = conversation::files(&cfg, sid);
+    assert_eq!(conv.left.len(), 1);
+    assert_eq!(conv.left[0].path, "a.txt");
+    assert!(conv.files.iter().all(|(p, _)| *p != backup));
+    // As on the target: only what was carried is there.
+    std::fs::remove_file(&backup).unwrap();
+    let pts = fake
+        .cli()
+        .rewind_points(sid, &Gate::default())
+        .await
+        .unwrap();
+    assert!(pts.points[0].code && !pts.points[1].code);
+    let why = pts.points[1].code_unavailable.as_deref().unwrap();
+    assert!(why.contains("stays behind when a session moves"), "{why}");
+    assert!(pts.points[1].conversation);
+    fake.cli()
+        .rewind(
+            sid,
+            &req(&b::u(10), RewindMode::Conversation),
+            &Gate::default(),
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn both_runs_stop_files_cut_and_restart_in_that_order() {
     let fake = Fake::new("done", true);

@@ -21,6 +21,7 @@ use super::{conversation, git, gitssh, home, pack, ship, source, target, tree, M
 use crate::fleet::claude::rewind::{checkout_top, parse_version, TESTED_BELOW, TESTED_FROM};
 use crate::fleet::proto::{
     valid_github_project, CheckFinding, CheckKind, GitRoutes, GitSurvey, MoveEstimate, MoveSurvey,
+    Skipped,
 };
 
 /// The oldest git the move code runs on (`rev-parse --path-format`).
@@ -474,6 +475,7 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
     }
     // The whole work tree: measured as it would go (its git-ignored files beside git's part),
     // refused with another checkout in it or env keys Deploy can't give back as they are here.
+    let mut left;
     let whole = match tree::gather(&top) {
         Ok(g) => {
             if let Some(why) = g.refusal() {
@@ -490,6 +492,7 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
                      tree moves (only `-` lines, the project's excludes, still count)",
                 ));
             }
+            left = g.left;
             g.bytes + git::changed_bytes(&top)
         }
         Err(e) => {
@@ -501,8 +504,36 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
             return s;
         }
     };
-    s.estimate = Some(estimate(p.cfg, &cmd.session_id, &top, whole));
+    let conv = conversation::files(p.cfg, &cmd.session_id);
+    s.estimate = Some(estimate(&conv.files, &top, whole));
+    left.extend(conv.left);
+    s.findings.extend(left_finding(left));
     s
+}
+
+/// The most of what stays the check names.
+const LEFT_SHOWN: usize = 20;
+
+/// What the check says of what a move leaves on this machine (names and why, never content);
+/// the env files, whose keys come back, are [`env_finding`]'s.
+fn left_finding(mut left: Vec<Skipped>) -> Option<CheckFinding> {
+    left.retain(|s| s.why != tree::ENV_LEFT);
+    if left.is_empty() {
+        return None;
+    }
+    let more = left.len().saturating_sub(LEFT_SHOWN);
+    let mut list: Vec<String> = left
+        .iter()
+        .take(LEFT_SHOWN)
+        .map(|s| format!("{} ({})", s.path, s.why))
+        .collect();
+    if more > 0 {
+        list.push(format!("and {more} more"));
+    }
+    Some(CheckFinding::note(
+        CheckKind::Checkout,
+        format!("stays on this machine, not moved: {}", list.join("; ")),
+    ))
 }
 
 /// The size of a regular file, else 0.
@@ -541,9 +572,9 @@ fn env_finding(p: &SurveyPlaces<'_>, top: &Path, envs: &[EnvNeed]) -> Option<Che
 }
 
 /// About how much moving the session in the checkout `top` writes (see [`MoveEstimate`]);
-/// `files_bytes`: the whole work tree's ([`tree`]).
-fn estimate(cfg: &Path, session_id: &str, top: &Path, files_bytes: u64) -> MoveEstimate {
-    let conv = conversation::files(cfg, session_id);
+/// `conv`: the conversation's files ([`conversation::files`]); `files_bytes`: the whole work
+/// tree's ([`tree`]).
+fn estimate(conv: &[(PathBuf, PathBuf)], top: &Path, files_bytes: u64) -> MoveEstimate {
     MoveEstimate {
         files_bytes,
         conversation_bytes: conv.iter().map(|(f, _)| size(f)).sum(),

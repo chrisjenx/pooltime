@@ -1,8 +1,15 @@
-//! What the files of a moved session's checkout that git does not track hold: whether one is a
-//! secret, or may hold one ([`checkout_secret`]). Such a file is never copied to the target; an
-//! env file's keys are restored there from Bitwarden's Deploy collection ([`EnvNeed`],
-//! [`super::restore`]). A move looks at nothing outside the checkout.
+//! What the files of a moved session hold: whether one git has no commit of is a secret, or may
+//! hold one ([`checkout_secret`]), whether an edit to one git tracks adds one
+//! ([`edit_adds_secret`]), and whether an earlier copy or a tool's output in the conversation
+//! does ([`loose_secret`]). Such a file is never copied to the target; an env file's keys are
+//! restored there from Bitwarden's Deploy collection ([`EnvNeed`], [`super::restore`]).
+//!
+//! What a credential looks like in text is config sync's rule
+//! ([`crate::fleet::sync::each_secret`]), and besides, by the kind of file ([`Shape`]), the
+//! weaker ones that only count where they are plainly values: `password: hunter2` in a config
+//! file, not in prose. Nothing here returns or logs what it found.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -10,6 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::fleet::agent::files::sensitive;
+use crate::fleet::sync as rules;
 
 /// An env file of the checkout, and its keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,8 +32,10 @@ pub struct EnvNeed {
 /// letters and digits) or extension: `*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and
 /// other key stores, `id_*`, or a part `token`, `secret`, `credential`, `creds`, `password`,
 /// `passwd`, `pass`, `pwd`, `signing`, `auth`, `oauth`, `session`, `cookie` or `jwt` (plurals
-/// too). `hotkeys.json`, `keyboard.json`, `monkey.png` and `author.txt` are not.
-fn key_like(rel: &Path) -> bool {
+/// too). `hotkeys.json`, `keyboard.json`, `monkey.png` and `author.txt` are not. In a document's
+/// or picture's name ([`doc`]) the words that are as often its subject (`2026-session-move.md`,
+/// `oauth.md`) don't count alone; `passwords.md` and `api-token.md` still do.
+pub(super) fn key_like(rel: &Path) -> bool {
     let n = rel
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -66,10 +76,33 @@ fn key_like(rel: &Path) -> bool {
         "cookies",
         "jwt",
     ];
+    const SUBJECTS: &[&str] = &[
+        "session", "auth", "oauth", "cookie", "cookies", "jwt", "pass",
+    ];
+    let doc = doc(rel)
+        || matches!(
+            ext(rel).as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "pdf" | "mp4" | "mov"
+        );
     EXT.iter().any(|e| n.ends_with(e))
         || n.starts_with("id_")
         || n.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|p| PARTS.contains(&p))
+            .any(|p| PARTS.contains(&p) && !(doc && SUBJECTS.contains(&p)))
+}
+
+/// `rel`'s extension, lowercase.
+fn ext(rel: &Path) -> String {
+    rel.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Whether `rel` is a document written for people, by its extension.
+fn doc(rel: &Path) -> bool {
+    matches!(
+        ext(rel).as_str(),
+        "md" | "mdx" | "markdown" | "rst" | "adoc" | "org" | "html"
+    )
 }
 
 /// Text that marks key material, looked for in every file's first bytes.
@@ -82,13 +115,12 @@ const KEY_MATERIAL: &[&str] = &[
     "\"access_token\"",
 ];
 
-/// Text that marks a credential inside a file, looked for in all of it
-/// ([`has_credential`]).
+/// Text that marks a credential inside a file, looked for in all of it ([`marks`]).
 const CREDENTIALS: &[&[u8]] = &[
     b"-----BEGIN",
     b"PRIVATE KEY",
     b"AGE-SECRET-KEY-",
-    b"Bearer ",
+    b"PuTTY-User-Key-File",
     b"ghp_",
     b"github_pat_",
     b"glpat-",
@@ -102,9 +134,15 @@ const CREDENTIALS: &[&[u8]] = &[
     // A JWT's usual headers (`{"alg"`, `{"typ"`).
     b"eyJhbGci",
     b"eyJ0eXAi",
+];
+
+/// JSON keys that name a credential: one with a value written out marks a file of any kind
+/// ([`marks`]).
+const JSON_KEYS: &[&[u8]] = &[
     b"\"access_token\"",
     b"\"refresh_token\"",
     b"\"client_secret\"",
+    b"\"private_key\"",
     b"\"id_token\"",
     b"\"password\"",
     b"\"api_key\"",
@@ -129,9 +167,15 @@ const TOKENS: &[(&[u8], usize)] = &[
     (b"hf_", 30),
 ];
 
-/// Whether `b` holds one of [`CREDENTIALS`], a token ([`TOKENS`]), an AWS key id (`ASIA` and 16
-/// capitals or digits) or a JWT (`eyJ…` then base64url, a dot, base64url, a dot).
-fn has_credential(b: &[u8]) -> bool {
+/// Hands each credential in `b` to `take` until it says one counts; whether one did. Those are
+/// the [`CREDENTIALS`] (from the marker to its line's end, a PEM block with its body), a
+/// [`JSON_KEYS`] key with its value, a token ([`TOKENS`]), an AWS key id (`ASIA` and 16
+/// capitals or digits), a JWT (`eyJ…` then base64url, a dot, base64url, a dot) and what follows
+/// `Bearer ` when it reads like a token (`Bearer <token>` does not).
+///
+/// With `prose` (code and documents, which name markers without holding a key), a marker alone
+/// is nothing: a PEM private key counts with its body, tokens at their length.
+fn marks(b: &[u8], prose: bool, take: &mut dyn FnMut(&str) -> bool) -> bool {
     let key_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
     let run = |from: usize| {
         b.get(from..)
@@ -143,10 +187,11 @@ fn has_credential(b: &[u8]) -> bool {
         let first = run(i);
         let dot1 = i + first;
         if first < 10 || b.get(dot1) != Some(&b'.') {
-            return false;
+            return None;
         }
         let second = run(dot1 + 1);
-        second >= 10 && b.get(dot1 + 1 + second) == Some(&b'.')
+        let dot2 = dot1 + 1 + second;
+        (second >= 10 && b.get(dot2) == Some(&b'.')).then(|| dot2 + 1 + run(dot2 + 1))
     };
     let aws = |i: usize| {
         b[i + 4..]
@@ -168,23 +213,404 @@ fn has_credential(b: &[u8]) -> bool {
             t[TOKENS[k].0[0] as usize] = true;
             k += 1;
         }
-        t[b'A' as usize] = true;
-        t[b'e' as usize] = true;
+        t[b'"' as usize] = true;
+        t[b'B' as usize] = true;
         t
     };
-    (0..b.len()).any(|i| {
-        if !FIRST[b[i] as usize] {
-            return false;
-        }
+    // Where the credential starting at `i` ends, when one does.
+    let end = |i: usize| -> Option<usize> {
         let at = &b[i..];
-        CREDENTIALS.iter().any(|c| at.starts_with(c))
-            || (word_start(i)
-                && (TOKENS
+        let line = || i + at.iter().take(LINE).take_while(|c| **c != b'\n').count();
+        if at.starts_with(b"-----BEGIN") {
+            return if prose {
+                pem_with_body(at).then(|| i + pem_len(at))
+            } else {
+                Some(i + pem_len(at))
+            };
+        }
+        if !prose && CREDENTIALS.iter().any(|c| at.starts_with(c)) {
+            return Some(line());
+        }
+        if at[0] == b'"' {
+            let key = JSON_KEYS.iter().find(|k| at.starts_with(k))?;
+            return json_value(&at[key.len()..]).map(|n| i + key.len() + n);
+        }
+        if at.starts_with(b"Bearer ") {
+            let n = bearer(&at[7..]);
+            return (n > 0).then_some(i + 7 + n);
+        }
+        if !word_start(i) {
+            return None;
+        }
+        let token = TOKENS
+            .iter()
+            .any(|(p, min)| at.starts_with(p) && run(i + p.len()) >= *min)
+            || (at.starts_with(b"ASIA") && aws(i));
+        match token {
+            // Past a dot too (`ya29.…`).
+            true => Some(
+                i + at
                     .iter()
-                    .any(|(p, min)| at.starts_with(p) && run(i + p.len()) >= *min)
-                    || (at.starts_with(b"ASIA") && aws(i))
-                    || (at.starts_with(b"eyJ") && jwt(i))))
+                    .take_while(|c| key_char(**c) || **c == b'.')
+                    .count(),
+            ),
+            false if at.starts_with(b"eyJ") => jwt(i),
+            false => None,
+        }
+    };
+    (0..b.len()).any(|i| {
+        FIRST[b[i] as usize]
+            && end(i).is_some_and(|e| take(&String::from_utf8_lossy(&b[i..e.min(b.len())])))
     })
+}
+
+/// The most of a line a marker takes as its credential.
+const LINE: usize = 512;
+
+/// How long the PEM block `at` starts with is: its first line and the lines of base64 after it.
+fn pem_len(at: &[u8]) -> usize {
+    let mut n = 0;
+    for (k, line) in at.split_inclusive(|c| *c == b'\n').enumerate() {
+        let body = line
+            .iter()
+            .filter(|c| !c.is_ascii_whitespace() && !b"\"'+,\\-".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || b"/=".contains(c));
+        if k > 0 && !body {
+            break;
+        }
+        n += line.len();
+        if n >= 16 << 10 {
+            break;
+        }
+    }
+    n
+}
+
+/// Whether `at` starts with a PEM private key's header with key data after it (in code, past
+/// the quotes, `\n`s and `+`s between).
+fn pem_with_body(at: &[u8]) -> bool {
+    let line = &at[..at.len().min(LINE)];
+    let Some(close) = line[10..]
+        .windows(5)
+        .position(|w| w == b"-----")
+        .map(|p| p + 15)
+    else {
+        return false;
+    };
+    let mut rest = &line[close..];
+    while let Some(c) = rest.first() {
+        if rest.starts_with(b"\\n") || rest.starts_with(b"\\r") {
+            rest = &rest[2..];
+        } else if c.is_ascii_whitespace() || b"\"'+,".contains(c) {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    line[..close].windows(7).any(|w| w == b"PRIVATE")
+        && rest
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || b"+/=".contains(c))
+            .count()
+            >= 16
+}
+
+/// The length of `: "value"` (or `: 1234`) at the start of `at`, when the value is one written
+/// out ([`credential_value`]).
+fn json_value(at: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(&at[..at.len().min(8 << 10)]);
+    let rest = text.trim_start().strip_prefix(':')?.trim_start();
+    let value = match rest.strip_prefix('"') {
+        Some(r) => &r[..r.find('"').unwrap_or(r.len())],
+        None => {
+            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if n < 4 {
+                return None;
+            }
+            &rest[..n]
+        }
+    };
+    let used = value.as_ptr() as usize - text.as_ptr() as usize + value.len();
+    credential_value(value, CredentialName::Password).then_some(used.min(at.len()))
+}
+
+/// How much of `at`, what follows `Bearer `, reads as a token: 12 characters or more with a
+/// digit, or 32 without one; 0 for a stand-in or a word.
+fn bearer(at: &[u8]) -> usize {
+    let n = at
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || b"._~+/=-".contains(c))
+        .count();
+    let word = String::from_utf8_lossy(&at[..n]);
+    let digit = word.bytes().any(|c| c.is_ascii_digit());
+    let token = (digit && n >= 12) || n >= 32;
+    if token && rules::candidate(&word).is_some() {
+        n
+    } else {
+        0
+    }
+}
+
+/// How the text of a file is read for credentials beyond the ones known by their own shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// `NAME=value` and `name: value` lines ([`config_line`]).
+    Config,
+    /// `"name": "value"` pairs; in a translation file (`locales/de.json`) a plain word is a
+    /// label, not a password.
+    Json { labels: bool },
+    /// `<name>value</name>` and attributes ([`xml_credential`]).
+    Xml,
+    /// Quoted text set to a name ([`assigned`]).
+    Source,
+    /// For people: only what config sync looks for.
+    Doc,
+    /// Anything else, the same.
+    Plain,
+}
+
+/// The [`Shape`] of a file named `rel`.
+fn shape(rel: &Path) -> Shape {
+    let e = ext(rel);
+    if config_shaped(rel) {
+        return Shape::Config;
+    }
+    if doc(rel) {
+        return Shape::Doc;
+    }
+    match e.as_str() {
+        "json" | "jsonc" | "json5" => Shape::Json {
+            labels: rel.components().any(|c| {
+                matches!(
+                    c.as_os_str()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "locales" | "locale" | "i18n" | "lang" | "langs" | "translations" | "messages"
+                )
+            }),
+        },
+        "xml" | "config" | "plist" | "props" | "targets" | "csproj" => Shape::Xml,
+        "gradle" | "groovy" | "tf" | "hcl" | "ps1" | "psm1" | "pl" | "r" | "jl" | "sql" => {
+            Shape::Source
+        }
+        _ if source_code(rel) => Shape::Source,
+        _ => Shape::Plain,
+    }
+}
+
+/// The [`Shape`] of text whose file's name says nothing (a tool's output, say), by its start
+/// `text`.
+fn guess(text: &str) -> Shape {
+    let t = text.trim_start();
+    if t.starts_with(['{', '[']) && t.contains("\":") {
+        return Shape::Json { labels: false };
+    }
+    if t.starts_with('<') {
+        return Shape::Xml;
+    }
+    // Config when nearly every line reads as one of its lines: code has a `password: string;`.
+    let (mut lines, mut config) = (0, 0);
+    for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        lines += 1;
+        let name = |n: &str| {
+            let n = n
+                .trim()
+                .trim_start_matches("- ")
+                .trim_start_matches("export ");
+            !n.is_empty()
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-.\"'".contains(c))
+        };
+        let code = l.ends_with([';', '{', '(', '}']);
+        config += usize::from(
+            l.starts_with(['#', '[', '-'])
+                || (!code && l.split_once(['=', ':']).is_some_and(|(n, _)| name(n))),
+        );
+    }
+    if lines > 0 && config * 4 >= lines * 3 {
+        Shape::Config
+    } else {
+        Shape::Source
+    }
+}
+
+/// Hands each credential in `text`, read as `shape`, to `take` until it says one counts;
+/// whether one did.
+fn text_credentials(text: &str, shape: Shape, take: &mut dyn FnMut(&str) -> bool) -> bool {
+    let known = rules::each_secret(text, &mut |f| {
+        // A session's id is a UUID beside `session`, in every log.
+        let session = uuid(f.value) && f.name.to_ascii_lowercase().contains("session");
+        // What code sets a name to without quotes is code (`token: Self::next_token`).
+        let code = shape == Shape::Source
+            && !f.name.is_empty()
+            && (f.value.contains(char::is_whitespace)
+                || (f.value.contains(['.', '_', ':', '&'])
+                    && text[..f.value.as_ptr() as usize - text.as_ptr() as usize]
+                        .ends_with(char::is_whitespace)));
+        !session && !code && !template_value(f.value) && take(f.value)
+    });
+    if known.is_some() || text.lines().any(|l| connection(l).is_some_and(&mut *take)) {
+        return true;
+    }
+    match shape {
+        Shape::Config => text.lines().any(|l| config_line(l).is_some_and(&mut *take)),
+        Shape::Json { labels } => rules::json_pairs(text).any(|(k, v)| {
+            let word =
+                !v.contains(char::is_whitespace) && !(labels && v.chars().all(char::is_alphabetic));
+            word && credential_name(k).is_some_and(|c| credential_value(v, c)) && take(v)
+        }),
+        Shape::Xml => xml_credential(text, take),
+        Shape::Source => text.lines().any(|l| assigned(l, take)),
+        Shape::Doc | Shape::Plain => false,
+    }
+}
+
+/// Whether `v` is a UUID.
+fn uuid(v: &str) -> bool {
+    v.len() == 36
+        && v.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// The password in a database connection string on `line` (`Server=db;User Id=sa;Password=…;`).
+fn connection(line: &str) -> Option<&str> {
+    if !line.contains(';') {
+        return None;
+    }
+    // Same lengths: ASCII case only.
+    let low = line.to_ascii_lowercase();
+    let whose = [
+        "server=",
+        "host=",
+        "data source=",
+        "uid=",
+        "user id=",
+        "user=",
+        "username=",
+    ];
+    if !whose.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    let at = ["password=", "pwd="]
+        .iter()
+        .find_map(|p| low.find(p).map(|i| i + p.len()))?;
+    let v = &line[at..];
+    let v = &v[..v.find([';', '"', '\'', '<', '&']).unwrap_or(v.len())];
+    credential_value(v, CredentialName::Password).then_some(v)
+}
+
+/// Whether the last word or two of `name` name a credential (`dbPassword`, not
+/// `passwordToggleTint`).
+fn names_credential(name: &str) -> Option<CredentialName> {
+    let p = name_parts(name);
+    credential_name(&p[p.len().saturating_sub(2)..].join("_")).filter(|_| {
+        p.last()
+            .is_some_and(|l| credential_name(l).is_some() || l == "key")
+    })
+}
+
+/// [`text_credentials`] of XML: `<password>…</password>`, `password="…"`, `<add key="DbPassword"
+/// value="…"/>`, and a property list's `<key>ApiToken</key><string>…</string>`.
+fn xml_credential(text: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
+    let real = |name: &str, v: &str| {
+        !v.trim_start().starts_with('@')
+            && names_credential(name).is_some_and(|c| credential_value(v, c))
+    };
+    let mut plist_key = "";
+    for part in text.split('<').skip(1) {
+        let Some((tag, inner)) = part.split_once('>') else {
+            continue;
+        };
+        let inner = inner.trim();
+        let name = tag.split([' ', '\t', '\r', '\n', '/']).next().unwrap_or("");
+        let name = name.rsplit(':').next().unwrap_or("");
+        let attrs: Vec<(&str, &str)> = tag
+            .split_once(char::is_whitespace)
+            .map(|(_, a)| attributes(a))
+            .unwrap_or_default();
+        let attr = |n: &str| {
+            attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(n))
+                .map(|(_, v)| *v)
+        };
+        let label = attr("key").or_else(|| attr("name")).unwrap_or("");
+        let hit = attrs.iter().any(|(k, v)| real(k, v) && take(v))
+            || attr("value").is_some_and(|v| real(label, v) && take(v))
+            || (real(name, inner) && take(inner))
+            // `<string name="password">Passwort</string>` is a label: only a value like a key.
+            || (names_credential(label).is_some() && rules::assigned_value(inner) && take(inner))
+            || (name == "string" && real(plist_key, inner) && take(inner));
+        if hit {
+            return true;
+        }
+        if name == "key" {
+            plist_key = inner;
+        } else if !tag.starts_with('/') {
+            plist_key = "";
+        }
+    }
+    false
+}
+
+/// The `name="value"` pairs of a tag, namespaces dropped.
+fn attributes(tag: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = tag;
+    while let Some((name, after)) = rest.split_once('=') {
+        let after = after.trim_start();
+        let Some(q) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            break;
+        };
+        let Some((value, next)) = after[1..].split_once(q) else {
+            break;
+        };
+        let name = name.trim();
+        out.push((name.rsplit(':').next().unwrap_or(name), value));
+        rest = next;
+    }
+    out
+}
+
+/// Quoted text a line of code sets to a name of a credential's (`const dbPassword = 'hunter2'`,
+/// `"token": "…"`, `password: &str = "…"`), when it looks like one: as config sync asks of an
+/// assignment, or, for a password, letters and digits, 6 or more.
+fn assigned(line: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
+    let mut from = 0;
+    while let Some(at) = line[from..].find(['"', '\'', '`']).map(|i| i + from) {
+        let q = line.as_bytes()[at] as char;
+        let Some(len) = line[at + 1..].find(q) else {
+            from = at + 1;
+            continue;
+        };
+        let (left, value) = (line[..at].trim_end(), &line[at + 1..at + 1 + len]);
+        let sets = left.ends_with([':', '=']) && !left.ends_with("==") && !left.ends_with("!=")
+            || left.ends_with("=>");
+        if sets {
+            let own = left.rsplit([';', '{', '(', ',']).next().unwrap_or(left);
+            let weak = !value.contains(['-', ' ', ':', '/', '.'])
+                && value.chars().any(|c| c.is_ascii_digit())
+                && value.chars().any(|c| c.is_ascii_alphabetic())
+                && rules::candidate(value).is_some();
+            let named = !value.contains(char::is_whitespace)
+                && own
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .filter(|n| rules::secret_key_name(n))
+                    .any(|n| {
+                        rules::assigned_value(value)
+                            || (weak && credential_name(n) == Some(CredentialName::Password))
+                    });
+            if named && take(value) {
+                return true;
+            }
+        }
+        // A key's quotes are left whole; a value's are passed.
+        from = at + 1 + len + 1;
+    }
+    false
 }
 
 /// How many of a file's first bytes are looked at.
@@ -213,30 +639,188 @@ fn head(p: &Path) -> Vec<u8> {
     b
 }
 
-/// Whether `p` holds a credential anywhere ([`has_credential`], read in pieces that overlap).
-/// A file that can't be opened or read all through counts as holding one: it is never copied
-/// unchecked. Not found: text in UTF-16, inside a compressed store (gzip, LevelDB, an archive)
-/// or split across an SQLite database's overflow pages.
-fn holds_credentials(p: &Path) -> bool {
+/// The encoding of UTF-16 text by its first bytes: a byte order mark, or (as Windows tools also
+/// write it) nearly every second byte zero. `Some(true)`: little-endian.
+fn utf16(h: &[u8]) -> Option<bool> {
+    if h.starts_with(&[0xff, 0xfe]) {
+        return Some(true);
+    }
+    if h.starts_with(&[0xfe, 0xff]) {
+        return Some(false);
+    }
+    let zeros = |odd: usize| h.iter().skip(odd).step_by(2).filter(|b| **b == 0).count();
+    let (even, odd, half) = (zeros(0), zeros(1), h.len() / 2);
+    if half < 8 {
+        None
+    } else if odd * 10 >= half * 7 && even * 20 <= half {
+        Some(true)
+    } else if even * 10 >= half * 7 && odd * 20 <= half {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// How much is read at a time, and how much of it is read again with the next piece (a
+/// credential over the edge).
+const PIECE: usize = 1 << 20;
+const OVERLAP: usize = 8 << 10;
+
+/// Hands each credential `r` holds, all of it, to `take` until it says one counts; whether one
+/// did. `shape`: how its text is read (`None`: [`guess`]ed). Text in any ASCII-based encoding
+/// is read (a byte that isn't UTF-8 never hides the rest), UTF-16 too; other binary data is
+/// looked through for [`marks`] alone. Not found: what is inside a compressed store (gzip,
+/// LevelDB, an archive) or split across an SQLite database's overflow pages.
+fn credentials(
+    r: &mut dyn Read,
+    shape: Option<Shape>,
+    take: &mut dyn FnMut(&str) -> bool,
+) -> std::io::Result<bool> {
+    let mut text: Vec<u8> = Vec::new();
+    // Past the end of a wide piece, half a character.
+    let mut odd: Vec<u8> = Vec::new();
+    let mut kind: Option<(Option<bool>, bool, Shape)> = None;
+    loop {
+        let mut raw = std::mem::take(&mut odd);
+        let read = (&mut *r).take(PIECE as u64).read_to_end(&mut raw)?;
+        let done = read < PIECE;
+        let (wide, binary, shape) = *kind.get_or_insert_with(|| {
+            let h = &raw[..raw.len().min(HEAD)];
+            let wide = utf16(h);
+            let start = String::from_utf8_lossy(h);
+            (
+                wide,
+                wide.is_none() && h.contains(&0),
+                shape.unwrap_or_else(|| guess(&start)),
+            )
+        });
+        match wide {
+            Some(little) => {
+                // Its bytes as they are too: what looks wide may be data.
+                if marks(&raw, false, take) {
+                    return Ok(true);
+                }
+                if raw.len() % 2 == 1 {
+                    odd.extend(raw.pop());
+                }
+                let units = raw.as_chunks::<2>().0.iter().map(|c| match little {
+                    true => u16::from_le_bytes(*c),
+                    false => u16::from_be_bytes(*c),
+                });
+                let s: String = char::decode_utf16(units)
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .filter(|c| !matches!(c, '\0' | '\u{feff}'))
+                    .collect();
+                text.extend_from_slice(s.as_bytes());
+            }
+            None => text.append(&mut raw),
+        }
+        // Whole lines, so no name or value is cut; a line too long is taken as it is.
+        let upto = match text.iter().rposition(|c| *c == b'\n') {
+            Some(n) if !done => n + 1,
+            _ => text.len(),
+        };
+        let prose = !binary && matches!(shape, Shape::Source | Shape::Doc);
+        if marks(&text[..upto], prose, take)
+            || (!binary && text_credentials(&String::from_utf8_lossy(&text[..upto]), shape, take))
+        {
+            return Ok(true);
+        }
+        if done {
+            return Ok(false);
+        }
+        let back = upto.saturating_sub(OVERLAP);
+        let line = text[back..upto].iter().position(|c| *c == b'\n');
+        let keep = match line {
+            Some(n) if back > 0 && back + n + 1 < upto => back + n + 1,
+            _ => back,
+        };
+        text.drain(..keep);
+    }
+}
+
+/// Whether `p` (`rel` in the checkout) holds a credential anywhere ([`credentials`]). One that
+/// can't be opened or read all through counts as holding one, and so does a file named as
+/// config that isn't text: it is never copied unchecked.
+fn holds_credentials(p: &Path, rel: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(p) else {
         return true;
     };
-    let keep = 512;
-    let mut buf = vec![0u8; 1 << 20];
-    let mut tail: Vec<u8> = Vec::new();
-    loop {
-        let n = match f.read(&mut buf) {
-            Ok(0) => return false,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return true,
-            Ok(n) => n,
-        };
-        tail.extend_from_slice(&buf[..n]);
-        if has_credential(&tail) {
-            return true;
+    let h = head(p);
+    if !ext(rel).is_empty() && config_shaped(rel) && h.contains(&0) && utf16(&h).is_none() {
+        return true;
+    }
+    credentials(&mut f, Some(shape(rel)), &mut |_| true).unwrap_or(true)
+}
+
+/// Whether a file's first bytes `h` hold [`KEY_MATERIAL`]. In code and documents, which only
+/// name it as often, [`marks`] looks for a key instead.
+fn key_material(h: &[u8], rel: &Path) -> bool {
+    let h = String::from_utf8_lossy(h);
+    !matches!(shape(rel), Shape::Source | Shape::Doc) && KEY_MATERIAL.iter().any(|k| h.contains(k))
+}
+
+/// Whether a file of any mode is nothing but a key, whatever its name: one word of 32 to 1024
+/// hex or base64 characters that looks random, or exactly 16, 24, 32, 48 or 64 bytes that are
+/// not text (the sizes of raw keys). Checksums and ids look the same, so not a file named like
+/// one (`app.sha256`, `BUILD_ID`, `.revision`), nor 40 hex digits (a git commit's id).
+fn lone_key(rel: &Path, h: &[u8], len: u64) -> bool {
+    const SUMS: &[&str] = &[
+        "sha",
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "md5",
+        "crc",
+        "sum",
+        "sums",
+        "checksum",
+        "checksums",
+        "hash",
+        "hashes",
+        "digest",
+        "etag",
+        "fingerprint",
+        "commit",
+        "revision",
+        "rev",
+        "ref",
+        "head",
+        "version",
+        "id",
+        "uuid",
+        "stamp",
+        "lock",
+        "integrity",
+    ];
+    let name = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let sum = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|p| SUMS.contains(&p));
+    if sum || known_format(h) {
+        return false;
+    }
+    let distinct = |b: &[u8]| b.iter().collect::<BTreeSet<_>>().len();
+    match std::str::from_utf8(h) {
+        Ok(t) if !t.chars().any(|c| c.is_control() && !c.is_whitespace()) => {
+            let t = t.trim();
+            let hex = t.bytes().all(|c| c.is_ascii_hexdigit());
+            len <= HEAD as u64
+                && (32..=1024).contains(&t.len())
+                && t.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"+/=_-".contains(&c))
+                && t.bytes().any(|c| c.is_ascii_digit())
+                && t.bytes().any(|c| c.is_ascii_alphabetic())
+                && !uuid(t)
+                && !(hex && t.len() == 40)
+                && distinct(t.as_bytes()) >= if hex { 8 } else { 16 }
         }
-        let cut = tail.len().saturating_sub(keep);
-        tail.drain(..cut);
+        _ => matches!(len, 16 | 24 | 32 | 48 | 64) && distinct(h) * 2 >= h.len(),
     }
 }
 
@@ -285,8 +869,8 @@ fn known_format(h: &[u8]) -> bool {
 ///   like a key ([`raw_key`]);
 /// - **maybe one** when it is named like a key or holds key material but is not one of those
 ///   (readable by others, or not key-shaped), when it is private and looks like a raw key
-///   whatever its name, or when it holds a credential anywhere, whatever its mode
-///   ([`has_credential`]);
+///   whatever its name, or when it is nothing but a key ([`lone_key`]) or holds a credential
+///   anywhere ([`holds_credentials`]), whatever its mode;
 /// - else **data**, whatever its mode.
 fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     if sensitive(rel) {
@@ -294,9 +878,7 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     }
     let private = meta.permissions().mode() & 0o077 == 0;
     let h = head(abs);
-    let material = KEY_MATERIAL
-        .iter()
-        .any(|k| String::from_utf8_lossy(&h).contains(k));
+    let material = key_material(&h, rel);
     let named = key_like(rel);
     let raw = raw_key(&h, meta.len());
     if private && (material || (named && raw)) {
@@ -305,17 +887,21 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Kind {
     // Named like a key, or holding key material, but not a key file anyone keeps private. Also a
     // private file shaped like a raw key, whatever its name, or any file holding a credential:
     // no list of markers knows every format.
-    if named || material || (private && raw) || holds_credentials(abs) {
+    if named
+        || material
+        || (private && raw)
+        || lone_key(rel, &h, meta.len())
+        || holds_credentials(abs, rel)
+    {
         Kind::Private
     } else {
         Kind::Data
     }
 }
 
-/// What a file of a moved session's checkout that git does not track is, for the whole-tree
+/// What a file of a moved session's checkout that git has no commit of is, for the whole-tree
 /// gather ([`super::tree`]): [`kind`] in full (the name alone, key material, a raw key, and a
-/// credential anywhere in it), and besides, in a config-shaped file ([`config_shaped`]), a line
-/// that sets a password, secret, token or key (`storePassword=…`). `Some(true)`: a secret,
+/// credential anywhere in it, read as its kind of file is: [`Shape`]). `Some(true)`: a secret,
 /// `Some(false)`: maybe one; neither is ever copied. `None`: a plain file.
 ///
 /// One exception, for a file git sees (untracked, not `ignored`): source code named like a key
@@ -330,15 +916,95 @@ pub(super) fn checkout_secret(
 ) -> Option<bool> {
     match kind(abs, rel, meta) {
         Kind::Secret => Some(true),
-        Kind::Private if !ignored && source_code(rel) && !holds_key(abs, meta) => None,
+        Kind::Private if !ignored && source_code(rel) && !holds_key(abs, rel, meta) => None,
         Kind::Private => Some(false),
-        Kind::Data if config_shaped(rel) && sets_credential(abs) => Some(false),
         Kind::Data => None,
     }
 }
 
+/// Whether the file `abs` (`rel` in the checkout), which HEAD has with the content `base`, holds
+/// a secret now that `base` does not: what is there already moves with the commits and never
+/// counts, wherever the edit puts it. A file that is a secret by its name ([`sensitive`]:
+/// a tracked `.env`) counts any line changed but blank ones and comments; one that can't be
+/// read counts.
+pub(super) fn edit_adds_secret(abs: &Path, rel: &Path, base: &[u8]) -> bool {
+    let Ok(mut f) = std::fs::File::open(abs) else {
+        return true;
+    };
+    if sensitive(rel) {
+        let mut now = Vec::new();
+        if f.read_to_end(&mut now).is_err() {
+            return true;
+        }
+        if now == base {
+            return false;
+        }
+        let (Ok(now), Ok(base)) = (std::str::from_utf8(&now), std::str::from_utf8(base)) else {
+            return true;
+        };
+        let had: BTreeSet<&str> = base.lines().map(str::trim).collect();
+        return now
+            .lines()
+            .map(str::trim)
+            .any(|l| !l.is_empty() && !l.starts_with('#') && !had.contains(l));
+    }
+    let h = head(abs);
+    let len = f.metadata().map_or(0, |m| m.len());
+    let key = lone_key(rel, &h, len) || (key_like(rel) && raw_key(&h, len));
+    if key && h.trim_ascii() != base.trim_ascii() {
+        return true;
+    }
+    let as_ = Some(shape(rel));
+    let mut had: BTreeSet<String> = BTreeSet::new();
+    let _ = credentials(&mut &*base, as_, &mut |v| {
+        had.insert(v.trim().to_owned());
+        false
+    });
+    credentials(&mut f, as_, &mut |v| !had.contains(v.trim())).unwrap_or(true)
+}
+
+/// The biggest file [`loose_secret`] reads as an env file.
+const ENV_MAX: u64 = 1 << 20;
+
+/// Whether a file of the conversation (an earlier copy of a file the session edited, a tool's
+/// output) holds a secret. Its own name says nothing, so it goes by its content: one that reads
+/// as an env file is one. `was`: the path of the file it is a copy of, when that is known.
+pub(super) fn loose_secret(abs: &Path, was: Option<&Path>) -> bool {
+    if was.is_some_and(sensitive) {
+        return true;
+    }
+    let Ok(m) = std::fs::metadata(abs) else {
+        return true;
+    };
+    let env = m.len() <= ENV_MAX
+        && std::fs::read(abs)
+            .is_ok_and(|b| crate::secrets::envfile::is_env_file(&String::from_utf8_lossy(&b)));
+    let h = head(abs);
+    let unnamed = Path::new("");
+    env || lone_key(was.unwrap_or(unnamed), &h, m.len())
+        || match was {
+            Some(w) => key_material(&h, w) || holds_credentials(abs, w),
+            None => std::fs::File::open(abs)
+                .and_then(|mut f| credentials(&mut f, None, &mut |_| true))
+                .unwrap_or(true),
+        }
+}
+
+/// Whether the file `abs` starts like a program or a compiled library.
+pub(super) fn compiled(abs: &Path) -> bool {
+    const MAGIC: &[&[u8]] = &[
+        b"\x7fELF",
+        b"\xcf\xfa\xed\xfe",
+        b"\xce\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"!<arch>",
+    ];
+    let h = head(abs);
+    MAGIC.iter().any(|m| h.starts_with(m))
+}
+
 /// Whether `rel` is a source file by its extension.
-fn source_code(rel: &Path) -> bool {
+pub(super) fn source_code(rel: &Path) -> bool {
     const EXT: &[&str] = &[
         "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "kt", "kts", "java", "swift",
         "m", "mm", "c", "cc", "cpp", "h", "hpp", "cs", "rb", "php", "ex", "exs", "erl", "dart",
@@ -349,15 +1015,15 @@ fn source_code(rel: &Path) -> bool {
         .is_some_and(|e| EXT.contains(&e))
 }
 
-/// Whether the file `abs` holds key material in its first bytes, looks like a raw key while
-/// private, or holds a credential anywhere: what makes a file a secret besides its name.
-fn holds_key(abs: &Path, meta: &std::fs::Metadata) -> bool {
+/// Whether the file `abs` holds key material in its first bytes, looks like a raw key, or holds
+/// a credential anywhere: what makes a file a secret besides its name.
+fn holds_key(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> bool {
     let h = head(abs);
-    let material = KEY_MATERIAL
-        .iter()
-        .any(|k| String::from_utf8_lossy(&h).contains(k));
     let private = meta.permissions().mode() & 0o077 == 0;
-    material || (private && raw_key(&h, meta.len())) || holds_credentials(abs)
+    key_material(&h, rel)
+        || (private && raw_key(&h, meta.len()))
+        || lone_key(rel, &h, meta.len())
+        || holds_credentials(abs, rel)
 }
 
 /// Whether `rel` is named like a config or script file whose `NAME=value` lines may set a
@@ -388,9 +1054,6 @@ fn config_shaped(rel: &Path) -> bool {
         ),
     }
 }
-
-/// The most of a config file [`sets_credential`] reads.
-const CONFIG_READ: u64 = 1 << 20;
 
 /// The parts of a key name, lowercase: split at `_`, `-`, `.` and where a lowercase letter or
 /// digit meets a capital (`storePassword` is `store`, `password`).
@@ -430,12 +1093,20 @@ enum CredentialName {
 /// Whether a key name names a credential, and which kind: a part `password`, `passwd`, `pwd`,
 /// `pass`, `secret` or `pin` (`storePassword`, `client_secret`) is a password; a part `token`,
 /// `apikey`, `credential(s)`, or the parts `api key`, `private key` or `access key` together, a
-/// token. `max_tokens` and `keyboard_layout` are neither.
+/// token. `max_tokens` and `keyboard_layout` are neither, nor is a name that says something
+/// about one (`secretName`, `password_file`, `token_ttl`).
 fn credential_name(name: &str) -> Option<CredentialName> {
     const PASSWORD: &[&str] = &["password", "passwd", "pwd", "pass", "secret", "pin"];
     const TOKEN: &[&str] = &["token", "apikey", "credential", "credentials"];
     const TWO: &[[&str; 2]] = &[["api", "key"], ["private", "key"], ["access", "key"]];
+    const ABOUT: &[&str] = &[
+        "name", "names", "file", "path", "dir", "ref", "type", "length", "count", "ttl", "timeout",
+        "expiry", "enabled", "policy",
+    ];
     let p = name_parts(name);
+    if p.last().is_some_and(|x| ABOUT.contains(&x.as_str())) {
+        return None;
+    }
     if p.iter().any(|x| PASSWORD.contains(&x.as_str())) {
         return Some(CredentialName::Password);
     }
@@ -446,7 +1117,8 @@ fn credential_name(name: &str) -> Option<CredentialName> {
 }
 
 /// Whether `v` is a template reference standing for the whole value: `$NAME`, `${NAME}`,
-/// `${NAME:-}`, `${NAME:?message}`, `%(name)s`, `{{ name }}` or `<…>`; `${NAME:-hunter2}` is
+/// `${NAME:-}`, `${NAME:?message}`, `%(name)s`, `{{ name }}`, `${{ secrets.NAME }}` or `<…>`;
+/// `${NAME:-hunter2}` is
 /// not (its default is a value). `$uper$ecret1` or a `$2b$12$…` hash is
 /// not.
 fn template_value(v: &str) -> bool {
@@ -456,9 +1128,13 @@ fn template_value(v: &str) -> bool {
             .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
             && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
+    // A GitHub Actions expression, with no text of its own.
+    if let Some(inner) = v.strip_prefix("${{").and_then(|r| r.strip_suffix("}}")) {
+        return !inner.trim().is_empty() && !inner.contains(['{', '}', '\'', '"']);
+    }
     if let Some(inner) = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
         let end = inner
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
             .unwrap_or(inner.len());
         let (name, rest) = inner.split_at(end);
         // `${NAME:-word}` and the like: a placeholder only with no word, or when the word is an
@@ -471,7 +1147,8 @@ fn template_value(v: &str) -> bool {
                     let word = &rest[op.len()..];
                     !word.contains(['{', '}', '$']) && (word.is_empty() || op.ends_with('?'))
                 });
-        return ident(name) && default_ok;
+        // Dotted too: Maven's and Spring's `${env.DB_PASSWORD}`.
+        return name.split('.').all(ident) && default_ok;
     }
     if let Some(name) = v.strip_prefix('$') {
         return ident(name);
@@ -490,7 +1167,7 @@ fn template_value(v: &str) -> bool {
 
 /// Whether a value set in a config file under a credential name of kind `kind` looks like a
 /// real one. Not one: an empty value, a boolean, a whole template reference
-/// ([`template_value`]), only `x`s or only `*`s, or exactly (any case) one of the stand-in
+/// ([`template_value`]), only `x`s, `*`s or dots, or exactly (any case) one of the stand-in
 /// words (`changeme`, `example`, `your_password`, `redacted`, …); any extra character makes
 /// it real. A password (any length) counts when it is a number too; a token needs 12
 /// characters and not to be a number.
@@ -517,7 +1194,7 @@ fn credential_value(v: &str, kind: CredentialName) -> bool {
     let low = v.to_ascii_lowercase();
     let placeholder = template_value(v)
         || (v.len() >= 3 && low.chars().all(|c| c == 'x'))
-        || v.chars().all(|c| c == '*')
+        || v.chars().all(|c| matches!(c, '*' | '.' | '\u{2026}'))
         || STAND_INS.contains(&low.as_str());
     let boolean = matches!(
         low.as_str(),
@@ -530,30 +1207,34 @@ fn credential_value(v: &str, kind: CredentialName) -> bool {
     !v.is_empty() && !boolean && !placeholder && shaped
 }
 
-/// Whether the file `abs` has a line `NAME=value` or `NAME: value` (after an optional `export`)
-/// whose name names a credential ([`credential_name`]) and whose value looks like one
-/// ([`credential_value`]). A file too big or not text counts as not.
-fn sets_credential(abs: &Path) -> bool {
-    let Ok(f) = std::fs::File::open(abs) else {
-        return false;
-    };
-    let mut text = String::new();
-    if f.take(CONFIG_READ).read_to_string(&mut text).is_err() {
-        return false;
+/// The value a config file's line `NAME=value` or `NAME: value` (after an optional `export`,
+/// `ENV` or `ARG`) sets, when the name names a credential ([`credential_name`]) and the value
+/// looks like one ([`credential_value`]).
+fn config_line(line: &str) -> Option<&str> {
+    let l = line.trim();
+    let l = ["export ", "ENV ", "ARG ", "- "]
+        .iter()
+        .find_map(|p| l.strip_prefix(p))
+        .unwrap_or(l)
+        .trim_start();
+    let at = l.find(['=', ':'])?;
+    let (name, value) = (l[..at].trim().trim_matches(['"', '\'']), l[at + 1..].trim());
+    let ident = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+    // Not a dependency named with such a word (`pin-project = "1.1"`, `password-hash = { … }`)
+    // or a setting (`pass_by_value = "warn"`): there it takes a digit among other characters.
+    let v = value.trim_matches(['"', '\'']);
+    let version = v.starts_with(['{', '['])
+        || v.trim_start_matches(['^', '~', '=', '>', '<', ' '])
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.');
+    let plain = version && !v.starts_with("{{") || !v.contains(|c: char| c.is_ascii_digit());
+    if plain && names_credential(name).is_none() {
+        return None;
     }
-    text.lines().any(|line| {
-        let l = line.trim();
-        let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
-        let Some(at) = l.find(['=', ':']) else {
-            return false;
-        };
-        let (name, value) = (l[..at].trim(), l[at + 1..].trim());
-        let ident = !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
-        ident && credential_name(name).is_some_and(|k| credential_value(value, k))
-    })
+    (ident && credential_name(name).is_some_and(|k| credential_value(value, k))).then_some(value)
 }
 
 #[cfg(test)]
@@ -564,6 +1245,10 @@ mod tests {
     fn a_config_line_counts_only_with_a_credential_name_and_value() {
         let tmp = tempfile::tempdir().unwrap();
         let f = tmp.path().join("app.yml");
+        let sets_credential = |p: &Path| {
+            let text = std::fs::read_to_string(p).unwrap();
+            text.lines().any(|l| config_line(l).is_some())
+        };
         for (body, want) in [
             ("max_tokens: 1024\n", false),
             ("tokenizer: cl100k_base_tokenizer\n", false),
@@ -864,5 +1549,140 @@ mod tests {
         // Sensitive: a secret whatever its mode.
         assert_eq!(k("a/.env", b"A=1", 0o644), Kind::Secret);
         assert_eq!(k("a/id_rsa", b"x", 0o644), Kind::Secret);
+    }
+
+    /// A made-up random-looking run, put together here so no commit holds it whole.
+    fn run() -> String {
+        ["Zq8Rt2Lm", "9Xw3Vb7N", "k1Ps5Yc6"].concat()
+    }
+
+    #[test]
+    fn credentials_in_common_files_are_found_and_ordinary_data_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let held = |rel: &str, body: &[u8]| {
+            let abs = tmp.path().join(rel);
+            put(&abs, body, 0o644);
+            let m = std::fs::metadata(&abs).unwrap();
+            checkout_secret(&abs, Path::new(rel), &m, true).is_some()
+        };
+        let r = run();
+        let pem = format!("-----BEGIN {} KEY-----\n{r}\n", "PRIVATE");
+        let wide = |le: bool| -> Vec<u8> {
+            let b = |u: u16| if le { u.to_le_bytes() } else { u.to_be_bytes() };
+            std::iter::once(0xfeff)
+                .chain(pem.encode_utf16())
+                .flat_map(b)
+                .collect()
+        };
+        let latin1 = [b"# caf\xe9\nstorePassword=".as_slice(), b"hunter2\n"].concat();
+        let late = format!("{}\ndb_password: hunter2\n", "a: 1\n".repeat(300_000));
+        let hex: String = (0..32u32)
+            .map(|i| format!("{:02x}", (i * 37 + 11) % 256))
+            .collect();
+        for (rel, body) in [
+            ("a/conf.json", b"{\"db_password\": \"hunter2\"}".to_vec()),
+            (
+                "a/conf.json",
+                format!("{{\"token\": \"{r}\"}}").into_bytes(),
+            ),
+            (
+                "a/app.json",
+                b"{\"db\": \"Server=db;User Id=sa;Password=hunter;\"}".to_vec(),
+            ),
+            (
+                "a/settings.xml",
+                b"<server><password>hunter2</password></server>".to_vec(),
+            ),
+            (
+                "a/web.config",
+                b"<add key=\"DbPassword\" value=\"hunter2\"/>".to_vec(),
+            ),
+            ("a/db.py", b"DB_PASSWORD = \"hunter2\"\n".to_vec()),
+            ("a/db.ts", b"const dbPassword = 'hunter2';\n".to_vec()),
+            (
+                "a/run.txt",
+                format!("postgres://app:{r}@db.example.com/x").into_bytes(),
+            ),
+            (
+                "a/pay.rb",
+                format!("KEY = '{}{r}'", "sk_test_").into_bytes(),
+            ),
+            (
+                "a/pay.rb",
+                format!("KEY = '{}{r}'", "rk_live_").into_bytes(),
+            ),
+            ("a/wide.txt", wide(true)),
+            ("a/wide.txt", wide(false)),
+            ("a/gradle.properties", latin1),
+            ("a/big.yml", late.into_bytes()),
+            ("a/conf.yml", b"a: 1\0\0\0b".to_vec()),
+            ("a/blob", hex.clone().into_bytes()),
+            (
+                "a/blob.bin",
+                (0..32u32).map(|i| (i * 37 + 200) as u8).collect(),
+            ),
+        ] {
+            assert!(
+                held(rel, &body),
+                "{rel}: {}",
+                String::from_utf8_lossy(&body[..body.len().min(80)])
+            );
+        }
+        let sha40 = &hex[..40];
+        for (rel, body) in [
+            (
+                "a/conf.json",
+                "{\"db_password\": \"${DB_PASSWORD}\", \"max_tokens\": 5}".to_owned(),
+            ),
+            (
+                "a/schema.json",
+                "{\"properties\": {\"password\": {\"type\": \"string\"}}}".to_owned(),
+            ),
+            (
+                "a/package-lock.json",
+                format!("{{\"integrity\": \"sha512-{r}{r}==\"}}"),
+            ),
+            ("a/Cargo.lock", format!("checksum = \"{hex}\"\n")),
+            (
+                "a/runs.jsonl",
+                "{\"session\": \"8e1b4946-9a00-4707-9744-fc42659b67c7\"}".to_owned(),
+            ),
+            ("a/app.sha256", hex.clone()),
+            ("a/REVISION", sha40.to_owned()),
+            ("a/head.txt", sha40.to_owned()),
+            (
+                "a/pom.xml",
+                "<password>${env.PASSWORD}</password>".to_owned(),
+            ),
+            (
+                "a/form.html",
+                "<input type=\"password\" name=\"password\">".to_owned(),
+            ),
+            (
+                "a/form.tsx",
+                "getByLabel(\"password\"); type P = { password: string }".to_owned(),
+            ),
+            (
+                "a/ci.yml",
+                "token: ${{ secrets.GITHUB_TOKEN }}\n".to_owned(),
+            ),
+            ("a/k8s.yml", "secretName: web-tls\n".to_owned()),
+            (
+                "a/Cargo.toml",
+                "pass_by_value = \"warn\"\npin-project = \"1.1\"\npassword-hash = { version = \"0.5\" }\n".to_owned(),
+            ),
+            (
+                "a/lex.rs",
+                "Lexer { token: Self::next_token2_of_line, auth: DOT11_AUTH_ALGORITHM }".to_owned(),
+            ),
+            ("a/session-detail.png", "\u{89}PNG".to_owned()),
+            ("a/doc.yml", "api:\n  password: \"…\"\n".to_owned()),
+            (
+                "a/pem.rs",
+                format!("const B: &str = \"-----BEGIN {} KEY-----\";", "PRIVATE"),
+            ),
+        ] {
+            assert!(!held(rel, body.as_bytes()), "{rel}: {body}");
+        }
     }
 }

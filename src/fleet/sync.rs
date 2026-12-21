@@ -343,9 +343,11 @@ const TOKEN_PREFIXES: &[(&str, usize)] = &[
     ("sk_live_", 12),
     ("sk_test_", 12),
     ("rk_live_", 12),
+    ("rk_test_", 12),
     ("pk_live_", 12),
     ("xoxa-", 10),
     ("xoxb-", 10),
+    ("xoxe-", 10),
     ("xoxp-", 10),
     ("xoxr-", 10),
     ("xoxs-", 10),
@@ -371,18 +373,23 @@ fn token_char(c: char) -> bool {
 /// Whether `text` has a well-known credential prefix at a word start, followed by enough token
 /// characters.
 pub fn has_prefixed_token(text: &str) -> bool {
-    TOKEN_PREFIXES.iter().any(|(prefix, min)| {
-        text.match_indices(prefix).any(|(at, _)| {
+    prefixed_tokens(text).next().is_some()
+}
+
+/// The tokens [`has_prefixed_token`] looks for, whole.
+fn prefixed_tokens(text: &str) -> impl Iterator<Item = &str> {
+    TOKEN_PREFIXES.iter().flat_map(move |(prefix, min)| {
+        text.match_indices(prefix).filter_map(move |(at, _)| {
             let starts_word = text[..at]
                 .chars()
                 .next_back()
                 .is_none_or(|c| !token_char(c));
-            starts_word
-                && text[at + prefix.len()..]
-                    .chars()
-                    .take_while(|c| token_char(*c))
-                    .count()
-                    >= *min
+            // Token characters are ASCII: a count of them is a length.
+            let run = text[at + prefix.len()..]
+                .bytes()
+                .take_while(|b| token_char(char::from(*b)))
+                .count();
+            (starts_word && run >= *min).then(|| &text[at..at + prefix.len() + run])
         })
     })
 }
@@ -504,7 +511,7 @@ pub fn word_has_secret(word: &str) -> bool {
 
 /// `v` without surrounding quotes and punctuation, unless it is clearly not a credential: too
 /// short, a reference, a number or a placeholder.
-fn candidate(v: &str) -> Option<&str> {
+pub fn candidate(v: &str) -> Option<&str> {
     let v = v.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')'));
     if v.len() < 6 || pure_ref(v) || v.starts_with(['$', '<', '{', '%', '[']) {
         return None;
@@ -548,7 +555,7 @@ fn strong_value(v: &str) -> bool {
 
 /// A value in an assignment (`NAME=value`, a JSON string, a query parameter, a long flag's
 /// argument): 8+ characters with letters and digits and no word breaks, or [`strong_value`].
-fn assigned_value(v: &str) -> bool {
+pub fn assigned_value(v: &str) -> bool {
     if strong_value(v) {
         return true;
     }
@@ -603,7 +610,7 @@ fn secret_flag_name(flag: &str) -> bool {
 }
 
 /// `"key": "value"` pairs in JSON text.
-fn json_pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
+pub fn json_pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
     text.match_indices('"').filter_map(move |(at, _)| {
         // `at` closes a key when `:` and an opening quote follow.
         let rest = text[at + 1..].trim_start();
@@ -622,14 +629,34 @@ fn json_pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
 /// (`Bearer …`, `Basic …`). In prose and command lines the value must look random on its own, so
 /// ordinary docs (`cargo test -p crate`, `secret: stored-in-keychain`) and git SHAs pass.
 pub fn text_has_secret(text: &str) -> Option<&'static str> {
-    if has_prefixed_token(text) {
-        return Some("an API token");
+    if let Some(kind) = each_secret(text, &mut |_| true) {
+        return Some(kind);
     }
-    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----") {
-        return Some("a private key");
+    (text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----")).then_some("a private key")
+}
+
+/// A credential [`each_secret`] found: the name beside it (empty for one known by its own shape)
+/// and its text. Never shown or logged.
+pub struct FoundSecret<'a> {
+    pub name: &'a str,
+    pub value: &'a str,
+}
+
+/// Every credential in `text` [`text_has_secret`] looks for but private key blocks, handed to
+/// `take` until it says that one counts: that one's kind. A session move uses it too
+/// (`agent/moves/secrets.rs`), to tell what an edit adds from what was there.
+pub fn each_secret(
+    text: &str,
+    take: &mut dyn FnMut(FoundSecret<'_>) -> bool,
+) -> Option<&'static str> {
+    let mut found = |name: &str, value: &str| take(FoundSecret { name, value });
+    for t in prefixed_tokens(text) {
+        if found("", t) {
+            return Some("an API token");
+        }
     }
     for (k, v) in json_pairs(text) {
-        if secret_key_name(k) && assigned_value(v) {
+        if secret_key_name(k) && assigned_value(v) && found(k, v) {
             return Some("a credential value");
         }
     }
@@ -655,19 +682,19 @@ pub fn text_has_secret(text: &str) -> Option<&'static str> {
         at(i)
     };
     for (i, w) in words.iter().copied().enumerate() {
-        if w.contains("://") && text_url_password(w) {
+        if w.contains("://") && text_url_password(w) && found("", w) {
             return Some("a password in a URL");
         }
         if let Some((_, query)) = w.split_once('?') {
             for kv in query.split(['&', '#']) {
                 if let Some((k, v)) = kv.split_once('=') {
-                    if secret_key_name(k) && assigned_value(v) {
+                    if secret_key_name(k) && assigned_value(v) && found(k, v) {
                         return Some("a credential in a URL");
                     }
                 }
             }
         }
-        if jwt(w) {
+        if jwt(w) && found("", w) {
             return Some("a JWT");
         }
         // name=value (`GH_PAT=…`, `Password=…;`, `--token=…`)
@@ -680,12 +707,13 @@ pub fn text_has_secret(text: &str) -> Option<&'static str> {
                 secret_key_name(n) || (env_style(n) && secret_env_name(n))
             };
             if !n.is_empty() && named {
-                let ok = if v.is_empty() {
-                    strong_value(value_after(i + 1))
+                let (v, ok) = if v.is_empty() {
+                    let v = value_after(i + 1);
+                    (v, strong_value(v))
                 } else {
-                    assigned_value(v)
+                    (v, assigned_value(v))
                 };
-                if ok {
+                if ok && found(n, v) {
                     return Some("a credential assignment");
                 }
             }
@@ -695,7 +723,8 @@ pub fn text_has_secret(text: &str) -> Option<&'static str> {
             .strip_suffix(':')
             .or_else(|| matches!(at(i + 1), ":" | "=").then_some(w));
         if let Some(n) = named.filter(|n| !n.is_empty()) {
-            if secret_key_name(n) && strong_value(value_after(i + 1)) {
+            let v = value_after(i + 1);
+            if secret_key_name(n) && strong_value(v) && found(n, v) {
                 return Some("a credential value");
             }
         }
@@ -706,7 +735,7 @@ pub fn text_has_secret(text: &str) -> Option<&'static str> {
                 && secret_flag_name(w.trim_start_matches('-'))
                 && assigned_value(next);
             let short = SHORT_SECRET_FLAGS.contains(&w) && strong_value(next);
-            if long || short {
+            if (long || short) && found(w, next) {
                 return Some("a credential after a flag");
             }
             if matches!(w, "-u" | "--user") {
@@ -716,6 +745,7 @@ pub fn text_has_secret(text: &str) -> Option<&'static str> {
                         && !pure_ref(pass)
                         && !pass.chars().all(|c| c.is_ascii_digit())
                         && !plain
+                        && found(w, pass)
                     {
                         return Some("a password after a flag");
                     }
@@ -723,7 +753,10 @@ pub fn text_has_secret(text: &str) -> Option<&'static str> {
             }
         }
         // An auth scheme and its credential (`Bearer<TAB>…`, `Basic …`).
-        if SCHEMES[..2].iter().any(|s| w.eq_ignore_ascii_case(s)) && strong_value(at(i + 1)) {
+        if SCHEMES[..2].iter().any(|s| w.eq_ignore_ascii_case(s))
+            && strong_value(at(i + 1))
+            && found("", at(i + 1))
+        {
             return Some("a credential after an auth scheme");
         }
     }

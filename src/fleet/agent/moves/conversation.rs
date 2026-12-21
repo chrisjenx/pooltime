@@ -2,13 +2,18 @@
 //! what its transcript tells the mover (the files it wrote, the commands it left running).
 //!
 //! Carried: `projects/<slug>/<sid>.jsonl` (the transcript), `projects/<slug>/<sid>/**`
-//! (subagent transcripts, large tool results), `tasks/<sid>/**` (no `.lock`),
-//! `file-history/<sid>/**` and `session-env/<sid>/**`. In the pack they are named without the
+//! (subagent transcripts, large tool results), `tasks/<sid>/**` (no `.lock`) and
+//! `file-history/<sid>/**`. In the pack they are named without the
 //! slug (`projects/<sid>.jsonl`, `projects/<sid>/…`), as the target files them under its own
 //! folder's slug. `jobs/<job>/` is rebuilt by the resume and never carried, nor are
-//! `sessions/`, `daemon/`, `shell-snapshots/` or `backups/`.
+//! `sessions/`, `daemon/`, `shell-snapshots/` or `backups/`, nor `session-env/<sid>/` (what the
+//! session's hooks exported, often credentials: its start hooks run again on the resume).
+//!
+//! Secrets stay: an earlier copy of a file (`file-history`) and a tool's output that hold one
+//! ([`super::secrets::loose_secret`]) are listed, not carried. A transcript goes as it is,
+//! with whatever the conversation showed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::BufRead;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -17,11 +22,14 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use super::pack::InFlightCmd;
-use super::{clean_rel, create_dirs};
+use super::{clean_rel, create_dirs, secrets};
 use crate::fleet::claude::jobfiles::valid_job_id;
+use crate::fleet::proto::Skipped;
 
 /// The folders under the config folder holding a session's files in `<folder>/<sid>/`.
-const SESSION_DIRS: [&str; 3] = ["tasks", "file-history", "session-env"];
+const SESSION_DIRS: [&str; 2] = ["tasks", "file-history"];
+/// One an older source still sends: never installed.
+const DROPPED_DIR: &str = "session-env";
 
 /// Claude Code's folder name under `projects/` for a project path: every character but ASCII
 /// letters and digits becomes `-` (one per UTF-16 unit, as Claude Code counts them).
@@ -64,51 +72,144 @@ pub fn find(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// The regular files under `dir` (no symlink followed), relative to it, sorted.
-fn walk(dir: &Path) -> Vec<PathBuf> {
-    fn go(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            let r = rel.join(e.file_name());
-            if t.is_dir() {
-                go(root, &r, out);
-            } else if t.is_file() {
-                out.push(r);
+/// The regular files under `dir` (no symlink followed), relative to it, sorted; and the folders
+/// in it (or itself: an empty path) that can't be read.
+fn walk_all(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut files, mut unread) = (Vec::new(), Vec::new());
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let entries = std::fs::read_dir(dir.join(&rel)).and_then(|rd| {
+            rd.map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?))))
+                .collect::<std::io::Result<Vec<_>>>()
+        });
+        match entries {
+            Ok(list) => {
+                for (name, t) in list {
+                    let r = rel.join(name);
+                    if t.is_dir() {
+                        stack.push(r);
+                    } else if t.is_file() {
+                        files.push(r);
+                    }
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unread.push(rel),
         }
     }
-    let mut out = Vec::new();
-    go(dir, Path::new(""), &mut out);
-    out.sort();
+    files.sort();
+    (files, unread)
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    walk_all(dir).0
+}
+
+/// A session's conversation, as a move takes it.
+#[derive(Debug, Default)]
+pub struct Conversation {
+    /// Where each file to carry is, and its name in the pack.
+    pub files: Vec<(PathBuf, PathBuf)>,
+    /// What stays, and why.
+    pub left: Vec<Skipped>,
+}
+
+/// The files the session's earlier copies are of, by the copy's name in `file-history/<sid>/`,
+/// from the transcript's file-history rows.
+fn copies_of(transcript: &Path) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
+    let mut note = |path: &str, backup: &Value| {
+        if let Some(name) = str_of(backup, "backupFileName") {
+            out.insert(name.to_owned(), PathBuf::from(path));
+        }
+    };
+    for row in rows(transcript) {
+        match str_of(&row, "type") {
+            Some("file-history-snapshot") => {
+                let files = row.pointer("/snapshot/trackedFileBackups");
+                for (p, b) in files.and_then(Value::as_object).into_iter().flatten() {
+                    note(p, b);
+                }
+            }
+            Some("file-history-delta") => {
+                if let (Some(p), Some(b)) = (str_of(&row, "trackingPath"), row.get("backup")) {
+                    note(p, b);
+                }
+            }
+            _ => {}
+        }
+    }
     out
 }
 
-/// The session's files to carry: (where they are, their name in the pack).
-pub fn files(config_dir: &Path, session_id: &str) -> Vec<(PathBuf, PathBuf)> {
+/// The session's files to carry, and those that stay (a blocking call: it reads the earlier
+/// copies and tool results, looking for secrets).
+pub fn files(config_dir: &Path, session_id: &str) -> Conversation {
     let Some(transcript) = find(config_dir, session_id) else {
-        return Vec::new();
+        return Conversation::default();
     };
     let projects = Path::new("projects");
-    let mut out = vec![(
-        transcript.clone(),
-        projects.join(format!("{session_id}.jsonl")),
-    )];
+    let mut out = Conversation {
+        files: vec![(
+            transcript.clone(),
+            projects.join(format!("{session_id}.jsonl")),
+        )],
+        left: Vec::new(),
+    };
+    let mut dirs = Vec::new();
     if let Some(slug_dir) = transcript.parent() {
-        let side = slug_dir.join(session_id);
-        for rel in walk(&side) {
-            out.push((side.join(&rel), projects.join(session_id).join(rel)));
-        }
+        dirs.push((slug_dir.join(session_id), projects.join(session_id)));
     }
     for d in SESSION_DIRS {
-        let dir = config_dir.join(d).join(session_id);
-        for rel in walk(&dir) {
-            if d == "tasks" && rel.extension().is_some_and(|e| e == "lock") {
+        let name = Path::new(d).join(session_id);
+        dirs.push((config_dir.join(&name), name));
+    }
+    let mut copies = None;
+    for (dir, name) in dirs {
+        let history = name.starts_with("file-history");
+        let (found, unread) = walk_all(&dir);
+        for rel in unread {
+            out.left.push(Skipped {
+                path: name.join(rel).to_string_lossy().into_owned(),
+                bytes: 0,
+                why: "could not be read: not moved".to_owned(),
+            });
+        }
+        for rel in found {
+            if name.starts_with("tasks") && rel.extension().is_some_and(|e| e == "lock") {
                 continue;
             }
-            out.push((dir.join(&rel), Path::new(d).join(session_id).join(rel)));
+            let at = dir.join(&rel);
+            let was = if history {
+                let copies = copies.get_or_insert_with(|| copies_of(&transcript));
+                rel.to_str().and_then(|n| copies.get(n)).cloned()
+            } else {
+                None
+            };
+            let looked_at = history || rel.starts_with("tool-results");
+            if looked_at && secrets::loose_secret(&at, was.as_deref()) {
+                out.left.push(Skipped {
+                    path: match &was {
+                        // Named without a folder of this machine.
+                        Some(w) if w.is_absolute() => w
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        Some(w) => w.to_string_lossy().into_owned(),
+                        None => name.join(&rel).to_string_lossy().into_owned(),
+                    },
+                    bytes: std::fs::metadata(&at).map_or(0, |m| m.len()),
+                    why: if history {
+                        "an earlier copy of it for rewinds holds a secret: never copied"
+                    } else {
+                        "a tool's output that holds a secret: never copied"
+                    }
+                    .to_owned(),
+                });
+                continue;
+            }
+            out.files.push((at, name.join(rel)));
         }
     }
     out
@@ -152,6 +253,7 @@ pub fn install(
                 project.join(rest)
             }
             Some(d) if SESSION_DIRS.contains(&d) && rest.starts_with(session_id) => rel.clone(),
+            Some(DROPPED_DIR) if rest.starts_with(session_id) => continue,
             _ => bail!("the pack has a conversation file of another session or kind"),
         };
         plan.push((rel, dest));
@@ -552,7 +654,7 @@ mod tests {
 
         assert_eq!(find(&cfg, SID), Some(wt_dir.join(format!("{SID}.jsonl"))));
         assert_eq!(find(&cfg, "../x"), None);
-        let got = files(&cfg, SID);
+        let got = files(&cfg, SID).files;
         let names: Vec<String> = got
             .iter()
             .map(|(_, n)| n.to_string_lossy().into_owned())
@@ -791,5 +893,74 @@ mod tests {
         assert_eq!(got.len(), 20);
         assert!(got[0].what.starts_with("5 "));
         assert!(got.iter().all(|c| c.what.chars().count() == 300));
+    }
+
+    #[test]
+    fn secrets_in_the_file_history_and_tool_results_stay_and_session_env_is_not_carried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let dir = cfg.join("projects/-r");
+        let copy = |path: &str, name: &str| {
+            json!({"type": "file-history-delta", "trackingPath": path,
+                   "backup": {"backupFileName": name, "version": 1}})
+        };
+        write(
+            &dir.join(format!("{SID}.jsonl")),
+            &lines(&[
+                copy("conf/api.yml", "cc@v1"),
+                copy("/Users/me/app/.npmrc", "dd@v1"),
+                copy("src/plain.rs", "ee@v1"),
+            ]),
+        );
+        let key = ["Zq8Rt2Lm", "9Xw3Vb7N", "k1Ps5Yc6"].concat();
+        let hist = cfg.join("file-history").join(SID);
+        // Known by its content alone; then by the file it was; then nothing secret.
+        write(&hist.join("aa@v1"), "PORT=1\nNAME=x\n");
+        write(&hist.join("bb@v1"), "type P = { password: string };\n");
+        write(&hist.join("cc@v1"), "api:\n  password: hunter2\n");
+        write(&hist.join("dd@v1"), "registry=https://example.com/\nx\n");
+        write(&hist.join("ee@v1"), "fn main() {}\n");
+        let results = dir.join(SID).join("tool-results");
+        write(&results.join("r1.txt"), &format!("ok\nAPI_TOKEN={key}\n"));
+        write(&results.join("r2.txt"), "ok\n");
+        write(
+            &cfg.join("session-env").join(SID).join("hook.sh"),
+            "export A=1\n",
+        );
+        let got = files(&cfg, SID);
+        let names: Vec<String> = got
+            .files
+            .iter()
+            .map(|(_, n)| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                format!("projects/{SID}.jsonl"),
+                format!("projects/{SID}/tool-results/r2.txt"),
+                format!("file-history/{SID}/bb@v1"),
+                format!("file-history/{SID}/ee@v1"),
+            ]
+        );
+        let left: Vec<&str> = got.left.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(
+            left,
+            [
+                format!("projects/{SID}/tool-results/r1.txt").as_str(),
+                format!("file-history/{SID}/aa@v1").as_str(),
+                "conf/api.yml",
+                ".npmrc",
+            ]
+        );
+        assert!(got.left.iter().all(|s| s.why.contains("holds a secret")));
+
+        // An older source's session-env is taken without a word, and dropped.
+        let pack = tmp.path().join("unpacked/conversation");
+        write(&pack.join(format!("projects/{SID}.jsonl")), "{}\n");
+        write(&pack.join("session-env").join(SID).join("hook.sh"), "x");
+        let target = tmp.path().join("target");
+        let written = install(&target, SID, tmp.path(), &tmp.path().join("unpacked")).unwrap();
+        assert_eq!(written.len(), 1);
+        assert!(!target.join("session-env").exists());
     }
 }
