@@ -99,7 +99,8 @@ pub struct OnboardArgs {
     #[arg(long)]
     pub no_share: bool,
     /// Leave secrets delivery off (by default every machine but a `light` one gets the fleet
-    /// server's secrets in the profile it serves).
+    /// server's secrets in the profile it serves), and the fleet server's Bitwarden login with
+    /// it (`fleet_login = false` in agent.toml).
     #[arg(long)]
     pub no_secrets: bool,
     /// Check, and print the setup script that would run (without its join code); change

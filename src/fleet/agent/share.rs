@@ -31,45 +31,53 @@ outside the repository. Never write an absolute path containing a home directory
 /// it lacks. Sessions outside this repo know nothing of pooltime otherwise. Kept current by
 /// [`keep_fleet_rule`].
 pub(super) const FLEET_RULE: &str = "pooltime-fleet.md";
-pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet machines
+pub(super) const FLEET_RULE_TEXT: &str = "# pooltime fleet
 
-This session may run on any machine of the user's pooltime fleet (their own laptop, or a shared
-machine such as a Mac mini), and can be moved between them. Unless you know this is the user's own
-machine, treat it, and every checkout on it, as temporary: assume nobody is at it, and that the
-user can't set things up on it for you.
+You run on one machine of the user's pooltime fleet, and can be moved to another at any time.
+Treat every machine as temporary, the user's laptop too (being there only means the user can
+watch your screen or emulator): this checkout, `/tmp` and anything else on disk can be deleted
+at any moment, nobody is at the machine, and the user can't set things up on it for you.
+`hostname -s` says where you are; the `fleet_machines` tool lists the others.
 
-**What outlives this session.** The fleet removes merged and idle worktrees, and a shared machine
-can be wiped or replaced. Files left only in a worktree, in `/tmp` or loose in the home folder
-(notes, downloads, scratch scripts, generated keys) may be gone next time. To keep something:
-- code and docs: commit and push them;
-- what a later session should know: project memory (config sync carries it to the other machines);
-- keys, tokens and small secret files: the user's Bitwarden, through `pooltime secrets` (below).
+**Keep what matters where it lasts.**
+- Code and docs: commit and push as you go.
+- Work, follow-ups and their status: the project's issue tracker and its PRs (GitHub unless the
+  project uses another), not files or memory.
+- What a later session must know (decisions, preferences, gotchas): project memory, which syncs
+  to every machine.
+- Keys, tokens and secret files: the user's Bitwarden, through `pooltime secrets`.
+- Anything else worth keeping (artifacts, data): storage the project already uses, never only
+  this disk.
 
-**Keys and secrets.** Don't expect the user's personal keys on a shared machine (SSH keys,
-Keychain logins, `.env` files), and never copy them over from another machine. Get them from
-`pooltime secrets`:
-- `pooltime secrets list` names the collections; `pooltime secrets list <collection>` the keys.
-- `pooltime secrets run <collection> [--only NAME,...] -- <command>` runs the command with those
-  keys in its environment, their values masked in its output. An SSH key held there is used the
-  same way, inside the command, with an agent that ends with it:
-  `ssh-agent bash -c 'ssh-add - <<<\"$DEPLOY_SSH_KEY\" && ./deploy.sh'`.
-- A key that isn't there: ask the user to add it to that collection from their own machine
-  (`pooltime secrets add`, or Bitwarden itself). Don't ask them to install keys, agents or logins
-  on a shared machine.
+**Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
+machines. `pooltime secrets list [<collection>]` shows what exists;
+`pooltime secrets run <collection> [--only NAME,...] -- <cmd>` runs a command with them in its
+environment, masked in its output; an SSH key: `pooltime secrets run <collection> --only KEY --
+ssh-agent bash -c 'ssh-add - <<<\"$KEY\" && ./deploy.sh'`.
+A missing key: ask the user to add it from their own machine (`pooltime secrets add`).
 
-**Sign-ins.** Tools the user signed in to on their laptop (`gh`, and others they chose) can reach
-the other machines through the environment; don't start a login on a shared machine. Git over HTTPS
-works with gh's token:
-`git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch`.
+**Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
+login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
-**Other machines.** `pooltime ssh <machine> -- <command>` runs a command on another fleet machine,
-and `scp`/`rsync` to `<machine>.pooltime` copy files, only when the user asked for that machine
-and never for secrets. To carry on elsewhere, move the session (the `pooltime:move` skill).
-Files outside the worktree come with a move only as the move's note lists them; anything
-else stays on the old machine.
+**Sessions.** The `pooltime-fleet` tools (when this profile has them) start, move
+(`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any
+machine: ask it for something or hand it work. A move brings files from outside the worktree
+only as its note lists them; the rest stays on the old machine.
 
-**Before you report being blocked by this machine** (a missing key, tool or sign-in), check what
-pooltime already gives you (`pooltime secrets list`, `pooltime agent doctor`) and offer that route.
+**Clean up after yourself.** When a piece of work is done or merged, first keep what should last
+(above), then remove what you made: your worktrees and branches, build output, scratch files,
+background processes, emulators and dev servers, and the sessions you started (`fleet_remove`).
+pooltime's own cleanup is only a backstop.
+
+**Run headless where nobody watches.** On a `remote` machine (see `fleet_machines`), run
+emulators, simulators and browsers without a window (`emulator -no-window`, `xcrun simctl boot`
+without Simulator.app, `--headless`); it saves memory and CPU.
+
+**Other machines.** `pooltime ssh <machine> -- <cmd>` runs a command on another fleet machine, and
+`scp`/`rsync` to `<machine>.pooltime` copy files, for the task at hand and never for secrets.
+
+**Blocked by this machine** (a missing key, tool or sign-in)? Check `pooltime secrets list` and
+`pooltime agent doctor` first, and offer that route.
 ";
 
 /// In a shared folder: the sha256 of the fleet rule as last written (`""`: the user's own).
@@ -80,6 +88,8 @@ const FLEET_RULE_MARKER: &str = ".pooltime-fleet-rule";
 const FLEET_RULE_PAST: &[&str] = &[
     // Before the line on what a move carries from outside the worktree.
     "19ea0c71103905a4dbe0fcdd346faafd41191b539aa9b17b6d8269eefcc0195d",
+    // Before the rule was rewritten for lasting work, sessions, headless tools and cleanup.
+    "daf66151d72dc8fa353c79dc1f74d17132c550f1f264516c30c5adb37779b13e",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -89,21 +99,30 @@ const FLEET_RULE_PAST: &[&str] = &[
 ///   brought up to this version's text;
 /// - any other file (edited by hand, or the user's own): left alone.
 pub(super) fn keep_fleet_rule(rules: &Path, last: Option<&str>) -> Result<Option<String>> {
-    let file = rules.join(FLEET_RULE);
-    let now = crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes());
-    let have = match std::fs::read(&file) {
+    keep_rule(
+        &rules.join(FLEET_RULE),
+        last,
+        FLEET_RULE_TEXT,
+        FLEET_RULE_PAST,
+    )
+}
+
+/// [`keep_fleet_rule`] for `file`, its current `text` and the hashes of its earlier texts.
+fn keep_rule(file: &Path, last: Option<&str>, text: &str, past: &[&str]) -> Result<Option<String>> {
+    let now = crate::fleet::sync::sha256_hex(text.as_bytes());
+    let have = match std::fs::read(file) {
         Ok(b) => Some(crate::fleet::sync::sha256_hex(&b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
     };
-    let ours = |s: &str| s == now || last == Some(s) || FLEET_RULE_PAST.contains(&s);
+    let ours = |s: &str| s == now || last == Some(s) || past.contains(&s);
     match have {
         None if last.is_some() => Ok(last.map(str::to_owned)),
         // Never offered here and not ours: "" matches no hash, so it stays the user's.
         Some(s) if !ours(&s) => Ok(Some(last.unwrap_or_default().to_owned())),
         Some(s) if s == now => Ok(Some(now)),
         _ => {
-            atomic_write(&file, FLEET_RULE_TEXT.as_bytes(), 0o644)?;
+            atomic_write(file, text.as_bytes(), 0o644)?;
             Ok(Some(now))
         }
     }
@@ -1035,6 +1054,22 @@ pub(super) fn set_key(v: &mut Value, key: &str, x: Value) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_fleet_rule_stays_short_and_keeps_its_old_text() {
+        // Every session reads it.
+        assert!(
+            FLEET_RULE_TEXT.len() < 3000,
+            "{} bytes",
+            FLEET_RULE_TEXT.len()
+        );
+        // Changed the text? Add the old text's sha256 (this value) to `FLEET_RULE_PAST`, or
+        // installed copies stop updating; then update the hash here.
+        assert_eq!(
+            crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
+            "240689e188248cc68a642a31febdc6e2de74206200bc63e2e365a7307e237a14"
+        );
+    }
+
     struct Fx {
         _tmp: tempfile::TempDir,
         share: PathBuf,
@@ -1541,24 +1576,21 @@ machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
     }
 
     #[test]
-    fn an_unedited_copy_of_the_earlier_fleet_rule_gets_the_line_on_moves() {
-        let line = "Files outside the worktree come with a move only as the move's note lists \
-                    them; anything\nelse stays on the old machine.\n";
-        assert!(FLEET_RULE_TEXT.contains(line));
-        let earlier = FLEET_RULE_TEXT.replacen(line, "", 1);
-        let hash = crate::fleet::sync::sha256_hex(earlier.as_bytes());
-        assert_eq!(FLEET_RULE_PAST.last(), Some(&hash.as_str()));
-        // A machine that never wrote it (its copy came through sync) still updates it.
+    fn an_unedited_copy_of_an_earlier_fleet_rule_is_updated() {
+        let (earlier, text) = ("rule v1\n", "rule v2\n");
+        let past = [crate::fleet::sync::sha256_hex(earlier.as_bytes())];
+        let past: Vec<&str> = past.iter().map(String::as_str).collect();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(FLEET_RULE);
-        std::fs::write(&file, &earlier).unwrap();
-        let now = crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes());
-        let last = keep_fleet_rule(dir.path(), None).unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), FLEET_RULE_TEXT);
+        // A machine that never wrote it (its copy came through sync) still updates it.
+        std::fs::write(&file, earlier).unwrap();
+        let now = crate::fleet::sync::sha256_hex(text.as_bytes());
+        let last = keep_rule(&file, None, text, &past).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         assert_eq!(last.as_deref(), Some(now.as_str()));
         // One edited by hand stays as it is.
         std::fs::write(&file, format!("{earlier}my own line\n")).unwrap();
-        keep_fleet_rule(dir.path(), None).unwrap();
+        keep_rule(&file, None, text, &past).unwrap();
         assert!(std::fs::read_to_string(&file)
             .unwrap()
             .ends_with("my own line\n"));

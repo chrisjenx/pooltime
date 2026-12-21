@@ -105,6 +105,8 @@ impl SyncStore {
             .with_context(|| format!("create {}", db.display()))?;
         let conn = Connection::open(&db).with_context(|| format!("open {}", db.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        // Removed secrets and logins are overwritten, not left in the file's free pages.
+        conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_files (
                  profile TEXT NOT NULL,
@@ -147,6 +149,18 @@ impl SyncStore {
              CREATE TABLE IF NOT EXISTS secret_withdrawn (
                  name TEXT PRIMARY KEY,
                  digest TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS secrets_login (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 client_id TEXT NOT NULL,
+                 client_secret TEXT NOT NULL,
+                 password TEXT NOT NULL,
+                 updated_ms INTEGER NOT NULL,
+                 source TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS secrets_login_fetches (
+                 machine TEXT PRIMARY KEY,
+                 updated_ms INTEGER NOT NULL
              );",
         )?;
         // A store made before secrets could be limited to machines.
@@ -932,6 +946,150 @@ impl SyncStore {
     }
 }
 
+impl SyncStore {
+    /// Set the fleet account's Bitwarden login every machine that takes it gets (`source`: the
+    /// machine that shared it, empty for an admin). Whether it changed: the same login again
+    /// writes nothing (its time stays).
+    pub fn set_secrets_login(
+        &self,
+        login: &crate::fleet::proto::SecretsLogin,
+        source: &str,
+        now_ms: u64,
+    ) -> anyhow::Result<bool> {
+        check_login(login)?;
+        let conn = self.conn();
+        let same: Option<bool> = conn
+            .query_row(
+                "SELECT client_id = ?1 AND client_secret = ?2 AND password = ?3
+                 FROM secrets_login WHERE id = 1",
+                params![login.client_id, login.client_secret, login.password],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if same == Some(true) {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO secrets_login (id, client_id, client_secret, password, updated_ms, source)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE SET client_id = excluded.client_id,
+                                            client_secret = excluded.client_secret,
+                                            password = excluded.password,
+                                            updated_ms = excluded.updated_ms,
+                                            source = excluded.source",
+            params![
+                login.client_id,
+                login.client_secret,
+                login.password,
+                now_ms as i64,
+                source
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// The login and when it was set: only for the authenticated machine route.
+    pub fn secrets_login(
+        &self,
+    ) -> anyhow::Result<Option<(crate::fleet::proto::SecretsLogin, u64)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT client_id, client_secret, password, updated_ms FROM secrets_login
+                 WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        crate::fleet::proto::SecretsLogin {
+                            client_id: r.get(0)?,
+                            client_secret: r.get(1)?,
+                            password: r.get(2)?,
+                        },
+                        r.get::<_, i64>(3)? as u64,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    /// When the login was set and by whom (empty: an admin), never a value; `None` with none.
+    pub fn secrets_login_info(&self) -> anyhow::Result<Option<(u64, String)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT updated_ms, source FROM secrets_login WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Remove the login; agents take out the copies they saved. Whether there was one.
+    pub fn remove_secrets_login(&self) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM secrets_login_fetches", [])?;
+        Ok(conn.execute("DELETE FROM secrets_login WHERE id = 1", [])? > 0)
+    }
+
+    /// Record that `machine` fetched the login set at `updated_ms`: whether that is new (its
+    /// first fetch of this login), for one log line per machine and login.
+    pub fn note_login_fetch(&self, machine: &str, updated_ms: u64) -> anyhow::Result<bool> {
+        let n = self.conn().execute(
+            "INSERT INTO secrets_login_fetches (machine, updated_ms) VALUES (?1, ?2)
+             ON CONFLICT (machine) DO UPDATE SET updated_ms = excluded.updated_ms
+             WHERE secrets_login_fetches.updated_ms != excluded.updated_ms",
+            params![machine, updated_ms as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The machines that fetched the current login, by name.
+    pub fn login_fetched_by(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT f.machine FROM secrets_login_fetches f JOIN secrets_login l
+             ON l.id = 1 AND f.updated_ms = l.updated_ms ORDER BY f.machine",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+}
+
+/// The longest value of the Bitwarden login taken.
+pub const MAX_LOGIN_VALUE: usize = 4096;
+
+/// Each of the login's values is there, at most [`MAX_LOGIN_VALUE`] bytes, on one line. The
+/// error names the field, never its value.
+pub fn check_login(login: &crate::fleet::proto::SecretsLogin) -> anyhow::Result<()> {
+    for (what, v) in [
+        ("client_id", &login.client_id),
+        ("client_secret", &login.client_secret),
+        ("master password", &login.password),
+    ] {
+        anyhow::ensure!(!v.is_empty(), "the {what} is empty");
+        anyhow::ensure!(
+            v.len() <= MAX_LOGIN_VALUE,
+            "the {what} is longer than {MAX_LOGIN_VALUE} bytes"
+        );
+        anyhow::ensure!(
+            !v.contains(['\n', '\r', '\0']),
+            "the {what} has a line break or NUL in it"
+        );
+    }
+    Ok(())
+}
+
+/// Whether two logins are the same Bitwarden account's: their API keys' `client_id`
+/// (`user.<id>`, which stays when the key's secret is rotated), compared without case.
+pub fn same_account(
+    a: &crate::fleet::proto::SecretsLogin,
+    b: &crate::fleet::proto::SecretsLogin,
+) -> bool {
+    a.client_id.eq_ignore_ascii_case(&b.client_id)
+}
+
 fn split_machines(s: &str) -> Vec<String> {
     s.split(',')
         .filter(|m| !m.is_empty())
@@ -1142,6 +1300,56 @@ mod tests {
         assert_eq!(raw, b"note");
         let s2 = s.summary().unwrap();
         assert_eq!((s2[0].files, s2[0].deleted), (0, 1));
+    }
+
+    #[test]
+    fn the_bitwarden_login_is_kept_once_and_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SyncStore::open(dir.path()).unwrap();
+        let login = |pw: &str| crate::fleet::proto::SecretsLogin {
+            client_id: "user.FAKE-ID".into(),
+            client_secret: "FAKE-SECRET".into(),
+            password: pw.into(),
+        };
+        assert_eq!(s.secrets_login().unwrap(), None);
+        assert_eq!(s.secrets_login_info().unwrap(), None);
+        assert!(s.set_secrets_login(&login("FAKE-PW"), "", 5).unwrap());
+        // The same again changes nothing, not even its time.
+        assert!(!s.set_secrets_login(&login("FAKE-PW"), "mini-1", 6).unwrap());
+        assert_eq!(s.secrets_login_info().unwrap(), Some((5, String::new())));
+        assert!(s
+            .set_secrets_login(&login("FAKE-NEW"), "mini-1", 7)
+            .unwrap());
+        assert_eq!(s.secrets_login().unwrap(), Some((login("FAKE-NEW"), 7)));
+        assert_eq!(s.secrets_login_info().unwrap(), Some((7, "mini-1".into())));
+        for bad in [login(""), login("FAKE\nPW"), login(&"x".repeat(5000))] {
+            let e = s.set_secrets_login(&bad, "", 8).unwrap_err().to_string();
+            assert!(!e.contains("FAKE") && e.contains("master password"), "{e}");
+        }
+        // One line per machine and login: a machine's first fetch of this one is new.
+        assert!(s.note_login_fetch("mini-1", 7).unwrap());
+        assert!(!s.note_login_fetch("mini-1", 7).unwrap());
+        assert!(s.note_login_fetch("mini-2", 5).unwrap());
+        assert_eq!(s.login_fetched_by().unwrap(), ["mini-1"]);
+        assert!(s.note_login_fetch("mini-2", 7).unwrap());
+        assert_eq!(s.login_fetched_by().unwrap(), ["mini-1", "mini-2"]);
+        // Removed rows are overwritten, not left in free pages.
+        let on: i64 = s
+            .conn()
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1);
+        // Reopened: still there; then removed.
+        let s = SyncStore::open(dir.path()).unwrap();
+        assert!(s.secrets_login().unwrap().is_some());
+        assert!(s.remove_secrets_login().unwrap());
+        assert!(!s.remove_secrets_login().unwrap());
+        assert_eq!(s.secrets_login().unwrap(), None);
+        assert!(s.login_fetched_by().unwrap().is_empty());
+        assert!(
+            s.note_login_fetch("mini-1", 7).unwrap(),
+            "a new login again"
+        );
     }
 
     #[test]

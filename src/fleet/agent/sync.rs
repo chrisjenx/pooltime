@@ -2611,7 +2611,7 @@ fn walk_into(
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == ".DS_Store" || name.starts_with(".tmp") {
+        if name == ".DS_Store" || crate::fsutil::is_temp_name(&name) {
             continue;
         }
         let ft = e.file_type()?;

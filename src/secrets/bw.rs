@@ -4,7 +4,6 @@
 //! step that needs it; nothing `bw` prints is shown before it is cleaned of values and the account.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
-use super::{valid_name, Creds, Keys, Secret, SecretSource};
+use super::{valid_name, CredStore, Creds, Keys, Secret, SecretSource};
 
 /// The variable `bw unlock --passwordenv` reads the master password from.
 pub const PASSWORD_ENV: &str = "POOLTIME_BW_PASSWORD";
@@ -27,41 +26,64 @@ pub const INSTALL_HINT: &str =
 /// What to do when the login doesn't work.
 const SETUP_AGAIN: &str = "run pooltime secrets setup";
 
-/// The variables of this process that `bw` must not inherit: every `BW_*` (some change what it
-/// prints: `BW_RESPONSE`, `BW_RAW`, `BW_QUIET`, …) and the ones pooltime sets itself.
-fn inherited_bw_vars(vars: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    vars.filter(|k| {
-        let k = k.to_string_lossy();
-        k.starts_with("BW_") || k == PASSWORD_ENV || k == "BITWARDENCLI_APPDATA_DIR"
-    })
-    .collect()
+/// The `PATH` `bw` runs with, whatever this process has: Homebrew's, then the system's.
+const BW_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+
+/// Of this process's variables (`vars`), the only ones `bw` gets, with `HOME` set to `home`
+/// (this user's, from the user database) and `PATH` to [`BW_PATH`]; pooltime adds its own
+/// (`BITWARDENCLI_APPDATA_DIR`, `BW_*`, the password) per step. Nothing else goes through: not
+/// `NODE_OPTIONS` or another `NODE_*` (bw is a Node program, and these load code into it),
+/// `DYLD_*`, a `PATH` of the caller's, or any `BW_*` that changes what it prints. The proxy
+/// variables go through, so `bw` reaches Bitwarden where only a proxy can. `NODE_EXTRA_CA_CERTS`
+/// does not, on purpose: it would make `bw` trust another certificate authority, so a
+/// Bitwarden server behind a private CA isn't supported with the fleet login.
+fn bw_env(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    home: Option<&Path>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    const KEPT: [&str; 9] = [
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ];
+    let mut env: Vec<_> = vars.filter(|(k, _)| KEPT.iter().any(|w| k == w)).collect();
+    env.extend(home.map(|h| ("HOME".into(), h.as_os_str().to_owned())));
+    env.push(("PATH".into(), BW_PATH.into()));
+    env
 }
 
 /// How long one `bw` step may take (a sync of a big vault on a slow link).
 const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Where Homebrew puts `bw`, for a `PATH` without it (a launchd agent's).
-const BREW_BINS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+/// Where `bw` is looked for: where Homebrew puts it on macOS, then Linuxbrew's and the
+/// system's place (for `pooltime secrets add` on Linux), and nowhere else. Never on `PATH`,
+/// which a session can put a `bw` of its own ahead on.
+const BW_AT: [&str; 4] = [
+    "/opt/homebrew/bin/bw",
+    "/usr/local/bin/bw",
+    "/home/linuxbrew/.linuxbrew/bin/bw",
+    "/usr/bin/bw",
+];
 
 /// `bw`'s state folder under `home`: `~/.pooltime/secrets/bw`.
 pub fn state_dir(home: &Path) -> PathBuf {
     home.join(".pooltime/secrets/bw")
 }
 
-/// The first `bw` in `path`, then in `extra`.
-fn find_bw_in(path: Option<&OsStr>, extra: &[&Path]) -> Option<PathBuf> {
-    path.map(|p| std::env::split_paths(p).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .chain(extra.iter().map(|d| d.to_path_buf()))
-        .map(|d| d.join("bw"))
-        .find(|f| f.is_file())
+/// The first of `at` that is a file.
+fn find_bw_at(at: &[&Path]) -> Option<PathBuf> {
+    at.iter().find(|f| f.is_file()).map(|f| f.to_path_buf())
 }
 
-/// `bw` on `PATH`, or where Homebrew puts it.
+/// `bw` where Homebrew puts it ([`BW_AT`]).
 pub fn find_bw() -> Option<PathBuf> {
-    let extra: Vec<&Path> = BREW_BINS.iter().map(Path::new).collect();
-    find_bw_in(std::env::var_os("PATH").as_deref(), &extra)
+    find_bw_at(&BW_AT.map(Path::new))
 }
 
 /// Creates the state folder `dir` (mode 0700) if missing, and refuses one others can use, or a
@@ -138,7 +160,13 @@ pub fn lock_state_within(dir: &Path, wait: Duration) -> Result<StateLock> {
 /// Starts `bw` afresh in the state folder `dir`: empties it (keeping it, mode 0700), so the next
 /// read logs in with the login saved now, not whatever `bw` kept from an older one.
 pub fn reset_state(dir: &Path) -> Result<()> {
-    let _lock = lock_state(dir)?;
+    let lock = lock_state(dir)?;
+    clear_state(dir, &lock)
+}
+
+/// [`reset_state`] with the lock already held (`_held`, taken on `dir`): for a caller that
+/// changes the login under the same lock (the fleet agent).
+pub fn clear_state(dir: &Path, _held: &StateLock) -> Result<()> {
     // Above `dir`, a link would make the removal reach outside pooltime's folder.
     if let Some(parent) = dir.parent() {
         super::store::refuse_links(parent)?;
@@ -171,10 +199,12 @@ fn run_bw(bw: &Path, dir: &Path, args: &[&str], env: &[(&str, &Secret)]) -> Resu
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for v in inherited_bw_vars(std::env::vars_os().map(|(k, _)| k)) {
-        cmd.env_remove(v);
-    }
+        .stderr(Stdio::piped())
+        .env_clear()
+        .envs(bw_env(
+            std::env::vars_os(),
+            super::home::passwd_home().as_deref(),
+        ));
     cmd.env("BITWARDENCLI_APPDATA_DIR", dir)
         .env("BW_NOINTERACTION", "true");
     for (k, v) in env {
@@ -217,7 +247,11 @@ fn run_bw(bw: &Path, dir: &Path, args: &[&str], env: &[(&str, &Secret)]) -> Resu
 pub struct BwSource {
     bw: PathBuf,
     dir: PathBuf,
-    creds: Creds,
+    /// The login used: the one given, or (with `reload`) the one in the file once the state lock
+    /// is held.
+    creds: std::sync::Mutex<Creds>,
+    /// The login file, read again under the state lock ([`BwSource::reload_from`]).
+    reload: Option<PathBuf>,
     /// How long a read waits for the state lock ([`LOCK_WAIT`] unless set).
     lock_wait: Duration,
 }
@@ -232,6 +266,9 @@ struct Out {
 #[derive(Deserialize)]
 struct Status {
     status: String,
+    /// The account `bw` is logged in as (absent when it isn't).
+    #[serde(default, rename = "userId")]
+    user_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -288,9 +325,21 @@ impl BwSource {
         BwSource {
             bw,
             dir,
-            creds,
+            creds: std::sync::Mutex::new(creds),
+            reload: None,
             lock_wait: LOCK_WAIT,
         }
+    }
+
+    /// Reads the login from the file at `path` again once the state lock is held, and uses that:
+    /// the fleet agent may have replaced it (under the same lock) since it was first read.
+    pub fn reload_from(mut self, path: PathBuf) -> Self {
+        self.reload = Some(path);
+        self
+    }
+
+    fn creds(&self) -> Creds {
+        self.creds.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Waits at most `wait` for the state lock, then fails with [`Busy`].
@@ -310,16 +359,13 @@ impl BwSource {
         if out.ok {
             return Ok(out.stdout);
         }
-        let mut known: Vec<&str> = [
-            &self.creds.client_id,
-            &self.creds.client_secret,
-            &self.creds.password,
-        ]
-        .iter()
-        .map(|s| s.expose())
-        .collect();
+        let creds = self.creds();
+        let mut known: Vec<&str> = [&creds.client_id, &creds.client_secret, &creds.password]
+            .iter()
+            .map(|s| s.expose())
+            .collect();
         // The API key's id is `user.<uuid>`: bw may say the uuid alone.
-        known.extend(self.creds.client_id.expose().strip_prefix("user."));
+        known.extend(creds.client_id.expose().strip_prefix("user."));
         known.extend(env.iter().map(|(_, v)| v.expose()));
         let detail = clean(&out.stderr, &known);
         let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
@@ -333,11 +379,29 @@ impl BwSource {
     /// [`lock_state`]. A vault found unlocked is locked first.
     fn unlocked<T>(&self, f: impl FnOnce(&Secret) -> Result<T>) -> Result<T> {
         // Held until this returns, after the lock below.
-        let _lock = lock_state_within(&self.dir, self.lock_wait)?;
+        let lock = lock_state_within(&self.dir, self.lock_wait)?;
+        // The login as it is now: the fleet agent changes it only under this lock.
+        if let Some(path) = &self.reload {
+            let now = super::store::FileStore::new(path.clone())
+                .load()?
+                .ok_or_else(|| anyhow!("no Bitwarden login on this machine: {SETUP_AGAIN}"))?;
+            *self.creds.lock().unwrap_or_else(|p| p.into_inner()) = now;
+        }
+        let creds = self.creds();
         private_state(&self.dir)?;
         let status = self.step(&["status"], &[], "is bw working?")?;
-        let status: Status =
+        let mut status: Status =
             parse_json(&status).context("bw status printed something unexpected")?;
+        // Logged in as another account than this login's (a login changed under a state that
+        // outlived it): start afresh, as setup does.
+        let ours = creds.client_id.expose().strip_prefix("user.");
+        if let (Some(ours), Some(theirs)) = (ours, status.user_id.as_deref()) {
+            if status.status != "unauthenticated" && !theirs.eq_ignore_ascii_case(ours) {
+                let _ = self.run(&["logout"], &[]);
+                clear_state(&self.dir, &lock)?;
+                status.status = "unauthenticated".into();
+            }
+        }
         if status.status == "unlocked" {
             // A safety net that rarely applies: real `bw` reports `unlocked` only with BW_SESSION
             // set, and pooltime removes it, so a pooltime killed before its lock ran usually
@@ -352,15 +416,15 @@ impl BwSource {
             self.step(
                 &["login", "--apikey"],
                 &[
-                    ("BW_CLIENTID", &self.creds.client_id),
-                    ("BW_CLIENTSECRET", &self.creds.client_secret),
+                    ("BW_CLIENTID", &creds.client_id),
+                    ("BW_CLIENTSECRET", &creds.client_secret),
                 ],
                 &format!("the fleet account's API key was refused: {SETUP_AGAIN}"),
             )?;
         }
         let session = self.step(
             &["unlock", "--raw", "--passwordenv", PASSWORD_ENV],
-            &[(PASSWORD_ENV, &self.creds.password)],
+            &[(PASSWORD_ENV, &creds.password)],
             &format!("couldn't unlock (has the fleet account's password changed?): {SETUP_AGAIN}"),
         )?;
         let session = Secret::new(session.trim());
@@ -636,7 +700,9 @@ case "$step" in
   list-collections) cat "$d/collections.json" ;;
   list-items) cat "$d/items.json" ;;
   lock) echo "Your vault is locked." ;;
+  logout) echo "You have logged out." ;;
   --version) echo "2025.12.0" ;;
+  env) env ;;
   *) echo "unknown $step" >&2; exit 2 ;;
 esac
 "#;
@@ -714,6 +780,62 @@ esac
 
     fn names(k: &Keys) -> Vec<&str> {
         k.names().collect()
+    }
+
+    #[test]
+    fn the_login_is_read_again_under_the_lock() {
+        use super::super::store::FileStore;
+        let s = Stub::new();
+        let file = s.tmp.path().join("home/.pooltime/secrets/creds");
+        let mut newer = creds();
+        newer.password = Secret::new("NEWER-PW-FAKE");
+        FileStore::new(file.clone()).save(&newer).unwrap();
+        s.source().reload_from(file.clone()).collections().unwrap();
+        let unlock = s
+            .log()
+            .into_iter()
+            .find(|l| l.starts_with("argv: unlock"))
+            .unwrap();
+        assert!(unlock.contains("pw=NEWER-PW-FAKE"), "{unlock}");
+        // Gone meanwhile: an error, not the old login.
+        std::fs::remove_file(&file).unwrap();
+        let e = format!(
+            "{:#}",
+            s.source().reload_from(file).collections().unwrap_err()
+        );
+        assert!(e.contains("no Bitwarden login"), "{e}");
+    }
+
+    #[test]
+    fn another_accounts_state_is_logged_out_first() {
+        let s = Stub::new();
+        std::fs::create_dir_all(s.state()).unwrap();
+        std::fs::write(s.state().join("data.json"), "{}").unwrap();
+        std::fs::write(s.state().join("old-vault"), "x").unwrap();
+        s.put(
+            "status.json",
+            r#"{"status":"locked","userId":"someone-else"}"#,
+        );
+        s.source().collections().unwrap();
+        assert_eq!(
+            s.steps()[..3],
+            ["argv: status", "argv: logout", "argv: login --apikey"]
+        );
+        assert!(!s.state().join("old-vault").exists());
+        // Its own account (the client_id's `user.<id>`): unlocked as it is.
+        let s = Stub::new();
+        s.put(
+            "status.json",
+            r#"{"status":"locked","userId":"client-id-fake"}"#,
+        );
+        s.source().collections().unwrap();
+        assert_eq!(
+            s.steps()[..2],
+            [
+                "argv: status",
+                "argv: unlock --raw --passwordenv POOLTIME_BW_PASSWORD"
+            ]
+        );
     }
 
     #[test]
@@ -856,7 +978,10 @@ esac
             Ok(())
         })
         .unwrap();
-        assert!(lock_state_within(&s.state(), Duration::ZERO).is_ok());
+        // Free again. Not with no wait at all: a process another test forks at that moment
+        // holds a copy of the lock's descriptor until it execs (the copy closes then), and
+        // under a loaded `cargo test` that can take a moment.
+        assert!(lock_state_within(&s.state(), Duration::from_secs(10)).is_ok());
     }
 
     #[test]
@@ -1121,42 +1246,102 @@ esac
     }
 
     #[test]
-    fn no_inherited_bw_variable_reaches_bw() {
+    fn only_an_allowlist_of_the_environment_reaches_bw() {
         let vars = [
-            "PATH",
-            "HOME",
-            "BW_RESPONSE",
-            "BW_QUIET",
-            "BW_SESSION",
-            "POOLTIME_BW_PASSWORD",
-            "BITWARDENCLI_APPDATA_DIR",
-            "MY_BW_THING",
+            ("PATH", "/tmp/evil:/usr/bin"),
+            ("HOME", "/tmp/elsewhere"),
+            ("NODE_OPTIONS", "--require /tmp/evil.js"),
+            ("NODE_PATH", "/tmp/evil"),
+            ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+            ("BW_RESPONSE", "true"),
+            ("BW_SESSION", "FAKE-SESSION"),
+            ("POOLTIME_BW_PASSWORD", "FAKE-PW"),
+            ("BITWARDENCLI_APPDATA_DIR", "/tmp/evil"),
+            ("LANG", "en_US.UTF-8"),
+            ("TMPDIR", "/tmp/t/"),
+            ("HTTPS_PROXY", "http://proxy.example.com:3128"),
+            ("no_proxy", "localhost"),
+            ("NODE_EXTRA_CA_CERTS", "/tmp/evil-ca.pem"),
         ]
-        .map(std::ffi::OsString::from);
-        assert_eq!(
-            inherited_bw_vars(vars.into_iter()),
-            [
-                "BW_RESPONSE",
-                "BW_QUIET",
-                "BW_SESSION",
-                "POOLTIME_BW_PASSWORD",
-                "BITWARDENCLI_APPDATA_DIR"
-            ]
-            .map(std::ffi::OsString::from)
-        );
+        .map(|(k, v)| (k.into(), v.into()));
+        let env = bw_env(vars.into_iter(), Some(Path::new("/var/empty/u")));
+        let want: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
+            ("LANG", "en_US.UTF-8"),
+            ("TMPDIR", "/tmp/t/"),
+            ("HTTPS_PROXY", "http://proxy.example.com:3128"),
+            ("no_proxy", "localhost"),
+            ("HOME", "/var/empty/u"),
+            ("PATH", BW_PATH),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .to_vec();
+        assert_eq!(env, want);
     }
 
     #[test]
-    fn bw_is_found_on_the_path() {
+    fn bw_runs_with_nothing_of_the_callers_environment() {
+        // Run for real: whatever this test process has (cargo's CARGO_*, a PATH of its own)
+        // never reaches bw.
+        let s = Stub::new();
+        private_state(&s.state()).unwrap();
+        let out = run_bw(&s.bw(), &s.state(), &["env"], &[]).unwrap();
+        assert!(out.ok, "{}", out.stderr);
+        let mut seen = Vec::new();
+        for line in out.stdout.lines() {
+            let (k, v) = line.split_once('=').unwrap_or((line, ""));
+            if k == "PATH" {
+                assert_eq!(v, BW_PATH);
+            }
+            seen.push(k.to_owned());
+        }
+        // What the stub's own shell sets, and what bw is given.
+        const MAY: [&str; 18] = [
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "TMPDIR",
+            "BITWARDENCLI_APPDATA_DIR",
+            "BW_NOINTERACTION",
+            "PWD",
+            "SHLVL",
+            "_",
+            "OLDPWD",
+            "__CF_USER_TEXT_ENCODING",
+        ];
+        for k in &seen {
+            assert!(MAY.contains(&k.as_str()), "{k} reached bw: {seen:?}");
+        }
+        assert!(seen.iter().any(|k| k == "BW_NOINTERACTION"), "{seen:?}");
+    }
+
+    #[test]
+    fn bw_is_found_only_where_homebrew_puts_it() {
         let s = Stub::new();
         let other = tempfile::tempdir().unwrap();
-        let path = std::env::join_paths([other.path(), s.tmp.path()]).unwrap();
-        assert_eq!(find_bw_in(Some(&path), &[]), Some(s.tmp.path().join("bw")));
-        assert_eq!(find_bw_in(Some(other.path().as_os_str()), &[]), None);
         assert_eq!(
-            find_bw_in(None, &[s.tmp.path()]),
-            Some(s.tmp.path().join("bw"))
+            find_bw_at(&[&other.path().join("bw"), &s.bw()]),
+            Some(s.bw())
         );
+        assert_eq!(find_bw_at(&[&other.path().join("bw")]), None);
+        // Absolute, fixed places: never a PATH lookup, so a bw earlier on PATH is never run.
+        assert_eq!(
+            &BW_AT[..2],
+            ["/opt/homebrew/bin/bw", "/usr/local/bin/bw"],
+            "macOS first"
+        );
+        for at in BW_AT {
+            assert!(Path::new(at).is_absolute() && at.ends_with("/bw"), "{at}");
+        }
+        let src = include_str!("bw.rs");
+        let lookup = ["var_os(\"", "PATH\")"].concat();
+        assert!(!src.contains(&lookup), "bw.rs reads PATH");
     }
 
     #[test]

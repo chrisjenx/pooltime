@@ -89,7 +89,10 @@ Local sessions are unchanged: `claude attach <job>` runs directly, no hop.
 - Binary frames: raw terminal bytes, both ways.
 - Text frames: one JSON object each, `t` names it.
   - view → agent `{"t":"start","session":"<id>","cols":N,"rows":N,"term":"xterm-256color"}`: exactly once, first.
-    A spare sends it when it is handed a session.
+    A spare sends it when it is handed a session. Optional fields, left out when the view has nothing to say:
+    `"colorterm":"truecolor"` (the view's `COLORTERM` says 24-bit colour), and `"term_program"` and
+    `"term_program_version"` (the view's `TERM_PROGRAM` and `TERM_PROGRAM_VERSION`, when plain). An agent ignores
+    fields it does not know.
   - view → agent `{"t":"size","cols":N,"rows":N}`.
   - agent → view `{"t":"exit","code":N}`, then close: the session's `claude attach` ended.
   - agent → view `{"t":"error","message":"…"}`, then close: refused or failed to start (unknown session, attach off).
@@ -107,7 +110,10 @@ Local sessions are unchanged: `claude attach <job>` runs directly, no hop.
   `CLAUDE_CONFIG_DIR`) plus `attach <job>`, run with no shell, in the session's folder (home when the folder is
   gone), in a new PTY of the given size, in its own session with the PTY as its controlling terminal.
 - `TERM` comes from `start` when it is plain (`[A-Za-z0-9._+-]`, ≤ 64), else `xterm-256color`. `COLORTERM=truecolor`
-  is set when the view's own `COLORTERM` says so. Nothing else from the view reaches the environment.
+  is set when the view's own `COLORTERM` says so. `TERM_PROGRAM` and `TERM_PROGRAM_VERSION` come from `start` when
+  plain (same rule; the version only with a name) and are removed otherwise: Claude Code enables the kitty keyboard
+  flags and modifyOtherKeys, which tell Shift+Enter from Enter, only for a terminal it knows by `TERM_PROGRAM`.
+  Nothing else from the view reaches the environment.
 - Output: each read of the PTY (up to 16 KiB) goes out as one binary frame at once. Input: binary frames are
   written to the PTY in order.
 - Link lost (websocket closed or silent for 15 s): the child is hung up (`SIGHUP`, then killed after 2 s), as sshd

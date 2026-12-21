@@ -41,6 +41,7 @@ const MAX_NOTES: usize = 200;
 pub struct Tracker {
     commands: Vec<crate::fleet::proto::CommandInfo>,
     share: Option<crate::fleet::proto::ShareStatus>,
+    secrets_login: Option<crate::fleet::proto::SecretsLoginStatus>,
     worktrees: Vec<Worktree>,
     sizes: HashMap<PathBuf, u64>,
     scanned: bool,
@@ -117,6 +118,10 @@ impl Tracker {
 
     pub fn set_share(&mut self, s: crate::fleet::proto::ShareStatus) {
         self.share = Some(s);
+    }
+
+    pub fn set_secrets_login(&mut self, s: Option<crate::fleet::proto::SecretsLoginStatus>) {
+        self.secrets_login = s;
     }
 
     pub fn set_commands(&mut self, c: Vec<crate::fleet::proto::CommandInfo>) {
@@ -208,6 +213,7 @@ impl Tracker {
             reclaimable_bytes,
             commands: self.commands.clone(),
             share: self.share.clone(),
+            secrets_login: self.secrets_login.clone(),
         }
     }
 }

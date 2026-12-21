@@ -1016,8 +1016,15 @@ pub fn spawn(state: &Arc<FleetState>) {
                     (read_ms, clear_ms),
                     now,
                 );
+                // Every needs-input push that goes now (not held back for a claim, or crowded
+                // out of the stash): a held item for the same stall, after a raise, must not push
+                // again.
                 if let Some(a) = state.assistant.as_ref() {
-                    for id in &crowded {
+                    let now_going = transitions
+                        .iter()
+                        .filter(|t| t.event == PushEvent::NeedsInput)
+                        .map(|t| &t.session_id);
+                    for id in crowded.iter().chain(now_going) {
                         a.note_pushed(id);
                     }
                 }

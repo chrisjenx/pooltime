@@ -233,7 +233,7 @@ impl Options {
 }
 
 /// This user's name, home and shell from the password database.
-fn passwd_entry() -> (Option<String>, Option<PathBuf>, Option<PathBuf>) {
+pub(crate) fn passwd_entry() -> (Option<String>, Option<PathBuf>, Option<PathBuf>) {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: a zeroed passwd is a valid out-parameter for getpwuid_r.

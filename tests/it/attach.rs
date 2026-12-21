@@ -212,7 +212,7 @@ async fn attach_grant_refuses_an_offline_machine() {
 }
 
 /// With a real agent and a fake Claude Code whose `attach` prints its argv, folder, `TERM`,
-/// size and `COLORTERM`, echoes lines as `got:<line>`, prints its size again on `size`, and exits 3 on `q`.
+/// size, `COLORTERM` and `TERM_PROGRAM` (with its version), echoes lines as `got:<line>`, prints its size again on `size`, and exits 3 on `q`.
 mod e2e {
     use pooltime::fleet::attach::frame::Control;
     use pooltime::fleet::tunnel::client::Ws;
@@ -225,7 +225,7 @@ mod e2e {
   attach)
     touch "$FAKE_DIR/attached"
     trap 'echo hup > "$FAKE_DIR/hup"; exit 129' HUP
-    echo "argv=$* cwd=$PWD term=$TERM size=$(stty size) colorterm=${COLORTERM:-none}"
+    echo "argv=$* cwd=$PWD term=$TERM size=$(stty size) colorterm=${COLORTERM:-none} term_program=${TERM_PROGRAM:-none}/${TERM_PROGRAM_VERSION:-none}"
     while IFS= read -r line; do
       case "$line" in
         q) exit 3 ;;
@@ -312,6 +312,8 @@ esac
             rows: 30,
             term: "screen-256color".into(),
             colorterm: None,
+            term_program: None,
+            term_program_version: None,
         };
         ws.send(Message::Text(start.to_text().into()))
             .await
@@ -494,7 +496,7 @@ esac
 
     /// `pooltime view attach-pty` (the built binary) in a PTY of 100x30, as the view's relay
     /// runs it: a view joined to the rig's server in a scratch `POOLTIME_HOME`, `TERM` =
-    /// `screen-256color`, and `env` besides.
+    /// `screen-256color`, no `COLORTERM` or `TERM_PROGRAM`, and `env` besides.
     struct Helper {
         child: std::process::Child,
         master: std::os::fd::OwnedFd,
@@ -527,6 +529,8 @@ esac
         cmd.env("POOLTIME_HOME", home.path())
             .env("TERM", "screen-256color")
             .env_remove("COLORTERM")
+            .env_remove("TERM_PROGRAM")
+            .env_remove("TERM_PROGRAM_VERSION")
             .envs(env.iter().copied())
             .args(["view", "attach-pty", "--machine", "laptop"])
             .args(args);
@@ -614,11 +618,18 @@ esac
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn helper_relays_a_session() {
         let r = rig(true).await;
-        let mut h = helper(&r.f, &["--session", SESSION], &[("COLORTERM", "24bit")]).await;
+        let env = [
+            ("COLORTERM", "24bit"),
+            ("TERM_PROGRAM", "iTerm.app"),
+            ("TERM_PROGRAM_VERSION", "3.7.9"),
+        ];
+        let mut h = helper(&r.f, &["--session", SESSION], &env).await;
         let out = h.shows("size=30 100").await;
         assert!(out.contains("argv=attach aaaa1111 "), "{out}");
         assert!(out.contains("term=screen-256color "), "{out}");
-        h.shows("colorterm=truecolor").await;
+        // The view's terminal is named, so Claude Code there tells Shift+Enter from Enter.
+        h.shows("colorterm=truecolor term_program=iTerm.app/3.7.9")
+            .await;
         h.keys(b"hi\r");
         h.shows("got:hi").await;
         h.resize(120, 40);
@@ -651,6 +662,7 @@ esac
         let out = h.shows("size=30 100").await;
         assert!(out.contains("argv=attach aaaa1111 "), "{out}");
         assert!(out.contains("colorterm=none"), "{out}");
+        h.shows("term_program=none/none").await;
         h.keys(b"hi\r");
         h.shows("got:hi").await;
         h.keys(b"q\r");

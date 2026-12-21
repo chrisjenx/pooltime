@@ -58,7 +58,7 @@ fn glyph_style(info: &crate::fleet::proto::SessionInfo) -> Style {
     })
 }
 
-fn tone_color(tone: PrTone) -> Color {
+pub(super) fn tone_color(tone: PrTone) -> Color {
     match tone {
         PrTone::Merged => PURPLE,
         PrTone::Attention => AMBER,
@@ -634,6 +634,16 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
             Style::new().fg(AMBER),
         );
     }
+    if let Some(said) = app
+        .assistant_said()
+        .filter(|_| app.mode == ViewMode::Assistant)
+    {
+        // What a level or care change did: until the next key.
+        return Line::styled(
+            format!("  {}", truncate(said, width.saturating_sub(2))),
+            grey(),
+        );
+    }
     if let Some(st) = app.status_now(now) {
         let style = if st.error {
             Style::new().fg(RED)
@@ -709,6 +719,21 @@ fn help_rows(app: &App) -> u16 {
         (help_cells(app).len() / 4) as u16
     } else {
         0
+    }
+}
+
+/// The Assistant picker's second footer line (what the highlighted value does), while open.
+fn picker_detail(app: &App) -> Option<Line<'static>> {
+    app.assistant_picker_detail()
+        .filter(|_| app.mode == ViewMode::Assistant && !app.help)
+}
+
+/// The footer's rows: the help table, else the hint row and, under the Assistant's picker, its
+/// second line.
+fn foot_rows(app: &App) -> u16 {
+    match help_rows(app) {
+        0 if picker_detail(app).is_some() => 2,
+        n => n,
     }
 }
 
@@ -1043,6 +1068,22 @@ fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<
     line
 }
 
+/// A machine's Bitwarden login for `pooltime secrets`, in words, and whether it needs a look.
+fn secrets_login_text(l: &crate::fleet::proto::SecretsLoginStatus) -> (String, bool) {
+    let has = match l.state.as_str() {
+        "fleet" => "the fleet's Bitwarden login",
+        "own" if l.pending => "a Bitwarden login typed here (the fleet's replaces it)",
+        "own" if l.takes => "a Bitwarden login typed here",
+        "own" => "its own Bitwarden login",
+        _ => "no Bitwarden login",
+    };
+    match (&l.problem, &l.note) {
+        (Some(p), _) => (format!("deploy keys: {has} · {p}"), true),
+        (None, Some(n)) => (format!("deploy keys: {has} · {n}"), false),
+        (None, None) => (format!("deploy keys: {has}"), false),
+    }
+}
+
 /// A machine's shared Claude files in a line, and whether it needs a look.
 fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
     let role = if sh.seed { "seed" } else { "shared" };
@@ -1242,6 +1283,13 @@ fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
                 if warn { Style::new().fg(AMBER) } else { grey() },
             ));
         }
+        if let Some(l) = &r.secrets_login {
+            let (text, warn) = secrets_login_text(l);
+            out.push(Line::styled(
+                format!("{indent}{text}"),
+                if warn { Style::new().fg(AMBER) } else { grey() },
+            ));
+        }
         if let Some(c) = r.cleaned.first() {
             let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_owned();
             out.push(Line::styled(
@@ -1431,7 +1479,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(area, help_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(area, foot_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
@@ -1439,7 +1487,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
     let areas = layout(
         area,
-        help_rows(app),
+        foot_rows(app),
         wanted,
         input.0.len(),
         suggestions.len(),
@@ -1672,10 +1720,9 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     if app.help {
         frame.render_widget(Paragraph::new(help_lines(app, width)), a.foot);
     } else {
-        frame.render_widget(
-            Paragraph::new(hint_row(app, now, width, selected_head.as_ref())),
-            a.foot,
-        );
+        let mut lines = vec![hint_row(app, now, width, selected_head.as_ref())];
+        lines.extend(picker_detail(app));
+        frame.render_widget(Paragraph::new(lines), a.foot);
     }
     hit
 }
@@ -1774,6 +1821,48 @@ pub fn render_opening(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machines_bitwarden_login_is_one_line() {
+        use crate::fleet::proto::SecretsLoginStatus;
+        let st = |state: &str, takes, problem: Option<&str>| SecretsLoginStatus {
+            state: state.into(),
+            takes,
+            problem: problem.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(
+            secrets_login_text(&st("fleet", true, None)),
+            ("deploy keys: the fleet's Bitwarden login".into(), false)
+        );
+        assert_eq!(
+            secrets_login_text(&st("own", false, None)).0,
+            "deploy keys: its own Bitwarden login"
+        );
+        let (text, warn) = secrets_login_text(&st("none", true, Some("no bw")));
+        assert_eq!(text, "deploy keys: no Bitwarden login · no bw");
+        assert!(warn);
+        // The server having none is information, not amber.
+        let mut none = st("none", true, None);
+        none.note = Some("the fleet server has no Bitwarden login".into());
+        assert_eq!(
+            secrets_login_text(&none),
+            (
+                "deploy keys: no Bitwarden login · the fleet server has no Bitwarden login".into(),
+                false
+            )
+        );
+        // "Replaces it" only while the server's differs and isn't saved yet.
+        let mut own = st("own", true, None);
+        assert_eq!(
+            secrets_login_text(&own).0,
+            "deploy keys: a Bitwarden login typed here"
+        );
+        own.pending = true;
+        assert!(secrets_login_text(&own)
+            .0
+            .contains("the fleet's replaces it"));
+    }
 
     #[test]
     fn a_long_prompt_wraps_at_spaces_and_the_cursor_follows() {

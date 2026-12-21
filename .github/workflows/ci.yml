@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push to the same pull request cancels its older run: macOS runners are few, and a
+# superseded run only holds the queue. Every other run (each push to main) is its own group, so it
+# is never cancelled or held back.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,8 +23,10 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      # No Intel Mac: pooltime has no Intel Mac build. macos-latest is Apple silicon and moves to
+      # new macOS versions on GitHub's schedule.
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
