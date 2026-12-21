@@ -1198,7 +1198,12 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    older source only skips the source's part. The fleet server ticks a move that is checking
    every second, so these deadlines hold whether or not anyone waits on it. `pooltime fleet
    move` prints the findings before it says the move started, and stops there when the check
-   blocks it; if it gives up waiting (after 95 seconds), it aborts the move.
+   blocks it. If it gives up waiting (after 95 seconds), it aborts the move only if it is still
+   checking (`POST /fleet/v1/moves/{id}/cancel-check`, which leaves any other move as it is and
+   answers its record): it then says it "aborted it while checking (nothing was moved)", or, when
+   the check passed just then, that the move is going, and follows it. An older fleet server
+   doesn't have that route: it then says the move was not cancelled and may still start, and to
+   abort it with `pooltime fleet move --abort <id>`.
 
    `pooltime fleet move <session> <to> --check` (or `fleet_move` with `check: true`) runs only
    this step and prints the findings, one per line (`ok` or `blocks`), then whether the move
@@ -1295,6 +1300,20 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    profile, the ignored files into the new worktree with their own modes, less group/other write
    (back home, an ignored file the session took along that nobody changed since is replaced by its
    newer copy; any other file already there stays), and the folder is trusted for the profile.
+
+   **Verify.** Before anything else is written in the checkout and before it reports `prepared`,
+   the target checks the checkout holds exactly what the source captured: its work tree (tracked
+   and untracked files, hashed as git hashes them) must be the tree of the WIP commit (else of
+   the session's commit when it had no uncommitted work; back home or in the main checkout ahead,
+   the tree the move put there), and every ignored file received must be in the checkout at the
+   size it arrived at (one of the target's own that was there already and kept only has to be
+   there). The pack is checked against its SHA-256 and rsync checks what it copies, so what
+   arrived is what was sent. The paths
+   compared are the source's plus what git sees in the checkout, so a local exclude on the target
+   can't hide one, and an ignored file the source sent doesn't count as extra. On a mismatch the
+   move fails before the switch, the target undoes everything it made, and the session carries on
+   where it was; the error counts what differs ("1 file differs from the session's") and the
+   target's agent log names the files.
 7. **Prepare, commit, go.** The target reports `prepared`. Nothing runs there yet. The server then
    records the move as committed: **that is the only moment ownership changes**, so there is never a
    second copy running. Before it, an abort is always safe and the session carries on at the source.
@@ -1307,11 +1326,15 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    self-paced loop's wake-up that did not move (to schedule again with `ScheduleWakeup`), stashes
    left on the source, and its handover. Its pin, colour and place in its group are set again.
    The server's row follows the session to the target. A failed start is tried again (every 2
-   minutes) on the target, never on the source.
+   minutes) on the target, never on the source. Once the server has seen it run there, it tells
+   the target (the `move_close` capability) to close its record of the move (`running` to
+   `done`), and again every 2 minutes while the target still says `running`; an older agent
+   leaves it at `running`.
 8. **Check the schedules.** After the resume the agent checks that Claude Code armed them again.
    When it can't tell that they are, it asks the session once to check `CronList` and create only
    the missing ones; still missing, the row warns `schedule not restored`. It is never silent.
-9. **Clean up the source.** Whenever the source is next online: `claude rm` of its job, and the
+9. **Clean up the source.** Whenever the source is next online (its record closes here, since it
+   may be asleep long after the target took over): `claude rm` of its job, and the
    moved work is kept in a ref `refs/pooltime/moved/<session>/<UTC time>` in the source repo, which
    pooltime never deletes (`git for-each-ref refs/pooltime/moved` lists them). A worktree that
    Claude Code made for the session is removed only while everything in it is in that ref. If the
@@ -1321,12 +1344,42 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    was, uncommitted changes included, so the same changes may sit in two places. The source
    remembers it as the session's home (for 30 days), so a move back can return there.
 
+   A cleanup that fails (a busy background service, a file in use) or finds something to keep is
+   tried three times, about a minute in all (after 20 seconds, then 40), each try checking again
+   that the worktree still holds only what the move carried. Meanwhile the row says `cleaning up
+   here failed (try 1 of 3; trying again in 20 s): <why>`. What no other try can change (the
+   worktree changed after the move, or holds another checkout) gives up at once. Then the move is
+   done, the old copy (its stopped job, its worktree) stays, and the row says "the session's old
+   copy here is kept: <why>; remove it by hand (claude rm <job> on <machine>)". When the worktree
+   changed after the move, it says first that the old folder has changes since the move, to
+   commit or clean before `claude rm` (which keeps a worktree with changes). Its work is in
+   the moved ref either way. The session stays marked as moved on the source, so nothing there
+   restarts the old copy (a reply, a stop, pooltime's remove) or claims its row back; the owner
+   gets one "Old copy kept" push (held like the others while you are at a view); and the server
+   keeps the move's record for as long as the copy is there, with the session's newest move
+   (which names the machine holding it, so a later move on keeps its place). A move back to that
+   machine is refused until it is gone. Once the job is removed by hand, the source's next
+   report says so ("the session's old copy here was removed"), the marker goes, and the record
+   is forgotten a week later like any other. The server also lets go of the copy when the
+   source reports without that move any more (its agent's state was wiped) or leaves the fleet
+   (its token revoked).
+
    Before a worktree goes, the ignored files the pack did not carry (over a size limit, left by a
    `-` line of `.pooltime/move`, symlinks, or changed after packing) are copied to
    `<agent folder>/moves/<move id>.left/` on the source (`~/.pooltime/fleet/moves/…` by default),
    at their paths, private to you. Build output isn't. The move's last step says "N ignored files
-   not carried were kept in <folder>". If that copy fails, the worktree stays and the row says
+   not carried were kept in this machine's pooltime agent folder, moves/<move id>.left" (the
+   agent's log has the whole path). If that copy fails, the worktree stays and the row says
    so. Pooltime never deletes that folder: look through it and delete it yourself.
+
+**Failure notes.** Every failure says what failed and why, with the words of the command that
+failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
+error output or else its output, trimmed). What the fleet server, the views and pushes see names
+no one's folders: the home folder is said `~` (as in `~/.infra.env`) and any other absolute path
+`<path>`, every one wherever it starts in a word (after `=`, `:` or `file://` too, as in
+`PATH=/a:/b`, and the path of an `ssh://host/…` URL) and including the words after it when it
+has spaces in it; the note is one line of at most 600 characters. The session's own note ("The move to mini-1 was cancelled
+(…)") and the agent's log have it whole.
 
 **Packing and the pack's size.** The code goes as git objects: a WIP commit of the whole work tree
 (tracked and untracked files that git doesn't ignore, built in a temporary index, so the checkout's
@@ -1530,13 +1583,16 @@ the CLI; the app doesn't offer it.
 - `GET /fleet/v1/moves/{id}`: the move's record: step, detail, error, the files skipped, whether
   the target runs it.
 - `POST /fleet/v1/moves/{id}/abort`: the record, or `409` once it is committed or over.
+- `POST /fleet/v1/moves/{id}/cancel-check`: for the one waiting on a move's check: aborts the
+  move only while it is still checking, else leaves it as it is; the record as it then is
+  (`aborted`, or where the move went). An older server answers `404`.
 - `POST /fleet/v1/moves/{id}/pack` and `.../pack/{upload_id}/finish`: the source machine's own
   upload of the pack (a machine token, only for its own move). Chunks and their status go through
   `/fleet/v1/uploads`.
 
 Session rows carry a `moving` field (`from`, `to`, step, started time and move id) while a move
-runs and after a failure or warning, for 30 minutes. A move's record is kept a week after it ends;
-one aborted while its source was away is kept until the source confirms, up to 30 days, so the
+runs and after a failure or warning, for 30 minutes. A move's record is kept a week after it ends (and
+for as long as its source keeps an old copy); one aborted while its source was away is kept until the source confirms, up to 30 days, so the
 source is told when it returns.
 
 **When something is left over.**
@@ -1544,8 +1600,8 @@ source is told when it returns.
 - **The source kept the session** ("remove it by hand"): its job and worktree stay and the session
   stays marked as moving there, so pooltime's own remove of it is refused. On that machine, run
   `claude rm <job id>` (Claude Code asks for `--discard-unpushed` when the worktree has commits on
-  no remote; the moved work is in the `refs/pooltime/moved/…` ref either way). The server asks
-  the source to finish again every 2 minutes; the next try finds the job gone and ends the move.
+  no remote; the moved work is in the `refs/pooltime/moved/…` ref either way). The source's next
+  report says the copy is gone, and the session is no longer marked there.
 - **The target keeps failing to start it** after the commit: the row shows the error, a "Move
   stuck" push says so (again every 30 minutes while it lasts), and the server sends the start
   again every 2 minutes. There is no supported way to run it on the source

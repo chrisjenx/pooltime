@@ -1308,7 +1308,10 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
     drop_leftovers(ctx, rec);
     let what = step_word(rec.step);
     tracing::warn!(move_id = %rec.id, step = what, error = %format!("{e:#}"), "a move failed");
-    rec.error = Some(format!("{what} failed: {e:#}; {outcome}"));
+    // The server sees this one (no paths); the session's own note below says it all.
+    rec.error = Some(super::server_note(&format!(
+        "{what} failed: {e:#}; {outcome}"
+    )));
     rec.step = MoveStep::Failed;
     rec.detail = None;
     if let Err(e) = ctx.save(rec) {
@@ -1371,12 +1374,15 @@ pub fn finish(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
 /// What the done source says: what the move left here, if anything.
 fn done_note(ctx: &MoveCtx, rec: &AgentMove) -> Option<String> {
     let left = (rec.left_files > 0).then(|| {
+        // The server sees this: the folder relative to the agent's (the log has it whole).
+        tracing::info!(move_id = %rec.id, folder = %ctx.file(&rec.id, LEFT).display(), "ignored files the move did not carry are kept");
         format!(
-            "{} ignored file{} not carried {} kept in {}",
+            "{} ignored file{} not carried {} kept in this machine's pooltime agent folder, \
+             moves/{}.{LEFT}",
             rec.left_files,
             if rec.left_files == 1 { "" } else { "s" },
             if rec.left_files == 1 { "was" } else { "were" },
-            ctx.file(&rec.id, LEFT).display()
+            rec.id
         )
     });
     let notes: Vec<String> = [left, rec.warning.clone()].into_iter().flatten().collect();
@@ -1395,12 +1401,38 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
-    let res = match ctx.profile(rec.profile.as_deref()) {
-        Ok(p) => {
-            let p = p.clone();
-            clean_up(ctx, &p, &mut rec).await
+    // A cleanup that fails (a busy background service, a locked file) or keeps something is
+    // tried again a few times, waiting longer each time; each try looks again at what it would
+    // remove. Then the old copy is kept for the owner to remove by hand.
+    let (tries, mut wait) = (ctx.timing.cleanup_tries.max(1), ctx.timing.cleanup_backoff);
+    let mut tried = 0;
+    let res = loop {
+        tried += 1;
+        let res = match ctx.profile(rec.profile.as_deref()) {
+            Ok(p) => {
+                let p = p.clone();
+                clean_up(ctx, &p, &mut rec).await
+            }
+            Err(e) => Err(e),
+        };
+        let why = match &res {
+            Ok(Cleaned::Done | Cleaned::CameBack | Cleaned::Kept(_)) => break res,
+            Ok(Cleaned::Retry(why)) => why.clone(),
+            Err(e) => format!("{e:#}"),
+        };
+        if tried >= tries {
+            break res;
         }
-        Err(e) => Err(e),
+        tracing::info!(move_id = %id, try_n = tried, "a moved session's cleanup is tried again: {why}");
+        rec.detail = Some(super::server_note(&format!(
+            "cleaning up here failed (try {tried} of {tries}; trying again in {} s): {why}",
+            wait.as_secs()
+        )));
+        if let Err(e) = ctx.save(&mut rec) {
+            tracing::warn!(move_id = %id, "{e:#}");
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 2;
     };
     // Its stand-in may be held off (since it moved, or for the job's removal): it runs elsewhere
     // now, so this machine stands in for it again at once, whether or not the cleanup finished
@@ -1410,28 +1442,51 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             peers.unhold(&rec.session_id).await;
         }
     }
-    // Only done unmarks the session: until then its stopped job is still here, and a reply
-    // must not start it again. The server sends the finish again (and so does a restart).
-    match res {
+    // Done unmarks the session. Given up, its stopped job and folder stay here, the move's ref
+    // holding its work: the move is done, but the session stays marked while its job is here (no
+    // reply restarts it, and the server keeps the target as its holder) until the owner removes
+    // it by hand.
+    let given_up = match res {
         Ok(Cleaned::Done) => {
-            rec.step = MoveStep::Done;
             rec.detail = done_note(ctx, &rec);
+            None
         }
         Ok(Cleaned::CameBack) => {
-            rec.step = MoveStep::Done;
             rec.detail = Some(CAME_BACK.into());
+            None
         }
-        Ok(Cleaned::Kept(why)) => {
-            tracing::warn!(move_id = %id, "a moved session's source is kept: {why}");
-            rec.detail = Some(why.clone());
-            rec.error = Some(why);
-        }
-        Err(e) => {
-            tracing::warn!(move_id = %id, error = %format!("{e:#}"), "a moved session's cleanup failed; it is tried again");
-            let why = format!("cleaning up failed (tried again): {e:#}");
-            rec.detail = Some(why.clone());
-            rec.error = Some(why);
-        }
+        Ok(Cleaned::Kept(why) | Cleaned::Retry(why)) => Some(why),
+        Err(e) => Some(format!(
+            "cleaning up failed {tries} time{} ({e:#})",
+            if tries == 1 { "" } else { "s" }
+        )),
+    };
+    rec.step = MoveStep::Done;
+    rec.error = None;
+    if let Some(why) = given_up {
+        tracing::warn!(move_id = %id, "a moved session's old copy is kept here: {why}");
+        let job = rec.job_id.as_deref().and_then(|j| {
+            ctx.profile(rec.profile.as_deref())
+                .ok()
+                .and_then(|p| crate::fleet::claude::jobfiles::job_path(&p.dir, j))
+                .filter(|p| p.is_dir())
+                .map(|p| (j.to_owned(), p))
+        });
+        let how = match &job {
+            // `claude rm` keeps a worktree with changes: they go first.
+            Some((j, _)) if why.starts_with(CHANGED) => format!(
+                "its old folder has changes since the move: commit or clean them, then remove \
+                 it by hand (claude rm {j} on {})",
+                ctx.machine
+            ),
+            Some((j, _)) => format!("remove it by hand (claude rm {j} on {})", ctx.machine),
+            None => "remove what is left by hand".into(),
+        };
+        rec.detail = Some(super::server_note(&format!(
+            "the session's old copy here is kept: {why}; {how}"
+        )));
+        rec.kept = job.is_some();
+        rec.kept_job = job.map(|(_, p)| p);
     }
     let _ = std::fs::remove_file(ctx.file(id, "pack"));
     if rec.step == MoveStep::Done {
@@ -1442,13 +1497,19 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     }
 }
 
+/// Why a cleanup keeps the session's worktree: work there that the move did not carry.
+const CHANGED: &str = "the session's worktree changed after the move";
+
 /// How a cleanup ended.
 enum Cleaned {
     Done,
     /// The session was moved back here by a newer move: nothing of it is touched.
     CameBack,
-    /// The job and its folder stay (why): removing them would lose work.
+    /// The job and its folder stay (why): removing them would lose work, and trying again
+    /// changes nothing (the worktree changed after the move, say).
     Kept(String),
+    /// The job and its folder stay for now (why); another try may get past it.
+    Retry(String),
 }
 
 /// Keep the moved work in `refs/pooltime/moved/…`, then remove the moved durable crons and the
@@ -1512,9 +1573,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     }
     if !kept_ref(rec) {
         return Ok(Cleaned::Kept(
-            "the moved work could not be kept in a ref here (its folder is gone); remove the \
-             session by hand"
-                .into(),
+            "the moved work could not be kept in a ref here (its folder is gone)".into(),
         ));
     }
     // Looked at before anything here changes it. `None`: the
@@ -1523,11 +1582,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         (Some(top), Some(code)) => match removable_worktree(top, code) {
             Removable::Yes(main) => Some(main),
             Removable::NotClaudes => None,
-            Removable::Changed(why) => {
-                return Ok(Cleaned::Kept(format!(
-                    "the session's worktree changed after the move ({why}); remove it by hand"
-                )))
-            }
+            Removable::Changed(why) => return Ok(Cleaned::Kept(format!("{CHANGED} ({why})"))),
         },
         _ => None,
     };
@@ -1539,7 +1594,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         let nested = tokio::task::spawn_blocking(move || ignored::nested_checkouts(&t)).await?;
         if nested > 0 {
             return Ok(Cleaned::Kept(format!(
-                "the session's worktree holds another checkout ({nested}); remove it by hand"
+                "the session's worktree holds another checkout ({nested})"
             )));
         }
         // The worktree goes with the job: what the pack did not carry is kept first.
@@ -1557,10 +1612,11 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 }
             }
             Err(e) => {
-                return Ok(Cleaned::Kept(format!(
+                // A full disk or a file in use may clear: tried again.
+                return Ok(Cleaned::Retry(format!(
                     "the ignored files the move did not carry could not be kept ({e:#}); the \
-                     session's worktree stays: remove it by hand"
-                )))
+                     session's worktree stays"
+                )));
             }
         }
     }
@@ -1604,9 +1660,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .await?
                 .context("putting the session's worktree back to its commit")?;
                 if let Some(why) = cleaned {
-                    return Ok(Cleaned::Kept(format!(
-                        "the session's worktree changed after the move ({why}); remove it by hand"
-                    )));
+                    return Ok(Cleaned::Kept(format!("{CHANGED} ({why})")));
                 }
             }
             prof.cli

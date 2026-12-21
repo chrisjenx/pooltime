@@ -161,7 +161,10 @@ impl ClaudeCli {
         args.extend(["--", prompt]);
         let out = self.run(&args, Some(dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
-            bail!("could not find the job id in claude --bg output");
+            bail!(
+                "could not find the job id in claude --bg output: {}",
+                crate::fleet::agent::moves::said("", &out)
+            );
         };
         if job_id != session_id[..8] {
             let stopped = self.stop(&job_id).await.and(self.remove(&job_id).await);

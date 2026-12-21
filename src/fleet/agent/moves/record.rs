@@ -155,6 +155,13 @@ pub struct AgentMove {
     /// abort undoes it from the journal beside the record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps_written: Option<super::restore::Written>,
+    /// Source: its cleanup gave up and the session's old copy is kept here: its stopped job's
+    /// folder (`kept_job`). Until that is gone the session stays marked (no reply restarts it,
+    /// nothing removes it but the owner) and the record is reported and never forgotten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_job: Option<PathBuf>,
     /// When this agent first heard of the move (older records: the epoch).
     #[serde(default = "epoch")]
     pub created_at: SystemTime,
@@ -244,6 +251,8 @@ impl AgentMove {
             rsync_done: false,
             ff_from: None,
             ff_to: None,
+            kept: false,
+            kept_job: None,
             created_at: SystemTime::now(),
             updated_at: SystemTime::now(),
         }
@@ -283,6 +292,7 @@ impl AgentMove {
             pack: self.pack.clone(),
             skipped: self.skipped.clone(),
             started_job: self.started_job,
+            kept: self.kept,
         }
     }
 }

@@ -93,7 +93,8 @@ impl ClaudeCli {
     ) -> Result<String> {
         let out = self.run_capture(args, cwd, timeout).await?;
         if !out.status.success() {
-            let first = out.stderr.lines().next().unwrap_or("").trim();
+            // Its complaint may be on stdout (`kept <id> — …`): the first line said, either way.
+            let first = crate::fleet::agent::moves::said(&out.stderr, &out.stdout);
             bail!(
                 "claude {} failed ({}): {first}",
                 shown_args(args),
@@ -233,6 +234,27 @@ mod tests {
         );
         let empty = |k: &str| (k == "CLAUDE_CONFIG_DIR").then(String::new);
         assert_eq!(resolve_config_dir(None, empty), PathBuf::from("./.claude"));
+    }
+
+    #[tokio::test]
+    async fn a_failure_says_the_first_line_of_stderr_else_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude.sh");
+        std::fs::write(
+            &script,
+            "case \"$1\" in\n  rm) echo \"kept $2 - its worktree has changes\"; exit 1 ;;\n  \
+             *) echo; echo 'Error: no such job' >&2; exit 2 ;;\nesac\n",
+        )
+        .unwrap();
+        let cli = ClaudeCli::new(vec!["sh".into(), script.display().to_string()]);
+        let e = cli.run(&["rm", "abcd1234"], None).await.unwrap_err();
+        assert!(
+            e.to_string()
+                .ends_with(": kept abcd1234 - its worktree has changes"),
+            "{e}"
+        );
+        let e = cli.run(&["stop", "abcd1234"], None).await.unwrap_err();
+        assert!(e.to_string().ends_with(": Error: no such job"), "{e}");
     }
 
     #[test]

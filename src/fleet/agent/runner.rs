@@ -650,6 +650,7 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                moves.sweep_kept();
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {
                     report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);
@@ -2787,8 +2788,24 @@ fn running_folders(sessions: &[crate::fleet::proto::SessionInfo]) -> Vec<String>
 }
 
 /// Start (or report again) a move's step: each command only starts its driver, whose progress
-/// goes out in the reports; a command for a step done already answers ok again.
+/// goes out in the reports; a command for a step done already answers ok again. A refusal goes
+/// to the server as the move's error: it names no path there (this agent's log has it whole).
 async fn run_move(
+    profiles: &ProfileSet,
+    ctx: &Arc<super::moves::MoveCtx>,
+    command: &Command,
+) -> anyhow::Result<CommandResult> {
+    run_move_step(profiles, ctx, command).await.map_err(|e| {
+        let full = format!("{e:#}");
+        let note = super::moves::server_note(&full);
+        if note != full {
+            tracing::warn!(error = %full, "a move command was refused");
+        }
+        anyhow::anyhow!(note)
+    })
+}
+
+async fn run_move_step(
     profiles: &ProfileSet,
     ctx: &Arc<super::moves::MoveCtx>,
     command: &Command,
@@ -2893,7 +2910,7 @@ async fn run_move(
             None
         }
         Command::MoveFinish { move_id } => {
-            source::finish(ctx, move_id)?;
+            super::moves::finish(ctx, move_id)?;
             None
         }
         Command::MoveAbort { move_id, reason } => {

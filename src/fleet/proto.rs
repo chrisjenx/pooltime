@@ -84,6 +84,10 @@ pub mod capability {
     /// the source, [`super::Command::MoveCheck`] on the target): the server runs the check only
     /// when the target lists it, and asks the source first only when it lists it too.
     pub const MOVE_CHECK: &str = "move_check";
+    /// Closes its record of a move it took a session in (`running` to `done`) once the server
+    /// confirms the session runs there ([`super::Command::MoveFinish`] to the target); older
+    /// agents leave it at `running`.
+    pub const MOVE_CLOSE: &str = "move_close";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -1781,6 +1785,11 @@ pub struct MoveProgress {
     /// The target started the session's Claude Code job (it needs stopping to abort).
     #[serde(default)]
     pub started_job: bool,
+    /// Source, done: its cleanup gave up and the session's old copy (its stopped job) is still
+    /// there; reported until it is gone. The server keeps the target as the session's holder
+    /// meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// A session's move as the server and views see it ([`SessionInfo::moving`]).
@@ -2087,7 +2096,9 @@ pub enum Command {
     MoveGo {
         move_id: String,
     },
-    /// Source: the target runs the session; remove the local copy.
+    /// Source: the target runs the session; remove the local copy. Target (only one listing
+    /// [`capability::MOVE_CLOSE`]): the server saw the session run there; close the move's
+    /// record.
     MoveFinish {
         move_id: String,
     },
@@ -2471,6 +2482,7 @@ mod tests {
                     why: "over 5 MiB".into(),
                 }],
                 started_job: false,
+                kept: false,
             }],
             ..Default::default()
         };

@@ -585,7 +585,7 @@ impl FleetState {
 
     /// Drop machines whose machine token was revoked (`pooltime server revoke` writes the
     /// database from another process) from the snapshot. Returns whether any went.
-    pub fn forget_revoked(&self) -> bool {
+    pub fn forget_revoked(self: &Arc<Self>) -> bool {
         let live = match self.auth.active_names(Role::Machine) {
             Ok(live) => live,
             Err(e) => {
@@ -593,6 +593,8 @@ impl FleetState {
                 return false;
             }
         };
+        // An old copy kept on a machine that left: nothing there to remove any more.
+        self.forget_kept_on_gone(&live);
         let gone = self.registry().retain_machines(|name| live.contains(name));
         if gone {
             self.bump();
@@ -1183,6 +1185,75 @@ mod tests {
             },
             Instant::now(),
         );
+    }
+
+    /// A move of `s1` from `from` to `to`, done, its old copy kept on `from`.
+    fn kept_move(id: &str, from: &str, to: &str) -> moves::MoveRecord {
+        let now = std::time::SystemTime::now();
+        let mut r = moves::MoveRecord::new(
+            id.into(),
+            "s1".into(),
+            from.into(),
+            to.into(),
+            false,
+            "fix the bug".into(),
+            None,
+            None,
+            None,
+            now,
+        );
+        r.committed_at = Some(now);
+        r.state = crate::fleet::proto::MoveStep::Done;
+        (r.source_done, r.target_done) = (true, true);
+        r.kept = true;
+        r
+    }
+
+    #[tokio::test]
+    async fn a_kept_copy_no_longer_reported_or_on_a_machine_gone_is_let_go() {
+        use crate::fleet::proto::{MoveProgress, MoveSide, MoveStep};
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        state
+            .moves()
+            .put(kept_move("m1111111111111111", "m1", "mini-1"))
+            .unwrap();
+        state
+            .moves()
+            .put(kept_move("m2222222222222222", "m2", "mini-1"))
+            .unwrap();
+        let kept = |id: &str| state.moves().get(id).unwrap().kept;
+        // Still listed: still kept.
+        let listed = MoveProgress {
+            move_id: "m1111111111111111".into(),
+            session_id: "s1".into(),
+            side: MoveSide::Source,
+            step: MoveStep::Done,
+            detail: None,
+            error: None,
+            pack: None,
+            skipped: Vec::new(),
+            started_job: false,
+            kept: true,
+        };
+        state.feed_moves("m1", vec![listed]);
+        assert!(kept("m1111111111111111"));
+        // Another machine's report says nothing of it.
+        state.feed_moves("m2", Vec::new());
+        assert!(kept("m1111111111111111"));
+        // m2's report no longer lists its own: its agent forgot it, so nothing is left there.
+        assert!(!kept("m2222222222222222"));
+        // m1 reports none (its state was wiped): let go of too.
+        state.feed_moves("m1", Vec::new());
+        assert!(!kept("m1111111111111111"));
+        // A machine that left the fleet keeps nothing either.
+        state
+            .moves()
+            .put(kept_move("m3333333333333333", "m3", "mini-1"))
+            .unwrap();
+        state.forget_revoked();
+        assert!(!kept("m3333333333333333"));
+        assert_eq!(state.moves().refuse_new("s1", "m3"), None);
     }
 
     #[test]

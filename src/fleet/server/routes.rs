@@ -137,6 +137,10 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/sessions/{session_id}/move", post(moves::request))
         .route("/fleet/v1/moves/{move_id}", get(moves::get))
         .route("/fleet/v1/moves/{move_id}/abort", post(moves::abort))
+        .route(
+            "/fleet/v1/moves/{move_id}/cancel-check",
+            post(moves::cancel_check),
+        )
         .route("/fleet/v1/moves/{move_id}/pack", post(moves::pack))
         .route(
             "/fleet/v1/moves/{move_id}/pack/{upload_id}/finish",
@@ -603,9 +607,8 @@ async fn report(
     let moves = report.moves.clone();
     state.registry().report(&p.name, report, Instant::now());
     state.bump();
-    if !moves.is_empty() {
-        state.feed_moves(&p.name, moves);
-    }
+    // Every report, even one listing none: a kept old copy no longer listed is gone.
+    state.feed_moves(&p.name, moves);
     state.sample_weights(&p.name);
     // The report is recorded either way: an assistant answer that can't be made is left out.
     let mut answer = match &state.assistant {

@@ -103,7 +103,7 @@ pub fn unpack(ctx: &Arc<MoveCtx>, cmd: UnpackCmd) -> Result<()> {
             }
             let e = job.err().or(prof.err()).expect("one failed");
             rec.step = MoveStep::Failed;
-            rec.error = Some(format!("{e:#}"));
+            rec.error = Some(super::server_note(&format!("{e:#}")));
             ctx.save(&mut rec)?;
             Err(e)
         }
@@ -136,7 +136,10 @@ async fn unpack_drive(ctx: &MoveCtx, cmd: UnpackCmd) {
         undo(ctx, &mut rec);
         rec.step = MoveStep::Failed;
         rec.detail = None;
-        rec.error = Some(format!("{what} failed on {}: {e:#}", ctx.machine));
+        rec.error = Some(super::server_note(&format!(
+            "{what} failed on {}: {e:#}",
+            ctx.machine
+        )));
         if let Err(e) = ctx.save(&mut rec) {
             tracing::warn!(move_id = %rec.id, "{e:#}");
         }
@@ -374,7 +377,32 @@ async fn unpack_steps(
             .and_then(|h| h.picked_at.map(|at| (h.carried, at)))
     });
     let (src, to) = (dir.join("ignored"), wt.clone());
-    tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref())).await??;
+    let sent =
+        tokio::task::spawn_blocking(move || copy_ignored(&src, &to, replace.as_ref())).await??;
+    // Before anything else is written there, and before the session can start here: the
+    // checkout must hold exactly what the source captured.
+    let expected = match &rec.home_applied {
+        Some(a) => a.to.clone(),
+        None => code.wip.clone().unwrap_or_else(|| code.head.clone()),
+    };
+    rec.detail = Some("checking the checkout against the session's".into());
+    ctx.save(rec)?;
+    // The schedules files the move writes below (an earlier try may have written them).
+    let own: Vec<PathBuf> = if manifest.durable_crons.is_empty() {
+        Vec::new()
+    } else {
+        let sched = Path::new(".claude").join("scheduled_tasks.json");
+        vec![code.rel_cwd.join(&sched), sched]
+    };
+    let w = wt.clone();
+    let found =
+        tokio::task::spawn_blocking(move || super::verify::check(&w, &expected, &sent, &own))
+            .await??;
+    if !found.is_empty() {
+        tracing::warn!(move_id = %id, differs = %found.detail(), "the moved checkout does not match the session's");
+        return Err(super::verify::Mismatched(found).into());
+    }
+    rec.detail = None;
     let new_cwd = folder_in(&wt, &code.rel_cwd);
     std::fs::create_dir_all(&new_cwd).context("making the session's folder")?;
     let (cfg, s, nc, d) = (prof.dir.clone(), sid.clone(), new_cwd.clone(), dir.clone());
@@ -795,12 +823,13 @@ fn branches(repo: &Path) -> BTreeSet<String> {
 
 /// Put the carried ignored files (unpacked under `src`) in the worktree `wt` at their paths
 /// with the mode they were unpacked with, leaving any file already there alone, except one of
-/// `replace`'s files (relative paths) not modified after its time.
+/// `replace`'s files (relative paths) not modified after its time. Every file sent, with its
+/// size, for the verify.
 fn copy_ignored(
     src: &Path,
     wt: &Path,
     replace: Option<&(Vec<PathBuf>, std::time::SystemTime)>,
-) -> Result<()> {
+) -> Result<Vec<super::verify::Sent>> {
     fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
             return;
@@ -817,23 +846,32 @@ fn copy_ignored(
     }
     let mut files = Vec::new();
     walk(src, Path::new(""), &mut files);
+    let mut sent = Vec::new();
     for rel in files {
         if !clean_rel(&rel) || rel.components().any(|c| c.as_os_str() == ".git") {
             bail!("an ignored file has a bad path");
         }
+        let from = src.join(&rel);
+        let size = std::fs::metadata(&from)
+            .context("reading an unpacked file")?
+            .len();
         let to = wt.join(&rel);
         if let Ok(meta) = std::fs::symlink_metadata(&to) {
             let unchanged_since_left = replace.is_some_and(|(files, at)| {
                 meta.is_file() && files.contains(&rel) && meta.modified().is_ok_and(|m| m <= *at)
             });
             if !unchanged_since_left {
+                sent.push(super::verify::Sent {
+                    rel,
+                    size,
+                    kept_theirs: true,
+                });
                 continue;
             }
         }
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).context("making an ignored file's folder")?;
         }
-        let from = src.join(&rel);
         let bytes = std::fs::read(&from).context("reading an unpacked file")?;
         let mode = {
             use std::os::unix::fs::PermissionsExt;
@@ -841,8 +879,13 @@ fn copy_ignored(
         };
         crate::fsutil::atomic_write(&to, &bytes, super::pack::carried_mode(mode))
             .context("writing an ignored file")?;
+        sent.push(super::verify::Sent {
+            rel,
+            size,
+            kept_theirs: false,
+        });
     }
-    Ok(())
+    Ok(sent)
 }
 
 /// Remove the worktree `wt` of `repo` (by git, else its folder and git's note of it).
@@ -967,10 +1010,10 @@ pub fn cut_off(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     let mut rec = ctx.moves.get(id).context("this machine has no such move")?;
     undo(ctx, &mut rec);
     rec.step = MoveStep::Failed;
-    rec.error = Some(format!(
+    rec.error = Some(super::server_note(&format!(
         "the agent on {} restarted while unpacking",
         ctx.machine
-    ));
+    )));
     ctx.save(&mut rec)
 }
 
@@ -983,7 +1026,7 @@ pub fn go(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     }
     let retry = rec.step == MoveStep::Failed && ctx.file(id, "manifest.json").is_file();
     match rec.step {
-        MoveStep::Running => {
+        MoveStep::Running | MoveStep::Done => {
             ctx.report_again();
             Ok(())
         }
@@ -1004,6 +1047,37 @@ pub fn go(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     }
 }
 
+/// `MoveFinish` on the target: the server saw the session run here, so the move is over here
+/// (`running` to `done`, its detail kept). Done already: reported again. A move whose session
+/// isn't running here yet is refused (the server tells it again).
+pub fn close(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    let mut rec = ctx.moves.get(id).context("this machine has no such move")?;
+    if rec.side != MoveSide::Target {
+        bail!("this machine is not the move's target");
+    }
+    match rec.step {
+        MoveStep::Done => {
+            ctx.report_again();
+            Ok(())
+        }
+        MoveStep::Running => {
+            rec.step = MoveStep::Done;
+            rec.error = None;
+            ctx.save(&mut rec)
+        }
+        s => {
+            ctx.report_again();
+            bail!(
+                "the session is not running here yet (the move is {})",
+                serde_json::to_value(s)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            )
+        }
+    }
+}
+
 async fn go_drive(ctx: &MoveCtx, id: &str) {
     let Some(mut rec) = ctx.moves.get(id) else {
         return;
@@ -1019,10 +1093,10 @@ async fn go_drive(ctx: &MoveCtx, id: &str) {
         tracing::warn!(move_id = %id, error = %format!("{e:#}"), "a moved session did not start");
         rec.step = MoveStep::Failed;
         rec.detail = None;
-        rec.error = Some(format!(
+        rec.error = Some(super::server_note(&format!(
             "starting the session on {} failed: {e:#}",
             ctx.machine
-        ));
+        )));
         if let Err(e) = ctx.save(&mut rec) {
             tracing::warn!(move_id = %id, "{e:#}");
         }
@@ -1454,7 +1528,7 @@ pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
             "the session already started (or is starting) on {}; the move can't be undone there",
             ctx.machine
         );
-        rec.error = Some(why.clone());
+        rec.error = Some(super::server_note(&why));
         ctx.save(&mut rec)?;
         bail!("{why}");
     }
