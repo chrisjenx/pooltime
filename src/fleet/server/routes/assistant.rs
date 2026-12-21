@@ -147,6 +147,7 @@ fn with_text(a: &Assistant, mut item: Item) -> Item {
         item.reason = t.reason;
         item.precedent = t.precedent;
         item.decision_key = t.decision_key;
+        item.brief = t.brief;
     }
     item
 }
@@ -635,14 +636,16 @@ async fn deliver_answer(
     send_reply(&state, &machine, &item.session_id, text.clone()).await?;
     let resolved = record_answer(&a, &item, &text).await?;
     tracing::info!(item = id, resolved, "assistant: owner answered");
+    let agreed = resolved && agreed_with(&a, &item, &text).await;
     changed(&state, &a);
     let compares = matches!(
         item.kind,
         ItemKind::WouldReply | ItemKind::Held | ItemKind::WouldHold
     );
-    if let (true, true, Some(would)) = (
+    if let (true, true, false, Some(would)) = (
         resolved,
         compares,
+        agreed,
         item.reply.clone().filter(|r| !r.trim().is_empty()),
     ) {
         tokio::spawn(compare(
@@ -655,6 +658,39 @@ async fn deliver_answer(
         ));
     }
     load(&a, id).await
+}
+
+/// The words of a reply, as two replies are compared: one line, any case, without Claude Code's
+/// "(Recommended)" mark.
+fn answer_key(text: &str) -> String {
+    text.replace("(Recommended)", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// An answer to a would-reply in its own words (the owner agreed to it, `tab` on the card): the
+/// owner's "would have been right", as `k` records it, with no compare run. Returns whether it
+/// was that.
+async fn agreed_with(a: &Arc<Assistant>, item: &Item, text: &str) -> bool {
+    let same = item.kind == ItemKind::WouldReply
+        && item
+            .reply
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty() && answer_key(r) == answer_key(text));
+    if !same {
+        return false;
+    }
+    let id = item.id;
+    let done = db(a, move |st| {
+        st.set_judged_by_owner(id, Outcome::Matched, Some(false))
+    })
+    .await;
+    if done.is_ok() {
+        tracing::info!(item = id, "assistant: owner sent the would-reply as it was");
+    }
+    done.is_ok()
 }
 
 /// Resolve `item` as answered with the owner's `text` (first wins, but an answer beats a sweep
@@ -767,9 +803,11 @@ pub(super) fn after_owner_reply(
             resolved,
             "assistant: owner replied to a would-reply"
         );
+        let agreed = resolved && agreed_with(&a, &item, &text).await;
         changed(&state, &a);
-        if let (true, Some(would)) = (
+        if let (true, false, Some(would)) = (
             resolved,
+            agreed,
             item.reply.clone().filter(|r| !r.trim().is_empty()),
         ) {
             compare(state, a, item, policy, text, would).await;
@@ -1821,6 +1859,7 @@ mod tests {
             owner_always_ask: None,
             to_check: false,
             wrong_note: None,
+            brief: None,
         }
     }
 
@@ -2788,6 +2827,43 @@ mod tests {
         let it = stored(&state, id);
         assert_eq!(it.resolution, Some(Resolution::Answered));
         assert_eq!(it.outcome, None);
+    }
+
+    #[tokio::test]
+    async fn sending_the_would_reply_as_it_was_counts_as_right_without_a_compare() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(
+            &state,
+            &item(
+                "default",
+                "s1",
+                ItemKind::WouldReply,
+                Some("Region B"),
+                true,
+            ),
+        );
+        // A compare would say it differed: none must run.
+        let f = fake(&state, "m1", agent(false));
+        let view = token(&state, Role::View, "phone");
+        let (status, _) = send(
+            &state,
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            &view,
+            Some(json!({"text": "region  b"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.replies().len(), 1);
+        let it = stored(&state, id);
+        assert_eq!(it.resolution, Some(Resolution::Answered));
+        assert_eq!(it.outcome, Some(Outcome::Matched));
+        assert_eq!(it.owner_always_ask, Some(false));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(f.compares().is_empty());
+        assert_eq!(stored(&state, id).outcome, Some(Outcome::Matched));
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Care, Level};
-use crate::fleet::proto::{Confidence, StallKind};
+use crate::fleet::proto::{Confidence, ItemBrief, StallKind};
 
 /// Longest reason copied into a `decisions.md` line.
 const REASON_MAX: usize = 160;
@@ -117,6 +117,10 @@ pub struct Item {
     /// that stores text). Apart from `owner_text`, so a later answer to a would-reply keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrong_note: Option<String>,
+    /// The judge's brief for the owner (kept, like the other text, only for a profile that
+    /// stores text). `None`: not judged, or by an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<ItemBrief>,
 }
 
 impl Item {
@@ -210,7 +214,7 @@ pub struct AssistantStore {
 const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project, name, level, \
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
-    safe_would_send, owner_always_ask, to_check, wrong_note";
+    safe_would_send, owner_always_ask, to_check, wrong_note, brief";
 
 /// The enum as its snake_case string.
 fn enc<T: Serialize>(v: &T) -> anyhow::Result<String> {
@@ -284,6 +288,10 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         owner_always_ask: row.get(27)?,
         to_check: row.get(28)?,
         wrong_note: row.get(29)?,
+        // A brief this version can't read is dropped, not an error: the card falls back.
+        brief: row
+            .get::<_, Option<String>>(30)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -434,6 +442,7 @@ impl AssistantStore {
             ("owner_always_ask", "INTEGER"),
             ("to_check", "INTEGER NOT NULL DEFAULT 0"),
             ("wrong_note", "TEXT"),
+            ("brief", "TEXT"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -483,7 +492,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -516,6 +525,11 @@ impl AssistantStore {
                 item.owner_always_ask,
                 item.to_check,
                 text(&item.wrong_note),
+                item.brief
+                    .as_ref()
+                    .filter(|_| keep)
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -1194,6 +1208,7 @@ pub(crate) mod tests {
             owner_always_ask: None,
             to_check: false,
             wrong_note: None,
+            brief: None,
         }
     }
 
@@ -1595,6 +1610,48 @@ pub(crate) mod tests {
             [3]
         );
         assert!(s.activity(10, None, Some("nobody")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_brief_is_kept_only_with_the_text() {
+        let (s, d) = store();
+        let brief = ItemBrief {
+            summary: Some("UNIQUE-BRIEF-TEXT is done.".into()),
+            recommend_action: Some("reply".into()),
+            recommend_reply: Some("Ship it".into()),
+            ..ItemBrief::default()
+        };
+        let kept = s
+            .insert_item(&Item {
+                brief: Some(brief.clone()),
+                ..held("s1", "f1")
+            })
+            .unwrap();
+        assert_eq!(s.item(kept).unwrap().unwrap().brief, Some(brief.clone()));
+        let dropped = s
+            .insert_item(&Item {
+                text_stored: false,
+                brief: Some(ItemBrief {
+                    summary: Some("UNIQUE-SECRET-BRIEF".into()),
+                    ..brief
+                }),
+                ..held("s2", "f2")
+            })
+            .unwrap();
+        assert_eq!(s.item(dropped).unwrap().unwrap().brief, None);
+        // Older rows (and a brief this version can't read) have none.
+        s.conn()
+            .execute(
+                "UPDATE assistant_items SET brief = 'not json' WHERE id = ?1",
+                [kept],
+            )
+            .unwrap();
+        assert_eq!(s.item(kept).unwrap().unwrap().brief, None);
+        drop(s);
+        let bytes = std::fs::read(d.path().join("fleet.db")).unwrap();
+        assert!(!bytes
+            .windows(b"UNIQUE-SECRET".len())
+            .any(|w| w == b"UNIQUE-SECRET"));
     }
 
     #[test]

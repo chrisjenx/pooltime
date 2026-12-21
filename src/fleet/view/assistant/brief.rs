@@ -10,6 +10,7 @@ use super::{
     stall_label, strip_question, AItem, Open, NOT_KEPT, SENT_KINDS,
 };
 use crate::config::Level;
+use crate::fleet::proto::ItemBrief;
 
 /// The ready-made reply for work left running after the session seemed finished.
 pub(super) const STOP_LEFT_RUNNING: &str =
@@ -25,7 +26,6 @@ pub(super) enum Rec {
     /// Send these words ("I'd say").
     Say(String),
     /// Take it off the list.
-    #[allow(dead_code)] // The owner's habit recommends it (a later step).
     TakeOff,
     /// Open the session: only it can answer (a permission prompt).
     Open,
@@ -70,6 +70,11 @@ pub(super) struct Brief {
     pub why: Option<String>,
     /// A rule of thumb, not something that read the session: the why-line says so.
     pub rule: bool,
+    /// The why-line is the judge's reason (Notes doesn't repeat it).
+    pub why_is_reason: bool,
+    /// What the judge's recommendation rests on: `rule`, `habit`, `precedent`, `session` or
+    /// `guess`.
+    pub basis: Option<String>,
 }
 
 /// What a brief is made from, besides the item.
@@ -100,13 +105,108 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
         rec: rule.rec,
         why: rule.why,
         rule: true,
+        why_is_reason: false,
+        basis: None,
     };
     if let Some((rec, why)) = judged(i) {
+        b.why_is_reason = why.is_some();
         b.rec = rec;
         b.why = why;
         b.rule = false;
     }
+    if !SENT_KINDS.contains(&i.kind.as_str()) {
+        if let Some(jb) = &i.brief {
+            from_judge(&mut b, i, jb);
+        }
+    }
     b
+}
+
+/// One line of the judge's text, as the view shows it: no control characters, at most `max`
+/// characters (the server cuts too; the view doesn't count on it).
+fn clean(s: Option<&str>, max: usize) -> Option<String> {
+    let s: String = one_line(s?).chars().filter(|c| !c.is_control()).collect();
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().count() <= max {
+        return Some(s.to_owned());
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
+/// Lay the judge's brief `jb` over `b`: what it wrote replaces the rule of thumb, field by
+/// field. A permission prompt is still opened, never answered with a reply, whatever it says.
+fn from_judge(b: &mut Brief, i: &AItem, jb: &ItemBrief) {
+    if let Some(s) = clean(jb.summary.as_deref(), 300) {
+        b.going_on = s;
+    }
+    if let Some(n) = clean(jb.needs.as_deref(), 160) {
+        b.needs_amber = !n.starts_with("Nothing");
+        b.needs = n;
+    }
+    // It follows "Why: ": lower-cased, unless it opens on a name ("CI", "PR #412").
+    let why = clean(jb.recommend_why.as_deref(), 160).map(|w| {
+        let mut c = w.chars();
+        match (c.next(), c.next()) {
+            (Some(_), Some(second)) if second.is_lowercase() => lower_first(&w),
+            _ => w,
+        }
+    });
+    let reply = clean(jb.recommend_reply.as_deref(), 500).or_else(|| {
+        (i.kind == "would_reply")
+            .then(|| clean(i.reply.as_deref(), 500))
+            .flatten()
+    });
+    let permission = i.stall == "permission";
+    let rec = match jb.recommend_action.as_deref() {
+        _ if permission => Some(Rec::Open),
+        Some("reply") => reply.map(Rec::Say),
+        Some("dismiss") => Some(Rec::TakeOff),
+        Some("open") => Some(Rec::Open),
+        Some("wait") => Some(Rec::Leave("Leave it: it clears by itself.")),
+        Some("none") => Some(Rec::NoLean(why.clone().map_or_else(
+            || "No lean.".to_owned(),
+            |w| format!("No lean: {}", lower_first(&w)),
+        ))),
+        _ => None,
+    };
+    let Some(rec) = rec else {
+        return;
+    };
+    let no_lean = matches!(rec, Rec::NoLean(_));
+    b.rec = rec;
+    b.why = if no_lean { None } else { why };
+    b.why_is_reason = false;
+    b.rule = false;
+    b.basis = jb.recommend_basis.clone();
+}
+
+/// `s` with its first letter lower-cased, to follow "No lean: ".
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// The Notes line on what the judge's recommendation rests on and how sure it was.
+pub(super) fn rests_on(b: &Brief, confidence: Option<&str>) -> Option<String> {
+    let on = match b.basis.as_deref()? {
+        "rule" => "a standing rule of yours",
+        "habit" => "your past answers",
+        "precedent" => "what I found in memory, the repo or the transcript",
+        "session" => "the session's own recommendation",
+        "guess" => "a guess",
+        _ => return None,
+    };
+    Some(match confidence {
+        Some(c @ ("high" | "medium" | "low")) => format!("How sure: {c}. It rests on {on}."),
+        _ => format!("It rests on {on}."),
+    })
 }
 
 /// The why-line: why, and (for a rule of thumb) that it is one. None for no lean.

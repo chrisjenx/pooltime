@@ -108,6 +108,13 @@ pub struct AItem {
     /// A decision that is always the owner's (a hard limit or a permission prompt).
     #[serde(default)]
     pub always_ask: bool,
+    /// How sure the judge was: `high`, `medium` or `low`.
+    #[serde(default)]
+    pub confidence: Option<String>,
+    /// The judge's brief for the owner (a newer server and agent; else the rule of thumb).
+    /// Boxed: most items have none.
+    #[serde(default)]
+    pub brief: Option<Box<crate::fleet::proto::ItemBrief>>,
 }
 
 fn yes() -> bool {
@@ -3815,7 +3822,7 @@ impl App {
         } else {
             notes.push(why_here(&i, open.as_ref()));
             // The judge's reason, unless the why-line said it already.
-            let shown = !b.rule && b.why.is_some();
+            let shown = b.why_is_reason;
             if let Some(r) = reason.filter(|r| r != "listed for you" && !shown) {
                 // The level the item was filed at: a level raised since doesn't change why
                 // this one came.
@@ -3836,6 +3843,9 @@ impl App {
                 if note != AT_WATCH {
                     notes.push(note);
                 }
+            }
+            if let Some(rests) = brief::rests_on(&b, i.confidence.as_deref()) {
+                notes.push(rests);
             }
             if level_now == Level::Watch {
                 notes.push(AT_WATCH.to_owned());
@@ -4917,6 +4927,7 @@ mod tests {
             owner_always_ask: None,
             to_check: false,
             wrong_note: None,
+            brief: None,
         }
     }
 

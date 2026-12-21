@@ -289,6 +289,7 @@ mod tests {
             decision_key: "key".into(),
             reversible,
             private,
+            brief: Default::default(),
         }
     }
 

@@ -2460,9 +2460,19 @@ failed. Fix them." when they failed, and to leave it while they run; a loose end
 to fixing them, with checks running to leaving it, with work still running to leaving it for its
 first hour and then to "Stop what you left running, unless something still needs it.", and with a
 PR ready to no lean: a merge is never a rule of thumb. A permission prompt always leads to opening
-the session, and an item you always decide has no lean. At `shadow` and above the assistant's own
-reply (a shadow reply, or what it would have held) is the recommendation, with its reason as the
-why-line.
+the session, and an item you always decide has no lean. At `shadow` and above the judge writes the brief in the
+same run that judges the item (no extra cost): what is going on, what the owner has to decide, what
+it would do in their place (a reply, take it off the list, open the session, wait, or no lean) and
+why, and what that rests on (a standing rule, your past answers, a precedent in memory, the repo or
+the transcript, the session's own recommendation, or a guess; Notes says so, with how sure it was).
+The server tidies it before keeping it (one line each, cut to length; on a held item a reply to
+agree to must be one of its suggested answers) and keeps it like the item's other text: not at all
+for a profile that keeps no text, where it lives in memory only. A permission prompt is still
+opened, whatever the judge says, and an agreed reply to an item you always decide asks once more
+before it goes (`deletes data: send "…"? y send · n cancel`). An older server or agent writes no
+brief, and the card shows the rule of thumb; a shadow reply from one is still the recommendation.
+Sending a shadow reply as it was (`tab` then `enter`) counts as "I'd have been right", as `k` does,
+and runs no compare.
 
 Under the brief, **Or**: the other answers, numbered (the session's options, the assistant's
 suggested answers, or ready-made replies: "Merge it once the checks pass", "Close it" for an open PR,

@@ -6651,6 +6651,143 @@ mod assistant {
             .expect("a link");
         assert_eq!(pr.url, "https://github.com/o/shop-app/pull/9");
     }
+    // ---- the judge's brief ----
+
+    /// A shadow card whose judge wrote the brief `b` (laid over `f`'s other fields).
+    fn judged_card(b: Value, f: impl FnOnce(&mut Value)) -> App {
+        let item = card_item(1, "would_hold", |v| {
+            v["reason"] = json!("the owner decides deploys");
+            v["confidence"] = json!("high");
+            v["brief"] = b;
+            f(v);
+        });
+        let mut a = card_app_with(vec![item], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        a
+    }
+
+    #[test]
+    fn the_judges_brief_replaces_the_rule_of_thumb() {
+        let a = judged_card(
+            json!({
+                "summary": "The purge is staged. Deploy waits on your go.",
+                "needs": "Run the purge or hold it.",
+                "recommend_action": "reply",
+                "recommend_reply": "Hold until Monday",
+                "recommend_why": "You held data deletions to a Monday the last 3 times.",
+                "recommend_basis": "habit"
+            }),
+            |_| {},
+        );
+        let lines = lines_of(&a, 140, 45);
+        let text = lines.join("\n");
+        row_with(
+            &lines,
+            "Going on    The purge is staged. Deploy waits on your go.",
+        );
+        row_with(&lines, "Needs you   Run the purge or hold it.");
+        let say = row_with(&lines, "I'd say     \"Hold until Monday\"");
+        assert_eq!(
+            lines[say + 1].trim(),
+            "Why: you held data deletions to a Monday the last 3 times."
+        );
+        assert!(!text.contains("rule of thumb"), "{text}");
+        row_with(&lines, "2  Hold until Monday  ← I'd pick");
+        // Notes: the judge's reason, and what it rests on.
+        row_with(&lines, "Why I left it to you: the owner decides deploys.");
+        row_with(&lines, "How sure: high. It rests on your past answers.");
+        let buf = rendered(&a, 140, 45);
+        assert_eq!(fg_at(&buf, "Run the purge").0, AMBER);
+    }
+
+    #[test]
+    fn the_judges_action_is_what_tab_does() {
+        // Take it off the list.
+        let mut a = judged_card(
+            json!({"needs": "Nothing, it is done.", "recommend_action": "dismiss",
+                   "recommend_why": "The work is merged."}),
+            |_| {},
+        );
+        let lines = lines_of(&a, 140, 45);
+        row_with(&lines, "I'd do      Take it off the list.");
+        let buf = rendered(&a, 140, 45);
+        assert_eq!(fg_at(&buf, "Nothing, it is done.").0, GREY);
+        assert_eq!(tab(&mut a), Action::AssistantDismiss(1));
+        // No lean, with the judge's reason for it.
+        let a = judged_card(
+            json!({"recommend_action": "none", "recommend_why": "It depends on the budget."}),
+            |_| {},
+        );
+        row_with(
+            &lines_of(&a, 140, 45),
+            "I'd do      No lean: it depends on the budget.",
+        );
+        // A permission prompt is opened, whatever the judge says.
+        let a = judged_card(
+            json!({"recommend_action": "reply", "recommend_reply": "yes"}),
+            |v| v["stall"] = json!("permission"),
+        );
+        row_with(
+            &lines_of(&a, 140, 45),
+            "I'd do      Open the session and answer there.",
+        );
+        // An action it doesn't know leaves the rule of thumb.
+        let a = judged_card(json!({"recommend_action": "merge"}), |_| {});
+        assert!(lines_of(&a, 140, 45)
+            .join("\n")
+            .contains("No lean: this one is yours to pick."));
+    }
+
+    #[test]
+    fn an_agreed_reply_to_an_always_ask_item_asks_once_more() {
+        let mut a = judged_card(
+            json!({"recommend_action": "reply", "recommend_reply": "Run it now",
+                   "recommend_basis": "rule"}),
+            |v| {
+                v["always_ask"] = json!(true);
+                v["reason"] = json!("hard limit: destructive");
+            },
+        );
+        tab(&mut a);
+        assert_eq!(a.assistant.draft.text, "Run it now");
+        // Enter doesn't send it: it asks, naming the risk.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert!(a.assistant.confirming());
+        let lines = lines_of(&a, 140, 45);
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("deletes data: send \"Run it now\"? y send · n cancel"),
+            "{}",
+            lines.last().unwrap()
+        );
+        assert_eq!(
+            ch(&mut a, 'y'),
+            Action::AssistantAnswer {
+                id: 1,
+                text: "Run it now".into(),
+                force: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_brief_from_an_older_server_is_the_rule_of_thumb() {
+        // No `brief` at all: as before.
+        let a = card_app();
+        assert!(lines_of(&a, 140, 45)
+            .join("\n")
+            .contains("Going on    Running the backend tests."));
+        // Long or many-lined text from the judge is cut to one line.
+        let a = judged_card(
+            json!({"summary": format!("{}\nmore", "long ".repeat(120))}),
+            |_| {},
+        );
+        let lines = lines_of(&a, 140, 45);
+        let going = row_with(&lines, "Going on ");
+        assert!(lines[going + 1].trim().ends_with('…') || lines[going].trim().ends_with('…'));
+    }
 }
 
 #[test]

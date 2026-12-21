@@ -1151,6 +1151,8 @@ struct Draft {
     decision_key: Option<String>,
     /// A would-reply: whether `safe` would have sent it too.
     safe_would_send: Option<bool>,
+    /// The judge's brief for the owner, tidied.
+    brief: Option<crate::fleet::proto::ItemBrief>,
 }
 
 impl Recorder<'_> {
@@ -1169,6 +1171,7 @@ impl Recorder<'_> {
             always_ask: self.stall == StallKind::Permission,
             decision_key: None,
             safe_would_send: None,
+            brief: None,
         }
     }
 
@@ -1215,6 +1218,10 @@ impl Recorder<'_> {
             decision_key: Some(v.decision_key.clone()),
             safe_would_send: (kind == ItemKind::WouldReply)
                 .then(|| act::safe_would_send(v, care, self.own.as_deref())),
+            brief: v.brief.clone().tidy(
+                matches!(kind, ItemKind::Held | ItemKind::WouldHold),
+                &v.suggested_answers,
+            ),
             ..self.plain(level, care, "")
         })
         .await;
@@ -1529,6 +1536,7 @@ impl Recorder<'_> {
             owner_always_ask: None,
             to_check,
             wrong_note: None,
+            brief: d.brief,
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -1539,6 +1547,7 @@ impl Recorder<'_> {
             reason: item.reason.clone(),
             precedent: item.precedent.clone(),
             decision_key: item.decision_key.clone(),
+            brief: item.brief.clone(),
             created_at: now,
         });
         let (label, line) = activity_of(&item);
@@ -1914,6 +1923,7 @@ mod tests {
             decision_key: "region".into(),
             reversible: true,
             private: true,
+            brief: Default::default(),
         }
     }
 
@@ -2086,6 +2096,39 @@ mod tests {
         assert_eq!(items[0].safe_would_send, Some(false));
         // The session still waits on the owner: it counts in Needs you.
         assert_eq!(a(&state).brief().needs_you, 1);
+    }
+
+    #[tokio::test]
+    async fn the_judges_brief_is_filed_with_the_item_tidied() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+        v.brief = crate::fleet::proto::ItemBrief {
+            summary: Some("The deploy is ready.\n\nIt needs a region.".into()),
+            needs: Some("Pick a region.".into()),
+            recommend_action: Some("reply".into()),
+            // Held: only one of its answers stands as the reply to agree to.
+            recommend_reply: Some("Region C".into()),
+            recommend_why: Some("You picked B last time.".into()),
+            recommend_basis: Some("precedent".into()),
+        };
+        let f = fake(&state, "m1", answers(REGION, judged(v)));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        let items = open(&state);
+        assert_eq!(items.len(), 1);
+        let b = items[0].brief.clone().expect("a brief");
+        assert_eq!(b.summary.as_deref(), Some("The deploy is ready."));
+        assert_eq!(b.needs.as_deref(), Some("Pick a region."));
+        assert_eq!(b.recommend_action.as_deref(), Some("reply"));
+        assert_eq!(b.recommend_reply, None, "not one of its answers");
+        assert_eq!(b.recommend_basis.as_deref(), Some("precedent"));
     }
 
     #[tokio::test]
@@ -4300,6 +4343,7 @@ mod tests {
             owner_always_ask: Some(false),
             to_check: false,
             wrong_note: None,
+            brief: None,
         }
     }
 
