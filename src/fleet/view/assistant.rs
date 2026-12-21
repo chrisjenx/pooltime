@@ -1267,7 +1267,7 @@ impl App {
         let elsewhere = st.card.as_ref().is_some_and(|c| c.id != id);
         if self.mode != ViewMode::Assistant || st.typed_over() || st.confirming() || elsewhere {
             self.set_status(
-                format!("{label}: {reason}. Answer it again from the Assistant mode (ctrl+s)"),
+                format!("{label}: {reason}. Answer it again from the Assistant mode (ctrl+n)"),
                 true,
                 now,
             );
@@ -1333,7 +1333,7 @@ impl App {
     // -- the list's additions --
 
     /// The clause at the end of the list header's counts: `· 3 need you · 7 handled since
-    /// 23:40 · paused · ctrl+s`, each part only when there is something (the count and "paused"
+    /// 23:40 · paused · ctrl+n`, each part only when there is something (the count and "paused"
     /// in amber); empty when the assistant is off, and in the Assistant mode, whose own header
     /// says it.
     pub fn assistant_clause(&self) -> Vec<Span<'static>> {
@@ -1359,7 +1359,7 @@ impl App {
             out.push(Span::styled("paused", amber));
         }
         if needs > 0 {
-            out.push(Span::styled(" · ctrl+s", grey));
+            out.push(Span::styled(" · ctrl+n", grey));
         }
         out
     }
@@ -1493,11 +1493,8 @@ impl App {
         }
         match key.code {
             KeyCode::Esc if self.help => self.help = false,
-            KeyCode::Esc => {
-                self.mode = ViewMode::State;
-                self.assistant.leave();
-                self.fix_selection();
-            }
+            // Back to the list mode it was opened from, as ctrl+n does.
+            KeyCode::Esc => self.switch_view(),
             KeyCode::Char('?') => self.help = !self.help,
             KeyCode::Up => self.assistant_step(-1),
             KeyCode::Down => self.assistant_step(1),
@@ -3176,8 +3173,8 @@ pub fn help_cells() -> [&'static str; 16] {
         "P to pause / resume all",
         "p to switch profiles",
         "enter for the card",
-        "ctrl+s to switch views",
-        "esc to go back",
+        "ctrl+n or esc to go back",
+        "ctrl+s for the list modes",
         "↑/↓ to move",
         "? to close",
     ]

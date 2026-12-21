@@ -386,6 +386,8 @@ pub struct App {
     rename_from: String,
     pub help: bool,
     pub mode: ViewMode,
+    /// The list mode ctrl+n left for the Assistant, which ctrl+n (or ctrl+s) goes back to.
+    before_assistant: ViewMode,
     /// The assistant's data and the Assistant mode's state; idle while the server has it off.
     pub assistant: assistant::State,
     pub collapsed: HashSet<GroupKey>,
@@ -482,6 +484,7 @@ impl App {
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
+            before_assistant: ViewMode::default(),
             assistant: assistant::State::default(),
             collapsed: HashSet::new(),
             status: None,
@@ -1601,6 +1604,10 @@ impl App {
         if self.move_pick.is_some() {
             return self.move_pick_key(key, now);
         }
+        if ctrl && key.code == KeyCode::Char('n') {
+            self.toggle_assistant(now);
+            return Action::None;
+        }
         let peeking = self.peek;
         let action = self.key_in_view(key, now, second_esc);
         if self.peek != peeking {
@@ -2346,13 +2353,32 @@ impl App {
 
     /// Ctrl+S: by state → by folder → machines → (the assistant, when the server has it) → by
     /// state.
+    /// ctrl+s: the next list mode. The Assistant has its own key (ctrl+n), so it is not in the
+    /// cycle; ctrl+s there goes back to the list mode it was opened from.
     pub(super) fn switch_view(&mut self) {
-        self.mode = match self.mode {
+        let mode = match self.mode {
             ViewMode::State => ViewMode::Folder,
             ViewMode::Folder => ViewMode::Machines,
-            ViewMode::Machines if self.assistant_on() => ViewMode::Assistant,
-            ViewMode::Machines | ViewMode::Assistant => ViewMode::State,
+            ViewMode::Machines => ViewMode::State,
+            ViewMode::Assistant => self.before_assistant,
         };
+        self.enter_mode(mode);
+    }
+
+    /// ctrl+n: the Assistant from any list mode, and back to that mode again.
+    pub(super) fn toggle_assistant(&mut self, now: Instant) {
+        if self.mode == ViewMode::Assistant {
+            self.enter_mode(self.before_assistant);
+        } else if self.assistant_on() {
+            self.before_assistant = self.mode;
+            self.enter_mode(ViewMode::Assistant);
+        } else {
+            self.set_status("the assistant is off on the fleet server", false, now);
+        }
+    }
+
+    fn enter_mode(&mut self, mode: ViewMode) {
+        self.mode = mode;
         if self.mode == ViewMode::Assistant {
             // Its keys are commands: a find left open would take the typing.
             self.finding = false;

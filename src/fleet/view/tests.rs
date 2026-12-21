@@ -1254,6 +1254,13 @@ mod assistant {
         a.handle_key(KeyEvent::new(KeyCode::Char(c), mods), Instant::now())
     }
 
+    fn ctrl_n(a: &mut App) {
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            Instant::now(),
+        );
+    }
+
     fn ctrl_s(a: &mut App) {
         a.handle_key(
             KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
@@ -1384,9 +1391,7 @@ mod assistant {
             figures(json!({"shadow_matched": 18, "shadow_differed": 2})),
         );
         load(&mut a, ov, vec![shop, homelab]);
-        ctrl_s(&mut a);
-        ctrl_s(&mut a);
-        ctrl_s(&mut a);
+        ctrl_n(&mut a);
         assert_eq!(a.mode, ViewMode::Assistant);
         a
     }
@@ -1424,9 +1429,7 @@ mod assistant {
         snap.assistant = Some(brief(1, 0));
         a.set_snapshot(snap);
         assert!(!a.assistant_on());
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         assert_eq!(a.mode, ViewMode::State);
         let mut snap = a.snap.clone();
         snap.assistant = None;
@@ -1439,8 +1442,9 @@ mod assistant {
     fn assistant_mode_offered_with_capability() {
         let mut a = on_app();
         assert!(a.assistant_on());
+        // ctrl+s cycles the list modes only; the Assistant has its own key.
         let mut seen = vec![a.mode];
-        for _ in 0..4 {
+        for _ in 0..3 {
             ctrl_s(&mut a);
             seen.push(a.mode);
         }
@@ -1450,10 +1454,40 @@ mod assistant {
                 ViewMode::State,
                 ViewMode::Folder,
                 ViewMode::Machines,
-                ViewMode::Assistant,
                 ViewMode::State
             ]
         );
+    }
+
+    #[test]
+    fn ctrl_n_opens_the_assistant_and_goes_back_where_it_was() {
+        let mut a = on_app();
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::Folder);
+        ctrl_n(&mut a);
+        assert_eq!(a.mode, ViewMode::Assistant);
+        ctrl_n(&mut a);
+        assert_eq!(a.mode, ViewMode::Folder, "ctrl+n goes back");
+        ctrl_n(&mut a);
+        ctrl_s(&mut a);
+        assert_eq!(a.mode, ViewMode::Folder, "ctrl+s goes back too");
+        ctrl_n(&mut a);
+        a.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            Instant::now(),
+        );
+        assert_eq!(a.mode, ViewMode::Folder, "and esc");
+    }
+
+    #[test]
+    fn ctrl_n_without_the_assistant_says_so() {
+        let mut a = App::new(None);
+        ctrl_n(&mut a);
+        assert_eq!(a.mode, ViewMode::State);
+        assert!(a
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("assistant is off")));
     }
 
     #[test]
@@ -1484,12 +1518,12 @@ mod assistant {
         assert_eq!(third_line(&a), off);
         // Needs-you alone, with the key that goes there.
         with_brief(&mut a, |b| b.needs_you = 3);
-        assert_eq!(third_line(&a), format!("{off} · 3 need you · ctrl+s"));
+        assert_eq!(third_line(&a), format!("{off} · 3 need you · ctrl+n"));
         let buf = rendered(&a, 140, 12);
         let (x, y) = find(&buf, "3 need you");
         assert_eq!(buf[(x, y)].fg, Color::Rgb(0xff, 0xc1, 0x07), "amber");
         with_brief(&mut a, |b| b.needs_you = 1);
-        assert_eq!(third_line(&a), format!("{off} · 1 needs you · ctrl+s"));
+        assert_eq!(third_line(&a), format!("{off} · 1 needs you · ctrl+n"));
         with_brief(&mut a, |b| b.needs_you = 3);
         // With handled items: both parts, with the clock time of `since`.
         a.assistant.since = NOW - 3600 * 1000;
@@ -1506,7 +1540,7 @@ mod assistant {
         let clock = format!("{:02}:{:02}", t.hour(), t.minute());
         assert_eq!(
             third_line(&a),
-            format!("{off} · 3 need you · 7 handled since {clock} · ctrl+s")
+            format!("{off} · 3 need you · 7 handled since {clock} · ctrl+n")
         );
         // Handled alone.
         with_brief(&mut a, |b| b.needs_you = 0);
@@ -1720,9 +1754,7 @@ mod assistant {
         sent["reply"] = json!("go");
         let mut a = on_app();
         load(&mut a, overview(vec![would], vec![], vec![sent]), vec![]);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         let lines = lines_of(&a, 120, 30);
         let row = &lines[row_with(&lines, "shop-site · seo-fixes")];
         assert!(
@@ -1777,9 +1809,7 @@ mod assistant {
             v["reason"] = json!(reason);
             let mut a = on_app();
             load(&mut a, overview(vec![v], vec![], vec![]), vec![]);
-            for _ in 0..3 {
-                ctrl_s(&mut a);
-            }
+            ctrl_n(&mut a);
             a
         };
         let red = Color::Rgb(0xe5, 0x53, 0x4b);
@@ -2309,9 +2339,7 @@ mod assistant {
             ),
         ];
         load(&mut a, ov, projects);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         assert_eq!(a.mode, ViewMode::Assistant);
         let all = screen(&a, 120, 30);
         assert!(all.contains("home · home-chores") && all.contains("work-app · work-ticket"));
@@ -2522,9 +2550,7 @@ mod assistant {
             .status_now(now)
             .is_some_and(|s| s.error && s.text.contains("shop-app")));
         // Into the mode: Enter forces nothing.
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         assert_eq!(a.mode, ViewMode::Assistant);
         // (Enter on an item opens its card; esc comes back to the list.)
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
@@ -2535,9 +2561,7 @@ mod assistant {
         assert!(a.assistant.confirming());
         ctrl_s(&mut a);
         assert!(!a.assistant.confirming());
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
     }
 
@@ -2573,9 +2597,7 @@ mod assistant {
             load(a, ov, vec![]);
         };
         load_data(&mut a);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         ch(&mut a, 'r');
         for c in "my reply".chars() {
             ch(&mut a, c);
@@ -2627,9 +2649,7 @@ mod assistant {
             vec![],
         );
         load(&mut a, ov, vec![]);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         assert_eq!(a.mode, ViewMode::Assistant);
         // A reply being typed from the list: the first ctrl+c clears it, the second ends it.
         ch(&mut a, 'r');
@@ -2690,9 +2710,7 @@ mod assistant {
             ch(&mut a, c);
         }
         assert_eq!(a.filter_text.text, "abc");
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         assert_eq!(a.mode, ViewMode::Assistant);
         assert!(
             !a.finding && a.filter_text.is_empty(),
@@ -2945,9 +2963,7 @@ mod assistant {
         });
         assert!(a.assistant_wanted(now).is_none(), "nothing changed");
         // Entering the mode wants the projects too.
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         let req = a.assistant_wanted(now).expect("projects on entry");
         assert!(req.projects);
         a.assistant_loaded(Fetched {
@@ -3110,9 +3126,7 @@ mod assistant {
     fn card_app_with(needs: Vec<Value>, check: Vec<Value>, handled: Vec<Value>) -> App {
         let mut a = on_app();
         load(&mut a, overview(needs, check, handled), vec![]);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         assert_eq!(a.mode, ViewMode::Assistant);
         a
     }
@@ -3939,9 +3953,7 @@ mod assistant {
         ctrl_s(&mut a);
         assert_eq!(a.mode, ViewMode::State);
         assert!(a.assistant.draft.is_empty());
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         let text = screen(&a, 120, 34);
         assert!(
             text.contains("Projects"),
@@ -4900,9 +4912,7 @@ mod assistant {
                 figures(json!({})),
             )],
         );
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
+        ctrl_n(&mut a);
         press(&mut a, KeyCode::Enter);
         let text = screen(&a, 140, 45);
         assert!(text.contains("shadow · normal · held"), "{text}");

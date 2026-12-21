@@ -697,6 +697,9 @@ fn help_cells(app: &App) -> Vec<&'static str> {
     if app.can_move() {
         cells.extend(["ctrl+g to move", "", "", ""]);
     }
+    if app.assistant_on() {
+        cells.extend(["ctrl+n for the Assistant", "", "", ""]);
+    }
     cells
 }
 
