@@ -453,7 +453,9 @@ pub async fn run(
         Some((_, None)) => super::inference::Listening::starting(),
         None => super::inference::Listening::fixed(false),
     };
-    let relay_switch = Some(
+    // Applied by the report loop (with what the server says) and by the relay's task (when it
+    // starts or stops listening: profiles follow at once, server reachable or not).
+    let relay_switch = Arc::new(std::sync::Mutex::new(
         super::inference::Switch::new(
             &cfg,
             profiles.all().iter().map(|p| p.dir.clone()).collect(),
@@ -461,11 +463,17 @@ pub async fn run(
             false,
         )
         .following(relay_listening.clone()),
-    );
+    ));
     let relay_task = run_relay(
         relay,
         cfg.inference.port,
         relay_listening,
+        {
+            let s = relay_switch.clone();
+            move || {
+                apply_relay(&s, None);
+            }
+        },
         RELAY_START_GRACE,
         RELAY_REBIND,
     );
@@ -543,7 +551,7 @@ pub async fn run(
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), relay_switch) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone())) => {}
         _ = relay_task => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
@@ -570,14 +578,26 @@ const RELAY_START_GRACE: Duration = Duration::from_secs(10);
 /// How often a starting relay tries its port during [`RELAY_START_GRACE`].
 const RELAY_START_RETRY: Duration = Duration::from_millis(250);
 
+/// Apply what the server said (`None`: as last heard) to the relay's profiles.
+fn apply_relay(
+    switch: &std::sync::Mutex<super::inference::Switch>,
+    heard: Option<super::inference::Heard>,
+) -> Vec<PathBuf> {
+    switch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .apply(heard)
+}
+
 /// Serve the relay, listening again whenever it can't (its port taken by another program, a
-/// failed listener): `listening` says when it does, and profiles follow it. A relay that
-/// couldn't listen at start keeps trying for `grace` before it counts as not listening. Never
-/// ends.
+/// failed listener): `listening` says when it does, and `changed` runs after each change so
+/// profiles follow at once. A relay that couldn't listen at start keeps trying for `grace`
+/// before it counts as not listening. Never ends.
 async fn run_relay(
     relay: Option<(super::inference::Relay, Option<tokio::net::TcpListener>)>,
     port: u16,
     listening: super::inference::Listening,
+    changed: impl Fn(),
     grace: Duration,
     rebind: Duration,
 ) {
@@ -586,17 +606,24 @@ async fn run_relay(
     };
     if listener.is_none() {
         let until = Instant::now() + grace;
+        let mut last_err = None;
         while listener.is_none() && Instant::now() < until {
             tokio::time::sleep(RELAY_START_RETRY.min(grace)).await;
-            listener = super::inference::bind(port).await.ok();
+            match super::inference::bind(port).await {
+                Ok(l) => listener = Some(l),
+                Err(e) => last_err = Some(e),
+            }
         }
         if listener.is_none() {
             tracing::warn!(
                 port,
-                "inference relay not listening: 127.0.0.1:{port} is taken; profiles keep the \
-                 pool's own URL until it is free (or set another [inference] port in agent.toml)"
+                "inference relay not listening: cannot listen on 127.0.0.1:{port} ({}); \
+                 profiles keep the pool's own URL until it can (or set another [inference] port \
+                 in agent.toml)",
+                last_err.map_or_else(|| "no attempt in time".to_owned(), |e| e.to_string())
             );
             listening.set(false);
+            changed();
         }
     }
     let mut warned = listener.is_none();
@@ -621,8 +648,10 @@ async fn run_relay(
             }
         };
         listening.set(true);
+        changed();
         let r = relay.clone().serve(l).await;
         listening.set(false);
+        changed();
         tracing::error!(
             "inference relay stopped listening ({}); trying again",
             r.err()
@@ -658,7 +687,7 @@ async fn start_relay(
         Err(e) => {
             tracing::info!(
                 port = cfg.inference.port,
-                "inference relay: 127.0.0.1 port taken ({e}); trying again"
+                "inference relay: cannot listen on 127.0.0.1 yet ({e}); trying again"
             );
             Some((relay, None))
         }
@@ -711,12 +740,8 @@ async fn report_loop(
     updates: &super::update::Shared,
     moves: &super::moves::Moves,
     peers: Option<&Arc<super::peers::PeerManager>>,
-    mut relay_switch: Option<super::inference::Switch>,
+    relay_switch: Option<Arc<std::sync::Mutex<super::inference::Switch>>>,
 ) {
-    // A relay that can't listen gives back the profiles a run before left on it, at once.
-    if let Some(s) = &mut relay_switch {
-        s.apply(None);
-    }
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
         host: hostname(&cfg.machine).await,
@@ -739,6 +764,12 @@ async fn report_loop(
     let peers_want = peers.map_or_else(|| Arc::new(Notify::new()), |m| m.report_wanted());
     loop {
         let pass = Instant::now();
+        // Every pass, the server reachable or not: profiles follow the relay's state (one that
+        // can't listen gives back the profiles a run before left on it), and are looked at
+        // again every minute. Cheap in between.
+        if let Some(s) = &relay_switch {
+            apply_relay(s, None);
+        }
         start_watches(profiles, &wake, &mut watches);
         if let Some(m) = peers {
             start_session_watches(m, &wake, &mut session_watches);
@@ -818,8 +849,8 @@ async fn report_loop(
                     match post_report(link, &report).await {
                         Ok((assistant, update, relays)) => {
                             updates.answer(update);
-                            if let Some(s) = &mut relay_switch {
-                                s.apply(relays);
+                            if let Some(s) = &relay_switch {
+                                apply_relay(s, relays);
                             }
                             // Never fails or delays the loop: a write that fails is tried again
                             // with the next answer.
@@ -3951,6 +3982,7 @@ mod tests {
             Some((test_relay(), None)),
             port,
             listening.clone(),
+            || {},
             Duration::from_millis(100),
             Duration::from_millis(50),
         ));
@@ -3968,6 +4000,65 @@ mod tests {
         task.abort();
     }
 
+    /// The fleet server unreachable (no report answer ever comes) and the relay's port held by
+    /// another program: once the start grace is over, profiles a run before left on the relay
+    /// go back to the pool's own URL at once, not at the next report the server answers.
+    #[tokio::test]
+    async fn profiles_leave_a_taken_relay_port_without_the_server() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        let relay_url = super::super::inference::relay_url(port);
+        std::fs::write(
+            dir.join("settings.json"),
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{relay_url}"}}}}"#),
+        )
+        .unwrap();
+        let mut cfg = AgentConfig::new(
+            "https://127.0.0.1:9".into(),
+            "t".into(),
+            "mini".into(),
+            "/c".into(),
+        );
+        cfg.gateway_url = Some("http://pool.example.lan:3460".into());
+        cfg.inference.port = port;
+        let listening = super::super::inference::Listening::starting();
+        let switch = Arc::new(std::sync::Mutex::new(
+            super::super::inference::Switch::new(
+                &cfg,
+                vec![dir.clone()],
+                Some(&home.path().join(".pooltime")),
+                false,
+            )
+            .following(listening.clone()),
+        ));
+        // The report loop's first pass, before anything is known: nothing moves.
+        assert!(apply_relay(&switch, None).is_empty());
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            {
+                let s = switch.clone();
+                move || {
+                    apply_relay(&s, None);
+                }
+            },
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+        ));
+        let read = || std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read().contains("pool.example.lan") {
+            assert!(Instant::now() < deadline, "still on the relay: {}", read());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(listening.get(), Some(false));
+        task.abort();
+    }
+
     /// A new agent whose port the agent it replaces still holds for a moment never counts as
     /// not listening: the profiles stay on the relay throughout.
     #[tokio::test]
@@ -3979,6 +4070,7 @@ mod tests {
             Some((test_relay(), None)),
             port,
             listening.clone(),
+            || {},
             Duration::from_secs(10),
             Duration::from_secs(30),
         ));

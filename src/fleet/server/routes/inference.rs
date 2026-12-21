@@ -84,8 +84,14 @@ async fn relay(
              Claude Code at the pool directly",
         ));
     }
+    // Counted until the answer's body ends or is dropped: a server stopping (or a pool handing
+    // off) waits for relayed streams as the pool waits for its own. Counted before the check
+    // (both sequentially consistent): a drain that closes and then reads the count either sees
+    // this request or this request sees it closed.
+    let in_flight = state.settings.relays_in_flight.enter();
     if state.settings.relays_in_flight.closed() {
         // Nothing reached the pool: the machine's relay tries again.
+        drop(in_flight);
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "the pool is stopping; retry shortly",
@@ -116,9 +122,6 @@ async fn relay(
     if let Some(client) = headers.remove(CLIENT_AUTH_HEADER) {
         headers.insert(header::AUTHORIZATION, client);
     }
-    // Counted until the answer's body ends or is dropped: a server stopping (or a pool handing
-    // off) waits for relayed streams as the pool waits for its own.
-    let in_flight = state.settings.relays_in_flight.enter();
     let mut resp = match in_process {
         Some(pool) => {
             // A fresh request: this route's extensions (its path parameters) must not reach the
@@ -551,6 +554,8 @@ mod tests {
         let r = call(&state, Method::POST, "/v1/messages", Some(&machine)).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(r.headers().get("x-pooltime-request-id").is_none());
+        // The refused one was counted only while it was checked.
+        assert_eq!(state.settings.relays_in_flight.count(), 1);
         assert_eq!(seen.lock().unwrap().len(), 1);
         // The one in flight still finishes.
         let body = axum::body::to_bytes(running.into_body(), 1 << 20)
