@@ -88,7 +88,7 @@ impl Server {
         Server::start_with(dir, port, self.settings.clone())
     }
 
-    fn code(&self, role: Role, name: &str) -> String {
+    pub(crate) fn code(&self, role: Role, name: &str) -> String {
         self.state
             .auth
             .create_join_code(

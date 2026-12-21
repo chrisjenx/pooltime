@@ -169,8 +169,11 @@ pub enum McpCmd {
         /// The Claude Code profile id the server is brokered for.
         #[arg(long, default_value = DEFAULT_MCP_PROFILE)]
         profile: String,
-        /// A client id registered with the server (with `callback-url` as its redirect URL),
-        /// for servers without dynamic client registration (e.g. Slack).
+        /// A client id registered with the server (with `callback-url` as its redirect URL,
+        /// or with --callback-port a localhost one), for servers without dynamic client
+        /// registration. For Slack, the client id of Claude Code's Slack plugin, with
+        /// --callback-port (or run `pooltime agent mcp login slack` on a machine with the plugin,
+        /// which finds both).
         #[arg(long)]
         client_id: Option<String>,
         /// Also read a client secret for --client-id from stdin (a terminal gets a hidden
@@ -187,7 +190,18 @@ pub enum McpCmd {
         /// The same NAME can be signed in once per repo.
         #[arg(long, value_name = "REPO")]
         repo: Option<String>,
+        /// Sign in like a Claude Code plugin whose client is registered with a localhost
+        /// redirect (its `.mcp.json` `oauth.callbackPort`): the browser comes back to
+        /// `http://localhost:PORT/callback` on the device it runs on, where nothing listens;
+        /// run `pbpaste | pooltime server mcp finish` with the address it ended on copied.
+        #[arg(long, value_name = "PORT")]
+        callback_port: Option<u16>,
     },
+    /// Finish a sign-in started with --callback-port: reads the whole address the browser
+    /// ended on (`http://localhost:PORT/callback?code=…&state=…`) from stdin
+    /// (`pbpaste | pooltime server mcp finish`), or asks for it at a terminal, hidden. Never
+    /// an argument: it holds a sign-in code, which a shell keeps in its history.
+    Finish,
     /// List brokered servers: status, when the access token expires and when it was refreshed.
     List,
     /// Forget NAME's sign-in; machines take the broker's entry out within a minute.
@@ -747,6 +761,7 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
             client_secret,
             scope,
             repo,
+            callback_port,
         } => {
             let repo = repo.as_deref().map(broker::repo_key_arg).transpose()?;
             let client_secret = if client_secret {
@@ -755,7 +770,9 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                 None
             };
             let base = public_base(dir)?;
-            if !base.starts_with("https://") || base.contains("127.0.0.1") {
+            if callback_port.is_none()
+                && (!base.starts_with("https://") || base.contains("127.0.0.1"))
+            {
                 eprintln!(
                     "note: the browser comes back to {base}; set the public URL first if that \
                      isn't reachable from your browser (pooltime server join-url URL --trust system)"
@@ -770,14 +787,66 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                 client_secret,
                 scope,
                 repo,
+                callback_port,
             };
             let b = broker::Broker::open(dir)?;
             keep_owner(dir);
+            let redirect = match callback_port {
+                Some(port) => broker::local_redirect_uri(port),
+                None => broker::redirect_uri(&base),
+            };
+            let replaces_url = store
+                .grant_at(&profile, &name, req.repo.as_deref().unwrap_or(""))?
+                .map(|g| g.url);
             let (link, expires) =
-                broker::start_login(&b, &profile, &name, &req, &broker::redirect_uri(&base))
-                    .await?;
-            print_login_link(&name, &link, expires);
+                broker::start_login(&b, &profile, &name, &req, &redirect, replaces_url).await?;
+            if callback_port.is_some() {
+                println!(
+                    "Open this link in a browser to sign the fleet server in to {name} (until {}):\n\n{link}\n",
+                    when(expires)
+                );
+                println!(
+                    "The browser then ends on {redirect}?code=… (a page that doesn't load here): \
+                     copy that whole address and run `pbpaste | pooltime server mcp finish` (or \
+                     paste it when it asks), within 10 minutes.\n\
+                     (On a machine with the browser, `pooltime agent mcp login {name}` does all \
+                     of this in one step.)"
+                );
+            } else {
+                print_login_link(&name, &link, expires);
+            }
             Ok(0)
+        }
+        McpCmd::Finish => {
+            let pasted = super::agent::read_pasted_address()?;
+            let p = broker::parse_callback(&pasted)?;
+            let b = broker::Broker::open(dir)?;
+            keep_owner(dir);
+            match broker::finish_login(&b, &p.state, p.code.as_deref(), p.error.as_deref()).await {
+                broker::Callback::SignedIn {
+                    profile,
+                    name,
+                    repo,
+                } => {
+                    let at = if repo.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (repo {repo})")
+                    };
+                    println!(
+                        "signed in to {name}{at} for {profile}; machines using the broker have it within a minute"
+                    );
+                    Ok(0)
+                }
+                broker::Callback::UnknownState => {
+                    eprintln!("this sign-in is unknown, already used or expired: start it again");
+                    Ok(1)
+                }
+                broker::Callback::Failed(why) => {
+                    eprintln!("the sign-in failed: {why}");
+                    Ok(1)
+                }
+            }
         }
         McpCmd::List => {
             print_brokered(&store.list(None, true)?);
