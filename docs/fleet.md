@@ -2984,16 +2984,21 @@ to the fleet server's public URL (`/fleet/v1/mcp-callback`), which finishes the 
 works once, for 10 minutes; the callback takes only a `state` the server issued, once. So the
 public URL must be reachable from that device: set it first with
 `pooltime server join-url https://fleet.example.com --trust system` if machines don't already join
-that way.
+that way. From the laptop, `pooltime agent mcp login NAME` signs the server in with the browser
+coming back to the laptop instead, for any server it uses, Slack's included
+([below](#signing-the-broker-in-from-the-machine-with-the-browser)).
 
 - **Discovery.** The server follows the MCP authorization spec: protected-resource metadata (from
   the 401's `WWW-Authenticate`, else the `/.well-known/oauth-protected-resource` URLs), the
   authorization server's metadata, dynamic client registration, PKCE (S256) and the `resource`
   parameter. Linear and most remote MCP servers register clients dynamically. A server that
-  doesn't (Slack's MCP server only takes pre-registered apps) needs an OAuth app you register
-  with it, whose redirect URL is what `pooltime server mcp callback-url` prints:
-  `pooltime server mcp login slack --url https://mcp.slack.com/mcp --client-id ID [--client-secret]`
-  (the secret is read from stdin, never an argument).
+  doesn't, such as Slack's, is signed in the way its Claude Code plugin signs in, with the
+  plugin's own client id and a localhost callback and no app of yours: see
+  [Signing the broker in from the machine with the browser](#signing-the-broker-in-from-the-machine-with-the-browser). Otherwise it
+  needs an OAuth app you register with it, whose redirect URL is what
+  `pooltime server mcp callback-url` prints:
+  `pooltime server mcp login NAME --url URL --client-id ID [--client-secret]` (the secret is read
+  from stdin, never an argument).
 - **Checks.** A sign-in is refused when the resource metadata is on another origin than the MCP
   server, names a resource that doesn't cover its URL (the same URL, a path prefix or the
   origin), or when the authorization server's metadata names another issuer than the one it was
@@ -3003,12 +3008,17 @@ that way.
   fragment is refused. Errors name a coarse class (`could not connect`, `timed out`), never the
   system's text.
 - **Who may do what.** Adding a name, pointing it at another URL and signing it out are the
-  owner's: `pooltime server mcp` on the server (or an admin token). A joined machine may only
-  sign a name the server already brokers in again, at the same URL (after `needs_login`):
+  owner's: `pooltime server mcp` on the server (or an admin token). A joined machine may sign a
+  name the server already brokers in again, at the same URL (after `needs_login`; never one of
+  the work profile's):
   `pooltime agent mcp login linear` (the URL is the server's; `--client-id`, `--scope` and
-  `--profile` as for `server mcp login`). So a machine token can't redirect a server, not even
-  by signing it out and in again. A sign-in completes only if the name still points where it did
-  when the sign-in started (else: start it again).
+  `--profile` as for `server mcp login`). It may add a new name only with the grant that lets it
+  hand the broker its own sign-ins ([Who may](#moving-this-machines-sign-ins-to-the-broker):
+  `pooltime server secret allow-adopt MACHINE` or `server mcp allow-adopt MACHINE --profile ID`),
+  never in the work profile, nor at a private address or the fleet server's own machine. So a
+  machine token can't redirect a server, not even by signing it out and in again. A sign-in
+  completes only if the name still points where it did when the sign-in started (else: start it
+  again).
 - **Refresh.** An access token is refreshed a minute before it expires (or at half its lifetime,
   when that is shorter), or when the server refuses it, under one lock per server (plus a file
   lock, so a restart's overlapping process can't refresh at once). A refused refresh
@@ -3029,6 +3039,147 @@ that way.
   (a Sentry or Linear workspace per client): see [Per-repo sign-ins](#per-repo-sign-ins).
 - The broker's connections ignore `HTTP(S)_PROXY`, so the address checks above are the ones that
   apply.
+
+#### Signing the broker in from the machine with the browser
+
+`pooltime agent mcp login`, run on the laptop, signs the fleet server in to an MCP server the way
+Claude Code signs in to it there: the browser comes back to the laptop
+(`http://localhost:PORT/callback`, the redirect form Claude Code uses), and the laptop hands the
+sign-in to the fleet server. No app of yours, no secret, and the fleet server's public URL need not
+be reachable from the browser.
+
+```sh
+pooltime agent mcp login slack            # a plugin's server
+pooltime agent mcp login linear           # a user-scope server
+cd ~/src/app && pooltime agent mcp login sentry   # this repo's own sentry (its .mcp.json)
+pooltime agent mcp login sentry --repo github.com/acme/other   # another repo's, from anywhere
+pooltime agent mcp login --all --dry-run  # what --all would sign in, and what it leaves and why
+pooltime agent mcp login --all            # each one in turn, one browser sign-in each
+```
+
+- **Which server.** Any remote server the agent's default profile uses (`--profile` for another),
+  from every tier: a plugin's (`plugins/cache/…/.mcp.json`), the user scope's (`.claude.json`
+  `mcpServers`), a project's tracked `.mcp.json`, or a project's local scope (`.claude.json`
+  `projects[<path>].mcpServers`). Not a command (stdio) server, the broker's own entries, or one
+  that sends its own `Authorization` (a `headers` API key or a `headersHelper`). A project's
+  server is signed in bound to its repo (config sync's repo key, as
+  [`--repo`](#per-repo-sign-ins) on the server), so two repos that each define their own
+  `sentry` (another organisation, another account) get two sign-ins, each refreshed and
+  delivered to that repo's checkouts only. Run inside a repo that defines NAME (or that the
+  broker has NAME for), that repo's is meant; elsewhere the user scope's or the plugin's.
+  `--repo` picks one from anywhere. A local scope outranks a `.mcp.json` of the same name, as in
+  Claude Code, in any checkout of the repo; checkouts and worktrees of one repo count once. A
+  plugin's server of a name the user scope uses for another URL is left out (the broker serves a
+  name once). Plugins are the versions `plugins/installed_plugins.json` lists (one installed for
+  a project only inside it), on or off as `enabledPlugins` says in the user's settings and, inside
+  a repo, its `.claude/settings.json` and `.claude/settings.local.json`. A repo's files may turn
+  a plugin on only where you trust the folder, and its local settings only while git doesn't
+  track them; otherwise they may only turn one off.
+- **Only what Claude Code uses.** A `.mcp.json` server counts only when Claude Code would connect
+  it. A rejection counts from any file: `disabledMcpjsonServers` in the managed settings, the
+  repo's `.claude/settings.local.json` or `.claude/settings.json`, its `.claude.json` entry or the
+  user's `settings.json`. An approval (`enabledMcpjsonServers` naming it, or
+  `enableAllProjectMcpServers`) counts only from files the folder's own trust allows (its
+  `hasTrustDialogAccepted`; a trusted parent folder doesn't count): not trusted, the managed and
+  user settings and its `.claude.json` entry alone, so a cloned repo can't approve its own
+  servers; trusted, also its shared settings, and its local settings unless git tracks them. For
+  `enableAllProjectMcpServers` the most specific of those that sets it decides, the managed
+  settings above all. A server turned off for a project with `/mcp` (`disabledMcpServers`)
+  doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
+  `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
+  any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
+  `allowManagedMcpServersOnly`). A URL pattern is matched part by part: the scheme; the host in
+  any case, a trailing dot aside, `*` within the host only (`https://*.example.com/*` never
+  matches `https://evil.net/a.example.com/x`); the port (none: the scheme's own, `:*`: any); the
+  path with `*`. Where it can't tell, a deny entry catches the server and an allow entry
+  doesn't: a deny pattern with no path covers every path, an allow pattern with no path the root
+  only. On an allowlist with `serverUrl` entries, a `serverName` entry doesn't let a remote
+  server in. The managed files are in `/Library/Application Support/ClaudeCode/` on macOS and
+  `/etc/claude-code/` on Linux. `--all` leaves these, and says why. `login NAME` says why too and asks before signing one in (the broker would hand it to
+  every machine, where Claude Code connects it without asking); without a terminal it refuses
+  unless `--yes`. A turned-off server never hides a usable one of the same name in another
+  checkout.
+- **Which client.** A server whose config has an `oauth` block (`"oauth": {"clientId": "…",
+  "callbackPort": 3118}`, as Slack's plugin ships: Slack's MCP server registers no clients
+  dynamically and takes only that client, with only `http://localhost:3118/callback`) is signed
+  in with that public client and port: the client id, PKCE, no secret. Any other server registers
+  a client dynamically with a localhost redirect on a free port. That is what Claude Code does
+  for every such server (Linear, Sentry, Notion…), so a server that accepts Claude Code accepts
+  this; the fleet server's own callback (`server mcp login`, or `--no-listen` here) needs its
+  public URL reachable from the browser, and a server that only takes localhost redirects for
+  dynamic clients would refuse it. `--client-id` and `--callback-port` override the config's;
+  `--url` and `--scope` as for `server mcp login`.
+- **The callback.** The port is bound on `127.0.0.1` (and `[::1]` at the same port where it can
+  be, so `localhost` lands whichever address the browser picks) before anything starts (a busy
+  port, such as
+  a Claude Code sign-in to the same server waiting for its browser, is an error then), the fleet
+  server starts the sign-in and answers the link, the browser opens it, and the one callback
+  carrying the sign-in's `state` is relayed to the fleet server
+  (`POST /fleet/v1/mcp-broker/finish`, with the machine's own token; the server exchanges the
+  code as for its public callback). Any other request gets a 400 and the wait goes on; after 5
+  minutes it gives up. Should the relay fail (the fleet server out of reach), the code is still
+  unused in the browser's address bar: copy it and run `pbpaste | pooltime agent mcp finish`. A fleet server too
+  old for localhost callbacks (its broker list doesn't say `local_callbacks`) is caught before
+  anything is sent to it, so it never registers a client for nothing.
+- **Who may.** Signing a name the broker has in again (after `needs_login`, at the same URL) takes
+  nothing. Adding a name (Slack the first time, a repo's `sentry`) takes the owner's grant to add
+  names from that machine, once on the server: `pooltime server secret allow-adopt MACHINE` (for
+  the profiles it serves) or `pooltime server mcp allow-adopt MACHINE --profile ID`. Nothing in
+  the work profile from a machine, not even signing one of its names in again (as `adopt`): its
+  sign-ins belong to another account and are made on the fleet server
+  (`pooltime server mcp login`). `--profile` must be one this machine serves.
+- **`--all`.** Every server of every tier above that Claude Code uses, projects' only for the
+  repos config sync tracks (its `repos` and the repos under its repo roots) and the current one,
+  plus every name the broker has for the profile that doesn't work (`needs_login`, `error`) even
+  if it isn't configured here; one browser sign-in at a time, each labelled with its tier and
+  repo (`sentry (project .mcp.json, repo git__github.com__acme__app)`). It leaves the ones the
+  broker has and that work for that name and repo (a repo's server is its own sign-in, whatever
+  the broker has for every repo, even at the same URL: another account), ones brokered at
+  another URL (the owner's to change on the server), names this machine keeps to itself
+  (`agent mcp use --skip`), and any whose URL carries a query or user info (a key, maybe: sign
+  it in by name if meant), and says why. A name only the broker has goes through the same
+  checks: the policy, `--skip`, and a rejection or `/mcp` turn-off the machine can see (in the
+  user's settings, or in a checkout of its repo). URLs are printed without their query or user
+  info. It carries on past a failure and ends with what was signed in, what only had its link
+  printed (`--no-listen`, an SSH session) and what wasn't signed in.
+- **An organisation's policy.** Where an admin policy on the machine says anything about MCP
+  servers or plugins (`allowedMcpServers`, `deniedMcpServers`, `allowManagedMcpServersOnly`,
+  `managedMcpServers`, `strictPluginOnlyCustomization`, `enabledPlugins`, the `.mcp.json`
+  approvals…), `--all` signs nothing in: it names the policy's sources and asks you to name the
+  servers one at a time (`login NAME`), which checks what it can of the policy and says so
+  before signing in. The sources read: `managed-settings.json` and `managed-settings.d/*.json`,
+  a `managed-mcp.json`, the managed preferences `com.anthropic.claudecode` on macOS (the
+  device's and the user's, in `/Library/Managed Preferences/`), and the settings Claude Code
+  keeps from an organisation's server-managed policy (`remote-settings.json` in the profile's
+  folder). One that can't be read counts as saying something.
+- **The laptop's own sign-in** is a separate grant: the laptop keeps using its own unless it uses
+  the broker (`pooltime agent mcp use on`, or move its sign-in with `agent mcp adopt`). Should a
+  server sign one out when the other signs in (one grant per user and client), have the laptop
+  use the broker for it too.
+
+With no browser on the machine (`--no-listen`, the default in an SSH session), it only prints the
+link: a server with no `oauth` block then comes back to the fleet server's public URL (any device,
+a phone too); one with an `oauth` block comes back to a localhost nothing listens on, so sign in
+and paste the address the browser ended on (a page that doesn't load,
+`http://localhost:PORT/callback?code=…&state=…`), within 10 minutes:
+
+```sh
+pooltime agent mcp login slack --no-listen     # prints the link only
+pbpaste | pooltime agent mcp finish            # the address the browser ended on, copied
+
+# Or all on the fleet server, with the plugin's client id and port given by hand:
+pooltime server mcp login slack --url https://mcp.slack.com/mcp --client-id ID --callback-port 3118
+pbpaste | pooltime server mcp finish           # (on Linux: xclip -o, or paste it when it asks)
+```
+
+`finish` reads the address from stdin, so the code never lands in the shell's history; at a
+terminal with nothing piped in it asks for it (hidden, read whole however long it is; Ctrl-C or
+a closed terminal puts the terminal back as it was). It never takes the address as an argument.
+A public client's
+refresh sends the client id and no secret. Slack answers every token error with HTTP 200 and
+`"ok": false`; the broker reads any of them as a refusal (`needs_login`), but a rate limit and
+Slack's own trouble (`ratelimited`, `internal_error`, `service_unavailable` and the like), which
+pass.
 
 **On each machine.** Every minute the agent asks for the brokered servers of its default profile
 and, for each, writes an entry into that profile's `.claude.json`:
@@ -3316,7 +3467,9 @@ pooltime server mcp logout sentry --repo git__github.com__acme__app
   `https://host/owner/repo`) or the key config sync uses for it (`git__<host>__<owner>__<repo>`,
   printed by `login`; `path__<dir>` for a folder with no origin). One name can have a user-wide
   sign-in and any number of per-repo ones; each is its own grant with its own tokens.
-  `pooltime agent mcp login NAME --repo …` signs a machine's one in again, as above.
+  `pooltime agent mcp login NAME` inside the repo (or with `--repo …`) signs it in from the
+  laptop with a localhost callback
+  ([above](#signing-the-broker-in-from-the-machine-with-the-browser)).
 - **On each machine** the agent finds that repo among its checkouts (the same matching as
   [project memory](#through-the-fleet-server): its repos, its repo roots' folders, by origin URL)
   and writes the entry into the profile's `.claude.json` under `projects[<key>].mcpServers`,
