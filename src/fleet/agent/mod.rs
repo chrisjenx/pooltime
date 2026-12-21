@@ -15,6 +15,7 @@ pub mod instance;
 pub mod judge;
 pub mod ledger;
 pub mod mcp;
+pub mod mcp_login;
 pub mod mcp_status;
 pub mod moves;
 pub mod peer_settings;

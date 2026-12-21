@@ -1298,6 +1298,11 @@ pub struct McpBrokerList {
     /// Why it doesn't, when it doesn't (for `pooltime agent doctor`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_mcp_off: Option<String>,
+    /// The server takes sign-ins with a localhost callback ([`McpLoginRequest::callback_port`])
+    /// and their relay ([`McpFinishRequest`]); `false` from an older server, which would
+    /// ignore the port and register a client with its own callback instead.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_callbacks: bool,
 }
 
 /// Where the fleet server proxies the pool's MCP for machines (machine tokens only).
@@ -1322,6 +1327,12 @@ pub struct McpLoginRequest {
     /// Bind the sign-in to this repo (its config sync key): machines use it in that repo only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Sign in like a Claude Code plugin: the browser comes back to
+    /// `http://localhost:PORT/callback` on the machine it runs on (the redirect a server's
+    /// pre-registered public client allows, e.g. Slack's), not to the fleet server; that machine
+    /// relays the code ([`McpFinishRequest`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
 }
 
 impl std::fmt::Debug for McpLoginRequest {
@@ -1332,6 +1343,7 @@ impl std::fmt::Debug for McpLoginRequest {
             .field("client_secret", &self.client_secret.as_ref().map(|_| "…"))
             .field("scope", &self.scope)
             .field("repo", &self.repo)
+            .field("callback_port", &self.callback_port)
             .finish()
     }
 }
@@ -1342,6 +1354,48 @@ impl std::fmt::Debug for McpLoginRequest {
 pub struct McpLoginAnswer {
     pub authorize_url: String,
     pub expires_ms: u64,
+    /// Where the browser comes back to (absent from a server older than localhost callbacks,
+    /// which ignores `callback_port`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+}
+
+/// `POST /fleet/v1/mcp-broker/finish`: what the browser came back with to a localhost callback,
+/// relayed by the machine that caught it. The code and state are credentials: never logged.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpFinishRequest {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The authorization server's `error` (the owner said no).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for McpFinishRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpFinishRequest")
+            .field("code", &self.code.as_ref().map(|_| "…"))
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a relayed sign-in ended: `signed-in`, `unknown-state` (never issued, already used or
+/// expired) or `failed` (with `error`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpFinishAnswer {
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What stopped a session, as the assistant's peek classifies it.
