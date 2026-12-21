@@ -3081,9 +3081,9 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   plus every name the broker has for the profile that doesn't work (`needs_login`, `error`) even
   if it isn't configured here; one browser sign-in at a time, each labelled with its tier and
   repo (`sentry (project .mcp.json, repo git__github.com__acme__app)`). It leaves the ones the
-  broker has and that work, a repo's server when the broker's sign-in for every repo works at the
-  same URL (machines already reach it: for another account in that repo, sign it in by name with
-  `--repo`), ones brokered at another URL (the owner's to change on the server), and names this
+  broker has and that work for that name and repo (a repo's server is its own sign-in, whatever
+  the broker has for every repo, even at the same URL: another account), ones brokered at
+  another URL (the owner's to change on the server), and names this
   machine keeps to itself (`agent mcp use --skip`), and says why. It carries on past a failure
   and ends with what was signed in, what only had its link printed (`--no-listen`, an SSH
   session) and what wasn't signed in.

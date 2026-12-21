@@ -512,10 +512,10 @@ pub enum Plan {
 }
 
 /// `--all` for one server: sign in what Claude Code uses here and the broker lacks or can't
-/// use; leave ones Claude Code doesn't use here, the ones the broker has and that work (for a
-/// repo's, also when the broker's sign-in for every repo works at the same URL: machines already
-/// reach it), ones brokered at another URL (the owner's to change), and names this machine keeps
-/// to itself.
+/// use for that name and repo (a repo's server is its own sign-in, whatever the broker has for
+/// every repo: another account, often at the same URL); leave ones Claude Code doesn't use here,
+/// the ones the broker has and that work, ones brokered at another URL (the owner's to change),
+/// and names this machine keeps to itself.
 pub fn plan_all(t: &Target, brokered: &[McpBrokered], skip: &[String]) -> Plan {
     if let Some(why) = &t.off {
         return Plan::Skip(why.clone());
@@ -533,18 +533,6 @@ pub fn plan_all(t: &Target, brokered: &[McpBrokered], skip: &[String]) -> Plan {
         )),
         Some(b) if b.status == "ok" => Plan::Skip("brokered and working".into()),
         Some(_) => Plan::SignIn,
-        None if t.repo.is_some()
-            && brokered.iter().any(|b| {
-                b.name == t.name && b.repo.is_none() && b.status == "ok" && same_url(&b.url, &t.url)
-            }) =>
-        {
-            Plan::Skip(format!(
-                "the broker's sign-in for every repo works at this URL (for another account in \
-                 this repo: pooltime agent mcp login {} --repo {})",
-                t.name,
-                t.repo.as_deref().unwrap_or("")
-            ))
-        }
         None => Plan::SignIn,
     }
 }
@@ -1132,9 +1120,10 @@ mod tests {
             brokered("sentry", None, &t.url, "needs_login"),
         ];
         assert_eq!(plan_all(&t, &other, &[]), Plan::SignIn);
-        // A working unbound one at the same URL already serves the repo.
+        // A working sign-in for every repo at the same URL is another account: the repo's
+        // own is still signed in.
         let every = [brokered("sentry", None, &t.url, "ok")];
-        assert!(matches!(plan_all(&t, &every, &[]), Plan::Skip(w) if w.contains("every repo")));
+        assert_eq!(plan_all(&t, &every, &[]), Plan::SignIn);
         let ok = [brokered("sentry", Some(A), &t.url, "ok")];
         assert!(matches!(plan_all(&t, &ok, &[]), Plan::Skip(w) if w.contains("working")));
         let lost = [brokered("sentry", Some(A), &t.url, "needs_login")];
