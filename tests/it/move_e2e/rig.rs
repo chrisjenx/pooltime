@@ -3,10 +3,21 @@
 //! profile per machine, answered by the fake upstream, and real git (a bare "remote" and one
 //! checkout of it per machine). Everything lives under one temporary folder.
 //!
-//! Safety: each profile is `<tmp>/<machine>/.claude-e2e`, passed to every `claude` as
-//! `CLAUDE_CONFIG_DIR`; the real profiles, `~/.pooltime` and the keychain are never named. Each
-//! profile's Claude Code background service is stopped when the rig is dropped, also when a test
-//! fails.
+//! Safety:
+//! - Each profile is `<tmp>/<machine>/.claude-e2e`, passed to every `claude` as
+//!   `CLAUDE_CONFIG_DIR`; no real profile is named.
+//! - Each agent's home folder is `<tmp>/<machine>/home`: every thread of its runtime answers it
+//!   for [`pooltime::config::home_dir`], so what a move reads or writes under the home folder (its
+//!   dependencies and their restore, Deploy's login, `~/.pooltime`) is the temporary one. The
+//!   processes the agents and the rig run (`claude`, `git`) keep the real `HOME`, as
+//!   `claude_compat` does: on macOS the user's keychain is found through it, and a temporary
+//!   `HOME` can make macOS ask to create one. Claude Code's own files go to the temporary
+//!   profile, and it signs in with the token in the profile's settings. Every finished move is checked to have carried no dependencies and written nothing
+//!   into either home.
+//! - Every `claude` call of the rig's own runs off the async workers and is killed after
+//!   [`CLAUDE_TIMEOUT`]; every wait is bounded and fails with a dump of both machines.
+//! - Each profile's Claude Code background service is stopped when the rig is dropped, also when
+//!   a test fails.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -163,6 +174,67 @@ fn tail(p: &Path, n: usize) -> String {
     }
 }
 
+/// How long one `claude` call of the rig's own may take (as the agent's `CLI_TIMEOUT`); it is
+/// killed after it.
+const CLAUDE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Run `claude args` in profile `config` (blocking), killed after `timeout`: its stdout, or why
+/// it failed (it could not run, it failed, or it took too long).
+fn claude_blocking(
+    claude: &Path,
+    config: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    let shown = format!("claude {}", args.join(" "));
+    let mut child = std::process::Command::new(claude)
+        .args(args)
+        .env("CLAUDE_CONFIG_DIR", config)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{shown}: {e}"))?;
+    // Read while it runs, so a full pipe never holds it up.
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = out.read_to_end(&mut s);
+        s
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = err.read_to_end(&mut s);
+        s
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{shown} took longer than {timeout:?} and was killed"
+                ));
+            }
+            Err(e) => return Err(format!("{shown}: {e}")),
+        }
+    };
+    let stdout = reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!(
+            "{shown} failed ({status}): {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
 /// A running agent: its own thread and runtime, as in a process of its own; its log lines go
 /// to its own file.
 struct Running {
@@ -170,7 +242,12 @@ struct Running {
     thread: std::thread::JoinHandle<()>,
 }
 
-fn launch(cfg: AgentConfig, cli: ClaudeCli, log: &Path) -> Running {
+/// Run the agent for `cfg` on its own thread and runtime. Every thread of that runtime (the
+/// blocking ones too) logs to `log` and takes `home` as the home folder
+/// ([`pooltime::config::set_thread_home`]): what the agent derives from the home folder (a move's
+/// dependencies, their restore, Deploy's login, `~/.claude.json`) is the machine's own temporary
+/// one. The processes it runs (`claude`, `git`) keep the real `HOME`.
+fn launch(cfg: AgentConfig, cli: ClaudeCli, log: &Path, home: &Path) -> Running {
     let file = Arc::new(
         std::fs::OpenOptions::new()
             .create(true)
@@ -185,16 +262,18 @@ fn launch(cfg: AgentConfig, cli: ClaudeCli, log: &Path) -> Running {
             .with_writer(file)
             .finish(),
     );
+    let home = home.to_path_buf();
     let (stop, rx) = tokio::sync::oneshot::channel::<()>();
     let thread = std::thread::spawn(move || {
         let _guard = tracing::dispatcher::set_default(&dispatch);
+        pooltime::config::set_thread_home(Some(home.clone()));
         let on_start = dispatch.clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .on_thread_start(move || {
-                // Every thread of this runtime (blocking ones too) logs to this agent's file.
                 std::mem::forget(tracing::dispatcher::set_default(&on_start));
+                pooltime::config::set_thread_home(Some(home.clone()));
             })
             .build()
             .unwrap();
@@ -212,10 +291,12 @@ fn launch(cfg: AgentConfig, cli: ClaudeCli, log: &Path) -> Running {
     Running { stop, thread }
 }
 
-/// One machine: its folder, Claude Code profile, checkout (unless it has none), fleet folder,
-/// agent and log.
+/// One machine: its folder, temporary home, Claude Code profile, checkout (unless it has none),
+/// fleet folder, agent and log.
 pub struct Machine {
     pub name: String,
+    /// The agent's home folder (empty but for what a move writes there).
+    pub home: PathBuf,
     /// Its Claude Code profile (`CLAUDE_CONFIG_DIR`).
     pub config: PathBuf,
     /// Its checkout of the repo `app`, when it has one.
@@ -235,27 +316,36 @@ impl Machine {
     /// Start the agent (it must not be running).
     pub fn start(&mut self) {
         assert!(self.running.is_none());
-        self.running = Some(launch(self.cfg.clone(), self.cli.clone(), &self.log));
+        self.running = Some(launch(
+            self.cfg.clone(),
+            self.cli.clone(),
+            &self.log,
+            &self.home,
+        ));
     }
 
-    /// `claude agents --json --all` in this profile, parsed (an empty list when it fails).
-    pub fn agents(&self) -> Vec<Value> {
-        let out = std::process::Command::new(&self.cli.argv[0])
-            .args(["agents", "--json", "--all"])
-            .env("CLAUDE_CONFIG_DIR", &self.config)
-            .stdin(std::process::Stdio::null())
-            .output();
-        match out {
-            Ok(o) if o.status.success() => serde_json::from_slice(&o.stdout).unwrap_or_default(),
-            _ => Vec::new(),
-        }
+    /// `claude agents --json --all` in this profile, parsed; off the async workers, killed
+    /// after [`CLAUDE_TIMEOUT`].
+    pub async fn agents(&self) -> Result<Vec<Value>, String> {
+        let (claude, config) = (PathBuf::from(&self.cli.argv[0]), self.config.clone());
+        let out = tokio::task::spawn_blocking(move || {
+            claude_blocking(
+                &claude,
+                &config,
+                &["agents", "--json", "--all"],
+                CLAUDE_TIMEOUT,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        serde_json::from_str(&out).map_err(|e| format!("claude agents --json: {e}"))
     }
 
-    /// The session's row in `claude agents` here.
-    pub fn row(&self, sid: &str) -> Option<Value> {
-        self.agents()
-            .into_iter()
-            .find(|r| r["sessionId"] == sid || r["id"].as_str().is_some_and(|j| sid.starts_with(j)))
+    /// The session's row in `claude agents` here: `Err` when the listing failed.
+    pub async fn row(&self, sid: &str) -> Result<Option<Value>, String> {
+        Ok(self.agents().await?.into_iter().find(|r| {
+            r["sessionId"] == sid || r["id"].as_str().is_some_and(|j| sid.starts_with(j))
+        }))
     }
 
     /// Trust `dir` in this profile, as accepting Claude Code's trust prompt there does (it
@@ -278,7 +368,7 @@ impl Machine {
         pooltime::fleet::agent::moves::conversation::find(&self.config, sid)
     }
 
-    fn dump(&self) -> String {
+    async fn dump(&self) -> String {
         let records: Vec<String> = std::fs::read_dir(self.fleet.join("moves"))
             .into_iter()
             .flatten()
@@ -286,11 +376,14 @@ impl Machine {
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .map(|e| format!("{}: {}", e.file_name().to_string_lossy(), read(&e.path())))
             .collect();
+        let agents = match self.agents().await {
+            Ok(rows) => serde_json::to_string_pretty(&rows).unwrap_or_default(),
+            Err(e) => format!("(not listed: {e})"),
+        };
         format!(
             "--- {name}: claude agents\n{agents}\n--- {name}: move records\n{records}\n--- {name}: \
              agent log (last 200 lines)\n{log}\n",
             name = self.name,
-            agents = serde_json::to_string_pretty(&self.agents()).unwrap_or_default(),
             records = records.join("\n"),
             log = tail(&self.log, 200),
         )
@@ -303,14 +396,16 @@ impl Drop for Machine {
             let _ = r.stop.send(());
             let _ = r.thread.join();
         }
-        // The background service this profile started (and its sessions), never another's.
-        let _ = std::process::Command::new(&self.cli.argv[0])
-            .args(["daemon", "stop", "--any"])
-            .env("CLAUDE_CONFIG_DIR", &self.config)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        // The background service this profile started (and its sessions), never another's;
+        // killed if it hangs.
+        if let Err(e) = claude_blocking(
+            Path::new(&self.cli.argv[0]),
+            &self.config,
+            &["daemon", "stop", "--any"],
+            Duration::from_secs(30),
+        ) {
+            eprintln!("{}: stopping Claude Code's service: {e}", self.name);
+        }
     }
 }
 
@@ -455,6 +550,11 @@ impl Rig {
         rig
     }
 
+    /// The handover the session gives now.
+    pub fn handover(&self) -> String {
+        self.handover.lock().unwrap().clone()
+    }
+
     /// The handover the session gives from now on.
     pub fn set_handover(&self, text: &str) {
         *self.handover.lock().unwrap() = text.to_owned();
@@ -494,10 +594,27 @@ impl Rig {
             Some(f) => f.await,
             None => String::new(),
         };
+        let asked: Vec<String> = self
+            .fake
+            .requests_to("/v1/messages")
+            .iter()
+            .rev()
+            .take(6)
+            .map(|r| {
+                let last = r.json()["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .map(|m| m["content"].to_string())
+                    .unwrap_or_default();
+                let cut: String = last.chars().take(600).collect();
+                format!("{:?}: {cut}", r.header("authorization"))
+            })
+            .collect();
         panic!(
-            "{why}\n--- the server's moves\n{moves}\n{}{}",
-            self.laptop.dump(),
-            self.mini.dump()
+            "{why}\n--- the model's last requests (newest first)\n{}\n--- the server's moves\n{moves}\n{}{}",
+            asked.join("\n"),
+            self.laptop.dump().await,
+            self.mini.dump().await
         );
     }
 
@@ -511,7 +628,7 @@ impl Rig {
         };
         let sid = d.session_id.clone();
         self.wait("the session to answer and wait", SESSION_WAIT, async |r| {
-            let row = r.laptop.row(&sid)?;
+            let row = r.laptop.row(&sid).await.ok()??;
             (row["status"] == "idle").then_some(())
         })
         .await;
@@ -620,6 +737,49 @@ impl Rig {
             },
         )
         .await;
+        self.carried_no_deps(id).await;
+    }
+
+    /// Move `id` carried nothing from outside the checkout (no test asks for dependencies):
+    /// neither machine's record says it did, and neither temporary home was written to.
+    pub async fn carried_no_deps(&self, id: &str) {
+        for m in [&self.laptop, &self.mini] {
+            let Some(rec) = m.record(id) else { continue };
+            let carried = [
+                "deps_summary",
+                "deps_left_out",
+                "deps_differs",
+                "deps_not_compared",
+            ]
+            .iter()
+            .filter(|k| !rec[**k].is_null())
+            .chain(
+                (!rec["deps_written"].is_null()
+                    && rec["deps_written"] != json!({"kept_newer": 0, "replaced": 0}))
+                .then_some(&"deps_written"),
+            )
+            .copied()
+            .collect::<Vec<&str>>();
+            if !carried.is_empty() {
+                self.fail(&format!(
+                    "move {id} carried dependencies on {} ({carried:?}): {rec}",
+                    m.name
+                ))
+                .await;
+            }
+            let written: Vec<String> = std::fs::read_dir(&m.home)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            if !written.is_empty() {
+                self.fail(&format!(
+                    "move {id} wrote into {}'s home folder: {written:?}",
+                    m.name
+                ))
+                .await;
+            }
+        }
     }
 
     /// The session runs on `to` (per `claude agents` there: a row with a process) and is no
@@ -629,13 +789,19 @@ impl Rig {
             .wait(
                 &format!("the session running on {}", to.name),
                 SESSION_WAIT,
-                async |_| to.row(sid).filter(|r| r["pid"].is_number()),
+                async |_| {
+                    to.row(sid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|r| r["pid"].is_number())
+                },
             )
             .await;
         self.wait(
             &format!("the session gone from {}", from.name),
             SESSION_WAIT,
-            async |_| from.row(sid).is_none().then_some(()),
+            async |_| from.row(sid).await.ok()?.is_none().then_some(()),
         )
         .await;
         PathBuf::from(row["cwd"].as_str().unwrap_or_default())
@@ -671,14 +837,31 @@ impl Rig {
         assert_eq!(read(&folder.join("target/out.bin")), "build output\n");
     }
 
-    /// Whether the fake model was asked anything whose last message contains `text`.
-    pub fn model_saw(&self, text: &str) -> bool {
-        self.fake.requests_to("/v1/messages").iter().any(|r| {
-            r.json()["messages"]
-                .as_array()
-                .and_then(|m| m.last())
-                .is_some_and(|m| m.to_string().contains(text))
-        })
+    /// How many requests the fake model has had so far (to look only at later ones).
+    pub fn asked_so_far(&self) -> usize {
+        self.fake.requests_to("/v1/messages").len()
+    }
+
+    /// Whether, after the first `since` requests, `to`'s profile asked the model with the
+    /// resume's own message among the user's: moved from `from` to `to`, with `handover`.
+    /// (Claude Code may add its own user message after it, such as an environment update for
+    /// the new folder.)
+    pub fn resumed_with(&self, since: usize, from: &str, to: &str, handover: &str) -> bool {
+        let token = format!("Bearer e2e-{to}");
+        let moved = format!("[pooltime] This session moved from {from} to {to}.");
+        let carried = format!("Your handover was: {handover}");
+        self.fake
+            .requests_to("/v1/messages")
+            .iter()
+            .skip(since)
+            .filter(|r| r.header("authorization") == Some(token.as_str()))
+            .any(|r| {
+                let body = r.json();
+                body["messages"].as_array().into_iter().flatten().any(|m| {
+                    let text = m["content"].to_string();
+                    m["role"] == "user" && text.contains(&moved) && text.contains(&carried)
+                })
+            })
     }
 }
 
@@ -696,15 +879,18 @@ async fn machine(
     fake: &FakeAnthropic,
 ) -> Machine {
     let base = root.join(name);
+    let home = base.join("home");
     let config = base.join(PROFILE);
     let fleet = base.join("fleet");
+    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&fleet).unwrap();
     std::fs::write(
         config.join("settings.json"),
         json!({"env": {
             "ANTHROPIC_BASE_URL": fake.url(),
-            "ANTHROPIC_AUTH_TOKEN": "e2e",
+            // Each profile's own, so the fake model's requests say which machine asked.
+            "ANTHROPIC_AUTH_TOKEN": format!("e2e-{name}"),
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "DISABLE_AUTOUPDATER": "1",
             "DISABLE_TELEMETRY": "1",
@@ -746,6 +932,7 @@ async fn machine(
         .insert("CLAUDE_CONFIG_DIR".into(), config.to_string_lossy().into());
     Machine {
         name: name.to_owned(),
+        home,
         log: base.join("agent.log"),
         config,
         repo,

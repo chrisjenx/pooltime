@@ -56,10 +56,21 @@ fn moved_refs(repo: &Path, sid: &str) -> String {
     )
 }
 
-/// Move `s` to `to` and follow it to done; the move's id.
+/// Move `s` to `to` and follow it to done, then wait for the resumed session's first message
+/// to reach the model from `to`'s profile: the resume's own note, with the handover the session
+/// gave when it was wound down. The move's id.
 async fn move_done(rig: &Rig, s: &Session, to: &str) -> String {
+    let from = if to == "laptop" { "mini-1" } else { "laptop" };
+    let since = rig.asked_so_far();
     let id = rig.start_move(&s.sid, to).await;
     rig.follow(&id, "done").await;
+    let handover = rig.handover();
+    rig.wait(
+        "the resumed session to ask the model with the resume's note and the handover",
+        rig::SESSION_WAIT,
+        async |r| r.resumed_with(since, from, to, &handover).then_some(()),
+    )
+    .await;
     id
 }
 
@@ -90,11 +101,6 @@ async fn e2e_linked_worktree() {
     assert!(
         read(&there.join(".claude/scheduled_tasks.json")).contains("\"c1\""),
         "the schedule did not move"
-    );
-    // It was wound down, and its handover reached the moved session.
-    assert!(
-        rig.model_saw(rig::HANDOVER),
-        "the resume did not carry the handover"
     );
     laptop_worktree_gone(&rig, &s, &wt);
     assert_eq!(
@@ -143,8 +149,13 @@ async fn e2e_detached_head() {
         there.display()
     );
     rig.has_wip(&there);
-    // The commit only the laptop had came along, checked out as it was.
+    // The commit only the laptop had came along, checked out as it was: detached.
     assert_eq!(git(&there, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(&there, &["branch", "--show-current"]),
+        "",
+        "the detached HEAD came back on a branch"
+    );
     assert_eq!(read(&there.join("local.txt")), "local.txt\n");
     laptop_worktree_gone(&rig, &s, &wt);
     rig.records_closed(&id).await;
@@ -260,9 +271,10 @@ async fn e2e_repo_missing_on_the_target() {
         "{code} {out} {error}"
     );
     // The session was never told, stopped or moved: it runs on the laptop with its work.
-    let row = rig.laptop.row(&s.sid).expect("the session on the laptop");
+    let row = rig.laptop.row(&s.sid).await.unwrap();
+    let row = row.expect("the session on the laptop");
     assert!(row["pid"].is_number(), "the session was stopped: {row}");
-    assert!(rig.mini.row(&s.sid).is_none());
+    assert!(rig.mini.row(&s.sid).await.unwrap().is_none());
     assert_eq!(read(&transcript), before, "the session was told something");
     rig.has_wip_unmoved(&wt);
     assert!(moved_refs(rig.laptop.repo(), &s.sid).is_empty());
@@ -308,10 +320,6 @@ async fn e2e_handover_waits_for_instructions() {
     let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
     assert_eq!(there, rig.mini.repo().join(".claude/worktrees/feat"));
     rig.has_wip(&there);
-    assert!(
-        rig.model_saw(handover),
-        "the resume did not carry the handover"
-    );
     laptop_worktree_gone(&rig, &s, &wt);
     rig.records_closed(&id).await;
 }

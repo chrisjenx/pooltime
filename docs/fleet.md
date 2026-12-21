@@ -1651,9 +1651,12 @@ Claude Code changes:
 POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
 ```
 
-They need `claude` on `PATH` and take a few minutes, one test at a time. They start Claude Code's
-background service for each temporary profile and stop it at the end; your own profiles,
-`~/.pooltime` and the keychain are never used. The files go as a pack through the server: the
+They need `claude` on `PATH` and take about 15 minutes, one test at a time. They start Claude Code's
+background service for each temporary profile and stop it at the end. Each agent also has a
+temporary home folder for everything pooltime derives from it (a move's dependencies and their
+restore, Deploy's login), and each move is checked to have carried no dependencies and written
+nothing there; only the `claude` and `git` processes see your real `HOME` (Claude Code's own files
+go to the temporary profile). Your own profiles and `~/.pooltime` are never used. The files go as a pack through the server: the
 agents run without `[shell]`, since rsync over fleet SSH needs a real SSH server. A failure prints
 the server's moves and, for both machines, `claude agents`, the move records and the agent's log.
 The Claude Code compat CI job runs them too, against the latest Claude Code.
