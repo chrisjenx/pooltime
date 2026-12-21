@@ -88,7 +88,7 @@ pub(super) async fn report_answer(
         .map_err(|_| store_failed())?;
     Ok(ReportAnswer {
         assistant: Some(summary),
-        update: None,
+        ..ReportAnswer::default()
     })
 }
 

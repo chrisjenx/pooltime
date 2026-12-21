@@ -30,11 +30,18 @@ Placeholders used here: `mini-1` is the host that runs the pool and the fleet se
 | pool (`pooltime serve`) | `http://127.0.0.1:3460` | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`: inference for Claude Code | `proxy_key`, or a machine's own key from the fleet (`/v1/models` is open) |
 | | | `/`, `/assets/*`, `/api/*`, `/mcp`: dashboard, management API, MCP | local key, and only with a `127.0.0.1` / `localhost` `Host`; `/api/*` also takes the [remote admin key](#manage-a-pool-on-another-machine) under any `Host` |
 | | | `/health` | none |
-| fleet server (`pooltime server run`, or `[fleet]` in the pool) | `https://127.0.0.1:3470` | `/fleet/v1/*`: agents, views, the phone app, and (admin tokens) the pool through `/fleet/v1/pool/*` | join codes, then bearer tokens per machine / view; TLS with the server's own self-signed certificate |
+| fleet server (`pooltime server run`, or `[fleet]` in the pool) | `https://127.0.0.1:3470` | `/fleet/v1/*`: agents, views, the phone app, (admin tokens) the pool through `/fleet/v1/pool/*`, and (machine tokens) the machines' inference through `/fleet/v1/inference/*` | join codes, then bearer tokens per machine / view; TLS with the server's own self-signed certificate |
+| a fleet machine's inference relay (`pooltime agent run`) | `http://127.0.0.1:3466` | `/v1/*`, `/health`: its own Claude Code's inference, passed on to the fleet server | loopback only (loopback `Host`, no `Origin`); the pool checks the key Claude Code sends |
 
 The phone app needs only the fleet server: its chat and pool tabs go through
-`/fleet/v1/pool/*` with an admin token. Remote machines need the fleet server, and the pool's
-inference paths if their Claude Code should use your pool (`[fleet] inference_url`).
+`/fleet/v1/pool/*` with an admin token. Remote fleet machines need only the fleet server too: when
+it runs inside the pool and `[fleet] inference_url` is set, each machine's agent carries its
+Claude Code's inference to the pool through `/fleet/v1/inference/*`, over the server's TLS, so
+inference never crosses the network as plain HTTP (an intrusion prevention system inspecting
+plain HTTP can mistake code in a request for an attack and reset the connection). See
+[Inference over the fleet server's TLS](fleet.md#inference-over-the-fleet-servers-tls). The
+pool's own inference port is needed on the network only by machines outside the fleet, and by
+agents older than the relay.
 
 ## Path 1: Tailscale or another mesh VPN
 
@@ -91,9 +98,14 @@ advertise = ["mini-1.example-tailnet.ts.net"]
 
 A changed `--advertise` list makes a new certificate: every machine and view must join again.
 
-### 3. The pool's inference on the tailnet (only for remote machines)
+### 3. The pool's inference on the tailnet (only for machines outside the fleet)
 
-Remote fleet machines' Claude Code talks to the pool directly over HTTP. Inside the tailnet that
+Fleet machines don't need this: their inference goes through the fleet server (step 2), over its
+TLS. Set `[fleet] inference_url` to the pool's tailnet URL anyway (below): it gives each joining
+machine its pool key and tells it which profiles use this pool. Open the pool's own port only for
+machines that aren't in the fleet, or run a pooltime older than the relay.
+
+Such machines' Claude Code talks to the pool directly over HTTP. Inside the tailnet that
 traffic is already encrypted. The pool checks that a loopback-bound pool is called with a loopback
 `Host`, so `tailscale serve --tcp` does not work for it: bind the Tailscale address instead. A
 non-loopback `host` needs a `proxy_key` (`pooltime connect` creates one; the daemon refuses to start
@@ -113,7 +125,9 @@ machine where you manage the pool, use `"0.0.0.0"` and let only `tailscale0` rea
 its firewall. To manage it from another machine, see
 [Manage a pool on another machine](#manage-a-pool-on-another-machine). Moving a whole pool to such a host: [pool move runbook](pool-move-runbook.md).
 With `inference_url` set, each machine that joins gets its own key, written into its Claude Code
-`settings.json` by `agent join`.
+`settings.json` by `agent join`; its agent then moves that profile to its relay, so inference goes
+over the fleet server's TLS. With only fleet machines using the pool, keep `host` on loopback and
+set just `inference_url`.
 
 ### 4. Join over the tailnet
 
@@ -140,7 +154,8 @@ reach pooltime, tag the host and grant the two ports. In the tailnet policy file
 ```
 
 Then tag the host (`tailscale up --advertise-tags=tag:pooltime`, or in the admin console). Leave
-out `tcp:3460` if no remote machine uses the pool's inference. Rules add up: this restricts access
+out `tcp:3460` if no machine outside the fleet uses the pool's inference (fleet machines use
+3470). Rules add up: this restricts access
 only once the default allow-everything rule is gone, so replace it with rules for what else you use
 (SSH to the minis, for example).
 
@@ -160,7 +175,7 @@ Use this when devices can't be on a VPN. The proxy listens on 443 on the interne
 pooltime on loopback.
 
 > **Security.** This puts pooltime on the public internet. Expose only `/fleet/v1/*` (and,
-> if remote machines use your pool, the inference paths `/v1/*` behind a key). **Never expose the
+> if machines outside the fleet use your pool, the inference paths `/v1/*` behind a key). **Never expose the
 > dashboard, management API or MCP** (`/`, `/api/*`, `/assets/*`, `/mcp`): they are for loopback
 > only. Keep pooltime updated, rate limit at the proxy, and revoke lost devices at once
 > (`pooltime server revoke NAME`). Anyone with a valid join code within its 10 minutes can join:
@@ -185,7 +200,9 @@ There are two ways to proxy the fleet server:
   who got a root onto the device) could read the token; a pinned code trusts only the server's own
   certificate. Prefer 2a or a mesh VPN where you can.
 
-The pool's inference paths are plain HTTP behind the proxy, so they always use termination (2b).
+Fleet machines' inference goes through `/fleet/v1/inference/*` like the rest of the fleet API, so
+it takes whichever way the fleet server is proxied. The pool's own inference paths (for machines
+outside the fleet) are plain HTTP behind the proxy, so they always use termination (2b).
 
 ### 2a. TLS passthrough (pinned codes keep working)
 
@@ -510,8 +527,10 @@ the fleet.
 
 #### The pool's inference behind the proxy
 
-Only needed when remote fleet machines should use your pool; the phone doesn't need it. The pool
-stays on loopback; the proxy sends it a loopback `Host` (above). Then:
+Only needed when machines outside the fleet should use your pool; fleet machines go through
+`/fleet/v1/inference/*` (just set `[fleet] inference_url`, step 2 below, so they get their keys),
+and the phone doesn't need it. The pool stays on loopback; the proxy sends it a loopback `Host`
+(above). Then:
 
 1. **Make sure the pool has a `proxy_key`.** A loopback pool without one accepts any request,
    and behind a proxy that means anyone on the internet. `pooltime connect` creates the key; check
@@ -532,7 +551,7 @@ strip that header at the proxy.
 
 | Path | On a mesh VPN | On the public internet |
 |---|---|---|
-| fleet `/fleet/v1/*` | yes | yes, behind a proxy with rate limiting, pooltime kept up to date |
+| fleet `/fleet/v1/*` (fleet machines' inference included) | yes | yes, behind a proxy with rate limiting, pooltime kept up to date |
 | pool `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models` | yes, with `proxy_key` | only behind TLS, with `proxy_key` set, rate limited |
 | pool `/health` | harmless | no need: leave it off the proxy |
 | pool `/api/*` with the remote admin key | yes, from your own machines | **never** |
@@ -674,8 +693,9 @@ Setting this up for a user? Follow this decision tree, and stop to ask the human
 Never print tokens, join codes meant for other devices, `~/.pooltime/run/*.key`, `proxy_key`,
 `remote-admin.toml`, `remote-pool.toml` or `config.toml` contents.
 
-1. **Ask what they want reachable:** only the fleet and phone (most people), or also the pool's
-   inference for remote machines.
+1. **Ask what they want reachable:** only the fleet and phone (most people; fleet machines'
+   inference goes through the fleet server, so `[fleet] inference_url` is all they need), or also
+   the pool's inference for machines outside the fleet.
 2. **Detect Tailscale:** `tailscale status --json`. If it succeeds and `.BackendState` is
    `"Running"`, use path 1: read `.Self.DNSName` (drop the final dot) and
    `tailscale ip -4`. If Tailscale is installed but not running or logged out, ask the human to
@@ -684,8 +704,9 @@ Never print tokens, join codes meant for other devices, `~/.pooltime/run/*.key`,
 3. **Path 1 commands:** `pooltime server service install --advertise <dnsname>` and
    `tailscale serve --bg --tcp=3470 tcp://localhost:3470`; or the `[fleet]` keys in config.toml
    with `pooltime service restart` when the fleet server runs inside the pool (needed for the
-   phone's chat and pool tabs). For inference: `host = "<tailscale ip>"`, `[fleet] inference_url`,
-   then `pooltime service install`. Offer the ACL snippet; the human applies it in the admin
+   phone's chat and pool tabs, and fleet machines' inference). For fleet machines' inference:
+   `[fleet] inference_url = "http://<dnsname>:3460"` and `pooltime service restart`; only for
+   machines outside the fleet also `host = "<tailscale ip>"`, then `pooltime service install`. Offer the ACL snippet; the human applies it in the admin
    console.
 4. **Path 2:** ask for the domain, the Let's Encrypt email, and whether they already run Traefik,
    Caddy or nginx (use theirs). Ask the human to create the DNS records and forward ports 443/80;

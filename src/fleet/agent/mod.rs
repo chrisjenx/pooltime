@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod files;
 pub mod images;
 pub mod inbox;
+pub mod inference;
 pub mod instance;
 pub mod judge;
 pub mod ledger;

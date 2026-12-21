@@ -1137,6 +1137,11 @@ pub async fn serve(
     router: axum::Router,
 ) -> std::io::Result<()> {
     let acceptor = TlsAcceptor::from(tls);
+    // Dropped with this loop (the pool's daemon hands off to a newer generation, or stops):
+    // every open connection then finishes what it is serving and takes no new request, so a
+    // machine's next inference call opens a connection to the server that serves now rather
+    // than reaching this one's pool on an old HTTP/2 connection.
+    let (_open, closing) = watch::channel(());
     loop {
         // Transient errors (ECONNABORTED, EMFILE) must not end the loop and take the server down.
         let tcp = match listener.accept().await {
@@ -1152,16 +1157,24 @@ pub async fn serve(
         };
         let acceptor = acceptor.clone();
         let service = TowerToHyperService::new(router.clone());
+        let mut closing = closing.clone();
         tokio::spawn(async move {
             let Ok(Ok(stream)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
             else {
                 return;
             };
-            // With upgrades: port tunnels are websockets.
-            let _ = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                .await;
+            // With upgrades: port tunnels are websockets (an upgraded connection has left
+            // hyper, so closing never cuts one).
+            let builder = Builder::new(TokioExecutor::new());
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+            let mut conn = std::pin::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => return,
+                // Only ever an error: the sender is never used, only dropped.
+                _ = closing.changed() => conn.as_mut().graceful_shutdown(),
+            }
+            let _ = conn.await;
         });
     }
 }

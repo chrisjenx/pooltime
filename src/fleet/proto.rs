@@ -15,6 +15,16 @@ pub const VERSION_HEADER: &str = "x-pooltime-fleet";
 /// (an older server) commands are handed out once and never again, so an agent need not dedup.
 pub const ACKS_HEADER: &str = "x-pooltime-fleet-acks";
 
+/// Where a machine sends its Claude Code's inference for the pool the server runs in:
+/// `<INFERENCE_PATH>/v1/messages` and so on (machine tokens only). See
+/// [`crate::fleet::agent::inference`].
+pub const INFERENCE_PATH: &str = "/fleet/v1/inference";
+
+/// On an inference relay call: the `Authorization` Claude Code sent (its pool key), moved aside so
+/// `Authorization` can carry the machine's fleet token. The server puts it back before the pool
+/// sees the request.
+pub const CLIENT_AUTH_HEADER: &str = "x-pooltime-client-authorization";
+
 /// Capability name an agent lists for each command kind it can run.
 pub mod capability {
     pub const DISPATCH: &str = "dispatch";
@@ -1529,6 +1539,11 @@ pub struct ReportAnswer {
     /// The pooltime version the fleet wants its machines on. Left out by older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<FleetUpdate>,
+    /// The server relays inference to the pool it runs in ([`INFERENCE_PATH`]), so machines
+    /// point their Claude Code at their agent's loopback relay. Left out (false) by older
+    /// servers and by a server that runs in no pool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inference_relay: bool,
 }
 
 /// Which pooltime version a fleet's machines follow (`pooltime server update-policy`).
@@ -2800,6 +2815,7 @@ mod tests {
     fn report_answer_carries_machine_assistant() {
         let answer = ReportAnswer {
             update: None,
+            inference_relay: false,
             assistant: Some(MachineAssistant {
                 needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
                 paused: false,

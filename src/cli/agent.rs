@@ -2455,6 +2455,19 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                     }
                 }
             }
+            // Without the agent nothing listens on the inference relay: profiles using it go back
+            // to the pool's own URL.
+            if !print {
+                if let Ok(cfg) = AgentConfig::load(&dir) {
+                    let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                    for d in agent::inference::restore_direct(&cfg, env_dir, Some(&paths.home)) {
+                        println!(
+                            "{} uses the pool's own URL again (the inference relay is gone with the agent)",
+                            d.join("settings.json").display()
+                        );
+                    }
+                }
+            }
             // Without the agent nothing keeps the broker's entries working: give them back.
             if let Err(e) = unbroker_all(&dir) {
                 eprintln!("warning: brokered MCP servers not given back: {e:#}");

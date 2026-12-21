@@ -443,6 +443,26 @@ pub async fn run(
         .parent()
         .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
     let endpoints = super::profiles::pool_endpoints(&cfg, &pooltime_home);
+    // The inference relay, for a machine joined to a pool: Claude Code's inference goes over the
+    // server's TLS. Without it (off, or its port taken) profiles keep the pool's own URL.
+    let relay = start_relay(&cfg).await;
+    let relay_switch = super::inference::Switch::new(
+        &cfg,
+        profiles.all().iter().map(|p| p.dir.clone()).collect(),
+        Some(&pooltime_home),
+        relay.is_some(),
+    );
+    let relay_task = async {
+        match relay {
+            Some((r, listener)) => {
+                if let Err(e) = r.serve(listener).await {
+                    tracing::error!("inference relay stopped: {e}");
+                }
+                std::future::pending().await
+            }
+            None => std::future::pending().await,
+        }
+    };
     let resend = Arc::new(Notify::new());
     let tracker = Mutex::new(Tracker::default());
     let refs = Arc::new(ClientRefs::default());
@@ -455,6 +475,26 @@ pub async fn run(
         }
     }
     let updates = Arc::new(super::update::Shared::default());
+    {
+        // An older pooltime knows nothing of the inference relay: before the agent restarts onto
+        // one (a fleet pinned to an older version), profiles go back to the pool's own URL.
+        let (cfg, dirs, home) = (
+            cfg.clone(),
+            profiles
+                .all()
+                .iter()
+                .map(|p| p.dir.clone())
+                .collect::<Vec<_>>(),
+            pooltime_home.clone(),
+        );
+        updates.on_downgrade(move || {
+            if let Some(mut s) =
+                super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false)
+            {
+                s.apply(Some(false));
+            }
+        });
+    }
     let peers = match super::peers::ProcessSpawner::new() {
         Ok(spawner) => peer_manager(
             &cfg,
@@ -501,7 +541,8 @@ pub async fn run(
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref()) => {}
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), relay_switch) => {}
+        _ = relay_task => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
@@ -517,6 +558,40 @@ pub async fn run(
     }
     tracing::info!("agent stopped");
     Ok(())
+}
+
+/// The inference relay and its listener, when `[inference] relay` is on and the machine joined
+/// a pool; `None` (logged) when it can't listen.
+async fn start_relay(
+    cfg: &AgentConfig,
+) -> Option<(super::inference::Relay, tokio::net::TcpListener)> {
+    if !cfg.inference.relay || cfg.gateway_url.is_none() {
+        return None;
+    }
+    let relay = match super::inference::Relay::new(cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("inference relay off: {e:#}");
+            return None;
+        }
+    };
+    match super::inference::bind(cfg.inference.port).await {
+        Ok(l) => {
+            tracing::info!(
+                port = cfg.inference.port,
+                "inference relay listening on 127.0.0.1"
+            );
+            Some((relay, l))
+        }
+        Err(e) => {
+            tracing::warn!(
+                port = cfg.inference.port,
+                "inference relay off: cannot listen on 127.0.0.1 ({e}); profiles keep the pool's \
+                 own URL (set another [inference] port in agent.toml)"
+            );
+            None
+        }
+    }
 }
 
 /// What the move drivers need: the profiles (the default first), the repos and the server.
@@ -565,7 +640,12 @@ async fn report_loop(
     updates: &super::update::Shared,
     moves: &super::moves::Moves,
     peers: Option<&Arc<super::peers::PeerManager>>,
+    mut relay_switch: Option<super::inference::Switch>,
 ) {
+    // A relay that can't listen gives back the profiles a run before left on it, at once.
+    if let Some(s) = &mut relay_switch {
+        s.apply(None);
+    }
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
         host: hostname(&cfg.machine).await,
@@ -665,8 +745,11 @@ async fn report_loop(
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
                     match post_report(link, &report).await {
-                        Ok((assistant, update)) => {
+                        Ok((assistant, update, relays)) => {
                             updates.answer(update);
+                            if let Some(s) = &mut relay_switch {
+                                s.apply(relays);
+                            }
                             // Never fails or delays the loop: a write that fails is tried again
                             // with the next answer.
                             if let Err(e) = status_cache
@@ -2233,6 +2316,7 @@ async fn post_report(
 ) -> anyhow::Result<(
     Option<crate::fleet::proto::MachineAssistant>,
     super::update::Heard,
+    Option<bool>,
 )> {
     let resp = link
         .send(
@@ -2243,14 +2327,26 @@ async fn post_report(
         )
         .await?;
     // An older server, with the assistant off.
-    if resp.status() == reqwest::StatusCode::NO_CONTENT {
-        return Ok((None, super::update::Heard::Older));
+    let status = resp.status();
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok((
+            None,
+            super::update::Heard::Older,
+            super::inference::answer_relays(status, &[]),
+        ));
     }
     // The report itself went through: a body that cannot be read is only "no summary", and says
-    // nothing about the fleet's version (the last target stays).
+    // nothing about the fleet's version (the last target stays) or the relay (the route stays).
     match resp.bytes().await {
-        Ok(body) => Ok(super::status_cache::decode_answer(&body)),
-        Err(_) => Ok((None, super::update::Heard::Unreadable)),
+        Ok(body) => {
+            let (assistant, heard) = super::status_cache::decode_answer(&body);
+            Ok((
+                assistant,
+                heard,
+                super::inference::answer_relays(status, &body),
+            ))
+        }
+        Err(_) => Ok((None, super::update::Heard::Unreadable, None)),
     }
 }
 
