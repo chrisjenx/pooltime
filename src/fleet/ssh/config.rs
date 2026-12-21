@@ -181,6 +181,11 @@ pub struct RenderOpts<'a> {
     pub known_hosts: &'a Path,
     /// This machine's own fleet name: left out.
     pub me: Option<&'a str>,
+    /// This machine is marked `local` (the owner's laptop).
+    pub me_local: bool,
+    /// The fleet server said where machines are: without, no local machines line is written
+    /// (so the laptop the guard names is kept).
+    pub locations: bool,
     /// Names the user's `~/.ssh/config` already has entries for: only the alias is ours.
     pub taken: &'a BTreeSet<String>,
 }
@@ -221,6 +226,24 @@ pub fn render(hosts: &[SshHost], o: &RenderOpts<'_>) -> Rendered {
     all.dedup();
     r.config
         .push_str(&format!("{MACHINES_LINE}{}\n", all.join(" ")));
+    // The ones marked `local` (the owner's laptop), for the `secrets add` rules ([`fleet_locals`]).
+    let local = Some(crate::fleet::proto::MachineLocation::Local);
+    let mut locals: Vec<&str> = sorted
+        .iter()
+        .filter(|(h, _)| h.location == local)
+        .map(|(h, _)| h.name.as_str())
+        .collect();
+    if let Some(me) =
+        o.me.filter(|m| o.me_local && crate::fleet::server::auth::valid_name(m))
+    {
+        locals.push(me);
+    }
+    locals.sort_unstable();
+    locals.dedup();
+    if o.locations {
+        r.config
+            .push_str(&format!("{LOCALS_LINE}{}\n", locals.join(" ")).replace(": \n", ":\n"));
+    }
     let sorted: Vec<(&SshHost, String)> = sorted
         .into_iter()
         .filter(|(h, _)| o.me != Some(h.name.as_str()))
@@ -273,6 +296,23 @@ pub fn render(hosts: &[SshHost], o: &RenderOpts<'_>) -> Rendered {
 
 /// The header line of the generated config that lists every fleet machine taking shells.
 const MACHINES_LINE: &str = "# pooltime fleet machines: ";
+
+/// The header line of the generated config that lists the fleet machines marked `local`.
+const LOCALS_LINE: &str = "# pooltime local machines: ";
+
+/// The fleet machines marked `local` a generated config lists (this one included), sorted;
+/// `None` when `text` isn't one, or was written before it listed them.
+pub fn fleet_locals(text: &str) -> Option<Vec<String>> {
+    text.lines()
+        .take(10)
+        .find_map(|l| l.strip_prefix(LOCALS_LINE.trim_end()))
+        .map(|rest| {
+            rest.split_whitespace()
+                .filter(|n| crate::fleet::server::auth::valid_name(n))
+                .map(str::to_owned)
+                .collect()
+        })
+}
 
 /// The fleet machines a generated config lists (this one included), sorted; none when `text`
 /// isn't one.
@@ -408,6 +448,7 @@ mod tests {
             name: name.into(),
             host_key: key(name),
             online: true,
+            location: None,
         }
     }
 
@@ -432,6 +473,8 @@ mod tests {
                 pooltime_home: None,
                 known_hosts: &kh,
                 me: Some("laptop"),
+                me_local: false,
+                locations: false,
                 taken: &taken,
             },
         );
@@ -472,6 +515,69 @@ mod tests {
     }
 
     #[test]
+    fn the_machines_marked_local_are_listed_for_the_guard() {
+        use crate::fleet::proto::MachineLocation::{Local, Remote};
+        let kh = PathBuf::from("/home/user/.pooltime/ssh/known_hosts");
+        let at = |hosts: &[SshHost], me: Option<&str>, me_local: bool| {
+            render(
+                hosts,
+                &RenderOpts {
+                    exe: Path::new("/usr/local/bin/pooltime"),
+                    pooltime_home: None,
+                    known_hosts: &kh,
+                    me,
+                    me_local,
+                    locations: true,
+                    taken: &BTreeSet::new(),
+                },
+            )
+            .config
+        };
+        let with = |name: &str, l| SshHost {
+            location: Some(l),
+            ..host(name)
+        };
+        // Seen from a mini: the laptop is another host, marked local.
+        let c = at(
+            &[
+                with("laptop", Local),
+                with("mini-2", Remote),
+                host("mini-3"),
+            ],
+            Some("mini-1"),
+            false,
+        );
+        assert_eq!(fleet_locals(&c), Some(vec!["laptop".to_owned()]));
+        // Seen from the laptop itself, which the hosts leave out.
+        let c = at(&[host("mini-1")], Some("laptop"), true);
+        assert_eq!(fleet_locals(&c), Some(vec!["laptop".to_owned()]));
+        // None marked, or several: listed as they are.
+        assert_eq!(
+            fleet_locals(&at(&[host("mini-1")], Some("m"), false)),
+            Some(vec![])
+        );
+        let c = at(&[with("a", Local), with("b", Local)], None, false);
+        assert_eq!(fleet_locals(&c), Some(vec!["a".to_owned(), "b".to_owned()]));
+        // A server that doesn't say where machines are: not known.
+        let c = render(
+            &[with("laptop", Local)],
+            &RenderOpts {
+                exe: Path::new("/usr/local/bin/pooltime"),
+                pooltime_home: None,
+                known_hosts: &kh,
+                me: None,
+                me_local: false,
+                locations: false,
+                taken: &BTreeSet::new(),
+            },
+        )
+        .config;
+        assert_eq!(fleet_locals(&c), None);
+        // A config from before the line: not known.
+        assert_eq!(fleet_locals("# pooltime fleet machines: a b\n"), None);
+    }
+
+    #[test]
     fn pooltime_home_and_odd_paths_are_quoted() {
         let taken = BTreeSet::new();
         let kh = PathBuf::from("/tmp/a b/known_hosts");
@@ -482,6 +588,8 @@ mod tests {
                 pooltime_home: Some(Path::new("/tmp/a b")),
                 known_hosts: &kh,
                 me: None,
+                me_local: false,
+                locations: false,
                 taken: &taken,
             },
         );
@@ -525,6 +633,8 @@ mod tests {
                 pooltime_home: None,
                 known_hosts: &kh,
                 me: None,
+                me_local: false,
+                locations: false,
                 taken: &taken,
             },
         );

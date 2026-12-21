@@ -287,11 +287,40 @@ pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app
   the unlock doesn't stop it before the lock: pooltime ignores it, and runs the `bw` steps in a
   process group of their own, which the terminal's Ctrl-C doesn't reach. Locking locks your `bw` everywhere: a `BW_SESSION`
   exported in another shell stops working then, so unlock there again. With no terminal (no
-  `BW_SESSION`, stdin not a terminal and no terminal to ask on, as in a Claude session), `add`
-  stops at once, before asking anything: run it in your own terminal, or set `BW_SESSION` first.
-  pooltime never stores a session. Values
+  `BW_SESSION`, stdin not a terminal and no terminal to ask on, as over `pooltime ssh`), `add`
+  reads every value from stdin first, then unlocks only with Touch ID: it runs `bw unlock --raw`
+  with nothing on its stdin (so a password prompt can never get a value) and without
+  `BW_NOINTERACTION` (with it, `bw` skips the desktop app's unlock). When `bw` asks for the
+  master password instead (biometric unlock off, the desktop app not running, or Touch ID
+  declined), or nobody approves Touch ID within a minute, `add` stops it and says
+  `unlock Bitwarden on <machine> or run this at its terminal`, adding nothing. It never reads a
+  password from stdin. After its own unlock, a `bw lock` waits in a process group of its own, so
+  the vault is locked again even when `add` is killed partway, as when the `pooltime ssh` it runs
+  under is dropped: it first waits for the `bw` steps still running (each in a group of its own,
+  so they outlive `add`) to end, up to 30 seconds, then kills what is left, locks, and checks
+  with `bw status` that the vault is locked (locking once more if not). pooltime never stores a
+  session. Values
   reach `bw` only on its stdin, never on argv, the environment, a file or a message, and what
   `bw` prints back (the new item) is never shown.
+
+**Adding a key from a session, on your laptop.** A session on any fleet machine that needs a key
+Deploy lacks asks you first (an `AskUserQuestion`), every time, and never while you are away: an
+unanswered Touch ID prompt only waits. Once you say yes, it adds the key on your laptop, the
+machine `fleet_machines` lists as `local` (set with `pooltime agent set --location local`
+there), through the fleet's SSH tunnel, the value on stdin only, never in argv, a file or an
+environment variable, and piped from the command that made it, never typed into the
+conversation:
+
+```sh
+<command printing the value> | pooltime ssh <laptop> -- pooltime secrets add Deploy NAME
+```
+
+A session on the laptop itself runs the same without `pooltime ssh <laptop> --` (a machine
+can't open a shell to itself). You only approve the Touch ID prompt on the laptop. With no
+`local` machine, or several, the session asks which one is yours; with no value of its own, it
+asks you to add the key yourself. Values are one line each (a key file goes in with `--file`, on
+the laptop). The laptop must take shells from the session's machine (its `[shell] allow_from`). The [fleet rule](fleet.md#kept-per-machine) tells sessions this,
+and the [guard rules](#guard-rules) let exactly this command through once you said yes.
 
 **Several projects.** Give each project its own collection (`Deploy-app`, `Deploy-site`) when
 their keys share names, such as two different `PLAY_STORE_KEY`s, and grant the fleet account
@@ -389,7 +418,16 @@ against them:
   (it sends the fleet's login to the fleet server; you run it, at your own terminal), and
   `pooltime secrets setup` (which replaces that login) unless you asked for that exact action.
 - `soft_deny`, too: `pooltime secrets add` (writing keys to your own Bitwarden) unless you asked
-  to add that exact key.
+  for, or said yes to, adding that exact key; over `ssh`, to any machine but your laptop, or with
+  the value in argv, a file or an environment variable rather than on stdin.
+- `allow`, too: piping a key's value from the command that made it, on stdin, to `pooltime
+  secrets add <collection> NAME` on your laptop, once you said yes in that conversation to adding
+  it. The SSH `hard_deny` makes the same one exception. Both name the laptop: the one fleet
+  machine marked `local` (`pooltime agent set --location local` on it), as in `on the owner's
+  laptop (laptop, the fleet machine marked local; from another machine through pooltime ssh
+  laptop --)`. With none marked, or several, they say nothing goes over `ssh` and to ask you.
+  `pooltime ssh setup` (and `pooltime secrets guard`, from the machine list `pooltime ssh` wrote
+  last) brings the name up to date in place, as it does the SSH rules' machine list.
 - `hard_deny`: reading or copying the login or `bw`'s state (`~/.pooltime/secrets`) other than through
   pooltime's own commands (`pooltime secrets run`, `list`, `setup` and `guard`, and `pooltime
   agent doctor`), or pointing `bw` at it (`BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw`).
@@ -425,7 +463,9 @@ command run there over `ssh` is judged like one run here; see
 [Sessions and the classifier](fleet.md#sessions-and-the-classifier). A deny rule can't reach a
 remote file, so their `hard_deny` is what covers `ssh mini-1 cat ~/.pooltime/secrets/creds`.
 `pooltime ssh setup` adds all the guard rules too. Secrets reach other machines only through
-`pooltime secrets` and the Deploy collection, never over SSH.
+`pooltime secrets` and the Deploy collection, never over SSH, with one exception: a key you said
+yes to, on stdin to `pooltime secrets add` on your laptop (see
+[Commands](#commands)).
 
 How they are added:
 

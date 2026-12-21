@@ -53,11 +53,13 @@ pub enum SecretsCmd {
     /// Run a command with a collection's keys in its environment, its output masked.
     Run(RunArgs),
     /// Add keys (typed in, or from env files) and small files (a key file, up to 2 KiB) to a
-    /// collection with your own Bitwarden: BW_SESSION when set, else, only at a terminal, it
-    /// unlocks Bitwarden itself (Touch ID or your master password) and locks it again when done;
-    /// with no terminal (a script, a Claude session), set BW_SESSION first. The session is
-    /// never stored. What a move that found secrets missing from Deploy asks you to run. Values
-    /// reach bw only on its stdin; an item already there is left as it is.
+    /// collection with your own Bitwarden: BW_SESSION when set, else it unlocks Bitwarden itself
+    /// (Touch ID or, at a terminal, your master password) and locks it again when done; with no
+    /// terminal (over pooltime ssh, the value piped in) only Touch ID, through the Bitwarden
+    /// desktop app, never a password. The session is never stored. What a move that found
+    /// secrets missing from Deploy asks you to run, and what a session runs on your laptop
+    /// through the tunnel once you said yes. Values reach bw only on its stdin; an item already
+    /// there is left as it is.
     Add(AddArgs),
     /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
     /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
@@ -109,9 +111,14 @@ pub struct AddArgs {
 /// stdin when it is not a terminal), then adds with the owner's `bw`, unlocking it here when
 /// `BW_SESSION` isn't set.
 fn add_with(a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
+    let bw_bin = bw::find_bw().ok_or_else(|| anyhow!(bw::INSTALL_HINT))?;
+    add_using(bw_bin, a, home, private_state)
+}
+
+/// [`add_with`] with the `bw` at `bw_bin`.
+fn add_using(bw_bin: PathBuf, a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
     use crate::secrets::add;
     use std::io::IsTerminal;
-    let bw_bin = bw::find_bw().ok_or_else(|| anyhow!(bw::INSTALL_HINT))?;
     let mut spec = add::Spec {
         typed: a.names.clone(),
         ..add::Spec::default()
@@ -140,7 +147,9 @@ fn add_with(a: &AddArgs, home: &Path, private_state: &Path) -> Result<i32> {
         lines = std::io::stdin().lock();
         add::Values::Lines(&mut lines)
     };
-    // bw asks for the master password on the terminal, even when the values came on stdin.
+    // bw asks for the master password on the terminal, even when the values came on stdin;
+    // with none, it unlocks only with Touch ID. Every value is read here, before bw unlock
+    // starts.
     let (access, entries) = add::prepare(
         &spec,
         home,
@@ -278,12 +287,12 @@ fn guard_cmd(paths: &crate::config::Paths, profiles: &[String], check: bool) -> 
             .collect()
     };
     let machines = crate::cli::ssh::known_machines(paths);
-    Ok(guard(
-        &dirs,
-        check,
-        &machines,
-        &mut std::io::stdout().lock(),
-    ))
+    let locals = crate::cli::ssh::known_locals(paths);
+    let fleet = guard::Fleet {
+        machines: &machines,
+        locals: locals.as_deref(),
+    };
+    Ok(guard(&dirs, check, &fleet, &mut std::io::stdout().lock()))
 }
 
 /// What `setup` ends with on a machine that takes the fleet server's login.
@@ -739,12 +748,12 @@ fn guard_hint(dirs: &[PathBuf]) -> Option<String> {
 /// profile lacks them after, or its settings can't be read or written; with `check`, also when an
 /// allow rule lets `pooltime secrets run` skip the classifier (without, that is reported only:
 /// the rules can't fix it).
-fn guard(dirs: &[PathBuf], check: bool, machines: &[String], out: &mut dyn Write) -> i32 {
+fn guard(dirs: &[PathBuf], check: bool, fleet: &guard::Fleet, out: &mut dyn Write) -> i32 {
     let mut code = 0;
     for dir in dirs {
         let settings = settings_of(dir);
         if !check {
-            match guard::install_with(&settings, machines) {
+            match guard::install_fleet(&settings, fleet) {
                 Ok(done) => {
                     let _ = writeln!(out, "{}", installed_line(&settings, done));
                 }
@@ -913,11 +922,11 @@ pub fn shell_guard_checks(
         .collect()
 }
 
-/// Adds the guard rules to the profile at `dir`, the SSH rules naming `machines`: the line
-/// saying what happened.
-pub fn guard_install(dir: &Path, machines: &[String]) -> String {
+/// Adds the guard rules to the profile at `dir`, naming what `fleet` says (its machines, its
+/// laptop): the line saying what happened.
+pub fn guard_install(dir: &Path, fleet: &guard::Fleet) -> String {
     let settings = settings_of(dir);
-    match guard::install_with(&settings, machines) {
+    match guard::install_fleet(&settings, fleet) {
         Ok(done) => format!("✓ {}", installed_line(&settings, done)),
         Err(e) => format!("✗ guard rules not added: {e:#}"),
     }
@@ -1359,7 +1368,7 @@ mod tests {
         assert_eq!(c[0].mark, Mark::Ok, "{text}");
         assert!(text.contains(".claude-a/settings.json: present"), "{text}");
         assert!(
-            text.contains(".claude-b/settings.json: partly (30 of 31"),
+            text.contains(".claude-b/settings.json: partly (31 of 32"),
             "{text}"
         );
         assert_eq!(c[1].mark, Mark::Warn, "{text}");
@@ -1405,7 +1414,10 @@ mod tests {
     fn guard_installs_and_check_exits_non_zero_when_missing() {
         let fx = GuardFx::new(false);
         let mut out = Vec::new();
-        assert_eq!(guard(&fx.dirs(), true, &[], &mut out), 1);
+        assert_eq!(
+            guard(&fx.dirs(), true, &guard::Fleet::default(), &mut out),
+            1
+        );
         assert!(text(&out).contains("missing"), "{}", text(&out));
         assert!(
             !fx.a.join("settings.json").exists(),
@@ -1413,18 +1425,33 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        assert_eq!(guard(&fx.dirs(), false, &[], &mut out), 0);
+        assert_eq!(
+            guard(&fx.dirs(), false, &guard::Fleet::default(), &mut out),
+            0
+        );
         assert!(text(&out).contains("guard rules added"), "{}", text(&out));
         let mut out = Vec::new();
-        assert_eq!(guard(&fx.dirs(), false, &[], &mut out), 0);
+        assert_eq!(
+            guard(&fx.dirs(), false, &guard::Fleet::default(), &mut out),
+            0
+        );
         assert!(text(&out).contains("already present"), "{}", text(&out));
         assert!(!text(&out).contains("added"), "{}", text(&out));
-        assert_eq!(guard(&fx.dirs(), true, &[], &mut Vec::new()), 0);
+        assert_eq!(
+            guard(&fx.dirs(), true, &guard::Fleet::default(), &mut Vec::new()),
+            0
+        );
 
         std::fs::write(fx.b.join("settings.json"), "{ nope").unwrap();
-        assert_eq!(guard(&fx.dirs(), true, &[], &mut Vec::new()), 1);
+        assert_eq!(
+            guard(&fx.dirs(), true, &guard::Fleet::default(), &mut Vec::new()),
+            1
+        );
         let mut out = Vec::new();
-        assert_eq!(guard(&fx.dirs(), false, &[], &mut out), 1);
+        assert_eq!(
+            guard(&fx.dirs(), false, &guard::Fleet::default(), &mut out),
+            1
+        );
         assert_eq!(
             std::fs::read_to_string(fx.b.join("settings.json")).unwrap(),
             "{ nope"
@@ -1438,7 +1465,15 @@ mod tests {
         let s = fx.a.join("settings.json");
         std::fs::write(&s, r#"{"permissions": {"allow": ["Bash(pooltime:*)"]}}"#).unwrap();
         let mut out = Vec::new();
-        assert_eq!(guard(std::slice::from_ref(&fx.a), false, &[], &mut out), 0);
+        assert_eq!(
+            guard(
+                std::slice::from_ref(&fx.a),
+                false,
+                &guard::Fleet::default(),
+                &mut out
+            ),
+            0
+        );
         let out = text(&out);
         assert!(
             out.contains("guard rules added (the file as it was is kept in"),
@@ -1446,7 +1481,12 @@ mod tests {
         );
         assert!(out.contains("\"Bash(pooltime:*)\""), "{out}");
         assert_eq!(
-            guard(std::slice::from_ref(&fx.a), true, &[], &mut Vec::new()),
+            guard(
+                std::slice::from_ref(&fx.a),
+                true,
+                &guard::Fleet::default(),
+                &mut Vec::new()
+            ),
             1
         );
     }
@@ -1454,12 +1494,95 @@ mod tests {
     #[test]
     fn doctor_fix_says_already_present_when_nothing_changed() {
         let fx = GuardFx::new(true);
-        assert!(guard_install(&fx.a, &[]).contains("guard rules added"));
-        let again = guard_install(&fx.a, &[]);
+        assert!(guard_install(&fx.a, &guard::Fleet::default()).contains("guard rules added"));
+        let again = guard_install(&fx.a, &guard::Fleet::default());
         assert!(
             again.contains("already present") && !again.contains("added"),
             "{again}"
         );
+    }
+
+    /// A key piped over a fake `ssh` (no network: it runs the remote command here, its stdin
+    /// passed on as ssh does, with no terminal) reaches `bw create item` on stdin, and `bw
+    /// unlock` gets none of it: Touch ID only. The "remote" side is this test run again.
+    #[test]
+    fn a_key_piped_over_ssh_is_added_with_touch_id_and_never_reaches_bw_unlock() {
+        const CHILD: &str = "POOLTIME_TEST_ADD_OVER_SSH";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = Path::new(&dir);
+            let a = AddArgs {
+                collection: "Deploy".into(),
+                names: vec!["NEW_KEY".into()],
+                env: vec![],
+                files: vec![],
+            };
+            assert_eq!(
+                add_using(dir.join("bw"), &a, dir, &dir.join("private")).unwrap(),
+                0
+            );
+            return;
+        }
+        let (t, _) = crate::secrets::add::tests::stub();
+        let ssh = t.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nprintf '%s' \"$1\" > \"$(dirname \"$0\")/ssh-to\"; shift; \
+             [ \"$1\" = -- ] && shift; exec \"$@\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new(&ssh)
+            .arg("laptop")
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::secrets::tests::a_key_piped_over_ssh_is_added_with_touch_id_and_never_reaches_bw_unlock",
+                "--nocapture",
+            ])
+            .env(CHILD, t.path())
+            .env_remove("BW_SESSION")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"VALUE-OVER-SSH-FAKE\n")
+            .unwrap();
+        let st = child.wait_with_output().unwrap();
+        let (out, err) = (
+            String::from_utf8_lossy(&st.stdout),
+            String::from_utf8_lossy(&st.stderr),
+        );
+        assert!(st.status.success(), "{out}{err}");
+        assert!(out.contains("1 passed"), "{out}");
+        assert!(out.contains("added NEW_KEY to Deploy"), "{out}");
+        assert!(out.contains("locked your Bitwarden again"), "{out}");
+        assert!(err.contains("Unlocking with biometrics..."), "{err}");
+        assert!(
+            !out.contains("VALUE-OVER") && !err.contains("VALUE-OVER"),
+            "{out}{err}"
+        );
+        let read = |f: &str| std::fs::read_to_string(t.path().join(f)).unwrap();
+        assert_eq!(read("ssh-to"), "laptop");
+        // Unlocked first, with nothing on its stdin; the value went to create item only.
+        let log = read("log");
+        assert!(log.starts_with("argv: unlock --raw | session=\n"), "{log}");
+        assert!(!log.contains("VALUE-OVER"), "{log}");
+        assert_eq!(read("unlock-stdin"), "");
+        let b64 = read("created-0");
+        let item: serde_json::Value = serde_json::from_slice(
+            &base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(item["name"], "NEW_KEY");
+        assert_eq!(item["login"]["password"], "VALUE-OVER-SSH-FAKE");
     }
 
     /// The served profiles come from agent.toml as the service resolves them, never from the
@@ -1512,7 +1635,7 @@ mod tests {
         let fx = GuardFx::new(true);
         let hint = guard_hint(&fx.dirs()).unwrap();
         assert!(hint.contains("pooltime secrets guard"), "{hint}");
-        guard(&fx.dirs(), false, &[], &mut Vec::new());
+        guard(&fx.dirs(), false, &guard::Fleet::default(), &mut Vec::new());
         assert_eq!(guard_hint(&fx.dirs()), None);
         assert_eq!(guard_hint(&[]), None);
     }

@@ -3,8 +3,10 @@
 //! files into a collection (normally Deploy), using the **owner's own** `bw`. With `BW_SESSION`
 //! set, that session is used; without, `add` runs `bw unlock --raw` itself (Touch ID through the
 //! desktop app, or the master password at the terminal), keeps the session in memory only and
-//! runs `bw lock` when done. It is what a move that found secrets missing from Deploy asks the
-//! owner to run on the source machine.
+//! runs `bw lock` when done. With no terminal (run over `pooltime ssh`, the value piped in), it
+//! unlocks only through Touch ID, never asking for a password. It is what a move that found
+//! secrets missing from Deploy asks the owner to run on the source machine, and what a session
+//! runs on the owner's laptop through the tunnel to add a key the owner said yes to.
 //!
 //! Values go to `bw` only on its stdin (base64 JSON, as `bw encode` makes), never on argv; what
 //! `bw` prints back (the new item, value included) is never shown. An item already in the
@@ -29,6 +31,14 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long `bw unlock` may take: the owner touches the sensor or types the master password.
 const UNLOCK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long `bw unlock` with nobody at a terminal may wait for Touch ID: the owner said yes just
+/// before, so is there to touch the sensor. Well under the 2 minutes Claude Code gives a command
+/// by default, so the session hears why rather than having its command killed.
+const BIOMETRIC_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What `bw unlock` asks when its biometric unlock isn't there or failed (on stderr).
+const PASSWORD_PROMPT: &str = "Master password";
 
 /// What to do when `bw` says it is locked (a stale `BW_SESSION`).
 pub const UNLOCK_FIRST: &str = "your Bitwarden is locked: unset BW_SESSION and run this again; \
@@ -130,12 +140,39 @@ pub struct OwnerBw {
     pub private_state: PathBuf,
     /// The session is the owner's `BW_SESSION`, not one `add` unlocked itself.
     pub given: bool,
+    /// Where each `bw` step is told to the [`LockWatchdog`], when there is one.
+    pub steps: Steps,
+}
+
+/// The [`LockWatchdog`]'s pipe: each `bw` step's pid as it starts (`+PID`) and once it has ended
+/// (`-PID`), so a watchdog that takes over knows which steps may still be running.
+#[derive(Default)]
+pub struct Steps(std::sync::Mutex<Option<std::process::ChildStdin>>);
+
+impl Steps {
+    fn say(&self, line: String) {
+        let mut pipe = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pipe.as_mut() {
+            let _ = p.write_all(line.as_bytes());
+        }
+    }
+
+    /// Closes the pipe: the watchdog takes over, as it would if this process died.
+    fn close(&self) {
+        drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
 }
 
 /// The owner's `bw` with its own data folder (never pooltime's private one) and no `BW_*` from
 /// this environment.
 fn owner_cmd(bw: &Path, private_state: &Path) -> Result<Command> {
     let mut cmd = Command::new(bw);
+    owner_env(&mut cmd, private_state)?;
+    Ok(cmd)
+}
+
+/// [`owner_cmd`]'s environment for `cmd`.
+fn owner_env(cmd: &mut Command, private_state: &Path) -> Result<()> {
     for (k, _) in std::env::vars_os() {
         let ks = k.to_string_lossy();
         if ks.starts_with("BW_") || ks == super::bw::PASSWORD_ENV {
@@ -150,13 +187,18 @@ fn owner_cmd(bw: &Path, private_state: &Path) -> Result<Command> {
              your own bw is used"
         );
     }
-    Ok(cmd)
+    Ok(())
 }
 
-/// What `add` says when it would have to unlock Bitwarden with nobody at a terminal (a Claude
-/// session, a script): it never starts `bw unlock` (a Touch ID prompt, a wait) then.
-pub const NO_TERMINAL: &str = "pooltime secrets add unlocks your Bitwarden only at a terminal, \
-     and there is none here: run this in your own terminal, or set BW_SESSION first";
+/// What `add` says when, with nobody at a terminal, Bitwarden on `machine` didn't unlock with
+/// Touch ID: it never asks for the master password then.
+pub fn no_biometric(machine: &str) -> String {
+    format!(
+        "Bitwarden on {machine} did not unlock with Touch ID (with no terminal, pooltime secrets \
+         add unlocks only through the Bitwarden desktop app's biometric unlock, never with a \
+         password): unlock Bitwarden on {machine} or run this at its terminal; nothing added"
+    )
+}
 
 /// How `add` gets at the owner's Bitwarden.
 pub enum Access {
@@ -164,6 +206,10 @@ pub enum Access {
     Session(Secret),
     /// `bw unlock` here, with the master password asked on this input; locked when done.
     Unlock(Stdio),
+    /// Nobody at a terminal (over `pooltime ssh`): `bw unlock` with nothing on its stdin, which
+    /// only Bitwarden's biometric unlock (Touch ID through the desktop app) can answer; locked
+    /// when done.
+    Biometric,
 }
 
 /// Whether stdin and stderr are terminals.
@@ -175,7 +221,7 @@ pub struct Terminal {
 
 /// [`Access::Session`] with `session`; else [`Access::Unlock`] when someone is at a terminal:
 /// stdin is one, or (values piped in) stderr is one and `open_tty` opens it. Otherwise
-/// [`NO_TERMINAL`].
+/// [`Access::Biometric`].
 pub fn access(
     session: Option<Secret>,
     term: Terminal,
@@ -192,11 +238,12 @@ pub fn access(
             return Ok(Access::Unlock(Stdio::from(tty)));
         }
     }
-    bail!(NO_TERMINAL)
+    Ok(Access::Biometric)
 }
 
 /// How to get at Bitwarden ([`access`], checked first, so nothing is asked when it can't be
-/// had), then every value ([`entries`]).
+/// had), then every value ([`entries`]): all read before `bw unlock` starts, so the values on
+/// stdin never reach it.
 pub fn prepare(
     spec: &Spec,
     home: &Path,
@@ -252,6 +299,102 @@ pub fn unlock(bw: &Path, private_state: &Path, tty: Stdio) -> Result<Secret> {
     Ok(key)
 }
 
+/// `bw unlock --raw` on the owner's own `bw` with nobody at a terminal: only Bitwarden's
+/// biometric unlock (Touch ID through the desktop app) can answer it. Its stdin is null, so a
+/// password prompt can never read anything (the values were read before, and never reach it);
+/// the moment it asks for the master password instead (no biometric unlock there, or it
+/// failed), it is stopped, and so is an unanswered Touch ID prompt after [`BIOMETRIC_TIMEOUT`].
+/// `BW_NOINTERACTION` stays unset: with it, `bw unlock` skips the desktop app's unlock. What bw
+/// says otherwise ("Unlocking with biometrics...") is passed on to stderr.
+pub fn unlock_biometric(bw: &Path, private_state: &Path, machine: &str) -> Result<Secret> {
+    unlock_biometric_within(bw, private_state, machine, BIOMETRIC_TIMEOUT)
+}
+
+fn unlock_biometric_within(
+    bw: &Path,
+    private_state: &Path,
+    machine: &str,
+    timeout: Duration,
+) -> Result<Secret> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let failed = || anyhow!(no_biometric(machine));
+    let mut cmd = owner_cmd(bw, private_state)?;
+    cmd.args(["unlock", "--raw"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = crate::util::spawn_retrying(&mut cmd).context("run bw unlock")?;
+    let mut pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(p) = pipe.as_mut() {
+            let _ = p.read_to_end(&mut b);
+        }
+        b
+    });
+    let asked = Arc::new(AtomicBool::new(false));
+    let err = child.stderr.take();
+    let seen = asked.clone();
+    let watcher = std::thread::spawn(move || {
+        let Some(mut err) = err else { return };
+        let (mut buf, mut pending) = ([0u8; 512], Vec::new());
+        while let Ok(n @ 1..) = err.read(&mut buf) {
+            pending.extend_from_slice(&buf[..n]);
+            let asks = |b: &[u8]| String::from_utf8_lossy(b).contains(PASSWORD_PROMPT);
+            while let Some(at) = pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=at).collect();
+                if asks(&line) {
+                    seen.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let _ = std::io::stderr().write_all(&line);
+            }
+            // A prompt has no line ending: look at the rest too.
+            if asks(&pending) {
+                seen.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+        let _ = std::io::stderr().write_all(&pending);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(s) = child.try_wait().context("wait for bw unlock")? {
+            break Some(s);
+        }
+        if asked.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let key = Secret::new(
+        String::from_utf8_lossy(&reader.join().unwrap_or_default())
+            .trim()
+            .to_owned(),
+    );
+    let _ = watcher.join();
+    if asked.load(Ordering::SeqCst) {
+        return Err(failed());
+    }
+    match status {
+        None => bail!(
+            "nobody approved Touch ID on {machine} within {}s: {}",
+            timeout.as_secs(),
+            no_biometric(machine)
+        ),
+        Some(s) if !s.success() => return Err(failed()),
+        Some(_) => {}
+    }
+    let k = key.expose();
+    if k.is_empty() || k.chars().any(char::is_whitespace) {
+        return Err(failed());
+    }
+    Ok(key)
+}
+
 /// `SIGINT` ignored in this process, the previous action restored on drop: a Ctrl-C can't stop
 /// `add` between unlocking and locking again. (`bw` is a Node script, and Node resets SIGINT to
 /// the default, so the `bw` steps meanwhile run in their own process group instead, out of the
@@ -302,9 +445,99 @@ impl Drop for LockOnDrop<'_> {
     }
 }
 
+/// A `bw lock` waiting in a process group of its own for this process to end: it takes over
+/// when this process dies before its own lock (a dropped `pooltime ssh` channel hangs up, then
+/// kills, the whole group the command runs in). It first waits for every `bw` step still running
+/// ([`Steps`]: they run in groups of their own, so they outlive this process) to end, for up to
+/// [`STEPS_WAIT`], then kills what is left, runs `bw lock`, and checks with `bw status` that the
+/// vault is locked (locking once more if not). Stopped on drop, once this process's own lock
+/// has run. Best effort: none when it can't be started.
+struct LockWatchdog(Option<std::process::Child>);
+
+/// How long the watchdog waits for `bw` steps still running before it kills them, in tenths of
+/// a second.
+const STEPS_WAIT: u32 = 300;
+
+/// The watchdog: the session key read from the pipe and put in the environment only for `bw lock`
+/// and `bw status`, never in an argv or a long-lived process's environment. Then `+PID` and
+/// `-PID` lines ([`Steps`]) until this process's end of the pipe closes (on its exit, or its
+/// death). `$0` is `bw`, `$1` the wait in tenths of a second.
+const WATCHDOG: &str = r#"IFS= read -r s
+p=' '
+while IFS= read -r l; do
+  case $l in
+    +*) p="$p${l#+} " ;;
+    -*) x=${l#-}; case $p in *" $x "*) p="${p%% $x *} ${p#* $x }" ;; esac ;;
+  esac
+done
+n=0
+for x in $p; do
+  while kill -0 -- "-$x" 2>/dev/null; do
+    if [ "$n" -ge "$1" ]; then kill -s KILL -- "-$x" 2>/dev/null; break; fi
+    sleep 0.1; n=$((n+1))
+  done
+done
+export BW_SESSION="$s"
+"$0" lock >/dev/null 2>&1
+"$0" status 2>/dev/null | grep -q '"status":"locked"' || "$0" lock >/dev/null 2>&1
+"#;
+
+impl LockWatchdog {
+    fn start(owner: &OwnerBw) -> Option<LockWatchdog> {
+        Self::start_waiting(owner, STEPS_WAIT)
+    }
+
+    fn start_waiting(owner: &OwnerBw, tenths: u32) -> Option<LockWatchdog> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("/bin/sh");
+        owner_env(&mut cmd, &owner.private_state).ok()?;
+        cmd.args(["-c", WATCHDOG])
+            .arg(&owner.bw)
+            .arg(tenths.to_string())
+            .env("BW_NOINTERACTION", "true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = crate::util::spawn_retrying(&mut cmd).ok()?;
+        let mut pipe = child.stdin.take();
+        let key = format!("{}\n", owner.session.expose());
+        let fed = pipe
+            .as_mut()
+            .is_some_and(|p| p.write_all(key.as_bytes()).is_ok());
+        let dog = LockWatchdog(Some(child));
+        // Not fed: stopped (on drop) before it could lock without the key.
+        fed.then(|| {
+            *owner.steps.0.lock().unwrap_or_else(|e| e.into_inner()) = pipe;
+            dog
+        })
+    }
+
+    /// Let it lock now, as it would if this process died: when this process's own lock failed.
+    /// Waited for on a thread of its own, which this process need not outlive.
+    fn lock_now(mut self, owner: &OwnerBw) {
+        if let Some(mut child) = self.0.take() {
+            owner.steps.close();
+            std::thread::spawn(move || child.wait());
+        }
+    }
+}
+
+impl Drop for LockWatchdog {
+    fn drop(&mut self) {
+        // Stopped while its pipe is still open (closed when the owner goes, after), so it never
+        // locks.
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Runs `f` with the owner's `bw`: with the owner's session as it is, or unlocked here by
 /// [`unlock`] and locked again afterwards, whether `f` worked, failed or panicked (a Ctrl-C
-/// meanwhile stops neither this process nor its `bw` steps).
+/// meanwhile stops neither this process nor its `bw` steps), or this process was killed (by
+/// [`LockWatchdog`]).
 pub fn with_owner<T>(
     bw: PathBuf,
     private_state: PathBuf,
@@ -315,22 +548,39 @@ pub fn with_owner<T>(
     let (session, given) = match access {
         Access::Session(s) => (s, true),
         Access::Unlock(tty) => (unlock(&bw, &private_state, tty)?, false),
+        Access::Biometric => {
+            let machine = crate::plugins::source::local::short_hostname();
+            (unlock_biometric(&bw, &private_state, &machine)?, false)
+        }
     };
     let owner = OwnerBw {
         bw,
         session,
         private_state,
         given,
+        steps: Steps::default(),
     };
     // Declared first, so dropped last: SIGINT stays ignored until the lock is done.
     let _quiet = (!given).then(NoInterrupt::install);
+    // Before `lock`, so stopped only after it ran.
+    let mut watchdog = if given {
+        None
+    } else {
+        LockWatchdog::start(&owner)
+    };
     let mut lock = LockOnDrop((!given).then_some(&owner));
     let r = f(&owner, out);
     if let Some(o) = lock.0.take() {
         // What is said here never hides `r`.
         let _ = match o.step(&["lock"], None, &[]) {
             Ok(_) => writeln!(out, "locked your Bitwarden again"),
-            Err(e) => writeln!(out, "{e:#}; run bw lock yourself"),
+            Err(e) => {
+                // One more try, which this process doesn't wait for.
+                if let Some(w) = watchdog.take() {
+                    w.lock_now(o);
+                }
+                writeln!(out, "{e:#}; run bw lock yourself")
+            }
         };
     }
     r
@@ -360,6 +610,8 @@ impl OwnerBw {
         let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let mut child =
             crate::util::spawn_retrying(&mut cmd).with_context(|| format!("run bw {step}"))?;
+        let pid = child.id();
+        self.steps.say(format!("+{pid}\n"));
         let feed = stdin.map(|b| b.to_vec());
         let mut pipe = child.stdin.take();
         let writer = std::thread::spawn(move || {
@@ -380,8 +632,10 @@ impl OwnerBw {
         let out = drain(child.stdout.take().map(|r| Box::new(r) as _));
         let err = drain(child.stderr.take().map(|r| Box::new(r) as _));
         let status =
-            crate::util::wait_with_deadline(&mut child, STEP_TIMEOUT, Duration::from_millis(20))
-                .with_context(|| format!("wait for bw {step}"))?;
+            crate::util::wait_with_deadline(&mut child, STEP_TIMEOUT, Duration::from_millis(20));
+        // Ended, or no longer followed: either way not the watchdog's to wait for.
+        self.steps.say(format!("-{pid}\n"));
+        let status = status.with_context(|| format!("wait for bw {step}"))?;
         let _ = writer.join();
         let stdout = out.join().unwrap_or_default();
         let stderr = err.join().unwrap_or_default();
@@ -718,12 +972,14 @@ pub fn put(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
     /// A stub of the owner's `bw`: logs its argv and BW_SESSION, keeps what `create item` got
-    /// on stdin, lists `collections.json` and `items.json`.
+    /// on stdin, lists `collections.json` and `items.json`. `unlock` keeps what it got on stdin
+    /// and its BW_NOINTERACTION; it unlocks with "Touch ID" unless `no-biometric` (it asks for
+    /// the master password and waits, as bw does) or `touch-id-unanswered` (it waits).
     const STUB: &str = r#"#!/bin/sh
 d="$(dirname "$0")"
 { printf 'argv:'; for a in "$@"; do printf ' %s' "$a"; done; printf ' | session=%s\n' "$BW_SESSION"; } >> "$d/log"
@@ -731,15 +987,23 @@ ps -o pgid= -p $$ | tr -d ' ' >> "$d/pgids"
 case "$1 $2" in
   "sync "*) echo "Syncing complete." ;;
   "list collections") cat "$d/collections.json" ;;
-  "list items") if [ -e "$d/locked" ]; then echo "Vault is locked." >&2; exit 1; fi; cat "$d/items.json" ;;
+  "list items") if [ -e "$d/locked" ]; then echo "Vault is locked." >&2; exit 1; fi
+    if [ -e "$d/slow-step" ]; then sleep 0.3; echo "list items waiting" >> "$d/log"; sleep "$(cat "$d/slow-step")"; echo "list items ended" >> "$d/log"; fi
+    cat "$d/items.json" ;;
+  "status ") if [ -e "$d/vault-locked" ]; then echo '{"status":"locked"}'; else echo '{"status":"unlocked"}'; fi ;;
   "create item") n=$(ls "$d" | grep -c '^created'); if [ -e "$d/create-fails-at-$n" ]; then cat > /dev/null; echo "Something went wrong." >&2; exit 1; fi; cat > "$d/created-$n"; echo '{"id":"new"}' ;;
-  "unlock --raw") if [ -e "$d/unlock-fails" ]; then echo "Invalid master password." >&2; exit 1; fi; printf 'UNLOCKED-SESSION-FAKE' ;;
-  "lock "*) echo "Your vault is locked." ;;
+  "unlock --raw") cat > "$d/unlock-stdin"; printf '%s' "${BW_NOINTERACTION-unset}" > "$d/unlock-nointeraction"
+    if [ -e "$d/unlock-fails" ]; then echo "Invalid master password." >&2; exit 1; fi
+    if [ -e "$d/no-biometric" ]; then printf '? Master password: [input is hidden] ' >&2; exec sleep 30; fi
+    echo "Unlocking with biometrics..." >&2
+    if [ -e "$d/touch-id-unanswered" ]; then exec sleep 30; fi
+    printf 'UNLOCKED-SESSION-FAKE' ;;
+  "lock "*) if [ -e "$d/lock-fails-once" ]; then rm "$d/lock-fails-once"; echo "Lock failed." >&2; exit 1; fi; : > "$d/vault-locked"; echo "Your vault is locked." ;;
   *) echo "unknown" >&2; exit 2 ;;
 esac
 "#;
 
-    fn stub() -> (tempfile::TempDir, OwnerBw) {
+    pub(crate) fn stub() -> (tempfile::TempDir, OwnerBw) {
         let t = tempfile::tempdir().unwrap();
         let bw = t.path().join("bw");
         std::fs::write(&bw, STUB).unwrap();
@@ -759,6 +1023,7 @@ esac
             session: Secret::new("OWNER-SESSION-FAKE"),
             private_state: t.path().join("private"),
             given: true,
+            steps: Steps::default(),
         };
         (t, owner)
     }
@@ -1059,13 +1324,23 @@ esac
         session: Option<Secret>,
         fail: bool,
     ) -> (Result<()>, String, String) {
-        let mut ask = |_: &str| Ok("VALUE-FAKE".to_owned());
-        let e = entries(&typed(&["NEW_KEY"]), t.path(), Values::Prompt(&mut ask)).unwrap();
-        let mut out = Vec::new();
         let access = match session {
             Some(s) => Access::Session(s),
             None => Access::Unlock(Stdio::null()),
         };
+        run_access(t, owner, access, fail)
+    }
+
+    /// Runs `with_owner` on the stub with `access`, `f` adding one typed key.
+    fn run_access(
+        t: &tempfile::TempDir,
+        owner: &OwnerBw,
+        access: Access,
+        fail: bool,
+    ) -> (Result<()>, String, String) {
+        let mut lines = std::io::Cursor::new(b"VALUE-FAKE\n".to_vec());
+        let e = entries(&typed(&["NEW_KEY"]), t.path(), Values::Lines(&mut lines)).unwrap();
+        let mut out = Vec::new();
         let r = with_owner(
             owner.bw.clone(),
             owner.private_state.clone(),
@@ -1169,13 +1444,13 @@ esac
     }
 
     #[test]
-    fn with_no_terminal_it_refuses_at_once_without_asking() {
-        let (t, _) = stub();
+    fn with_no_terminal_it_unlocks_only_with_touch_id() {
+        let (t, owner) = stub();
         let none = Terminal {
             stdin: false,
             stderr: false,
         };
-        let mut ask = |_: &str| -> std::io::Result<String> { panic!("asked for a value") };
+        // No terminal to ask on (stderr not one, or /dev/tty not there): Touch ID only.
         for (term, tty_opens) in [
             (none, true),
             (
@@ -1193,21 +1468,8 @@ esac
                     no_tty()
                 }
             };
-            let err = prepare(
-                &typed(&["A"]),
-                t.path(),
-                None,
-                term,
-                open,
-                Values::Prompt(&mut ask),
-            )
-            .err()
-            .expect("refused");
-            assert_eq!(err.to_string(), NO_TERMINAL);
-            assert!(NO_TERMINAL.contains("in your own terminal"));
-            assert!(NO_TERMINAL.contains("set BW_SESSION first"));
+            assert!(matches!(access(None, term, open), Ok(Access::Biometric)));
         }
-        assert!(!t.path().join("log").exists(), "bw never ran");
         // A BW_SESSION needs no terminal.
         let mut lines = std::io::Cursor::new(b"VALUE-FAKE\n".to_vec());
         let (a, e) = prepare(
@@ -1221,7 +1483,7 @@ esac
         .unwrap();
         assert!(matches!(a, Access::Session(_)));
         assert_eq!(e.len(), 1);
-        // At a terminal, or with values piped in and the terminal there, it unlocks.
+        // At a terminal, or with values piped in and the terminal there, it unlocks there.
         let at = |stdin, stderr| Terminal { stdin, stderr };
         assert!(matches!(
             access(None, at(true, false), || panic!("stdin is the terminal")),
@@ -1231,6 +1493,234 @@ esac
             access(None, at(false, true), || std::fs::File::open("/dev/null")),
             Ok(Access::Unlock(_))
         ));
+        // Touch ID answers: added, then locked again, the value never on unlock's stdin, and
+        // BW_NOINTERACTION unset for it (with it, bw skips the desktop app's unlock).
+        let (r, out, log) = run_access(&t, &owner, Access::Biometric, false);
+        r.unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines[0], "argv: unlock --raw | session=", "{log}");
+        assert!(log.contains("argv: create item"), "{log}");
+        assert_eq!(
+            *lines.last().unwrap(),
+            "argv: lock | session=UNLOCKED-SESSION-FAKE"
+        );
+        assert!(out.contains("added NEW_KEY to Deploy"), "{out}");
+        assert!(out.ends_with("locked your Bitwarden again\n"), "{out}");
+        assert_eq!(read(&t, "unlock-stdin"), "");
+        assert_eq!(read(&t, "unlock-nointeraction"), "unset");
+        assert_eq!(created(t.path())[0]["login"]["password"], "VALUE-FAKE");
+    }
+
+    fn read(t: &tempfile::TempDir, f: &str) -> String {
+        std::fs::read_to_string(t.path().join(f)).unwrap()
+    }
+
+    #[test]
+    fn with_no_terminal_and_no_touch_id_it_fails_clearly_and_never_gives_a_password() {
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("no-biometric"), "").unwrap();
+        let started = std::time::Instant::now();
+        let (r, out, log) = run_access(&t, &owner, Access::Biometric, false);
+        let err = format!("{:#}", r.unwrap_err());
+        // Stopped at the password prompt, not after the stub's 30 s wait.
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "{:?}",
+            started.elapsed()
+        );
+        let host = crate::plugins::source::local::short_hostname();
+        assert_eq!(err, no_biometric(&host));
+        assert!(
+            err.contains(&format!(
+                "unlock Bitwarden on {host} or run this at its terminal"
+            )),
+            "{err}"
+        );
+        assert!(
+            !err.contains("VALUE-FAKE") && !out.contains("VALUE-FAKE"),
+            "{err}"
+        );
+        // bw unlock got nothing on stdin, and nothing else ran: no add, no lock.
+        assert_eq!(read(&t, "unlock-stdin"), "");
+        assert_eq!(log, "argv: unlock --raw | session=\n");
+        assert!(created(t.path()).is_empty());
+        // A failed unlock says the same.
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("unlock-fails"), "").unwrap();
+        let (r, _, _) = run_access(&t, &owner, Access::Biometric, false);
+        assert_eq!(format!("{:#}", r.unwrap_err()), no_biometric(&host));
+    }
+
+    #[test]
+    fn a_process_killed_after_its_unlock_still_locks_again() {
+        let (t, mut owner) = stub();
+        owner.session = Secret::new("UNLOCKED-SESSION-FAKE");
+        owner.given = false;
+        let mut dog = LockWatchdog::start(&owner).expect("started");
+        let child = dog.0.as_mut().unwrap();
+        // In a process group of its own, out of reach of a hang-up of this one's.
+        // SAFETY: getpgid(2) only reads.
+        let pgid = |pid: i32| unsafe { libc::getpgid(pid) };
+        assert_eq!(pgid(child.id() as i32), child.id() as i32);
+        // The key is in neither its argv nor its environment.
+        let ps = std::process::Command::new("ps")
+            .args(["eww", "-o", "command=", "-p", &child.id().to_string()])
+            .output()
+            .unwrap();
+        let ps = String::from_utf8_lossy(&ps.stdout);
+        assert!(ps.contains("read -r s"), "{ps}");
+        assert!(!ps.contains("UNLOCKED-SESSION-FAKE"), "{ps}");
+        // This process dies: its end of the pipe closes, and the watchdog locks, then checks.
+        owner.steps.close();
+        let log = log_until(&t, "argv: status");
+        assert_eq!(
+            log,
+            "argv: lock | session=UNLOCKED-SESSION-FAKE\n\
+             argv: status | session=UNLOCKED-SESSION-FAKE\n"
+        );
+        assert!(t.path().join("vault-locked").exists());
+        // Stopped while this process lives: it never locks.
+        let (t, mut owner) = stub();
+        owner.given = false;
+        drop(LockWatchdog::start(&owner).expect("started"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!t.path().join("log").exists());
+    }
+
+    /// The stub's log once it holds `want` (or after 40 s).
+    fn log_until(t: &tempfile::TempDir, want: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
+        loop {
+            let log = std::fs::read_to_string(t.path().join("log")).unwrap_or_default();
+            if log.contains(want) || std::time::Instant::now() > deadline {
+                return log;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `add` killed (SIGKILL, as the fleet's sshd does after its hang-up) while a slow `bw` step
+    /// runs: the step, in its own process group, outlives it; the watchdog waits for it to end,
+    /// then locks, and `bw status` says locked. The `add` is this test run again.
+    #[test]
+    fn a_bw_step_that_outlives_a_killed_add_ends_before_the_lock() {
+        const CHILD: &str = "POOLTIME_TEST_ADD_KILLED_MIDWAY";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = Path::new(&dir);
+            let mut lines = std::io::Cursor::new(b"VALUE-FAKE\n".to_vec());
+            let e = entries(&typed(&["NEW_KEY"]), dir, Values::Lines(&mut lines)).unwrap();
+            let _ = with_owner(
+                dir.join("bw"),
+                dir.join("private"),
+                Access::Unlock(Stdio::null()),
+                &mut Vec::new(),
+                |o, out| put(o, "Deploy", &e, out),
+            );
+            panic!("not killed while the slow step ran");
+        }
+        let (t, _) = stub();
+        std::fs::write(t.path().join("slow-step"), "3").unwrap();
+        let mut add = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "secrets::add::tests::a_bw_step_that_outlives_a_killed_add_ends_before_the_lock",
+                "--nocapture",
+            ])
+            .env(CHILD, t.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Logged a moment after it started, so add has told the watchdog by then.
+        let log = log_until(&t, "list items waiting");
+        assert!(log.contains("list items waiting"), "{log}");
+        add.kill().unwrap();
+        add.wait().unwrap();
+        let log = log_until(&t, "argv: status");
+        let at = |s: &str| log.find(s).unwrap_or_else(|| panic!("no {s:?} in {log}"));
+        // The step ended, then the lock, then the check: nothing ran over it.
+        assert!(at("list items ended") < at("argv: lock"), "{log}");
+        assert!(at("argv: lock") < at("argv: status"), "{log}");
+        assert!(
+            log.ends_with("argv: status | session=UNLOCKED-SESSION-FAKE\n"),
+            "{log}"
+        );
+        assert!(t.path().join("vault-locked").exists(), "{log}");
+        assert!(!log.contains("create item"), "{log}");
+    }
+
+    /// A step still running after the wait is killed, and the vault locked all the same.
+    #[test]
+    fn a_step_that_never_ends_is_killed_after_the_wait_then_the_vault_locked() {
+        let (t, mut owner) = stub();
+        std::fs::write(t.path().join("slow-step"), "60").unwrap();
+        owner.session = Secret::new("UNLOCKED-SESSION-FAKE");
+        owner.given = false;
+        let dog = LockWatchdog::start_waiting(&owner, 10).expect("started");
+        let started = std::time::Instant::now();
+        let log = std::thread::scope(|s| {
+            let step = s.spawn(|| owner.run(&["list", "items"], None));
+            log_until(&t, "list items waiting");
+            // This process "dies" with the step running.
+            owner.steps.close();
+            let log = log_until(&t, "argv: status");
+            // Killed (in its group, the stub's sleep with it), so the step's wait ends at once.
+            assert!(!step.join().unwrap().unwrap().ok);
+            log
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!log.contains("list items ended"), "{log}");
+        assert!(
+            log.ends_with(
+                "argv: lock | session=UNLOCKED-SESSION-FAKE\n\
+             argv: status | session=UNLOCKED-SESSION-FAKE\n"
+            ),
+            "{log}"
+        );
+        assert!(t.path().join("vault-locked").exists());
+        drop(dog);
+    }
+
+    #[test]
+    fn a_failed_lock_is_tried_once_more() {
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("lock-fails-once"), "").unwrap();
+        let (r, out, _) = run_with_owner(&t, &owner, None, false);
+        r.unwrap();
+        assert!(out.contains("; run bw lock yourself"), "{out}");
+        let log = log_until(&t, "argv: status");
+        assert!(
+            log.ends_with(
+                "argv: lock | session=UNLOCKED-SESSION-FAKE\n\
+                 argv: lock | session=UNLOCKED-SESSION-FAKE\n\
+                 argv: status | session=UNLOCKED-SESSION-FAKE\n"
+            ),
+            "{log}"
+        );
+        assert!(t.path().join("vault-locked").exists());
+    }
+
+    #[test]
+    fn an_unanswered_touch_id_prompt_ends_in_time() {
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("touch-id-unanswered"), "").unwrap();
+        let err = unlock_biometric_within(
+            &owner.bw,
+            &owner.private_state,
+            "laptop",
+            Duration::from_secs(1),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("nobody approved Touch ID on laptop within 1s"),
+            "{err}"
+        );
+        assert!(err.ends_with(&no_biometric("laptop")), "{err}");
     }
 
     #[test]

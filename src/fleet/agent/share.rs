@@ -61,7 +61,11 @@ machines. `pooltime secrets list [<collection>]` shows what exists;
 `pooltime secrets run <collection> [--only NAME,...] -- <cmd>` runs a command with them in its
 environment, masked in its output; an SSH key: `pooltime secrets run <collection> --only KEY --
 ssh-agent bash -c 'ssh-add - <<<\"$KEY\" && ./deploy.sh'`.
-A missing key: ask the user to add it from their own machine (`pooltime secrets add`).
+A missing key: ask the user (AskUserQuestion), each time, never while they're away. On a yes,
+pipe it (one line) from the command that made it, never a value typed in the chat (none: they
+add it), on stdin only, to their laptop (`local` in `fleet_machines`; none or several: ask):
+`<cmd> | pooltime ssh <laptop> -- pooltime secrets add <collection> NAME` (on the laptop, without
+`pooltime ssh <laptop> --`); they approve Touch ID there.
 
 **Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
@@ -77,11 +81,11 @@ pooltime's own cleanup is only a backstop.
 
 **Run headless where nobody watches.** On a `remote` machine (see `fleet_machines`), run
 emulators, simulators and browsers without a window (`emulator -no-window`, `xcrun simctl boot`
-without Simulator.app, `--headless`); it saves memory and CPU.
+without Simulator.app, `--headless`).
 
 **Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
 `<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
-the fleet server. Use them for the task at hand, never for secrets.
+the fleet server. Use them for the task at hand, never for secrets (but to add a key, above).
 
 **Blocked by this machine** (a missing key, tool or sign-in)? Check `pooltime secrets list` and
 `pooltime agent doctor` first.
@@ -101,6 +105,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "240689e188248cc68a642a31febdc6e2de74206200bc63e2e365a7307e237a14",
     // Before scratch files went in the checkout's `.scratch/`.
     "ea02f14fdd678174586f2a00e0bcc831800f4b0b7b43ee3c3673c1858826539a",
+    // Before a missing key was added on the owner's laptop through the tunnel, once asked.
+    "9d4fdc6716b36604f12ade78c480254e0861f72d55b696ed9f3fc971ec036be4",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1067,9 +1073,10 @@ mod tests {
 
     #[test]
     fn the_fleet_rule_stays_short_and_keeps_its_old_text() {
-        // Every session reads it.
+        // Every session reads it: raise this only on purpose (3400 until a missing key was
+        // added through the tunnel).
         assert!(
-            FLEET_RULE_TEXT.len() < 3400,
+            FLEET_RULE_TEXT.len() < 3800,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1077,7 +1084,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "9d4fdc6716b36604f12ade78c480254e0861f72d55b696ed9f3fc971ec036be4"
+            "b666d6a2c782b400da52370345b6bacdd6a8655f021630db3ea0fa37816e6ffe"
         );
     }
 

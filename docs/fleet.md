@@ -3961,9 +3961,10 @@ once; edit or delete it as you like.
 **Fleet rule:** sharing also adds `rules/pooltime-fleet.md` (`FLEET_RULE_TEXT` in
 `src/fleet/agent/share.rs`), which tells every session, in any project, how to live on the fleet:
 machines are temporary, where lasting work goes, scratch files in the checkout's `.scratch/`
-(a move carries the checkout, not `/tmp` or the job's `tmp` folder), keys, sign-ins, sessions,
-headless tools, cleaning up, and other machines. In a shared folder, upgrade the
-machines together when a release changes the text: an older pooltime takes the newer text for
+(a move carries the checkout, not `/tmp` or the job's `tmp` folder), keys (a missing one: ask you,
+then add it on your laptop through the tunnel, the value on stdin, for you to approve with Touch
+ID), sign-ins, sessions, headless tools, cleaning up, and other machines. In a shared folder,
+upgrade the machines together when a release changes the text: an older pooltime takes the newer text for
 one it wrote and puts its own back, until every machine has the new one. A new pooltime brings
 its newer text while the file still holds text
 pooltime wrote; once you edit or delete it, it is left alone, also by a machine that joins or is
@@ -4525,22 +4526,30 @@ every profile it serves) and `pooltime secrets guard` add these `autoMode` rules
   `scp`, `sftp` or `rsync`, in either direction (anything under `~/.pooltime` except its logs,
   `~/.ssh`, keychains, `.env` files, cloud and tool credentials, Claude Code credentials, or the
   environment there), and starting an agent on another machine with its permission checks off. A
-  `Read(...)` deny rule can't reach a file on another machine, so this rule is what stops it.
+  `Read(...)` deny rule can't reach a file on another machine, so this rule is what stops it. Its
+  one exception: a new key's value, piped from the command that made it, on stdin to `pooltime
+  secrets add <collection> NAME` on your laptop (named: the one machine marked `local`; with
+  none or several, nothing over `ssh`), after you said yes in that conversation to adding it (an
+  `allow` rule in the [secrets rules](secrets.md#guard-rules) says the same).
 
 The rules are deliberately short: auto mode's own defaults already cover the rest, and these only
 add what it can't know (which hosts are fleet machines, and that a command there counts as one
 run here). An older, longer text pooltime wrote is replaced in place by the current one.
 
-When a machine joins or leaves, `pooltime ssh setup` brings the environment rule's machine list
-up to date in place, if the entry is still the text pooltime wrote; one you reworded is left as it
-is (and not added a second time). `pooltime agent doctor` and `pooltime secrets guard --check` count these with
-the other guard rules.
+When a machine joins or leaves, or another is marked `local`, `pooltime ssh setup` brings the
+environment rule's machine list and the laptop the `secrets add` rules name up to date in
+place, if the entry is still the text pooltime wrote; one you reworded is left as it is (and not
+added a second time). `pooltime agent doctor` and `pooltime secrets guard --check` count these
+with the other guard rules.
 
 **Secrets don't travel over SSH.** Deploy keys and other secrets still come from
 `pooltime secrets` and the Bitwarden Deploy collection on each machine (see
 [Deploy keys](secrets.md)); MCP sign-ins, `gh` and Claude Code settings still come through config
 sync and the MCP broker. SSH is not a way to copy keys, tokens or `.env` files between machines,
-and the classifier rules treat doing so as exfiltration.
+and the classifier rules treat doing so as exfiltration. The one way a secret crosses SSH: a key
+a session needs and you said yes to adding, piped on stdin to `pooltime secrets add` on your
+laptop (the `local` machine), where you approve Touch ID (see
+[Deploy keys](secrets.md#commands)).
 
 ### Fetching files and showing apps over SSH
 

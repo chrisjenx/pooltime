@@ -313,6 +313,8 @@ impl Ship {
                 pooltime_home: Some(&self.pooltime_home),
                 known_hosts: &files.known_hosts,
                 me: me.as_deref(),
+                me_local: false,
+                locations: false,
                 taken: &Default::default(),
             },
         );

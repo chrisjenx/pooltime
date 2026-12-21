@@ -137,8 +137,15 @@ pub async fn hosts(
 ) -> Result<Json<SshHosts>, ApiError> {
     let a = asker(&authenticate(&state, &headers)?)?;
     let me = a.machine().map(str::to_owned);
-    let hosts = state.registry().ssh_hosts(me.as_deref(), Instant::now());
-    Ok(Json(SshHosts { me, hosts }))
+    let registry = state.registry();
+    let hosts = registry.ssh_hosts(me.as_deref(), Instant::now());
+    let me_location = me.as_deref().and_then(|m| registry.location(m));
+    Ok(Json(SshHosts {
+        me,
+        me_location,
+        locations: true,
+        hosts,
+    }))
 }
 
 /// An SSH connection shown in snapshots while this lives.

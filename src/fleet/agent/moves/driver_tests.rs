@@ -3417,6 +3417,7 @@ fn local_ship(w: &World, tgt: &Machine, ssh_script: &str) -> ship::Ship {
                 name: "mini-1".into(),
                 host_key: crate::fleet::ssh::hostkey::public_from_bytes([7; 32]),
                 online: true,
+                location: None,
             }],
             "laptop".into(),
         ),

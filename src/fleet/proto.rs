@@ -1017,6 +1017,10 @@ pub struct SshHost {
     /// Its SSH host key, OpenSSH public key format (`ssh-ed25519 AAAA...`).
     pub host_key: String,
     pub online: bool,
+    /// `local` (the machine the owner works at) or `remote`; `None` from older servers and
+    /// machines that never set it: remote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<MachineLocation>,
 }
 
 /// The answer to `GET /fleet/v1/ssh/hosts`.
@@ -1026,6 +1030,13 @@ pub struct SshHosts {
     /// The asker's own machine name, when a machine asks (it is left out of `hosts`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub me: Option<String>,
+    /// The asker's own location, when a machine asks and has set one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub me_location: Option<MachineLocation>,
+    /// The server says where machines are (`location`, `me_location`); false from older ones,
+    /// whose silence says nothing about which machine is the laptop.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locations: bool,
     pub hosts: Vec<SshHost>,
 }
 
