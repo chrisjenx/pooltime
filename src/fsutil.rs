@@ -69,15 +69,68 @@ fn sync(file: &File, d: Durability) -> io::Result<()> {
     }
 }
 
+/// The temp file's name prefix for `path`: `.<name>.tmp-` (then random letters), so a rule about
+/// a file's copies covers its temp files too (`.agent.toml.tmp-*`).
+fn temp_prefix(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(".{name}.tmp-")
+}
+
+/// Whether `name` is one of [`atomic_write`]'s temp files (or an older one's, `.tmp…`).
+pub fn is_temp_name(name: &str) -> bool {
+    name.starts_with(".tmp") || (name.starts_with('.') && name.contains(".tmp-"))
+}
+
 /// Write `bytes` to a temp file in the same directory (created 0600, then set
 /// to `mode`), sync it, and return it ready to `persist`.
 fn staged_temp(path: &Path, bytes: &[u8], mode: u32, d: Durability) -> io::Result<NamedTempFile> {
-    let mut tmp = NamedTempFile::new_in(parent_of(path))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&temp_prefix(path))
+        .tempfile_in(parent_of(path))?;
     tmp.write_all(bytes)?;
     tmp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
     sync(tmp.as_file(), d)?;
     Ok(tmp)
+}
+
+/// Reads `path`, a file only pooltime writes (agent.toml, view.toml), never through a symlink
+/// (`O_NOFOLLOW`) nor when the file has other hard links: either could be another file standing
+/// in for it (a planted agent.toml naming another server, or the real one reached from a
+/// folder of a session's choosing). Checked on the open file, so it can't be swapped after.
+pub fn read_own_file(path: &Path) -> io::Result<String> {
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::other(format!(
+                "{} is a symlink, which pooltime refuses: make it a plain file",
+                path.display()
+            )))
+        }
+        r => r?,
+    };
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a file",
+            path.display()
+        )));
+    }
+    if m.nlink() > 1 {
+        return Err(io::Error::other(format!(
+            "{} has other hard links, which pooltime refuses: make it a plain file",
+            path.display()
+        )));
+    }
+    let mut text = String::new();
+    { f }.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 pub fn fsync_dir(dir: &Path) -> io::Result<()> {
@@ -323,6 +376,27 @@ pub fn ensure_private_dir(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn temp_files_are_named_after_the_file() {
+        let p = std::path::Path::new("/f/agent.toml");
+        assert_eq!(super::temp_prefix(p), ".agent.toml.tmp-");
+        // What a staged write leaves while under way: named so, and taken for a temp file.
+        let d = tempfile::tempdir().unwrap();
+        let t = super::staged_temp(
+            &d.path().join("agent.toml"),
+            b"x",
+            0o600,
+            super::Durability::Relaxed,
+        )
+        .unwrap();
+        let name = t.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(".agent.toml.tmp-"), "{name}");
+        assert!(super::is_temp_name(&name));
+        assert!(super::is_temp_name(".tmpAbC123"));
+        assert!(!super::is_temp_name("agent.toml"));
+        assert!(!super::is_temp_name(".zshrc"));
+    }
+
     #[test]
     fn a_replaced_binary_is_named_by_its_path_without_the_deleted_suffix() {
         assert_eq!(

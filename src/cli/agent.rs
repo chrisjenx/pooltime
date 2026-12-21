@@ -20,6 +20,10 @@ pub enum AgentCmd {
         /// list (what `pooltime fleet onboard` does).
         #[arg(long, value_name = "FILE")]
         code_file: Option<PathBuf>,
+        /// Join even though agent.toml already names another fleet server: this machine moves
+        /// to the code's fleet, which then gets its logins.
+        #[arg(long)]
+        force: bool,
     },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
@@ -1878,12 +1882,17 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
     }
     let dir = paths.fleet_dir();
     match cmd {
-        AgentCmd::Join { code, code_file } => {
+        AgentCmd::Join {
+            code,
+            code_file,
+            force,
+        } => {
             let code = match (code, code_file) {
                 (Some(c), _) => c,
                 (None, Some(f)) => read_code_file(&f)?,
                 (None, None) => bail!("give a join code, or --code-file"),
             };
+            agent::check_join_server(&dir, &code, force)?;
             let (mut cfg, inference) = agent::join(&dir, &code).await?;
             println!("joined {} as machine {}", cfg.server, cfg.machine);
             // Profiles first, so the pool lands in the default profile actually served.
@@ -1967,6 +1976,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.save(&dir)?;
                 if id.is_empty() {
                     println!("secrets off; the agent takes the values it wrote out again");
+                    if let Some(note) = secrets_off_login_note(&cfg, std::env::consts::OS, &dir) {
+                        println!("{note}");
+                    }
                 } else {
                     println!(
                         "secrets go into {id}'s settings if it is the agent's default profile (within a minute)"
@@ -2244,9 +2256,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             report.lines.extend(sync_checks(&cfg, &dir));
             // `bw` runs (and may wait for another secrets command): off the async workers.
             report.lines.extend(
-                tokio::task::spawn_blocking(super::secrets::doctor_checks)
-                    .await
-                    .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
+                tokio::task::spawn_blocking({
+                    let takes = cfg.takes_secrets_login(std::env::consts::OS, &dir);
+                    move || super::secrets::doctor_checks(takes)
+                })
+                .await
+                .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
             );
             let home = crate::config::home_dir();
             // As the service resolves them, not from this shell's CLAUDE_CONFIG_DIR.
@@ -2489,6 +2504,30 @@ fn init_logging() {
         .try_init();
 }
 
+/// What `agent share --secrets-profile ""` adds about the fleet's Bitwarden login (`cfg` as
+/// saved): on a Mac that took it and no longer does, that it stops too, and how to keep it; on
+/// one that still takes it, that it does. Nothing where it never comes.
+fn secrets_off_login_note(
+    cfg: &AgentConfig,
+    os: &str,
+    fleet_dir: &std::path::Path,
+) -> Option<&'static str> {
+    if os != "macos" || cfg.role == crate::fleet::proto::MachineRole::Light {
+        return None;
+    }
+    if cfg.takes_secrets_login(os, fleet_dir) {
+        return (cfg.secrets.fleet_login != Some(true)).then_some(
+            "The fleet's Bitwarden login still comes here: to stop it too, set fleet_login = \
+             false under [secrets] in ~/.pooltime/fleet/agent.toml.",
+        );
+    }
+    (cfg.secrets.fleet_login.is_none()).then_some(
+        "This also stops the fleet's Bitwarden login coming here (a copy already saved stays, \
+         no longer updated). To keep taking it, set fleet_login = true under [secrets] in \
+         ~/.pooltime/fleet/agent.toml.",
+    )
+}
+
 async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let (Ok(mut term), Ok(mut int)) = (
@@ -2510,6 +2549,38 @@ mod tests {
 
     fn cfg() -> AgentConfig {
         AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into())
+    }
+
+    #[test]
+    fn turning_secrets_off_says_what_happens_to_the_bitwarden_login() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        // Off with setup's mark: the login stops too, unless fleet_login = true.
+        std::fs::write(
+            d.path()
+                .join(crate::fleet::agent::config::SETUP_SECRETS_MARK),
+            "",
+        )
+        .unwrap();
+        let note = secrets_off_login_note(&c, "macos", d.path()).unwrap();
+        assert!(
+            note.contains("also stops") && note.contains("fleet_login = true"),
+            "{note}"
+        );
+        c.secrets.fleet_login = Some(true);
+        assert_eq!(secrets_off_login_note(&c, "macos", d.path()), None);
+        c.secrets.fleet_login = Some(false);
+        assert_eq!(secrets_off_login_note(&c, "macos", d.path()), None);
+        // Without the mark (joined before it): it still comes, and how to stop it.
+        let bare = tempfile::tempdir().unwrap();
+        c.secrets.fleet_login = None;
+        let note = secrets_off_login_note(&c, "macos", bare.path()).unwrap();
+        assert!(
+            note.contains("still comes") && note.contains("fleet_login = false"),
+            "{note}"
+        );
+        // Never on Linux.
+        assert_eq!(secrets_off_login_note(&c, "linux", d.path()), None);
     }
 
     #[test]

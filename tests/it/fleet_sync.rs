@@ -307,3 +307,173 @@ async fn an_allowed_machine_publishes_its_sign_ins_as_secrets() {
     assert_eq!(r.status(), 403);
     assert_eq!(store.secrets_for("mini").unwrap()["GH_TOKEN"], "gho_one");
 }
+
+/// The fleet account's Bitwarden login (`pooltime secrets`): machines read it with their own
+/// token, never views; only a machine allowed to publish its sign-ins may share one.
+#[tokio::test]
+async fn the_bitwarden_login_goes_to_machines_only() {
+    use pooltime::fleet::proto::{SecretsLogin, SecretsLoginAnswer, SecretsLoginShareAnswer};
+    let f = start_in(|dir| Settings {
+        sync_dir: Some(dir.to_path_buf()),
+        ..Settings::default()
+    })
+    .await;
+    let mini = f.join(Role::Machine, "mini").await;
+    let other = f.join(Role::Machine, "mini-2").await;
+    let view = f.join(Role::View, "phone").await;
+    let path = "/fleet/v1/secrets/login";
+    let store = f.auth.sync.as_ref().unwrap();
+    let body =
+        json!({"client_id": "user.FAKE-ID", "client_secret": "FAKE-SECRET", "password": "FAKE pw"});
+
+    // Only to a machine whose last report says it takes the login: none before a report, nor
+    // to one that says it doesn't (light, opted out, not a Mac, or an older agent).
+    let r = f.req("GET", path, Some(&mini), None).await;
+    assert_eq!(r.status(), 403);
+    let reporting = |name: &str, takes: Option<bool>| {
+        let mut r = machine(name, &[], 0);
+        r.resources.secrets_login = takes.map(|takes| pooltime::fleet::proto::SecretsLoginStatus {
+            takes,
+            ..Default::default()
+        });
+        r
+    };
+    for takes in [None, Some(false)] {
+        assert_eq!(
+            f.report(&mini, &reporting("mini", takes)).await.status(),
+            200
+        );
+        let r = f.req("GET", path, Some(&mini), None).await;
+        assert_eq!(r.status(), 403, "{takes:?}");
+    }
+    assert_eq!(
+        f.report(&mini, &reporting("mini", Some(true)))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        f.report(&other, &reporting("mini-2", Some(true)))
+            .await
+            .status(),
+        200
+    );
+
+    // None yet: an empty answer (agents then keep the login typed on them).
+    let a: SecretsLoginAnswer = f
+        .req("GET", path, Some(&mini), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a.login, None);
+    // No token, or a view's: nothing.
+    assert_eq!(f.req("GET", path, None, None).await.status(), 401);
+    assert_eq!(f.req("GET", path, Some(&view), None).await.status(), 403);
+    assert_eq!(
+        f.req("PUT", path, Some(&view), Some(body.clone()))
+            .await
+            .status(),
+        403
+    );
+
+    // A machine not allowed to publish sign-ins can't share it, and is told what to run.
+    let r = f.req("PUT", path, Some(&mini), Some(body.clone())).await;
+    assert_eq!(r.status(), 403);
+    let e: serde_json::Value = r.json().await.unwrap();
+    let e = e["error"].as_str().unwrap();
+    assert!(e.contains("pooltime server secret allow-adopt mini"), "{e}");
+    assert!(!e.contains("FAKE"), "{e}");
+
+    store.allow_secret_adopter("mini", true, 1).unwrap();
+    for bad in [
+        json!({"client_id": "", "client_secret": "FAKE-S", "password": "FAKE-P"}),
+        json!({"client_id": "FAKE-I", "client_secret": "FAKE-S", "password": "FAKE\nP"}),
+        json!({"client_id": "FAKE-I"}),
+    ] {
+        let r = f.req("PUT", path, Some(&mini), Some(bad.clone())).await;
+        assert_eq!(r.status(), 400, "{bad}");
+        let text = r.text().await.unwrap();
+        assert!(!text.contains("FAKE"), "{text}");
+    }
+    let a: SecretsLoginShareAnswer = f
+        .req("PUT", path, Some(&mini), Some(body.clone()))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(a.changed);
+    let a: SecretsLoginShareAnswer = f
+        .req("PUT", path, Some(&mini), Some(body.clone()))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(!a.changed, "the same login again changes nothing");
+    // Another account's login: a machine's token never switches the fleet to it.
+    let other_account =
+        json!({"client_id": "user.FAKE-OTHER", "client_secret": "FAKE-S2", "password": "FAKE p2"});
+    let r = f.req("PUT", path, Some(&mini), Some(other_account)).await;
+    assert_eq!(r.status(), 409);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("secrets-login set"), "{text}");
+    assert!(!text.contains("FAKE"), "{text}");
+    // The same account's, rotated, is taken; then put back as it was.
+    let rotated = json!({"client_id": "USER.fake-id", "client_secret": "FAKE-ROTATED", "password": "FAKE pw"});
+    let a: SecretsLoginShareAnswer = f
+        .req("PUT", path, Some(&mini), Some(rotated))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(a.changed);
+    let a: SecretsLoginShareAnswer = f
+        .req("PUT", path, Some(&mini), Some(body))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(a.changed);
+
+    // Every machine gets it.
+    let a: SecretsLoginAnswer = f
+        .req("GET", path, Some(&other), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        a.login,
+        Some(SecretsLogin {
+            client_id: "user.FAKE-ID".into(),
+            client_secret: "FAKE-SECRET".into(),
+            password: "FAKE pw".into(),
+        })
+    );
+    assert!(a.updated_ms > 0);
+    assert_eq!(store.secrets_login_info().unwrap().unwrap().1, "mini");
+    // The server remembers who fetched this login (and logs it once per machine).
+    assert_eq!(store.login_fetched_by().unwrap(), ["mini-2"]);
+
+    // Removed on the server: an empty answer again; a revoked machine gets nothing.
+    assert!(store.remove_secrets_login().unwrap());
+    let a: SecretsLoginAnswer = f
+        .req("GET", path, Some(&other), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a.login, None);
+    f.auth.auth.revoke("mini-2").unwrap();
+    assert_eq!(f.req("GET", path, Some(&other), None).await.status(), 401);
+}
+
+#[tokio::test]
+async fn a_server_without_a_sync_store_has_no_bitwarden_login() {
+    let f = start_in(|_| Settings::default()).await;
+    let m = f.join(Role::Machine, "mini").await;
+    let r = f
+        .req("GET", "/fleet/v1/secrets/login", Some(&m), None)
+        .await;
+    assert_eq!(r.status(), 404);
+}

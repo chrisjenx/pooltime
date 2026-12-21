@@ -298,6 +298,11 @@ async fn resources_and_version_reach_the_snapshot() {
             linked: 4,
             ..Default::default()
         }),
+        secrets_login: Some(pooltime::fleet::proto::SecretsLoginStatus {
+            state: "fleet".into(),
+            takes: true,
+            ..Default::default()
+        }),
     };
     assert_eq!(f.report(&m, &r).await.status(), 200);
     let snap = f.snapshot(&v).await;
