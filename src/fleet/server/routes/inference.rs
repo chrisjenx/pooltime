@@ -27,12 +27,20 @@ pub(super) fn routes() -> Router<Shared> {
 /// What a machine may relay to the pool: the inference paths (`/v1/*`, any method: the pool
 /// answers an unknown one with its usual 404), its health and Claude Code's connectivity probe.
 /// Never the dashboard, the management API or the MCP endpoint.
+///
+/// `path` (no leading `/`) is taken as it will be sent: each segment only unreserved URL
+/// characters (letters, digits, `-`, `.`, `_`, `~`), so nothing is percent-encoded (an encoded
+/// `.` or `/` a URL parser would decode and normalize later), and no `.` or `..` segment.
 pub(crate) fn relay_allowed(method: &Method, path: &str) -> bool {
     let segs: Vec<&str> = path.split('/').collect();
-    if segs
-        .iter()
-        .any(|s| s.is_empty() || *s == "." || *s == ".." || s.contains('\\'))
-    {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    };
+    if !segs.iter().all(|s| plain(s)) {
         return false;
     }
     let read = method == Method::GET || method == Method::HEAD;
@@ -41,6 +49,25 @@ pub(crate) fn relay_allowed(method: &Method, path: &str) -> bool {
         ["health"] | ["api", "hello"] => read,
         _ => false,
     }
+}
+
+/// `base` with `path`'s segments (checked by [`relay_allowed`]) and `query` added, refused
+/// unless the URL's path came out as exactly `base`'s path then `path`: what a URL parser makes
+/// of it is what was checked.
+pub(crate) fn relay_url(
+    base: &reqwest::Url,
+    path: &str,
+    query: Option<&str>,
+) -> Option<reqwest::Url> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(path.split('/'));
+    url.set_query(query);
+    url.set_fragment(None);
+    let expected = format!("{}/{path}", base.path().trim_end_matches('/'));
+    (url.path() == expected).then_some(url)
 }
 
 async fn relay(
@@ -57,17 +84,20 @@ async fn relay(
              Claude Code at the pool directly",
         ));
     }
-    if !relay_allowed(req.method(), &rest) {
+    // Both as routed (decoded once) and as sent: neither may hold an encoded or dot segment.
+    let raw = req
+        .uri()
+        .path()
+        .strip_prefix(INFERENCE_PATH)
+        .and_then(|p| p.strip_prefix('/'))
+        .unwrap_or_default();
+    if raw != rest || !relay_allowed(req.method(), &rest) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            format!("{} /{rest} is not relayed to the pool", req.method()),
+            format!("{} /{raw} is not relayed to the pool", req.method()),
         ));
     }
-    let query = req
-        .uri()
-        .query()
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
+    let query_str = req.uri().query().map(str::to_owned);
     let (parts, body) = req.into_parts();
     let mut headers = parts.headers;
     // The fleet's own headers stay here.
@@ -79,14 +109,25 @@ async fn relay(
     if let Some(client) = headers.remove(CLIENT_AUTH_HEADER) {
         headers.insert(header::AUTHORIZATION, client);
     }
+    // Counted until the answer's body ends or is dropped: a server stopping (or a pool handing
+    // off) waits for relayed streams as the pool waits for its own.
+    let in_flight = state.settings.relays_in_flight.enter();
     let mut resp = match in_process {
         Some(pool) => {
             // A fresh request: this route's extensions (its path parameters) must not reach the
             // pool's, and nothing here sets the pool's fleet-client extension: its own key check
             // decides.
+            let base = reqwest::Url::parse(&format!("http://{}/", pool.host)).map_err(|_| {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "bad pool address")
+            })?;
+            let url = relay_url(&base, &rest, query_str.as_deref()).ok_or_else(not_relayed)?;
+            let target = match url.query() {
+                Some(q) => format!("{}?{q}", url.path()),
+                None => url.path().to_owned(),
+            };
             let mut out = Request::builder()
                 .method(parts.method)
-                .uri(format!("/{rest}{query}"))
+                .uri(target)
                 .body(body)
                 .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad path"))?;
             let host = HeaderValue::from_str(&pool.host).map_err(|_| {
@@ -104,7 +145,8 @@ async fn relay(
             forward(
                 local,
                 parts.method,
-                &format!("/{rest}{query}"),
+                &rest,
+                query_str.as_deref(),
                 headers,
                 body,
             )
@@ -114,7 +156,14 @@ async fn relay(
     // A reverse proxy in front of the fleet server must not hold an SSE stream back.
     resp.headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    Ok(resp)
+    Ok(resp.map(|b| in_flight.hold(b)))
+}
+
+fn not_relayed() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "this path is not relayed to the pool",
+    )
 }
 
 /// Headers of one hop only, never forwarded either way.
@@ -134,14 +183,24 @@ fn hop_by_hop(name: &header::HeaderName) -> bool {
 
 /// The request to a standalone server's pool over HTTP (its own host) or https: the body
 /// streams up, the answer streams back. Dropping the answer closes the connection, which the
-/// pool takes as the caller going away.
+/// pool takes as the caller going away. A 502 while no pool was found, or it can't be reached.
 async fn forward(
     pool: &super::super::local_pool::LocalPool,
     method: Method,
     path: &str,
+    query: Option<&str>,
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
+    let Some(base) = pool.url() else {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "no pool found on the fleet server's host yet",
+        ));
+    };
+    let base = reqwest::Url::parse(&format!("{base}/"))
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "bad pool address"))?;
+    let url = relay_url(&base, path, query).ok_or_else(not_relayed)?;
     let mut out = axum::http::HeaderMap::with_capacity(headers.len());
     for (k, v) in &headers {
         if !hop_by_hop(k) && k != header::CONTENT_LENGTH {
@@ -150,7 +209,7 @@ async fn forward(
     }
     let sent = pool
         .http()
-        .request(method, format!("{}{path}", pool.url()))
+        .request(method, url)
         .headers(out)
         .body(reqwest::Body::wrap_stream(body.into_data_stream()))
         .send()
@@ -161,7 +220,7 @@ async fn forward(
             } else {
                 "the pool connection failed"
             };
-            tracing::warn!(pool = %pool.url(), "inference relay: {why}");
+            tracing::warn!(pool = %base, "inference relay: {why}");
             ApiError::new(StatusCode::BAD_GATEWAY, why)
         })?;
     let mut resp = Response::builder().status(sent.status().as_u16());
@@ -210,9 +269,95 @@ mod tests {
             (Method::POST, "v1//messages"),
             (Method::POST, "v1/./messages"),
             (Method::GET, "v1x"),
+            // Encoded, so a URL parser would decode and fold them later.
+            (Method::GET, "v1/%2e%2e/api/v1/status"),
+            (Method::GET, "v1/.%2e/api/v1/status"),
+            (Method::GET, "v1/%2E./api/v1/status"),
+            (Method::GET, "v1/%252e%252e/api/v1/status"),
+            (Method::GET, "v1/messages%2f..%2fapi"),
+            (Method::GET, "v1/mess%61ges"),
+            (Method::GET, "v1/a\\b"),
+            (Method::GET, "v1/a?b"),
+            (Method::GET, "v1/a#b"),
+            (Method::GET, "v1/a;b"),
         ] {
             assert!(!relay_allowed(&m, p), "{m} {p}");
         }
+    }
+
+    #[test]
+    fn the_url_sent_is_the_path_checked() {
+        let base =
+            reqwest::Url::parse("https://fleet.example.test:3470/fleet/v1/inference").unwrap();
+        let u = relay_url(&base, "v1/messages", Some("beta=true")).unwrap();
+        assert_eq!(
+            u.as_str(),
+            "https://fleet.example.test:3470/fleet/v1/inference/v1/messages?beta=true"
+        );
+        let root = reqwest::Url::parse("http://127.0.0.1:3460/").unwrap();
+        assert_eq!(
+            relay_url(&root, "health", None).unwrap().as_str(),
+            "http://127.0.0.1:3460/health"
+        );
+        // Whatever a parser would fold or encode is refused, not sent somewhere else.
+        for p in ["v1/../api", "v1/%2e%2e/api", "v1/a%2fb", "v1/a b"] {
+            if let Some(u) = relay_url(&root, p, None) {
+                assert_eq!(u.path(), format!("/{p}"), "{p}");
+            }
+        }
+        assert!(relay_url(&root, "v1/../api", None).is_none());
+    }
+
+    /// Dot segments, encoded once or twice, never reach anything but the pool's inference:
+    /// not its loopback-only API (in the pool's process, or on its host).
+    #[tokio::test]
+    async fn encoded_dot_segments_reach_nothing_but_inference() {
+        use crate::fleet::server::local_pool::LocalPool;
+        let hits = Arc::new(Mutex::new(0usize));
+        let app = |hits: Arc<Mutex<usize>>| {
+            fake_pool(Arc::new(Mutex::new(Vec::new()))).route(
+                "/api/v1/status",
+                get(move || async move {
+                    *hits.lock().unwrap() += 1;
+                    "status"
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn({
+            let app = app(hits.clone());
+            async move { axum::serve(listener, app).await }
+        });
+        let (_d1, in_pool) = state_with_pool(Some(app(hits.clone())));
+        let dir = tempfile::tempdir().unwrap();
+        let standalone = FleetState::new(
+            FleetAuth::open(&dir.path().join("fleet.db")).unwrap(),
+            Settings {
+                local_pool: Some(Arc::new(LocalPool::new(&format!("http://{addr}")).unwrap())),
+                ..Settings::default()
+            },
+        );
+        for state in [&in_pool, &standalone] {
+            let machine = token(state, Role::Machine, "mini");
+            for path in [
+                "/v1/%2e%2e/api/v1/status",
+                "/v1/.%2e/api/v1/status",
+                "/v1/%2E./api/v1/status",
+                "/v1/%252e%252e/api/v1/status",
+                "/v1/%252E%252E/api/v1/status",
+                "/v1/messages%2f..%2f..%2fapi%2fv1%2fstatus",
+                "/v1/messages%252f..%252f..%252fapi%252fv1%252fstatus",
+            ] {
+                let r = call(state, Method::GET, path, Some(&machine)).await;
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+            }
+            // The same pool answers what is relayed.
+            let r = call(state, Method::GET, "/health", Some(&machine)).await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        assert_eq!(*hits.lock().unwrap(), 0);
+        task.abort();
     }
 
     /// A stand-in pool: `/v1/messages` echoes what reached it (headers, path, query, body).
@@ -384,9 +529,46 @@ mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
+    /// Inference doesn't depend on the fleet protocol version: a server and its machines a
+    /// protocol apart (a rolling update) keep relaying.
+    #[tokio::test]
+    async fn inference_is_outside_the_protocol_version_check() {
+        use tower::ServiceExt;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (_d, state) = state_with_pool(Some(fake_pool(seen.clone())));
+        let machine = token(&state, Role::Machine, "mini");
+        for version in [None, Some("0"), Some("99")] {
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{INFERENCE_PATH}/v1/messages"))
+                .header(header::AUTHORIZATION, format!("Bearer {machine}"))
+                .header(CLIENT_AUTH_HEADER, "Bearer ptk_machine_key");
+            if let Some(v) = version {
+                b = b.header(VERSION_HEADER, v);
+            }
+            let r = crate::fleet::server::router(state.clone())
+                .oneshot(b.body(Body::from("{}")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::CREATED, "{version:?}");
+        }
+        // Other routes still check it.
+        let r = crate::fleet::server::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/fleet/v1/whoami")
+                    .header(header::AUTHORIZATION, format!("Bearer {machine}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UPGRADE_REQUIRED);
+    }
+
     /// A standalone server (`pooltime server run`) next to a pool on its own host: inference goes
-    /// to the pool over loopback, the same way, and machines are told the server relays only
-    /// while the pool answers `/health`.
+    /// to the pool over loopback, the same way, and machines are told the server relays once
+    /// the pool has answered `/health`.
     #[tokio::test]
     async fn a_standalone_server_forwards_to_the_pool_on_its_host() {
         use crate::fleet::server::local_pool::LocalPool;
@@ -437,10 +619,13 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert_eq!(resp.headers()["x-pooltime-request-id"], "r1");
         assert_eq!(resp.headers()["anthropic-x"], "y");
+        // In flight until its answer is read (a stopping server waits for it).
+        assert_eq!(state.settings.relays_in_flight.count(), 1);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .unwrap();
         assert_eq!(&body[..], b"pool said hi");
+        assert_eq!(state.settings.relays_in_flight.count(), 0);
         {
             let seen = seen.lock().unwrap();
             let (uri, h, body) = &seen[0];

@@ -17,7 +17,8 @@ pub const ACKS_HEADER: &str = "x-pooltime-fleet-acks";
 
 /// Where a machine sends its Claude Code's inference for the pool the server runs in:
 /// `<INFERENCE_PATH>/v1/messages` and so on (machine tokens only). See
-/// [`crate::fleet::agent::inference`].
+/// [`crate::fleet::agent::inference`]. Outside the protocol version check: this route and
+/// [`CLIENT_AUTH_HEADER`] must stay as they are across protocol versions.
 pub const INFERENCE_PATH: &str = "/fleet/v1/inference";
 
 /// On an inference relay call: the `Authorization` Claude Code sent (its pool key), moved aside so

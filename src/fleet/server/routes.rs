@@ -196,8 +196,11 @@ pub fn router(state: Shared) -> Router {
         .merge(sync::routes())
         .merge(mcp::routes())
         .merge(peers::routes())
-        .merge(inference::routes())
         .layer(middleware::from_fn(version_gate))
+        // Machines' inference: its own contract (the machine's bearer token, Claude Code's key
+        // in `x-pooltime-client-authorization`), kept across protocol versions so a rolling
+        // update never stops inference between a server and agents a version apart.
+        .merge(inference::routes())
         // Claude Code's MCP client and a browser: no protocol header.
         .merge(mcp::open_routes())
         // Fetched by plain `curl` on a machine being set up: no protocol header.

@@ -2,114 +2,210 @@
 //! a `pooltime serve` on the same host, reached over loopback (or one of this host's own
 //! addresses), or any pool over https. Never plain HTTP across the network.
 //!
-//! The pool is checked at `/health` every [`HEALTH_EVERY`]; machines are told the server relays
-//! ([`crate::fleet::proto::ReportAnswer::inference_relay`]) only while it answers as a pooltime.
+//! The pool is checked at `/health` every [`HEALTH_EVERY`]. Machines are told the server relays
+//! ([`crate::fleet::proto::ReportAnswer::inference_relay`]) once it has answered as a pooltime,
+//! and from then on: a pool restarting or down for a while doesn't move every machine's
+//! profiles off the relay and back. A pool found on this host (no `--pool`) is looked for again
+//! while it doesn't answer, so one set up, moved to another port or rebound after the server
+//! started is followed without a restart.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 
 /// How often the pool's `/health` is checked.
 pub const HEALTH_EVERY: Duration = Duration::from_secs(15);
-/// Failed checks in a row before a pool that answered counts as gone (about a minute): a
-/// restart doesn't move every machine's profiles off the relay and back.
-const FAILS_TO_DROP: u32 = 4;
+/// Failed checks in a row before a pool found on this host is looked for again, and a warning
+/// logged (about a minute).
+const FAILS_TO_REFIND: u32 = 4;
 /// How long a connection to the pool may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Where the pool is: `scheme://host:port` (no trailing slash), and its port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    url: String,
+    port: u16,
+}
+
+/// Finds the pool on this host again ([`find`] over its pooltime home).
+type Finder = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// A pool on this host (or over https) the server forwards inference to.
 pub struct LocalPool {
-    /// `scheme://host:port`, no trailing slash.
-    url: String,
-    /// The pool's port, for the names machines reach it by ([`relay_names`]).
-    port: u16,
+    target: RwLock<Option<Target>>,
     http: reqwest::Client,
-    ready: AtomicBool,
-    fails: std::sync::atomic::AtomicU32,
+    /// The pool has answered `/health` as a pooltime since the server started.
+    answered: AtomicBool,
+    fails: AtomicU32,
+    /// `None`: the pool was given (`--pool`), never looked for.
+    finder: Option<Finder>,
 }
 
 impl std::fmt::Debug for LocalPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalPool")
-            .field("url", &self.url)
-            .field("ready", &self.ready())
+            .field("url", &self.url())
+            .field("answered", &self.answered())
             .finish()
     }
 }
 
+/// `url` as a pool target, refused unless it is https, or http to loopback or one of this
+/// host's own addresses.
+fn target(url: &str) -> anyhow::Result<Target> {
+    let u = reqwest::Url::parse(url).with_context(|| format!("invalid pool URL {url:?}"))?;
+    let port = u
+        .port_or_known_default()
+        .context("the pool URL has no port")?;
+    match u.scheme() {
+        "https" => {}
+        "http" => {
+            let host = u.host_str().unwrap_or_default();
+            if !on_this_host(host) {
+                bail!(
+                    "{url} is plain HTTP to another host: the fleet server relays only to a \
+                     pool on its own host, or over https"
+                );
+            }
+        }
+        s => bail!("unsupported pool URL scheme {s:?}"),
+    }
+    Ok(Target {
+        url: format!("{}://{}", u.scheme(), u.authority()),
+        port,
+    })
+}
+
 impl LocalPool {
     /// The pool at `url`, refused unless it is https, or http to loopback or one of this host's
-    /// own addresses.
+    /// own addresses. Never looked for elsewhere.
     pub fn new(url: &str) -> anyhow::Result<LocalPool> {
-        let u = reqwest::Url::parse(url).with_context(|| format!("invalid pool URL {url:?}"))?;
-        let port = u
-            .port_or_known_default()
-            .context("the pool URL has no port")?;
-        match u.scheme() {
-            "https" => {}
-            "http" => {
-                let host = u.host_str().unwrap_or_default();
-                if !on_this_host(host) {
-                    bail!(
-                        "{url} is plain HTTP to another host: the fleet server relays only to a \
-                         pool on its own host, or over https"
-                    );
-                }
+        let t = target(url)?;
+        Ok(LocalPool::build(Some(t), None))
+    }
+
+    /// The pool `finder` names (none yet is fine), looked for again while it doesn't answer.
+    pub fn found_by(finder: impl Fn() -> Option<String> + Send + Sync + 'static) -> LocalPool {
+        let first = finder().and_then(|u| match target(&u) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                tracing::warn!("inference relay: {e:#}");
+                None
             }
-            s => bail!("unsupported pool URL scheme {s:?}"),
-        }
+        });
+        LocalPool::build(first, Some(Box::new(finder)))
+    }
+
+    /// The pool this host runs, per the `config.toml` under `paths` ([`find`]).
+    pub fn on_this_host(paths: &crate::config::Paths) -> LocalPool {
+        let paths = paths.clone();
+        LocalPool::found_by(move || find(&paths))
+    }
+
+    fn build(target: Option<Target>, finder: Option<Finder>) -> LocalPool {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .tcp_nodelay(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .context("build the pool client")?;
-        let mut url = u.as_str().trim_end_matches('/').to_owned();
-        if u.path() != "/" {
-            url = format!("{}://{}", u.scheme(), u.authority());
-        }
-        Ok(LocalPool {
-            url,
-            port,
+            .expect("a plain reqwest client builds");
+        LocalPool {
+            target: RwLock::new(target),
             http,
-            ready: AtomicBool::new(false),
-            fails: Default::default(),
-        })
+            answered: AtomicBool::new(false),
+            fails: AtomicU32::new(0),
+            finder,
+        }
     }
 
-    pub fn url(&self) -> &str {
-        &self.url
+    fn current(&self) -> Option<Target> {
+        self.target
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    pub fn port(&self) -> u16 {
-        self.port
+    /// The pool's URL (`scheme://host:port`), `None` while none was found.
+    pub fn url(&self) -> Option<String> {
+        self.current().map(|t| t.url)
+    }
+
+    /// The pool's port, for the names machines reach it by ([`relay_names`]).
+    pub fn port(&self) -> Option<u16> {
+        self.current().map(|t| t.port)
     }
 
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
 
-    /// The pool answered its last health check as a pooltime.
-    pub fn ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
+    /// The pool has answered `/health` as a pooltime since the server started.
+    pub fn answered(&self) -> bool {
+        self.answered.load(Ordering::Relaxed)
     }
 
     /// Check `/health` now; whether it answers as a pooltime (draining counts: a new
-    /// generation takes over in a moment). A pool that answered stays ready until
-    /// [`FAILS_TO_DROP`] checks in a row fail.
+    /// generation takes over in a moment). After [`FAILS_TO_REFIND`] failures in a row (or
+    /// while none is known) a pool found on this host is looked for again.
     pub async fn check(&self) -> bool {
+        let Some(t) = self.current().or_else(|| self.refind(None)) else {
+            return false;
+        };
+        let ok = self.health(&t.url).await;
+        if ok {
+            self.fails.store(0, Ordering::Relaxed);
+            if !self.answered.swap(true, Ordering::Relaxed) {
+                tracing::info!(pool = %t.url, "inference relay: the pool answers; machines relay to it");
+            }
+            return true;
+        }
+        let fails = self.fails.fetch_add(1, Ordering::Relaxed) + 1;
+        if fails == FAILS_TO_REFIND {
+            tracing::warn!(
+                pool = %t.url,
+                "inference relay: the pool does not answer /health; machines' inference gets \
+                 a 502 until it does"
+            );
+        }
+        if fails >= FAILS_TO_REFIND {
+            if let Some(moved) = self.refind(Some(&t)) {
+                if self.health(&moved.url).await {
+                    self.fails.store(0, Ordering::Relaxed);
+                    self.answered.store(true, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Look for the pool again (only one found on this host): the new target when it differs
+    /// from `old`.
+    fn refind(&self, old: Option<&Target>) -> Option<Target> {
+        let found = (self.finder.as_ref()?)()?;
+        let t = target(&found).ok()?;
+        if old == Some(&t) {
+            return None;
+        }
+        tracing::info!(pool = %t.url, "inference relay: relaying to the pool found at a new address");
+        *self.target.write().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+        Some(t)
+    }
+
+    async fn health(&self, url: &str) -> bool {
         use crate::claude_code::remote::{classify_health, HealthState};
-        let resp = self
+        match self
             .http
-            .get(format!("{}/health", self.url))
+            .get(format!("{url}/health"))
             .timeout(CONNECT_TIMEOUT)
             .send()
-            .await;
-        let ok = match resp {
+            .await
+        {
             Ok(r) => {
                 let status = r.status().as_u16();
                 let body = r.bytes().await.unwrap_or_default();
@@ -119,22 +215,7 @@ impl LocalPool {
                 )
             }
             Err(_) => false,
-        };
-        let fails = if ok {
-            self.fails.store(0, Ordering::Relaxed);
-            0
-        } else {
-            self.fails.fetch_add(1, Ordering::Relaxed) + 1
-        };
-        let ready = ok || (self.ready() && fails < FAILS_TO_DROP);
-        if self.ready.swap(ready, Ordering::Relaxed) != ready {
-            if ready {
-                tracing::info!(pool = %self.url, "inference relay: the pool answers; machines relay to it");
-            } else {
-                tracing::warn!(pool = %self.url, "inference relay: the pool does not answer /health");
-            }
         }
-        ok
     }
 
     /// Check `/health` every [`HEALTH_EVERY`] until the task is dropped.
@@ -182,9 +263,7 @@ pub fn find(paths: &crate::config::Paths) -> Option<String> {
     if paths.config.exists() || paths.run.exists() {
         return Some(local);
     }
-    cfg.fleet
-        .inference_url
-        .filter(|u| LocalPool::new(u).is_ok())
+    cfg.fleet.inference_url.filter(|u| target(u).is_ok())
 }
 
 /// The URLs machines may know this server's pool by: each name in `hosts` (advertised names,
@@ -232,11 +311,20 @@ mod tests {
         assert!(LocalPool::new("http://0.0.0.0:3460").is_err());
         assert!(LocalPool::new("ftp://127.0.0.1").is_err());
         let p = LocalPool::new("http://127.0.0.1:3460/").unwrap();
-        assert_eq!((p.url(), p.port()), ("http://127.0.0.1:3460", 3460));
         assert_eq!(
-            LocalPool::new("https://pool.example.com/x").unwrap().url(),
-            "https://pool.example.com"
+            (p.url().as_deref(), p.port()),
+            (Some("http://127.0.0.1:3460"), Some(3460))
         );
+        assert_eq!(
+            LocalPool::new("https://pool.example.com/x")
+                .unwrap()
+                .url()
+                .as_deref(),
+            Some("https://pool.example.com")
+        );
+        // One found on this host is held to the same rule.
+        let found = LocalPool::found_by(|| Some("http://192.0.2.10:3460".into()));
+        assert_eq!(found.url(), None);
     }
 
     #[test]
@@ -278,22 +366,25 @@ mod tests {
         assert_eq!(find(&paths).as_deref(), Some("http://127.0.0.1:3460"));
     }
 
-    #[tokio::test]
-    async fn ready_only_while_a_pooltime_answers_health() {
+    /// A stand-in pool answering `/health` as a pooltime (`pooltime`: else as something else)
+    /// on `listener`, until the sender is used or dropped.
+    fn health_server(
+        listener: tokio::net::TcpListener,
+        pooltime: bool,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
         use axum::routing::get;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let pool = LocalPool::new(&url).unwrap();
-        // Nothing listens yet... (the listener is bound but serves nothing: no answer in time
-        // would be slow, so check a closed port instead).
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
-        assert!(!LocalPool::new(&closed_url).unwrap().check().await);
         let app = axum::Router::new().route(
             "/health",
-            get(|| async {
-                axum::Json(serde_json::json!({"service": "pooltime", "status": "ok"}))
+            get(move || async move {
+                if pooltime {
+                    axum::Json(serde_json::json!({"service": "pooltime", "status": "ok"}))
+                        .into_response()
+                } else {
+                    "ok".into_response()
+                }
             }),
         );
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -304,23 +395,88 @@ mod tests {
                 })
                 .await
         });
+        (stop, task)
+    }
+    use axum::response::IntoResponse;
+
+    async fn closed_url() -> String {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        url
+    }
+
+    #[tokio::test]
+    async fn once_a_pooltime_answered_the_relay_stays_announced() {
+        assert!(!LocalPool::new(&closed_url().await).unwrap().check().await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = LocalPool::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        assert!(!pool.answered());
+        let (stop, task) = health_server(listener, true);
         assert!(pool.check().await);
-        assert!(pool.ready());
+        assert!(pool.answered());
         let _ = stop.send(());
         let _ = task.await;
-        // Gone: still ready for a few checks, then not.
-        for _ in 1..FAILS_TO_DROP {
+        // Gone for a long while: still announced (a 502 through the relay, no worse than going
+        // direct), never moving machines' profiles back and forth.
+        for _ in 0..FAILS_TO_REFIND * 2 {
             assert!(!pool.check().await);
-            assert!(pool.ready());
+            assert!(pool.answered());
         }
-        assert!(!pool.check().await);
-        assert!(!pool.ready());
         // Something else answering is not a pool.
         let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let other_url = format!("http://{}", other.local_addr().unwrap());
-        let app = axum::Router::new().route("/health", get(|| async { "ok" }));
-        let task = tokio::spawn(async move { axum::serve(other, app).await });
-        assert!(!LocalPool::new(&other_url).unwrap().check().await);
+        let (_stop, task) = health_server(other, false);
+        let p = LocalPool::new(&other_url).unwrap();
+        assert!(!p.check().await);
+        assert!(!p.answered());
         task.abort();
+    }
+
+    /// A pool found on this host that stops answering is looked for again: one moved to
+    /// another port (or set up after the server started) is followed without a restart. A
+    /// pool given with `--pool` is not.
+    #[tokio::test]
+    async fn a_pool_found_on_this_host_is_followed_when_it_moves() {
+        let names = Arc::new(std::sync::Mutex::new(None::<String>));
+        let finder = {
+            let names = names.clone();
+            move || names.lock().unwrap().clone()
+        };
+        // Nothing yet.
+        let pool = LocalPool::found_by(finder);
+        assert_eq!(pool.url(), None);
+        assert!(!pool.check().await);
+        // Set up after the server started: found at the next check.
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_url = format!("http://{}", first.local_addr().unwrap());
+        let (stop, task) = health_server(first, true);
+        *names.lock().unwrap() = Some(first_url.clone());
+        assert!(pool.check().await);
+        assert_eq!(pool.url(), Some(first_url.clone()));
+        let _ = stop.send(());
+        let _ = task.await;
+        // Moved: followed once the old address has failed a few checks.
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_url = format!("http://{}", second.local_addr().unwrap());
+        let (_stop, task) = health_server(second, true);
+        *names.lock().unwrap() = Some(second_url.clone());
+        for _ in 1..FAILS_TO_REFIND {
+            assert!(!pool.check().await);
+            assert_eq!(pool.url(), Some(first_url.clone()));
+        }
+        assert!(pool.check().await);
+        assert_eq!(pool.url(), Some(second_url.clone()));
+        assert_eq!(
+            pool.port(),
+            second_url.rsplit(':').next().unwrap().parse().ok()
+        );
+        // Never somewhere plain HTTP across the network.
+        *names.lock().unwrap() = Some("http://192.0.2.10:3460".into());
+        task.abort();
+        for _ in 0..FAILS_TO_REFIND * 2 {
+            pool.check().await;
+        }
+        assert_eq!(pool.url(), Some(second_url));
     }
 }

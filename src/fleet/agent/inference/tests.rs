@@ -426,7 +426,22 @@ async fn the_relay_takes_only_loopback_callers_and_inference_paths() {
     .await
     .unwrap();
     assert_eq!(r.status(), 403);
-    for path in ["/api/v1/status", "/mcp", "/", "/v1/../api/v1/status"] {
+    // Nothing but inference: no other path, and no dot segment, encoded or not, that a URL
+    // parser would fold into the fleet API (with the machine's token on it). A 404 here: never
+    // sent (a request passed on would be a 502).
+    for path in [
+        "/api/v1/status",
+        "/mcp",
+        "/",
+        "/v1/../api/v1/status",
+        "/v1/%2e%2e/%2e%2e/%2e%2e/%2e%2e/fleet/v1/machines",
+        "/v1/.%2e/.%2e/.%2e/.%2e/fleet/v1/machines",
+        "/v1/%2E./%2E./%2E./%2E./fleet/v1/machines",
+        "/v1/%252e%252e/%252e%252e/fleet/v1/machines",
+        "/v1/messages%2f..%2f..%2f..%2f..%2ffleet%2fv1%2fmachines",
+        "/v1/%2e/messages",
+        "/v1/mess%61ges",
+    ] {
         let r = call("localhost:3466", None, Method::GET, path)
             .await
             .unwrap();
@@ -792,6 +807,65 @@ fn profiles_on_a_url_the_server_names_move_and_come_back() {
     later.last = None;
     assert!(later.apply(off()).is_empty());
     assert_eq!(base_url_of(&c).unwrap(), relay);
+}
+
+/// Profiles are on the relay only while it listens: one that loses its port (another program
+/// took it) gives them back, and takes them again once it listens.
+#[test]
+fn profiles_follow_whether_the_relay_listens() {
+    let home = tempfile::tempdir().unwrap();
+    let pt_home = home.path().join(".pooltime");
+    let a = home.path().join(".claude");
+    profile(
+        &a,
+        &format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{GATEWAY}"}}}}"#),
+    );
+    let listening = Arc::new(AtomicBool::new(false));
+    let mut s =
+        Switch::new(&cfg(), vec![a.clone()], Some(&pt_home), true).following(listening.clone());
+    let relay = relay_url(DEFAULT_PORT);
+    // Not listening yet: the server relaying changes nothing.
+    assert!(s.apply(relays(&[])).is_empty());
+    assert_eq!(base_url_of(&a).unwrap(), GATEWAY);
+    // Listening: moved at the next answer.
+    listening.store(true, Ordering::Relaxed);
+    assert_eq!(s.apply(relays(&[])), vec![a.clone()]);
+    assert_eq!(base_url_of(&a).unwrap(), relay);
+    // Lost its port: back, without waiting for the recheck.
+    listening.store(false, Ordering::Relaxed);
+    assert_eq!(s.apply(None), vec![a.clone()]);
+    assert_eq!(base_url_of(&a).unwrap(), GATEWAY);
+    // Listening again: what the server said last still holds.
+    listening.store(true, Ordering::Relaxed);
+    assert_eq!(s.apply(None), vec![a.clone()]);
+    assert_eq!(base_url_of(&a).unwrap(), relay);
+}
+
+/// A profile whose settings can't be read for a moment (being written) keeps its remembered
+/// URL: it still gets that URL back later.
+#[test]
+fn a_profile_read_failing_for_a_moment_keeps_its_url() {
+    let home = tempfile::tempdir().unwrap();
+    let pt_home = home.path().join(".pooltime");
+    let a = home.path().join(".claude");
+    let own = "http://192.0.2.5:3460";
+    profile(
+        &a,
+        &format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{own}"}}}}"#),
+    );
+    let mut cf = cfg();
+    cf.gateway_url = None;
+    let mut s = Switch::new(&cf, vec![a.clone()], Some(&pt_home), true);
+    assert_eq!(s.apply(relays(&[own])), vec![a.clone()]);
+    let relay = relay_url(DEFAULT_PORT);
+    let on_relay = format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{relay}"}}}}"#);
+    // Half written: unreadable for this pass.
+    profile(&a, r#"{"env":{"ANTHROPI"#);
+    assert!(s.apply(relays(&[own, "http://192.0.2.6:3460"])).is_empty());
+    assert!(pt_home.join("fleet").join(MOVED_FILE).exists());
+    profile(&a, &on_relay);
+    assert_eq!(s.apply(off()), vec![a.clone()]);
+    assert_eq!(base_url_of(&a).unwrap(), own);
 }
 
 #[test]

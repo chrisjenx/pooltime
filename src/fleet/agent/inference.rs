@@ -22,8 +22,13 @@
 //! `env.ANTHROPIC_BASE_URL` is the `gateway_url` the machine joined with, a URL the server names
 //! for its pool (`inference_relay_urls`), or the server's own host on such a URL's port (a
 //! profile `agent setup` pointed at the pool host). Each profile's URL is remembered
-//! ([`MOVED_FILE`]) and given back when the server stops relaying (an older server, its pool
-//! down), when the relay can't listen, when the agent service is removed, or before a downgrade.
+//! ([`MOVED_FILE`]) and given back when the server doesn't relay (an older server, or one with
+//! no pool), while the relay can't listen (its port taken: it tries again), when the agent
+//! service is removed, or before a downgrade.
+//!
+//! Only a path of plain segments (no percent-encoding, no dot segment) is relayed, and the URL
+//! sent is checked again after parsing: nothing but the pool's inference is ever reached with
+//! the machine's token.
 //!
 //! Nothing here logs a body, a key or a token.
 
@@ -165,35 +170,35 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
             "only Claude Code on this machine may use the relay (a loopback Host and no Origin)",
         );
     }
+    // The path as it arrived, which must hold no percent-encoding (so it is also the decoded
+    // one) and no dot segment; and the URL it goes to, checked again as a URL parser made it:
+    // nothing but the pool's inference may be reached with the machine's token.
+    use crate::fleet::server::routes::inference::{relay_allowed, relay_url};
     let path = req.uri().path().to_owned();
-    if !crate::fleet::server::routes::inference::relay_allowed(
-        req.method(),
-        path.trim_start_matches('/'),
-    ) {
+    let rel = path.strip_prefix('/').unwrap_or(&path);
+    let url = relay_allowed(req.method(), rel)
+        .then(|| reqwest::Url::parse(&relay.base).ok())
+        .flatten()
+        .and_then(|base| relay_url(&base, rel, req.uri().query()));
+    let Some(url) = url else {
         return refuse(
             404,
             "not_found_error",
             &format!("unknown endpoint {} {path}", req.method()),
         );
-    }
-    let query = req
-        .uri()
-        .query()
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
+    };
     let (parts, body) = req.into_parts();
     let body = match read_body(body, BODY_LIMIT).await {
         Ok(b) => b,
         Err(r) => return r,
     };
     let headers = outbound_headers(&parts.headers, &relay.token);
-    let url = format!("{}{path}{query}", relay.base);
     let started = Instant::now();
     let mut wait = Duration::from_millis(200);
     let resp = loop {
         let sent = relay
             .http
-            .request(parts.method.clone(), &url)
+            .request(parts.method.clone(), url.clone())
             .headers(headers.clone())
             .body(body.clone())
             .send()
@@ -379,11 +384,25 @@ fn norm(u: &str) -> String {
     }
 }
 
-/// `env.ANTHROPIC_BASE_URL` of the profile at `dir`, if it has one.
+/// `env.ANTHROPIC_BASE_URL` of the profile at `dir`, if it has one (a settings file that
+/// can't be read now counts as none).
 fn base_url_of(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("env")?.get(BASE_URL_KEY)?.as_str().map(str::to_owned)
+    read_base_url(dir).ok().flatten()
+}
+
+/// `env.ANTHROPIC_BASE_URL` of the profile at `dir`: `Ok(None)` when it has none (or no
+/// settings file), `Err` when its settings can't be read or parsed now (being written, say).
+fn read_base_url(dir: &Path) -> Result<Option<String>, ()> {
+    let text = match std::fs::read_to_string(dir.join("settings.json")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| ())?;
+    Ok(v.get("env")
+        .and_then(|e| e.get(BASE_URL_KEY))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned))
 }
 
 /// Point the profile at `dir` at `to` if its base URL is still `from` (compared normalized);
@@ -450,19 +469,24 @@ pub struct Switch {
     /// The fleet server's host: `http://<it>:<port>` of a relayed URL's port names the pool too.
     server_host: Option<String>,
     relay: String,
-    /// The relay listens.
-    listening: bool,
+    /// `[inference] relay` is on.
+    enabled: bool,
+    /// The relay listens now (set by the task serving it; it may lose or regain its port).
+    listening: Arc<AtomicBool>,
     /// The pooltime home, for the status line's records.
     paths: Option<crate::config::Paths>,
     /// Where profiles moved to the relay are remembered (the fleet dir).
     fleet_dir: Option<PathBuf>,
-    /// What was last applied, and when.
+    /// What the server last said.
+    heard: Option<Heard>,
+    /// What was last applied (with the relay's state folded in), and when.
     last: Option<(Heard, Instant)>,
 }
 
 impl Switch {
     /// For the profiles at `dirs`. `listening`: the relay is up (false: disabled, or its port
-    /// was taken). `pooltime_home`: for the status line's records and the profiles moved.
+    /// was taken; [`Switch::following`] tracks a relay that may come and go).
+    /// `pooltime_home`: for the status line's records and the profiles moved.
     pub fn new(
         cfg: &AgentConfig,
         dirs: Vec<PathBuf>,
@@ -476,11 +500,20 @@ impl Switch {
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned)),
             relay: cfg.inference.relay_url(),
-            listening: listening && cfg.inference.relay,
+            enabled: cfg.inference.relay,
+            listening: Arc::new(AtomicBool::new(listening)),
             paths: pooltime_home.map(crate::config::Paths::under),
             fleet_dir: pooltime_home.map(|h| h.join("fleet")),
+            heard: None,
             last: None,
         }
+    }
+
+    /// Follow `listening` (the relay's task sets it): profiles are on the relay only while it
+    /// listens.
+    pub fn following(mut self, listening: Arc<AtomicBool>) -> Switch {
+        self.listening = listening;
+        self
     }
 
     /// The pool URLs a profile may use that the relay replaces: the one the machine joined
@@ -544,13 +577,16 @@ impl Switch {
     /// stays). Without a listening relay the profiles always go back to their pool's own URL.
     /// Returns the folders changed.
     pub fn apply(&mut self, heard: Option<Heard>) -> Vec<PathBuf> {
-        let heard = match (self.listening, heard) {
-            (false, _) => Heard::default(),
-            (true, Some(h)) => h,
-            (true, None) => match &self.last {
-                Some((h, _)) => h.clone(),
+        if let Some(h) = heard {
+            self.heard = Some(h);
+        }
+        let heard = if self.enabled && self.listening.load(Ordering::Relaxed) {
+            match &self.heard {
+                Some(h) => h.clone(),
                 None => return Vec::new(),
-            },
+            }
+        } else {
+            Heard::default()
         };
         if self
             .last
@@ -607,12 +643,16 @@ impl Switch {
                         "inference: this profile uses the pool's own URL again"
                     );
                     changed.push(dir.clone());
+                    moved.remove(dir);
                 }
-                moved.remove(dir);
             }
         }
-        // A profile no longer on the relay (pointed elsewhere by hand) is forgotten.
-        moved.retain(|dir, _| base_url_of(dir).map(|u| norm(&u)) == Some(relay.clone()));
+        // A profile no longer on the relay (pointed elsewhere by hand) is forgotten; one whose
+        // settings can't be read just now is kept.
+        moved.retain(|dir, _| match read_base_url(dir) {
+            Ok(u) => u.map(|u| norm(&u)) == Some(relay.clone()),
+            Err(()) => true,
+        });
         if moved != before {
             self.save_moved(&moved);
         }

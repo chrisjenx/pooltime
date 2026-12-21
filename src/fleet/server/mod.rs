@@ -108,6 +108,8 @@ pub struct Settings {
     /// The pool's network URL as machines were given it, when not `inference_url` (a
     /// standalone server reads `[fleet] inference_url` from `config.toml` for this only).
     pub relay_url_hint: Option<String>,
+    /// Machines' inference being relayed now (answers included), so stopping waits for it.
+    pub relays_in_flight: InFlight,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -252,7 +254,77 @@ impl Default for Settings {
             local_pool: None,
             relay_hosts: Vec::new(),
             relay_url_hint: None,
+            relays_in_flight: InFlight::default(),
         }
+    }
+}
+
+/// Requests in flight, counted until their answer's body ends or is dropped.
+#[derive(Clone, Debug, Default)]
+pub struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InFlight {
+    /// One more request, until the guard is dropped.
+    pub fn enter(&self) -> InFlightGuard {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlightGuard(self.0.clone())
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until none is in flight.
+    pub async fn idle(&self) {
+        while self.count() > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// One request of an [`InFlight`].
+#[derive(Debug)]
+pub struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InFlightGuard {
+    /// `body`, holding this guard until it ends or is dropped.
+    pub fn hold(self, body: axum::body::Body) -> axum::body::Body {
+        axum::body::Body::new(HeldBody {
+            inner: body,
+            _guard: self,
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A body owning an [`InFlightGuard`]; frames, size hints and trailers pass through.
+struct HeldBody {
+    inner: axum::body::Body,
+    _guard: InFlightGuard,
+}
+
+impl http_body::Body for HeldBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -870,12 +942,15 @@ impl FleetState {
         u
     }
 
-    /// Whether machines' inference is relayed now, and the URLs machines may know the pool by:
-    /// always for a server inside a pool; for a standalone one while its pool answers `/health`.
+    /// Whether machines' inference is relayed, and the URLs machines may know the pool by:
+    /// always for a server inside a pool; for a standalone one once its pool has answered
+    /// `/health`, and from then on while it runs (the pool restarting, or down for a while, is a
+    /// 502 through the relay, no worse than going direct: machines' profiles don't move back
+    /// and forth with it).
     pub fn inference_relay(&self) -> (bool, Vec<String>) {
         let port = match (self.pool.get(), &self.settings.local_pool) {
             (Some(p), _) => p.host.rsplit(':').next().and_then(|p| p.parse().ok()),
-            (None, Some(l)) if l.ready() => Some(l.port()),
+            (None, Some(l)) if l.answered() => l.port(),
             _ => None,
         };
         let Some(port) = port else {
@@ -1104,6 +1179,11 @@ impl Hosted {
         self.settings.local_pool = Some(Arc::new(pool));
         self.settings.relay_url_hint = url_hint;
         self
+    }
+
+    /// Machines' inference relayed now: stopping waits for it ([`InFlight::idle`]).
+    pub fn relays_in_flight(&self) -> InFlight {
+        self.settings.relays_in_flight.clone()
     }
 
     /// The port the server under `fleet_dir` was last opened on, for join codes' default URL.
