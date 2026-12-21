@@ -161,6 +161,26 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
   squash-merged PR title becomes the changelog line, see Releasing), one commit per change; never
   commit tokens, credentials or real account emails (the leak check above enforces this).
 
+## What sessions are told (keep it current)
+
+pooltime puts text into every Claude Code session it serves. When a change alters what sessions
+can do or should do, update the text that describes it in the same PR, and keep each piece short:
+it is read by every session, in every project.
+
+| Text | Where |
+|---|---|
+| Fleet rule (`rules/pooltime-fleet.md`) | `FLEET_RULE_TEXT`, `src/fleet/agent/share.rs` |
+| Paths rule (`rules/portable-paths.md`, written once) | `PATHS_RULE_TEXT`, same file |
+| Auto mode guard rules | `auto()`, `src/secrets/guard.rs` |
+| Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` |
+| Pool MCP instructions | `src/mcp/mod.rs` |
+| Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
+| Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
+
+Installed copies of the fleet rule and the guard rules are upgraded only from texts pooltime
+knows: a test pins each current text and fails when it changes, saying where the old one goes
+(`FLEET_RULE_PAST`, or the rule's `old` list).
+
 ## Releasing
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please)
@@ -179,7 +199,8 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
    release PR, `chore(main): release X.Y.Z`: the version in every workspace `Cargo.toml` and `Cargo.lock`
    and a new `CHANGELOG.md` section at the top.
 3. Merging the release PR is the release: the next run creates the tag `vX.Y.Z` and a draft GitHub
-   release with that section as its notes, builds the four targets from the tag, uploads them with
+   release with that section as its notes, builds the three targets from the tag (macOS on Apple
+   silicon, Linux musl on x86_64 and arm64; no Intel Mac build), uploads them with
    `SHA256SUMS`, publishes the release and updates `Formula/pooltime.rb` in
    `chrisjenx/homebrew-tap`. Pushes that create no release stop after the release-please job.
 
@@ -208,7 +229,7 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
   formula. `FIRST_SIGNED_RELEASE` (`src/release.rs`) names the first signed release (1.28.0):
   pooltime refuses fleet pins and installs below it, since those releases carry no signatures.
 - `packaging/homebrew/pooltime.rb` is only the template; the tap is the source of truth.
-- The "Release" workflow can be run manually: without a tag it only builds the four targets as a
+- The "Release" workflow can be run manually: without a tag it only builds the three targets as a
   check; with the tag of a release release-please created (`v1.15.0`) it builds, uploads and
   publishes that release, to recover one whose build failed (re-running the failed jobs works too).
   This works only for tags from 1.28.0 on (the first signed release): an older tag has no

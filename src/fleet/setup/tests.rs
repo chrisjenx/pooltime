@@ -175,7 +175,11 @@ esac"#,
     ),
     (
         "uname",
-        r#"case "${1:-}" in -m) echo arm64 ;; *) echo "$FAKE_OS" ;; esac"#,
+        // An Apple silicon or arm64 machine, or with the `intel` flag an x86_64 one.
+        r#"case "${1:-}" in
+-m) if [ -f "$HOME/.fake/intel" ]; then echo x86_64; else echo arm64; fi ;;
+*) echo "$FAKE_OS" ;;
+esac"#,
     ),
     (
         "xcode-select",
@@ -259,6 +263,7 @@ install)
         case "$f" in
         chrisjenx/tap/pooltime) cp "$F/pooltime-stub" "$bin/pooltime"; chmod +x "$bin/pooltime"; touch "$F/brewed-pooltime" ;;
         gh) printf '#!/bin/sh\n[ "$1 $2" = "auth status" ] && [ -f "$HOME/.fake/gh-auth" ]\n' > "$bin/gh"; chmod +x "$bin/gh" ;;
+        bitwarden-cli) printf '#!/bin/sh\n' > "$bin/bw"; chmod +x "$bin/bw" ;;
         *) printf '#!/bin/sh\n' > "$bin/$f"; chmod +x "$bin/$f" ;;
         esac
     done
@@ -272,6 +277,7 @@ esac
 /// runner's `gh`, `jq`, `sudo` or `systemctl` can't change what the script sees.
 const HOST_HIDDEN: &[&str] = &[
     "brew",
+    "bw",
     "claude",
     "curl",
     "gh",
@@ -680,7 +686,7 @@ fn a_fresh_mac_with_homebrew_is_set_up_and_a_second_run_changes_nothing() {
     let order = [
         "brew install chrisjenx/tap/pooltime",
         "curl -fsSL https://claude.ai/install.sh",
-        "brew install gh jq",
+        "brew install gh jq bitwarden-cli",
         "pooltime agent join --code-file -",
         "git clone https://github.com/example/app.git",
         "git clone https://github.com/example/web.git",
@@ -907,6 +913,28 @@ fn no_brew_installs_into_the_home_and_puts_it_on_path() {
     );
     let rc = std::fs::read_to_string(&zprofile).unwrap();
     assert_eq!(rc.matches(".local/bin").count(), 1, "{rc}");
+}
+
+/// An Intel Mac has no release build: setup stops before Homebrew or the installer and says how
+/// to build pooltime from source; with pooltime already there (built from source) it carries on.
+#[test]
+fn an_intel_mac_is_told_to_build_pooltime_from_source() {
+    let sb = Sandbox::new("Darwin");
+    sb.flag("intel");
+    sb.with_brew();
+    sb.with_claude();
+    release(&sb);
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(out.contains("this is an Intel Mac"), "{out}");
+    assert!(out.contains("cargo install --locked --git"), "{out}");
+    assert_eq!(sb.calls("brew install"), 0, "{}", sb.log());
+    assert!(!sb.home.join(".local/bin/pooltime").exists());
+
+    sb.with_pooltime();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(!out.contains("this is an Intel Mac"), "{out}");
 }
 
 /// Nothing installed in ~/.local/bin: no shell profile is touched.
@@ -1313,6 +1341,8 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(!out.contains("config sync"), "{out}");
+    // A light machine doesn't take the fleet's Bitwarden login: no bw for it either.
+    assert!(!sb.log().contains("bitwarden-cli"), "{}", sb.log());
 
     // Chosen with the code.
     let off = SetupOptions {
@@ -1329,6 +1359,15 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(out.contains("config sync left off (as asked)"), "{out}");
+    // Nor the fleet's Bitwarden login: kept off in agent.toml, which still reads.
+    let agent_toml = sb.home.join(".pooltime/fleet/agent.toml");
+    let text = std::fs::read_to_string(&agent_toml).unwrap();
+    assert!(
+        text.contains("\n[secrets]\nfleet_login = false\n"),
+        "{text}"
+    );
+    let v: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(v["secrets"]["fleet_login"].as_bool(), Some(false));
 
     // Or on the machine, before `sh`.
     let sb = Sandbox::new("Darwin");
@@ -1343,6 +1382,9 @@ fn sync_and_secrets_can_be_left_off() {
     );
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(!sb.log().contains("bitwarden-cli"), "{}", sb.log());
+    let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
+    assert_eq!(text.matches("[secrets]").count(), 1, "{text}");
     let left = &out[out.find("Left for you").expect(&out)..];
     assert!(
         left.contains("config sync is off: ") && left.contains("agent share --server --join"),
@@ -1360,6 +1402,8 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(out.contains("config sync is off here"), "{out}");
     assert!(out.contains("secrets delivery is off here"), "{out}");
+    let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
+    assert_eq!(text.matches("[secrets]").count(), 1, "written once: {text}");
 }
 
 /// Sync turned off on the machine after setup turned it on stays off when setup runs again.

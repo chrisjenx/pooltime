@@ -20,6 +20,12 @@ on:
       - "tests/it/move_e2e/**"
       - ".github/workflows/claude-compat.yml"
 
+# A newer push to the same pull request cancels its older run (see ci.yml); scheduled and manual
+# runs are each their own group.
+concurrency:
+  group: compat-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   issues: write
@@ -35,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

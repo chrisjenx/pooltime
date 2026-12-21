@@ -20,6 +20,10 @@ pub enum AgentCmd {
         /// list (what `pooltime fleet onboard` does).
         #[arg(long, value_name = "FILE")]
         code_file: Option<PathBuf>,
+        /// Join even though agent.toml already names another fleet server: this machine moves
+        /// to the code's fleet, which then gets its logins.
+        #[arg(long)]
+        force: bool,
     },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
@@ -1038,9 +1042,57 @@ extern "C" fn restore_terminal_and_die(sig: libc::c_int) {
     }
 }
 
+/// [`restore_terminal_and_die`] for each of `ending` not ignored already (SIGHUP under nohup,
+/// say, stays ignored), and `paused` ignored; what each was, for [`restore_signals`].
+fn guard_signals(
+    ending: &[libc::c_int],
+    paused: &[libc::c_int],
+) -> Vec<(libc::c_int, libc::sigaction)> {
+    let mut previous = Vec::new();
+    // SAFETY: sigaction with zeroed structs filled in by the kernel; the handler only restores
+    // the saved terminal settings and re-raises.
+    unsafe {
+        for &sig in ending {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0
+                || old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = restore_terminal_and_die as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut new.sa_mask);
+            if libc::sigaction(sig, &new, &mut old) == 0 {
+                previous.push((sig, old));
+            }
+        }
+        for &sig in paused {
+            let mut ignore: libc::sigaction = std::mem::zeroed();
+            ignore.sa_sigaction = libc::SIG_IGN;
+            libc::sigemptyset(&mut ignore.sa_mask);
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, &ignore, &mut old) == 0 {
+                previous.push((sig, old));
+            }
+        }
+    }
+    previous
+}
+
+/// Put back what [`guard_signals`] changed.
+fn restore_signals(previous: Vec<(libc::c_int, libc::sigaction)>) {
+    for (sig, old) in previous {
+        // SAFETY: restoring an action sigaction gave back.
+        unsafe {
+            libc::sigaction(sig, &old, std::ptr::null_mut());
+        }
+    }
+}
+
 /// The terminal with no echo and no line editing (a terminal's line editing cuts a line at
 /// about 1 KiB; an address can be longer), signals still on; restored on drop, and by a signal
-/// that ends the process meanwhile (Ctrl-C, a closed terminal, a kill).
+/// that ends the process meanwhile (Ctrl-C, a closed terminal, a kill), unless that signal was
+/// ignored already. Ctrl-Z (`SIGTSTP`) is ignored while it reads.
 struct Hidden {
     saved: libc::termios,
     previous: Vec<(libc::c_int, libc::sigaction)>,
@@ -1056,16 +1108,8 @@ impl Hidden {
                 return Err(std::io::Error::last_os_error());
             }
             let _ = SAVED_TERMINAL.set(saved);
-            let mut previous = Vec::new();
-            for sig in ENDING_SIGNALS {
-                let mut new: libc::sigaction = std::mem::zeroed();
-                new.sa_sigaction = restore_terminal_and_die as *const () as libc::sighandler_t;
-                libc::sigemptyset(&mut new.sa_mask);
-                let mut old: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(sig, &new, &mut old) == 0 {
-                    previous.push((sig, old));
-                }
-            }
+            // Ctrl-Z would stop the process with the terminal left quiet: ignored while it reads.
+            let previous = guard_signals(&ENDING_SIGNALS, &[libc::SIGTSTP]);
             let guard = Hidden { saved, previous };
             let mut quiet = saved;
             quiet.c_lflag &= !(libc::ICANON | libc::ECHO);
@@ -1084,9 +1128,7 @@ impl Drop for Hidden {
         // SAFETY: restoring what `start` saved.
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
-            for (sig, old) in self.previous.drain(..) {
-                libc::sigaction(sig, &old, std::ptr::null_mut());
-            }
+            restore_signals(std::mem::take(&mut self.previous));
         }
     }
 }
@@ -1878,12 +1920,17 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
     }
     let dir = paths.fleet_dir();
     match cmd {
-        AgentCmd::Join { code, code_file } => {
+        AgentCmd::Join {
+            code,
+            code_file,
+            force,
+        } => {
             let code = match (code, code_file) {
                 (Some(c), _) => c,
                 (None, Some(f)) => read_code_file(&f)?,
                 (None, None) => bail!("give a join code, or --code-file"),
             };
+            agent::check_join_server(&dir, &code, force)?;
             let (mut cfg, inference) = agent::join(&dir, &code).await?;
             println!("joined {} as machine {}", cfg.server, cfg.machine);
             // Profiles first, so the pool lands in the default profile actually served.
@@ -1967,6 +2014,9 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 cfg.save(&dir)?;
                 if id.is_empty() {
                     println!("secrets off; the agent takes the values it wrote out again");
+                    if let Some(note) = secrets_off_login_note(&cfg, std::env::consts::OS, &dir) {
+                        println!("{note}");
+                    }
                 } else {
                     println!(
                         "secrets go into {id}'s settings if it is the agent's default profile (within a minute)"
@@ -2244,9 +2294,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             report.lines.extend(sync_checks(&cfg, &dir));
             // `bw` runs (and may wait for another secrets command): off the async workers.
             report.lines.extend(
-                tokio::task::spawn_blocking(super::secrets::doctor_checks)
-                    .await
-                    .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
+                tokio::task::spawn_blocking({
+                    let takes = cfg.takes_secrets_login(std::env::consts::OS, &dir);
+                    move || super::secrets::doctor_checks(takes)
+                })
+                .await
+                .unwrap_or_else(|e| vec![super::secrets::doctor_crashed(&e)]),
             );
             let home = crate::config::home_dir();
             // As the service resolves them, not from this shell's CLAUDE_CONFIG_DIR.
@@ -2489,6 +2542,30 @@ fn init_logging() {
         .try_init();
 }
 
+/// What `agent share --secrets-profile ""` adds about the fleet's Bitwarden login (`cfg` as
+/// saved): on a Mac that took it and no longer does, that it stops too, and how to keep it; on
+/// one that still takes it, that it does. Nothing where it never comes.
+fn secrets_off_login_note(
+    cfg: &AgentConfig,
+    os: &str,
+    fleet_dir: &std::path::Path,
+) -> Option<&'static str> {
+    if os != "macos" || cfg.role == crate::fleet::proto::MachineRole::Light {
+        return None;
+    }
+    if cfg.takes_secrets_login(os, fleet_dir) {
+        return (cfg.secrets.fleet_login != Some(true)).then_some(
+            "The fleet's Bitwarden login still comes here: to stop it too, set fleet_login = \
+             false under [secrets] in ~/.pooltime/fleet/agent.toml.",
+        );
+    }
+    (cfg.secrets.fleet_login.is_none()).then_some(
+        "This also stops the fleet's Bitwarden login coming here (a copy already saved stays, \
+         no longer updated). To keep taking it, set fleet_login = true under [secrets] in \
+         ~/.pooltime/fleet/agent.toml.",
+    )
+}
+
 async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let (Ok(mut term), Ok(mut int)) = (
@@ -2508,8 +2585,75 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
 
+    /// The disposition of `sig` now.
+    fn disposition(sig: libc::c_int) -> libc::sighandler_t {
+        // SAFETY: reading the action only.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut old), 0);
+            old.sa_sigaction
+        }
+    }
+
+    #[test]
+    fn the_hidden_read_leaves_ignored_signals_ignored_and_pauses_ctrl_z() {
+        // Signals no other code here touches: one ignored already, one at its default.
+        let (ignored, default, paused) = (libc::SIGVTALRM, libc::SIGPROF, libc::SIGTTOU);
+        // SAFETY: setting dispositions of signals nothing else in the tests uses.
+        unsafe {
+            libc::signal(ignored, libc::SIG_IGN);
+            libc::signal(default, libc::SIG_DFL);
+            libc::signal(paused, libc::SIG_DFL);
+        }
+        let ours = restore_terminal_and_die as *const () as libc::sighandler_t;
+        let previous = guard_signals(&[ignored, default], &[paused]);
+        assert_eq!(disposition(ignored), libc::SIG_IGN);
+        assert_eq!(disposition(default), ours);
+        assert_eq!(disposition(paused), libc::SIG_IGN);
+        restore_signals(previous);
+        assert_eq!(disposition(ignored), libc::SIG_IGN);
+        assert_eq!(disposition(default), libc::SIG_DFL);
+        assert_eq!(disposition(paused), libc::SIG_DFL);
+        // SAFETY: as above.
+        unsafe {
+            libc::signal(ignored, libc::SIG_DFL);
+        }
+    }
+
     fn cfg() -> AgentConfig {
         AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into())
+    }
+
+    #[test]
+    fn turning_secrets_off_says_what_happens_to_the_bitwarden_login() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        // Off with setup's mark: the login stops too, unless fleet_login = true.
+        std::fs::write(
+            d.path()
+                .join(crate::fleet::agent::config::SETUP_SECRETS_MARK),
+            "",
+        )
+        .unwrap();
+        let note = secrets_off_login_note(&c, "macos", d.path()).unwrap();
+        assert!(
+            note.contains("also stops") && note.contains("fleet_login = true"),
+            "{note}"
+        );
+        c.secrets.fleet_login = Some(true);
+        assert_eq!(secrets_off_login_note(&c, "macos", d.path()), None);
+        c.secrets.fleet_login = Some(false);
+        assert_eq!(secrets_off_login_note(&c, "macos", d.path()), None);
+        // Without the mark (joined before it): it still comes, and how to stop it.
+        let bare = tempfile::tempdir().unwrap();
+        c.secrets.fleet_login = None;
+        let note = secrets_off_login_note(&c, "macos", bare.path()).unwrap();
+        assert!(
+            note.contains("still comes") && note.contains("fleet_login = false"),
+            "{note}"
+        );
+        // Never on Linux.
+        assert_eq!(secrets_off_login_note(&c, "linux", d.path()), None);
     }
 
     #[test]

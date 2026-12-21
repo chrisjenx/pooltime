@@ -2171,7 +2171,7 @@ mod tests {
                 .success());
         };
         git(&["init", "-q"]);
-        git(&["add", ".claude/settings.local.json"]);
+        git(&["add", "-f", ".claude/settings.local.json"]);
         assert_eq!(in_repo(true), on(false, false));
     }
 

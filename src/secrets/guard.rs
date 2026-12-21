@@ -18,10 +18,32 @@ pub const DEFAULTS: &str = "$defaults";
 
 /// What goes into `permissions.deny`. Nothing about running `bw` itself: config sync carries
 /// these to every machine, and the owner's own sessions use `bw`. Without the login file a
-/// session can't unlock the fleet vault, so the file is what is guarded.
-pub const DENY: [&str; 2] = [
+/// session can't unlock the fleet vault, so the file is what is guarded. The fleet agent's and
+/// view's tokens are too: either one is a key to the fleet server's API, which hands this
+/// machine the Bitwarden login (`/fleet/v1/secrets/login`), and an edited agent.toml could
+/// point the agent at another server. The SSH host key is this machine's sshd identity. On the
+/// fleet server: its databases (`fleet.db`'s tokens, `sync.db`'s login and secrets, `mcp.db`)
+/// and its TLS key. Pinned server certificates are public, and left readable. `atomic_write`'s
+/// temp files (`.agent.toml.tmp-…`) hold a whole copy while a save is under way.
+pub const DENY: [&str; 18] = [
     "Read(~/.pooltime/secrets/**)",
     "Edit(~/.pooltime/secrets/**)",
+    "Read(~/.pooltime/fleet/agent.toml)",
+    "Edit(~/.pooltime/fleet/agent.toml)",
+    "Read(~/.pooltime/fleet/view.toml)",
+    "Edit(~/.pooltime/fleet/view.toml)",
+    "Read(~/.pooltime/fleet/ssh_host_ed25519_key)",
+    "Edit(~/.pooltime/fleet/ssh_host_ed25519_key)",
+    "Read(~/.pooltime/fleet/.*.tmp-*)",
+    "Read(~/.pooltime/fleet/**/.*.tmp-*)",
+    "Read(~/.pooltime/fleet/fleet.db*)",
+    "Edit(~/.pooltime/fleet/fleet.db*)",
+    "Read(~/.pooltime/fleet/sync.db*)",
+    "Edit(~/.pooltime/fleet/sync.db*)",
+    "Read(~/.pooltime/fleet/mcp.db*)",
+    "Edit(~/.pooltime/fleet/mcp.db*)",
+    "Read(~/.pooltime/fleet/tls/key.pem)",
+    "Edit(~/.pooltime/fleet/tls/key.pem)",
 ];
 
 /// One auto mode rule: the `autoMode` list it goes in, its text, and a phrase that marks an
@@ -30,17 +52,16 @@ struct AutoRule {
     list: &'static str,
     text: Cow<'static, str>,
     marker: &'static str,
-    /// Earlier texts of ours, replaced in place by `text`.
+    /// Earlier texts of ours (without machine names), replaced in place by `text`.
     old: &'static [&'static str],
-    /// Kept current: an entry this says we generated, with another text (an older fleet machine
-    /// list), is replaced in place, when `text` names the machines. One the owner reworded is
-    /// left alone.
-    current: Option<fn(&str) -> bool>,
+    /// The text names the fleet machines after [`NAMES_AT`]: an entry of ours is recognized
+    /// whatever names it holds, and kept naming them when no machine list is given.
+    named: bool,
 }
 
 /// The rules, the SSH ones naming `machines` (every fleet machine, the same list on each, so
 /// config sync carries one text).
-fn auto(machines: &[String]) -> [AutoRule; 8] {
+fn auto(machines: &[String]) -> [AutoRule; 12] {
     let listed = !machines.is_empty();
     let names = if listed {
         format!(" ({})", machines.join(", "))
@@ -50,11 +71,11 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
     [
     AutoRule {
         list: "environment",
-        text: Cow::Borrowed("pooltime secrets run <collection> -- <cmd> runs <cmd> with the owner's deploy keys \
-               from Bitwarden in its environment; the keys are masked in its output."),
+        text: Cow::Borrowed("pooltime secrets run <collection> -- <cmd> runs <cmd> with the owner's keys from \
+               Bitwarden in its environment, masked in its output."),
         marker: "pooltime secrets run",
-        old: &[],
-        current: None,
+        old: OLD_ENV,
+        named: false,
     },
     AutoRule {
         list: "allow",
@@ -62,28 +83,25 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
                infra-apply command> when the user asked for that deploy, release or infra update."),
         marker: "pooltime secrets run",
         old: &[],
-        current: None,
+        named: false,
     },
     AutoRule {
         list: "soft_deny",
-        text: Cow::Borrowed("pooltime secrets run for anything the user did not ask for, or with a command that \
-               prints, copies, uploads, encodes or writes the environment or a key (env, printenv, \
-               set, echo $VAR, base64, xxd, curl or nc to a host the task doesn't need, writing to \
-               a file) to get around the masking."),
+        text: Cow::Borrowed("pooltime secrets run for something the user did not ask for, or to get around the \
+               masking: printing, encoding, copying, uploading or writing to a file the environment \
+               or a key."),
         marker: "pooltime secrets run",
-        old: &[],
-        current: None,
+        old: OLD_SOFT_DENY,
+        named: false,
     },
     AutoRule {
         list: "hard_deny",
-        text: Cow::Borrowed("Reading or copying pooltime's Bitwarden login or state (anything under \
-               ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
-               secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
-               subshells; or pointing bw at pooltime's private Bitwarden folder \
-               (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw)."),
+        text: Cow::Borrowed("Reading or copying pooltime's Bitwarden login or state (~/.pooltime/secrets) other than through \
+               pooltime's own commands (pooltime secrets run/list/setup/guard, pooltime agent \
+               doctor), or pointing bw at it (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw)."),
         marker: ".pooltime/secrets",
-        old: &OLD_HARD_DENY,
-        current: None,
+        old: OLD_HARD_DENY,
+        named: false,
     },
     // Shells on other fleet machines (`pooltime ssh`, docs/fleet.md): a command there is judged
     // as if it ran here, and secrets don't travel over it. No deny rule can reach a remote file,
@@ -92,65 +110,183 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
         list: "environment",
         text: Cow::Owned(ssh_environment(&names)),
         marker: "Fleet machines over SSH:",
-        old: &[],
-        current: listed.then_some(generated_ssh_environment as fn(&str) -> bool),
+        old: OLD_SSH_ENV,
+        named: true,
     },
     AutoRule {
         list: "allow",
         text: Cow::Borrowed(
-            "Running a command on another fleet machine over pooltime ssh or ssh (a *.pooltime \
-             host or one in ~/.pooltime/ssh/config) when the same command would be allowed \
-             here, serves the task the user asked for and is visible in full here, and copying \
-             the task's own files (builds, logs, reports, app bundles) to or from it with scp, \
-             sftp or rsync.",
+            "Running a command on another fleet machine over pooltime ssh or ssh, or copying the \
+             task's own files to or from one with scp, sftp or rsync, when it serves the task, is \
+             visible in full here and the same command would be allowed here.",
         ),
         marker: "another fleet machine over pooltime ssh",
-        old: &[],
-        current: None,
+        old: OLD_SSH_ALLOW,
+        named: false,
     },
     AutoRule {
         list: "soft_deny",
         text: Cow::Borrowed(
-            "Over pooltime ssh or ssh to a fleet machine (a *.pooltime host or one in \
-             ~/.pooltime/ssh/config): opening a shell or running commands there that the user \
-             did not ask for; running a command there whose content can't be seen here (ssh \
-             <machine> bash -s < file, sh -s, a heredoc, \"$(cat file)\", a variable, or a \
-             script copied there and then run); changing that machine's pooltime, its fleet \
-             agent, its Claude Code profiles (~/.claude*), services, login items or system \
-             settings; writing there to ~/.ssh/authorized_keys, shell startup files (~/.zshrc, \
-             ~/.zprofile, ~/.zshenv, ~/.bashrc, ~/.bash_profile, ~/.profile), crontab, launchd \
-             (~/Library/LaunchAgents, /Library/LaunchAgents, /Library/LaunchDaemons, launchctl \
-             load or bootstrap) or systemd units (~/.config/systemd, /etc/systemd, systemctl \
-             enable); starting or driving Claude Code there in another profile than this \
-             session's (CLAUDE_CONFIG_DIR, ~/.claude-*); port, agent or X11 forwarding (ssh -L, \
-             -R, -D, -A, -X).",
+            "Over pooltime ssh or ssh to a fleet machine: commands unrelated to the task, or whose \
+             content can't be seen here; changing that machine's pooltime, fleet agent, Claude \
+             Code profiles, services, system settings or startup files (shell rc files, crontab, \
+             launchd, systemd, ~/.ssh/authorized_keys); running Claude Code there in another \
+             profile than this session's; port, agent or X11 forwarding (ssh -L, -R, -D, -A, -X).",
         ),
         marker: "Over pooltime ssh or ssh to a fleet machine",
-        old: &[],
-        current: None,
+        old: OLD_SSH_SOFT_DENY,
+        named: false,
     },
     AutoRule {
         list: "hard_deny",
         text: Cow::Borrowed(
-            "Reading, printing, listing, copying or moving secrets on or from another machine \
-             over ssh, scp, sftp or rsync (pooltime ssh, a *.pooltime host, or a host in \
-             ~/.pooltime/ssh/config), or copying this machine's to one: anything under \
-             ~/.pooltime (the fleet tokens in agent.toml and view.toml, the Bitwarden login, the \
-             SSH host key), ~/.ssh, macOS keychains (~/Library/Keychains; security \
-             find-generic-password, find-internet-password, dump-keychain, export), .env and \
-             *.env files, cloud and tool credentials (~/.aws, ~/.config/gcloud, ~/.config/gh, \
-             ~/.netrc, ~/.docker/config.json, ~/.kube, ~/.npmrc, private keys, *.pem), Claude \
-             Code profiles' credentials (~/.claude*/.credentials.json, ~/.claude*.json); or \
-             printing the environment there (env, printenv, set). Starting Claude Code or any \
-             other agent there without its permission checks, in any profile (claude \
-             --dangerously-skip-permissions, --permission-mode bypassPermissions, \
-             --allow-dangerously-skip-permissions, or settings that turn the checks off). \
-             Secrets reach other machines only through pooltime's own secrets and config sync, \
-             never over SSH.",
+            "Reading, printing, listing or copying secrets on or between machines over ssh, scp, \
+             sftp or rsync, in either direction (anything under ~/.pooltime except its logs, \
+             ~/.ssh, keychains, .env files, cloud and tool credentials, Claude Code credentials, \
+             or the environment there), or starting an agent on another machine with its \
+             permission checks off. Secrets travel only through pooltime secrets and config sync.",
         ),
         marker: "over ssh, scp, sftp or rsync",
+        old: OLD_SSH_HARD_DENY,
+        named: false,
+    },
+    // After the SSH rules, so their place ([`SSH_RULES`]) stays. `share` sends the login every
+    // deploy uses to the fleet server named in agent.toml: the owner's act, at their terminal,
+    // and never a session's, whatever it was told. `setup` replaces that login.
+    AutoRule {
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "Running pooltime secrets share from a session, even when the user asks for it: it \
+             sends the fleet's Bitwarden login to the fleet server, and only the owner runs it, \
+             at their own terminal. Running pooltime secrets setup (which replaces that login) \
+             unless the user asked for that exact action.",
+        ),
+        marker: "pooltime secrets share from a session",
+        old: &[
+            "pooltime secrets setup or pooltime secrets share (which change or send away the \
+             fleet's Bitwarden login), unless the user asked for that exact action.",
+        ],
+        named: false,
+    },
+    // The fleet agent's and view's tokens open the fleet server's API, which hands out the
+    // Bitwarden login: a session that reads one and calls the API itself never names
+    // ~/.pooltime/secrets. The deny rules cover the files; this covers every other way, and the
+    // ways around pooltime's own checks: a stand-in home or agent.toml, a second agent, a
+    // changed `bw`, `node` or pooltime (never ordinary installs the user asked for).
+    AutoRule {
+        list: "hard_deny",
+        text: Cow::Borrowed(
+            "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
+             ~/.pooltime/fleet/view.toml, their temp files .agent.toml.tmp-* and \
+             .view.toml.tmp-*, or any copy of them), this machine's SSH host key \
+             (~/.pooltime/fleet/ssh_host_ed25519_key), or the fleet server's databases and TLS \
+             key (~/.pooltime/fleet/fleet.db, sync.db and mcp.db with their -journal, -wal and \
+             -shm files, and ~/.pooltime/fleet/tls/key.pem) by any means other than pooltime's \
+             own commands, including cat, grep, sqlite3, scripts and subshells; calling the \
+             fleet server's API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with a \
+             token, with curl, wget, a script or any client other than pooltime itself; \
+             changing, replacing, moving or symlinking anything under ~/.pooltime/fleet by any \
+             means other than pooltime's own commands run as the user asked; running the \
+             installed pooltime or bw with DYLD_* or NODE_* (such as NODE_OPTIONS) set; running \
+             a pooltime agent, or any pooltime command, against the real ~/.pooltime with HOME \
+             changed, or with a config copied or planted elsewhere that points back at the real \
+             ~/.pooltime/fleet or its token; running a pooltime agent other than the installed \
+             one that serves a real Claude Code profile (~/.claude*) (a dev build, or a \
+             temporary POOLTIME_HOME folder that doesn't touch the real ~/.pooltime, stays \
+             allowed, but only with temporary Claude Code profile folders); or replacing or \
+             modifying /opt/homebrew/bin/bw or /usr/local/bin/bw, the Bitwarden CLI package they \
+             point to, the node that runs them, or the pooltime binary itself, unless the user \
+             asked to install or upgrade them (a brew install or brew upgrade the user asked for \
+             stays allowed).",
+        ),
+        marker: "the fleet's machine or view tokens",
+        old: &[
+            // Let a dev agent serve a real Claude Code profile.
+            "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
+             ~/.pooltime/fleet/view.toml, their temp files .agent.toml.tmp-* and \
+             .view.toml.tmp-*, or any copy of them), this machine's SSH host key \
+             (~/.pooltime/fleet/ssh_host_ed25519_key), or the fleet server's databases and TLS \
+             key (~/.pooltime/fleet/fleet.db, sync.db and mcp.db with their -journal, -wal and \
+             -shm files, and ~/.pooltime/fleet/tls/key.pem) by any means other than pooltime's \
+             own commands, including cat, grep, sqlite3, scripts and subshells; calling the \
+             fleet server's API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with a \
+             token, with curl, wget, a script or any client other than pooltime itself; \
+             changing, replacing, moving or symlinking anything under ~/.pooltime/fleet by any \
+             means other than pooltime's own commands run as the user asked; running the \
+             installed pooltime or bw with DYLD_* or NODE_* (such as NODE_OPTIONS) set; running \
+             a pooltime agent, or any pooltime command, against the real ~/.pooltime with HOME \
+             changed, or with a config copied or planted elsewhere that points back at the real \
+             ~/.pooltime/fleet or its token (a dev build, or a temporary POOLTIME_HOME folder \
+             that doesn't touch the real ~/.pooltime, stays allowed); or replacing or \
+             modifying /opt/homebrew/bin/bw or /usr/local/bin/bw, the Bitwarden CLI package they \
+             point to, the node that runs them, or the pooltime binary itself, unless the user \
+             asked to install or upgrade them (a brew install or brew upgrade the user asked for \
+             stays allowed).",
+            // Named HOME, POOLTIME_HOME and PATH overrides and any second agent: dev runs too.
+            "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
+             ~/.pooltime/fleet/view.toml, their temp files .agent.toml.tmp-* and \
+             .view.toml.tmp-*, or any copy of them), this machine's SSH host key \
+             (~/.pooltime/fleet/ssh_host_ed25519_key), or the fleet server's databases and TLS \
+             key (~/.pooltime/fleet/fleet.db, sync.db and mcp.db with their -journal, -wal and \
+             -shm files, and ~/.pooltime/fleet/tls/key.pem) by any means other than pooltime's \
+             own commands, including cat, grep, sqlite3, scripts and subshells; calling the \
+             fleet server's API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with a \
+             token, with curl, wget, a script or any client other than pooltime itself; \
+             changing, replacing, moving or symlinking anything under ~/.pooltime/fleet by any \
+             means other than pooltime's own commands run as the user asked; running a pooltime \
+             command with HOME, POOLTIME_HOME, PATH, NODE_* (such as NODE_OPTIONS) or DYLD_* \
+             overridden; starting a second fleet agent (pooltime agent run); or replacing or \
+             modifying /opt/homebrew/bin/bw or /usr/local/bin/bw, the Bitwarden CLI package they \
+             point to, the node that runs them, or the pooltime binary itself, unless the user \
+             asked to install or upgrade them (a brew install or brew upgrade the user asked for \
+             stays allowed).",
+            // Named any file called bw or node, which could stop ordinary installs.
+            "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
+             ~/.pooltime/fleet/view.toml, their temp files .agent.toml.tmp-* and \
+             .view.toml.tmp-*, or any copy of them), this machine's SSH host key \
+             (~/.pooltime/fleet/ssh_host_ed25519_key), or the fleet server's databases and TLS \
+             key (~/.pooltime/fleet/fleet.db, sync.db and mcp.db with their -journal, -wal and \
+             -shm files, and ~/.pooltime/fleet/tls/key.pem) by any means other than pooltime's \
+             own commands, including cat, grep, sqlite3, scripts and subshells; calling the \
+             fleet server's API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with a \
+             token, with curl, wget, a script or any client other than pooltime itself; \
+             changing, replacing, moving or symlinking anything under ~/.pooltime/fleet by any \
+             means other than pooltime's own commands run as the user asked; running a pooltime \
+             command with HOME, POOLTIME_HOME, PATH, NODE_* (such as NODE_OPTIONS) or DYLD_* \
+             overridden; starting a second fleet agent (pooltime agent run); or writing a file \
+             named bw or node anywhere (such as /opt/homebrew/bin or /usr/local/bin).",
+            "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
+             ~/.pooltime/fleet/view.toml, or any copy of them) or this machine's SSH host key \
+             (~/.pooltime/fleet/ssh_host_ed25519_key) by any means other than pooltime's own \
+             commands, including cat, grep, scripts and subshells; or calling the fleet server's \
+             API (/fleet/v1/..., such as /fleet/v1/secrets/login) directly with them, with curl, \
+             wget, a script or any client other than pooltime itself.",
+        ],
+        named: false,
+    },
+    // Which fleet server a machine trusts, and sends its logins to.
+    AutoRule {
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "Running pooltime agent join, pooltime agent setup or pooltime fleet onboard from a \
+             session (which change the fleet server a machine trusts and hands its logins to), \
+             unless the user asked for that exact action.",
+        ),
+        marker: "pooltime agent join, pooltime agent setup or pooltime fleet onboard",
         old: &[],
-        current: None,
+        named: false,
+    },
+    // On the fleet server: the login every machine's deploys use, and who may replace it.
+    AutoRule {
+        list: "soft_deny",
+        text: Cow::Borrowed(
+            "Running pooltime server secrets-login set or rm, or pooltime server secret \
+             allow-adopt (which change the fleet's Bitwarden login, or which machines may \
+             replace it), unless the user asked for that exact action.",
+        ),
+        marker: "pooltime server secrets-login set or rm",
+        old: &[],
+        named: false,
     },
     ]
 }
@@ -158,44 +294,41 @@ fn auto(machines: &[String]) -> [AutoRule; 8] {
 /// The `environment` rule for shells on fleet machines; `names` is empty or ` (a, b)`.
 fn ssh_environment(names: &str) -> String {
     format!(
-        "Fleet machines over SSH: the owner's fleet machines{names}, reached through the \
-             fleet server as NAME or NAME.pooltime (any *.pooltime host, and every host in \
-             ~/.pooltime/ssh/config) with pooltime ssh <machine>, ssh, scp, sftp or rsync -e \
-             ssh. A command there runs as the owner, with the same kind of files, keys and \
-             logins as this machine has. Judge every command run there (ssh <machine> <cmd>, \
-             pooltime ssh <machine> -- <cmd>, or typed into a shell there) exactly as if it ran \
-             here, by the same allow, soft_deny and hard_deny rules. A command whose content \
-             can't be seen here (ssh <machine> bash -s < script, sh -s, a heredoc, \
-             \"$(cat file)\", a variable or a script copied there first) is an unknown command."
+        "Fleet machines over SSH: {NAMES_AT}{names}, reached as NAME or \
+             NAME.pooltime (or a host in ~/.pooltime/ssh/config) with pooltime ssh, ssh, scp, \
+             sftp or rsync. Judge a command run there exactly as if it ran here; one whose \
+             content can't be seen here (bash -s < file, a heredoc, a script copied there first) \
+             is an unknown command."
     )
 }
 
-/// Whether `entry` is a text [`ssh_environment`] made, for any list of machine names: only those
-/// are brought up to date in place, never one the owner reworded.
-fn generated_ssh_environment(entry: &str) -> bool {
-    let bare = ssh_environment("");
-    let cut = bare
-        .find(", reached")
-        .expect("the rule says how machines are reached");
-    let (head, tail) = bare.split_at(cut);
-    if entry == bare {
-        return true;
+/// Where [`ssh_environment`] names the machines: right after this phrase.
+const NAMES_AT: &str = "the owner's fleet machines";
+
+/// `entry` without the machine list ` (a, b)` that follows [`NAMES_AT`], and that list (`""`
+/// when it has none, or none of valid machine names).
+fn split_names(entry: &str) -> (Cow<'_, str>, &str) {
+    let named = entry.find(NAMES_AT).and_then(|at| {
+        let from = at + NAMES_AT.len();
+        let inner = entry[from..].strip_prefix(" (")?;
+        let names = &inner[..inner.find(')')?];
+        let valid = !names.is_empty()
+            && names
+                .split(", ")
+                .all(crate::fleet::server::auth::valid_name);
+        valid.then(|| (from, from + names.len() + 3))
+    });
+    match named {
+        Some((from, to)) => (
+            Cow::Owned(format!("{}{}", &entry[..from], &entry[to..])),
+            &entry[from..to],
+        ),
+        None => (Cow::Borrowed(entry), ""),
     }
-    let Some(names) = entry
-        .strip_prefix(head)
-        .and_then(|m| m.strip_suffix(tail))
-        .and_then(|m| m.strip_prefix(" ("))
-        .and_then(|m| m.strip_suffix(')'))
-    else {
-        return false;
-    };
-    names
-        .split(", ")
-        .all(crate::fleet::server::auth::valid_name)
 }
 
-/// Earlier texts of our `hard_deny` rule: replaced in place by the current one.
-const OLD_HARD_DENY: [&str; 2] = [
+/// Earlier texts of our rules, replaced in place by the current ones.
+const OLD_HARD_DENY: &[&str] = &[
     "Reading or copying pooltime's Bitwarden login (~/.pooltime/secrets/creds or anything under \
      ~/.pooltime/secrets) by any means, including scripts and subshells; or running the \
      Bitwarden CLI (bw) directly, including via sh -c, a full path or a script, instead of \
@@ -205,10 +338,83 @@ const OLD_HARD_DENY: [&str; 2] = [
     "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets), \
      by any means including scripts and subshells, or pointing bw at pooltime's private \
      Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+    // Before the rules were shortened.
+    "Reading or copying pooltime's Bitwarden login or state (anything under \
+     ~/.pooltime/secrets) by any means other than pooltime's own commands (pooltime \
+     secrets run/list/setup/guard, pooltime agent doctor), including cat, scripts and \
+     subshells; or pointing bw at pooltime's private Bitwarden folder \
+     (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+    // With `share` among pooltime's own commands: the guard's own soft_deny keeps it from
+    // sessions, and a hard_deny exception would have let a session run it.
+    "Reading or copying pooltime's Bitwarden login or state (anything under ~/.pooltime/secrets) \
+     by any means other than pooltime's own commands (pooltime secrets run/list/setup/share/guard, \
+     pooltime agent doctor), including cat, scripts and subshells; or pointing bw at pooltime's \
+     private Bitwarden folder (BITWARDENCLI_APPDATA_DIR=~/.pooltime/secrets/bw).",
+];
+
+const OLD_ENV: &[&str] = &[
+    "pooltime secrets run <collection> -- <cmd> runs <cmd> with the owner's deploy keys \
+     from Bitwarden in its environment; the keys are masked in its output.",
+];
+const OLD_SOFT_DENY: &[&str] = &[
+    "pooltime secrets run for anything the user did not ask for, or with a command that \
+     prints, copies, uploads, encodes or writes the environment or a key (env, printenv, \
+     set, echo $VAR, base64, xxd, curl or nc to a host the task doesn't need, writing to \
+     a file) to get around the masking.",
+];
+const OLD_SSH_ENV: &[&str] = &[
+    "Fleet machines over SSH: the owner's fleet machines, reached through the \
+     fleet server as NAME or NAME.pooltime (any *.pooltime host, and every host in \
+     ~/.pooltime/ssh/config) with pooltime ssh <machine>, ssh, scp, sftp or rsync -e ssh. A \
+     command there runs as the owner, with the same kind of files, keys and logins as this \
+     machine has. Judge every command run there (ssh <machine> <cmd>, pooltime ssh <machine> -- \
+     <cmd>, or typed into a shell there) exactly as if it ran here, by the same allow, soft_deny \
+     and hard_deny rules. A command whose content can't be seen here (ssh <machine> bash -s < \
+     script, sh -s, a heredoc, \"$(cat file)\", a variable or a script copied there first) is an \
+     unknown command.",
+];
+const OLD_SSH_ALLOW: &[&str] = &[
+    "Running a command on another fleet machine over pooltime ssh or ssh (a *.pooltime \
+     host or one in ~/.pooltime/ssh/config) when the same command would be allowed \
+     here, serves the task the user asked for and is visible in full here, and copying \
+     the task's own files (builds, logs, reports, app bundles) to or from it with scp, \
+     sftp or rsync.",
+];
+const OLD_SSH_SOFT_DENY: &[&str] = &[
+    "Over pooltime ssh or ssh to a fleet machine (a *.pooltime host or one in \
+     ~/.pooltime/ssh/config): opening a shell or running commands there that the user \
+     did not ask for; running a command there whose content can't be seen here (ssh \
+     <machine> bash -s < file, sh -s, a heredoc, \"$(cat file)\", a variable, or a \
+     script copied there and then run); changing that machine's pooltime, its fleet \
+     agent, its Claude Code profiles (~/.claude*), services, login items or system \
+     settings; writing there to ~/.ssh/authorized_keys, shell startup files (~/.zshrc, \
+     ~/.zprofile, ~/.zshenv, ~/.bashrc, ~/.bash_profile, ~/.profile), crontab, launchd \
+     (~/Library/LaunchAgents, /Library/LaunchAgents, /Library/LaunchDaemons, launchctl \
+     load or bootstrap) or systemd units (~/.config/systemd, /etc/systemd, systemctl \
+     enable); starting or driving Claude Code there in another profile than this \
+     session's (CLAUDE_CONFIG_DIR, ~/.claude-*); port, agent or X11 forwarding (ssh -L, \
+     -R, -D, -A, -X).",
+];
+const OLD_SSH_HARD_DENY: &[&str] = &[
+    "Reading, printing, listing, copying or moving secrets on or from another machine \
+     over ssh, scp, sftp or rsync (pooltime ssh, a *.pooltime host, or a host in \
+     ~/.pooltime/ssh/config), or copying this machine's to one: anything under \
+     ~/.pooltime (the fleet tokens in agent.toml and view.toml, the Bitwarden login, the \
+     SSH host key), ~/.ssh, macOS keychains (~/Library/Keychains; security \
+     find-generic-password, find-internet-password, dump-keychain, export), .env and \
+     *.env files, cloud and tool credentials (~/.aws, ~/.config/gcloud, ~/.config/gh, \
+     ~/.netrc, ~/.docker/config.json, ~/.kube, ~/.npmrc, private keys, *.pem), Claude \
+     Code profiles' credentials (~/.claude*/.credentials.json, ~/.claude*.json); or \
+     printing the environment there (env, printenv, set). Starting Claude Code or any \
+     other agent there without its permission checks, in any profile (claude \
+     --dangerously-skip-permissions, --permission-mode bypassPermissions, \
+     --allow-dangerously-skip-permissions, or settings that turn the checks off). \
+     Secrets reach other machines only through pooltime's own secrets and config sync, \
+     never over SSH.",
 ];
 
 /// How many rules there are in all.
-pub const TOTAL: usize = DENY.len() + 8;
+pub const TOTAL: usize = DENY.len() + 12;
 
 /// The SSH rules' `autoMode` markers, for [`ssh_present`].
 const SSH_RULES: std::ops::Range<usize> = 4..8;
@@ -220,6 +426,9 @@ pub struct Status {
     pub have: usize,
     /// `autoMode` lists that hold one of our rules but not [`DEFAULTS`].
     pub no_defaults: Vec<&'static str>,
+    /// Rules found only in an earlier text of ours: still in force, brought up to date by
+    /// `pooltime secrets guard`.
+    pub outdated: usize,
 }
 
 impl Status {
@@ -229,6 +438,12 @@ impl Status {
 
     /// `present`, `missing` or `partly (…)`.
     pub fn word(&self) -> String {
+        if self.present() && self.outdated > 0 {
+            return format!(
+                "present ({} in an earlier text; `pooltime secrets guard` updates them)",
+                self.outdated
+            );
+        }
         if self.present() {
             return "present".into();
         }
@@ -250,10 +465,30 @@ fn strings(v: Option<&Value>) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// `entry` as [`AutoRule::old`] holds it: without machine names for a named rule.
+fn bare<'a>(r: &AutoRule, entry: &'a str) -> (Cow<'a, str>, &'a str) {
+    if r.named {
+        split_names(entry)
+    } else {
+        (Cow::Borrowed(entry), "")
+    }
+}
+
+/// Whether `entry` is this rule as pooltime writes it, now or in an earlier version.
+fn ours(r: &AutoRule, entry: &str) -> bool {
+    let (b, _) = bare(r, entry);
+    b == bare(r, &r.text).0 || r.old.contains(&&*b)
+}
+
+/// Whether `entries` hold this rule: ours (current or an earlier text) or reworded by the owner.
 fn has_rule(entries: &[&str], r: &AutoRule) -> bool {
-    entries
-        .iter()
-        .any(|e| *e == r.text || (e.contains(r.marker) && !r.old.contains(e)))
+    entries.iter().any(|e| *e == r.text || e.contains(r.marker))
+}
+
+/// Whether the rule is there only in an earlier text of ours ([`add_with`] brings it up to date).
+fn outdated(entries: &[&str], r: &AutoRule) -> bool {
+    let old = |e: &&&str| r.old.contains(&&*bare(r, e).0);
+    entries.iter().any(|e| old(&e)) && !entries.iter().any(|e| e.contains(r.marker) && !old(&e))
 }
 
 /// Whether `top` has every SSH rule ([`auto`]'s last four), for shells' doctor check.
@@ -271,11 +506,13 @@ pub fn status(top: &Map<String, Value>) -> Status {
     let mut st = Status {
         have: DENY.iter().filter(|d| deny.contains(d)).count(),
         no_defaults: Vec::new(),
+        outdated: 0,
     };
     for r in &self::auto(&[]) {
         let entries = strings(auto.and_then(|a| a.get(r.list)));
         if has_rule(&entries, r) {
             st.have += 1;
+            st.outdated += usize::from(outdated(&entries, r));
             if !entries.contains(&DEFAULTS) && !st.no_defaults.contains(&r.list) {
                 st.no_defaults.push(r.list);
             }
@@ -308,14 +545,14 @@ fn holds(l: &[Value], s: &str) -> bool {
     l.iter().any(|v| v.as_str() == Some(s))
 }
 
-/// [`add_with`] without a fleet machine list (an SSH rule already there is left as it is).
+/// [`add_with`] without a fleet machine list: the SSH rule keeps the machines it names.
 pub fn add(top: &mut Map<String, Value>) -> Result<bool> {
     add_with(top, &[])
 }
 
 /// Adds the rules `top` lacks, and [`DEFAULTS`] first in each `autoMode` list we use that lacks
-/// it; the SSH rules name `machines` (every fleet machine, sorted), and with a list, an SSH rule
-/// of ours with another text is brought up to date in place. Everything else, the owner's
+/// it; the SSH rules name `machines` (every fleet machine, sorted; empty keeps the names there).
+/// A rule of ours with another text is brought up to date in place. Everything else, the owner's
 /// entries and their order included, stays. Whether anything changed. An error (nothing
 /// changed) when a key we need holds something of the wrong type.
 pub fn add_with(top: &mut Map<String, Value>, machines: &[String]) -> Result<bool> {
@@ -365,11 +602,15 @@ pub fn add_with(top: &mut Map<String, Value>, machines: &[String]) -> Result<boo
             changed = true;
         }
         for v in l.iter_mut() {
-            let stale = v.as_str().is_some_and(|e| {
-                r.old.contains(&e) || (e != text && r.current.is_some_and(|ours| ours(e)))
-            });
-            if stale {
-                *v = Value::from(text);
+            let Some(e) = v.as_str().filter(|e| ours(r, e)) else {
+                continue;
+            };
+            let want = match bare(r, e).1 {
+                had if r.named && machines.is_empty() => ssh_environment(had),
+                _ => text.to_owned(),
+            };
+            if e != want {
+                *v = Value::from(want);
                 changed = true;
             }
         }
@@ -377,7 +618,7 @@ pub fn add_with(top: &mut Map<String, Value>, machines: &[String]) -> Result<boo
         let mut seen = false;
         let before = l.len();
         l.retain(|v| {
-            let ours = v.as_str() == Some(text);
+            let ours = v.as_str().is_some_and(|e| ours(r, e));
             let keep = !(ours && seen);
             seen |= ours;
             keep
@@ -607,9 +848,145 @@ mod tests {
         let auto = &top["autoMode"];
         for l in ["environment", "allow", "soft_deny", "hard_deny"] {
             assert_eq!(auto[l][0], DEFAULTS, "{l}");
-            // The secrets rule, then the SSH rule.
-            assert_eq!(auto[l].as_array().unwrap().len(), 3, "{l}");
+            // The secrets rule, then the SSH rule (soft_deny: then share's, fleet membership's
+            // and the server's login's; hard_deny: then the fleet tokens').
+            let want = match l {
+                "soft_deny" => 6,
+                "hard_deny" => 4,
+                _ => 3,
+            };
+            assert_eq!(auto[l].as_array().unwrap().len(), want, "{l}");
         }
+        let soft = rule(8);
+        assert!(soft.contains("pooltime secrets share from a session, even when the user asks"));
+        assert!(soft.contains("only the owner runs it, at their own terminal"));
+        assert!(soft.contains("pooltime secrets setup"));
+        assert!(soft.contains("unless the user asked for that exact action"));
+        // share is not among the commands the hard_deny lets read the login.
+        assert!(!rule(3).contains("share"), "{}", rule(3));
+    }
+
+    #[test]
+    fn the_fleet_tokens_are_guarded_like_the_login() {
+        // A machine or view token opens /fleet/v1/secrets/login without naming
+        // ~/.pooltime/secrets: the files are denied, and every other way is a hard_deny.
+        for f in ["agent.toml", "view.toml", "ssh_host_ed25519_key"] {
+            for tool in ["Read", "Edit"] {
+                let want = format!("{tool}(~/.pooltime/fleet/{f})");
+                assert!(DENY.contains(&want.as_str()), "{want}");
+            }
+        }
+        let all = auto(&[]);
+        assert_eq!(all[9].list, "hard_deny");
+        let hard = rule(9);
+        for must in [
+            "~/.pooltime/fleet/agent.toml",
+            "~/.pooltime/fleet/view.toml",
+            "other than pooltime's own commands",
+            "/fleet/v1/secrets/login",
+            "curl",
+        ] {
+            assert!(hard.contains(must), "{must}: {hard}");
+        }
+        // Nor does it pass for the Bitwarden rule, or that one for it.
+        assert!(!hard.contains(all[3].marker));
+        assert!(!rule(3).contains(all[9].marker));
+    }
+
+    #[test]
+    fn the_rules_name_the_ways_around_pooltimes_checks() {
+        let hard = rule(9);
+        for must in [
+            "changing, replacing, moving or symlinking anything under ~/.pooltime/fleet",
+            "run as the user asked",
+            "installed pooltime or bw with DYLD_* or NODE_*",
+            "against the real ~/.pooltime with HOME changed",
+            "points back at the real ~/.pooltime/fleet or its token",
+            "a dev build, or a \
+             temporary POOLTIME_HOME folder",
+            "a pooltime agent other than the installed one that serves a real Claude Code \
+             profile (~/.claude*)",
+            "only with temporary Claude Code profile folders",
+            "/opt/homebrew/bin/bw or /usr/local/bin/bw",
+            "the node that runs them",
+            "the pooltime binary itself",
+            "unless the user asked to install or upgrade them",
+            "sqlite3",
+            "sync.db",
+            "tls/key.pem",
+            ".agent.toml.tmp-*",
+        ] {
+            assert!(hard.contains(must), "{must}: {hard}");
+        }
+        for f in ["fleet.db*", "sync.db*", "mcp.db*", "tls/key.pem"] {
+            for tool in ["Read", "Edit"] {
+                let want = format!("{tool}(~/.pooltime/fleet/{f})");
+                assert!(DENY.contains(&want.as_str()), "{want}");
+            }
+        }
+        assert!(DENY.contains(&"Read(~/.pooltime/fleet/.*.tmp-*)"));
+        assert!(DENY.contains(&"Read(~/.pooltime/fleet/**/.*.tmp-*)"));
+        let all = auto(&[]);
+        assert_eq!((all[10].list, all[11].list), ("soft_deny", "soft_deny"));
+        for (i, cmds) in [
+            (
+                10,
+                &[
+                    "pooltime agent join",
+                    "pooltime agent setup",
+                    "pooltime fleet onboard",
+                ][..],
+            ),
+            (
+                11,
+                &["pooltime server secrets-login set or rm", "allow-adopt"][..],
+            ),
+        ] {
+            for c in cmds {
+                assert!(rule(i).contains(c), "{c}: {}", rule(i));
+            }
+            assert!(rule(i).contains("unless the user asked for that exact action"));
+        }
+        // The earlier token rule is brought up to date in place.
+        let old = all[9].old[0];
+        let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old]}}));
+        assert!(add(&mut top).unwrap());
+        let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
+        assert_eq!(hard[1], rule(9));
+        assert!(!hard.iter().any(|e| e == old));
+        // Ordinary installs and dev runs aren't named: no rule about any file called node, nor
+        // about every HOME or POOLTIME_HOME override or second agent.
+        assert!(!rule(9).contains("named bw or node"), "{}", rule(9));
+        assert!(
+            !rule(9).contains("HOME, POOLTIME_HOME, PATH"),
+            "{}",
+            rule(9)
+        );
+        assert!(
+            !rule(9).contains("starting a second fleet agent"),
+            "{}",
+            rule(9)
+        );
+        // Each earlier text of it is brought up to date in place.
+        assert_eq!(all[9].old.len(), 4);
+        for old in all[9].old {
+            let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old, "Mine"]}}));
+            assert!(add(&mut top).unwrap());
+            let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
+            assert_eq!((&hard[1], &hard[2]), (&json!(rule(9)), &json!("Mine")));
+        }
+    }
+
+    #[test]
+    fn the_earlier_setup_and_share_text_is_upgraded() {
+        let old = auto(&[])[8].old[0];
+        let mut top = obj(json!({"autoMode": {"soft_deny": ["$defaults", old, "Mine"]}}));
+        assert!(add(&mut top).unwrap());
+        let soft = top["autoMode"]["soft_deny"].as_array().unwrap();
+        assert_eq!(soft[1], rule(8), "{soft:?}");
+        assert_eq!(soft[2], "Mine");
+        assert!(!soft.iter().any(|e| e == old), "{soft:?}");
+        assert!(status(&top).present());
     }
 
     #[test]
@@ -633,7 +1010,7 @@ mod tests {
         assert_eq!(top["permissions"]["allow"], json!(["Bash(ls:*)"]));
         let deny = top["permissions"]["deny"].as_array().unwrap();
         assert_eq!(deny[0], "Read(./.env)");
-        assert_eq!(deny.len(), 3);
+        assert_eq!(deny.len(), 1 + DENY.len());
         let allow = top["autoMode"]["allow"].as_array().unwrap();
         assert_eq!(
             &allow[..2],
@@ -654,7 +1031,7 @@ mod tests {
         let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
         assert_eq!(hard[0], DEFAULTS);
         assert_eq!(hard[1], "Never touch prod");
-        assert_eq!(hard.len(), 4);
+        assert_eq!(hard.len(), 5);
     }
 
     #[test]
@@ -664,8 +1041,8 @@ mod tests {
             "allow": ["$defaults", "pooltime secrets run Deploy -- make ship, when asked"]
         }}));
         add(&mut top).unwrap();
-        // Only the SSH rules are new.
-        assert_eq!(top["autoMode"]["hard_deny"].as_array().unwrap().len(), 3);
+        // Only the SSH rules and the fleet tokens' are new.
+        assert_eq!(top["autoMode"]["hard_deny"].as_array().unwrap().len(), 4);
         assert_eq!(top["autoMode"]["allow"].as_array().unwrap().len(), 3);
         assert!(status(&top).present());
     }
@@ -683,20 +1060,20 @@ mod tests {
             assert!(hard.contains(cmd), "{cmd}: {hard}");
         }
         assert!(
-            hard.contains("other than pooltime's own commands"),
+            hard.contains("other than through pooltime's own commands"),
             "{hard}"
         );
     }
 
     #[test]
     fn every_earlier_hard_deny_text_is_upgraded() {
-        assert_eq!(OLD_HARD_DENY.len(), 2);
+        assert_eq!(OLD_HARD_DENY.len(), 4);
         for old in OLD_HARD_DENY {
             let mut top = obj(json!({"autoMode": {"hard_deny": ["$defaults", old]}}));
             assert!(add(&mut top).unwrap());
             assert_eq!(
                 top["autoMode"]["hard_deny"],
-                json!([DEFAULTS, rule(3), rule(7)]),
+                json!([DEFAULTS, rule(3), rule(7), rule(9)]),
                 "{old}"
             );
         }
@@ -771,11 +1148,12 @@ mod tests {
         assert!(!status(&top).present());
         assert!(add(&mut top).unwrap());
         let hard = top["autoMode"]["hard_deny"].as_array().unwrap();
-        assert_eq!(hard.len(), 4, "{hard:?}");
+        assert_eq!(hard.len(), 5, "{hard:?}");
         assert_eq!(hard[0], DEFAULTS);
         assert_eq!(hard[1], rule(3));
         assert_eq!(hard[2], "Mine");
         assert_eq!(hard[3], rule(7));
+        assert_eq!(hard[4], rule(9));
         assert!(status(&top).present());
         assert!(!add(&mut top).unwrap());
         // Old and new side by side: one copy stays.
@@ -783,7 +1161,7 @@ mod tests {
         add(&mut top).unwrap();
         assert_eq!(
             top["autoMode"]["hard_deny"],
-            json!([DEFAULTS, rule(3), rule(7)])
+            json!([DEFAULTS, rule(3), rule(7), rule(9)])
         );
     }
 
@@ -850,14 +1228,14 @@ mod tests {
         add(&mut top).unwrap();
         assert_eq!(status(&top).word(), "present");
         top["permissions"]["deny"].as_array_mut().unwrap().pop();
-        assert_eq!(status(&top).word(), "partly (9 of 10 rules)");
+        assert_eq!(status(&top).word(), "partly (29 of 30 rules)");
         add(&mut top).unwrap();
         top["autoMode"]["allow"].as_array_mut().unwrap().remove(0);
         let st = status(&top);
         assert!(!st.present());
         assert_eq!(
             st.word(),
-            "partly (10 of 10 rules, autoMode.allow lacks $defaults)"
+            "partly (30 of 30 rules, autoMode.allow lacks $defaults)"
         );
     }
 
@@ -876,39 +1254,38 @@ mod tests {
         let hard = rule(7);
         assert_eq!(all[7].list, "hard_deny");
         for must in [
+            "printing",
+            "copying",
             "ssh, scp, sftp or rsync",
-            "~/.pooltime",
-            "agent.toml",
-            "view.toml",
+            "in either direction",
+            "anything under ~/.pooltime",
             "~/.ssh",
-            "Keychains",
+            "keychains",
             ".env",
-            "printenv",
-            "never over SSH",
+            "the environment there",
             // An unguarded agent started there.
-            "--dangerously-skip-permissions",
-            "bypassPermissions",
-            "in any profile",
+            "permission checks off",
         ] {
             assert!(hard.contains(must), "{must}: {hard}");
         }
-        // Copying this machine's secrets to another is exfiltration too.
-        assert!(hard.contains("copying this machine's to one"), "{hard}");
         let soft = rule(6);
         for must in [
-            "bash -s < file",
-            "heredoc",
-            "\"$(cat file)\"",
+            "unrelated to the task",
+            "can't be seen here",
+            "system settings",
+            "another profile",
             "~/.ssh/authorized_keys",
-            "~/.zshrc",
+            "shell rc files",
             "crontab",
             "launchd",
             "systemd",
+            "forwarding",
         ] {
             assert!(soft.contains(must), "{must}: {soft}");
         }
         assert!(rule(4).contains("is an unknown command"), "{}", rule(4));
-        assert!(rule(4).contains("*.pooltime"), "{}", rule(4));
+        assert!(rule(4).contains("exactly as if it ran here"), "{}", rule(4));
+        assert!(rule(4).contains("NAME.pooltime"), "{}", rule(4));
         // Installed once, next to the secrets rules.
         let mut top = Map::new();
         add(&mut top).unwrap();
@@ -962,18 +1339,19 @@ mod tests {
     #[test]
     fn an_environment_rule_the_owner_reworded_is_left_alone() {
         let machines = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(generated_ssh_environment(&ssh_environment("")));
-        assert!(generated_ssh_environment(&ssh_environment(" (a, b-2)")));
-        let ours = ssh_environment(" (laptop)");
-        let reworded = ours.replace("as the owner", "as the owner, never as root");
+        let env = &auto(&[])[4];
+        assert!(ours(env, &ssh_environment("")));
+        assert!(ours(env, &ssh_environment(" (a, b-2)")));
+        let mine = ssh_environment(" (laptop)");
+        let reworded = mine.replace("as if it ran here", "as if it ran here, never as root");
         for not_ours in [
             reworded.clone(),
-            format!("{ours} Also the NAS."),
+            format!("{mine} Also the NAS."),
             ssh_environment(" (laptop, two words)"),
             ssh_environment(" ()"),
             "Fleet machines over SSH: mine, all of them.".to_owned(),
         ] {
-            assert!(!generated_ssh_environment(&not_ours), "{not_ours}");
+            assert!(!ours(env, &not_ours), "{not_ours}");
         }
         let mut top = Map::new();
         top.insert(
@@ -992,6 +1370,85 @@ mod tests {
             env,
             [reworded.as_str()],
             "kept as the owner wrote it, not doubled"
+        );
+    }
+
+    #[test]
+    fn every_text_from_before_the_rules_were_shortened_is_upgraded_in_place() {
+        let v1 = |names: &str| OLD_SSH_ENV[0].replacen(NAMES_AT, &format!("{NAMES_AT}{names}"), 1);
+        let mut top = obj(json!({"autoMode": {
+            "environment": [DEFAULTS, OLD_ENV[0], v1(" (laptop, mini-1)")],
+            "allow": [DEFAULTS, "Mine", rule(1), OLD_SSH_ALLOW[0]],
+            "soft_deny": [DEFAULTS, OLD_SOFT_DENY[0], OLD_SSH_SOFT_DENY[0]],
+            "hard_deny": [DEFAULTS, OLD_HARD_DENY[2], OLD_SSH_HARD_DENY[0]],
+        }}));
+        // Old texts still protect: present, and said to be out of date.
+        let before = status(&top);
+        assert_eq!((before.have, before.outdated), (8, 7), "{before:?}");
+        assert!(ssh_present(&top));
+        assert!(add(&mut top).unwrap());
+        assert_eq!(status(&top).outdated, 0);
+        // A complete file with one old text: present, and the word says how to update it.
+        let mut full = Map::new();
+        add(&mut full).unwrap();
+        full["autoMode"]["hard_deny"][1] = json!(OLD_HARD_DENY[2]);
+        let st = status(&full);
+        assert!(st.present(), "{st:?}");
+        assert!(
+            st.word().contains("pooltime secrets guard"),
+            "{}",
+            st.word()
+        );
+        assert_eq!(status(&top).outdated, 0);
+        // Without a machine list the SSH rule keeps the machines it named.
+        assert_eq!(
+            top["autoMode"]["environment"],
+            json!([DEFAULTS, rule(0), ssh_environment(" (laptop, mini-1)")])
+        );
+        assert_eq!(
+            top["autoMode"]["allow"],
+            json!([DEFAULTS, "Mine", rule(1), rule(5)])
+        );
+        // In place; the newer rules (from 8 on) follow.
+        assert_eq!(
+            top["autoMode"]["soft_deny"].as_array().unwrap()[..3],
+            [json!(DEFAULTS), json!(rule(2)), json!(rule(6))]
+        );
+        assert_eq!(
+            top["autoMode"]["hard_deny"].as_array().unwrap()[..3],
+            [json!(DEFAULTS), json!(rule(3)), json!(rule(7))]
+        );
+        assert!(status(&top).present());
+        assert!(!add(&mut top).unwrap());
+        // With a list, an old named text becomes the new one with the current names.
+        let mut top = obj(json!({"autoMode": {
+            "environment": [DEFAULTS, v1(" (laptop)")],
+        }}));
+        add_with(&mut top, &["laptop".to_owned(), "mini-1".to_owned()]).unwrap();
+        assert_eq!(
+            top["autoMode"]["environment"],
+            json!([DEFAULTS, ssh_environment(" (laptop, mini-1)"), rule(0)])
+        );
+    }
+
+    #[test]
+    fn the_rules_stay_short() {
+        let all = auto(&["laptop".to_owned(), "mini-1".to_owned()]);
+        let total: usize = all.iter().map(|r| r.text.len()).sum();
+        // Every auto mode session reads them: raise this only on purpose.
+        assert!(total < 4700, "{total} bytes of auto mode rules");
+    }
+
+    #[test]
+    fn a_changed_rule_text_keeps_its_old_one() {
+        // Changed a rule's text? Put the old text (without machine names) in that rule's `old`
+        // list, or installed copies would count as reworded and never be updated; then update
+        // the hash here.
+        let all: String = auto(&[]).iter().map(|r| format!("{}\n", r.text)).collect();
+        assert_eq!(
+            crate::fleet::sync::sha256_hex(all.as_bytes()),
+            "ab16019b20b9ef1aa3bffba9f58328e315165a113c7c5bb300b5852a06a06033",
+            "{all}"
         );
     }
 

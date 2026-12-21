@@ -86,7 +86,7 @@ impl ViewConfig {
 
     pub fn load(fleet_dir: &Path) -> anyhow::Result<ViewConfig> {
         let path = Self::path(fleet_dir);
-        let text = std::fs::read_to_string(&path).with_context(|| {
+        let text = crate::fsutil::read_own_file(&path).with_context(|| {
             format!(
                 "read {} (run `pooltime view join CODE` first)",
                 path.display()
@@ -1105,6 +1105,37 @@ fn percent_decoded(s: &str) -> Option<String> {
 
 #[cfg(test)]
 pub(super) mod tests {
+
+    #[test]
+    fn view_toml_is_never_read_through_a_link() {
+        use super::ViewConfig;
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        ViewConfig {
+            server: "https://fleet.example.com".into(),
+            token: "FAKE-TOKEN".into(),
+            name: "laptop".into(),
+            cert: "/c".into(),
+            trust: Default::default(),
+        }
+        .save(&real)
+        .unwrap();
+        assert_eq!(ViewConfig::load(&real).unwrap().name, "laptop");
+        let other = d.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(real.join("view.toml"), other.join("view.toml")).unwrap();
+        let e = format!("{:#}", ViewConfig::load(&other).unwrap_err());
+        assert!(e.contains("symlink"), "{e}");
+        std::fs::remove_file(other.join("view.toml")).unwrap();
+        std::fs::hard_link(real.join("view.toml"), other.join("view.toml")).unwrap();
+        let e = format!("{:#}", ViewConfig::load(&other).unwrap_err());
+        assert!(e.contains("hard links") && !e.contains("FAKE"), "{e}");
+        assert!(
+            ViewConfig::load(&real).is_err(),
+            "the original has two names too"
+        );
+    }
 
     #[test]
     fn a_home_start_sends_folder_and_no_repo() {

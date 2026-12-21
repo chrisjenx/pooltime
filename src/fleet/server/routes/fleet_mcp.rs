@@ -22,7 +22,7 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 
 use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
-use crate::fleet::proto::{capability, Command};
+use crate::fleet::proto::{capability, effective_location, Command};
 use crate::fleet::server::peers;
 use crate::fleet::server::FleetState;
 
@@ -157,7 +157,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_machines",
-            "description": "List the online fleet machines serving this Claude Code profile: role, load, and whether each accepts sessions started through fleet_start.",
+            "description": "List the online fleet machines serving this Claude Code profile: location (local: the user can watch it; remote: nobody does), role, load, and whether each accepts sessions started through fleet_start.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
         },
         {
@@ -681,6 +681,7 @@ fn fleet_machines(state: &FleetState, caller: &str, profile: &str) -> Value {
         .filter(|(_, r)| peers::serves(r, profile))
         .map(|(m, r)| {
             let role = r.role.unwrap_or_default().as_str();
+            let location = effective_location(r).as_str();
             let mut load = Vec::new();
             if let Some(l) = r.load.load1 {
                 load.push(format!("load {l:.1} on {} cores", r.load.cores));
@@ -695,7 +696,10 @@ fn fleet_machines(state: &FleetState, caller: &str, profile: &str) -> Value {
                 "does not accept fleet_start"
             };
             let you = if m == caller { " (this machine)" } else { "" };
-            format!("- {m}{you}: {role}, {}; {starts}", load.join(", "))
+            format!(
+                "- {m}{you}: {location}, {role}, {}; {starts}",
+                load.join(", ")
+            )
         })
         .collect();
     if lines.is_empty() {
@@ -1063,13 +1067,13 @@ mod tests {
         .await;
         let t = result_text(&v["result"]);
         assert_eq!(t.lines().count(), 3, "{t}");
-        assert!(t.contains("- laptop (this machine): heavy"), "{t}");
+        assert!(t.contains("- laptop (this machine): remote, heavy"), "{t}");
         assert!(
-            t.contains("- mini-1: heavy, 0 sessions; accepts fleet_start"),
+            t.contains("- mini-1: remote, heavy, 0 sessions; accepts fleet_start"),
             "{t}"
         );
         assert!(
-            t.contains("- mini-2: heavy, 0 sessions; does not accept fleet_start"),
+            t.contains("- mini-2: remote, heavy, 0 sessions; does not accept fleet_start"),
             "{t}"
         );
         // Views can't use it.

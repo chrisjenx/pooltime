@@ -138,7 +138,13 @@ const POLICY_KEYS: &[&str] = &[
     "enableAllProjectMcpServers",
     "enabledMcpjsonServers",
     "disabledMcpjsonServers",
+    // A program that answers the policy: what it says can't be read here.
+    "policyHelper",
+    "strictKnownMarketplaces",
 ];
+
+/// macOS's own `plutil`, by its path (never one found first on `PATH`).
+const PLUTIL: &str = "/usr/bin/plutil";
 
 /// Where an organisation's policy for Claude Code is on this machine ([`Managed::read`]).
 #[derive(Clone, Debug, Default)]
@@ -244,24 +250,49 @@ impl Managed {
                 .ok()
                 .filter(Value::is_object)
         };
+        // Whether a source is there; `None`: it can't be told (no permission on its folder).
+        let there = |p: &Path| -> Option<bool> { p.try_exists().ok() };
+        let mut can_t_tell: Vec<String> = Vec::new();
         let file = src.dir.join("managed-settings.json");
-        if file.exists() {
-            take("managed-settings.json".into(), json(&file));
+        match there(&file) {
+            Some(true) => take("managed-settings.json".into(), json(&file)),
+            Some(false) => {}
+            None => can_t_tell.push("managed-settings.json".into()),
         }
-        let mut dropins: Vec<PathBuf> = std::fs::read_dir(src.dir.join("managed-settings.d"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .collect();
-        dropins.sort();
-        for f in dropins {
-            let name = f.file_name().unwrap_or_default().to_string_lossy();
-            take(format!("managed-settings.d/{name}"), json(&f));
+        match std::fs::read_dir(src.dir.join("managed-settings.d")) {
+            Ok(entries) => {
+                let mut dropins: Vec<PathBuf> = Vec::new();
+                let mut listed = true;
+                for e in entries {
+                    match e {
+                        Ok(e) => dropins.push(e.path()),
+                        Err(_) => listed = false,
+                    }
+                }
+                if !listed {
+                    can_t_tell.push("managed-settings.d".into());
+                }
+                dropins.retain(|p| p.extension().is_some_and(|x| x == "json"));
+                dropins.sort();
+                for f in dropins {
+                    let name = f.file_name().unwrap_or_default().to_string_lossy();
+                    take(format!("managed-settings.d/{name}"), json(&f));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // There but not listed (no permission, not a folder): it may hold anything.
+            Err(_) => can_t_tell.push("managed-settings.d".into()),
         }
-        for plist in src.plists.iter().filter(|p| p.exists()) {
-            let v = std::process::Command::new("plutil")
+        for plist in &src.plists {
+            match there(plist) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    can_t_tell.push("managed preferences (com.anthropic.claudecode)".into());
+                    continue;
+                }
+            }
+            let v = std::process::Command::new(PLUTIL)
                 .args(["-convert", "json", "-o", "-", "--"])
                 .arg(plist)
                 .output()
@@ -271,16 +302,27 @@ impl Managed {
                 .filter(Value::is_object);
             take("managed preferences (com.anthropic.claudecode)".into(), v);
         }
-        if let Some(remote) = src.remote.as_deref().filter(|p| p.exists()) {
-            take(
-                "the organisation's server-managed settings".into(),
-                json(remote),
-            );
+        if let Some(remote) = src.remote.as_deref() {
+            let what = "the organisation's server-managed settings";
+            match there(remote) {
+                Some(true) => take(what.into(), json(remote)),
+                Some(false) => {}
+                None => can_t_tell.push(what.into()),
+            }
         }
-        if src.dir.join("managed-mcp.json").exists() {
-            m.exclusive = true;
-            m.touching.push("managed-mcp.json".into());
+        match there(&src.dir.join("managed-mcp.json")) {
+            Some(true) => {
+                m.exclusive = true;
+                m.touching.push("managed-mcp.json".into());
+            }
+            Some(false) => {}
+            None => can_t_tell.push("managed-mcp.json".into()),
         }
+        m.touching.extend(
+            can_t_tell
+                .into_iter()
+                .map(|w| format!("{w} (can't be read)")),
+        );
         m
     }
 }
@@ -314,10 +356,11 @@ enum Fit {
 }
 
 /// Whether Claude Code's `serverUrl` pattern (`https://*.example.com/*`) covers `url`, part by
-/// part: the scheme alike; the host alike in any case and with or without a trailing dot, `*`
-/// matching within the host only; the port alike (none in the pattern: the scheme's own;
-/// `host:*`: any); the path matched with `*` (none in the pattern: any path on a deny list, the
-/// root only on an allowlist). A pattern or URL that can't be read: denied, never allowed.
+/// part, as its docs say ("How serverUrl entries match"): the scheme alike (`*`: any); the host
+/// alike in any case and with or without a trailing dot, `*` matching within the host only; the
+/// port (`host:*`: any; none in the pattern: every port for a host with a `*`, the scheme's own
+/// for a full hostname); the path matched with `*`, case-sensitive (none in the pattern: any
+/// path). A pattern or URL that can't be read: denied, never allowed.
 fn url_pattern_matches(pattern: &str, url: &str, fit: Fit) -> bool {
     let deny = fit == Fit::Deny;
     let Ok(u) = reqwest::Url::parse(url) else {
@@ -326,7 +369,8 @@ fn url_pattern_matches(pattern: &str, url: &str, fit: Fit) -> bool {
     let Some((scheme, rest)) = pattern.split_once("://") else {
         return deny && glob(&pattern.to_ascii_lowercase(), &url.to_ascii_lowercase());
     };
-    if !scheme.eq_ignore_ascii_case(u.scheme()) {
+    // `*` as the whole scheme: any (each on its own default port, for a full hostname).
+    if !glob(&scheme.to_ascii_lowercase(), u.scheme()) {
         return false;
     }
     let (authority, path) = match rest.find(['/', '?', '#']) {
@@ -354,7 +398,9 @@ fn url_pattern_matches(pattern: &str, url: &str, fit: Fit) -> bool {
     }
     let port_ok = match (port, u.port()) {
         (Some("*"), _) => true,
-        // `reqwest::Url` drops a port that is the scheme's own.
+        // No port and a `*` in the host: every port.
+        (None | Some(""), _) if host.contains('*') => true,
+        // No port and a full hostname: the scheme's own only (`reqwest::Url` drops that one).
         (None | Some(""), p) => p.is_none(),
         (Some(p), None) => p.parse::<u16>().ok() == u.port_or_known_default(),
         (Some(p), Some(n)) => glob(p, &n.to_string()),
@@ -376,7 +422,8 @@ fn url_pattern_matches(pattern: &str, url: &str, fit: Fit) -> bool {
         None => u_path.clone(),
     };
     match path.map(|p| p.split('#').next().unwrap_or(p)) {
-        None => deny || with_query == "/",
+        // No path: any path.
+        None => true,
         Some(p) => {
             let p = trim(p);
             glob(&p, &with_query) || (deny && glob(&p, &u_path))
@@ -1481,7 +1528,7 @@ mod tests {
                 .success());
         };
         git(&["init", "-q"]);
-        git(&["add", ".claude/settings.local.json"]);
+        git(&["add", "-f", ".claude/settings.local.json"]);
         assert!(pending(&l, &l.json, B).is_some());
     }
 
@@ -1549,8 +1596,7 @@ mod tests {
         let deny = |p: &str, u: &str| url_pattern_matches(p, u, Fit::Deny);
         let allow = |p: &str, u: &str| url_pattern_matches(p, u, Fit::Allow);
         let u = "https://mcp.linear.example/mcp";
-        // A deny pattern with no path covers every path; in any case of host, with a trailing
-        // dot, and any port with `:*`.
+        // In any case of host, with a trailing dot, and any port with `:*`.
         assert!(deny("https://mcp.linear.example", u));
         assert!(deny("https://MCP.Linear.Example/mcp", u));
         assert!(deny("https://mcp.linear.example./*", u));
@@ -1586,11 +1632,52 @@ mod tests {
             "https://*.example.com/*",
             "https://example.com.evil.net/x"
         ));
-        // An allow pattern with no path: the root only; a path is matched with `*`.
-        assert!(!allow("https://mcp.linear.example", u));
+        // A pattern with no path matches any path, on either list; a path is matched with `*`,
+        // case-sensitively.
+        for f in [Fit::Allow, Fit::Deny] {
+            assert!(url_pattern_matches("https://mcp.linear.example", u, f));
+            assert!(url_pattern_matches(
+                "https://mcp.linear.example",
+                "https://mcp.linear.example/",
+                f
+            ));
+            assert!(!url_pattern_matches("https://mcp.linear.example/MCP", u, f));
+        }
+        // `*` as the whole scheme: any scheme, each on its own default port for a full
+        // hostname.
+        assert!(allow("*://mcp.linear.example/*", u));
         assert!(allow(
-            "https://mcp.linear.example",
-            "https://mcp.linear.example/"
+            "*://mcp.linear.example/*",
+            "http://mcp.linear.example/mcp"
+        ));
+        assert!(!allow(
+            "*://mcp.linear.example/*",
+            "https://mcp.linear.example:8443/mcp"
+        ));
+        assert!(deny(
+            "*://mcp.linear.example:*/*",
+            "http://mcp.linear.example:8080/mcp"
+        ));
+        assert!(!allow(
+            "*://mcp.linear.example/*",
+            "https://other.example/mcp"
+        ));
+        // A host with a `*` and no port: every port; a full hostname: the default one only.
+        assert!(allow(
+            "https://*.example.com/*",
+            "https://a.example.com:8443/x"
+        ));
+        assert!(allow(
+            "http://localhost:*/*",
+            "http://localhost:3118/callback"
+        ));
+        assert!(!deny(
+            "https://staging.example.com/*",
+            "https://staging.example.com:8443/api"
+        ));
+        assert!(deny(
+            "https://staging.example.com:*/*",
+            "https://staging.example.com:8443/api"
         ));
         assert!(allow(
             "https://mcp.linear.example/mcp",
@@ -1701,6 +1788,14 @@ mod tests {
             ),
             (src.dir.join("managed-mcp.json"), "{}".into()),
             (
+                src.dir.join("managed-settings.d/40-helper.json"),
+                json!({"policyHelper": {"command": "/usr/local/bin/policy"}}).to_string(),
+            ),
+            (
+                src.dir.join("managed-settings.d/50-markets.json"),
+                json!({"strictKnownMarketplaces": []}).to_string(),
+            ),
+            (
                 src.dir.join("managed-settings.d/20-broken.json"),
                 "{".into(),
             ),
@@ -1728,15 +1823,47 @@ mod tests {
         );
         let m = Managed::read(&src);
         assert!(policy_refuses(&m, &[], "linear", "https://mcp.linear.example/mcp").is_some());
-        // Managed preferences that can't be read (no plist here, or no plutil): touching.
-        if cfg!(target_os = "macos") {
-            std::fs::create_dir_all(src.plists[0].parent().unwrap()).unwrap();
-            std::fs::write(&src.plists[0], "not a plist").unwrap();
-            let m = Managed::read(&src);
-            assert!(
-                m.touching.iter().any(|t| t.contains("managed preferences")),
-                "{m:?}"
-            );
+        std::fs::remove_file(src.dir.join("managed-settings.d/30-deny.json")).unwrap();
+        // Managed preferences that can't be read (not a plist, or no plutil): touching.
+        std::fs::create_dir_all(src.plists[0].parent().unwrap()).unwrap();
+        std::fs::write(&src.plists[0], "not a plist").unwrap();
+        let m = Managed::read(&src);
+        assert!(
+            m.touching.iter().any(|t| t.contains("managed preferences")),
+            "{m:?}"
+        );
+        std::fs::remove_file(&src.plists[0]).unwrap();
+        assert!(Managed::read(&src).touching.is_empty());
+        // A managed-settings.d that can't be listed (here: not a folder): touching.
+        let dropins = src.dir.join("managed-settings.d");
+        std::fs::remove_dir_all(&dropins).unwrap();
+        std::fs::write(&dropins, "").unwrap();
+        let m = Managed::read(&src);
+        assert_eq!(m.touching, vec!["managed-settings.d (can't be read)"]);
+        std::fs::remove_file(&dropins).unwrap();
+        // A folder with no permission to look in: every source there can't be told apart from
+        // one that isn't there, so each counts (unless this runs as root, which reads anyway).
+        use std::os::unix::fs::PermissionsExt;
+        let lock = |mode: u32| {
+            std::fs::set_permissions(&src.dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        lock(0o000);
+        let blocked = src.dir.join("managed-settings.json").try_exists().is_err();
+        let m = Managed::read(&src);
+        lock(0o755);
+        if blocked {
+            for what in [
+                "managed-settings.json",
+                "managed-settings.d",
+                "managed-mcp.json",
+            ] {
+                assert!(
+                    m.touching
+                        .iter()
+                        .any(|t| t.starts_with(what) && t.contains("can't be read")),
+                    "{what}: {m:?}"
+                );
+            }
         }
     }
 

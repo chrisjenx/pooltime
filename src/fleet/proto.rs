@@ -329,6 +329,32 @@ pub struct Resources {
     /// Claude Code files shared with the other machines; `None` when sharing is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share: Option<ShareStatus>,
+    /// Whether this machine has the fleet's Bitwarden login (`pooltime secrets`, macOS only);
+    /// `None` off macOS and from older agents. Never a value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secrets_login: Option<SecretsLoginStatus>,
+}
+
+/// Where a machine's Bitwarden login for `pooltime secrets` comes from (`docs/secrets.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsLoginStatus {
+    /// `fleet` (the fleet server's login, saved here by the agent), `own` (one typed here with
+    /// `pooltime secrets setup`) or `none`. A string, so a newer agent's word never fails an
+    /// older server's report.
+    pub state: String,
+    /// The machine takes the fleet server's login (macOS, not `light`, unless
+    /// `[secrets] fleet_login` says otherwise).
+    pub takes: bool,
+    /// What keeps it from having the fleet's login, in words (never a value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Something to know that isn't a fault (the server has no login yet), in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The fleet server has a login that differs from the one here, not saved yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// How this machine's side of the shared Claude Code files stands.
@@ -1107,6 +1133,40 @@ impl std::fmt::Debug for SecretsAnswer {
             .field("names", &self.secrets.keys().collect::<Vec<_>>())
             .finish()
     }
+}
+
+/// The fleet account's Bitwarden login (`pooltime secrets`): `GET /fleet/v1/secrets/login`
+/// hands it to machines, `PUT` takes it from one (`pooltime secrets share`). Credentials: never
+/// logged (`Debug` prints none of them).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsLogin {
+    pub client_id: String,
+    pub client_secret: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SecretsLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretsLogin { … }")
+    }
+}
+
+/// `GET /fleet/v1/secrets/login`: the login, or `None` when the server holds none (never set,
+/// or removed: agents then take out the copy they saved).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsLoginAnswer {
+    pub login: Option<SecretsLogin>,
+    /// When it was last set (ms since the epoch); 0 with none.
+    pub updated_ms: u64,
+}
+
+/// `PUT /fleet/v1/secrets/login`'s answer: whether the server's login changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsLoginShareAnswer {
+    pub changed: bool,
 }
 
 /// `POST /fleet/v1/secrets/adopt`: a sign-in a machine's agent read from a command-line tool
@@ -2382,6 +2442,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_bitwarden_login_never_prints() {
+        let l = SecretsLogin {
+            client_id: "user.FAKE-ID".into(),
+            client_secret: "FAKE-SECRET".into(),
+            password: "FAKE-PW".into(),
+        };
+        let a = SecretsLoginAnswer {
+            login: Some(l.clone()),
+            updated_ms: 1,
+        };
+        for shown in [format!("{l:?}"), format!("{a:?}"), format!("{a:#?}")] {
+            assert!(!shown.contains("FAKE"), "{shown}");
+        }
+        let back: SecretsLoginAnswer =
+            serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        // An older server's empty answer reads as no login.
+        let none: SecretsLoginAnswer = serde_json::from_str("{}").unwrap();
+        assert_eq!(none.login, None);
+    }
+
+    #[test]
     fn judge_and_compare_round_trip_and_need_judge() {
         let j = Command::Judge {
             session_id: "s1".into(),
@@ -2930,6 +3012,13 @@ mod tests {
                     online: true,
                     linked: 4,
                     ..Default::default()
+                }),
+                secrets_login: Some(SecretsLoginStatus {
+                    state: "own".into(),
+                    takes: false,
+                    problem: Some("kept its own".into()),
+                    note: Some("a note".into()),
+                    pending: true,
                 }),
             },
             pooltime_version: Some("1.4.0".into()),
