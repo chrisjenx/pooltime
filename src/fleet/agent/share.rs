@@ -60,7 +60,9 @@ A missing key: ask the user to add it from their own machine (`pooltime secrets 
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
 **Sessions.** The `pooltime-fleet` tools (when this profile has them) start, move
-(`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any machine: ask it for something or hand it work.
+(`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any
+machine: ask it for something or hand it work. A move brings files from outside the worktree
+only as its note lists them; the rest stays on the old machine.
 
 **Clean up after yourself.** When a piece of work is done or merged, first keep what should last
 (above), then remove what you made: your worktrees and branches, build output, scratch files,
@@ -83,8 +85,12 @@ const FLEET_RULE_MARKER: &str = ".pooltime-fleet-rule";
 
 /// sha256 of earlier [`FLEET_RULE_TEXT`]s: a copy still holding one is pooltime's to update.
 /// Add the old text's hash here whenever the text changes.
-const FLEET_RULE_PAST: &[&str] =
-    &["19ea0c71103905a4dbe0fcdd346faafd41191b539aa9b17b6d8269eefcc0195d"];
+const FLEET_RULE_PAST: &[&str] = &[
+    // Before the line on what a move carries from outside the worktree.
+    "19ea0c71103905a4dbe0fcdd346faafd41191b539aa9b17b6d8269eefcc0195d",
+    // Before the rule was rewritten for lasting work, sessions, headless tools and cleanup.
+    "daf66151d72dc8fa353c79dc1f74d17132c550f1f264516c30c5adb37779b13e",
+];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
 /// (`None`: never offered on this machine); the result is the value to keep for next time.
@@ -93,21 +99,30 @@ const FLEET_RULE_PAST: &[&str] =
 ///   brought up to this version's text;
 /// - any other file (edited by hand, or the user's own): left alone.
 pub(super) fn keep_fleet_rule(rules: &Path, last: Option<&str>) -> Result<Option<String>> {
-    let file = rules.join(FLEET_RULE);
-    let now = crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes());
-    let have = match std::fs::read(&file) {
+    keep_rule(
+        &rules.join(FLEET_RULE),
+        last,
+        FLEET_RULE_TEXT,
+        FLEET_RULE_PAST,
+    )
+}
+
+/// [`keep_fleet_rule`] for `file`, its current `text` and the hashes of its earlier texts.
+fn keep_rule(file: &Path, last: Option<&str>, text: &str, past: &[&str]) -> Result<Option<String>> {
+    let now = crate::fleet::sync::sha256_hex(text.as_bytes());
+    let have = match std::fs::read(file) {
         Ok(b) => Some(crate::fleet::sync::sha256_hex(&b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
     };
-    let ours = |s: &str| s == now || last == Some(s) || FLEET_RULE_PAST.contains(&s);
+    let ours = |s: &str| s == now || last == Some(s) || past.contains(&s);
     match have {
         None if last.is_some() => Ok(last.map(str::to_owned)),
         // Never offered here and not ours: "" matches no hash, so it stays the user's.
         Some(s) if !ours(&s) => Ok(Some(last.unwrap_or_default().to_owned())),
         Some(s) if s == now => Ok(Some(now)),
         _ => {
-            atomic_write(&file, FLEET_RULE_TEXT.as_bytes(), 0o644)?;
+            atomic_write(file, text.as_bytes(), 0o644)?;
             Ok(Some(now))
         }
     }
@@ -1051,7 +1066,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "fc2c1ccaf6920567427c8e47d296478304868767d54cd3f9c031cba06e6b3d8a"
+            "240689e188248cc68a642a31febdc6e2de74206200bc63e2e365a7307e237a14"
         );
     }
 
@@ -1558,6 +1573,27 @@ machine_keys = ["env.ANTHROPIC_BASE_URL", "env.MY_LOCAL"]
         let last = keep_fleet_rule(rules, last.as_deref()).unwrap();
         keep_fleet_rule(rules, last.as_deref()).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn an_unedited_copy_of_an_earlier_fleet_rule_is_updated() {
+        let (earlier, text) = ("rule v1\n", "rule v2\n");
+        let past = [crate::fleet::sync::sha256_hex(earlier.as_bytes())];
+        let past: Vec<&str> = past.iter().map(String::as_str).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FLEET_RULE);
+        // A machine that never wrote it (its copy came through sync) still updates it.
+        std::fs::write(&file, earlier).unwrap();
+        let now = crate::fleet::sync::sha256_hex(text.as_bytes());
+        let last = keep_rule(&file, None, text, &past).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(last.as_deref(), Some(now.as_str()));
+        // One edited by hand stays as it is.
+        std::fs::write(&file, format!("{earlier}my own line\n")).unwrap();
+        keep_rule(&file, None, text, &past).unwrap();
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .ends_with("my own line\n"));
     }
 
     #[test]

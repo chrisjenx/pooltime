@@ -207,7 +207,8 @@ const NEVER_IN_CONTAINERS: &[&str] = &[
 ];
 
 /// Folders in a carried folder that are never carried: dependencies and other checkouts.
-const SKIP_IN_FOLDERS: &[&str] = &["node_modules", ".venv", "venv", "__pycache__", ".git"];
+pub(super) const SKIP_IN_FOLDERS: &[&str] =
+    &["node_modules", ".venv", "venv", "__pycache__", ".git"];
 
 /// Env key names never taken from an env file (the machine's own).
 const MACHINE_VARS: &[&str] = &[
@@ -595,6 +596,22 @@ fn uses_in(transcript: &Path, home: &Path, fallback_cwd: &Path) -> Uses {
         }
     }
     uses
+}
+
+/// The home folders (home-relative, as [`folder_of`] rolls them up) the transcript at
+/// `transcript` shows a session used, read as [`detect`] reads them: whether they exist, are
+/// carried or sensitive is not asked. `cwd`: the session's folder, for rows without one.
+pub(super) fn folders_used(transcript: &Path, home: &Path, cwd: &Path) -> BTreeSet<PathBuf> {
+    let homes = with_canon(home);
+    let uses = uses_in(transcript, home, cwd);
+    uses.paths
+        .iter()
+        .chain(&uses.sourced)
+        .chain(&uses.executed)
+        .filter_map(|p| inside_any(p, &homes))
+        .filter(|r| super::clean_rel(r))
+        .filter_map(|r| folder_of(&r).ok())
+        .collect()
 }
 
 /// Where a session's dependencies are looked for.
@@ -1073,7 +1090,7 @@ fn overlaps(a: &Path, profiles: &[PathBuf]) -> bool {
 }
 
 /// The plain files under `dir` (relative to it), skipping [`SKIP_IN_FOLDERS`] and other
-/// checkouts; the links seen are counted.
+/// checkouts (and pooltime's [`super::stale::MARKER`]s); the links seen are counted.
 fn walk(dir: &Path) -> (Vec<(PathBuf, std::fs::Metadata)>, usize) {
     let mut out = Vec::new();
     let mut links = 0;
@@ -1096,7 +1113,10 @@ fn walk(dir: &Path) -> (Vec<(PathBuf, std::fs::Metadata)>, usize) {
                 if !skip {
                     stack.push(r);
                 }
-            } else if m.is_file() && e.file_name() != ".DS_Store" {
+            } else if m.is_file()
+                && e.file_name() != ".DS_Store"
+                && e.file_name() != super::stale::MARKER
+            {
                 out.push((r, m));
             }
         }

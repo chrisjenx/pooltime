@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::record::{HeldCron, Snapshot};
 use super::{
-    conversation, crons, deps, git, home, ignored, pack, ship, transfer, AgentMove, MoveCtx,
+    conversation, crons, deps, git, home, ignored, pack, ship, stale, transfer, AgentMove, MoveCtx,
     MoveProfile,
 };
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
@@ -317,6 +317,21 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     }
                     r => r?,
                 };
+                // What became of the carried home folders here is settled only once the target
+                // has them ([`stale::after_move`]); without the list nothing is touched.
+                let homes = ctx.file(&rec.id, stale::HOMES);
+                match packed.homes.filter(|h| !h.folders.is_empty()) {
+                    Some(h) => {
+                        let written = serde_json::to_vec(&h)
+                            .map_err(std::io::Error::other)
+                            .and_then(|b| crate::fsutil::atomic_write(&homes, &b, 0o600));
+                        if let Err(e) = written {
+                            tracing::warn!(move_id = %rec.id, "the carried home folders will be left as they are here: {e}");
+                            let _ = std::fs::remove_file(&homes);
+                        }
+                    }
+                    None => _ = std::fs::remove_file(&homes),
+                }
                 rec.sent = packed.sent;
                 rec.deps_summary = packed.deps_summary;
                 rec.ref_name = packed.code.wip_ref.clone();
@@ -884,6 +899,8 @@ struct Packed {
     deps_summary: Option<String>,
     /// What was gathered to send with rsync (none for a whole pack).
     sent: Option<pack::Sent>,
+    /// The home folders it carries, as sent.
+    homes: Option<stale::Carried>,
 }
 
 /// Room kept in a pack for its code bundle and ignored files when home folders are fitted in
@@ -1168,6 +1185,9 @@ fn make_pack(
             skipped,
             deps_summary,
             sent: Some(sent),
+            homes: found
+                .as_ref()
+                .map(|f| stale::Carried::of(&f.deps, picked_at)),
         });
     }
     // Over the server's limit with home folders in it: the biggest goes, and it is made again.
@@ -1196,6 +1216,9 @@ fn make_pack(
         skipped,
         deps_summary,
         sent: None,
+        homes: found
+            .as_ref()
+            .map(|f| stale::Carried::of(&f.deps, picked_at)),
     })
 }
 
@@ -1266,6 +1289,7 @@ fn drop_leftovers(ctx: &MoveCtx, rec: &AgentMove) {
     let _ = std::fs::remove_file(ctx.file(&rec.id, "pack"));
     let _ = std::fs::remove_file(ctx.file(&rec.id, "bundle"));
     let _ = std::fs::remove_file(ctx.file(&rec.id, CARRIED));
+    let _ = std::fs::remove_file(ctx.file(&rec.id, stale::HOMES));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, FARM));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, SSH_DIR));
     let Some(cwd) = rec.workdir.as_deref().filter(|c| c.is_dir()) else {
@@ -1434,6 +1458,18 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         tokio::time::sleep(wait).await;
         wait *= 2;
     };
+    // The target runs the session (the server finishes a move only then), so it has the home
+    // folders the move carried: their old copies here are renamed or marked. Not for a session
+    // that came back: a newer move put them back.
+    let homes = match res {
+        Ok(Cleaned::CameBack) => {
+            let _ = std::fs::remove_file(ctx.file(id, stale::HOMES));
+            None
+        }
+        _ => stale::after_move(ctx, &mut rec)
+            .await
+            .map(|n| super::server_note(&n)),
+    };
     // Its stand-in may be held off (since it moved, or for the job's removal): it runs elsewhere
     // now, so this machine stands in for it again at once, whether or not the cleanup finished
     // (a retry holds it off again before removing the job). Not when it came back here.
@@ -1487,6 +1523,12 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         )));
         rec.kept = job.is_some();
         rec.kept_job = job.map(|(_, p)| p);
+    }
+    if let Some(n) = homes {
+        rec.detail = Some(match rec.detail.take() {
+            Some(d) => format!("{d}; {n}"),
+            None => n,
+        });
     }
     let _ = std::fs::remove_file(ctx.file(id, "pack"));
     if rec.step == MoveStep::Done {
@@ -1704,7 +1746,6 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                             head: code.head.clone(),
                             kept,
                             index_tree: Some(index_tree),
-                            ahead_ok: false,
                         },
                         carried: carried.files,
                         picked_at: carried.at,
