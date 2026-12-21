@@ -1122,6 +1122,9 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
         if l.bold {
             crossterm::queue!(out, SetAttribute(Attribute::Bold))?;
         }
+        if l.underlined {
+            crossterm::queue!(out, SetAttribute(Attribute::Underlined))?;
+        }
         crossterm::queue!(
             out,
             Print(format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", l.url, l.text)),
