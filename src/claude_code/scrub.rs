@@ -68,6 +68,30 @@ fn is_sonnet_description(value: Option<&Value>) -> bool {
         .is_some_and(|s| s.ends_with(" with 1M context · Efficient for routine tasks"))
 }
 
+/// Whether a pinned `id` is the model its description names (`claude-haiku-4-5-20251001` and
+/// "Haiku 4.5 · ..."). An id the user changed under our description is not, and is theirs.
+fn id_matches_description(id: &str, family: &str, description: Option<&Value>) -> bool {
+    let Some(version) = description
+        .and_then(Value::as_str)
+        .and_then(|d| d.strip_prefix(family)?.trim_start().split(' ').next())
+    else {
+        return false;
+    };
+    let id = id.strip_suffix("[1m]").unwrap_or(id);
+    let named = format!(
+        "claude-{}-{}",
+        family.to_lowercase(),
+        version.replace('.', "-")
+    );
+    // What may follow is the release date.
+    id.strip_prefix(&named).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('-')
+                .is_some_and(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 /// bro's `^Haiku [\d.]+ · Fastest for quick answers$`.
 fn is_haiku_description(value: Option<&Value>) -> bool {
     let Some(s) = value.and_then(Value::as_str) else {
@@ -104,12 +128,18 @@ pub(crate) fn is_pin_value(k: &str, value: &Value, env: &Map<String, Value>) -> 
             s.ends_with(" · Most capable for your hardest and longest-running tasks")
         }
         "ANTHROPIC_DEFAULT_SONNET_MODEL" => {
-            is_family_1m_id(s, "sonnet") && is_sonnet_description(env.get(SONNET_DESCRIPTION_KEY))
+            is_family_1m_id(s, "sonnet")
+                && is_sonnet_description(env.get(SONNET_DESCRIPTION_KEY))
+                && id_matches_description(s, "Sonnet", env.get(SONNET_DESCRIPTION_KEY))
         }
         SONNET_DESCRIPTION_KEY => is_sonnet_description(Some(value)),
         HAIKU_DESCRIPTION_KEY => is_haiku_description(Some(value)),
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL" | "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME" => {
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL" => {
             is_haiku_description(env.get(HAIKU_DESCRIPTION_KEY))
+                && id_matches_description(s, "Haiku", env.get(HAIKU_DESCRIPTION_KEY))
+        }
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME" => {
+            s == "Haiku" && is_haiku_description(env.get(HAIKU_DESCRIPTION_KEY))
         }
         _ => false,
     }
@@ -125,12 +155,34 @@ pub(crate) fn own_pin_keys(env: &Map<String, Value>) -> Vec<&'static str> {
         .collect()
 }
 
-/// Take the pins an earlier bro/pooltime wrote out of `env`: the user's own earlier value (from
-/// the snapshot's `prior`) comes back, else the key goes. Any other pin is the user's, set before
-/// or after connecting, and is left alone. Whether anything changed.
-pub(crate) fn release_pins(env: &mut Map<String, Value>, prior: &Map<String, Value>) -> bool {
+/// The keys of the Sonnet and Haiku pins pooltime wrote: the model and its description both ours.
+/// Stricter than [`own_pin_keys`], which also knows bro's literals (a bare `claude-opus-5[1m]`,
+/// say) that a user may well write too: for profiles that were perhaps never connected.
+pub(crate) fn derived_pin_keys(env: &Map<String, Value>) -> Vec<&'static str> {
     let own = own_pin_keys(env);
-    for k in &own {
+    // Each family's keys: model, name, description.
+    PIN_KEYS
+        .chunks(3)
+        .filter(|f| {
+            [SONNET_DESCRIPTION_KEY, HAIKU_DESCRIPTION_KEY].contains(&f[2])
+                && own.contains(&f[0])
+                && own.contains(&f[2])
+        })
+        .flatten()
+        .copied()
+        .filter(|k| own.contains(k))
+        .collect()
+}
+
+/// Take the pins `ours` (keys holding values an earlier bro/pooltime wrote) out of `env`: the
+/// user's own earlier value (from the snapshot's `prior`) comes back, else the key goes. Any
+/// other pin is left alone. Whether anything changed.
+pub(crate) fn release_pins(
+    env: &mut Map<String, Value>,
+    ours: &[&str],
+    prior: &Map<String, Value>,
+) -> bool {
+    for k in ours {
         match prior.get(*k) {
             Some(v) if !v.is_null() => {
                 env.insert((*k).to_string(), v.clone());
@@ -140,7 +192,7 @@ pub(crate) fn release_pins(env: &mut Map<String, Value>, prior: &Map<String, Val
             }
         }
     }
-    !own.is_empty()
+    !ours.is_empty()
 }
 
 /// Delete pin values an earlier bro/pooltime wrote; user values stay.

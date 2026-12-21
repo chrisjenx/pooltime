@@ -646,6 +646,51 @@ fn a_pin_changed_after_connecting_is_kept() {
     );
 }
 
+/// The agent serves profiles that may never have been connected: whatever is not exactly a
+/// Sonnet or Haiku pin of pooltime's is the user's.
+#[test]
+fn drop_old_pins_leaves_everything_else() {
+    let f = Fix::new();
+    for own in [
+        json!({"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5[1m]", "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "Opus"}),
+        json!({"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-2[1m]"}),
+        json!({"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5[1m]", "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "Sonnet"}),
+        // The model edited under our description.
+        json!({
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 5.5 · Fastest for quick answers",
+        }),
+    ] {
+        let p = f.with_settings(".claude", json!({"env": own}));
+        assert_eq!(
+            drop_old_pins(&p, &f.snaps).unwrap(),
+            WriteOutcome::Unchanged,
+            "{own}"
+        );
+        assert_eq!(env(&p), own);
+    }
+    // A dated id is still the model our description names.
+    let dated = json!({"env": {
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5-20251001",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "Haiku",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION": "Haiku 4.5 · Fastest for quick answers",
+    }});
+    // With an unreadable snapshot nothing goes: it may hold the user's own.
+    let p = f.with_settings(".claude", dated.clone());
+    let snap = snapshot_path(&f.snaps, &p);
+    fs::create_dir_all(snap.parent().unwrap()).unwrap();
+    fs::write(&snap, "{broken").unwrap();
+    assert_eq!(
+        drop_old_pins(&p, &f.snaps).unwrap(),
+        WriteOutcome::Unchanged
+    );
+    assert_eq!(settings(&p), dated);
+    fs::remove_file(&snap).unwrap();
+    assert_eq!(drop_old_pins(&p, &f.snaps).unwrap(), WriteOutcome::Written);
+    assert_eq!(env(&p), json!({}));
+}
+
 /// A pin of the user's that an earlier pooltime wrote its own over comes back.
 #[test]
 fn drop_old_pins_gives_back_the_users_own() {

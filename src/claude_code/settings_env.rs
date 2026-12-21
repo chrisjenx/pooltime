@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 
 use super::safe_write::read_top_key;
 use super::scrub::{
-    context_is_managed, is_pin_value, release_pins, AUTO_COMPACT_KEY, BRO_MARKER_KEY, CONTEXT_KEY,
-    MARKER_KEY, PIN_KEYS,
+    context_is_managed, derived_pin_keys, is_pin_value, own_pin_keys, release_pins,
+    AUTO_COMPACT_KEY, BRO_MARKER_KEY, CONTEXT_KEY, MARKER_KEY, PIN_KEYS,
 };
 use super::snapshot::{self, Snapshot, SnapshotState};
 use super::{patch_json, Profile};
@@ -152,8 +152,10 @@ fn apply_once(
     // Snapshot first (see the module docs). It is re-read on every pass so a
     // concurrent apply that wrote it first is respected (snapshot once, only
     // backfill missing keys), and derived from this pass's fresh env.
+    let mut snapshot_known = true;
     let prior = match snapshot::read(snap_path) {
         SnapshotState::Unreadable => {
+            snapshot_known = false;
             tracing::warn!(
                 path = %snap_path.display(),
                 "snapshot is unreadable and was left untouched; this override cannot be \
@@ -183,7 +185,11 @@ fn apply_once(
     };
 
     let mut next = env;
-    release_pins(&mut next, &prior);
+    // Without the snapshot the user's own earlier pins are unknown: ours stay until it is fixed.
+    if snapshot_known {
+        let ours = own_pin_keys(&next);
+        release_pins(&mut next, &ours, &prior);
+    }
     for k in cleanup_keys().filter(|k| !PIN_KEYS.contains(k)) {
         match prior.get(k) {
             Some(Value::Null) => {
@@ -214,16 +220,21 @@ fn apply_once(
     Ok(true)
 }
 
-/// Remove the model pins an earlier pooltime (or bro) wrote into `p`'s settings, giving back the
+/// Remove the Sonnet and Haiku pins an earlier pooltime wrote into `p`'s settings, giving back the
 /// user's own from the snapshot, and change nothing else. For profiles no pool daemon keeps in
-/// sync (the fleet agent's): [`apply`] does the same for the others.
+/// sync (the fleet agent's): [`apply`] cleans up the others.
 pub fn drop_old_pins(p: &Profile, snaps: &Paths) -> anyhow::Result<WriteOutcome> {
     let prior = match snapshot::read(&snapshot::snapshot_path(snaps, p)) {
         SnapshotState::Present(s) => s.prior,
-        _ => Map::new(),
+        SnapshotState::Absent => Map::new(),
+        // It may hold a pin of the user's to give back: leave everything until it is fixed.
+        SnapshotState::Unreadable => return Ok(WriteOutcome::Unchanged),
     };
     patch_json(&p.settings_json, |settings| match settings.get_mut("env") {
-        Some(Value::Object(env)) => release_pins(env, &prior),
+        Some(Value::Object(env)) => {
+            let ours = derived_pin_keys(env);
+            release_pins(env, &ours, &prior)
+        }
         _ => false,
     })
 }
@@ -281,7 +292,8 @@ fn clear_once(
     // Decide "recognisably ours" against the untouched block (the context value
     // depends on its marker).
     let ctx_ours = context_is_managed(&env);
-    release_pins(&mut env, prior);
+    let ours = own_pin_keys(&env);
+    release_pins(&mut env, &ours, prior);
     for k in cleanup_keys().filter(|k| !PIN_KEYS.contains(k)) {
         match prior.get(k) {
             Some(Value::Null) => {
