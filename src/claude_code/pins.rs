@@ -1,6 +1,9 @@
-//! Catalog-derived Claude Code pins (INV §6; port of bro `settings.js`
-//! `newestOfFamily`, `sonnetPinFromCatalog`, `haikuPinFromCatalog` and
-//! `codexDefaultContextFromCatalog`).
+//! What Claude Code's settings take from the model catalog (INV §6; port of bro
+//! `settings.js` `newestOfFamily` and `codexDefaultContextFromCatalog`): the newest
+//! Fable for the cached picker rows, and the context fallback.
+//!
+//! No model is pinned (bro pinned Sonnet and Haiku): a pin outlives the release it
+//! named, while Claude Code's own aliases move to the new model by themselves.
 //!
 //! All functions are pure over the rows `/v1/models` serves (`&[Value]`), so a
 //! new Claude release reaches the picker without a pooltime release.
@@ -9,7 +12,6 @@ use std::cmp::Ordering;
 
 use serde_json::Value;
 
-use super::{Pin, Pins};
 use crate::server::models_route::OPENAI_OWNER;
 
 /// The newest model of a family: its bare id (any `[1m]` selector suffix
@@ -114,26 +116,6 @@ fn chunks(s: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Sonnet = newest `claude-sonnet-*` + `[1m]` (pinning replaces the built-in
-/// row, collapsing the 200K/1M pair into one); Haiku = newest bare id (current
-/// Haikus are native 1M). Wording is copied from Claude Code's own rows. A
-/// family absent from the catalog gets no pin. Never a Fable pin: that would
-/// add a second picker row (the cached row is rewritten instead).
-pub fn derive_pins(catalog: &[Value]) -> Pins {
-    Pins {
-        sonnet: newest_of_family(catalog, "sonnet").map(|n| Pin {
-            id: format!("{}[1m]", n.id),
-            name: "Sonnet".into(),
-            description: format!("{} with 1M context · Efficient for routine tasks", n.name),
-        }),
-        haiku: newest_of_family(catalog, "haiku").map(|n| Pin {
-            id: n.id,
-            name: "Haiku".into(),
-            description: format!("{} · Fastest for quick answers", n.name),
-        }),
-    }
-}
-
 /// `CLAUDE_CODE_MAX_CONTEXT_TOKENS` fallback: the smallest valid Codex
 /// `context_window` (the safest unsuffixed default). `None` when no OpenAI row
 /// carries a positive integer window.
@@ -151,68 +133,6 @@ pub fn max_context(catalog: &[Value]) -> Option<u32> {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn pin(id: &str, name: &str, description: &str) -> Option<Pin> {
-        Some(Pin {
-            id: id.into(),
-            name: name.into(),
-            description: description.into(),
-        })
-    }
-
-    // bro: sonnetPinFromCatalog pins the newest Sonnet 1M with Claude Code's row wording
-    #[test]
-    fn sonnet_pin_has_1m_and_copy() {
-        let pins = derive_pins(&[
-            json!({"id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6", "created": 100}),
-            json!({"id": "claude-sonnet-5", "display_name": "Claude Sonnet 5", "created": 200}),
-            json!({"id": "claude-fable-5-1", "display_name": "Claude Fable 5.1", "created": 300}),
-        ]);
-        assert_eq!(
-            pins.sonnet,
-            pin(
-                "claude-sonnet-5[1m]",
-                "Sonnet",
-                "Sonnet 5 with 1M context · Efficient for routine tasks"
-            )
-        );
-        // No Sonnet in the catalog: nothing pinned.
-        assert_eq!(derive_pins(&[json!({"id": "claude-opus-5"})]).sonnet, None);
-    }
-
-    // bro: haikuPinFromCatalog pins the newest Haiku with Claude Code's row wording
-    #[test]
-    fn haiku_pin_bare_id() {
-        let pins = derive_pins(&[
-            json!({"id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5", "created": 100}),
-            json!({"id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5", "created": 200}),
-            json!({"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5", "created": 300}),
-        ]);
-        assert_eq!(
-            pins.haiku,
-            pin(
-                "claude-haiku-5-5",
-                "Haiku",
-                "Haiku 5.5 · Fastest for quick answers"
-            )
-        );
-        assert_eq!(derive_pins(&[json!({"id": "claude-opus-5"})]).haiku, None);
-    }
-
-    #[test]
-    fn no_fable_pin() {
-        let pins = derive_pins(&[
-            json!({"id": "claude-fable-5-1", "display_name": "Claude Fable 5.1", "created": 300}),
-            json!({"id": "claude-sonnet-5", "created": 1}),
-        ]);
-        // `Pins` has no Fable slot; a Fable catalog never leaks into the other pins.
-        let shown = format!("{pins:?}");
-        assert!(!shown.to_lowercase().contains("fable"), "{shown}");
-        assert_eq!(
-            derive_pins(&[json!({"id": "claude-fable-5-1"})]),
-            Pins::default()
-        );
-    }
 
     #[test]
     fn newest_by_created_then_numeric_id() {
@@ -271,10 +191,9 @@ mod tests {
 
     #[test]
     fn newest_strips_selector_suffix_from_ids() {
-        // A table row listed as `<id>[1m]` must not yield `[1m][1m]` in the pin.
-        let pins =
-            derive_pins(&[json!({"id": "claude-sonnet-5[1m]", "display_name": "Claude Sonnet 5"})]);
-        assert_eq!(pins.sonnet.unwrap().id, "claude-sonnet-5[1m]");
+        // A table row listed as `<id>[1m]` must not yield `[1m][1m]` in the picker row.
+        let rows = [json!({"id": "claude-fable-5[1m]", "display_name": "Claude Fable 5"})];
+        assert_eq!(newest_fable(&rows).unwrap().id, "claude-fable-5");
     }
 
     // bro: codexDefaultContextFromCatalog takes the safest valid unsuffixed default

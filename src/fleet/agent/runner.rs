@@ -553,6 +553,7 @@ pub async fn run(
         _ = shutdown => {}
         _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone())) => {}
         _ = relay_task => {}
+        _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
@@ -568,6 +569,44 @@ pub async fn run(
     }
     tracing::info!("agent stopped");
     Ok(())
+}
+
+/// How often the profiles are looked at for pins an earlier pooltime wrote.
+const OLD_PINS_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// [`drop_old_pins`] at start and every [`OLD_PINS_EVERY`]: settings sharing can bring the pins
+/// back from a machine still on an older pooltime. Never ends.
+async fn old_pins_loop(profiles: &ProfileSet, home: &Path, pooltime_home: &Path) {
+    let paths = crate::config::Paths::under(pooltime_home);
+    loop {
+        drop_old_pins(profiles.all().iter().map(|p| p.dir.as_path()), home, &paths);
+        tokio::time::sleep(OLD_PINS_EVERY).await;
+    }
+}
+
+/// Remove the Sonnet and Haiku pins an earlier pooltime wrote into the profiles when they were
+/// connected. No pool daemon keeps these profiles in sync, so their pins would name an old model
+/// forever.
+fn drop_old_pins<'a>(
+    dirs: impl Iterator<Item = &'a Path>,
+    home: &Path,
+    paths: &crate::config::Paths,
+) {
+    for dir in dirs {
+        let p = crate::claude_code::Profile::from_dir(dir, home);
+        match crate::claude_code::drop_old_pins(&p, paths) {
+            Ok(crate::fsutil::WriteOutcome::Written) => tracing::info!(
+                profile = %p.id,
+                "removed an earlier pooltime's model pins: Claude Code picks the current models"
+            ),
+            Ok(crate::fsutil::WriteOutcome::Unchanged) => {}
+            Ok(crate::fsutil::WriteOutcome::GaveUp) => tracing::warn!(
+                profile = %p.id,
+                "old model pins not removed: settings.json kept changing (tried again later)"
+            ),
+            Err(e) => tracing::warn!(profile = %p.id, "old model pins not removed: {e:#}"),
+        }
+    }
 }
 
 /// How often a relay whose port was taken (or whose listener failed) tries to listen again.
@@ -4004,6 +4043,31 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    #[test]
+    fn old_pins_go_from_every_profile_even_past_a_broken_one() {
+        let d = tempfile::tempdir().unwrap();
+        let dirs: Vec<PathBuf> = [".claude-a", ".claude-b", ".claude-c"]
+            .iter()
+            .map(|n| d.path().join(n))
+            .collect();
+        let pinned = r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3466","ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-sonnet-5-5[1m]","ANTHROPIC_DEFAULT_SONNET_MODEL_NAME":"Sonnet","ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION":"Sonnet 5.5 with 1M context · Efficient for routine tasks"}}"#;
+        for (dir, text) in dirs.iter().zip([pinned, "{broken", pinned]) {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("settings.json"), text).unwrap();
+        }
+        let paths = crate::config::Paths::under(&d.path().join("pt"));
+        drop_old_pins(dirs.iter().map(PathBuf::as_path), d.path(), &paths);
+        let read = |i: usize| std::fs::read_to_string(dirs[i].join("settings.json")).unwrap();
+        for i in [0, 2] {
+            let v: serde_json::Value = serde_json::from_str(&read(i)).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:3466"}})
+            );
+        }
+        assert_eq!(read(1), "{broken");
+    }
 
     fn test_relay() -> super::super::inference::Relay {
         super::super::inference::Relay::with_client(

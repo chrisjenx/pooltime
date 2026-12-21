@@ -27,8 +27,8 @@ use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::connect::{current_pins, deregister, unregister_mcp};
-use super::pins::{derive_pins, max_context};
+use super::connect::{current_context, deregister, unregister_mcp};
+use super::pins::max_context;
 use super::safe_write::read_top_key;
 use super::settings_env::{apply, EnvBlock};
 use super::{disconnect, patch_json, Profile};
@@ -186,9 +186,9 @@ pub fn current_token(p: &Profile) -> Option<String> {
 /// 1. `p` is dropped from `config.toml`'s `[[profiles]]`, so this machine's daemon (if one runs)
 ///    stops re-syncing it to itself, and its MCP entry for this machine's pool is removed (that
 ///    endpoint is loopback-only and would fail);
-/// 2. the `env` block is applied with the same snapshot rules as a local connect: model pins from
-///    `catalog` (the remote pool's `/v1/models` rows, when it had a live list), else the pins
-///    already in the profile are kept;
+/// 2. the `env` block is applied with the same snapshot rules as a local connect: the context
+///    fallback from `catalog` (the remote pool's `/v1/models` rows, when it had a live list),
+///    else the one already in the profile is kept;
 /// 3. `p` is recorded in `run/remote-profiles.json`.
 ///
 /// A status line wrapper, if installed, is kept: it reports the remote pool from then on.
@@ -204,15 +204,14 @@ pub fn point_remote(
     }
     deregister(paths, &[p.id.as_str()])?;
     let mcp = unregister_mcp(paths, p);
-    let (pins, max_ctx) = match catalog {
-        Some(c) => (derive_pins(c), max_context(c)),
-        None => current_pins(p),
+    let max_context = match catalog {
+        Some(c) => max_context(c),
+        None => current_context(p),
     };
     let block = EnvBlock {
         base_url: base_url.to_string(),
         auth_token: token.to_string(),
-        pins,
-        max_context: max_ctx,
+        max_context,
     };
     let env = apply(p, &block, paths)?;
     if env != WriteOutcome::GaveUp {
@@ -408,7 +407,7 @@ pub async fn check_key(http: &reqwest::Client, base_url: &str, token: &str) -> K
 }
 
 /// The remote pool's `/v1/models` rows, only when its live Claude list was available (a listing
-/// of stand-in rows must not replace real pins). `None` on any failure.
+/// of stand-in rows must not replace what a real one gave). `None` on any failure.
 pub async fn fetch_catalog(http: &reqwest::Client, base_url: &str) -> Option<Vec<Value>> {
     let resp = http
         .get(format!("{base_url}/v1/models"))
@@ -705,22 +704,35 @@ mod tests {
     }
 
     #[test]
-    fn remote_keeps_pins_without_a_catalog_and_takes_them_from_one() {
+    fn remote_pins_no_model_and_keeps_the_context_without_a_catalog() {
         let (_d, paths, user) = home();
-        let p = profile(&user, ".claude-work", json!({}));
-        let catalog = vec![json!({
-            "id": "claude-sonnet-9-9", "object": "model", "display_name": "Claude Sonnet 9.9",
-            "created": 1_790_000_000, "owned_by": crate::providers::anthropic::ANTHROPIC_OWNER
-        })];
-        point_remote(&paths, &p, "http://pool-host:3460", "K", Some(&catalog)).unwrap();
-        let pinned = env_of(&p).get("ANTHROPIC_DEFAULT_SONNET_MODEL").cloned();
-        assert_eq!(pinned, Some(json!("claude-sonnet-9-9[1m]")));
-        // No catalog: whatever pins are there stay.
-        point_remote(&paths, &p, "http://pool-host:3460", "K2", None).unwrap();
-        assert_eq!(
-            env_of(&p).get("ANTHROPIC_DEFAULT_SONNET_MODEL").cloned(),
-            pinned
+        // As an earlier pooltime left it.
+        let p = profile(
+            &user,
+            ".claude-work",
+            json!({"env": {
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5[1m]",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "Sonnet",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION": "Sonnet 5.5 with 1M context · Efficient for routine tasks",
+            }}),
         );
+        let catalog = vec![
+            json!({
+                "id": "claude-sonnet-9-9", "object": "model", "display_name": "Claude Sonnet 9.9",
+                "created": 1_790_000_000, "owned_by": crate::providers::anthropic::ANTHROPIC_OWNER
+            }),
+            json!({
+                "id": "gpt-x", "object": "model", "context_window": 272_000,
+                "owned_by": crate::server::models_route::OPENAI_OWNER
+            }),
+        ];
+        point_remote(&paths, &p, "http://pool-host:3460", "K", Some(&catalog)).unwrap();
+        let env = env_of(&p);
+        assert!(env.get("ANTHROPIC_DEFAULT_SONNET_MODEL").is_none());
+        assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "272000");
+        // No catalog: the context stays.
+        point_remote(&paths, &p, "http://pool-host:3460", "K2", None).unwrap();
+        assert_eq!(env_of(&p)["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "272000");
     }
 
     #[test]

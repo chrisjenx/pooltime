@@ -356,8 +356,8 @@ pub(super) async fn profiles_disconnect(
 }
 
 /// Re-fetch the live Claude catalog now (bypassing the listing cache) and run Codex catalog
-/// discovery (runtime rows, applied live), independently of each other, then re-derive the pins
-/// of every connected profile.
+/// discovery (runtime rows, applied live), independently of each other, then re-sync the
+/// context hints and Fable rows of every connected profile.
 ///
 /// A failed Claude fetch keeps the last good list for the listing (`models` is what `/v1/models`
 /// serves) and is reported as a classified `live_error` with `live: 0`. The Codex outcome is
