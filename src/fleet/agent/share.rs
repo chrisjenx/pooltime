@@ -54,7 +54,7 @@ is at the machine, and the user can't set things up on it for you.
 never in `/tmp`, the job's `tmp` folder, `~/Downloads` or loose in your home: a move carries
 the checkout (less secrets and build output) and the hidden tool folders you used, not those,
 and they may be deleted to free disk. `.scratch/` is as temporary as the checkout. Clone other
-repos outside it: a checkout inside yours blocks a move.
+repos outside the checkout: one inside it blocks a move.
 
 **Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
 machines. `pooltime secrets list [<collection>]` shows what exists;
@@ -1077,7 +1077,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "eaaaba450cc59323f4a1f590041b9e8735494d7e967cf892ce867f906a4212a2"
+            "9d4fdc6716b36604f12ade78c480254e0861f72d55b696ed9f3fc971ec036be4"
         );
     }
 

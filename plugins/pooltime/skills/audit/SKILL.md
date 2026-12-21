@@ -42,10 +42,12 @@ model the project must fit (the user's copy, even if they edited it). Without it
   headless unless the user watches).
 - **Files outside the checkout:** instructions, scripts, settings or memory that put scratch
   files, downloads, reports or tool output in `/tmp`, `$TMPDIR`, a job's `tmp` folder,
-  `~/Downloads` or loose in the home folder, instead of the checkout's `.scratch/`; and such
-  files on this machine now: the paths those name, and entries in `/tmp`, `$TMPDIR` and
-  `~/Downloads` named after the project. Not a tool's own state or config folder (`~/.<tool>/`):
-  a move carries those. List them by path and size; don't open secret-looking ones.
+  `~/Downloads` or loose in the home folder, for output meant to be read later, instead of the
+  checkout's `.scratch/`; and such files on this machine now: the specific files and subfolders
+  those name, and entries in `/tmp`, `$TMPDIR` and `~/Downloads` named after the project. Never a
+  whole shared folder (`/tmp` itself). Not temp files a script or test makes and removes itself
+  (`mktemp` with a cleanup, sockets), nor a tool's own state or config folder (`~/.<tool>/`): a
+  move carries those. List them by path and size; don't open secret-looking ones.
 - **Status in memory:** PR or branch states, "in flight", "next steps", dated progress logs,
   handoff dumps, "READ FIRST" snapshots, deploy histories. Status lives in the tracker and PRs.
 - **Cruft:** duplicates (`*.from-*` copies), superseded or contradicting entries, guidance the
@@ -58,8 +60,9 @@ Show the findings grouped as above: file, a short quote (a secret by its key nam
 in one line. With `report`, stop
 here. Otherwise ask with the AskUserQuestion tool about what is the user's to decide: filing
 issues or moving scripts into a public repo, deleting instead of archiving, changing user-level
-files, other sessions' worktrees, deleting files outside the checkout that may matter to the user,
-and removing guidance from repo files that teammates without
+files, other sessions' worktrees, deleting anything in `~/Downloads` or loose in the home folder
+or otherwise outside the checkout that may matter to the user, changing repo scripts or the
+repo's `.gitignore`, and removing guidance from repo files that teammates without
 pooltime may rely on. Decide the rest yourself and say what you decided.
 
 ## 5. Fix (memory last)
@@ -82,11 +85,15 @@ pooltime may rely on. Decide the rest yourself and say what you decided.
   worth keeping goes where it lasts (git, its PR or issue, project storage; a fact worth knowing
   into memory); a secret is listed by path and key names only, for the user to add to Bitwarden
   (`pooltime secrets add`), and its copy deleted only once they confirm it is there; the rest is
-  deleted. Leave alone, or ask about, a file open in a process (`lsof`), changed in the last day,
+  deleted, once the user agreed (step 4) where it may matter to them. Leave alone, or ask about, a file open in a process (`lsof`), changed in the last day,
   or under a running session's job folder.
 - **Running sessions:** message this project's other sessions (`ListAgents`, then `SendMessage`):
-  ask each to move its scratch files from outside its checkout into its `.scratch/`, put what is
-  worth keeping where it lasts, delete the rest, and reply with what it moved where.
+  ask each to move the scratch files it made outside its checkout into its `.scratch/`, put what
+  is worth keeping where it lasts, delete only what it made and no longer needs, and reply with
+  what it moved where and what it left. Include these limits in the message: leave alone files
+  open in a process or used by another session; list secret files by path and key names only and
+  keep them until the user confirms they are in Bitwarden; ask the user (AskUserQuestion) before
+  deleting anything else that may matter to them.
 - **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first,
   with any secret value already taken out.
   Merge memory folders doctor listed with `pooltime agent share --adopt-memory <slug> <repo>`
