@@ -1469,9 +1469,10 @@ git-ignored files:
   source code that git does not ignore, such as a new `auth.ts`, goes unless it holds a
   credential), holds key material or a credential anywhere (`ghp_…`, `-----BEGIN`), or, in a
   config file, has a line whose key names a credential (`storePassword`, `api_token`, not
-  `max_tokens`) set to a real value: for a password or secret any value but an empty one, a
-  number, a boolean or a placeholder such as `${VAR}`; for a token or key, one of 12 characters
-  or more. They are listed, kept on the source and never sent; an
+  `max_tokens`) set to a real value: for a password, secret or PIN any value, numbers too, but
+  an empty one, a boolean, a whole placeholder such as `${VAR}`, `$VAR` or `{{ var }}`, or
+  exactly a stand-in word such as `changeme` or `xxxx`; for a token or key, a non-number of 12
+  characters or more. They are listed, kept on the source and never sent; an
   untracked one is left out of the WIP commit, and out of the commit kept for a move back, so a
   return home leaves it where it is;
 - symlinks git ignores, listed and kept on the source.

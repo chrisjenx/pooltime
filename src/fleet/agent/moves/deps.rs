@@ -1103,11 +1103,11 @@ enum CredentialName {
 }
 
 /// Whether a key name names a credential, and which kind: a part `password`, `passwd`, `pwd`,
-/// `pass` or `secret` (`storePassword`, `client_secret`) is a password; a part `token`,
+/// `pass`, `secret` or `pin` (`storePassword`, `client_secret`) is a password; a part `token`,
 /// `apikey`, `credential(s)`, or the parts `api key`, `private key` or `access key` together, a
 /// token. `max_tokens` and `keyboard_layout` are neither.
 fn credential_name(name: &str) -> Option<CredentialName> {
-    const PASSWORD: &[&str] = &["password", "passwd", "pwd", "pass", "secret"];
+    const PASSWORD: &[&str] = &["password", "passwd", "pwd", "pass", "secret", "pin"];
     const TOKEN: &[&str] = &["token", "apikey", "credential", "credentials"];
     const TWO: &[[&str; 2]] = &[["api", "key"], ["private", "key"], ["access", "key"]];
     let p = name_parts(name);
@@ -1120,44 +1120,83 @@ fn credential_name(name: &str) -> Option<CredentialName> {
     token.then_some(CredentialName::Token)
 }
 
+/// Whether `v` is a template reference standing for the whole value: `$NAME`, `${NAME}`,
+/// `${NAME:-default}`, `%(name)s`, `{{ name }}` or `<…>`. `$uper$ecret1` or a `$2b$12$…` hash is
+/// not.
+fn template_value(v: &str) -> bool {
+    fn ident(s: &str) -> bool {
+        let mut c = s.chars();
+        c.next()
+            .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+            && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    if let Some(inner) = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        let end = inner
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(inner.len());
+        let (name, rest) = inner.split_at(end);
+        let default_ok = rest.is_empty()
+            || ([":-", "-", ":=", "=", ":?", "?", ":+", "+"]
+                .iter()
+                .any(|op| rest.starts_with(op))
+                && !rest.contains(['{', '}', '$']));
+        return ident(name) && default_ok;
+    }
+    if let Some(name) = v.strip_prefix('$') {
+        return ident(name);
+    }
+    if let Some(name) = v.strip_prefix("%(").and_then(|r| r.strip_suffix(")s")) {
+        return ident(name);
+    }
+    if let Some(inner) = v.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
+        return !inner.trim().is_empty() && !inner.contains("{{") && !inner.contains("}}");
+    }
+    if let Some(inner) = v.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+        return !inner.is_empty() && !inner.contains(['<', '>']);
+    }
+    false
+}
+
 /// Whether a value set in a config file under a credential name of kind `kind` looks like a
-/// real one: not empty, a number, a boolean, `null`, or a placeholder (`${VAR}`, `$VAR`, `<…>`,
-/// `{{…}}`, `%(name)s`, one repeated character, `xxx`, `changeme`, `your_…`, `example`,
-/// `placeholder`); a token's at least 12 characters too (a password counts however short).
+/// real one. Not one: an empty value, a boolean, a whole template reference
+/// ([`template_value`]), only `x`s or only `*`s, or exactly (any case) one of the stand-in
+/// words (`changeme`, `example`, `your_password`, `redacted`, …); any extra character makes
+/// it real. A password (any length) counts when it is a number too; a token needs 12
+/// characters and not to be a number.
 fn credential_value(v: &str, kind: CredentialName) -> bool {
+    const STAND_INS: &[&str] = &[
+        "changeme",
+        "change_me",
+        "example",
+        "password",
+        "secret",
+        "your_password",
+        "your-password",
+        "<redacted>",
+        "redacted",
+        "todo",
+        "none",
+        "null",
+        "placeholder",
+    ];
     let v = v
         .trim()
         .trim_end_matches(',')
         .trim_matches(|c| c == '"' || c == '\'');
     let low = v.to_ascii_lowercase();
-    let placeholder = v.starts_with('$')
-        || (v.starts_with('<') && v.ends_with('>'))
-        || (v.starts_with("{{") && v.ends_with("}}"))
-        || (v.starts_with("%(") && v.ends_with(")s"))
-        || v.chars().all(|c| v.starts_with(c))
-        || [
-            "changeme",
-            "change_me",
-            "your_",
-            "your-",
-            "example",
-            "placeholder",
-            "xxx",
-        ]
-        .iter()
-        .any(|w| low.contains(w));
-    let long_enough = match kind {
+    let placeholder = template_value(v)
+        || (v.len() >= 3 && low.chars().all(|c| c == 'x'))
+        || v.chars().all(|c| c == '*')
+        || STAND_INS.contains(&low.as_str());
+    let boolean = matches!(
+        low.as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "~"
+    );
+    let shaped = match kind {
         CredentialName::Password => true,
-        CredentialName::Token => v.chars().count() >= 12,
+        CredentialName::Token => v.chars().count() >= 12 && v.parse::<f64>().is_err(),
     };
-    !v.is_empty()
-        && long_enough
-        && v.parse::<f64>().is_err()
-        && !matches!(
-            low.as_str(),
-            "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "none" | "~"
-        )
-        && !placeholder
+    !v.is_empty() && !boolean && !placeholder && shaped
 }
 
 /// Whether the file `abs` has a line `NAME=value` or `NAME: value` (after an optional `export`)
@@ -1865,7 +1904,8 @@ mod tests {
         for (body, want) in [
             ("max_tokens: 1024\n", false),
             ("tokenizer: cl100k_base_tokenizer\n", false),
-            ("api_token: ghx_placeholder_fake_value\n", false),
+            ("api_token: ghx_placeholder_fake_value\n", true),
+            ("api_token: placeholder\n", false),
             ("api_token: ghx0FAKE0VALUE0abcdef\n", true),
             ("storePassword=VALUE-S-FAKE-123456\n", true),
             ("storePassword=${STORE_PASSWORD}\n", false),
@@ -1880,8 +1920,27 @@ mod tests {
             ("password: %(db_password)s\n", false),
             ("password: your_password\n", false),
             ("password: xxxxxx\n", false),
-            ("password: 1234\n", false),
+            ("password: 123456\n", true),
+            ("pin: 1234\n", true),
             ("api_key: short-key\n", false),
+            ("password: $uper$ecret1\n", true),
+            (
+                "password: $2b$12$abcdefghijklmnopqrstuv0123456789ABCDEFGHIJKLMNOPQRSTU\n",
+                true,
+            ),
+            ("password: example123\n", true),
+            ("password: Example#2024\n", true),
+            ("password: $DB_PASSWORD\n", false),
+            ("password: ${DB_PASSWORD:-dev}\n", false),
+            ("password: \"{{ db_password }}\"\n", false),
+            ("password: <your password here>\n", false),
+            ("password: changeme\n", false),
+            ("password: CHANGEME\n", false),
+            ("password: xxxx\n", false),
+            ("password: ********\n", false),
+            ("password: redacted\n", false),
+            ("password: null\n", false),
+            ("api_token: 123456789012345\n", false),
         ] {
             std::fs::write(&f, body).unwrap();
             assert_eq!(sets_credential(&f), want, "{body}");
