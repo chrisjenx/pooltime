@@ -426,9 +426,9 @@ pub struct State {
     dismissed: Option<i64>,
     /// What the last setting stored did, in the footer until the next key in the mode.
     said: Option<String>,
-    /// What each waiting session said it waits on, as a card's peek found it: its row says
-    /// so too.
-    waits_on: HashMap<String, &'static str>,
+    /// What a waiting item's session said it waits on, as the item's card's peek found it:
+    /// its row says so too. By item, so a newer item of the session starts afresh.
+    waits_on: HashMap<i64, &'static str>,
 }
 
 /// One PUT of a level or care for a scope (see [`State::sent`]).
@@ -690,8 +690,12 @@ impl State {
                         .map(String::from),
                 );
             }
-            // One order and one name for every card (and the list): space, picks, b, o, t,
-            // l, the review keys, x.
+            // A permission prompt is allowed or denied in the session: `o` leads.
+            Some(i) if i.stall == "permission" => {
+                keys.extend(["o open", "space write", take, "x off the list"].map(String::from));
+            }
+            // One order and one name for every other card (and the list): space, picks, b, o,
+            // t, l, the review keys, x.
             Some(i) => {
                 keys.push("space write".into());
                 match self.card_picks(i, open).0.len() {
@@ -1204,21 +1208,24 @@ const AT_WATCH: &str =
 /// answers, by the kind of stall: sent in the owner's name, so only once `enter` sends them.
 fn ready_made(i: &AItem, open: Option<&Open>) -> Vec<String> {
     let words: &[&str] = match i.stall.as_str() {
-        // A draft isn't ready to merge: only closing it fits.
+        // A draft isn't ready to merge: none of these fit it.
         "loose_ends"
             if !has_question(i) && open.is_some_and(|o| o.prs.iter().any(|p| !is_draft(p))) =>
         {
             &["Merge it once the checks pass", "Close it"]
         }
-        "loose_ends" if !has_question(i) && open.is_some_and(|o| !o.prs.is_empty()) => {
-            &["Close it"]
-        }
-        "waiting" => &["CI is done, carry on"],
+        // The words name CI: only when that is what it waits on.
+        "waiting" if waits_on_ci(open) => &["CI is done, carry on"],
         "offer" => &["Yes, go ahead", "No, leave it"],
         "silent_end" => &["Carry on"],
         _ => &[],
     };
     words.iter().map(|w| (*w).to_owned()).collect()
+}
+
+/// Whether a waiting session said it waits on CI or the checks.
+fn waits_on_ci(open: Option<&Open>) -> bool {
+    matches!(open.and_then(|o| o.waits_on), Some("CI" | "the checks"))
 }
 
 /// The level in one sentence, for the picker's second line.
@@ -1619,7 +1626,7 @@ impl App {
                 .or(p.last_text.as_ref())
                 .and_then(|t| waiting_sentence(t))
             {
-                self.assistant.waits_on.insert(i.session_id, on);
+                self.assistant.waits_on.insert(i.id, on);
             }
         }
         if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == id) {
@@ -1681,7 +1688,7 @@ impl App {
             .find(|s| s.info.session_id == i.session_id)
             .map(Open::of)?;
         if open.waits_on.is_none() {
-            open.waits_on = self.assistant.waits_on.get(&i.session_id).copied();
+            open.waits_on = self.assistant.waits_on.get(&i.id).copied();
         }
         Some(open)
     }
@@ -3440,8 +3447,8 @@ impl App {
                 push_note(
                     &mut out,
                     &format!(
-                        "Listed while the project was at {}. I look again after a raise; a reply \
-                         shows here if I have one.",
+                        "Listed at {}, before the level went up. I look again after a raise; a \
+                         reply shows here if I have one.",
                         i.level.as_str()
                     ),
                     room,
@@ -4409,7 +4416,8 @@ fn can_do_lines(i: &AItem, open: Option<&Open>, to_check: bool, room: usize) -> 
                 (true, Some(_)) => format!("{own} (\"stop it\", \"what are you waiting for?\")"),
                 (true, None) => own.to_owned(),
             },
-            "waiting" => format!("{own} (\"CI is green, carry on\")"),
+            "waiting" if waits_on_ci(open) => format!("{own} (\"CI is green, carry on\")"),
+            "waiting" => format!("{own} (\"carry on\")"),
             "offer" => format!("{own} (\"yes, go ahead\", \"no, leave it\")"),
             "silent_end" => format!("{own} (\"carry on\")"),
             _ => "answer it, in your own words".to_owned(),

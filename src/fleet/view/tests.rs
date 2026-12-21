@@ -5590,6 +5590,14 @@ mod assistant {
         let buf = rendered(&a, 160, 30);
         assert_eq!(fg_at(&buf, "asked earlier").0, GREY);
         assert_eq!(fg_at(&buf, "#431 open").0, GREY);
+        // A newer item of that session: what the older one's card found doesn't carry over.
+        load(
+            &mut a,
+            overview(vec![stall_item(9, "s-queue", "waiting")], vec![], vec![]),
+            vec![],
+        );
+        let lines = lines_of(&a, 160, 30);
+        assert!(lines[row_with(&lines, "s-queue")].contains("Waiting, but nothing will wake it"));
     }
 
     #[test]
@@ -5729,6 +5737,9 @@ mod assistant {
             &lines,
             "If you don't answer: it stays stopped. Nothing will tell it that the merge queue is done.",
         );
+        // Not CI: no ready-made reply, and the example says only "carry on".
+        assert!(!lines.join("\n").contains("Ready-made"));
+        row_with(&lines, "in your own words (\"carry on\")");
         // Short, and all of it quoted: not said twice.
         assert!(!lines.iter().any(|l| l.trim() == "The session said"));
         let buf = rendered(&a, 140, 45);
@@ -5770,17 +5781,27 @@ mod assistant {
             }
         );
         // The other kinds' words.
-        for (stall, want) in [
-            ("waiting", vec!["CI is done, carry on"]),
-            ("offer", vec!["Yes, go ahead", "No, leave it"]),
-            ("silent_end", vec!["Carry on"]),
-            ("question", vec![]),
+        // A waiting one only when it waits on CI or the checks: the words name CI.
+        for (stall, said, want) in [
+            (
+                "waiting",
+                Some("Waiting on CI to go green."),
+                vec!["CI is done, carry on"],
+            ),
+            (
+                "waiting",
+                Some("Waiting on the checks."),
+                vec!["CI is done, carry on"],
+            ),
+            ("waiting", Some("Waiting on the merge queue."), vec![]),
+            ("waiting", None, vec![]),
+            ("offer", None, vec!["Yes, go ahead", "No, leave it"]),
+            ("silent_end", None, vec!["Carry on"]),
+            ("question", None, vec![]),
         ] {
-            let mut a = open_app(
-                vec![done_session("s-x", vec![], None)],
-                vec![stall_item(1, "s-x", stall)],
-                vec![],
-            );
+            let mut s = done_session("s-x", vec![], None);
+            s.info.detail = said.map(Into::into);
+            let mut a = open_app(vec![s], vec![stall_item(1, "s-x", stall)], vec![]);
             press(&mut a, KeyCode::Enter);
             for (n, words) in want.iter().enumerate() {
                 if a.assistant.writing() {
@@ -5852,7 +5873,7 @@ mod assistant {
     }
 
     #[test]
-    fn a_draft_pr_is_only_offered_closing() {
+    fn a_draft_pr_gets_no_ready_made_replies() {
         let mut a = open_app(
             vec![done_session(
                 "s-d",
@@ -5864,12 +5885,16 @@ mod assistant {
         );
         press(&mut a, KeyCode::Enter);
         let lines = lines_of(&a, 140, 45);
-        let ready = row_with(&lines, "Ready-made replies");
-        assert_eq!(lines[ready + 1].trim(), "1  Close it");
-        assert!(!lines.join("\n").contains("Merge it"));
-        assert!(lines.last().unwrap().contains("space write · 1 pick ·"));
+        assert!(!lines.join("\n").contains("Ready-made"));
+        // What can be done stays.
+        row_with(&lines, "b      open #7 in the browser");
+        row_with(&lines, "x      nothing to do: take it off the list");
+        assert_eq!(
+            lines.last().unwrap().trim(),
+            "space write · b open PR · o open · t take over · l level · x off the list · esc back"
+        );
         ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "Close it");
+        assert!(a.assistant.draft.is_empty());
     }
 
     #[test]
@@ -5934,15 +5959,15 @@ mod assistant {
             lines_of(&a, 160, 45).join("\n")
         };
         let at = |level: &str, reason: &str| on_stall("offer", level, reason);
-        let listed = "Listed while the project was at watch. I look again after a raise; a reply \
-                      shows here if I have one.";
+        let listed = "Listed at watch, before the level went up. I look again after a raise; a \
+                      reply shows here if I have one.";
         let first = at("watch", "listed for you");
         assert!(first.contains(listed), "{first}");
         // Not on a prompt the assistant never answers.
-        assert!(!on_stall("permission", "watch", "listed for you").contains("Listed while"));
+        assert!(!on_stall("permission", "watch", "listed for you").contains("Listed at"));
         // Looked at again and left to the owner: at the new level, with the judge's reason.
         let left = at("shadow", "the owner decides releases");
-        assert!(!left.contains("Listed while"), "{left}");
+        assert!(!left.contains("Listed at"), "{left}");
         assert!(
             left.contains("Why I left it to you: the owner decides releases."),
             "{left}"
@@ -6054,7 +6079,7 @@ mod assistant {
         assert!(lines[can + 1].contains("o      open the session to allow or deny"));
         assert_eq!(
             lines.last().unwrap().trim(),
-            "space write · o open · t take over · l level · x off the list · esc back"
+            "o open · space write · t take over · x off the list · esc back"
         );
         assert_eq!(
             lines[row_with(&lines, "❯ ")].trim(),

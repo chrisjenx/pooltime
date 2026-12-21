@@ -2022,7 +2022,8 @@ starts a reply, as it does there:
 The footer shows the keys of the row under the cursor, and the input line says what `space` and `enter`
 do there. The keys come in one order and under one name, on the list and on the card: `space write ·
 1-2 pick · b open PR · o open · t take over · l level · x off the list · esc back`, leaving out those
-that don't apply. On a loose end `enter` comes first, since the card says what was left open: `enter
+that don't apply; a permission card leads with `o` (`o open · space write · t take over · x off the
+list · esc back`), since it is allowed or denied in the session. On a loose end `enter` comes first, since the card says what was left open: `enter
 card · space write · b open PR · o open · t take over · x off the list` (`b` only when the session has
 a PR).
 
@@ -2036,14 +2037,14 @@ last. **What you can do** lists the keys that act on it (`space` with words to t
 `o`, `x`: "leave it: take it off the list" when it needs you, "nothing to do: take it off the list" when
 it is to check; a permission prompt leads with `o`, since it is allowed or denied in the session), and
 **Ready-made replies** offers numbered replies where they fit ("Merge it once the checks pass", "Close
-it" for an open PR, only "Close it" for a draft; "CI is done, carry on"; "Yes, go ahead", "No, leave it" for an offer; "Carry on"
+it" for an open PR, none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Yes, go ahead", "No, leave it" for an offer; "Carry on"
 after an error). Then, in grey, what happens if you leave it ("If you leave it: nothing happens. It
 leaves this list by itself once #412 is merged or closed.", or "If you don't answer: ..." when it waits
 on you), why it is here ("Why it's here: the session stopped with a pull request still open. It asked
 you nothing."), the assistant's own reason when it judged the item ("Why I left it to you: …"), and at
 `watch` "At watch I only list things. Raise the project to shadow (l) and I'll suggest a reply." An
-item listed before a raise, with no suggestion yet, says "Listed while the project was at watch. I
-look again after a raise; a reply shows here if I have one." until the look again replaces or updates
+item listed before a raise, with no suggestion yet, says "Listed at watch, before the level went up.
+I look again after a raise; a reply shows here if I have one." (not on a permission prompt) until the look again replaces or updates
 it. Then **The session said**, the session's latest message in full (the
 findings or the plan its question follows, wrapped, with bold marks dropped and lists and paragraphs
 kept), read from its machine when the card opens (or, when that can't be read, the line the item is
