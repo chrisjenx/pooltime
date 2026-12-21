@@ -1,12 +1,17 @@
 ---
 name: audit
-description: Audit this project's Claude Code setup (CLAUDE.md, AGENTS.md, .claude/ files, .mcp.json, project memory) against the pooltime fleet rule, and clean up what assumes one machine, relies on secrets on disk, keeps files outside the checkout or uses memory as a status log.
+description: Audit this project's Claude Code setup (CLAUDE.md, AGENTS.md, .claude/ files, .mcp.json, project memory) against the pooltime fleet rule, and clean up what assumes one machine, relies on secrets on disk, keeps files outside the worktree or uses memory as a status log. Asks before it moves or deletes anything.
 argument-hint: "[report]"
 disable-model-invocation: true
 ---
 
 Mode: `$ARGUMENTS` (`report`: report only; empty: report, then fix; anything else: a scope or an
 extra instruction; confirm what you take it to mean before fixing).
+
+The goal: from now on nothing this project makes lives outside its worktrees. A move carries the
+worktree and the conversation, nothing else, and the next machine may run another OS.
+
+Nothing is moved, deleted or added to Bitwarden until the user said yes to it in step 4.
 
 ## 1. Baseline
 
@@ -40,14 +45,18 @@ model the project must fit (the user's copy, even if they edited it). Without it
   device or emulator, the main checkout instead of the session's worktree, helper scripts outside
   the repo, emulators, simulators or browsers started with a window by default (they should run
   headless unless the user watches).
-- **Files outside the checkout:** instructions, scripts, settings or memory that put scratch
-  files, downloads, reports or tool output in `/tmp`, `$TMPDIR`, a job's `tmp` folder,
-  `~/Downloads` or loose in the home folder, for output meant to be read later, instead of the
-  checkout's `.scratch/`; and such files on this machine now: the specific files and subfolders
-  those name, and entries in `/tmp`, `$TMPDIR` and `~/Downloads` named after the project. Never a
-  whole shared folder (`/tmp` itself). Not temp files a script or test makes and removes itself
-  (`mktemp` with a cleanup, sockets), nor a tool's own state or config folder (`~/.<tool>/`): a
-  move carries those. List them by path and size; don't open secret-looking ones.
+- **Files outside the worktree:** instructions, scripts, settings, hooks or memory that put scratch
+  files, downloads, reports, tool output or state in `/tmp`, `$TMPDIR`, a job's `tmp` folder,
+  `~/Downloads`, a folder of the project's own in the home folder (`~/.<project>/`,
+  `~/.config/<project>/`) or loose in it, instead of the worktree's `.scratch/`; and such files on
+  this machine now: the ones those name, entries in `/tmp`, `$TMPDIR` and `~/Downloads` named after
+  the project, and `~/.*.moved-*` copies an older pooltime's move left. Never a whole shared folder
+  (`/tmp` itself). Leave out temp files a script or test makes and removes itself (`mktemp` with a
+  cleanup, sockets), and installed tools with their own config and caches (`~/.cargo`, `~/.gradle`,
+  `~/.config/gh`): they belong to the machine and are reinstalled on another, never moved. List
+  the rest by path, size and last change; don't open secret-looking ones.
+- **State with no lasting copy:** results, ledgers, databases or downloads that would be costly to
+  remake and exist only on this disk, in `.scratch/` too.
 - **Status in memory:** PR or branch states, "in flight", "next steps", dated progress logs,
   handoff dumps, "READ FIRST" snapshots, deploy histories. Status lives in the tracker and PRs.
 - **Cruft:** duplicates (`*.from-*` copies), superseded or contradicting entries, guidance the
@@ -57,20 +66,38 @@ model the project must fit (the user's copy, even if they edited it). Without it
 ## 4. Report and agree
 
 Show the findings grouped as above: file, a short quote (a secret by its key name only), the fix
-in one line. With `report`, stop
-here. Otherwise ask with the AskUserQuestion tool about what is the user's to decide: filing
-issues or moving scripts into a public repo, deleting instead of archiving, changing user-level
-files, other sessions' worktrees, deleting anything in `~/Downloads` or loose in the home folder
-or otherwise outside the checkout that may matter to the user, changing repo scripts or the
-repo's `.gitignore`, and removing guidance from repo files that teammates without
-pooltime may rely on. Decide the rest yourself and say what you decided.
+in one line. With `report`, stop here.
+
+Otherwise ask with the AskUserQuestion tool. Group the questions so there are few, but each must
+stand alone: the user may see only the question, so name in it every path and what happens to it
+(a long list: several questions). Without a yes, leave it as it is. Ask about:
+
+- **every file outside the worktree:** which to move into `.scratch/`, which to save to lasting
+  storage (and where), which to delete;
+- **every secret found on disk:** whether you should add it to pooltime secrets for them, and to
+  which collection (`pooltime secrets list`); name the file and keys, never the values;
+- memory files to remove or merge (they are archived first, step 5);
+- filing issues or moving scripts into a public repo, deleting instead of archiving, changing
+  user-level files, other sessions' worktrees, changing repo scripts or the repo's `.gitignore`,
+  and removing guidance from repo files that teammates without pooltime may rely on.
+
+Decide wording and other edits to instruction files yourself and say what you decided.
 
 ## 5. Fix (memory last)
 
-- **Secret values** found in memory or repo files: remove them (never archive them), and tell
-  the user to add the key to Bitwarden (`pooltime secrets add`) and rotate it. Rewrite the
-  instructions to `pooltime secrets run <collection> [--only NAME,...] -- <cmd>`, and list the keys
-  the user must add, with where each one is used today.
+- **Secrets the user said yes to:** add them for the user, never printing a value or reading one
+  into the conversation. They approve Touch ID on their laptop, so not while they're away.
+  - On their laptop (`local` in `fleet_machines`): keys of an env file with
+    `pooltime secrets add <collection> --env '<file>:NAME,...'`.
+  - On another machine: one key at a time, the value on stdin only, from a command that prints just
+    that value: `<cmd> | pooltime ssh <laptop> -- pooltime secrets add <collection> NAME`.
+  - A key file or a value of several lines: list it for the user to add in Bitwarden themselves.
+
+  Check the name with `pooltime secrets list <collection>`, rewrite what used the file to
+  `pooltime secrets run <collection> [--only NAME,...] -- <cmd>` and see that work. Only then ask
+  whether to delete the copy on disk. A secret that was in memory, git or a transcript also needs
+  rotating: tell the user. Take its value out of the memory or repo file, and never archive it.
+- **Secrets they said no to:** leave the file, and list the keys and where each is used.
 - **Repo files:** in a worktree, fix the instruction files, and move helper scripts into the repo
   once scrubbed of home paths, hostnames and account names; commit, push, open a PR with a
   conventional title. Never commit gitignored files.
@@ -78,22 +105,24 @@ pooltime may rely on. Decide the rest yourself and say what you decided.
   emails, paths or hosts.
 - **Work only on this disk:** commit it, attach it to its PR or issue, or move it to storage the
   project already uses.
-- **Files outside the checkout:** point instructions at the checkout's `.scratch/` (created with
-  `mkdir -p .scratch && echo '*' > .scratch/.gitignore`); a repo script that writes there adds
-  `/.scratch/` to the repo's `.gitignore`. Clones of other repos stay outside (a checkout inside
-  the checkout blocks a move). Each file found: still needed goes into its session's `.scratch/`;
-  worth keeping goes where it lasts (git, its PR or issue, project storage; a fact worth knowing
-  into memory); a secret is listed by path and key names only, for the user to add to Bitwarden
-  (`pooltime secrets add`), and its copy deleted only once they confirm it is there; the rest is
-  deleted, once the user agreed (step 4) where it may matter to them. Leave alone, or ask about, a file open in a process (`lsof`), changed in the last day,
-  or under a running session's job folder.
+- **Files outside the worktree:** first stop new ones: point instructions, settings and scripts at
+  the worktree's `.scratch/` (created with `mkdir -p .scratch && echo '*' > .scratch/.gitignore`);
+  a repo script that writes there adds `/.scratch/` to the repo's `.gitignore`. A tool of the
+  project's that keeps state in the home folder gets a setting or variable for its folder,
+  defaulting to `.scratch/<tool>/`. Clones of other repos stay outside (one inside the checkout
+  blocks a move). Then do with each file what the user agreed: copy, check the copy, then remove
+  the original. Leave alone, or ask again about, a file open in a process (`lsof <file>`), changed
+  in the last day, or under a running session's job folder.
+- **State with no lasting copy:** give it a home the project already uses (git, its PR or issue,
+  project storage) and have the instructions or the tool save to it periodically while it works,
+  not only at the end, and say how to restore it: a session can be killed or its worktree deleted
+  at any moment. No such storage: ask the user where.
 - **Running sessions:** message this project's other sessions (`ListAgents`, then `SendMessage`):
-  ask each to move the scratch files it made outside its checkout into its `.scratch/`, put what
-  is worth keeping where it lasts, delete only what it made and no longer needs, and reply with
-  what it moved where and what it left. Include these limits in the message: leave alone files
-  open in a process or used by another session; list secret files by path and key names only and
-  keep them until the user confirms they are in Bitwarden; ask the user (AskUserQuestion) before
-  deleting anything else that may matter to them.
+  ask each to keep every new file in its worktree's `.scratch/` from now on; to list the files it
+  made outside its worktree; to ask its user (AskUserQuestion) before it moves or deletes any of
+  them; to save what couldn't be remade to lasting storage; and to reply with what it moved where
+  and what it left. Include these limits: leave alone files open in a process or used by another
+  session, and list secret files by path and key names only.
 - **Memory:** copy each file you change or remove into `memory/archive/<YYYY-MM-DD>/` first,
   with any secret value already taken out.
   Merge memory folders doctor listed with `pooltime agent share --adopt-memory <slug> <repo>`
@@ -104,6 +133,7 @@ pooltime may rely on. Decide the rest yourself and say what you decided.
 
 ## 6. Finish
 
-Report what changed (files, PR, issues), what was archived and where, which files moved out of
-`/tmp` and the home folder and where to, what the other sessions replied, and what is left for the
-user (keys to add or rotate, decisions they deferred).
+Report what changed (files, PR, issues), what was archived and where, which files moved into
+`.scratch/` or lasting storage, which secrets were added, what the other sessions replied, what
+still lives or gets written outside a worktree and why, and what is left for the user (keys to add
+or rotate, decisions they deferred).
