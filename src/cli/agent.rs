@@ -437,6 +437,9 @@ fn set_project_colors(cfg: &mut AgentConfig, entries: Vec<String>) -> anyhow::Re
     let mut colors = std::collections::BTreeMap::new();
     for e in entries {
         let (dir, color) = agent::colors::parse_project_color(&e)?;
+        if colors.get(&dir).is_some_and(|c| c != color) {
+            anyhow::bail!("--project-color: two colours for {dir}");
+        }
         colors.insert(dir, color.to_owned());
     }
     cfg.colors = colors;
@@ -2763,6 +2766,9 @@ mod tests {
             assert!(err.is_err(), "{bad} accepted");
             assert_eq!(c.colors.len(), 2);
         }
+        // Two colours for one project: which one is meant can't be told.
+        let twice = vec!["github.com/a/b=red".into(), "github.com/a/b=blue".into()];
+        assert!(set_project_colors(&mut c, twice).is_err());
         // Replaced, then cleared.
         set_project_colors(&mut c, vec!["/x/b=blue".into()]).unwrap();
         assert_eq!(

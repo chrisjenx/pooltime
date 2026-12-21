@@ -73,12 +73,30 @@ fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
     (o.status.success() && !text.is_empty()).then_some(text)
 }
 
-/// The repo `dir` is in: its name ([`repo_name`]) by `origin`, and its top folder (a worktree's
-/// own). `None` outside a repo or with no `origin`.
-fn repo_at(dir: &Path) -> Option<(String, PathBuf)> {
-    let top = git_line(dir, &["rev-parse", "--show-toplevel"])?;
-    let origin = git_line(dir, &["config", "--get", "remote.origin.url"])?;
-    Some((super::sync::normalize_remote(&origin)?, PathBuf::from(top)))
+/// Folder → the repos around it, innermost first: each one's name ([`repo_name`]) by `origin` and
+/// its top folder (a worktree's own). Kept for a pass, so each folder asks git once.
+type Repos = HashMap<PathBuf, Vec<(String, PathBuf)>>;
+
+/// The repos `dir` is in ([`Repos`]): a submodule's or nested clone's own, then the ones around
+/// it. One with no `origin`, or one whose name can't be told from a folder in `[colors]` (an ssh
+/// alias, a host without a dot), is left out: its folder is what names it.
+fn repos_around(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let mut at = Some(dir.to_owned());
+    while let Some(top) = at
+        .filter(|d| d.is_dir())
+        .and_then(|d| git_line(&d, &["rev-parse", "--show-toplevel"]))
+        .map(PathBuf::from)
+    {
+        let name = git_line(&top, &["config", "--get", "remote.origin.url"])
+            .and_then(|o| super::sync::normalize_remote(&o))
+            .filter(|n| repo_name(n).as_ref() == Some(n));
+        at = top.parent().map(Path::to_owned);
+        if let Some(name) = name {
+            found.push((name, top));
+        }
+    }
+    found
 }
 
 /// `PROJECT=COLOR` from `pooltime agent set --project-color`, the colour checked. A repo (its
@@ -101,10 +119,10 @@ pub fn parse_project_color(s: &str) -> anyhow::Result<(String, &'static str)> {
         return Ok((repo, color));
     }
     let dir = resolve_dir(dir);
-    let project = match repo_at(&dir) {
-        Some((repo, top)) if resolve_dir(&top.to_string_lossy()) == dir => repo,
-        _ => dir.to_string_lossy().into_owned(),
-    };
+    let project = repos_around(&dir)
+        .into_iter()
+        .find(|(_, top)| resolve_dir(&top.to_string_lossy()) == dir)
+        .map_or_else(|| dir.to_string_lossy().into_owned(), |(repo, _)| repo);
     Ok((project, color))
 }
 
@@ -171,10 +189,10 @@ impl Rules {
     }
 
     /// The colour of the deepest project any of `paths` is in: a folder it is (or is under),
-    /// compared by whole path components, as given and resolved, or the repo it is in, which
+    /// compared by whole path components, as given and resolved, or a repo it is in, which
     /// counts as deep as its top folder and wins over that folder itself. Asks git only when a
     /// repo is configured.
-    pub fn color_for(&self, paths: &[&str]) -> Option<&'static str> {
+    fn color_for(&self, paths: &[&str], repos: &mut Repos) -> Option<&'static str> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         for p in paths.iter().filter(|p| !p.is_empty()) {
             let p = PathBuf::from(p);
@@ -183,6 +201,8 @@ impl Rules {
             }
             candidates.push(p);
         }
+        candidates.sort();
+        candidates.dedup();
         let depth = |p: &Path| p.components().count();
         let folder = self
             .folders
@@ -190,15 +210,17 @@ impl Rules {
             .filter(|(dir, _)| candidates.iter().any(|p| p.starts_with(dir)))
             .map(|(dir, c)| (depth(dir), *c))
             .max_by_key(|(d, _)| *d);
-        let repo = (!self.repos.is_empty())
-            .then(|| {
-                candidates
-                    .iter()
-                    .filter_map(|p| repo_at(p))
-                    .filter_map(|(name, top)| Some((depth(&top), *self.repos.get(&name)?)))
-                    .max_by_key(|(d, _)| *d)
-            })
-            .flatten();
+        let mut repo: Option<(usize, &'static str)> = None;
+        for p in candidates.iter().filter(|_| !self.repos.is_empty()) {
+            let around = repos.entry(p.clone()).or_insert_with(|| repos_around(p));
+            for (name, top) in around.iter() {
+                if let Some(c) = self.repos.get(name) {
+                    if repo.is_none_or(|(d, _)| depth(top) > d) {
+                        repo = Some((depth(top), *c));
+                    }
+                }
+            }
+        }
         match (folder, repo) {
             (Some(f), Some(r)) if f.0 > r.0 => Some(f.1),
             (_, Some(r)) => Some(r.1),
@@ -284,6 +306,7 @@ impl Painter {
         }
         let before = self.handled.len();
         let mut changed = false;
+        let mut repos = Repos::new();
         for s in sessions.iter_mut() {
             // A degraded row couldn't read state.json: its colour is unknown.
             if s.degraded
@@ -297,7 +320,14 @@ impl Painter {
                 self.handled.insert(s.session_id.clone(), now_ms);
                 continue;
             }
-            let Some(color) = self.rules.color_for(&[&s.cwd, &s.project_dir]) else {
+            let Some(color) = self.rules.color_for(&[&s.cwd, &s.project_dir], &mut repos) else {
+                // Which repo a folder that isn't there is in can't be told yet: look again later.
+                if ![&s.cwd, &s.project_dir]
+                    .iter()
+                    .any(|d| Path::new(d).is_dir())
+                {
+                    continue;
+                }
                 if self.unmatched.len() >= KEEP {
                     self.unmatched.clear();
                 }
@@ -424,34 +454,57 @@ mod tests {
         }
         let rules = Rules::new(&rules(&[(&r, "yellow"), (&app, "green"), (&web, "cyan")]));
         let s = |p: &Path| p.to_string_lossy().into_owned();
-        assert_eq!(rules.color_for(&[&s(&app)]), Some("green"));
-        assert_eq!(rules.color_for(&[&s(&wt)]), Some("green"), "worktree");
-        assert_eq!(rules.color_for(&[&s(&web.join("src"))]), Some("cyan"));
+        assert_eq!(
+            rules.color_for(&[&s(&app)], &mut Repos::new()),
+            Some("green")
+        );
+        assert_eq!(
+            rules.color_for(&[&s(&wt)], &mut Repos::new()),
+            Some("green"),
+            "worktree"
+        );
+        assert_eq!(
+            rules.color_for(&[&s(&web.join("src"))], &mut Repos::new()),
+            Some("cyan")
+        );
         // `example-app-2` is not under `example-app`: whole components only.
-        assert_eq!(rules.color_for(&[&s(&other)]), Some("yellow"));
-        assert_eq!(rules.color_for(&["/elsewhere"]), None);
-        assert_eq!(rules.color_for(&["", ""]), None);
+        assert_eq!(
+            rules.color_for(&[&s(&other)], &mut Repos::new()),
+            Some("yellow")
+        );
+        assert_eq!(rules.color_for(&["/elsewhere"], &mut Repos::new()), None);
+        assert_eq!(rules.color_for(&["", ""], &mut Repos::new()), None);
         // Either the working folder or the project folder may match; the deepest wins.
-        assert_eq!(rules.color_for(&[&s(&wt), &s(&web)]), Some("cyan"));
+        assert_eq!(
+            rules.color_for(&[&s(&wt), &s(&web)], &mut Repos::new()),
+            Some("cyan")
+        );
         // Through a symlink, by where it points.
         let link = r.join("link");
         std::os::unix::fs::symlink(&web, &link).unwrap();
-        assert_eq!(rules.color_for(&[&s(&link)]), Some("cyan"));
+        assert_eq!(
+            rules.color_for(&[&s(&link)], &mut Repos::new()),
+            Some("cyan")
+        );
         // A bad entry is skipped, the others kept.
         let mut m = rules_map_with_bad(&app);
         m.insert(s(&web), "Cyan".into());
         let rules = Rules::new(&m);
-        assert_eq!(rules.color_for(&[&s(&web)]), Some("cyan"));
-        assert_eq!(rules.color_for(&[&s(&app)]), None);
+        assert_eq!(
+            rules.color_for(&[&s(&web)], &mut Repos::new()),
+            Some("cyan")
+        );
+        assert_eq!(rules.color_for(&[&s(&app)], &mut Repos::new()), None);
     }
 
     /// A checkout of `github.com/acme/app` at `dir`.
     fn checkout(dir: &Path) {
+        clone_of(dir, "git@github.com:Acme/App.git");
+    }
+
+    fn clone_of(dir: &Path, origin: &str) {
         std::fs::create_dir_all(dir).unwrap();
-        for args in [
-            &["init", "-q"][..],
-            &["remote", "add", "origin", "git@github.com:Acme/App.git"],
-        ] {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
             let o = crate::fleet::git::git(dir, args).unwrap();
             assert!(o.status.success(), "{o:?}");
         }
@@ -483,6 +536,51 @@ mod tests {
         }
     }
 
+    /// What is stored must be read back as what it was: a remote that would read as a folder
+    /// (an ssh alias, a host without a dot) keeps the repo's folder, which still colours it.
+    #[test]
+    fn a_repo_whose_remote_cannot_name_it_is_kept_by_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        for (i, origin) in [
+            "git@github-work:acme/app.git",
+            "http://localhost:3000/acme/app",
+            "git@git.example.com:app.git",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let app = root.path().canonicalize().unwrap().join(format!("app{i}"));
+            clone_of(&app, origin);
+            let (key, c) = parse_project_color(&format!("{}=green", app.display())).unwrap();
+            assert_eq!(PathBuf::from(&key), app, "{origin}");
+            let rules = Rules::new(&BTreeMap::from([(key, c.to_owned())]));
+            let dir = app.to_string_lossy().into_owned();
+            assert_eq!(rules.color_for(&[&dir], &mut Repos::new()), Some("green"));
+        }
+    }
+
+    #[test]
+    fn a_repo_inside_another_takes_its_colour_unless_it_has_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().canonicalize().unwrap().join("app");
+        checkout(&app);
+        let (sub, bare) = (app.join("vendor/lib"), app.join("scratch"));
+        clone_of(&sub, "git@github.com:acme/lib.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(crate::fleet::git::git(&bare, &["init", "-q"])
+            .unwrap()
+            .status
+            .success());
+        let mut m = BTreeMap::from([("github.com/acme/app".to_owned(), "blue".to_owned())]);
+        let color = |m: &BTreeMap<String, String>, p: &Path| {
+            Rules::new(m).color_for(&[&p.to_string_lossy()], &mut Repos::new())
+        };
+        assert_eq!(color(&m, &sub), Some("blue"));
+        assert_eq!(color(&m, &bare), Some("blue"));
+        m.insert("github.com/acme/lib".into(), "pink".into());
+        assert_eq!(color(&m, &sub), Some("pink"));
+    }
+
     /// The laptop's `~/git/personal/app` and a mini's `~/git/app` are one project.
     #[test]
     fn a_repos_colour_applies_wherever_it_is_checked_out() {
@@ -495,16 +593,28 @@ mod tests {
         let mut m = rules(&[(&r, "yellow")]);
         m.insert("github.com/acme/app".into(), "blue".into());
         let s = |p: &Path| p.to_string_lossy().into_owned();
-        assert_eq!(Rules::new(&m).color_for(&[&s(&app)]), Some("blue"));
-        assert_eq!(Rules::new(&m).color_for(&[&s(&web)]), Some("blue"));
+        assert_eq!(
+            Rules::new(&m).color_for(&[&s(&app)], &mut Repos::new()),
+            Some("blue")
+        );
+        assert_eq!(
+            Rules::new(&m).color_for(&[&s(&web)], &mut Repos::new()),
+            Some("blue")
+        );
         // Outside the repo the folder's colour still counts.
-        assert_eq!(Rules::new(&m).color_for(&[&s(&r)]), Some("yellow"));
+        assert_eq!(
+            Rules::new(&m).color_for(&[&s(&r)], &mut Repos::new()),
+            Some("yellow")
+        );
         // A folder deeper than the repo's top wins.
         m.insert(s(&web), "cyan".into());
-        assert_eq!(Rules::new(&m).color_for(&[&s(&web)]), Some("cyan"));
+        assert_eq!(
+            Rules::new(&m).color_for(&[&s(&web)], &mut Repos::new()),
+            Some("cyan")
+        );
         // It travels as it is: no home path in it.
-        let shared = to_shared(&m, "/home/someone");
-        let back = from_shared(&shared, "/Users/else").unwrap();
+        let shared = to_shared(&m, "/home/me");
+        let back = from_shared(&shared, "/Users/me").unwrap();
         assert_eq!(back["github.com/acme/app"], "blue");
     }
 

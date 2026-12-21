@@ -897,7 +897,11 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
 - A session matches a repo when its working folder or project folder is in a checkout of it, git
   worktrees included, and a folder when it is that folder or anywhere under it (compared whole:
   `example-app-2` is not under `example-app`). The deepest match wins, so a folder inside a repo can
-  have a colour of its own.
+  have a colour of its own, and so can a submodule or a clone inside it.
+- A repo with no `origin`, or one whose remote has no full host name (an ssh alias like
+  `github-work:acme/app`), is kept by its folder like any other.
+- Folders set before repos were kept by remote stay as they are; run the command again to store
+  them by repo. Machines on an older pooltime ignore the repo entries until they update.
 - The colour is set once, the first time the agent sees a session without one, in every profile the
   agent serves (each in its own settings folder). It is stored where `/color` stores it (`color` in
   the session's `jobs/<id>/state.json`), so agent view, the session's prompt bar and pooltime's own
