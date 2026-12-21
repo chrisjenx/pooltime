@@ -612,10 +612,10 @@ mod tests {
         assert_eq!(cmd.get_current_dir(), crate::config::home_dir().as_deref());
     }
 
-    /// `COLORTERM` of `cmd`: `None` unset, `Some(None)` removed, `Some(Some(v))` set.
-    fn colorterm(cmd: &Command) -> Option<Option<String>> {
+    /// `var` of `cmd`: `None` unset, `Some(None)` removed, `Some(Some(v))` set.
+    fn env_of(cmd: &Command, var: &str) -> Option<Option<String>> {
         cmd.get_envs()
-            .find(|(k, _)| *k == "COLORTERM")
+            .find(|(k, _)| *k == var)
             .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
     }
 
@@ -631,11 +631,40 @@ mod tests {
             ..ViewTerm::default()
         };
         let cmd = attach_command(&p.cli, "aaaa1111", work.path(), &view);
-        assert_eq!(colorterm(&cmd), Some(Some("truecolor".into())));
+        assert_eq!(env_of(&cmd, "COLORTERM"), Some(Some("truecolor".into())));
         // Not the view's: whatever this agent was started with doesn't reach the child either.
         view.truecolor = false;
         let cmd = attach_command(&p.cli, "aaaa1111", work.path(), &view);
-        assert_eq!(colorterm(&cmd), Some(None));
+        assert_eq!(env_of(&cmd, "COLORTERM"), Some(None));
+    }
+
+    #[test]
+    fn attach_command_names_the_views_terminal_program_and_never_its_own() {
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        let set = fp.set();
+        let p = set.get("claude-a").unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut view = ViewTerm {
+            term: "xterm".into(),
+            program: Some("iTerm.app".into()),
+            program_version: Some("3.7.9".into()),
+            ..ViewTerm::default()
+        };
+        let cmd = attach_command(&p.cli, "aaaa1111", work.path(), &view);
+        assert_eq!(env_of(&cmd, "TERM_PROGRAM"), Some(Some("iTerm.app".into())));
+        assert_eq!(
+            env_of(&cmd, "TERM_PROGRAM_VERSION"),
+            Some(Some("3.7.9".into()))
+        );
+        // A version without a name is not passed on.
+        view.program = None;
+        let cmd = attach_command(&p.cli, "aaaa1111", work.path(), &view);
+        assert_eq!(env_of(&cmd, "TERM_PROGRAM"), Some(None));
+        assert_eq!(env_of(&cmd, "TERM_PROGRAM_VERSION"), Some(None));
+        // None named: whatever this agent was started with is removed, not inherited.
+        let cmd = attach_command(&p.cli, "aaaa1111", work.path(), &ViewTerm::default());
+        assert_eq!(env_of(&cmd, "TERM_PROGRAM"), Some(None));
+        assert_eq!(env_of(&cmd, "TERM_PROGRAM_VERSION"), Some(None));
     }
 
     #[tokio::test]

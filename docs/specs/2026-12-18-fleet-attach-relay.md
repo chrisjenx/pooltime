@@ -89,7 +89,10 @@ Local sessions are unchanged: `claude attach <job>` runs directly, no hop.
 - Binary frames: raw terminal bytes, both ways.
 - Text frames: one JSON object each, `t` names it.
   - view → agent `{"t":"start","session":"<id>","cols":N,"rows":N,"term":"xterm-256color"}`: exactly once, first.
-    A spare sends it when it is handed a session.
+    A spare sends it when it is handed a session. Optional fields, left out when the view has nothing to say:
+    `"colorterm":"truecolor"` (the view's `COLORTERM` says 24-bit colour), and `"term_program"` and
+    `"term_program_version"` (the view's `TERM_PROGRAM` and `TERM_PROGRAM_VERSION`, when plain). An agent ignores
+    fields it does not know.
   - view → agent `{"t":"size","cols":N,"rows":N}`.
   - agent → view `{"t":"exit","code":N}`, then close: the session's `claude attach` ended.
   - agent → view `{"t":"error","message":"…"}`, then close: refused or failed to start (unknown session, attach off).
