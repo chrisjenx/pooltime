@@ -1,25 +1,30 @@
 //! A moved session's commits with git ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]),
-//! instead of a `git bundle` in the pack:
+//! instead of only a `git bundle` in the pack:
 //!
 //! - The source pins the session's commit (its work-in-progress commit, else HEAD) in
-//!   `refs/pooltime/moving/<session>/<move>` ([`super::git::pin`]); the pack carries only the
-//!   work-in-progress commit ([`super::git::bundle_wip`]), never through a shared remote.
+//!   `refs/pooltime/moving/<session>/<move>` ([`super::git::pin`]). The pack carries the
+//!   work-in-progress commit ([`super::git::bundle_wip`]), never through a shared remote, and
+//!   also the commits' bundle as for an older agent, a safety net, unless `git ls-remote` shows
+//!   the session's commit on the git remote ([`on_remote`]).
 //! - First ([`GitWay::Fetch`]): the target fetches that ref and the session's branch, and only
 //!   those, from the source's repo over fleet SSH ([`fetch_from_source`]), the way rsync reaches
 //!   the other agent ([`super::ship`]): the move's own SSH config, through the fleet server. On
 //!   the source, `pooltime agent move-git upload-pack <move>` serves only those two refs of a
 //!   move it is the source of, while the move waits for the target ([`upload_pack`]).
-//! - Second ([`GitWay::Push`]): the source pushes the pinned ref into the target's repo as
+//! - Or ([`GitWay::Push`]): the source pushes the pinned ref into the target's repo as
 //!   `refs/pooltime/incoming/<move>/head` ([`push_to_target`]); the target's
 //!   `pooltime agent move-git receive-pack` takes only refs under that prefix, into a repo it
 //!   has by name, for a move it has not heard of yet ([`receive_pack`]).
-//! - Last ([`GitWay::Remote`]): the git remote. No push when the session's commit is there
-//!   already ([`on_remote`]); else the source pushes the commits (never the work in progress)
-//!   to a temporary branch `pooltime/move/<move id>` with `--no-verify` ([`push_temp`]), noted
-//!   in a ledger so it is swept once the move is over ([`sweep`]); the target deletes it once
-//!   it has fetched and checked the commits ([`bring`]).
-//! - When no way works at the source, the pack carries the commits in a bundle, as for an
-//!   older agent.
+//! - Then the git remote ([`GitWay::Remote`], or when ssh fails during the move): no push when
+//!   the session's commit is there already; else the source pushes the commits (never the work
+//!   in progress) to a temporary branch `pooltime/move/<move id>` with `--no-verify`
+//!   ([`push_temp`]), at once for that way or when the target asks
+//!   ([`crate::fleet::proto::Command::MoveGitPush`], [`remote_push`]). It is noted in a ledger
+//!   so it is swept once the move is over ([`sweep`]); the target deletes it once it has
+//!   fetched and checked the commits ([`bring`]). The target fetches only through its own
+//!   remote that is the same repo as the source's ([`matching_remote`]), never a URL it is
+//!   sent.
+//! - Last, the pack's bundle ([`GitWay::Pack`] when the check found no other way).
 //!
 //! Move ids, ref names and repo names are checked on both ends. What the owner sees of a
 //! failure names no path ([`super::server_note`]).
@@ -35,7 +40,9 @@ use serde::{Deserialize, Serialize};
 use super::git::CodeState;
 use super::ship::{GitSsh, Ship};
 use super::{record, DIR};
-use crate::fleet::proto::{CheckFinding, CheckKind, GitRoutes, GitSurvey, GitWay};
+use crate::fleet::proto::{
+    CheckFinding, CheckKind, GitPushed, GitRemote, GitRoutes, GitSurvey, GitWay,
+};
 use crate::fleet::proto::{MoveSide, MoveStep};
 
 /// `pooltime agent move-git <action>`: serve a fetch of a move's commits (the source).
@@ -363,6 +370,7 @@ pub async fn fetch_from_source(
     let mut cmd = over_ssh(ssh, repo);
     cmd.args(["fetch", "-q", "--no-tags", "--no-write-fetch-head"])
         .arg(format!("--upload-pack={}", served(UPLOAD_PACK)))
+        .arg("--")
         .arg(format!("{}:{move_id}", ssh.alias))
         .args(&specs);
     finish(cmd, "git fetch over ssh", SSH_TIMEOUT).await
@@ -390,6 +398,7 @@ pub async fn push_to_target(
             "--receive-pack={} --repo {repo}",
             served(RECEIVE_PACK)
         ))
+        .arg("--")
         .arg(format!("{}:{move_id}", ssh.alias))
         .arg(format!("+{pinned}:{}", incoming_head(move_id)));
     finish(cmd, "git push over ssh", SSH_TIMEOUT).await
@@ -430,10 +439,20 @@ pub async fn probe(ssh: &GitSsh) -> Result<()> {
     Ok(())
 }
 
+/// The longest `git ls-remote` of the git remote may take.
+const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest a push to (or a fetch from) the git remote may take.
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// The longest a delete of a temporary branch (or a dry run) may take.
+const REMOTE_SHORT: Duration = Duration::from_secs(60);
+
 /// git for the git remote in `dir`: never prompting, ssh in batch mode.
 fn remote_git(dir: &Path) -> std::process::Command {
     let mut cmd = crate::fleet::git::command();
-    cmd.arg("-C").arg(dir).env("LC_ALL", "C");
+    cmd.arg("-C")
+        .arg(dir)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0");
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env(
             "GIT_SSH_COMMAND",
@@ -443,59 +462,207 @@ fn remote_git(dir: &Path) -> std::process::Command {
     cmd
 }
 
-/// Run `git args…` for the remote in `dir`.
-fn remote_run(dir: &Path, args: &[&str]) -> Result<()> {
-    let out = remote_git(dir)
-        .args(args)
-        .output()
-        .context("running git (is git installed?)")?;
-    if !out.status.success() {
+/// Run `cmd` (a `what`) for at most `limit`: its output, or its failure in git's own words.
+/// Cut off, it is killed (what it started may linger, so its output isn't waited for).
+fn run_for(mut cmd: std::process::Command, what: &str, limit: Duration) -> Result<String> {
+    use std::io::Read;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("running {what} (is git installed?)"))?;
+    let read = |p: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut b);
+            }
+            b
+        })
+    };
+    let out = read(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = read(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let began = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().context("waiting for git")? {
+            break s;
+        }
+        if began.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{what} took over {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (out, err) = (
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    );
+    if !status.success() {
         bail!(
-            "git {} failed: {}",
-            args.first().copied().unwrap_or(""),
-            super::said(&String::from_utf8_lossy(&out.stderr), "")
+            "{what} failed: {}",
+            super::said(&String::from_utf8_lossy(&err), "")
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Whether `head` is on the git remote `remote` of the checkout `top` already, as its last
-/// fetch saw it: held by one of its remote-tracking branches (a move's temporary branch
-/// doesn't count).
-pub fn on_remote(top: &Path, head: &str, remote: &str) -> bool {
-    let exclude = format!("--exclude={remote}/pooltime/move/*");
-    let remotes = format!("--remotes={remote}");
-    let out = remote_git(top)
-        .args(["rev-list", "-n1", head, "--not", &exclude, &remotes])
-        .output();
-    let any = super::git_out(
+/// Run `git args…` for the remote in `dir`, for at most `limit`.
+fn remote_run(dir: &Path, args: &[&str], limit: Duration) -> Result<String> {
+    let mut cmd = remote_git(dir);
+    cmd.args(args);
+    let what = format!("git {}", args.first().copied().unwrap_or(""));
+    run_for(cmd, &what, limit)
+}
+
+/// A git remote's name this agent passes to git: never one git could take for an option, nor
+/// a URL (a URL from elsewhere may run a command: `--upload-pack=`, `ext::`).
+pub fn remote_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && !name.contains("..")
+        && !name.contains("//")
+}
+
+/// A git URL reduced to what names the repo, to compare two machines' remotes: no scheme, user
+/// or port, the host in lower case, no trailing `.git` or `/`; `git@host:owner/repo`,
+/// `ssh://git@host/owner/repo` and `https://host/owner/repo.git` are the same. A local path is
+/// itself, made absolute.
+pub fn normalised_url(url: &str) -> String {
+    let u = url.trim();
+    let (rest, local) = if let Some(i) = u.find("://") {
+        let scheme = u[..i].to_ascii_lowercase();
+        (u[i + 3..].to_owned(), scheme == "file")
+    } else {
+        // scp-like `[user@]host:path`: a colon before any slash.
+        match (u.find(':'), u.find('/')) {
+            (Some(c), slash) if c > 0 && slash.is_none_or(|s| c < s) => {
+                (format!("{}/{}", &u[..c], &u[c + 1..]), false)
+            }
+            _ => (u.to_owned(), true),
+        }
+    };
+    let tidy = |p: &str| {
+        let p = p.trim_end_matches('/');
+        let p = p.strip_suffix(".git").unwrap_or(p);
+        p.trim_end_matches('/').to_owned()
+    };
+    if local {
+        let p = Path::new(&rest);
+        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        return tidy(&p.to_string_lossy());
+    }
+    let (host, path) = rest.split_once('/').unwrap_or((rest.as_str(), ""));
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = host.split_once(':').map_or(host, |(h, _)| h);
+    format!("{}/{}", host.to_ascii_lowercase(), tidy(path))
+}
+
+/// The remote of `repo` (by name, from its own config) whose URL is the same repo as `url`
+/// (the source's remote, [`normalised_url`]): what the target fetches the session's commits
+/// from. Never `url` itself.
+pub fn matching_remote(repo: &Path, url: &str) -> Option<String> {
+    let want = normalised_url(url);
+    if want.is_empty() || want == "/" {
+        return None;
+    }
+    let names = super::git_out(repo, &["remote"]).ok()?;
+    let mut names: Vec<&str> = names.lines().map(str::trim).collect();
+    // `origin` first, when it matches.
+    names.sort_by_key(|n| *n != "origin");
+    names
+        .into_iter()
+        .filter(|n| remote_name_ok(n))
+        .find_map(|n| {
+            let urls = super::git_out(repo, &["remote", "get-url", "--all", n]).ok()?;
+            urls.lines()
+                .any(|u| normalised_url(u) == want)
+                .then(|| n.to_owned())
+        })
+}
+
+/// Whether `head` is on the git remote `remote` of the checkout `top`, as the remote says now
+/// (`git ls-remote`, not the last fetch): a branch there (a move's temporary one aside) is at
+/// it, or at a commit here that has it. An error when the remote could not be asked.
+pub fn on_remote(top: &Path, head: &str, remote: &str) -> Result<bool> {
+    if !remote_name_ok(remote) {
+        bail!("not a remote's name");
+    }
+    let listed = remote_run(
         top,
-        &[
-            "for-each-ref",
-            "--count=1",
-            &format!("refs/remotes/{remote}/"),
-        ],
-    )
-    .is_ok_and(|o| !o.is_empty());
-    any && out.is_ok_and(|o| o.status.success() && o.stdout.iter().all(u8::is_ascii_whitespace))
+        &["ls-remote", "--heads", "--", remote],
+        LS_REMOTE_TIMEOUT,
+    )?;
+    let mut tips = Vec::new();
+    for l in listed.lines() {
+        let Some((sha, name)) = l.split_once('\t') else {
+            continue;
+        };
+        if name.starts_with("refs/heads/pooltime/move/") {
+            continue;
+        }
+        if sha == head {
+            return Ok(true);
+        }
+        tips.push(sha.to_owned());
+    }
+    Ok(tips.iter().any(|t| {
+        has(top, t)
+            && crate::fleet::git::command()
+                .arg("-C")
+                .arg(top)
+                .args(["merge-base", "--is-ancestor", head, t])
+                .output()
+                .is_ok_and(|o| o.status.success())
+    }))
 }
 
 /// Whether the git remote `remote` of `top` would take move `move_id`'s temporary branch at
 /// `head` (`git push --dry-run`).
 pub fn push_dry_run(top: &Path, remote: &str, head: &str, move_id: &str) -> Result<()> {
+    if !remote_name_ok(remote) {
+        bail!("not a remote's name");
+    }
     let spec = format!("{head}:refs/heads/{}", temp_branch(move_id));
     remote_run(
         top,
-        &["push", "-q", "--dry-run", "--no-verify", remote, &spec],
+        &[
+            "push",
+            "-q",
+            "--dry-run",
+            "--no-verify",
+            "--",
+            remote,
+            &spec,
+        ],
+        REMOTE_SHORT,
     )
+    .map(drop)
 }
 
 /// A temporary branch a source pushed to a git remote, kept until it is deleted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Pushed {
     move_id: String,
-    /// The checkout it was pushed from.
-    top: PathBuf,
+    /// The git dir it was pushed from: the repo's own (common) one, which outlives the
+    /// session's worktree.
+    git_dir: PathBuf,
     /// The remote's name there.
     remote: String,
 }
@@ -534,6 +701,10 @@ pub fn push_temp(
     if !record::valid_id(move_id) {
         bail!("not a move id");
     }
+    if !remote_name_ok(remote) {
+        bail!("not a remote's name");
+    }
+    let git_dir = common_dir(top)?;
     {
         let _l = ledger_lock();
         let dir = state_dir.join(DIR);
@@ -542,7 +713,7 @@ pub fn push_temp(
         let mut list = ledger_read(&path);
         let entry = Pushed {
             move_id: move_id.to_owned(),
-            top: top.to_path_buf(),
+            git_dir,
             remote: remote.to_owned(),
         };
         if !list.contains(&entry) {
@@ -551,42 +722,67 @@ pub fn push_temp(
         }
     }
     let spec = format!("+{head}:refs/heads/{}", temp_branch(move_id));
-    remote_run(top, &["push", "-q", "--no-verify", remote, &spec])
+    remote_run(
+        top,
+        &["push", "-q", "--no-verify", "--", remote, &spec],
+        REMOTE_TIMEOUT,
+    )
+    .map(drop)
 }
 
-/// Delete move `move_id`'s temporary branch on the git remote `remote` (a name or URL) from
-/// `dir`: done too when it is gone already.
+/// Delete move `move_id`'s temporary branch on the git remote named `remote` of `dir`: done
+/// too when it is gone already.
 pub fn delete_temp(dir: &Path, remote: &str, move_id: &str) -> Result<()> {
+    if !remote_name_ok(remote) {
+        bail!("not a remote's name");
+    }
     let spec = format!(":refs/heads/{}", temp_branch(move_id));
-    match remote_run(dir, &["push", "-q", "--no-verify", remote, &spec]) {
+    match remote_run(
+        dir,
+        &["push", "-q", "--no-verify", "--", remote, &spec],
+        REMOTE_SHORT,
+    ) {
         Err(e) if format!("{e:#}").contains("remote ref does not exist") => Ok(()),
-        r => r,
+        r => r.map(drop),
     }
 }
 
+/// What a [`sweep`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// How many temporary branches went.
+    pub gone: usize,
+    /// The moves whose temporary branch is still there (it could not be deleted now): kept in
+    /// the ledger for the next sweep.
+    pub left: Vec<String>,
+}
+
 /// Delete the temporary branches this agent (`state_dir`) pushed for the moves `done` says
-/// are over, dropping them from its ledger; one that can't be deleted now stays for the next
-/// sweep (one whose checkout went is dropped). How many went.
-pub fn sweep(state_dir: &Path, done: &dyn Fn(&str) -> bool) -> usize {
+/// are over, dropping them from its ledger once deleted; one that can't be deleted now (its
+/// remote can't be reached, its repo is gone) stays for the next sweep.
+pub fn sweep(state_dir: &Path, done: &dyn Fn(&str) -> bool) -> Swept {
     let path = state_dir.join(DIR).join(LEDGER);
     let list = {
         let _l = ledger_lock();
         ledger_read(&path)
     };
+    let mut swept = Swept::default();
     let mut gone = Vec::new();
     for p in list.iter().filter(|p| done(&p.move_id)) {
-        if !p.top.is_dir() {
-            tracing::warn!(move_id = %p.move_id, "a move's temporary branch can't be deleted: its checkout is gone");
-            gone.push(p.clone());
-            continue;
-        }
-        match delete_temp(&p.top, &p.remote, &p.move_id) {
+        let deleted = if p.git_dir.is_dir() {
+            delete_temp(&p.git_dir, &p.remote, &p.move_id)
+        } else {
+            Err(anyhow::anyhow!("the repo it was pushed from is gone"))
+        };
+        match deleted {
             Ok(()) => gone.push(p.clone()),
             Err(e) => {
-                tracing::info!(move_id = %p.move_id, "deleting a move's temporary branch: {e:#}")
+                tracing::warn!(move_id = %p.move_id, branch = %temp_branch(&p.move_id), "a move's temporary branch on the git remote could not be deleted (tried again later): {e:#}");
+                swept.left.push(p.move_id.clone());
             }
         }
     }
+    swept.gone = gone.len();
     if !gone.is_empty() {
         let _l = ledger_lock();
         let mut now = ledger_read(&path);
@@ -595,12 +791,26 @@ pub fn sweep(state_dir: &Path, done: &dyn Fn(&str) -> bool) -> usize {
             tracing::warn!("{e:#}");
         }
     }
-    gone.len()
+    swept
+}
+
+/// Source: whether the session's commit `head` is on the git remote of `top` (its branch's,
+/// else `origin`), as the remote says now ([`on_remote`]): not when it can't be asked.
+pub fn seen_on_remote(top: &Path, head: &str, branch: Option<&str>) -> bool {
+    let remote = super::git::remote_of(top, branch);
+    match on_remote(top, head, &remote) {
+        Ok(on) => on,
+        Err(e) => {
+            tracing::info!("the git remote could not say it has the session's commit: {e:#}");
+            false
+        }
+    }
 }
 
 /// The source's part once the pack is made: send the commits pinned in `code` (the checkout
-/// it was read from) as `way` says, falling back to the git remote. What it did, for the
-/// owner; an error when no way worked (the commits then go in the pack's bundle).
+/// it was read from) as `plan` says, falling back to the git remote; `seen` says the session's
+/// commit is on the git remote already ([`seen_on_remote`]), else the pack carries the
+/// commits' bundle too. What it did, for the owner.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     ship: Option<&Ship>,
@@ -611,11 +821,22 @@ pub async fn send(
     code: &CodeState,
     top: &Path,
     plan: &crate::fleet::proto::GitPlan,
-) -> Result<String> {
-    let pinned = code.wip_ref.clone().context("the commits are not pinned")?;
+    seen: bool,
+) -> String {
+    let in_pack = if seen {
+        ""
+    } else {
+        "; they are in the pack too"
+    };
+    let Some(pinned) = code.wip_ref.clone() else {
+        return "the commits go in the pack".into();
+    };
     let mut why = Vec::new();
     match plan.way {
-        GitWay::Fetch => return Ok(format!("{to} fetches the commits from here over ssh")),
+        GitWay::Fetch | GitWay::Unknown => {
+            return format!("{to} fetches the commits from here over ssh{in_pack}")
+        }
+        GitWay::Pack if !seen => return "the commits go in the pack".into(),
         GitWay::Push => {
             let pushed = async {
                 let ship = ship.context("ssh is not set up here")?;
@@ -629,7 +850,7 @@ pub async fn send(
             .await;
             let _ = std::fs::remove_dir_all(ssh_dir);
             match pushed {
-                Ok(()) => return Ok(format!("commits pushed to {to} over ssh")),
+                Ok(()) => return format!("commits pushed to {to} over ssh"),
                 Err(e) => {
                     tracing::warn!(move_id, error = %format!("{e:#}"), "pushing a move's commits over ssh");
                     why.push(super::server_note(&format!("{e:#}")));
@@ -638,6 +859,16 @@ pub async fn send(
         }
         _ => {}
     }
+    let said = |w: &str, why: &[String]| {
+        if why.is_empty() {
+            w.to_owned()
+        } else {
+            format!("{w} ({})", why.join("; "))
+        }
+    };
+    if seen {
+        return said("the commits are on the git remote already", &why);
+    }
     let (t, s, head, mid) = (
         top.to_path_buf(),
         state_dir.to_path_buf(),
@@ -645,31 +876,56 @@ pub async fn send(
         move_id.to_owned(),
     );
     let branch = code.branch.clone();
-    let remote = tokio::task::spawn_blocking(move || -> Result<bool> {
+    let pushed = tokio::task::spawn_blocking(move || {
         let remote = super::git::remote_of(&t, branch.as_deref());
-        if on_remote(&t, &head, &remote) {
-            return Ok(false);
-        }
-        push_temp(&s, &t, &remote, &head, &mid)?;
-        Ok(true)
+        push_temp(&s, &t, &remote, &head, &mid)
     })
-    .await?;
-    let said = |w: &str| {
-        if why.is_empty() {
-            w.to_owned()
-        } else {
-            format!("{w} ({})", why.join("; "))
-        }
-    };
-    match remote {
-        Ok(false) => Ok(said("the commits are on the git remote already")),
-        Ok(true) => Ok(said(
-            "commits pushed to a temporary branch on the git remote (deleted after the move)",
-        )),
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+    match pushed {
+        Ok(()) => said(
+            &format!(
+                "commits pushed to a temporary branch on the git remote (deleted after the \
+                 move){in_pack}"
+            ),
+            &why,
+        ),
         Err(e) => {
             tracing::warn!(move_id, error = %format!("{e:#}"), "pushing a move's commits to the git remote");
             why.push(super::server_note(&format!("{e:#}")));
-            bail!("{}", why.join("; "))
+            said("the commits go in the pack", &why)
+        }
+    }
+}
+
+/// Source: the target asked for the commits on the git remote ([`crate::fleet::proto::Command::MoveGitPush`]):
+/// the session's commit `head` (of `top`, on `branch`) is there already, else it is pushed to
+/// the move's temporary branch (commits only, never the work in progress).
+pub fn remote_push(
+    state_dir: &Path,
+    top: &Path,
+    head: &str,
+    branch: Option<&str>,
+    move_id: &str,
+) -> GitPushed {
+    if seen_on_remote(top, head, branch) {
+        return GitPushed {
+            how: GitRemote::OnRemote,
+            note: None,
+        };
+    }
+    let remote = super::git::remote_of(top, branch);
+    match push_temp(state_dir, top, &remote, head, move_id) {
+        Ok(()) => GitPushed {
+            how: GitRemote::Pushed,
+            note: None,
+        },
+        Err(e) => {
+            tracing::warn!(move_id, error = %format!("{e:#}"), "pushing a move's commits to the git remote, asked by the target");
+            GitPushed {
+                how: GitRemote::Failed,
+                note: Some(super::server_note(&format!("{e:#}"))),
+            }
         }
     }
 }
@@ -692,108 +948,210 @@ pub struct Bring<'a> {
     pub from: &'a str,
     /// Where the SSH config for the fetch is written.
     pub ssh_dir: &'a Path,
+    /// Where the pack's bundle of the commits is, if it has one.
+    pub bundle: &'a Path,
+}
+
+/// How far [`bring`] got.
+#[derive(Debug)]
+pub enum Brought {
+    /// The commits are here (how).
+    Here(String),
+    /// Not yet: the source is to be asked to put them on the git remote ([`after_asking`]).
+    Ask,
+}
+
+/// The session's commits are in the repo (the work in progress comes in the pack).
+fn head_here(b: &Bring<'_>) -> bool {
+    has(b.repo, &b.code.head)
+}
+
+/// The target's remote that is the source's ([`matching_remote`]); none when the source had
+/// none, or no remote here is the same repo.
+fn our_remote(b: &Bring<'_>) -> Option<String> {
+    b.code
+        .remote_url
+        .as_deref()
+        .and_then(|u| matching_remote(b.repo, u))
+}
+
+/// Fetch move `b`'s temporary branch (into [`incoming_prefix`]`remote`), else what `remote`
+/// has: whether the temporary branch was fetched.
+async fn from_remote(b: &Bring<'_>, remote: &str, why: &mut Vec<String>) -> Result<bool> {
+    let (r, mid, name) = (
+        b.repo.to_path_buf(),
+        b.move_id.to_owned(),
+        remote.to_owned(),
+    );
+    let temp = tokio::task::spawn_blocking(move || {
+        let spec = format!(
+            "+refs/heads/{}:{}remote",
+            temp_branch(&mid),
+            incoming_prefix(&mid)
+        );
+        remote_run(
+            &r,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                &name,
+                &spec,
+            ],
+            REMOTE_TIMEOUT,
+        )
+    })
+    .await?;
+    match temp {
+        Ok(_) if head_here(b) => return Ok(true),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::info!(move_id = %b.move_id, "no temporary branch on the git remote: {e:#}")
+        }
+    }
+    if !head_here(b) {
+        if let Err(e) = crate::fleet::agent::clone::fetch_remote(b.repo, remote).await {
+            why.push(super::server_note(&format!(
+                "fetching from the git remote: {e:#}"
+            )));
+        }
+    }
+    Ok(false)
 }
 
 /// Target: get the session's commits into `b.repo` (under [`incoming_prefix`]): there already
 /// (the source pushed them, or the repo has them), else fetched from the source over fleet SSH
-/// (when that is the way), else from the git remote (the move's temporary branch, else the
-/// repo's own fetch). Checked by the session's HEAD being there; a temporary branch fetched is
-/// then deleted on the remote. What it did, for the log.
-pub async fn bring(b: &Bring<'_>, ship: Option<&Ship>) -> Result<String> {
-    let (repo, id, code) = (b.repo, b.move_id, b.code);
-    let ready =
-        |repo: &Path| has(repo, &code.head) && code.wip.as_deref().is_none_or(|w| has(repo, w));
+/// (unless the check found no way but the pack), else from the git remote (the move's
+/// temporary branch, else the remote's branches), through the target's own remote that is the
+/// source's ([`matching_remote`]). [`Brought::Ask`] when they are still missing and the source
+/// may yet put them on that remote; then [`after_asking`].
+pub async fn bring(b: &Bring<'_>, ship: Option<&Ship>) -> Result<Brought> {
+    let id = b.move_id;
     let mut why: Vec<String> = Vec::new();
-    let mut how = "the commits were here already".to_owned();
-    if !ready(repo) && b.way == GitWay::Fetch {
+    if head_here(b) {
+        return finish_bring(b, "the commits were here already".into(), None).await;
+    }
+    if matches!(b.way, GitWay::Fetch | GitWay::Unknown) {
         let fetched = async {
             let ship = ship.context("ssh is not set up here")?;
-            let pinned = code
+            let pinned = b
+                .code
                 .wip_ref
                 .as_deref()
                 .context("the commits are not pinned")?;
             let ssh = ship.git_ssh(b.ssh_dir, b.from).await?;
-            fetch_from_source(&ssh, repo, id, pinned, code.branch.as_deref()).await
+            fetch_from_source(&ssh, b.repo, id, pinned, b.code.branch.as_deref()).await
         }
         .await;
         let _ = std::fs::remove_dir_all(b.ssh_dir);
         match fetched {
-            Ok(()) => how = format!("fetched from {} over ssh", b.from),
+            Ok(()) => {
+                return finish_bring(b, format!("fetched from {} over ssh", b.from), None).await
+            }
             Err(e) => {
                 tracing::warn!(move_id = %id, error = %format!("{e:#}"), "fetching a move's commits over ssh");
                 why.push(super::server_note(&format!("{e:#}")));
             }
         }
     }
-    let mut fetched_temp = false;
-    let url = code.remote_url.clone();
-    if !has(repo, &code.head) {
-        if let Some(url) = url.clone() {
-            let (r, mid) = (repo.to_path_buf(), id.to_owned());
-            let temp = tokio::task::spawn_blocking(move || {
-                let spec = format!(
-                    "+refs/heads/{}:{}remote",
-                    temp_branch(&mid),
-                    incoming_prefix(&mid)
-                );
-                remote_run(
-                    &r,
-                    &[
-                        "fetch",
-                        "-q",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        &url,
-                        &spec,
-                    ],
-                )
-            })
-            .await?;
-            match temp {
-                Ok(()) => {
-                    fetched_temp = true;
-                    how = "fetched from the git remote's temporary branch".into();
-                }
-                Err(e) => {
-                    tracing::info!(move_id = %id, "no temporary branch on the git remote: {e:#}")
+    let remote = our_remote(b);
+    if let Some(remote) = remote.as_deref() {
+        let temp = from_remote(b, remote, &mut why).await?;
+        if head_here(b) {
+            let how = if temp {
+                "fetched from the git remote's temporary branch"
+            } else {
+                "fetched from the git remote"
+            };
+            return finish_bring(b, how.into(), temp.then_some(remote)).await;
+        }
+        // The check found the source can't push there: asking is no use.
+        if b.way != GitWay::Pack {
+            return Ok(Brought::Ask);
+        }
+    } else {
+        why.push("no git remote here is the source's".into());
+    }
+    from_bundle(b, &why)
+}
+
+/// Target: [`bring`] again once the source answered (`answer`; `None`: no answer in time):
+/// from the git remote when it put them there, else the pack's bundle.
+pub async fn after_asking(b: &Bring<'_>, answer: Option<&GitPushed>) -> Result<String> {
+    let mut why: Vec<String> = Vec::new();
+    match answer {
+        Some(a) if matches!(a.how, GitRemote::Pushed | GitRemote::OnRemote) => {
+            if let Some(remote) = our_remote(b) {
+                let temp = from_remote(b, &remote, &mut why).await?;
+                if head_here(b) {
+                    let how = if temp {
+                        "fetched from the git remote's temporary branch, pushed when asked"
+                    } else {
+                        "fetched from the git remote"
+                    };
+                    return match finish_bring(b, how.into(), temp.then_some(&remote)).await? {
+                        Brought::Here(h) => Ok(h),
+                        Brought::Ask => unreachable!("finish_bring brings"),
+                    };
                 }
             }
         }
+        Some(a) => why.extend(a.note.clone()),
+        None => why.push(format!("{} did not answer in time", b.from)),
     }
-    if !has(repo, &code.head) {
-        match crate::fleet::agent::clone::fetch(repo).await {
-            Ok(()) => how = "fetched from the git remote".into(),
-            Err(e) => why.push(super::server_note(&format!(
-                "fetching from the git remote: {e:#}"
-            ))),
-        }
+    match from_bundle(b, &why)? {
+        Brought::Here(h) => Ok(h),
+        Brought::Ask => unreachable!("the bundle is the last way"),
     }
-    if !has(repo, &code.head) {
-        let why = if why.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", why.join("; "))
-        };
-        bail!("the session's commits did not come{why}");
+}
+
+/// The last way: the pack's bundle (the commits are fetched from it with the work in
+/// progress, [`super::git::apply_with`]), else they did not come.
+fn from_bundle(b: &Bring<'_>, why: &[String]) -> Result<Brought> {
+    let has_head = std::fs::symlink_metadata(b.bundle).is_ok()
+        && super::git_out(
+            b.repo,
+            &["bundle", "list-heads", &b.bundle.to_string_lossy()],
+        )
+        .is_ok_and(|h| h.lines().any(|l| l.starts_with(&b.code.head)));
+    if has_head {
+        tracing::info!(move_id = %b.move_id, why = %why.join("; "), "the session's commits come in the pack's bundle");
+        return Ok(Brought::Here("in the pack's bundle".into()));
     }
-    // Kept referenced until the move is over (an earlier try's refs may have gone).
-    let head_ref = incoming_head(id);
-    if super::git_out(repo, &["rev-parse", "--verify", "--quiet", &head_ref]).is_err() {
-        super::git_out(repo, &["update-ref", &head_ref, &code.head])?;
+    let why = if why.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", why.join("; "))
+    };
+    bail!("the session's commits did not come{why}")
+}
+
+/// The commits are here: kept referenced until the move is over (an earlier try's refs may
+/// have gone), and the temporary branch fetched from `temp` (a remote's name) deleted there.
+async fn finish_bring(b: &Bring<'_>, how: String, temp: Option<&str>) -> Result<Brought> {
+    let head_ref = incoming_head(b.move_id);
+    if super::git_out(b.repo, &["rev-parse", "--verify", "--quiet", &head_ref]).is_err() {
+        super::git_out(b.repo, &["update-ref", &head_ref, &b.code.head])?;
     }
-    if fetched_temp {
-        let (r, mid, url) = (repo.to_path_buf(), id.to_owned(), url.unwrap_or_default());
-        let deleted = tokio::task::spawn_blocking(move || delete_temp(&r, &url, &mid)).await?;
+    if let Some(remote) = temp {
+        let (r, mid, remote) = (
+            b.repo.to_path_buf(),
+            b.move_id.to_owned(),
+            remote.to_owned(),
+        );
+        let deleted = tokio::task::spawn_blocking(move || delete_temp(&r, &remote, &mid)).await?;
         if let Err(e) = deleted {
-            tracing::warn!(move_id = %id, "deleting the move's temporary branch (its source sweeps it later): {e:#}");
+            tracing::warn!(move_id = %b.move_id, "deleting the move's temporary branch (its source sweeps it later): {e:#}");
         }
     }
-    Ok(how)
+    Ok(Brought::Here(how))
 }
 
 /// The check's finding of how the commits would go from `from` to `to` over `routes`: `fetch`,
 /// the target's ssh to the source (`None`: not tried), and the source's [`GitSurvey`] (`None`:
-/// it could not say). Blocks only when no way works and the commit is not on the remote.
+/// it could not say). Never blocks: with no git way, the commits go in the pack.
 pub fn way_finding(
     from: &str,
     to: &str,
@@ -818,7 +1176,7 @@ pub fn way_finding(
             CheckKind::GitPath,
             format!(
                 "git: not checked how the session's commits go ({from} could not say); the move \
-                 tries ssh, then the git remote"
+                 tries ssh, then the git remote, and they go in the pack too"
             ),
         );
     };
@@ -867,16 +1225,14 @@ pub fn way_finding(
             ),
         );
     }
-    let mut f = CheckFinding::block(
-        CheckKind::GitPath,
+    CheckFinding::git_way(
+        GitWay::Pack,
         format!(
-            "git: no way for the session's commits{}: push them, or let the machines take \
-             shells from each other",
+            "git: the session's commits will go in the pack{}; to send them with git, push \
+             them, or let the machines take shells from each other",
             because(&why)
         ),
-    );
-    f.way = None;
-    f
+    )
 }
 
 #[cfg(test)]

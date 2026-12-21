@@ -322,7 +322,8 @@ async fn git_survey(
         let head = super::git_out(&top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         let branch = super::git_out(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
         let remote = git::remote_of(&top, branch.as_deref());
-        if gitssh::on_remote(&top, &head, &remote) {
+        // As the remote says now: a remote-tracking branch may be stale.
+        if gitssh::on_remote(&top, &head, &remote).unwrap_or(false) {
             return Ok((true, None));
         }
         let pushed = gitssh::push_dry_run(&top, &remote, &head, &mid);

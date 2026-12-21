@@ -182,10 +182,17 @@ pub struct AgentMove {
     /// both ends: [`super::gitssh`]), first the way this plan says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<crate::fleet::proto::GitPlan>,
-    /// Source: no git way worked, so the commits went in the pack's bundle as for an older
-    /// agent.
+    /// Source: the pack carries the commits' bundle as for an older agent, a safety net: the
+    /// session's commit could not be seen on the git remote, or no way was known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_bundle: bool,
+    /// Source: what it did when the target asked it to put the commits on the git remote
+    /// ([`crate::fleet::proto::Command::MoveGitPush`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_pushed: Option<crate::fleet::proto::GitPushed>,
+    /// Target: it waits for the source to put the commits on the git remote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_ask: bool,
     /// Source: how the commits went, said with the upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_note: Option<String>,
@@ -290,6 +297,8 @@ impl AgentMove {
             homes_note: None,
             git: None,
             git_bundle: false,
+            git_pushed: None,
+            git_ask: false,
             git_note: None,
             incoming_repo: None,
             created_at: SystemTime::now(),
@@ -332,6 +341,8 @@ impl AgentMove {
             skipped: self.skipped.clone(),
             started_job: self.started_job,
             kept: self.kept,
+            git_ask: self.git_ask,
+            git_pushed: self.git_pushed.clone(),
         }
     }
 }

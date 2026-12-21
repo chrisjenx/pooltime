@@ -1407,6 +1407,8 @@ mod tests {
             skipped: Vec::new(),
             started_job: false,
             kept: true,
+            git_ask: false,
+            git_pushed: None,
         };
         state.feed_moves("m1", vec![listed]);
         assert!(kept("m1111111111111111"));

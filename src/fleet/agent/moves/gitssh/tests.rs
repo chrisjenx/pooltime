@@ -4,7 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
-use crate::fleet::proto::{GitPlan, MoveSide, MoveStep};
+use crate::fleet::proto::{GitPlan, GitPushed, GitRemote, MoveSide, MoveStep};
 
 const SID: &str = "d71e0001-1111-4222-8333-444455556666";
 const ID: &str = "m0123456789abcdef";
@@ -410,7 +410,7 @@ fn an_orphan_push_goes_after_a_day() {
 fn the_remote_gets_commits_only_on_the_moves_own_branch_and_never_the_wip() {
     let t = Two::new();
     let code = t.pinned(true);
-    assert!(!on_remote(&t.wt, &code.head, "origin"));
+    assert!(!on_remote(&t.wt, &code.head, "origin").unwrap());
     push_dry_run(&t.wt, "origin", &code.head, ID).unwrap();
     // A dry run pushes nothing.
     assert!(refs(&t.origin, "refs/heads/pooltime/").is_empty());
@@ -424,13 +424,12 @@ fn the_remote_gets_commits_only_on_the_moves_own_branch_and_never_the_wip() {
         ["refs/heads/main".to_owned(), branch.clone()]
     );
     // The temporary branch alone doesn't count as the commit being on the remote.
-    git(&t.wt, &["fetch", "-q", "origin"]);
-    assert!(!on_remote(&t.wt, &code.head, "origin"));
+    assert!(!on_remote(&t.wt, &code.head, "origin").unwrap());
 
     // A sweep deletes only the branches of moves that are over.
-    assert_eq!(sweep(&t.src_state, &|_| false), 0);
+    assert_eq!(sweep(&t.src_state, &|_| false), Swept::default());
     assert_eq!(refs(&t.origin, &branch).len(), 1);
-    assert_eq!(sweep(&t.src_state, &|id| id == ID), 1);
+    assert_eq!(sweep(&t.src_state, &|id| id == ID).gone, 1);
     assert!(refs(&t.origin, &branch).is_empty());
     assert!(!t.src_state.join(DIR).join(LEDGER).exists());
     // Deleting one that is gone already is done too.
@@ -438,19 +437,184 @@ fn the_remote_gets_commits_only_on_the_moves_own_branch_and_never_the_wip() {
 }
 
 #[test]
-fn a_commit_on_the_remote_needs_no_push_and_a_remote_that_takes_none_is_said() {
+fn on_the_remote_is_what_the_remote_says_now_not_a_stale_tracking_branch() {
     let t = Two::new();
     let code = t.pinned(false);
     git(&t.wt, &["push", "-q", "origin", "feat"]);
     git(&t.wt, &["fetch", "-q", "origin"]);
-    assert!(on_remote(&t.wt, &code.head, "origin"));
+    assert!(on_remote(&t.wt, &code.head, "origin").unwrap());
+    // Held by a later commit of a branch there: on the remote too.
+    let other = t.root.join("other");
+    git(
+        &t.root,
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "feat",
+            t.origin.to_str().unwrap(),
+            "other",
+        ],
+    );
+    write(&other.join("more.txt"), "more\n");
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "later"]);
+    git(&other, &["push", "-q", "origin", "feat"]);
+    git(&t.wt, &["fetch", "-q", "origin"]);
+    assert!(on_remote(&t.wt, &code.head, "origin").unwrap());
+    // The branch is deleted there; this checkout's remote-tracking branch still says it has
+    // the commit: not on the remote.
+    git(&t.origin, &["update-ref", "-d", "refs/heads/feat"]);
+    assert!(git(&t.wt, &["branch", "-r", "--contains", &code.head]).contains("origin/feat"));
+    assert!(!on_remote(&t.wt, &code.head, "origin").unwrap());
+    assert!(!seen_on_remote(&t.wt, &code.head, Some("feat")));
+    // So the source pushes the temporary branch when asked.
+    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID);
+    assert_eq!(a.how, GitRemote::Pushed, "{a:?}");
+    assert_eq!(
+        git(
+            &t.origin,
+            &["rev-parse", &format!("refs/heads/{}", temp_branch(ID))]
+        ),
+        code.head
+    );
+    // A remote that can't be asked: an error, so not on the remote.
+    assert!(on_remote(&t.wt, &code.head, "elsewhere").is_err());
+}
+
+#[test]
+fn a_commit_on_the_remote_needs_no_push_and_a_remote_that_takes_none_is_said() {
+    let t = Two::new();
+    let code = t.pinned(false);
+    git(&t.wt, &["push", "-q", "origin", "feat"]);
+    assert!(on_remote(&t.wt, &code.head, "origin").unwrap());
+    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID);
+    assert_eq!(a.how, GitRemote::OnRemote);
+    assert!(refs(&t.origin, "refs/heads/pooltime/").is_empty());
     // No such remote: no push, said.
-    assert!(!on_remote(&t.wt, &code.head, "elsewhere"));
+    assert!(on_remote(&t.wt, &code.head, "elsewhere").is_err());
     let e = push_dry_run(&t.wt, "elsewhere", &code.head, ID).unwrap_err();
     assert!(format!("{e:#}").starts_with("git push failed"), "{e:#}");
     assert!(push_temp(&t.src_state, &t.wt, "elsewhere", &code.head, ID).is_err());
-    // Noted all the same; the sweep keeps it while it can't be deleted.
-    assert_eq!(sweep(&t.src_state, &|_| true), 0);
+    // Noted all the same; the sweep keeps it while it can't be deleted, and says so.
+    let swept = sweep(&t.src_state, &|_| true);
+    assert_eq!((swept.gone, swept.left), (0, vec![ID.to_owned()]));
+    assert!(t.src_state.join(DIR).join(LEDGER).exists());
+}
+
+#[test]
+fn the_ledger_keeps_the_repo_so_a_branch_is_swept_after_its_worktree_went() {
+    let t = Two::new();
+    let code = t.pinned(false);
+    push_temp(&t.src_state, &t.wt, "origin", &code.head, ID).unwrap();
+    let ledger = std::fs::read_to_string(t.src_state.join(DIR).join(LEDGER)).unwrap();
+    let git_dir = t.src.join(".git").canonicalize().unwrap();
+    assert!(ledger.contains(&*git_dir.to_string_lossy()), "{ledger}");
+    assert!(!ledger.contains(".claude/worktrees"), "{ledger}");
+    // The remote can't be reached for now: kept, said.
+    let url = t.origin.display().to_string();
+    let away = t.root.join("away.git");
+    std::fs::rename(&t.origin, &away).unwrap();
+    let swept = sweep(&t.src_state, &|_| true);
+    assert_eq!((swept.gone, swept.left), (0, vec![ID.to_owned()]));
+    std::fs::rename(&away, &t.origin).unwrap();
+    // The session's worktree is cleaned up: the branch still goes, from the repo.
+    git(
+        &t.src,
+        &["worktree", "remove", "--force", t.wt.to_str().unwrap()],
+    );
+    assert!(!t.wt.exists());
+    let swept = sweep(&t.src_state, &|_| true);
+    assert_eq!((swept.gone, swept.left.len()), (1, 0));
+    assert!(refs(&t.origin, "refs/heads/pooltime/").is_empty(), "{url}");
+    assert!(!t.src_state.join(DIR).join(LEDGER).exists());
+    // A repo gone altogether: never dropped while the branch may be there.
+    git(&t.src, &["branch", "-q", "again", &code.head]);
+    push_temp(
+        &t.src_state,
+        &t.src,
+        "origin",
+        &code.head,
+        "m1111111111111111",
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&t.src).unwrap();
+    let swept = sweep(&t.src_state, &|_| true);
+    assert_eq!(swept.left, vec!["m1111111111111111".to_owned()]);
+    assert!(t.src_state.join(DIR).join(LEDGER).exists());
+}
+
+#[test]
+fn the_target_matches_its_own_remote_to_the_sources_and_never_takes_a_url() {
+    for (a, b) in [
+        (
+            "git@github.com:owner/app.git",
+            "https://github.com/owner/app",
+        ),
+        (
+            "ssh://git@github.com/owner/app.git",
+            "git@github.com:owner/app",
+        ),
+        (
+            "https://user@GitHub.com/owner/app/",
+            "ssh://git@github.com:22/owner/app.git",
+        ),
+    ] {
+        assert_eq!(normalised_url(a), normalised_url(b), "{a} {b}");
+    }
+    assert_ne!(
+        normalised_url("git@github.com:owner/app.git"),
+        normalised_url("git@github.com:owner/other.git")
+    );
+    for good in ["origin", "upstream", "my-fork", "team/app"] {
+        assert!(remote_name_ok(good), "{good}");
+    }
+    for bad in [
+        "",
+        "-x",
+        "--upload-pack=x",
+        "a b",
+        "ext::sh",
+        "../x",
+        "a;b",
+        "$(x)",
+    ] {
+        assert!(!remote_name_ok(bad), "{bad}");
+    }
+    let t = Two::new();
+    let url = t.origin.display().to_string();
+    assert_eq!(matching_remote(&t.tgt, &url).as_deref(), Some("origin"));
+    assert_eq!(
+        matching_remote(&t.tgt, &format!("{url}/")).as_deref(),
+        Some("origin")
+    );
+    assert_eq!(
+        matching_remote(&t.tgt, "git@example.com:owner/app.git"),
+        None
+    );
+    // A URL that would run a command if git were given it: matches nothing, runs nothing.
+    let marker = t.root.join("pwned");
+    for evil in [
+        format!("--upload-pack=touch {}", marker.display()),
+        format!("ext::sh -c touch% {}", marker.display()),
+        format!("-oProxyCommand=touch {}", marker.display()),
+    ] {
+        assert_eq!(matching_remote(&t.tgt, &evil), None, "{evil}");
+    }
+    assert!(clone_fetch_refuses_an_option(&t.tgt));
+    assert!(!marker.exists());
+}
+
+fn clone_fetch_refuses_an_option(repo: &Path) -> bool {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(crate::fleet::agent::clone::fetch_remote(
+        repo,
+        "--upload-pack=touch x",
+    ))
+    .is_err()
 }
 
 #[tokio::test]
@@ -461,15 +625,25 @@ async fn the_source_falls_back_to_the_remote_and_says_why() {
         way: GitWay::Push,
         repo: Some("app".into()),
     };
-    // No ssh here: pushed to the remote instead.
+    // No ssh here: pushed to the remote instead, the bundle in the pack too.
     let dir = t.root.join("ssh-dir");
-    let note = send(None, &dir, &t.src_state, "mini-1", ID, &code, &t.wt, &plan)
-        .await
-        .unwrap();
+    let note = send(
+        None,
+        &dir,
+        &t.src_state,
+        "mini-1",
+        ID,
+        &code,
+        &t.wt,
+        &plan,
+        false,
+    )
+    .await;
     assert!(
         note.starts_with("commits pushed to a temporary branch"),
         "{note}"
     );
+    assert!(note.contains("they are in the pack too"), "{note}");
     assert!(note.contains("ssh is not set up here"), "{note}");
     assert_eq!(
         git(
@@ -478,16 +652,45 @@ async fn the_source_falls_back_to_the_remote_and_says_why() {
         ),
         code.head
     );
-    // The fetch way leaves it to the target.
-    let fetch = GitPlan {
-        way: GitWay::Fetch,
+    // The fetch way (and a way not known) leaves it to the target.
+    for way in [GitWay::Fetch, GitWay::Unknown] {
+        let fetch = GitPlan { way, repo: None };
+        let note = send(
+            None,
+            &dir,
+            &t.src_state,
+            "mini-1",
+            ID,
+            &code,
+            &t.wt,
+            &fetch,
+            false,
+        )
+        .await;
+        assert_eq!(
+            note,
+            "mini-1 fetches the commits from here over ssh; they are in the pack too"
+        );
+    }
+    // On the remote already: no push.
+    let remote = GitPlan {
+        way: GitWay::Remote,
         repo: None,
     };
-    let note = send(None, &dir, &t.src_state, "mini-1", ID, &code, &t.wt, &fetch)
-        .await
-        .unwrap();
-    assert_eq!(note, "mini-1 fetches the commits from here over ssh");
-    // No remote to take it either: an error (the pack's bundle carries them then).
+    let note = send(
+        None,
+        &dir,
+        &t.src_state,
+        "mini-1",
+        ID,
+        &code,
+        &t.wt,
+        &remote,
+        true,
+    )
+    .await;
+    assert_eq!(note, "the commits are on the git remote already");
+    // No remote to take it either: said, the pack's bundle carries them.
     git(
         &t.wt,
         &[
@@ -497,12 +700,7 @@ async fn the_source_falls_back_to_the_remote_and_says_why() {
             t.root.join("gone.git").to_str().unwrap(),
         ],
     );
-    git(&t.wt, &["update-ref", "-d", "refs/remotes/origin/main"]);
-    let remote = GitPlan {
-        way: GitWay::Remote,
-        repo: None,
-    };
-    assert!(send(
+    let note = send(
         None,
         &dir,
         &t.src_state,
@@ -510,10 +708,38 @@ async fn the_source_falls_back_to_the_remote_and_says_why() {
         ID,
         &code,
         &t.wt,
-        &remote
+        &remote,
+        false,
     )
-    .await
-    .is_err());
+    .await;
+    assert!(note.starts_with("the commits go in the pack ("), "{note}");
+}
+
+/// What the target needs to bring move [`ID`]'s commits into `t`'s target, `bundle` the pack's
+/// (a missing file: none).
+fn bring_for<'a>(
+    t: &'a Two,
+    code: &'a CodeState,
+    way: GitWay,
+    dir: &'a Path,
+    bundle: &'a Path,
+) -> Bring<'a> {
+    Bring {
+        repo: &t.tgt,
+        move_id: ID,
+        code,
+        way,
+        from: "laptop",
+        ssh_dir: dir,
+        bundle,
+    }
+}
+
+fn here(b: Brought) -> String {
+    match b {
+        Brought::Here(h) => h,
+        Brought::Ask => panic!("asks"),
+    }
 }
 
 #[tokio::test]
@@ -521,16 +747,9 @@ async fn the_target_brings_the_commits_from_the_remote_and_deletes_the_branch() 
     let t = Two::new();
     let code = t.pinned(false);
     push_temp(&t.src_state, &t.wt, "origin", &code.head, ID).unwrap();
-    let dir = t.root.join("ssh-dir");
-    let b = Bring {
-        repo: &t.tgt,
-        move_id: ID,
-        code: &code,
-        way: GitWay::Remote,
-        from: "laptop",
-        ssh_dir: &dir,
-    };
-    let how = bring(&b, None).await.unwrap();
+    let (dir, none) = (t.root.join("ssh-dir"), t.root.join("none.bundle"));
+    let b = bring_for(&t, &code, GitWay::Remote, &dir, &none);
+    let how = here(bring(&b, None).await.unwrap());
     assert_eq!(how, "fetched from the git remote's temporary branch");
     assert!(has_commit(&t.tgt, &code.head));
     assert_eq!(git(&t.tgt, &["rev-parse", &incoming_head(ID)]), code.head);
@@ -538,26 +757,51 @@ async fn the_target_brings_the_commits_from_the_remote_and_deletes_the_branch() 
     assert!(refs(&t.origin, "refs/heads/pooltime/").is_empty());
     // Again (an agent restart): here already.
     assert_eq!(
-        bring(&b, None).await.unwrap(),
+        here(bring(&b, None).await.unwrap()),
         "the commits were here already"
     );
 }
 
 #[tokio::test]
-async fn the_target_fetches_from_the_source_first_and_says_when_nothing_came() {
+async fn ssh_failing_the_target_asks_for_the_remote_then_takes_the_bundle() {
     let t = Two::new();
     let code = t.pinned(true);
     t.source_record(&code, MoveStep::Uploaded);
+    let (dir, none) = (t.root.join("ssh-dir"), t.root.join("none.bundle"));
+    // No ssh here, and the commit is on no remote: the source is to be asked.
+    let b = bring_for(&t, &code, GitWay::Fetch, &dir, &none);
+    assert!(matches!(bring(&b, None).await.unwrap(), Brought::Ask));
+    // It pushed the temporary branch: fetched from there, and deleted.
+    let a = remote_push(&t.src_state, &t.wt, &code.head, Some("feat"), ID);
+    assert_eq!(a.how, GitRemote::Pushed);
+    let how = after_asking(&b, Some(&a)).await.unwrap();
+    assert!(
+        how.starts_with("fetched from the git remote's temporary branch"),
+        "{how}"
+    );
+    assert!(has_commit(&t.tgt, &code.head));
+    assert!(refs(&t.origin, "refs/heads/pooltime/").is_empty());
+}
+
+#[tokio::test]
+async fn with_no_remote_the_pack_bundle_is_the_last_way() {
+    let t = Two::new();
+    let code = t.pinned(true);
     let dir = t.root.join("ssh-dir");
-    // No ssh here, and the commit is on no remote: nothing comes.
-    let b = Bring {
-        repo: &t.tgt,
-        move_id: ID,
-        code: &code,
-        way: GitWay::Fetch,
-        from: "laptop",
-        ssh_dir: &dir,
-    };
+    std::fs::create_dir_all(&dir).unwrap();
+    // The target's remote is another repo: no remote of its own is the source's.
+    git(
+        &t.tgt,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@example.com:owner/other.git",
+        ],
+    );
+    let none = t.root.join("none.bundle");
+    let mut b = bring_for(&t, &code, GitWay::Fetch, &dir, &none);
+    // No bundle: nothing came, said.
     let e = bring(&b, None).await.unwrap_err();
     let said = format!("{e:#}");
     assert!(
@@ -565,7 +809,33 @@ async fn the_target_fetches_from_the_source_first_and_says_when_nothing_came() {
         "{said}"
     );
     assert!(said.contains("ssh is not set up here"), "{said}");
-    assert!(!has_commit(&t.tgt, &code.head));
+    assert!(
+        said.contains("no git remote here is the source's"),
+        "{said}"
+    );
+    // The commits' bundle in the pack: taken.
+    let bundle = t.root.join("code.bundle");
+    super::super::git::bundle(&code, &bundle).unwrap();
+    b.bundle = &bundle;
+    assert_eq!(here(bring(&b, None).await.unwrap()), "in the pack's bundle");
+    // Asked, but no answer in time (or a push that failed): the bundle all the same.
+    assert_eq!(
+        after_asking(&b, None).await.unwrap(),
+        "in the pack's bundle"
+    );
+    let failed = GitPushed {
+        how: GitRemote::Failed,
+        note: Some("denied".into()),
+    };
+    assert_eq!(
+        after_asking(&b, Some(&failed)).await.unwrap(),
+        "in the pack's bundle"
+    );
+    // A bundle of only the work in progress doesn't do.
+    let wip = t.root.join("wip.bundle");
+    assert!(super::super::git::bundle_wip(&code, &wip).unwrap());
+    b.bundle = &wip;
+    assert!(after_asking(&b, None).await.is_err());
 }
 
 #[test]
@@ -630,20 +900,20 @@ fn the_check_says_which_way_the_commits_go() {
     assert_eq!((f.way, f.blocking), (Some(GitWay::Remote), false));
     assert!(f.text.contains("temporary branch"), "{}", f.text);
 
-    // Nothing works and the commit is on no remote: refused, saying why.
+    // Nothing works and the commit is on no remote: the pack carries them, saying why.
     let mut s = survey(Some(false), false, Some(false));
     s.why
         .push("the git remote takes no push from laptop: denied".into());
     let f = way_finding("laptop", "mini-1", both, Some(&refused), Some(&s));
-    assert!(f.blocking && f.way.is_none(), "{f:?}");
+    assert_eq!((f.way, f.blocking), (Some(GitWay::Pack), false), "{f:?}");
     assert!(
-        f.text.contains("no way for the session's commits"),
+        f.text.contains("the session's commits will go in the pack"),
         "{}",
         f.text
     );
     assert!(f.text.contains("denied"), "{}", f.text);
 
-    // The source could not say: a note, the server's default way then.
+    // The source could not say: a note, no way (not known to the server then).
     let f = way_finding("laptop", "mini-1", both, Some(&refused), None);
     assert!(!f.blocking && f.way.is_none(), "{f:?}");
 }

@@ -335,6 +335,7 @@ fn timing(wind_down: Duration) -> Timing {
         verify_poll: Duration::from_millis(50),
         cleanup_tries: 3,
         cleanup_backoff: Duration::from_millis(20),
+        git_answer_wait: Duration::from_secs(5),
     }
 }
 
@@ -4059,6 +4060,52 @@ async fn unpack_on(w: &World, tgt: &Arc<MoveCtx>, up: &AgentMove) -> AgentMove {
     settle_ctx(tgt, &w.move_id()).await
 }
 
+/// The refs of the code bundle in the pack read into `into`.
+fn bundle_heads(w: &World, into: &Path) -> String {
+    git(
+        &w.repo,
+        &[
+            "bundle",
+            "list-heads",
+            into.join("code.bundle").to_str().unwrap(),
+        ],
+    )
+}
+
+/// What the server does when the target `tgt` waits for move `id`'s commits on the git remote
+/// (`git_ask`): asks the source, and passes its answer on. Its answer, once given.
+fn answer_asks(
+    w: &World,
+    tgt: &Arc<MoveCtx>,
+    id: &str,
+) -> tokio::task::JoinHandle<Option<crate::fleet::proto::GitPushed>> {
+    let (src, tgt, id) = (w.src.ctx.clone(), tgt.clone(), id.to_owned());
+    tokio::spawn(async move {
+        for _ in 0..600 {
+            if tgt.moves.get(&id).is_some_and(|r| r.git_ask) {
+                source::git_push(&src, &id).unwrap();
+                for _ in 0..600 {
+                    if let Some(a) = src.moves.get(&id).and_then(|r| r.git_pushed) {
+                        target::git_pushed(&tgt, &id, &a).unwrap();
+                        return Some(a);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                return None;
+            }
+            if tgt
+                .moves
+                .get(&id)
+                .is_some_and(|r| r.finished() || r.step == MoveStep::Prepared)
+            {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    })
+}
+
 fn origin(w: &World) -> PathBuf {
     w.root.join("origin.git")
 }
@@ -4099,23 +4146,18 @@ async fn git_the_target_fetches_the_commits_from_the_source_over_ssh() {
     assert_eq!(code.wip_ref.as_deref(), Some(pinned.as_str()));
     let said = up.detail.clone().unwrap_or_default();
     assert!(
-        said.contains("mini-1 fetches the commits from here over ssh"),
+        said.contains("mini-1 fetches the commits from here over ssh; they are in the pack too"),
         "{said}"
     );
-    // Nothing on the remote; the pack carries only the work in progress.
+    // Nothing on the remote; the session's commit is on no remote, so the pack carries the
+    // commits' bundle too, the safety net.
     assert_eq!(temp_branches(&w), "");
+    assert!(up.git_bundle);
     let (m, into) = uploaded_pack(&w, &up, "git-fetch-pack");
     assert_eq!(m.extra.git, Some(GitWay::Fetch));
-    let heads = git(
-        &w.repo,
-        &[
-            "bundle",
-            "list-heads",
-            into.join("code.bundle").to_str().unwrap(),
-        ],
-    );
-    assert_eq!(heads.lines().count(), 1, "{heads}");
+    let heads = bundle_heads(&w, &into);
     assert!(heads.contains(&pinned), "{heads}");
+    assert!(heads.contains(&code.head), "{heads}");
 
     let serve = gitssh::upload_pack(&w.src.ctx.state_dir, &id).unwrap();
     let pooltime = gitssh::tests::served_by(&serve, gitssh::UPLOAD_PACK);
@@ -4250,6 +4292,12 @@ async fn git_no_push_when_the_commit_is_on_the_remote_already() {
         "{said}"
     );
     assert_eq!(temp_branches(&w), "");
+    // `git ls-remote` showed it there: the pack carries only the work in progress.
+    assert!(!up.git_bundle);
+    let (_, into) = uploaded_pack(&w, &up, "git-remote-pack");
+    let heads = bundle_heads(&w, &into);
+    assert_eq!(heads.lines().count(), 1, "{heads}");
+    assert!(heads.contains("refs/pooltime/moving/"), "{heads}");
     let tgt = target_with(&w, None);
     let rec = unpack_on(&w, &tgt, &up).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
@@ -4258,20 +4306,38 @@ async fn git_no_push_when_the_commit_is_on_the_remote_already() {
 }
 
 #[tokio::test]
-async fn git_falls_back_to_the_bundle_when_no_way_works() {
+async fn git_ssh_failing_and_no_remote_the_target_takes_the_bundle() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     let gone = w.root.join("gone.git");
     git(
         &w.repo,
         &["remote", "set-url", "origin", gone.to_str().unwrap()],
     );
-    w.git_first(GitWay::Remote);
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    assert!(up.git_bundle);
+    let (m, _) = uploaded_pack(&w, &up, "git-bundle-pack");
+    assert_eq!(m.extra.git, Some(GitWay::Fetch));
+    // The target can't reach the source, and no remote of its own is the source's: the pack's
+    // bundle, with no ask.
+    let tgt = target_with(&w, None);
+    let asks = answer_asks(&w, &tgt, &w.move_id());
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    assert_eq!(asks.await.unwrap(), None);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_the_check_found_no_way_the_commits_go_in_the_pack() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Pack);
     let up = w.uploaded().await;
     assert!(up.git_bundle);
     let said = up.detail.clone().unwrap_or_default();
-    assert!(said.contains("commits sent in the pack"), "{said}");
-    let (m, _) = uploaded_pack(&w, &up, "git-bundle-pack");
-    assert_eq!(m.extra.git, None);
+    assert!(said.contains("the commits go in the pack"), "{said}");
+    assert_eq!(temp_branches(&w), "");
     let tgt = target_with(&w, None);
     let rec = unpack_on(&w, &tgt, &up).await;
     assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
@@ -4280,21 +4346,92 @@ async fn git_falls_back_to_the_bundle_when_no_way_works() {
 }
 
 #[tokio::test]
-async fn git_a_failed_fetch_fails_the_unpack_and_leaves_nothing() {
+async fn git_ssh_failing_during_the_move_the_source_pushes_the_temporary_branch() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     w.git_first(GitWay::Fetch);
     let up = w.uploaded().await;
-    // The target can't reach the source, and the commit is on no remote.
+    let id = w.move_id();
+    assert_eq!(temp_branches(&w), "");
+    // The check said ssh works, but it fails now: the target asks for the remote (through the
+    // server), the source pushes the temporary branch, the target fetches it.
     let tgt = target_with(&w, None);
+    let asks = answer_asks(&w, &tgt, &id);
     let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert!(!rec.git_ask);
+    moved_whole(&rec);
+    let answer = asks.await.unwrap().expect("asked and answered");
+    assert_eq!(answer.how, crate::fleet::proto::GitRemote::Pushed);
+    // Fetched from the temporary branch (its ref kept for the move), and deleted there.
+    assert_ne!(
+        git(
+            &w.tgt_repo,
+            &[
+                "for-each-ref",
+                &format!("refs/pooltime/incoming/{id}/remote")
+            ]
+        ),
+        ""
+    );
+    assert_eq!(temp_branches(&w), "");
+    assert!(!tgt.file(&id, "gitanswer").exists());
+    // Asked again (a resend): answered from the record, no second push.
+    source::git_push(&w.src.ctx, &id).unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let done = w.src.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+    assert!(!w
+        .src
+        .ctx
+        .state_dir
+        .join("moves/temp-branches.ledger")
+        .exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_a_failed_fetch_fails_the_unpack_and_leaves_nothing() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // On the remote when packed (no bundle of the commits), gone from it since.
+    git(&w.folder, &["push", "-q", "origin", "worktree-feat"]);
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    assert!(!up.git_bundle);
+    git(
+        &origin(&w),
+        &["update-ref", "-d", "refs/heads/worktree-feat"],
+    );
+    let id = w.move_id();
+    // The target can't reach the source, the remote hasn't it, and the source can't push.
+    let tgt = target_with(&w, None);
+    let failed = crate::fleet::proto::GitPushed {
+        how: crate::fleet::proto::GitRemote::Failed,
+        note: Some("the git remote takes no push".into()),
+    };
+    let (t2, id2) = (tgt.clone(), id.clone());
+    let answer = tokio::spawn(async move {
+        while !t2
+            .moves
+            .get(&id2)
+            .is_some_and(|r| r.git_ask || r.finished())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = target::git_pushed(&t2, &id2, &failed);
+    });
+    let rec = unpack_on(&w, &tgt, &up).await;
+    answer.await.unwrap();
     assert_eq!(rec.step, MoveStep::Failed);
     let err = rec.error.clone().unwrap();
     assert!(err.contains("the session's commits did not come"), "{err}");
+    assert!(err.contains("the git remote takes no push"), "{err}");
     assert_eq!(
         git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
         ""
     );
     assert_eq!(rec.incoming_repo, None);
+    assert!(!rec.git_ask);
+    assert!(!tgt.file(&id, "gitanswer").exists());
     lock::clear_moving(&w.sid);
 }
 
@@ -4413,15 +4550,15 @@ async fn git_the_check_says_which_way_the_commits_go() {
         "{}",
         f.text
     );
-    // And no remote takes a push either: refused before the session is told anything.
+    // And no remote takes a push either: not refused, the commits go in the pack.
     let mut none = survey.clone();
     let g = none.git.as_mut().unwrap();
     g.remote_push = Some(false);
     let tgt = target_with(&w, None);
     let f = finding(tgt, none).await;
-    assert!(f.blocking, "{f:?}");
+    assert_eq!((f.way, f.blocking), (Some(GitWay::Pack), false), "{f:?}");
     assert!(
-        f.text.contains("no way for the session's commits"),
+        f.text.contains("the session's commits will go in the pack"),
         "{}",
         f.text
     );

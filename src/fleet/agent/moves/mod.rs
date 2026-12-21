@@ -283,6 +283,9 @@ pub struct Timing {
     pub cleanup_tries: u32,
     /// The wait before the cleanup's second try; doubled before each later one.
     pub cleanup_backoff: Duration,
+    /// How long a target waits for the source to put the commits on the git remote
+    /// ([`crate::fleet::proto::Command::MoveGitPush`]) before it takes the pack's bundle.
+    pub git_answer_wait: Duration,
 }
 
 impl Default for Timing {
@@ -295,6 +298,7 @@ impl Default for Timing {
             // Three tries over about a minute (20 s, then 40 s).
             cleanup_tries: 3,
             cleanup_backoff: Duration::from_secs(20),
+            git_answer_wait: Duration::from_secs(5 * 60),
         }
     }
 }

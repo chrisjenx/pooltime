@@ -27,7 +27,8 @@ use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
 use crate::fleet::claude::rewind::{busy, checkout_top};
 use crate::fleet::proto::{
-    ActivityKind, MoveSide, MoveStep, SessionInfo, SessionState, SessionStatus,
+    ActivityKind, GitPushed, GitRemote, GitWay, MoveSide, MoveStep, SessionInfo, SessionState,
+    SessionStatus,
 };
 
 /// The wind-down message, with `$clean` (a sentence and a space, or nothing) before the
@@ -390,14 +391,16 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     }
                     None => _ = std::fs::remove_file(&homes),
                 }
-                if let Some(plan) = rec.git.clone().filter(|_| !rec.git_bundle) {
-                    // The commits: pushed where they must go, or left for the target to fetch.
+                if let Some(plan) = rec.git.clone() {
+                    // The commits: pushed where they must go, or left for the target to fetch;
+                    // the pack's bundle is the safety net.
+                    rec.git_bundle = !packed.seen_on_remote;
                     rec.detail = Some("sending the commits".into());
                     ctx.save(rec)?;
                     let top = checkout_top(rec.workdir.as_deref().unwrap_or(Path::new("")))
                         .ok()
                         .flatten();
-                    let sent = match top {
+                    let note = match top {
                         Some(top) => {
                             gitssh::send(
                                 ctx.ship.as_deref(),
@@ -408,28 +411,14 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                                 &packed.code,
                                 &top,
                                 &plan,
+                                packed.seen_on_remote,
                             )
                             .await
                         }
-                        None => Err(anyhow::anyhow!("the session's checkout is gone")),
+                        None => "the commits go in the pack".into(),
                     };
                     rec.detail = None;
-                    match sent {
-                        Ok(note) => rec.git_note = Some(note),
-                        Err(e) => {
-                            // No git way: the commits go in the pack's bundle, as for an older
-                            // agent.
-                            tracing::warn!(move_id = %rec.id, error = %format!("{e:#}"), "sending the commits in the pack instead");
-                            let _ = std::fs::remove_file(ctx.file(&rec.id, "pack"));
-                            let _ = std::fs::remove_dir_all(ctx.file(&rec.id, FARM));
-                            rec.git_bundle = true;
-                            rec.git_note = Some(super::server_note(&format!(
-                                "commits sent in the pack: {e:#}"
-                            )));
-                            ctx.save(rec)?;
-                            continue;
-                        }
-                    }
+                    rec.git_note = Some(note);
                 }
                 rec.sent = packed.sent;
                 rec.deps_summary = packed.deps_summary;
@@ -1014,6 +1003,9 @@ struct Packed {
     sent: Option<pack::Sent>,
     /// The home folders it carries, as sent.
     homes: Option<stale::Carried>,
+    /// The commits go with git and `git ls-remote` showed the session's commit on the git
+    /// remote: the pack carries only the work in progress, not the commits' bundle.
+    seen_on_remote: bool,
 }
 
 /// Room kept in a pack for its code bundle and ignored files when home folders are fitted in
@@ -1152,10 +1144,14 @@ fn make_pack(
     let mut code = git::capture_leaving(&top, &cwd, &rec.id, sid, &unsent)?;
     // The commits go with git ([`super::gitssh`]): pinned for the target to fetch, and only
     // the work in progress in the bundle.
-    let git_way = rec.git.as_ref().filter(|_| !rec.git_bundle).map(|g| g.way);
+    let git_way = rec.git.as_ref().map(|g| g.way);
     if git_way.is_some() {
         git::pin(&mut code, &rec.id, sid)?;
     }
+    // The commits' bundle goes too, a safety net, unless the git remote has the session's
+    // commit now: no way to the target may work when the move runs.
+    let seen_on_remote = matches!(git_way, Some(GitWay::Fetch | GitWay::Push | GitWay::Remote))
+        && gitssh::seen_on_remote(&top, &code.head, code.branch.as_deref());
     let transcript =
         conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
     let canon_top = top.canonicalize().unwrap_or_else(|_| top.clone());
@@ -1290,9 +1286,9 @@ fn make_pack(
         })?;
     }
     let bundle_at = farm.map_or_else(|| bundle.to_path_buf(), |f| f.join("code.bundle"));
-    let bundled = match git_way {
-        Some(_) => git::bundle_wip(&code, &bundle_at)?,
-        None => {
+    let bundled = match seen_on_remote {
+        true => git::bundle_wip(&code, &bundle_at)?,
+        false => {
             git::bundle(&code, &bundle_at)?;
             true
         }
@@ -1365,6 +1361,7 @@ fn make_pack(
             homes: found
                 .as_ref()
                 .map(|f| stale::Carried::of(&f.deps, picked_at)),
+            seen_on_remote,
         });
     }
     // Over the server's limit with home folders in it: the biggest goes, and it is made again.
@@ -1404,6 +1401,7 @@ fn make_pack(
         homes: found
             .as_ref()
             .map(|f| stale::Carried::of(&f.deps, picked_at)),
+        seen_on_remote,
     })
 }
 
@@ -1470,12 +1468,83 @@ fn step_word(s: MoveStep) -> &'static str {
 }
 
 /// Delete the temporary branch move `id` pushed to the git remote, if it did
-/// ([`gitssh::sweep`]): one that can't go now stays for the agent's next start.
-async fn sweep_branches(ctx: &MoveCtx, id: &str) {
-    let (state, id) = (ctx.state_dir.clone(), id.to_owned());
-    let swept = tokio::task::spawn_blocking(move || gitssh::sweep(&state, &|m| m == id)).await;
-    if let Err(e) = swept {
-        tracing::warn!("sweeping a move's temporary branch: {e}");
+/// ([`gitssh::sweep`]): one that can't go now stays for the agent's next start. Whether it is
+/// still there.
+async fn sweep_branches(ctx: &MoveCtx, id: &str) -> bool {
+    let (state, mid) = (ctx.state_dir.clone(), id.to_owned());
+    let swept = tokio::task::spawn_blocking(move || gitssh::sweep(&state, &|m| m == mid)).await;
+    match swept {
+        Ok(s) => s.left.iter().any(|m| m == id),
+        Err(e) => {
+            tracing::warn!("sweeping a move's temporary branch: {e}");
+            true
+        }
+    }
+}
+
+/// The note of a move whose temporary branch on the git remote could not be deleted.
+fn branch_left(id: &str) -> String {
+    format!(
+        "the move's temporary branch {} could not be deleted from the git remote (tried again \
+         when the agent starts; delete it by hand if it stays)",
+        gitssh::temp_branch(id)
+    )
+}
+
+/// `MoveGitPush`: the target could not get the session's commits over ssh nor from the git
+/// remote: put them on the git remote, in the background ([`gitssh::remote_push`]); the
+/// answer goes in the report. Answered already: reported again.
+pub fn git_push(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    let rec = ctx.moves.get(id).context("this machine has no such move")?;
+    if rec.side != MoveSide::Source {
+        bail!("this machine is not the move's source");
+    }
+    if rec.finished() || rec.git.is_none() || rec.step != MoveStep::Uploaded {
+        ctx.report_again();
+        bail!(
+            "the move is {} here, not waiting for its target's commits",
+            step_word(rec.step)
+        );
+    }
+    if rec.git_pushed.is_none() {
+        let (c, i) = (ctx.clone(), id.to_owned());
+        ctx.spawn(id, async move { git_push_drive(&c, &i).await });
+    }
+    ctx.report_again();
+    Ok(())
+}
+
+async fn git_push_drive(ctx: &MoveCtx, id: &str) {
+    let Some(rec) = ctx.moves.get(id) else {
+        return;
+    };
+    let answer = match rec.code.clone().filter(|c| c.top.is_dir()) {
+        Some(code) => {
+            let (state, mid) = (ctx.state_dir.clone(), id.to_owned());
+            tokio::task::spawn_blocking(move || {
+                gitssh::remote_push(&state, &code.top, &code.head, code.branch.as_deref(), &mid)
+            })
+            .await
+            .unwrap_or_else(|e| GitPushed {
+                how: GitRemote::Failed,
+                note: Some(format!("{e}")),
+            })
+        }
+        None => GitPushed {
+            how: GitRemote::Failed,
+            note: Some("the session's checkout is gone".into()),
+        },
+    };
+    // Read again: the move may have gone on meanwhile.
+    let Some(mut rec) = ctx.moves.get(id) else {
+        return;
+    };
+    if rec.finished() {
+        return;
+    }
+    rec.git_pushed = Some(answer);
+    if let Err(e) = ctx.save(&mut rec) {
+        tracing::warn!(move_id = %id, "{e:#}");
     }
 }
 
@@ -1526,7 +1595,7 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
     }
     restore_held_crons(rec);
     drop_leftovers(ctx, rec);
-    sweep_branches(ctx, &rec.id).await;
+    let branch_kept = sweep_branches(ctx, &rec.id).await;
     let what = step_word(rec.step);
     tracing::warn!(move_id = %rec.id, step = what, error = %format!("{e:#}"), "a move failed");
     // The server sees this one (no paths); the session's own note below says it all.
@@ -1534,7 +1603,7 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
         "{what} failed: {e:#}; {outcome}"
     )));
     rec.step = MoveStep::Failed;
-    rec.detail = None;
+    rec.detail = branch_kept.then(|| branch_left(&rec.id));
     if let Err(e) = ctx.save(rec) {
         tracing::warn!(move_id = %rec.id, "{e:#}");
     }
@@ -1629,6 +1698,9 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
+    // The move's temporary branch on the git remote, if the target left it: before the
+    // session's worktree goes.
+    let branch_kept = sweep_branches(ctx, id).await;
     // A cleanup that fails (a busy background service, a locked file) or keeps something is
     // tried again a few times, waiting longer each time; each try looks again at what it would
     // remove. Then the old copy is kept for the owner to remove by hand.
@@ -1674,8 +1746,9 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             .await
             .map(|n| super::server_note(&n)),
     };
-    // The move's temporary branch on the git remote, if the target left it.
-    sweep_branches(ctx, id).await;
+    // The move's temporary branch on the git remote, if the target left it (swept before the
+    // cleanup too, while the checkout was there).
+    let branch_kept = branch_kept && sweep_branches(ctx, id).await;
     // Its stand-in may be held off (since it moved, or for the job's removal): it runs elsewhere
     // now, so this machine stands in for it again at once, whether or not the cleanup finished
     // (a retry holds it off again before removing the job). Not when it came back here.
@@ -1730,7 +1803,10 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         rec.kept = job.is_some();
         rec.kept_job = job.map(|(_, p)| p);
     }
-    if let Some(n) = homes {
+    for n in homes
+        .into_iter()
+        .chain(branch_kept.then(|| branch_left(id)))
+    {
         rec.detail = Some(match rec.detail.take() {
             Some(d) => format!("{d}; {n}"),
             None => n,
@@ -2268,7 +2344,7 @@ async fn abort_drive(ctx: &MoveCtx, id: &str, reason: Option<&str>) {
         let _packed = ctx.packing.lock().await;
         drop_leftovers(ctx, &rec);
     }
-    sweep_branches(ctx, id).await;
+    let branch_kept = sweep_branches(ctx, id).await;
     restore_held_crons(&mut rec);
     if let (true, false, Some(job), Ok(p)) = (
         rec.was_running,
@@ -2288,6 +2364,12 @@ async fn abort_drive(ctx: &MoveCtx, id: &str, reason: Option<&str>) {
                 );
             }
         }
+    }
+    if branch_kept {
+        rec.detail = Some(match rec.detail.take() {
+            Some(d) => format!("{d}; {}", branch_left(id)),
+            None => branch_left(id),
+        });
     }
     rec.step = MoveStep::Aborted;
     if let Err(e) = ctx.save(&mut rec) {

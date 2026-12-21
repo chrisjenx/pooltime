@@ -2831,7 +2831,9 @@ async fn run_command(
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
         | Command::MoveSurvey { .. }
-        | Command::MoveCheck { .. }) => run_move(profiles, move_ctx, command).await,
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }) => run_move(profiles, move_ctx, command).await,
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
         // a few at a time, however many views ask, and none keeps its place for long: one that
         // hangs must not hold up every transcript on this machine.
@@ -3188,6 +3190,14 @@ async fn run_move_step(
         }
         Command::MoveAbort { move_id, reason } => {
             super::moves::abort_because(ctx, move_id, reason.as_deref())?;
+            None
+        }
+        Command::MoveGitPush { move_id } => {
+            source::git_push(ctx, move_id)?;
+            None
+        }
+        Command::MoveGitPushed { move_id, answer } => {
+            target::git_pushed(ctx, move_id, answer)?;
             None
         }
         _ => bail!("not a move command"),
@@ -3703,7 +3713,9 @@ async fn handle(
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
         | Command::MoveSurvey { .. }
-        | Command::MoveCheck { .. } => bail!("moves are run in run_command"),
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. } => bail!("moves are run in run_command"),
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
@@ -3759,6 +3771,8 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
         | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
@@ -3800,6 +3814,8 @@ fn session_of(command: &Command) -> Option<&str> {
         // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
         | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
@@ -3834,6 +3850,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::FetchUpload { .. }
             | Command::MoveSurvey { .. }
             | Command::MoveCheck { .. }
+            | Command::MoveGitPush { .. }
+            | Command::MoveGitPushed { .. }
             | Command::Retired
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
@@ -3873,6 +3891,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::MoveAbort { .. } => "move_abort",
         Command::MoveSurvey { .. } => "move_survey",
         Command::MoveCheck { .. } => "move_check",
+        Command::MoveGitPush { .. } => "move_git_push",
+        Command::MoveGitPushed { .. } => "move_git_pushed",
         Command::Peers { .. } => "peers",
         Command::PeerDeliver { .. } => "peer_deliver",
         Command::Unsupported => "unsupported",
@@ -3905,6 +3925,8 @@ fn target_of(command: &Command) -> &str {
         | Command::MoveCheck { session_id, .. } => session_id,
         Command::MoveGo { move_id }
         | Command::MoveFinish { move_id }
+        | Command::MoveGitPush { move_id }
+        | Command::MoveGitPushed { move_id, .. }
         | Command::MoveAbort { move_id, .. } => move_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
