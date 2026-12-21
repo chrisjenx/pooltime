@@ -80,6 +80,10 @@ pub struct AgentMove {
     /// never lived there), not the session's home.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    /// Target: the repo's main checkout is on the session's branch but didn't take the session
+    /// (why): its worktree is named after the branch, and its note says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_aside: Option<super::git::MainAside>,
     /// Target: the worktree's branch (`ref_name`) was made by the move.
     #[serde(default)]
     pub created_branch: bool,
@@ -230,6 +234,7 @@ impl AgentMove {
             home: None,
             home_applied: None,
             adopted: false,
+            main_aside: None,
             created_branch: false,
             applied: false,
             branches_before: Vec::new(),

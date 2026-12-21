@@ -287,9 +287,17 @@ async fn unpack_steps(
         ctx.save(rec)?;
     }
     let home_wt = if rec.workdir.is_none() {
+        rec.main_aside = None;
         match go_home(ctx, rec, &repo, &dir, &code).await? {
             Some(w) => Some(w),
-            None => adopt_main(ctx, rec, &repo, &dir, &code).await?,
+            None => match adopt_main(ctx, rec, &repo, &dir, &code).await? {
+                Main::In(w) => Some(w),
+                Main::Aside(why) => {
+                    rec.main_aside = Some(why);
+                    None
+                }
+                Main::Other => None,
+            },
         }
     } else {
         None
@@ -309,13 +317,24 @@ async fn unpack_steps(
                 // The bundle may hold everything; `apply` says when it doesn't.
                 tracing::info!(move_id = %id, "fetching before a move's unpack: {e:#}");
             }
+            // Beside a main checkout on the session's branch: named after the branch.
+            let aside = match (rec.main_aside, code.branch.clone()) {
+                (Some(_), Some(b)) if rec.workdir.is_none() => {
+                    let (r, ro) = (repo.clone(), root.clone());
+                    tokio::task::spawn_blocking(move || git::aside_folder(&r, &ro, &b)).await?
+                }
+                _ => None,
+            };
             let name = match rec.workdir.as_deref().and_then(Path::file_name) {
                 Some(n) => n.to_string_lossy().into_owned(),
-                None => pick_name(
-                    &root,
-                    &sid,
-                    source_worktree_name(&manifest, &code).as_deref(),
-                )?,
+                None => match aside {
+                    Some(a) => a,
+                    None => pick_name(
+                        &root,
+                        &sid,
+                        source_worktree_name(&manifest, &code).as_deref(),
+                    )?,
+                },
             };
             let before = match rec.workdir {
                 Some(_) if !rec.branches_before.is_empty() => {
@@ -540,21 +559,31 @@ async fn go_home(
     enter_checkout(ctx, rec, repo, dir, code, h.home, false).await
 }
 
+/// Where [`adopt_main`] put the session.
+enum Main {
+    /// In the repo's main checkout.
+    In(PathBuf),
+    /// Not there, though it is on the session's branch: the session gets a worktree of its own
+    /// named after the branch, and is told why.
+    Aside(git::MainAside),
+    /// The main checkout is on another branch (or none): a worktree as for any move.
+    Other,
+}
+
 /// Put the session in the repo's main checkout `repo` when that is on the session's branch (or
 /// one with its upstream), clean, with nothing staged or in progress, and at or behind the
-/// session's commit (the branch is fast-forwarded and the session's work put there unstaged,
-/// as when it goes home) or ahead of it (it stays at its commit and the session's uncommitted
-/// changes go on top, when they merge cleanly). Else `None` (it gets a worktree; nothing
-/// changed).
+/// session's commit: the branch is fast-forwarded and the session's work put there unstaged,
+/// as when it goes home. Ahead of the session's commit, gone another way, or busy, it is left
+/// alone (never merged into): [`Main::Aside`].
 async fn adopt_main(
     ctx: &MoveCtx,
     rec: &mut AgentMove,
     repo: &Path,
     dir: &Path,
     code: &git::CodeState,
-) -> Result<Option<PathBuf>> {
+) -> Result<Main> {
     if code.branch.is_none() {
-        return Ok(None);
+        return Ok(Main::Other);
     }
     let r = repo.to_path_buf();
     let found = tokio::task::spawn_blocking(move || {
@@ -569,18 +598,28 @@ async fn adopt_main(
     })
     .await?;
     let Some((branch, head, upstream)) = found else {
-        return Ok(None);
+        return Ok(Main::Other);
     };
+    let same_line = code.branch.as_deref() == Some(branch.as_str())
+        || (code.upstream.is_some() && code.upstream == upstream);
+    if !same_line {
+        return Ok(Main::Other);
+    }
     let as_is = git::Home {
         top: repo.to_path_buf(),
         branch: Some(branch),
         upstream,
         kept: head.clone(),
-        head,
+        head: head.clone(),
         index_tree: None,
-        ahead_ok: true,
     };
-    enter_checkout(ctx, rec, repo, dir, code, as_is, true).await
+    if let Some(w) = enter_checkout(ctx, rec, repo, dir, code, as_is, true).await? {
+        return Ok(Main::In(w));
+    }
+    let (r, c) = (repo.to_path_buf(), code.clone());
+    let why = tokio::task::spawn_blocking(move || git::main_aside(&r, &head, &c)).await?;
+    tracing::info!(move_id = %rec.id, "not into the main checkout ({why:?}): a worktree named after the branch");
+    Ok(Main::Aside(why))
 }
 
 /// Take the session into the checkout `to` (its home, or with `adopted` the repo's main
@@ -644,7 +683,7 @@ async fn enter_checkout(
         Ok(Some(p)) => p,
         Ok(None) => {
             drop_incoming(repo, &rec.id);
-            tracing::info!(move_id = %rec.id, "{what}: its branch went another way, or its changes don't merge there");
+            tracing::info!(move_id = %rec.id, "{what}: it is ahead of the session's commit, or went another way");
             return Ok(None);
         }
         Err(e) => {
@@ -1335,29 +1374,28 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
     let was = m.code.as_ref().and_then(|c| c.branch.as_deref());
     match rec.ref_name.as_deref() {
         Some(b) if rec.home.is_some() && rec.adopted => {
-            let onto = rec
-                .home_applied
+            s.push_str(&format!(
+                " That is this machine's main checkout of the repo: branch `{b}`, moved up to \
+                 your latest commit; all changes are unstaged."
+            ));
+        }
+        Some(b) if rec.home.is_none() && rec.main_aside.is_some() => {
+            let why = match rec.main_aside {
+                Some(git::MainAside::Ahead) => "is on a newer commit than yours",
+                Some(git::MainAside::Apart) => "has commits yours lacks (the two went apart)",
+                _ => "has work of its own (changes, or something in progress)",
+            };
+            let up = m
+                .code
                 .as_ref()
-                .zip(m.code.as_ref())
-                .and_then(|(a, c)| {
-                    (a.new_head != c.head).then(|| a.new_head.chars().take(9).collect::<String>())
-                });
-            let wip = m.code.as_ref().is_some_and(|c| c.wip.is_some());
-            match onto {
-                Some(at) if wip => s.push_str(&format!(
-                    " That is this machine's main checkout of the repo: branch `{b}`, at its \
-                     newer commit `{at}` (yours was behind it); your uncommitted changes are on \
-                     top, unstaged."
-                )),
-                Some(at) => s.push_str(&format!(
-                    " That is this machine's main checkout of the repo: branch `{b}`, at its \
-                     newer commit `{at}` (yours was behind it)."
-                )),
-                None => s.push_str(&format!(
-                    " That is this machine's main checkout of the repo: branch `{b}`, moved up \
-                     to your latest commit; all changes are unstaged."
-                )),
-            }
+                .and_then(|c| c.upstream.as_deref())
+                .map(|u| format!(", tracking `{u}`"))
+                .unwrap_or_default();
+            s.push_str(&format!(
+                " That is a new worktree: this machine's main checkout of the repo, on your \
+                 branch, {why}, so it was left as it is. You are on branch `{b}` at your commit{up}; \
+                 all changes are unstaged."
+            ));
         }
         Some(b) if rec.home.is_some() => {
             s.push_str(&format!(
