@@ -874,8 +874,7 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 If the fleet refuses the start, the prompt and its pasted images come back to the input.
 
 `Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
-over it. A session whose repo that machine doesn't have is placed automatically instead, on a
-machine that has it (the hint line says `any machine (laptop lacks the repo)`). When the machine a
+over it. A session whose repo that machine doesn't have is placed automatically instead (the hint line says `any machine (laptop lacks the repo)`). When the machine a
 session would go to doesn't serve the profile the view shows, the hint line says so in amber
 before you press `Enter`. The session is selected in the list once its machine reports it.
 
@@ -1354,8 +1353,7 @@ The session is its id, the start of its id, or its name. `--abort` also takes th
 and 16 hex digits, printed when the move starts): a session's row is gone while its machine is
 offline. With no target, the server picks the machine by the placement rules
 ([Targeting and grouping](#targeting-and-grouping)) among all online machines that can move
-sessions and serve its profile, never the session's own, as it does for a new session, except
-that a machine that can clone the repo counts as a named one does. `@remote` / `@local` pick a machine by the same rules among the online machines at that location. Tag a machine with `pooltime agent set --location
+sessions and serve its profile, never the session's own, as it does for a new session. `@remote` / `@local` pick a machine by the same rules among the online machines at that location. Tag a machine with `pooltime agent set --location
 local|remote` (see [New sessions](#new-sessions)): the laptop is `local` once you say so, a
 headless install is `remote`. In `pooltime view`, `Ctrl+G` on a session opens a picker with
 `@remote`, `@local` and each machine that can take it, with its load; `Enter` moves. While the
@@ -2682,7 +2680,7 @@ under the home directory (`~/…`).
 Without `@machine` or `Ctrl+O`, the server picks the machine. Candidates are machines that:
 
 - reported in the last 15 seconds;
-- have the repo (by name or GitHub project);
+- have the repo (by name or GitHub project), or can clone it from GitHub;
 - run an agent that can start sessions.
 
 **Project weights.** Sessions differ in cost: a Kotlin Multiplatform app with Gradle daemons,
@@ -2732,15 +2730,16 @@ The lowest score wins, equal scores take turns, after these rules:
 - **Medium projects:** the least loaded machine.
 
 **A machine doesn't need the repo.** Every online machine that can clone it (from the GitHub project
-another machine's copy comes from) counts, so a machine new to the fleet takes work before anyone
+another machine's copy comes from; a project no machine has is only cloned on a machine or location
+you name) counts, so a machine new to the fleet takes work before anyone
 sets its repos up. It clones the repo before the session starts; that adds 0.1 to its score, which
-only settles near ties. When the start names a Claude Code profile, a machine without the repo counts
-only if it serves that profile. If the clone fails (no access to a private repo, say), the session
+only settles near ties. The clone gets 200 seconds. When the start names a Claude Code profile, a machine without the repo counts
+only if it serves that profile. If the clone fails (no access to a private repo, or out of time), the session
 starts on a machine that has the repo instead, when there is one.
 
 There is no queue: when every machine is over capacity, the session still starts on the least bad
-one, with a warning. A machine asked for (`@machine`, `Ctrl+O`, a machine picked in the app) is
-always used when it is online, has the repo or can clone it, and can start sessions, with the same warning when it
+one, with a warning. A machine asked for (`@machine`, a machine picked in the app, or `Ctrl+O` for
+a repo it has) is always used when it is online, has the repo or can clone it, and can start sessions, with the same warning when it
 is over capacity or short of memory. `@remote` / `@local` keeps the machines at that location and
 applies the rules above among them (rule `location`).
 

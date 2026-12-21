@@ -775,6 +775,38 @@ async fn a_start_goes_to_a_machine_new_to_the_repo_and_falls_back_when_its_clone
     assert_eq!(out["machine"], "fresh", "{out}");
     assert_eq!(out["result"]["error"], "boom", "{out}");
 
+    // `Owner/Repo` as its owner types it is the same project, for the fallback too.
+    let mut typed = body.clone();
+    typed["repo"] = json!("Acme/App");
+    let (res, _, _) = tokio::join!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(typed)),
+        answer_next(&f, &fresh, &failed),
+        answer_next(&f, &has, &ok),
+    );
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["machine"], "has", "{out}");
+
+    // A project no machine has is not cloned on a machine nobody named.
+    let mut unknown = body.clone();
+    unknown["repo"] = json!("acme/typo");
+    let res = f
+        .req("POST", "/fleet/v1/dispatch", Some(&v), Some(unknown))
+        .await;
+    assert_eq!(res.status(), 409);
+    assert!(res.text().await.unwrap().contains("no machine has repo"));
+
+    // Nobody else has a copy where it was asked to go: the clone's own failure is the answer.
+    let mut there = body.clone();
+    there["repo"] = json!("acme/new");
+    there["machine"] = json!("@remote");
+    let (res, _) = tokio::join!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(there)),
+        answer_next(&f, &fresh, &failed),
+    );
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["machine"], "fresh", "{out}");
+    assert_eq!(out["result"]["clone_failed"], true, "{out}");
+
     // One asked for by name is not swapped for another.
     let mut named = body.clone();
     named["machine"] = json!("fresh");

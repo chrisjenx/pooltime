@@ -984,6 +984,18 @@ pub(crate) async fn start_session(
     // The answer of a picked machine that couldn't clone the repo: the session then goes to one
     // that has a copy, if any.
     let mut failed: Option<CommandOutcome> = None;
+    // Both tries together answer before a view or the phone gives up on a start.
+    let deadline = Instant::now() + state.settings.command_wait.max(CLONE_WAIT);
+    // A project no machine has is cloned only where someone asked for it: a mistyped one isn't
+    // fetched and trusted on a machine nobody named.
+    if target == super::placement::Target::Auto && !req.folder && !state.registry().knows_repo(repo)
+    {
+        return Err(super::placement::PlacementError::NoRepo {
+            machine: None,
+            repo: repo.to_owned(),
+        }
+        .into());
+    }
     loop {
         // Place and queue under one lock, so the next dispatch counts this one.
         let (placed, id, rx, cloning) = {
@@ -1030,12 +1042,13 @@ pub(crate) async fn start_session(
             tracing::warn!(machine = %placed.machine, "placement: {w}");
         }
         let machine = placed.machine.clone();
-        // A clone first takes longer than a start (the agent allows it four minutes).
+        // A clone first takes longer than a start (`clone::START_BUDGET` on the agent).
         let wait = if cloning {
             state.settings.command_wait.max(CLONE_WAIT)
         } else {
             state.settings.command_wait
-        };
+        }
+        .min(deadline.saturating_duration_since(Instant::now()));
         let result = match state.await_result(id, rx, wait, true).await {
             Ok(result) => result,
             Err(CallError::Enqueue(e)) => return Err(e.into()),
