@@ -2547,13 +2547,13 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let config_dir = claude_config_dir
                 .unwrap_or_else(|| resolve_config_dir(None, |k| std::env::var(k).ok()));
             // A pool root URL is written in its normal form (`scheme://host[:port]`), so the
-            // status line's record below matches the profile and its probe hits `<url>/health`.
+            // record below matches the profile and the status line's probe hits `<url>/health`.
             let base_url = crate::claude_code::remote::normalize_url(&base_url).unwrap_or(base_url);
             let changed = agent::setup_claude_env(&config_dir, &base_url, token)?;
             // So the agent counts a profile using this pool as pooled.
             agent::profiles::record_setup_endpoint(&paths.fleet_dir(), &base_url)?;
-            // So a wrapped status line in this profile reports that pool (as after
-            // `connect --remote`), not this machine's (absent) one as `pool down`.
+            // So `doctor` checks that pool (as after `connect --remote`), not this machine's
+            // (absent) one.
             record_remote_profile(paths, &config_dir, &base_url);
             let verb = if changed { "updated" } else { "already set in" };
             println!("{verb} {}", config_dir.join("settings.json").display());
@@ -2564,7 +2564,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
 
 /// Record the profile at `config_dir` as pointed at the pool at `base_url`
 /// (`run/remote-profiles.json`). Best effort: a URL that is not a pool root, or a failed write,
-/// only costs the status line its pool segment.
+/// only costs `doctor` its check of that pool.
 fn record_remote_profile(paths: &Paths, config_dir: &std::path::Path, base_url: &str) {
     use crate::claude_code::remote;
     if remote::normalize_url(base_url).ok().as_deref() != Some(base_url) {

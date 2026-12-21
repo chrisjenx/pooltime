@@ -452,8 +452,8 @@ fn set_base_url(dir: &Path, from: &str, to: &str) -> bool {
     }
 }
 
-/// The status line's record of the profile at `dir` (`run/remote-profiles.json`), moved from
-/// pool `from` to `to`, so it reports the pool through the relay.
+/// The record of the profile at `dir` (`run/remote-profiles.json`), moved from pool `from` to
+/// `to`, so `doctor` checks the pool through the relay.
 fn move_record(paths: &crate::config::Paths, dir: &Path, from: &str, to: &str) {
     use crate::claude_code::remote;
     for r in remote::records(paths) {
@@ -463,7 +463,7 @@ fn move_record(paths: &crate::config::Paths, dir: &Path, from: &str, to: &str) {
                 ..r
             };
             if let Err(e) = remote::record(paths, r) {
-                tracing::debug!("inference relay: status line record not updated: {e:#}");
+                tracing::debug!("inference relay: remote pool record not updated: {e:#}");
             }
         }
     }
