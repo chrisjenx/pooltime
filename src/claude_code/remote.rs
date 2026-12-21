@@ -5,8 +5,10 @@
 //! A remote-pointed profile is *not* recorded in `config.toml`'s `[[profiles]]`: those are the
 //! profiles this machine's daemon keeps in sync (and `service uninstall` releases), and a local
 //! daemon must never pull a remote-pointed profile back to itself. It is recorded instead in
-//! `run/remote-profiles.json` (id, settings dir, base URL; never the token), which the status
-//! line and `doctor` read to know which pool to report on.
+//! `run/remote-profiles.json` (id, settings dir, base URL; never the token), which `doctor` reads
+//! to know which pool to report on. The status line does not: it takes the pool's address from the
+//! profile's own settings ([`pool_url`]), which Claude Code uses too, so a record that is missing
+//! or out of date can't make it report the wrong pool.
 //!
 //! The `env` override uses the same snapshot machinery as a local connect
 //! ([`super::settings_env::apply`]): the user's own values are saved once, so `--direct` (or a
@@ -15,11 +17,11 @@
 //! Reachability for the status line: the status line itself makes no network call (it runs on
 //! every refresh with a 150 ms budget). It reads `run/remote-health.json`; when that is older than
 //! [`PROBE_EVERY`] it starts a detached `pooltime statusline --probe-remote` (at most one per
-//! [`PROBE_EVERY`]), which checks each recorded pool's `/health` and rewrites the file.
+//! [`PROBE_EVERY`]), which checks the `/health` of each pool in use and rewrites the file.
 //!
 //! Nothing here logs or prints a token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -111,17 +113,6 @@ pub fn record(paths: &Paths, r: RemoteProfile) -> anyhow::Result<()> {
     save_records(paths, list)
 }
 
-/// Whether the profile of record `r` still points at `r.base_url` (a record outlives a hand edit
-/// or an older pooltime's connect; then it says nothing about the profile).
-pub fn still_points_there(r: &RemoteProfile) -> bool {
-    let home = crate::config::home_dir();
-    let p = Profile::from_dir(
-        &r.settings_dir,
-        home.as_deref().unwrap_or(Path::new("/nonexistent")),
-    );
-    current_route(&p) == Route::Pool(r.base_url.clone())
-}
-
 /// Forget profile `id`'s remote record; whether there was one.
 pub fn forget(paths: &Paths, id: &str) -> anyhow::Result<bool> {
     let _one = crate::config::config_write_lock();
@@ -171,6 +162,16 @@ pub fn current_route(p: &Profile) -> Route {
     {
         Some(u) => Route::Pool(u),
         None => Route::Direct,
+    }
+}
+
+/// The pool the profile at `dir` points at now, as its settings say (`scheme://host[:port]`);
+/// `None` when it points at none, or at a URL that can't be a pooltime's.
+pub fn pool_url(dir: &Path) -> Option<String> {
+    // The profile's id plays no part here, so neither does the home folder.
+    match current_route(&Profile::from_dir(dir, Path::new("/nonexistent"))) {
+        Route::Pool(u) => normalize_url(&u).ok(),
+        Route::Direct => None,
     }
 }
 
@@ -487,35 +488,80 @@ fn write_health_cache(paths: &Paths, map: &BTreeMap<String, CachedHealth>) -> an
     Ok(())
 }
 
-/// Check every recorded remote pool once and rewrite the health cache (what
-/// `pooltime statusline --probe-remote` runs).
-pub async fn probe_all_and_cache(paths: &Paths) -> anyhow::Result<()> {
-    let mut urls: Vec<String> = records(paths).into_iter().map(|r| r.base_url).collect();
-    urls.sort();
-    urls.dedup();
+/// How long a pool no longer probed stays in the health cache.
+const HEALTH_KEPT_SECS: i64 = 24 * 60 * 60;
+
+/// The pools to check: those the profiles at `dirs` and the recorded ones point at now, and a
+/// record's own URL when its profile says nothing.
+fn urls_to_probe(paths: &Paths, dirs: &[PathBuf]) -> BTreeSet<String> {
+    let recorded = records(paths)
+        .into_iter()
+        .map(|r| pool_url(&r.settings_dir).unwrap_or(r.base_url));
+    dirs.iter()
+        .filter_map(|d| pool_url(d))
+        .chain(recorded)
+        .collect()
+}
+
+/// Check every pool in use by the profiles at `dirs` or recorded, all at once, and update the
+/// health cache (what `pooltime statusline --probe-remote` runs).
+pub async fn probe_all_and_cache(paths: &Paths, dirs: &[PathBuf]) -> anyhow::Result<()> {
+    let urls = urls_to_probe(paths, dirs);
     if urls.is_empty() {
         return Ok(());
     }
     let http = http_client()?;
-    let mut map = BTreeMap::new();
-    for url in urls {
-        let h = probe_health(&http, &url).await;
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let checks = futures_util::future::join_all(urls.into_iter().map(|url| {
+        let http = &http;
+        async move {
+            let h = probe_health(http, &url).await;
+            (url, h)
+        }
+    }))
+    .await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    // Another profile's probe may know pools this one doesn't.
+    let mut map = read_health_cache(paths);
+    map.retain(|_, c| now - c.at <= HEALTH_KEPT_SECS);
+    for (url, h) in checks {
         map.insert(url, CachedHealth::from_health(&h, now));
     }
     write_health_cache(paths, &map)
+}
+
+/// The profiles whose pool the status line may be asked about: the one this process runs in
+/// (`$CLAUDE_CONFIG_DIR`, else `~/.claude`), and those under the home folder showing pooltime's status line.
+fn status_line_dirs() -> Vec<PathBuf> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    let mut dirs = vec![std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| home.join(".claude"), PathBuf::from)];
+    dirs.extend(
+        super::discover(&home)
+            .into_iter()
+            .filter(|p| {
+                read_top_key(&p.settings_json, "statusLine")
+                    .is_some_and(|v| super::statusline::is_wrapper(&v, &p.id))
+            })
+            .map(|p| p.settings_dir),
+    );
+    dirs
 }
 
 /// What `pooltime statusline --probe-remote` runs: [`probe_all_and_cache`] on its own runtime,
 /// bounded so a hung name lookup (a blocking thread) cannot keep probes piling up. Called outside
 /// any runtime.
 pub fn probe_remote_now(paths: &Paths) -> anyhow::Result<()> {
+    probe_now(paths, &status_line_dirs())
+}
+
+fn probe_now(paths: &Paths, dirs: &[PathBuf]) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     // The timeout is built inside the runtime: its timer needs the runtime's time driver.
     let _ = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(20), probe_all_and_cache(paths)).await
+        tokio::time::timeout(Duration::from_secs(20), probe_all_and_cache(paths, dirs)).await
     });
     rt.shutdown_timeout(Duration::from_secs(1));
     Ok(())
@@ -538,20 +584,25 @@ pub fn segment(cache: &BTreeMap<String, CachedHealth>, base_url: &str, now: i64)
     }
 }
 
-/// Start a detached `pooltime statusline --probe-remote` when the last one started more than
-/// [`PROBE_EVERY`] ago (or never). Best effort: any failure means no probe this time.
-pub fn maybe_spawn_probe(paths: &Paths, now: std::time::SystemTime) {
+/// Whether a probe is due (the last one started more than [`PROBE_EVERY`] ago, or never), taking
+/// this round when it is, so concurrent status lines start one probe between them.
+fn claim_probe(paths: &Paths, now: std::time::SystemTime) -> bool {
     let stamp = paths.run.join(PROBE_STAMP);
     let due = std::fs::metadata(&stamp)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| now.duration_since(t).ok())
         .is_none_or(|age| age >= PROBE_EVERY);
-    if !due {
-        return;
-    }
-    // Claim this round first, so concurrent status lines start one probe between them.
-    if crate::fsutil::atomic_write_relaxed(&stamp, b"", 0o600).is_err() {
+    // A machine that never ran a pool may have no `run/` yet.
+    due && crate::fsutil::create_private_dir(&paths.run).is_ok()
+        && crate::fsutil::atomic_write_relaxed(&stamp, b"", 0o600).is_ok()
+}
+
+/// Start a detached `pooltime statusline --probe-remote` for the profile at `dir` (it checks the
+/// others' pools too) when one is due ([`claim_probe`]). Best effort: any failure means no probe
+/// this time.
+pub fn maybe_spawn_probe(paths: &Paths, dir: &Path, now: std::time::SystemTime) {
+    if !claim_probe(paths, now) {
         return;
     }
     let Ok(bin) = std::env::current_exe() else {
@@ -561,6 +612,7 @@ pub fn maybe_spawn_probe(paths: &Paths, now: std::time::SystemTime) {
     let _ = std::process::Command::new(bin)
         .args(["statusline", "--probe-remote"])
         .env("POOLTIME_HOME", &paths.home)
+        .env("CLAUDE_CONFIG_DIR", dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -844,7 +896,7 @@ mod tests {
             },
         )
         .unwrap();
-        probe_remote_now(&paths).unwrap();
+        probe_now(&paths, &[]).unwrap();
         let cache = read_health_cache(&paths);
         let c = cache.get(&url).expect("the probe wrote the pool's check");
         assert!(!c.ok);
@@ -912,10 +964,51 @@ mod tests {
         let (_d, paths, user) = home();
         let p = profile(&user, ".claude-personal", json!({}));
         point_remote(&paths, &p, &url, "RIGHT", None).unwrap();
-        probe_all_and_cache(&paths).await.unwrap();
+        probe_all_and_cache(&paths, &[]).await.unwrap();
         let cache = read_health_cache(&paths);
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         assert_eq!(segment(&cache, &url, now), "pool 2/3 · remote");
+    }
+
+    #[test]
+    fn a_probe_is_claimed_once_per_round_even_with_no_run_folder_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("fresh"));
+        assert!(claim_probe(&paths, std::time::SystemTime::now()));
+        let now = std::time::SystemTime::now() + Duration::from_secs(1);
+        assert!(!claim_probe(&paths, now));
+        assert!(claim_probe(&paths, now + PROBE_EVERY * 2));
+    }
+
+    /// A record naming another folder and an old address (as a test run once left behind) does not
+    /// hide the pool the profile really uses.
+    #[tokio::test]
+    async fn the_profiles_own_address_is_probed_whatever_the_record_says() {
+        let url = fake_pool("RIGHT").await;
+        let (_d, paths, user) = home();
+        let p = profile(
+            &user,
+            ".claude-personal",
+            json!({"env": {"ANTHROPIC_BASE_URL": format!("{url}/")}}),
+        );
+        record(
+            &paths,
+            RemoteProfile {
+                id: p.id.clone(),
+                settings_dir: user.join("gone"),
+                base_url: "http://127.0.0.1:9".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(pool_url(&p.settings_dir).as_deref(), Some(url.as_str()));
+        probe_all_and_cache(&paths, &[p.settings_dir])
+            .await
+            .unwrap();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(
+            segment(&read_health_cache(&paths), &url, now),
+            "pool 2/3 · remote"
+        );
     }
 
     #[tokio::test]

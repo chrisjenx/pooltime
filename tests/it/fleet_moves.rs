@@ -278,7 +278,6 @@ async fn move_returns_202_with_id() {
             session_id: SID.into(),
             to: "mini-1".into(),
             force: false,
-            deps: false,
             rsync: false,
             tree: true,
             git: Some(GitPlan {
@@ -318,9 +317,9 @@ async fn move_returns_202_with_id() {
 }
 
 #[tokio::test]
-async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry_them() {
+async fn with_no_target_placement_picks_and_an_older_agents_move_deps_is_not_asked_for() {
     let (f, laptop, mini, view) = fleet(true).await;
-    // Both machines carry dependencies.
+    // Both machines are older ones that would carry files from outside the checkout.
     for (token, name) in [(&laptop, "laptop"), (&mini, "mini-1")] {
         let mut r = mover(name, true);
         r.capabilities.push("move_deps".into());
@@ -339,7 +338,6 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
             session_id: SID.into(),
             to: "mini-1".into(),
             force: false,
-            deps: true,
             rsync: false,
             tree: true,
             git: Some(GitPlan {
@@ -365,7 +363,7 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
 fn rsync_mover(name: &str, allow_from: &[&str]) -> MachineReport {
     let mut r = mover(name, true);
     r.capabilities
-        .extend(["move_deps", "ssh", "move_rsync"].map(String::from));
+        .extend(["ssh", "move_rsync"].map(String::from));
     r.ssh_host_key = Some(pooltime::fleet::ssh::hostkey::public_from_bytes([3; 32]));
     r.ssh_allow_from = allow_from.iter().map(|a| a.to_string()).collect();
     r
@@ -384,11 +382,10 @@ async fn files_go_with_rsync_only_when_both_ends_can_and_the_target_takes_shells
     let (f, laptop, mini, view) = fleet(true).await;
     f.report(&laptop, &rsync_mover("laptop", &[])).await;
     f.report(&mini, &rsync_mover("mini-1", &[])).await;
-    let FleetCommand::MoveStart { rsync, deps, .. } = start_of(&f, &laptop, &mini, &view).await
-    else {
+    let FleetCommand::MoveStart { rsync, .. } = start_of(&f, &laptop, &mini, &view).await else {
         panic!("not a start");
     };
-    assert!(rsync && deps);
+    assert!(rsync);
 
     // The target takes shells only from another machine: the pack.
     let (f, laptop, mini, view) = fleet(true).await;

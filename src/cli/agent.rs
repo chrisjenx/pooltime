@@ -105,12 +105,14 @@ pub enum AgentCmd {
         /// (`.ssh`, `.config`, `.claude*`, …) are refused.
         #[arg(long = "share-hidden", value_name = "DIR")]
         share_hidden: Vec<String>,
-        /// The colour new sessions in a folder (or anywhere under it, git worktrees included)
-        /// get when they have none, e.g. `--project-color ~/git/example-app=green`: red, blue,
-        /// green, yellow, purple, orange, pink or cyan, as `/color` takes them. The deepest
-        /// folder wins; a colour a session already has, or that its user reset, is left alone.
-        /// Repeatable; replaces the list. `""` clears it.
-        #[arg(long = "project-color", value_name = "DIR=COLOR")]
+        /// The colour new sessions in a project (git worktrees included) get when they have none,
+        /// e.g. `--project-color ~/git/example-app=green`: red, blue, green, yellow, purple,
+        /// orange, pink or cyan, as `/color` takes them. A repo, given by its folder or its
+        /// remote (`github.com/acme/app`), is known by its remote, so wherever another machine
+        /// keeps it; any other folder by its path. The deepest match wins; a colour a session
+        /// already has, or that its user reset, is left alone. Repeatable; replaces the list.
+        /// `""` clears it.
+        #[arg(long = "project-color", value_name = "PROJECT=COLOR")]
         project_colors: Vec<String>,
         /// What this machine is for: `heavy` (the default: a desktop or mini) or `light` (a
         /// laptop: heavy projects go elsewhere while a heavy machine has room, light ones
@@ -428,8 +430,8 @@ fn set_share_hidden(
     Ok(())
 }
 
-/// Colour sessions by folder: `DIR=COLOR` entries (replacing the list; a single `""` clears
-/// it), each folder `~`-expanded and resolved and each colour checked. Refused, leaving `cfg` as
+/// Colour sessions by project: `PROJECT=COLOR` entries (replacing the list; a single `""` clears
+/// it), each a repo by its remote or a folder resolved, and each colour checked. Refused, leaving `cfg` as
 /// it was, when one is not valid.
 fn set_project_colors(cfg: &mut AgentConfig, entries: Vec<String>) -> anyhow::Result<()> {
     if entries.len() == 1 && entries[0].is_empty() {
@@ -439,13 +441,16 @@ fn set_project_colors(cfg: &mut AgentConfig, entries: Vec<String>) -> anyhow::Re
     let mut colors = std::collections::BTreeMap::new();
     for e in entries {
         let (dir, color) = agent::colors::parse_project_color(&e)?;
+        if colors.get(&dir).is_some_and(|c| c != color) {
+            anyhow::bail!("--project-color: two colours for {dir}");
+        }
         colors.insert(dir, color.to_owned());
     }
     cfg.colors = colors;
     Ok(())
 }
 
-/// One line saying which folders colour their sessions.
+/// One line saying which projects colour their sessions.
 fn describe_project_colors(cfg: &AgentConfig) -> String {
     if cfg.colors.is_empty() {
         return "no default session colours".into();
@@ -2565,13 +2570,13 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             let config_dir = claude_config_dir
                 .unwrap_or_else(|| resolve_config_dir(None, |k| std::env::var(k).ok()));
             // A pool root URL is written in its normal form (`scheme://host[:port]`), so the
-            // status line's record below matches the profile and its probe hits `<url>/health`.
+            // record below matches the profile and the status line's probe hits `<url>/health`.
             let base_url = crate::claude_code::remote::normalize_url(&base_url).unwrap_or(base_url);
             let changed = agent::setup_claude_env(&config_dir, &base_url, token)?;
             // So the agent counts a profile using this pool as pooled.
             agent::profiles::record_setup_endpoint(&paths.fleet_dir(), &base_url)?;
-            // So a wrapped status line in this profile reports that pool (as after
-            // `connect --remote`), not this machine's (absent) one as `pool down`.
+            // So `doctor` checks that pool (as after `connect --remote`), not this machine's
+            // (absent) one.
             record_remote_profile(paths, &config_dir, &base_url);
             let verb = if changed { "updated" } else { "already set in" };
             println!("{verb} {}", config_dir.join("settings.json").display());
@@ -2582,7 +2587,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
 
 /// Record the profile at `config_dir` as pointed at the pool at `base_url`
 /// (`run/remote-profiles.json`). Best effort: a URL that is not a pool root, or a failed write,
-/// only costs the status line its pool segment.
+/// only costs `doctor` its check of that pool.
 fn record_remote_profile(paths: &Paths, config_dir: &std::path::Path, base_url: &str) {
     use crate::claude_code::remote;
     if remote::normalize_url(base_url).ok().as_deref() != Some(base_url) {
@@ -2779,6 +2784,9 @@ mod tests {
             assert!(err.is_err(), "{bad} accepted");
             assert_eq!(c.colors.len(), 2);
         }
+        // Two colours for one project: which one is meant can't be told.
+        let twice = vec!["github.com/a/b=red".into(), "github.com/a/b=blue".into()];
+        assert!(set_project_colors(&mut c, twice).is_err());
         // Replaced, then cleared.
         set_project_colors(&mut c, vec!["/x/b=blue".into()]).unwrap();
         assert_eq!(

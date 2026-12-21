@@ -80,11 +80,6 @@ pub mod capability {
     /// Moves a session to another machine ([`super::Command::MoveStart`] and the commands after
     /// it); only listed on a Claude Code version the move is tested with.
     pub const MOVE: &str = "move";
-    /// A moved session's dependencies outside its checkout go with it: home folders it uses,
-    /// its project memory and rules (packed), and its secrets (restored here from Bitwarden's
-    /// Deploy collection, never packed). A source is asked to carry them
-    /// ([`super::Command::MoveStart`]'s `deps`) only when both ends list it.
-    pub const MOVE_DEPS: &str = "move_deps";
     /// A moved session's files go straight from the source to the target with `rsync` over
     /// fleet SSH (through the server's relay, [`SSH`]), only the manifest through the server as
     /// a pack; the whole pack stays the fallback. Listed when `[shell]` is on and `rsync` and
@@ -2140,11 +2135,8 @@ pub struct MoveEstimate {
     pub files_bytes: u64,
     /// The conversation's files (written in the profile's folder, in the home folder).
     pub conversation_bytes: u64,
-    /// About how big the pack would be, compressed, without home folders (they are fitted in).
+    /// About how big the pack would be, compressed.
     pub pack_bytes: u64,
-    /// The home folders the session uses that would go (carried when both ends carry
-    /// dependencies, and only those that fit the pack or rsync's limit).
-    pub deps_bytes: u64,
     /// The repo's git objects: what a clone on the target would take, about.
     pub repo_bytes: u64,
 }
@@ -2460,10 +2452,6 @@ pub enum Command {
         to: String,
         #[serde(default)]
         force: bool,
-        /// Carry what the session depends on outside its checkout: the target lists
-        /// [`capability::MOVE_DEPS`].
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        deps: bool,
         /// Copy the files to the target with `rsync` over fleet SSH, the pack only the
         /// fallback: both ends list [`capability::MOVE_RSYNC`] and the target takes shells from
         /// the source.
@@ -2486,9 +2474,6 @@ pub enum Command {
         move_id: String,
         session_id: String,
         to: String,
-        /// The home folders it uses would go too ([`capability::MOVE_DEPS`] on both ends).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        deps: bool,
         /// The files would go with rsync ([`capability::MOVE_RSYNC`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rsync: bool,
@@ -2946,7 +2931,6 @@ mod tests {
                 session_id: "s1".into(),
                 to: "mini-1".into(),
                 force: true,
-                deps: true,
                 rsync: true,
                 tree: true,
                 git: Some(GitPlan {
@@ -3015,20 +2999,16 @@ mod tests {
             assert!(v.get(key).is_none(), "{key}");
         }
         let Command::MoveStart {
-            force,
-            deps,
-            rsync,
-            tree,
-            ..
+            force, rsync, tree, ..
         } = serde_json::from_value(
-            json!({"kind": "move_start", "move_id": "m0123456789abcdef", "session_id": "s1", "to": "mini-1"}),
+            json!({"kind": "move_start", "move_id": "m0123456789abcdef", "session_id": "s1", "to": "mini-1", "deps": true}),
         )
         .unwrap() else {
             panic!("not a move_start");
         };
         assert!(
-            !force && !deps && !rsync && !tree,
-            "an older server's start carries nothing more"
+            !force && !rsync && !tree,
+            "an older server's start carries nothing more, and its `deps` is ignored"
         );
     }
 

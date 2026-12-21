@@ -145,8 +145,7 @@ pub(crate) fn start_move(
         let to = match placement::parse_target(named_to) {
             Target::Machine(m) => m.to_owned(),
             Target::Auto => {
-                // Among the machines with the repo or that can clone it, those that carry a
-                // session's dependencies first.
+                // Among the machines with the repo or that can clone it.
                 let profile = session.profile.clone();
                 let allowed = |r: &crate::fleet::proto::MachineReport| {
                     r.machine != from
@@ -155,13 +154,9 @@ pub(crate) fn start_move(
                             .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
                 };
                 let movers = [&[capability::MOVE][..], &V2].concat();
-                let with_deps = [&movers[..], &[capability::MOVE_DEPS]].concat();
-                match reg.place_move(&repo, &with_deps, now, &allowed) {
+                match reg.place_move(&repo, &movers, now, &allowed) {
                     Ok(p) => p.machine,
-                    Err(_) => match reg.place_move(&repo, &movers, now, &allowed) {
-                        Ok(p) => p.machine,
-                        Err(e) => return Err(too_old_among(&reg, None, now, &allowed, e.into())),
-                    },
+                    Err(e) => return Err(too_old_among(&reg, None, now, &allowed, e.into())),
                 }
             }
             requested => {
@@ -234,9 +229,6 @@ pub(crate) fn start_move(
                 )));
             }
         }
-        let deps = [&from, &to]
-            .iter()
-            .all(|m| reg.has_capability(m, capability::MOVE_DEPS));
         // The files go over SSH when both ends can and the target takes shells from the
         // source; otherwise (and whenever that fails) as the whole pack.
         let rsync = [&from, &to]
@@ -262,7 +254,6 @@ pub(crate) fn start_move(
             clone,
             SystemTime::now(),
         );
-        rec.deps = deps;
         rec.rsync = rsync;
         rec.tree = true;
         // The commits go with git. The routes trust allows are what the check probes (the

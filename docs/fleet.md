@@ -302,7 +302,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--profile DIR` | a Claude Code profile the agent serves, e.g. `~/.claude-work` (repeatable; replaces the list; the first is the default). `""` clears it. See [Profiles](#profiles) |
 | `--trust` | also mark the `--repo` repos trusted in Claude Code (as `agent trust`). Without it, `agent set` names the repos still untrusted |
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
-| `--project-color DIR=COLOR` | the colour new sessions in a folder, or anywhere under it, get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by folder](#default-colours-by-folder) |
+| `--project-color PROJECT=COLOR` | the colour new sessions in a repo (its folder, or its remote like `github.com/acme/app`) or in any other folder get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by project](#default-colours-by-project) |
 
 A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
 `pooltime agent trust NAME ...` (or `--all` for every `--repo`) accepts it for each repo in every
@@ -879,26 +879,34 @@ machine that has it (the hint line says `any machine (laptop lacks the repo)`). 
 session would go to doesn't serve the profile the view shows, the hint line says so in amber
 before you press `Enter`. The session is selected in the list once its machine reports it.
 
-### Default colours by folder
+### Default colours by project
 
 Claude Code colours a session with `/color NAME`, and agent view tints its name with it. The agent can
-give every session in a project folder a colour of its own, without anyone typing `/color`:
+give every session in a project a colour of its own, without anyone typing `/color`:
 
 ```sh
 pooltime agent set --project-color ~/git/example-app=green --project-color ~/git/example-tool=blue
 ```
 
-That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
+That is `[colors]` in `agent.toml`. A repo is kept by its git remote, so it is the same project on
+every machine, wherever each keeps it; a folder that isn't a repo's top folder is kept by its path
+(`~`-expanded and resolved). A remote works on the command line too
+(`--project-color github.com/acme/example-app=green`):
 
 ```toml
 [colors]
-"/Users/me/git/example-app" = "green"
-"/Users/me/git/example-tool" = "blue"
+"github.com/acme/example-app" = "green"
+"/Users/me/notes" = "blue"
 ```
 
-- A session matches when its working folder or project folder is the folder or anywhere under it,
-  so git worktrees inside the repo (`.claude/worktrees/x`) match too. Folders are compared whole:
-  `example-app-2` is not under `example-app`. The deepest matching folder wins.
+- A session matches a repo when its working folder or project folder is in a checkout of it, git
+  worktrees included, and a folder when it is that folder or anywhere under it (compared whole:
+  `example-app-2` is not under `example-app`). The deepest match wins, so a folder inside a repo can
+  have a colour of its own, and so can a submodule or a clone inside it.
+- A repo with no `origin`, or one whose remote has no full host name (an ssh alias like
+  `github-work:acme/app`), is kept by its folder like any other.
+- Folders set before repos were kept by remote stay as they are; run the command again to store
+  them by repo. Machines on an older pooltime ignore the repo entries until they update.
 - The colour is set once, the first time the agent sees a session without one, in every profile the
   agent serves (each in its own settings folder). It is stored where `/color` stores it (`color` in
   the session's `jobs/<id>/state.json`), so agent view, the session's prompt bar and pooltime's own
@@ -906,13 +914,13 @@ That is `[colors]` in `agent.toml` (folders `~`-expanded and resolved):
 - A colour a session already has is never replaced, and a session whose colour you reset
   (`/color default`) is not coloured again: the agent remembers which sessions it has handled in
   `fleet/session-colors.json` (the newest 5,000).
-- A running agent picks up changed folders within seconds, no restart needed.
-- With [config sync through the fleet server](#through-the-fleet-server) on, the folders are the
-  same on every machine: set them on any machine and the others follow, so a session gets its
-  colour wherever it starts. Home paths are swapped for each machine's own home
-  (`~/git/example-app` on the laptop is `~/git/example-app` on a mini whatever its user is called);
-  a folder outside home is shared as it is. Folders set on different machines merge, and a
-  machine that first syncs keeps its own folders too (the fleet's colour wins where both name one).
+- A running agent picks up a change within seconds, no restart needed.
+- With [config sync through the fleet server](#through-the-fleet-server) on, the colours are the same
+  on every machine: set them on any machine and the others follow, so a session gets its colour
+  wherever it starts. Folders under home are fitted to each machine's own home, but a machine that
+  keeps such a folder somewhere else doesn't match it (a repo it does). Projects set on different
+  machines merge, and a machine that first syncs keeps its own too (the fleet's colour wins where
+  both name one).
 
 ### Quick reply, pins, order, removal
 
@@ -1347,9 +1355,7 @@ and 16 hex digits, printed when the move starts): a session's row is gone while 
 offline. With no target, the server picks the machine by the placement rules
 ([Targeting and grouping](#targeting-and-grouping)) among all online machines that can move
 sessions and serve its profile, never the session's own, as it does for a new session, except
-that a machine that can clone the repo counts as a named one does, and the machines whose agents
-carry a session's dependencies (below) come first. `@remote` /
-`@local` pick a machine by the same rules among the online machines at that location. Tag a machine with `pooltime agent set --location
+that a machine that can clone the repo counts as a named one does. `@remote` / `@local` pick a machine by the same rules among the online machines at that location. Tag a machine with `pooltime agent set --location
 local|remote` (see [New sessions](#new-sessions)): the laptop is `local` once you say so, a
 headless install is `remote`. In `pooltime view`, `Ctrl+G` on a session opens a picker with
 `@remote`, `@local` and each machine that can take it, with its load; `Enter` moves. While the
@@ -1404,16 +1410,15 @@ record on each agent, so a restart of either carries on or aborts cleanly.
 2. **Check.** The move starts at **checking**, and nothing is said to the session or stopped
    yet. The source checks its side first: the checkout's refusals (see **What is refused** below), the
    session's folder and transcript, where the repo comes from, and an estimate of what the move
-   writes (the conversation, the work tree's git-ignored files, its changes, the home folders
-   it uses, and the repo's size for a clone). Then the target checks, changing nothing: that the
+   writes (the conversation, the work tree's git-ignored files, its changes, and the repo's size
+   for a clone). Then the target checks, changing nothing: that the
    repo is there or can be cloned (and the folder a clone goes in can be written); where the
    session would go (back to its old checkout, the main checkout when it is on the session's
    branch and clean, or a new worktree `.claude/worktrees/<name>`: named after the branch when
    the main checkout is on it, else the name it had on the source unless that is taken here) and,
    for a new worktree, that `.claude/worktrees` can be written;
    that the volumes have room: the checkout's for the files and a clone, the home folder's for
-   the conversation and the home folders that would go (those a pack would leave out don't
-   count), each with 512 MiB to spare (one volume counts them together); git 2.31 or newer;
+   the conversation, each with 512 MiB to spare (one volume counts them together); git 2.31 or newer;
    `claude --version` in the range moving is tested on; that the session's profile is served
    there; and the move's size against the pack's 200 MiB limit when its files would go as a pack
    (no rsync, or over rsync's 10 GiB): over it blocks (the whole work tree is measured, so the
@@ -1683,10 +1688,7 @@ never blocks the move: when no way works, it says the commits will go in the pac
 check's answer the move tries ssh, then the bundle in the pack, then the git remote.
 
 **With rsync, the limit is 10 GiB in all** (the code bundle, the conversation, the git-ignored
-files, the home folders, memory and rules, before compression), and none of the pack's smaller
-caps apply: no 1 GiB for home folders, no 20 MiB for memory or
-rules, and no home folder left out to fit 200 MiB. Past 10 GiB the biggest home folders are left
-out (and said) until the rest fits; still over, the move sends the pack instead.
+files, before compression); over it, the move sends the pack instead.
 
 **What is refused.** Before the session is told to wind down, and again when it packs, the source
 checks its checkout and refuses when the folder is in no git checkout, when the checkout is in the
@@ -1799,151 +1801,43 @@ its file at the stop, so no other session there runs them meanwhile, and go back
 fails or is aborted. A self-paced loop's pending wake-up (`ScheduleWakeup`) is not carried: the
 session is told to schedule it again.
 
-**What it uses outside its checkout.** A session often depends on more than its repo: a state
-folder in the home folder, a key file a tool of the repo reads, keys of a shared env file it
-sources, its project memory. When both machines' agents can (the `move_deps` capability; an older
-agent on either end moves as before), all of it goes with the session, with nothing for the
-session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-dependencies.md`.
+**Nothing outside the work tree moves.** A move carries the session's work tree and commits, its
+conversation (Claude Code's own files for the session) and its schedules, and nothing else. It
+never copies, restores or renames anything outside the work tree: not `/tmp`, the job's tmp
+folder, folders or env files in the home folder, tools or toolchains. Such files are often one
+machine's own (a Mac's are no use on a Linux machine), so they are installed or rebuilt where they
+are needed. The wind-down message says so, and asks the session to copy what it still needs of its
+own from outside into `.scratch/` at the checkout's top (with a `.gitignore` containing `*`), which
+moves with it. Never secrets, which it names in its handover, nor git clones, which it pushes. What
+must last it saves to git, the issue or PR, or the project's storage. The resume note says again
+that files outside the work tree did not come.
 
-- **Home folders.** The source reads the session's transcript: the paths of its Read, Write,
-  Edit, Glob and Grep calls and the path words of its Bash commands (following `cd` and
-  `source`). Each path in the home folder is rolled up to its folder directly in it
-  (`~/.foo/results/x` → `~/.foo/`; under `~/.config/`, `~/.local/share/` and `~/.local/state/`
-  one level deeper, `~/.config/<app>/`). Only hidden folders are carried; never other repos,
-  Claude Code's folders (`~/.claude*`, and any profile folder the agent serves whatever its
-  name), `~/.pooltime`, credential folders (`~/.ssh`, `~/.aws`, `~/.gnupg`, …), `~/Library`, the
-  trash, caches, package managers, toolchains and their data (`~/.cache`, `~/.cargo`,
-  `~/.gradle`, `~/.npm`, `~/.m2`, `~/.conda`, `~/.ollama`, `~/.local/share/uv`, …), virtual
-  machines (`~/.minikube`, `~/.vagrant.d`, `~/.wine`), shell, editor and browser settings
-  (`~/.zsh`, `~/.config/fish`, `~/.config/nvim`, `~/.vscode`, `~/.mozilla`, …), what starts at
-  login (`~/.config/autostart`, `~/.config/systemd`), nor the logins of command line tools
-  (`gh`, `gcloud`, `sops` and `age`, `glab-cli`, `doctl`, `railway`, `wrangler`, `fly`,
-  `netlify`, `heroku`, `stripe`, `kaggle`, `turborepo`, …, under `~/.config` or in their own
-  `~/.<tool>`). Inside a carried folder, `node_modules`, `.venv`, `__pycache__` and nested
-  checkouts stay. The files keep their modes (less group/other write). In a pack, at most 1 GiB
-  in all, and the pack must fit the server's 200 MiB limit once compressed: before the session is
-  told anything, the biggest folders are left out until the rest fits, and said; the move goes on
-  (the secrets in a folder left out are still restored: they cost the pack nothing). With rsync,
-  every folder goes, within the move's 10 GiB (above).
-  On the target they are merged in at the same paths, only inside the folders the move carries: a
-  file missing there is written, one older there replaced (the old copy, its mode and time too,
-  is kept in `<agent folder>/moves/<move id>.replaced/` until the record goes, a week), one newer
-  there kept.
-  Nothing on the source is deleted at move time. Its copy of a carried folder is left alone
-  until the target has it: the source acts only when the server tells it the session runs on
-  the target, which a target reaches only after it has put the folders back (a failed restore
-  fails the move first). Then, so that a session started later on the source doesn't work
-  from the old copy (a crawl's politeness ledger, say):
-  - a folder nothing on the source uses and that holds only the files the move carried, none
-    changed since, is renamed `<name>.moved-<YYYYMMDD>` (`-2`, `-3`… when that name is taken),
-    as in `~/.example-state.moved-20261220/`;
-  - a folder something uses, or that holds anything the move left there (its secrets, private
-    files, links, `node_modules` or a nested checkout, a file written since), stays where it is.
-
-  "Uses" means: a session in any Claude Code profile the agent serves works in it or its
-  transcript shows it used it (read as above), or a process has its folder or a file open
-  inside it (`lsof +D`). The moved session counts too once it runs on the source again, and a
-  session that came back with a newer move leaves the folders alone. When pooltime can't tell
-  (a profile's sessions can't be listed, a transcript can't be read, `lsof` is missing, fails or
-  takes over 30 s), the folder counts as used. An old stopped session whose transcript is gone
-  doesn't count: it can't be resumed with its history. Not seen: a process idle now that only
-  opens the folder later, and a cron job or other scheduled script that uses it.
-
-  Either way a `.pooltime-moved` file in it says, in JSON, which machine the session went to,
-  when (RFC 3339, UTC) and the move's id (a later move never carries that file). Links are
-  never followed, and a folder that is a link, sits under one, is not yours, or is a folder a
-  move never carries is left as it is. The source's last step says what it did ("~/.example-state/
-  was renamed ~/.example-state.moved-20261220/ here, its session's copy is on mini-1 (removed
-  after 14 days)", or "… stays here, marked as moved to mini-1 (a session or a process here uses it)").
-  The agent removes a renamed folder 14 days after the time in its marker (it looks when it
-  starts and then once an hour), and only one whose `.pooltime-moved` pooltime wrote for that
-  folder's rename: a folder so named without one is never removed. Nor is one that something
-  uses (as above), or in which anything was written or changed after the rename: the log says
-  why it was kept. To keep the old copy, rename it back or delete the marker.
-- **Project memory and rules.** The session's `projects/<slug>/memory/` (every different copy
-  under the slugs of the repo's main checkout, its checkout and its folder) and the profile's
-  `rules/` go too, the memory into the folder Claude Code uses for the repo's path on the target.
-  Neither side loses an entry: a file missing there is written, the same one left, and one that
-  differs is kept. The session's copy of a memory file is written beside it as
-  `<name>.from-<machine>.md` (one per source machine, updated by a later move) with a line
-  pointing at it added to the target's `MEMORY.md`; `MEMORY.md` itself gets the session's lines
-  it lacks, never replaced. The session's copy of a rule goes to `rules.from-<machine>/` in the
-  profile folder, outside `rules/`, so only the target's own rules apply; the note says where. Config sync carries rules, and memory of the repos it knows, only when
-  `[share]` is on; carrying them here as well changes nothing when they are already equal.
-- **Secrets never travel over the fleet.** A file in a carried folder that pooltime treats as
-  sensitive (a key, `.env`, credentials, …) is a secret, whatever its mode. So is a private one
-  (no group or other access) holding key material in its first 4 KiB (`-----BEGIN `,
-  `AGE-SECRET-KEY-`, a PuTTY key, `"private_key"`, `"refresh_token"`, `"access_token"`), or
-  named like a key (`*.key`, `*_key`, `*-key`, `api_key`, `apikey`, `*.pem` and other key stores,
-  `id_*`, or a word `token`, `secret`, `credential`, `password`, `passwd` or `signing` in its
-  name; `hotkeys.json` or `author.txt` are not) and looking like one (bytes that are not text,
-  or one word of 16 to 1024 key characters). These are left on the source, never required:
-  - a file named like a key (the words above, and `creds`, `pass`, `pwd`, `auth`, `oauth`,
-    `session`, `cookie` and `jwt`) or holding key material that is not one of those (readable by
-    others, or not key-shaped), whatever else it holds;
-  - a private file that looks like a raw key, whatever its name (an image, a PDF, an SQLite
-    database or its log, or a compressed file does not);
-  - any file, whatever its mode, holding a credential anywhere in it: any PEM block
-    (`-----BEGIN`), `PRIVATE KEY`, `Bearer `, a GitHub, GitLab, Slack, npm, Hugging Face,
-    Google or AWS token or key (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`,
-    `glpat-`, `xoxb-`, `xoxp-`, `xoxa-`, `xoxe-`, `xapp-`, `npm_`, `hf_`, `ya29.`, `AIza`,
-    `AKIA`, `ASIA`), an `sk-` or `sk_live_` key, a JWT, or a JSON key `"access_token"`,
-    `"refresh_token"`, `"client_secret"`, `"id_token"`, `"password"`, `"api_key"`, `"apiKey"`,
-    `"accessToken"`, `"refreshToken"`, `"clientSecret"` or `"idToken"`;
-  - a file that can't be read all through.
-
-  A store that only works whole goes whole or stays whole, never half of it: an SQLite database
-  with its `-wal`, `-shm` and `-journal` files, or a LevelDB folder (`CURRENT` and a
-  `MANIFEST-*`). Its files are judged by the credentials they hold, not by how they look, and
-  when any of them is left, all of them are.
-
-  Every other file goes with the session, private ones still private, whatever it is (a ledger,
-  a cached page, a script, a config): a file's mode says nothing about what it holds. The search
-  has limits. It doesn't find text stored as UTF-16, text inside a compressed store (gzip,
-  LevelDB, an archive), or a credential split across an SQLite database's overflow pages. The
-  note lists every file left as a private file left on the source.
-  Secrets are not packed, nor copied with rsync. Neither is an env file the session sources or reads
-  (`~/.infra.env`, `.env`, `*.env`, `.envrc`). Instead the target restores them from Bitwarden's
-  `Deploy` collection through its own `pooltime secrets` login ([secrets.md](secrets.md)): a file
-  at the same path, mode 0600, from the item `file:~/<path>`; an env file at the same path with
-  only the keys the session uses (named in its commands, its repo's tracked files or the carried
-  folders' scripts) that the target's copy lacks, added in one marked block, the file's other
-  lines untouched, 0600. An env file there that is a link (stow, chezmoi) gets the keys in its
-  real file when that is in the home folder, in no place a move never writes; otherwise its keys
-  are not restored, and the note says so (the move goes on). A target that already has the file,
-  or the keys, keeps its own. Values never enter a transcript, a log, argv or the pack. When the
-  source can read Deploy too, it compares the keys the session uses with Deploy's, by hash in
-  memory, before the session is told anything (never waiting for another `bw` user, and for 20
-  seconds at most), and the note names those whose value differs. When it can't (no login there,
-  `bw` busy, an error, too slow), the note says the keys were not compared.
-- **Missing from Deploy.** Before it unpacks anything, the target checks Deploy. When something
-  is missing, the move fails before its commit (the session carries on at the source) and says
-  what by name, never by value, with the one command that adds exactly those from the files on
-  the source machine with your own Bitwarden (it unlocks Bitwarden itself, and locks it again),
-  for example:
-
-  ```
-  pooltime secrets add Deploy --env '~/.infra.env:API_TOKEN,DB_URL' --file '~/.app-state/signing.key'
-  ```
-
-  Then move the session again. A target without a `pooltime secrets` login fails the same way,
-  saying to run `pooltime secrets setup` there (a fleet Mac gets the fleet server's login on its
-  own once the server has one: `pooltime server secrets-login set`).
-- **Build output and toolchains** are not carried. The resume note lists the build output in the
-  checkout the session ran (`build/install/app/bin/app`) that is not on the target, to rebuild,
-  and the toolchains its commands need (JDK, python3, rsync, node) that the target lacks.
-- **What it says.** The source's upload step says what goes (`carrying ~/.app-state/ (41.0 MiB),
-  project memory, rules, 4 secrets from Deploy`) and how (`files copied with rsync over ssh`, or
-  `sent as a pack: <why>`). The resume note tells the session what came
-  with it, what was restored from Deploy (names only), what stayed on the source (a non-hidden
-  folder, a key over 2 KiB, folders over the caps, links: all of them) and what is missing on the
-  new machine.
-- Every change the target makes is written to a journal (`<agent folder>/moves/<move
-  id>.deps.journal`) before it is made. An abort before the commit stops the restore between
-  files, waits for it, and undoes what the journal says: the files and folders it made go, the
-  files it replaced come back with their modes and times, its block (and the line end it added)
-  comes out of env files, whose modes come back too, and the lines it appended come off. An
-  agent restart in the middle undoes the first try the same way before it tries again.
+- **The job's tmp folder is deleted on the source.** Claude Code tells a session to put temporary
+  files in `jobs/<id>/tmp` in its profile, and the cleanup's `claude rm` deletes the whole job
+  folder, that one included (a source copy the move keeps keeps its job too). So the check notes
+  how many files are there and their size (never their names, never blocking), and an idle session
+  with a file there is wound down like a busy one. A folder that can't be read counts as holding
+  files; links in it are not followed.
+- **Other files outside the work tree stay on the source** as they are.
+- **Moved without the message:** a session that is idle with nothing scheduled and nothing in its
+  job's tmp folder, one that is stopped, and any with `--force`. Save such files first.
+- **Project memory and the profile's `rules/`** are [config sync](#shared-claude-files)'s. With
+  it off on either machine, or for a profile other than the agent's default one, project memory
+  does not come along: the check says so and the move goes on.
+- **Secrets never travel over the fleet.** Only the keys of env files in the checkout are
+  restored, from Deploy (above); every key in those files counts. When one is missing on the
+  target, the move fails before its commit, naming it (never its value) and the command that adds
+  it. The target writes each change to a journal (`<agent folder>/moves/<move id>.deps.journal`)
+  first, so an abort, or an agent restart in the middle, takes exactly that back out.
+- **Older agents.** Agents from before this carried home folders, memory and rules when both ends
+  could. None is asked to any more. When a machine is updated while a move to it starts, an older
+  source may still send them. With home folders among them the target refuses before the commit
+  ("<machine> was updated while this move was starting; move the session again"), as that source
+  would rename its folders after the move and later delete them; the session runs on at the source.
+  Memory and rules alone are ignored: the move succeeds, and nothing of them is written outside
+  the move's own folder, which goes when the session is ready. An older source also renamed the home folders it had carried to
+  `<name>.moved-<date>`, with a `.pooltime-moved` file, and removed them after 14 days. pooltime
+  no longer touches those: delete them, or rename them back, by hand.
 
 **Abort.** `pooltime fleet move --abort SESSION`, `Ctrl+G` in the view, or **Abort move** in the
 app, until the move is committed. The target stops and deletes what it made (files sent with
@@ -2036,8 +1930,8 @@ POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
 
 They need `claude` on `PATH` and take about 15 minutes, one test at a time. They start Claude Code's
 background service for each temporary profile and stop it at the end. Each agent also has a
-temporary home folder for everything pooltime derives from it (a move's dependencies and their
-restore, Deploy's login), and each move is checked to have carried no dependencies and written
+temporary home folder for everything pooltime derives from it (Deploy's login, for
+one), and each move is checked to have restored no env keys and written
 nothing there; only the `claude` and `git` processes see your real `HOME` (Claude Code's own files
 go to the temporary profile). Your own profiles and `~/.pooltime` are never used. The files go as a pack through the server: the
 agents run without `[shell]`, since rsync over fleet SSH needs a real SSH server. A failure prints
@@ -3230,7 +3124,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
 | Each repo's `.claude/settings.local.json` and `CLAUDE.local.md` | the same files in the same repo; `permissions` in `settings.local.json` stays on each machine (approved commands often hold a typed-in token) unless `[share] repo_permissions = true`, and pooltime's own `statusLine` there (`pooltime statusline --project`) always does: each machine puts its own in |
 | The status line inside pooltime's | the command the pooltime status line runs before its own part, so every machine shows the same line |
 | Scripts the status line or a hook runs | the same files in the config dir: a file at its top with a script extension (`statusline-command.sh`, `notify.sh`, `.py`, `.js`…) or under `scripts/` or `bin/`, named by the `statusLine` command, its inner one or a hook command; the executable bit kept |
-| [Default colours by folder](#default-colours-by-folder) | `[colors]` in the agent's `agent.toml`, home paths fitted to each machine |
+| [Default colours by project](#default-colours-by-project) | `[colors]` in the agent's `agent.toml`, home paths fitted to each machine |
 | Plugins | enabled plugins this machine lacks are installed, for the user or for a repo; a marketplace it doesn't know is added first |
 | Whether Claude Code's diff panel is closed | `plugins/store/cc-plugin-diff_builtin-*.json`, the built-in diff mod's own store: Claude Code opens the panel by itself once Claude edits a file in a terminal 144 columns wide or more, until you close it, so a panel you closed on one machine stays closed in sessions on the others (and one you open again with `/diff` opens there too). Other mods' stores stay on each machine |
 
@@ -4178,8 +4072,9 @@ once; edit or delete it as you like.
 
 **Fleet rule:** sharing also adds `rules/pooltime-fleet.md` (`FLEET_RULE_TEXT` in
 `src/fleet/agent/share.rs`), which tells every session, in any project, how to live on the fleet:
-machines are temporary, where lasting work goes, scratch files in the checkout's `.scratch/`
-(a move carries the checkout, not `/tmp` or the job's `tmp` folder), keys (a missing one: ask you,
+machines are temporary, where lasting work goes, every file a session makes in its worktree's
+`.scratch/` and saved elsewhere as it goes when it couldn't be remade (a move carries the worktree
+and the conversation, nothing else), keys (a missing one: ask you,
 then add it on your laptop through the tunnel, the value on stdin, for you to approve with Touch
 ID), sign-ins, sessions, headless tools, cleaning up, and other machines. In a shared folder,
 upgrade the machines together when a release changes the text: an older pooltime takes the newer text for
@@ -4463,10 +4358,13 @@ removing a helper once its pull request is merged.
   The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
 - `/pooltime:audit [report]` brings an older project in line with the fleet rule: it reads the
   project's instruction files, `.claude/` files and memory, reports what assumes one machine,
-  relies on secrets on disk, keeps files outside the checkout (`/tmp`, `~/Downloads`, loose in
-  the home folder), keeps status in memory or is duplicated, and then (without `report`) fixes
-  it, asking first about anything that is yours to decide. It also asks the project's other running
-  sessions to move their scratch files into their checkout's `.scratch/`. Its checklist is
+  relies on secrets on disk, keeps files outside the worktree (`/tmp`, `~/Downloads`, a folder of
+  the project's own in the home folder), keeps status in memory or is duplicated, and then
+  (without `report`) fixes it. It moves or deletes no file without your yes, offers to add the
+  keys it found in env files on your laptop to `pooltime secrets` for you (secrets elsewhere it
+  lists for you to add), and has costly state saved to lasting storage
+  as sessions work. It also asks the project's other running sessions to keep their files in
+  their worktree's `.scratch/`. Its checklist is
   [`plugins/pooltime/skills/audit/SKILL.md`](../plugins/pooltime/skills/audit/SKILL.md).
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL

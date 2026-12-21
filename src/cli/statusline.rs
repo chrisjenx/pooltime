@@ -17,7 +17,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use time::OffsetDateTime;
 use crate::claude_code::remote;
 use crate::claude_code::snapshot::{self, SnapshotState};
 use crate::claude_code::statusline::read_segment;
+use crate::claude_code::Profile;
 use crate::config::Paths;
 
 /// Time pooltime's own work (the segment) may take.
@@ -54,7 +55,12 @@ pub fn run(paths: &Paths, wrap: Option<String>, project: bool) -> i32 {
             }
         }
         None => {
-            let mut s = segment_for(paths, DEFAULT_PROFILE, None);
+            let mut s = segment_for(
+                paths,
+                DEFAULT_PROFILE,
+                &dir_of_profile(DEFAULT_PROFILE),
+                None,
+            );
             s.push('\n');
             s.into_bytes()
         }
@@ -67,7 +73,7 @@ pub fn run(paths: &Paths, wrap: Option<String>, project: bool) -> i32 {
             wrap_with(
                 &stdin,
                 &prior,
-                move || segment_for(&paths, &id, session.as_deref()),
+                move || segment_for(&paths, &id, &dir_of_profile(&id), session.as_deref()),
                 BUDGET,
                 ORIGINAL_TIMEOUT,
             )
@@ -90,23 +96,74 @@ fn session_id(stdin: &[u8]) -> Option<String> {
     v.get("session_id")?.as_str().map(str::to_string)
 }
 
-/// What this status line adds: the pool segment, then (` │ `) the assistant's clause for `profile`
-/// and `session_id` when there is one. The clause reads one small file; a missing, stale or
-/// unreadable one is no clause, never an error.
-fn segment_for(paths: &Paths, profile: &str, session_id: Option<&str>) -> String {
-    // A profile pointed at a pool on another machine reports that pool, from the cache a
-    // background probe keeps (this process makes no network call).
-    let mut out = match remote::record_for(paths, profile).filter(remote::still_points_there) {
-        Some(r) => {
-            remote::maybe_spawn_probe(paths, std::time::SystemTime::now());
-            remote::segment(
-                &remote::read_health_cache(paths),
-                &r.base_url,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-        }
-        None => read_segment(paths),
+/// The settings folder of profile `id`: the one Claude Code runs this line for
+/// (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) when it is that profile's, else the one of that name
+/// under the home folder.
+fn dir_of_profile(id: &str) -> PathBuf {
+    let place = Place::from_env(b"");
+    if Profile::from_dir(&place.config_dir, &place.home).id == id {
+        return place.config_dir;
+    }
+    place.home.join(match id {
+        DEFAULT_PROFILE => ".claude".to_string(),
+        id => format!(".{id}"),
+    })
+}
+
+/// Whether `url`, which the profile at `dir` uses, is this machine's own pool: a local address on
+/// the port its daemon says it serves (in its status cache, whatever flags or environment set it).
+/// With no cache (a stopped pool removes it), on the configured port and only for a profile
+/// connected to this machine's pool: something else, such as a tunnel, may listen there instead.
+fn is_own_pool(paths: &Paths, dir: &Path, url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
     };
+    // The file as it is: the daemon's environment is not this process's.
+    let cfg = crate::config::Config::load_file(paths).unwrap_or_default();
+    let host = u.host_str().unwrap_or_default();
+    let local = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip == cfg.host);
+    if !local {
+        return false;
+    }
+    let port = u.port_or_known_default();
+    let served = std::fs::read(crate::claude_code::statusline::cache_path(paths))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("port")?.as_u64());
+    if served.is_some() && served == port.map(u64::from) {
+        return true;
+    }
+    port == Some(cfg.port) && cfg.profiles.iter().any(|p| p.settings_dir == dir)
+}
+
+/// The pool segment for the profile at `dir`. Which pool that is comes from the profile's own
+/// settings, the address Claude Code itself uses, and never from a copy kept elsewhere. This
+/// machine's pool is read from the cache its daemon keeps; any other (one on another machine, or
+/// the fleet agent's relay to it) from the cache a background probe keeps. No network call here.
+fn pool_segment(paths: &Paths, dir: &Path) -> String {
+    let Some(url) = remote::pool_url(dir) else {
+        return read_segment(paths);
+    };
+    if is_own_pool(paths, dir, &url) {
+        return read_segment(paths);
+    }
+    remote::maybe_spawn_probe(paths, dir, std::time::SystemTime::now());
+    remote::segment(
+        &remote::read_health_cache(paths),
+        &url,
+        OffsetDateTime::now_utc().unix_timestamp(),
+    )
+}
+
+/// What this status line adds: the pool segment of `profile` (its settings in `dir`), then
+/// (` │ `) the assistant's clause for it and `session_id` when there is one. The clause reads one
+/// small file; a missing, stale or unreadable one is no clause, never an error.
+fn segment_for(paths: &Paths, profile: &str, dir: &Path, session_id: Option<&str>) -> String {
+    let mut out = pool_segment(paths, dir);
     let clause = crate::fleet::agent::status_cache::clause(
         &paths.fleet_dir(),
         profile,
@@ -214,11 +271,11 @@ pub fn project_line(
             .unwrap_or_default();
     }
     let session = session_id(stdin);
-    let (paths, id) = (paths.clone(), profile.id);
+    let (paths, id, dir) = (paths.clone(), profile.id, profile.settings_dir);
     wrap_inner(
         stdin,
         &inner,
-        move || segment_for(&paths, &id, session.as_deref()),
+        move || segment_for(&paths, &id, &dir, session.as_deref()),
         budget,
         original_timeout,
         &envs,
@@ -515,7 +572,14 @@ mod tests {
         let out = wrap_with(
             stdin,
             &cmd("cat"),
-            move || segment_for(&paths, "default", session.as_deref()),
+            move || {
+                segment_for(
+                    &paths,
+                    "default",
+                    Path::new("/nonexistent"),
+                    session.as_deref(),
+                )
+            },
             SEGMENT_READY,
             ORIGINAL_TIMEOUT,
         );
@@ -529,18 +593,76 @@ mod tests {
         );
     }
 
+    /// The pool comes from the profile's own settings: a record of another folder and address
+    /// (what once made a healthy pool read `pool down`) changes nothing.
+    #[test]
+    fn the_pool_is_the_one_the_profiles_settings_name() {
+        let dir = home_with(None);
+        let paths = Paths::under(dir.path());
+        let profile = dir.path().join(".claude-personal");
+        std::fs::create_dir_all(&profile).unwrap();
+        let point = |url: &str| {
+            let v = json!({"env": {"ANTHROPIC_BASE_URL": url}});
+            std::fs::write(profile.join("settings.json"), v.to_string()).unwrap();
+        };
+        std::fs::create_dir_all(&paths.run).unwrap();
+        // Just probed: no probe is started from here.
+        std::fs::write(paths.run.join("remote-probe.stamp"), b"").unwrap();
+        remote::record(
+            &paths,
+            remote::RemoteProfile {
+                id: "claude-personal".into(),
+                settings_dir: dir.path().join("gone"),
+                base_url: "http://old-pool:3460".into(),
+            },
+        )
+        .unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let health = json!({"http://127.0.0.1:3466": {
+            "at": now, "ok": true, "draining": false, "accounts": 5, "available": 4}});
+        std::fs::write(paths.run.join(remote::HEALTH_FILE), health.to_string()).unwrap();
+
+        point("http://127.0.0.1:3466/");
+        assert_eq!(pool_segment(&paths, &profile), "pool 4/5 · remote");
+        // This machine's own pool, on whatever port its daemon says it serves: its cache.
+        let cache = crate::claude_code::statusline::cache_path(&paths);
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        v["port"] = json!(4999);
+        std::fs::write(&cache, v.to_string()).unwrap();
+        point("http://127.0.0.1:4999");
+        assert_eq!(pool_segment(&paths, &profile), "pool 6/8 · 7d 59% used");
+        // Stopped (its cache is gone): down for a profile connected to it, while a profile that
+        // isn't may reach another pool through that port.
+        std::fs::remove_file(&cache).unwrap();
+        let mut cfg = crate::config::Config::default();
+        point(&format!("http://127.0.0.1:{}", cfg.port));
+        assert_eq!(pool_segment(&paths, &profile), "remote pool ?");
+        cfg.profiles.push(crate::config::ProfileRef {
+            id: "claude-personal".into(),
+            settings_dir: profile.clone(),
+        });
+        std::fs::write(&paths.config, toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(pool_segment(&paths, &profile), "pool down");
+        // Never "pool down" for a pool nobody has checked.
+        point("http://new-pool:3460");
+        assert_eq!(pool_segment(&paths, &profile), "remote pool ?");
+    }
+
     #[test]
     fn no_cache_or_a_corrupt_one_leaves_the_line_as_it_was() {
         let dir = home_with(None);
         let paths = Paths::under(dir.path());
-        let before = segment_for(&paths, "default", Some("s1"));
+        let before = segment_for(&paths, "default", Path::new("/nonexistent"), Some("s1"));
         assert_eq!(before, "pool 6/8 · 7d 59% used");
         // A file full of garbage adds nothing, prints nothing about itself.
         std::fs::create_dir_all(paths.fleet_dir()).unwrap();
         let file = crate::fleet::agent::status_cache::path(&paths.fleet_dir());
         for bytes in [&b"{"[..], b"\xff\xfe", b"{\"written_at\":1}"] {
             std::fs::write(&file, bytes).unwrap();
-            assert_eq!(segment_for(&paths, "default", Some("s1")), before);
+            assert_eq!(
+                segment_for(&paths, "default", Path::new("/nonexistent"), Some("s1")),
+                before
+            );
         }
     }
 
@@ -555,11 +677,21 @@ mod tests {
                 .replace("\u{1b}[0m", "")
         };
         assert_eq!(
-            strip(segment_for(&paths, DEFAULT_PROFILE, None)),
+            strip(segment_for(
+                &paths,
+                DEFAULT_PROFILE,
+                Path::new("/nonexistent"),
+                None
+            )),
             "pool 6/8 · 7d 59% used │ ✻ 1 needs you"
         );
         assert_eq!(
-            strip(segment_for(&paths, "claude-work", Some("s1"))),
+            strip(segment_for(
+                &paths,
+                "claude-work",
+                Path::new("/nonexistent"),
+                Some("s1")
+            )),
             "pool 6/8 · 7d 59% used │ ✻ 4 need you · shadow · strict"
         );
     }

@@ -3,8 +3,8 @@
 Status: approved by the owner 12-20, after a design review (Fable, 12-20) whose answers are folded in below.
 Built (12-21): 1a #239, 1b #243, 1c #249, 1d #251, the end-to-end tests #255, 3a `move_tree` #262, 3b git over
 ssh #279, PR 4 removal #286 (v1.48.0). Replaces the code transport and checkout rules of
-`2026-12-19-session-move-design.md`. Keeps `2026-12-20-move-dependencies.md` (memory, rules, state
-folders, secrets) unchanged.
+`2026-12-19-session-move-design.md`. `2026-12-20-move-dependencies.md` (memory, rules, state
+folders, secrets from outside the checkout) is superseded since 2026-12-21: see the owner rules.
 
 ## Why
 
@@ -193,13 +193,13 @@ The review found gaps; these are the builder's calls, settled here.
 ### Owner rules from the move-dependencies work (still binding)
 
 - **Secrets never travel in the transfer.** They go only through Bitwarden Deploy. The whole-tree
-  gather therefore excludes files that deps.rs classifies as secrets or credentials (`.env*`,
+  gather therefore excludes files that `moves/secrets.rs` classifies as secrets or credentials (`.env*`,
   keys, credential markers). Those are listed, and are restored from Deploy as today.
 - **When in doubt, a file stays on the source and is listed** (fail closed). A symlink in the tree
   is not copied: it is listed, because the inbox refuses links.
-- **Moves carry everything the session uses**, with no asking and no manual steps. A move never
-  depends on the source machine or the owner afterwards.
-- **deps.rs keeps classifying files outside the worktree** (home state folders).
+- **Superseded 2026-12-21:** "moves carry everything the session uses", home state folders too.
+  A move carries only the work tree, the conversation and its schedules: what a session uses
+  elsewhere is an endless list to maintain, and often one machine's own.
 - **The inbox checks** (no symlinks, name rules, counts, size) apply to the whole-tree gather too.
 
 ### PRs, re-cut
@@ -209,7 +209,7 @@ The review found gaps; these are the builder's calls, settled here.
 - **1b.** Verify before the switch (WIP tree), the error text in notes, bounded cleanup retries,
   closing the inbound record.
 - **1c.** The main-ahead rule: drop merge-on-ahead and `Home.ahead_ok`.
-- **1d.** Stale home folders on the source (from a live report, 12-21: a session started on the old
+- **1d.** (Superseded 2026-12-21, removed: no home folder is carried.) Stale home folders on the source (from a live report, 12-21: a session started on the old
   machine would use an outdated state folder, such as a crawl's politeness ledger). Rule agreed
   with the move-dependencies owner:
 
