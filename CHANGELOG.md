@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.44.1](https://github.com/chrisjenx/pooltime/compare/v1.44.0...v1.44.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **view:** a dropped connection reattaches the session instead of leaving it ([#274](https://github.com/chrisjenx/pooltime/issues/274)) ([6676e44](https://github.com/chrisjenx/pooltime/commit/6676e4446f06a2e26607092d1d03e9f522615ca1))
+
 ## [1.44.0](https://github.com/chrisjenx/pooltime/compare/v1.43.0...v1.44.0) (2026-12-21)
 
 
