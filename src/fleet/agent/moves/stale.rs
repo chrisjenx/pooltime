@@ -8,14 +8,17 @@
 //!   target that takes home folders ([`crate::fleet::proto::capability::MOVE_DEPS`]) puts
 //!   them back before its session can start (a failed restore fails the move before its
 //!   commit). A source asked to carry nothing (an older target) has nothing to settle here;
-//! - a carried folder no other session here uses (in any profile served, [`in_use`]) and that
-//!   holds only what the move carried is renamed `<name>.moved-<YYYYMMDD>` (`-2`, `-3`… when
-//!   taken), a [`MARKER`] in it saying where it went, when, and by which move;
-//! - one another session uses, or that holds anything the move left here (secrets, private
-//!   files, links, other checkouts, a file changed since), stays where it is with only the
-//!   marker. Links are never followed, and a folder not this user's is left as it is;
+//! - a carried folder nothing here uses ([`in_use`]: a session in any profile served, the moved
+//!   one too once it runs here again, or a process with a file open inside it; unsure counts as
+//!   used) and that holds only what the move carried is renamed `<name>.moved-<YYYYMMDD>`
+//!   (`-2`, `-3`… when taken), a [`MARKER`] in it saying where it went, when, and by which
+//!   move. Nothing when the session came back here meanwhile;
+//! - one something uses, or that holds anything the move left here (secrets, private files,
+//!   links, other checkouts, a file changed since), stays where it is with only the marker.
+//!   Links are never followed, and a folder not this user's is left as it is;
 //! - a renamed folder whose marker pooltime wrote goes [`KEEP`] after the marker's time
-//!   ([`sweep`], in the agent's periodic report loop); never one without a valid marker.
+//!   ([`sweep_loop`], hourly), unless something uses it or anything in it changed after the
+//!   rename; never one without a valid marker.
 
 use std::collections::BTreeSet;
 use std::io::BufRead;
@@ -315,7 +318,7 @@ pub fn settle(h: &Here<'_>, carried: &Carried, used: &BTreeSet<PathBuf>) -> Vec<
             },
         };
         if used.contains(&rel) {
-            out.push(mark("another session here uses it".into()));
+            out.push(mark("a session or a process here uses it".into()));
             continue;
         }
         let files: BTreeSet<PathBuf> = f.files.iter().cloned().collect();
@@ -366,9 +369,43 @@ fn mentions(p: &Path, names: &[Vec<u8>]) -> std::io::Result<bool> {
 /// Another session here: its profile's folder, its id, and its folder.
 pub(super) type Other = (PathBuf, String, Option<PathBuf>);
 
+/// Session `sid`'s transcript in the profile at `cfg`: `Ok(None)` when it has none any more
+/// (it can't be resumed with its history), `Err` when that can't be told (a folder or the file
+/// can't be read).
+fn transcript_of(cfg: &Path, sid: &str) -> Result<Option<PathBuf>, ()> {
+    if !crate::fleet::claude::jobfiles::valid_job_id(sid) {
+        return Err(());
+    }
+    let name = format!("{sid}.jsonl");
+    let rd = match std::fs::read_dir(cfg.join("projects")) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for e in rd {
+        let p = e.map_err(|_| ())?.path().join(&name);
+        let m = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => continue,
+            Err(_) => return Err(()),
+        };
+        if !m.is_file() {
+            return Err(());
+        }
+        let t = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(bt, _)| t > *bt) {
+            best = Some((t, p));
+        }
+    }
+    Ok(best.map(|(_, p)| p))
+}
+
 /// Which of the home-relative `folders` the sessions `others` use: one works in it, or its
 /// transcript shows it used it (as [`deps`] finds a session's folders). A session whose
-/// transcript can't be found or read counts as using them all.
+/// transcript is gone (an old stopped one) uses none; one whose transcript can't be read
+/// counts as using them all.
 pub(super) fn used_by(home: &Path, folders: &[PathBuf], others: &[Other]) -> BTreeSet<PathBuf> {
     let mut used = BTreeSet::new();
     for (cfg, sid, cwd) in others {
@@ -383,9 +420,13 @@ pub(super) fn used_by(home: &Path, folders: &[PathBuf], others: &[Other]) -> BTr
                 }
             }
         }
-        let Some(t) = super::conversation::find(cfg, sid) else {
-            used.extend(left.into_iter().cloned());
-            continue;
+        let t = match transcript_of(cfg, sid) {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(()) => {
+                used.extend(left.into_iter().cloned());
+                continue;
+            }
         };
         // Read through only when it names one of them at all.
         let names: Vec<Vec<u8>> = left
@@ -405,44 +446,107 @@ pub(super) fn used_by(home: &Path, folders: &[PathBuf], others: &[Other]) -> BTr
     used
 }
 
-/// Which of `folders` the other sessions here use (in any profile served, the moved session
-/// itself aside). Unsure (a profile's sessions can't be listed): all of them.
+/// How long `lsof` may take for one folder.
+pub const LSOF_WITHIN: Duration = Duration::from_secs(30);
+
+/// The `lsof` to ask with: the first installed of the usual places, else `lsof` on the PATH.
+pub fn find_lsof() -> PathBuf {
+    ["/usr/sbin/lsof", "/usr/bin/lsof", "/sbin/lsof", "/bin/lsof"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("lsof"))
+}
+
+/// Whether a process here has its folder or a file open inside `dir` (`lsof +D`, which does
+/// not follow links out of it). Not known (no `lsof`, an error, longer than `within`): yes.
+pub async fn open_inside(lsof: &Path, dir: &Path, within: Duration) -> bool {
+    let child = tokio::process::Command::new(lsof)
+        .args(["-w", "-n", "-P", "-t", "+D"])
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(child) = child else {
+        tracing::info!(folder = %dir.display(), "lsof can't be run; the folder counts as in use");
+        return true;
+    };
+    match tokio::time::timeout(within, child.wait_with_output()).await {
+        // `lsof` says 1 when it found nothing, and also on errors: only a silent 1 is "none".
+        Ok(Ok(o)) => {
+            let none = o.status.code() == Some(1)
+                && o.stdout.iter().all(u8::is_ascii_whitespace)
+                && o.stderr.iter().all(u8::is_ascii_whitespace);
+            if !none && !(o.status.success() && !o.stdout.is_empty()) {
+                tracing::info!(folder = %dir.display(), status = ?o.status.code(), "lsof failed; the folder counts as in use");
+            }
+            !none
+        }
+        Ok(Err(_)) | Err(_) => {
+            tracing::info!(folder = %dir.display(), "lsof failed or took too long; the folder counts as in use");
+            true
+        }
+    }
+}
+
+/// Which of the home-relative `folders` something here uses: a session in any profile served
+/// (the moved session of `rec` aside, unless it runs here again), or a process with its folder
+/// or a file open inside one. Unsure (a profile's sessions can't be listed, `lsof` fails): all
+/// of them.
 pub(super) async fn in_use(
     ctx: &MoveCtx,
-    rec: &AgentMove,
+    rec: Option<&AgentMove>,
     folders: &[PathBuf],
 ) -> BTreeSet<PathBuf> {
+    let all = || folders.iter().cloned().collect::<BTreeSet<PathBuf>>();
     let mut others: Vec<Other> = Vec::new();
     for p in &ctx.profiles {
-        match p.cli.list_without_prs().await {
-            Ok(rows) => others.extend(
-                rows.iter()
-                    .filter(|r| {
-                        r.session_id != rec.session_id
-                            && rec.job_id.as_deref() != Some(r.job_id.as_str())
-                    })
-                    .map(|r| {
-                        (
-                            p.dir.clone(),
-                            r.session_id.clone(),
-                            super::source::folder_of(r),
-                        )
-                    }),
-            ),
+        let rows = match p.cli.list_without_prs().await {
+            Ok(rows) => rows,
             Err(e) => {
-                tracing::info!(move_id = %rec.id, profile = %p.id, "the sessions here could not be listed; the moved home folders count as used: {e:#}");
-                return folders.iter().cloned().collect();
+                tracing::info!(profile = %p.id, "the sessions here could not be listed; the home folders count as used: {e:#}");
+                return all();
             }
+        };
+        for r in &rows {
+            let moved = rec.filter(|m| {
+                r.session_id == m.session_id || m.job_id.as_deref() == Some(r.job_id.as_str())
+            });
+            if let Some(m) = moved {
+                // The moved session itself, unless it runs here again (it came back).
+                match p.cli.session_row(&m.session_id).await {
+                    Ok((_, false)) => continue,
+                    Ok((_, true)) => {
+                        tracing::info!(move_id = %m.id, "the moved session runs here again; its home folders count as used");
+                        return all();
+                    }
+                    Err(_) => return all(),
+                }
+            }
+            others.push((
+                p.dir.clone(),
+                r.session_id.clone(),
+                super::source::folder_of(r),
+            ));
         }
     }
     let (home, wanted) = (ctx.home.clone(), folders.to_vec());
-    tokio::task::spawn_blocking(move || used_by(&home, &wanted, &others))
+    let mut used = tokio::task::spawn_blocking(move || used_by(&home, &wanted, &others))
         .await
-        .unwrap_or_else(|_| folders.iter().cloned().collect())
+        .unwrap_or_else(|_| all());
+    for f in folders {
+        if !used.contains(f) && open_inside(&ctx.lsof, &ctx.home.join(f), LSOF_WITHIN).await {
+            used.insert(f.clone());
+        }
+    }
+    used
 }
 
 /// Settle the home folders move `rec` carried, once (its target has them: only called when the
-/// source finishes), and what the note says of it. Done before: what it said then.
+/// source finishes), and what the note says of it. Done before: what it said then. Nothing when
+/// the session came back here meanwhile.
 pub(super) async fn after_move(ctx: &MoveCtx, rec: &mut AgentMove) -> Option<String> {
     let file = ctx.file(&rec.id, HOMES);
     let Ok(bytes) = std::fs::read(&file) else {
@@ -456,12 +560,18 @@ pub(super) async fn after_move(ctx: &MoveCtx, rec: &mut AgentMove) -> Option<Str
             return None;
         }
     };
-    if carried.folders.is_empty() {
+    if carried.folders.is_empty() || ctx.moves.came_back(&rec.id) {
         let _ = std::fs::remove_file(&file);
         return None;
     }
     let folders: Vec<PathBuf> = carried.folders.iter().map(|f| f.path.clone()).collect();
-    let used = in_use(ctx, rec, &folders).await;
+    let used = in_use(ctx, Some(rec), &folders).await;
+    // Looked at again right before: the session may have come back during the look.
+    if ctx.moves.came_back(&rec.id) {
+        tracing::info!(move_id = %rec.id, "the session came back here; its home folders are left as they are");
+        let _ = std::fs::remove_file(&file);
+        return None;
+    }
     let (home, profiles, id, to) = (
         ctx.home.clone(),
         ctx.profile_dirs(),
@@ -523,12 +633,49 @@ fn valid_marker(dir: &Path, orig: &str) -> Option<SystemTime> {
     Some(SystemTime::from(at))
 }
 
-/// Remove the renamed home folders ([`settle`]) whose marker pooltime wrote more than [`KEEP`]
-/// before `now`, looking where carried folders are (`~/`, `~/.config/`, `~/.local/share/`,
-/// `~/.local/state/`); the ones removed. A folder without a valid marker, a link, or one not
-/// this user's is never touched.
-pub fn sweep(home: &Path, now: SystemTime) -> Vec<PathBuf> {
-    let mut gone = Vec::new();
+/// When `m` last changed: its modification or its status change (which a copy that keeps the
+/// modification time can't set back), the later.
+fn changed_at(m: &std::fs::Metadata) -> SystemTime {
+    let ctime = u64::try_from(m.ctime()).ok().map(|s| {
+        SystemTime::UNIX_EPOCH
+            + Duration::from_secs(s)
+            + Duration::from_nanos(u64::try_from(m.ctime_nsec()).unwrap_or(0))
+    });
+    let mtime = m.modified().ok();
+    mtime.max(ctime).unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Whether nothing in the renamed folder `dir` changed after `at` (the rename): every entry
+/// under it (its own top and the marker aside) is older. Unsure (one can't be read): no.
+fn unchanged_since(dir: &Path, at: SystemTime) -> Result<(), String> {
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let rd = std::fs::read_dir(dir.join(&rel)).map_err(|_| "it could not be read through")?;
+        for e in rd {
+            let e = e.map_err(|_| "it could not be read through")?;
+            if rel.as_os_str().is_empty() && e.file_name() == MARKER {
+                continue;
+            }
+            let r = rel.join(e.file_name());
+            let m = std::fs::symlink_metadata(dir.join(&r))
+                .map_err(|_| "it could not be read through")?;
+            if changed_at(&m) > at {
+                return Err(format!("{} changed after the move", r.display()));
+            }
+            if m.is_dir() {
+                stack.push(r);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The renamed home folders ([`settle`]) whose marker pooltime wrote more than [`KEEP`] before
+/// `now` (home-relative), with the marker's time, looking where carried folders are (`~/`,
+/// `~/.config/`, `~/.local/share/`, `~/.local/state/`). A folder without a valid marker, a
+/// link, or one not this user's is never one.
+pub fn due(home: &Path, now: SystemTime) -> Vec<(PathBuf, SystemTime)> {
+    let mut out = Vec::new();
     let places = [
         PathBuf::new(),
         PathBuf::from(".config"),
@@ -558,19 +705,68 @@ pub fn sweep(home: &Path, now: SystemTime) -> Vec<PathBuf> {
                 continue;
             };
             if at.checked_add(KEEP).is_some_and(|due| due <= now) {
-                match std::fs::remove_dir_all(&dir) {
-                    Ok(()) => {
-                        tracing::info!(folder = %dir.display(), "removed a home folder a move left behind, {} days on", KEEP.as_secs() / 86400);
-                        gone.push(dir);
-                    }
-                    Err(e) => {
-                        tracing::warn!(folder = %dir.display(), "removing a home folder a move left behind: {e}")
-                    }
-                }
+                out.push((rel.join(&name), at));
+            }
+        }
+    }
+    out
+}
+
+/// Remove the folders [`due`] for removal at `now`, but none in `used` and none with anything
+/// in it changed after its rename (said in the log); the ones removed.
+pub fn sweep(home: &Path, now: SystemTime, used: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let mut gone = Vec::new();
+    for (rel, at) in due(home, now) {
+        let dir = home.join(&rel);
+        if used.contains(&rel) {
+            tracing::info!(folder = %dir.display(), "a home folder a move left behind is in use; kept");
+            continue;
+        }
+        if let Err(why) = unchanged_since(&dir, at) {
+            tracing::info!(folder = %dir.display(), "a home folder a move left behind is kept: {why}");
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                tracing::info!(folder = %dir.display(), "removed a home folder a move left behind, {} days on", KEEP.as_secs() / 86400);
+                gone.push(dir);
+            }
+            Err(e) => {
+                tracing::warn!(folder = %dir.display(), "removing a home folder a move left behind: {e}")
             }
         }
     }
     gone
+}
+
+/// [`sweep`] the home folders moves left renamed here, those something uses ([`in_use`])
+/// aside; off the async workers.
+pub async fn sweep_homes(ctx: &MoveCtx) {
+    let home = ctx.home.clone();
+    let now = SystemTime::now();
+    let h = home.clone();
+    let due: Vec<PathBuf> = tokio::task::spawn_blocking(move || due(&h, now))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let used = in_use(ctx, None, &due).await;
+    let _ = tokio::task::spawn_blocking(move || sweep(&home, now, &used)).await;
+}
+
+/// How often the home folders moves renamed here are looked at for removal.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+
+/// [`sweep_homes`] now and every [`SWEEP_EVERY`], for as long as the agent runs.
+pub async fn sweep_loop(ctx: std::sync::Arc<MoveCtx>) {
+    loop {
+        sweep_homes(&ctx).await;
+        tokio::time::sleep(SWEEP_EVERY).await;
+    }
 }
 
 #[cfg(test)]
@@ -666,7 +862,7 @@ mod tests {
         let used = BTreeSet::from([PathBuf::from(".example-state")]);
         let out = settle(&here(&f.home, &[]), &c, &used);
         assert!(
-            matches!(&out[..], [Outcome::Marked { why, .. }] if why.contains("another session")),
+            matches!(&out[..], [Outcome::Marked { why, .. }] if why.contains("a session or a process")),
             "{out:?}"
         );
         let dir = f.home.join(".example-state");
@@ -788,9 +984,16 @@ mod tests {
     fn only_folders_pooltime_marked_go_and_only_after_14_days() {
         let f = fix();
         let c = state(&f.home);
-        let h = here(&f.home, &[]);
-        settle(&h, &c, &BTreeSet::new());
-        let moved = f.home.join(".example-state.moved-20261220");
+        let t = SystemTime::now();
+        let h = Here {
+            now: t,
+            ..here(&f.home, &[])
+        };
+        let out = settle(&h, &c, &BTreeSet::new());
+        let [Outcome::Renamed { to, .. }] = &out[..] else {
+            panic!("{out:?}")
+        };
+        let moved = f.home.join(to);
         assert!(moved.is_dir());
         // A look-alike without a marker, one whose marker someone else wrote, one marked but
         // not renamed by pooltime, and a link to a marked folder.
@@ -801,23 +1004,62 @@ mod tests {
         let unrenamed = f.home.join(".kept.moved-20261201");
         std::fs::create_dir_all(&unrenamed).unwrap();
         write_marker(&unrenamed, &h, Path::new(".kept"), false).unwrap();
-        std::os::unix::fs::symlink(&moved, f.home.join(".example-state.moved-20261219")).unwrap();
+        let link = f.home.join(".example-state.moved-19991231");
+        std::os::unix::fs::symlink(&moved, &link).unwrap();
         // In .config too.
         let cfg_moved = f.home.join(".config/app.moved-20261220");
         std::fs::create_dir_all(&cfg_moved).unwrap();
         write_marker(&cfg_moved, &h, Path::new(".config/app"), true).unwrap();
 
         let day = Duration::from_secs(86400);
-        assert_eq!(sweep(&f.home, now() + 13 * day), Vec::<PathBuf>::new());
+        let none = BTreeSet::new();
+        assert_eq!(sweep(&f.home, t + 13 * day, &none), Vec::<PathBuf>::new());
         assert!(moved.is_dir());
-        let mut gone = sweep(&f.home, now() + 14 * day);
-        gone.sort();
-        assert_eq!(gone, [cfg_moved.clone(), moved.clone()]);
-        assert!(!moved.exists() && !cfg_moved.exists());
+        // One in use stays.
+        let used = BTreeSet::from([to.clone()]);
+        assert_eq!(
+            sweep(&f.home, t + 14 * day, &used),
+            std::slice::from_ref(&cfg_moved)
+        );
+        assert!(moved.is_dir() && !cfg_moved.exists());
+        assert_eq!(
+            sweep(&f.home, t + 14 * day, &none),
+            std::slice::from_ref(&moved)
+        );
+        assert!(!moved.exists());
         for kept in [&plain, &foreign, &unrenamed] {
             assert!(kept.is_dir(), "{}", kept.display());
         }
-        assert!(std::fs::symlink_metadata(f.home.join(".example-state.moved-20261219")).is_ok());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+    }
+
+    #[test]
+    fn a_file_written_after_the_rename_keeps_the_folder() {
+        for place in ["notes.txt", "pages/b.html"] {
+            let f = fix();
+            let c = state(&f.home);
+            let t = SystemTime::now();
+            let h = Here {
+                now: t,
+                ..here(&f.home, &[])
+            };
+            let out = settle(&h, &c, &BTreeSet::new());
+            let [Outcome::Renamed { to, .. }] = &out[..] else {
+                panic!("{out:?}")
+            };
+            let moved = f.home.join(to);
+            std::thread::sleep(Duration::from_millis(20));
+            put(&moved.join(place), "written later");
+            let day = Duration::from_secs(86400);
+            assert_eq!(
+                sweep(&f.home, t + 30 * day, &BTreeSet::new()),
+                Vec::<PathBuf>::new()
+            );
+            assert_eq!(
+                std::fs::read_to_string(moved.join(place)).unwrap(),
+                "written later"
+            );
+        }
     }
 
     #[test]
@@ -874,11 +1116,65 @@ mod tests {
             ),
             BTreeSet::from([PathBuf::from(".config/app")])
         );
-        // No transcript: unsure, so all of them.
-        assert_eq!(
-            used_by(&f.home, &folders, &[other(d, None)]),
-            folders.iter().cloned().collect()
-        );
+        // Its transcript deleted (an old stopped session that can't be resumed): none.
+        assert!(used_by(&f.home, &folders, &[other(d, None)]).is_empty());
+        // A transcript there that can't be read: unsure, so all of them. (Root reads it anyway.)
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let t = cfg.join("projects/-tmp").join(format!("{b}.jsonl"));
+            std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                used_by(&f.home, &folders, &[other(b, None)]),
+                folders.iter().cloned().collect()
+            );
+            std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o600)).unwrap();
+            // A profile whose projects folder can't be read: the same.
+            let projects = cfg.join("projects");
+            std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                used_by(&f.home, &folders, &[other(d, None)]),
+                folders.iter().cloned().collect()
+            );
+            std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn a_folder_counts_as_open_unless_lsof_plainly_finds_nothing() {
+        let f = fix();
+        let dir = f.home.join(".example-state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let within = Duration::from_secs(5);
+        let nothing = script(&f.home, "none", "exit 1");
+        assert!(!open_inside(&nothing, &dir, within).await);
+        let found = script(&f.home, "found", "echo 4242");
+        assert!(open_inside(&found, &dir, within).await);
+        let failed = script(&f.home, "failed", "echo 'lsof: bad option' >&2; exit 1");
+        assert!(open_inside(&failed, &dir, within).await);
+        assert!(open_inside(&f.home.join("missing"), &dir, within).await);
+        let slow = script(&f.home, "slow", "sleep 5; exit 1");
+        assert!(open_inside(&slow, &dir, Duration::from_millis(200)).await);
+        // The real one, when installed: a process working in the folder is seen.
+        let lsof = find_lsof();
+        if lsof.is_absolute() {
+            let mut child = std::process::Command::new("sleep")
+                .arg("10")
+                .current_dir(&dir)
+                .spawn()
+                .unwrap();
+            let seen = open_inside(&lsof, &dir, Duration::from_secs(20)).await;
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(seen);
+        }
     }
 
     #[test]

@@ -493,6 +493,8 @@ pub async fn run(
     let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
+    // Home folders moves renamed here go once their time is up.
+    tokio::spawn(super::moves::stale::sweep_loop(move_ctx.clone()));
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
     tokio::select! {
         _ = shutdown => {}
@@ -651,7 +653,6 @@ async fn report_loop(
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
                 moves.sweep_kept();
-                moves.sweep_homes(&home);
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {
                     report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);

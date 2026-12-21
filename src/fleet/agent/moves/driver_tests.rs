@@ -409,6 +409,14 @@ fn machine_in(
         Arc::new(Notify::new()),
     );
     ctx.timing = timing(wind_down);
+    // No process has a home folder open (a real `lsof` may be missing on a test machine).
+    std::fs::write(fake.join("lsof"), "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(fake.join("lsof"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    ctx.lsof = fake.join("lsof");
     if let Some(d) = deploy {
         ctx.deploy_compare = d.clone();
         ctx.deploy = d;
@@ -2928,7 +2936,7 @@ async fn the_source_renames_or_marks_a_carried_home_folder_once_the_target_has_i
         let marked_at = if other_uses_it {
             assert!(moved.is_empty(), "{moved:?}");
             assert!(
-                note.contains("~/.example-state/ stays here, marked as moved to mini-1 (another session here uses it)"),
+                note.contains("~/.example-state/ stays here, marked as moved to mini-1 (a session or a process here uses it)"),
                 "{note}"
             );
             st.clone()
@@ -2955,6 +2963,84 @@ async fn the_source_renames_or_marks_a_carried_home_folder_once_the_target_has_i
         // Finishing again does nothing more and says the same.
         source::finish(&w.src.ctx, &id).unwrap();
         assert_eq!(w.src.settle(&id).await.detail.unwrap_or_default(), note);
+        lock::clear_moving(&w.sid);
+    }
+}
+
+/// The session coming back to the source before its home folders are settled leaves them as
+/// they are: by a newer move that resumed it here, or by running here again.
+#[tokio::test]
+async fn a_session_back_on_the_source_keeps_its_home_folders() {
+    for by_move in [true, false] {
+        let mut w = World::new(false, false, Duration::from_secs(20)).await;
+        let st = w.root.join("home/.example-state");
+        write(&st.join("ledger.json"), "{\"last\":1}");
+        w.append(&[json!({"type": "assistant", "uuid": "a9", "cwd": w.folder, "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cat ~/.example-state/ledger.json"}}
+        ]}})]);
+        let home2 = w.root.join("home2");
+        let transcript = w.transcript();
+        w.tgt = machine_in(
+            &w.root,
+            "mini-1",
+            &w.link,
+            &transcript,
+            &w.tgt_repo,
+            BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]),
+            Duration::from_secs(20),
+            &home2,
+            None,
+        );
+        std::fs::write(w.tgt.fake.join("agents.json"), "[]").unwrap();
+        source::start(
+            &w.src.ctx,
+            "default",
+            StartCmd {
+                move_id: w.move_id(),
+                session_id: w.sid.clone(),
+                to: "mini-1".into(),
+                force: true,
+                deps: true,
+                rsync: false,
+            },
+        )
+        .unwrap();
+        let id = w.move_id();
+        let up = w.src.settle(&id).await;
+        assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+        target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Prepared);
+        target::go(&w.tgt.ctx, &id).unwrap();
+        assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+
+        let mut rec = w.src.rec(&id);
+        let homes = w.src.ctx.file(&id, stale::HOMES);
+        assert!(homes.is_file());
+        let note = if by_move {
+            // A newer move brought it back here and resumed it.
+            let mut back = rec.clone();
+            back.id = "m00000000000000ff".into();
+            back.side = MoveSide::Target;
+            back.step = MoveStep::Running;
+            back.created_at = rec.created_at + Duration::from_secs(1);
+            w.src.ctx.moves.put(&back).unwrap();
+            let note = stale::after_move(&w.src.ctx, &mut rec).await;
+            assert_eq!(note, None);
+            assert!(!st.join(stale::MARKER).exists());
+            assert!(!homes.exists());
+            note
+        } else {
+            // It runs here again (its row is live): it counts as using its folders.
+            std::fs::remove_file(w.src.fake.join("stopped")).unwrap();
+            let note = stale::after_move(&w.src.ctx, &mut rec).await;
+            assert!(st.join(stale::MARKER).is_file());
+            note
+        };
+        assert!(st.join("ledger.json").is_file(), "{note:?}");
+        if !by_move {
+            let n = note.unwrap_or_default();
+            assert!(n.contains("stays here, marked as moved to mini-1"), "{n}");
+        }
         lock::clear_moving(&w.sid);
     }
 }

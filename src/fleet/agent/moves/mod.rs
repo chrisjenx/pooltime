@@ -46,9 +46,6 @@ use super::update::{MoveGuard, Shared};
 use crate::fleet::claude::{lock, ClaudeCli};
 use crate::fleet::proto::{MoveProgress, MoveSide, MoveStep};
 
-/// How often the home folders moves renamed here are looked at for removal.
-const HOMES_SWEEP_EVERY: Duration = Duration::from_secs(3600);
-
 /// How long a finished move is kept (and reported) before it is forgotten.
 pub const KEEP_FINISHED: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -84,8 +81,6 @@ pub struct Moves {
     dir: PathBuf,
     updates: Arc<Shared>,
     held: Mutex<BTreeMap<String, Held>>,
-    /// When the home folders moves left renamed were last looked at ([`Moves::sweep_homes`]).
-    homes_swept: Mutex<Option<std::time::Instant>>,
 }
 
 impl Moves {
@@ -97,7 +92,6 @@ impl Moves {
             dir: state_dir.join(DIR),
             updates,
             held: Mutex::new(BTreeMap::new()),
-            homes_swept: Mutex::new(None),
         };
         {
             let mut held = moves.lock();
@@ -202,25 +196,6 @@ impl Moves {
             if let Err(e) = self.put(&rec) {
                 tracing::warn!(move_id = %rec.id, "{e:#}");
             }
-        }
-    }
-
-    /// Remove the home folders moves renamed here once their time is up ([`stale::sweep`]), at
-    /// most once every [`HOMES_SWEEP_EVERY`] (the first call sweeps): off the async runtime
-    /// when called on one.
-    pub fn sweep_homes(&self, home: &Path) {
-        {
-            let mut last = self.homes_swept.lock().unwrap_or_else(|p| p.into_inner());
-            if last.is_some_and(|t| t.elapsed() < HOMES_SWEEP_EVERY) {
-                return;
-            }
-            *last = Some(std::time::Instant::now());
-        }
-        let home = home.to_path_buf();
-        let sweep = move || drop(stale::sweep(&home, SystemTime::now()));
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) => drop(rt.spawn_blocking(sweep)),
-            Err(_) => sweep(),
         }
     }
 
@@ -387,6 +362,9 @@ pub struct MoveCtx {
     pub ship: Option<Arc<ship::Ship>>,
     /// The move checks running here ([`check::Running`]).
     pub checks: check::Running,
+    /// The `lsof` asked whether a process uses a home folder before a move renames it or the
+    /// sweep removes it ([`stale::open_inside`]).
+    pub lsof: PathBuf,
 }
 
 impl MoveCtx {
@@ -420,6 +398,7 @@ impl MoveCtx {
             deploy_compare: deploy_reader_with(&home, Duration::ZERO),
             ship: None,
             checks: check::Running::default(),
+            lsof: stale::find_lsof(),
             home,
         }
     }
