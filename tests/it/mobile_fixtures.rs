@@ -168,6 +168,7 @@ fn snapshot() -> Snapshot {
                 command("standup", "command", "Summarize yesterday", None),
             ],
             share: None,
+            secrets_login: None,
         },
         pooltime_version: Some("1.4.0".into()),
         profiles: vec![

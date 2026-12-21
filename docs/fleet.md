@@ -107,7 +107,8 @@ space that keeps it out of shell history where the shell ignores such lines. The
 sets the machine's own `user@hostname`, and `add-machine` warns). On a machine that
 isn't `--role light` the script also turns [config sync through the fleet server](#through-the-fleet-server)
 on as a joining machine and has the server's [secrets](#secrets-for-mcp-servers) put into the
-profile it set up; `--no-share` and `--no-secrets` leave either off, and `add-machine` says which
+profile it set up; `--no-share` and `--no-secrets` leave either off (`--no-secrets` also writes
+`fleet_login = false`, so the machine keeps its own [Bitwarden login](secrets.md)), and `add-machine` says which
 the script will do. Each is decided once per machine: running the script again never turns on
 what was left off then or turned off since (`agent share --off`). Only an unused,
 unexpired machine code opens that URL; fetching does not use it up, and anything else gets a bare 404.
@@ -165,9 +166,22 @@ pooltime agent run
 that the agent trusts only that certificate. On a terminal it also asks whether to share Claude Code
 files (see [Shared Claude files](#shared-claude-files)); the one-line setup script turns sharing
 through the server on by itself. `--code-file FILE` reads the code from a
-file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history.
+file instead, and `--code-file -` from stdin, so it stays out of the process list and shell history. A machine
+already in a fleet refuses a code for another server (it would hand that server its logins)
+unless you add `--force`, and so does one whose agent.toml is there but can't be read (or is a
+link, or can't even be looked at); rejoining the same server needs nothing. The agent reads
+`agent.toml` only as a plain file: the file itself is never read through a symlink, and one with
+other hard links is refused. The folder it is in is resolved once, when the file is read, and
+the agent goes by that folder from then on, so a link on the way that is repointed later changes
+nothing.
 
 `pooltime agent set` changes `agent.toml`. A running agent picks the changes up when it restarts.
+
+`pooltime secrets setup` is optional on a fleet Mac: once the fleet server has the Bitwarden
+login for [deploy keys](secrets.md) (`pooltime server secrets-login set`, or
+`pooltime secrets share` from a machine that has it), every macOS machine's agent but a `light`
+one's saves it within a minute, and the setup script installs `bw`. See
+[Deploying from any machine](#deploying-from-any-machine-pooltime-secrets).
 
 | Flag | Meaning |
 |---|---|
@@ -397,6 +411,11 @@ enabled = true                    # false: take no shells here and open none fro
 allow_from = []                   # who may open one here ("NAME", "view:NAME"); empty: every fleet machine
 max_sessions = 8                  # SSH connections at once
 idle_minutes = 60                 # close one with no data for this long; 0: never
+
+[secrets]                         # see "Deploying from any machine"
+# fleet_login = false             # keep whatever Bitwarden login is here; unset: every Mac but a
+                                  # light one (or one set up with --no-secrets) takes the fleet
+                                  # server's (true: a light one too)
 
 [[cleanup.caches]]                # optional: a cache folder kept under a size cap
 path = "~/Library/Caches/some-tool"
@@ -1576,7 +1595,8 @@ session or the owner to do. Design: `docs/superpowers/specs/2026-12-20-move-depe
   ```
 
   Then move the session again. A target without a `pooltime secrets` login fails the same way,
-  saying to run `pooltime secrets setup` there.
+  saying to run `pooltime secrets setup` there (a fleet Mac gets the fleet server's login on its
+  own once the server has one: `pooltime server secrets-login set`).
 - **Build output and toolchains** are not carried. The resume note lists the build output in the
   checkout the session ran (`build/install/app/bin/app`) that is not on the target, to rebuild,
   and the toolchains its commands need (JDK, python3, rsync, node) that the target lacks.
@@ -1665,6 +1685,32 @@ source is told when it returns.
   [Shared Claude files](#shared-claude-files)).
 - Claude Code's per-session state is carried where it is keyed by session id (todo lists, tool
   results, subagent transcripts, file history). Anything else starts fresh.
+
+**End-to-end tests.** `tests/it/move_e2e.rs` moves real sessions between two real agents on one
+machine: a real fleet server, agents `laptop` and `mini-1`, real Claude Code in a temporary
+profile for each (`CLAUDE_CONFIG_DIR` under a temporary folder, answered by a fake model upstream
+on localhost, so no model or account is used), and real git (a bare remote and a checkout per
+machine). Each test starts a `--bg` session, gives it work in progress (a changed file, a new
+file, an ignored note, build output and a schedule), moves it through the server as `pooltime
+fleet move` does, and checks where it runs, what came along and what the source kept. The cases:
+a linked worktree, the main checkout, a detached HEAD, a branch with no upstream, a dirty main
+checkout on the target, a target main checkout ahead, a repo the target lacks, a round trip home,
+and a handover asking to wait for instructions. Run them before a release, and when moving or
+Claude Code changes:
+
+```sh
+POOLTIME_MOVE_E2E=1 cargo test --test it move_e2e -- --nocapture
+```
+
+They need `claude` on `PATH` and take about 15 minutes, one test at a time. They start Claude Code's
+background service for each temporary profile and stop it at the end. Each agent also has a
+temporary home folder for everything pooltime derives from it (a move's dependencies and their
+restore, Deploy's login), and each move is checked to have carried no dependencies and written
+nothing there; only the `claude` and `git` processes see your real `HOME` (Claude Code's own files
+go to the temporary profile). Your own profiles and `~/.pooltime` are never used. The files go as a pack through the server: the
+agents run without `[shell]`, since rsync over fleet SSH needs a real SSH server. A failure prints
+the server's moves and, for both machines, `claude agents`, the move records and the agent's log.
+The Claude Code compat CI job runs them too, against the latest Claude Code.
 
 ## Push notifications
 
@@ -2948,7 +2994,10 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
 - **Who may.** Only a machine the owner named with `pooltime server secret allow-adopt MACHINE`
   (`--off` takes it back; `pooltime server revoke MACHINE` does too), so a stolen machine token
   alone can't put values in every machine's settings. `pooltime server secret list` shows
-  `adopted from laptop (gh)`.
+  `adopted from laptop (gh)`. The same grant lets the machine share its Bitwarden login with the
+  fleet (`pooltime secrets share`), so it is a trust grant: anyone holding that machine's token
+  can replace the login every machine's deploys use (with one of the same account; see
+  [Deploy keys](secrets.md)).
 - **The admin's choice wins.** A name set with `pooltime server secret set` (a fine-grained
   `GITHUB_PERSONAL_ACCESS_TOKEN`, say) is never replaced by a published value: `adopt` says it was
   left as set. To let the laptop's sign-in take it over, `pooltime server secret rm` it first and
@@ -3905,9 +3954,31 @@ yours (as for the pool's entry).
 
 A session on a mini can run a deployment itself, with keys from a Bitwarden collection that a
 read-only "fleet" account can see, even with the laptop off:
-`pooltime secrets run Deploy -- ./deploy.sh`. Set it up once per machine with
-`pooltime secrets setup`, and keep Claude sessions away from its login with
-`pooltime secrets guard` (or `pooltime agent doctor --fix`). See [Deploy keys](secrets.md).
+`pooltime secrets run Deploy -- ./deploy.sh`. Give the fleet server the fleet account's login
+once, and every Mac it serves takes it, with no setup step there:
+
+```sh
+pooltime server secrets-login set              # on the fleet server (hidden prompts, or --stdin)
+pooltime server secret allow-adopt mini-1      # or let mini-1 send the login it has...
+pooltime secrets share                         # ...on mini-1
+```
+
+Each minute the agent of every macOS machine but a `light` one fetches it
+(`GET /fleet/v1/secrets/login`, machine tokens only, and only a machine whose last report says
+it takes the login; others get `403`) and saves it in
+`~/.pooltime/secrets/creds` as `pooltime secrets setup` would; the server's login wins over one
+typed on the machine, and `[secrets] fleet_login = false` in `agent.toml` keeps whatever the
+machine has (so does `--no-secrets` at setup). `pooltime server secrets-login rm` (or revoking
+the machine) makes each agent delete the copy it saved, if the file is still that copy.
+`pooltime secrets share` checks the login works and asks on the terminal, naming the server,
+before it sends anything. Allowing a machine to share is a trust grant: anyone holding its token
+can replace the fleet's login with another of the same account (a login of another account is
+refused; that switch is made on the server), including a broken one that makes every deploy
+fail until you set a working one. `pooltime agent doctor` says where the machine's login came from, and `pooltime view`
+shows it per machine. A machine outside the fleet still uses `pooltime secrets setup`. Keep
+Claude sessions away from the login, and from the fleet tokens in `agent.toml` and `view.toml`
+that open the server's API, with `pooltime secrets guard` (or `pooltime agent doctor --fix`). See
+[Deploy keys](secrets.md).
 
 ### Peers: trust and limits
 

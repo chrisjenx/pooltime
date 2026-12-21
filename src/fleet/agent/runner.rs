@@ -67,6 +67,9 @@ const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
 pub const SHARE_EVERY: Duration = Duration::from_secs(3);
 /// How often config is synced through the fleet server (`[share] server = true`).
 const SYNC_EVERY: Duration = Duration::from_secs(15);
+/// How soon the Bitwarden login is asked for again after the server said it hasn't seen this
+/// machine take it yet.
+const LOGIN_RETRY: Duration = Duration::from_secs(10);
 /// How often the fleet server's secrets are fetched.
 const SECRETS_EVERY: Duration = Duration::from_secs(60);
 /// A config sync request's limit.
@@ -546,6 +549,7 @@ fn move_ctx(
             .collect(),
         resend.clone(),
     )
+    .with_login_from(cfg.loaded_from.0.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -878,6 +882,8 @@ async fn share_loop(
     let mut fleet_mcp_on: Option<bool> = None;
     let mut next_trust = Instant::now();
     let mut next_repo_lines = Instant::now();
+    let mut next_login = Instant::now();
+    let mut login_said: Option<super::secrets_login::Said> = None;
     // The settings as last read: repos added since the agent started count at once.
     let mut fresh = cfg.clone();
     loop {
@@ -964,6 +970,57 @@ async fn share_loop(
                     secret_names = super::sync::written_secrets(&state_dir, &profile);
                 }
                 Err(_) => secret_names = super::sync::written_secrets(&state_dir, &profile),
+            }
+        }
+        // The fleet server's Bitwarden login for `pooltime secrets` (macOS only), whether this
+        // machine takes it or not: the report says where its login comes from.
+        if let (Some(link), "macos", false) =
+            (link, std::env::consts::OS, home.as_os_str().is_empty())
+        {
+            if Instant::now() >= next_login {
+                next_login = Instant::now() + SECRETS_EVERY;
+                use super::secrets_login::{self as login, Fetched, Said};
+                let takes = fresh.takes_secrets_login(std::env::consts::OS, &state_dir);
+                // Only into this user's own home, and only for the agent.toml read from there
+                // (the one this agent started with, not `cert`'s folder): an agent run with
+                // another HOME or POOLTIME_HOME never fetches or writes the login.
+                let at = crate::secrets::home::agent_login_home(
+                    cfg.loaded_from.0.as_deref(),
+                    &state_dir,
+                );
+                let fetched = if takes && at.is_ok() {
+                    login::fetch(link).await
+                } else {
+                    Fetched::Failed
+                };
+                // The server hands it out only once a report says this machine takes it: the
+                // report this pass's status goes into is a few seconds away.
+                if matches!(fetched, Fetched::NotYet) {
+                    next_login = Instant::now() + LOGIN_RETRY;
+                }
+                let (h, refused) = match at {
+                    Ok(h) => (h, None),
+                    Err(e) => (home.clone(), Some(format!("{e:#}"))),
+                };
+                if let Ok((st, said)) = tokio::task::spawn_blocking(move || {
+                    if let Some(why) = refused {
+                        return login::refused(&h, takes, why);
+                    }
+                    let bw = crate::secrets::bw::find_bw().is_some();
+                    login::settle(&h, takes, fetched, bw)
+                })
+                .await
+                {
+                    if said != login_said {
+                        match &said {
+                            Some(Said::Info(l)) => tracing::info!("{l}"),
+                            Some(Said::Warn(l)) => tracing::warn!("{l}"),
+                            None => {}
+                        }
+                    }
+                    login_said = said;
+                    lock(tracker).set_secrets_login(Some(st));
+                }
             }
         }
         // An adopt pass that finished: what it did, once per distinct line; a name it moved
@@ -3875,6 +3932,64 @@ case "$1" in
   agents) printf '[{"id":"aaaa1111","sessionId":"sess-1","name":"first","cwd":"/r","kind":"background","state":"working"}]' ;;
 esac
 "#;
+
+    #[tokio::test]
+    async fn the_agents_moves_read_deploy_keys_only_for_the_folder_agent_toml_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("claude.sh"), FAKE_CLAUDE).unwrap();
+        std::fs::create_dir(dir.path().join("config")).unwrap();
+        let mut cli = ClaudeCli::new(vec![
+            "sh".into(),
+            dir.path().join("claude.sh").to_string_lossy().into(),
+        ]);
+        cli.config_dir = Some(dir.path().join("config"));
+        cli.env
+            .insert("FAKE_DIR".into(), dir.path().to_string_lossy().into());
+        let fleet = dir.path().join("fleet");
+        std::fs::create_dir(&fleet).unwrap();
+        let made = AgentConfig::new(
+            "http://127.0.0.1:9".into(),
+            "t".into(),
+            "m".into(),
+            fleet.join("cert.pem"),
+        );
+        made.save(&fleet).unwrap();
+        // Read from a folder: the production move context knows it (and, it not being this
+        // user's own fleet folder, refuses there instead). Made in code: it knows none.
+        for (cfg, knows) in [(AgentConfig::load(&fleet).unwrap(), true), (made, false)] {
+            let link = Link {
+                http: reqwest::Client::new(),
+                server: cfg.server.clone(),
+                token: cfg.token.clone(),
+                dialer: None,
+                tunnels: TunnelLimit::default(),
+                attaches: TunnelLimit::new(MAX_ATTACHES),
+                shells: Default::default(),
+            };
+            let profiles = Arc::new(ProfileSet::new(&cfg, &cli, dir.path()).unwrap());
+            let moves = Arc::new(super::super::moves::Moves::load(
+                dir.path(),
+                Arc::new(super::super::update::Shared::default()),
+            ));
+            let ctx = move_ctx(
+                &cfg,
+                &profiles,
+                &link,
+                &moves,
+                &Arc::new(Notify::new()),
+                dir.path(),
+            );
+            for read in [&ctx.deploy, &ctx.deploy_compare] {
+                let e = format!("{:#}", read().unwrap_err());
+                assert_eq!(
+                    !e.contains("weren't read from a fleet folder"),
+                    knows,
+                    "{e}"
+                );
+                assert!(!e.contains("FAKE"), "{e}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_command_whose_result_was_rate_limited_runs_once_and_its_result_arrives() {

@@ -124,6 +124,11 @@ share_help() {
 # records that, and later runs only report. So turning sync off on the machine (`agent share
 # --off`, `--secrets-profile ""`) or opting out once is never undone by running setup again.
 # Not recorded when it couldn't be turned on (an older pooltime, a failure): a later run tries.
+# Secrets left off for this machine (POOLTIME_SETUP_NO_SECRETS=1, or --no-secrets).
+secrets_off() {
+    [ "${POOLTIME_SETUP_NO_SECRETS:-}" = 1 ] || case " $P_OFF " in *" secrets "*) true ;; *) false ;; esac
+}
+
 config_sync() {
     marks=$(dirname "$cfg")
     if [ "$P_SHARE" != 1 ] && [ -z "$P_OFF" ]; then
@@ -170,9 +175,14 @@ config_sync() {
         else
             note "secrets delivery is off here, as it was left after an earlier setup (setup doesn't turn it on again)"
         fi
-    elif [ "${POOLTIME_SETUP_NO_SECRETS:-}" = 1 ] || case " $P_OFF " in *" secrets "*) true ;; *) false ;; esac; then
+    elif secrets_off; then
         note "secrets delivery left off (as asked); setup won't turn it on on a later run"
         left "secrets delivery is off: to get the fleet server's secrets, $pt agent share --secrets-profile ${P_SECRETS:-<profile id>}"
+        # Nor the fleet server's Bitwarden login (pooltime secrets): the machine keeps its own.
+        if [ -f "$cfg" ] && ! grep -q '^\[secrets\]' "$cfg"; then
+            printf '\n[secrets]\nfleet_login = false\n' >>"$cfg" &&
+                note "this machine keeps its own Bitwarden login: fleet_login = false under [secrets] in $cfg"
+        fi
         : >"$marks/setup-secrets.done" 2>/dev/null || true
     elif [ -z "$P_SECRETS" ]; then
         :
@@ -297,9 +307,15 @@ main() {
     if [ "${pt%/*}" = "$HOME/.local/bin" ] || [ "${claude_bin%/*}" = "$HOME/.local/bin" ]; then
         local_bin_on_path
     fi
+    # The Bitwarden CLI for pooltime secrets, on a Mac that takes the fleet server's Bitwarden
+    # login (every one but a light one, unless secrets are left off): its agent saves the login,
+    # bw reads the keys with it.
+    want_bw=''
+    if [ "$os" = Darwin ] && [ "$P_ROLE" != light ] && ! secrets_off && ! has bw; then want_bw=1; fi
     if brew_ok; then
         missing=''
         for t in gh jq; do has "$t" || missing="$missing $t"; done
+        if [ -n "$want_bw" ]; then missing="$missing bitwarden-cli"; fi
         if [ -n "$missing" ]; then
             doing "brew install$missing"
             # shellcheck disable=SC2086
@@ -309,6 +325,9 @@ main() {
         for t in gh jq; do
             has "$t" || left "$t isn't installed (optional: gh lets sessions open PRs and views show them)"
         done
+        if [ -n "$want_bw" ]; then
+            left "the Bitwarden CLI (bw) isn't installed: pooltime secrets needs it (brew install bitwarden-cli)"
+        fi
     fi
 
     step "[3/6] Join the fleet"

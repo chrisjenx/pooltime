@@ -40,6 +40,7 @@ mod mcp;
 mod mgmt_api;
 mod mobile_fixtures;
 mod models_route;
+mod move_e2e;
 mod plugin_cli;
 mod proxy_anthropic;
 mod proxy_openai;
