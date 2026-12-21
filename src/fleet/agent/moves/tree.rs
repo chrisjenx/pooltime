@@ -337,11 +337,19 @@ impl Walk<'_> {
         self.g.keep.push(rel.to_path_buf());
     }
 
-    /// A file git does not track (`ignored`: git ignores it), not a link: a secret is left
-    /// (an env file's keys noted); `true` for a plain file.
+    /// A file git does not track (`ignored`: git ignores it), not a link: one a `-` line of
+    /// `.pooltime/move` leaves, or a secret, is left (an env file's keys noted, unless a `-`
+    /// line leaves it); `true` for a plain file.
     fn plain(&mut self, rel: &Path, m: &std::fs::Metadata, ignored: bool) -> bool {
+        if self.rules.check(rel, false) == Some(Rule::Leave) {
+            if !ignored {
+                self.g.unsent.push(rel.to_path_buf());
+            }
+            self.leave(rel, m.len(), "left by .pooltime/move");
+            return false;
+        }
         let abs = self.top.join(rel);
-        let Some(secret) = super::deps::checkout_secret(&abs, rel, m) else {
+        let Some(secret) = super::deps::checkout_secret(&abs, rel, m, ignored) else {
             return true;
         };
         if !ignored {
@@ -637,8 +645,8 @@ pub fn deploy_refusal(
     if envs.iter().all(|e| e.keys.is_empty()) {
         return None;
     }
-    let without = "or add a `-` line for the file to the checkout's `.pooltime/move` to move \
-                   without it";
+    let without = "or add a line `-<file>` to `.pooltime/move` at the checkout's top to move \
+                   without that file (it stays on this machine)";
     let entries = match read() {
         Ok(e) => e,
         Err(e) => {
@@ -964,7 +972,7 @@ mod tests {
     fn secrets_with_ordinary_names_and_links_are_listed_not_copied() {
         let (_t, top) = repo(
             ".env\n*.pem\nlinks/\nkeys/\n.streamlit/\nconfig/\nkeystore.properties\n.secrets\n\
-             *.local.sh\n",
+             *.local.sh\nsrc/secrets.ts\n*.local.js\n",
         );
         put(
             &top,
@@ -982,7 +990,7 @@ mod tests {
         put(
             &top,
             "keystore.properties",
-            "storeFile=app.jks\nstorePassword=placeholder\n",
+            "storeFile=app.jks\nstorePassword=VALUE-S-FAKE-123456\n",
         );
         put(&top, ".secrets", "A=placeholder\nB=placeholder\n");
         put(
@@ -996,8 +1004,13 @@ mod tests {
         put(
             &top,
             "creds/release.properties",
-            "keyPassword=placeholder\n",
+            "keyPassword=VALUE-K-FAKE-123456\n",
         );
+        // Git-ignored code named like a secret: no exception for code there.
+        put(&top, "src/secrets.ts", "export const a = 1;\n");
+        put(&top, "auth.local.js", "module.exports = {};\n");
+        // A config line that only looks like it goes.
+        put(&top, "config/model.yml", "max_tokens: 1024\n");
         put(&top, "web/.env.local", "WEB_KEY=placeholder\n");
         // Code and config that only look like it go (untracked code with git).
         put(&top, "config/app.yml", "port: 8080\n");
@@ -1008,7 +1021,12 @@ mod tests {
             "const t = \"ghp_placeholderplaceholder\";\n",
         );
         let g = gather(&top).unwrap();
-        assert_eq!(paths(&g), ["config/app.yml"], "{:?}", left(&g));
+        assert_eq!(
+            paths(&g),
+            ["config/app.yml", "config/model.yml"],
+            "{:?}",
+            left(&g)
+        );
         for (p, why) in [
             (".env", "Deploy"),
             (".secrets", "secret"),
@@ -1021,6 +1039,8 @@ mod tests {
             ("links/main", "link"),
             ("server.pem", "secret"),
             ("src/auth.ts", "secret"),
+            ("src/secrets.ts", "secret"),
+            ("auth.local.js", "secret"),
             ("web/.env.local", "Deploy"),
         ] {
             assert!(
@@ -1050,6 +1070,33 @@ mod tests {
                     keys: vec!["WEB_KEY".into()],
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn a_minus_line_leaves_an_env_file_unchecked_whether_git_ignores_it_or_not() {
+        let (_t, top) = repo("secret.env\n");
+        put(&top, ".pooltime/move", "-.env\n-secret.env\n");
+        // Untracked and not ignored, and ignored: both left as the line says.
+        put(&top, ".env", "API_KEY=VALUE-A-FAKE\n");
+        put(&top, "secret.env", "B_KEY=VALUE-B-FAKE\n");
+        let g = gather(&top).unwrap();
+        assert!(g.env_files.is_empty(), "{:?}", g.env_files);
+        assert_eq!(g.unsent, [PathBuf::from(".env")]);
+        for p in [".env", "secret.env"] {
+            assert!(
+                left(&g)
+                    .iter()
+                    .any(|(l, w)| l == p && w == "left by .pooltime/move"),
+                "{p}: {:?}",
+                left(&g)
+            );
+            assert!(g.keep.contains(&PathBuf::from(p)));
+        }
+        // So Deploy is never asked.
+        assert_eq!(
+            deploy_refusal(&top, &g.env_files, &|| panic!("Deploy read")),
+            None
         );
     }
 
@@ -1173,7 +1220,7 @@ mod tests {
         );
         assert!(!why.contains(".env.production"), "{why}");
         assert!(
-            why.contains("Bitwarden's Deploy") && why.contains("`-` line"),
+            why.contains("Bitwarden's Deploy") && why.contains("`-<file>`"),
             "{why}"
         );
         assert!(!why.contains("VALUE-"), "{why}");

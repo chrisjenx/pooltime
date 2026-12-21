@@ -993,12 +993,19 @@ fn kind(abs: &Path, rel: &Path, meta: &std::fs::Metadata, scan: bool) -> Kind {
 /// that sets a password, secret, token or key (`storePassword=…`). `Some(true)`: a secret,
 /// `Some(false)`: maybe one; neither is ever copied. `None`: a plain file.
 ///
-/// One exception: source code named like a key (`auth.ts`, `token_count.rs`) is code a session
-/// writes; it goes unless it holds key material or a credential.
-pub(super) fn checkout_secret(abs: &Path, rel: &Path, meta: &std::fs::Metadata) -> Option<bool> {
+/// One exception, for a file git sees (untracked, not `ignored`): source code named like a key
+/// (`auth.ts`, `token_count.rs`) is code a session writes; it goes (in the WIP commit) unless it
+/// holds key material or a credential. A git-ignored one (`src/secrets.ts`) gets [`kind`] in
+/// full.
+pub(super) fn checkout_secret(
+    abs: &Path,
+    rel: &Path,
+    meta: &std::fs::Metadata,
+    ignored: bool,
+) -> Option<bool> {
     match kind(abs, rel, meta, true) {
         Kind::Secret => Some(true),
-        Kind::Private if source_code(rel) && !holds_key(abs, meta) => None,
+        Kind::Private if !ignored && source_code(rel) && !holds_key(abs, meta) => None,
         Kind::Private => Some(false),
         Kind::Data if config_shaped(rel) && sets_credential(abs) => Some(false),
         Kind::Data => None,
@@ -1060,24 +1067,82 @@ fn config_shaped(rel: &Path) -> bool {
 /// The most of a config file [`sets_credential`] reads.
 const CONFIG_READ: u64 = 1 << 20;
 
-/// Whether the file `abs` has a line `NAME=value` or `NAME: value` (after an optional `export`)
-/// whose name holds `password`, `passwd`, `pwd`, `secret`, `token`, `apikey`, `api_key`,
-/// `private_key` or `credential` and whose value is not empty. A file too big or not text
-/// counts as not.
-fn sets_credential(abs: &Path) -> bool {
-    const WORDS: &[&str] = &[
+/// The parts of a key name, lowercase: split at `_`, `-`, `.` and where a lowercase letter or
+/// digit meets a capital (`storePassword` is `store`, `password`).
+fn name_parts(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if matches!(c, '_' | '-' | '.') {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+/// Whether a key name names a credential: a part `token`, `secret`, `password`, `passwd`,
+/// `pwd`, `credential(s)` or `apikey`, or the parts `api key`, `private key`, `access key` or
+/// `secret key` together (`max_tokens` and `keyboard_layout` do not).
+fn credential_name(name: &str) -> bool {
+    const ONE: &[&str] = &[
+        "token",
+        "secret",
         "password",
         "passwd",
         "pwd",
-        "secret",
-        "token",
-        "apikey",
-        "api_key",
-        "api-key",
-        "private_key",
-        "privatekey",
         "credential",
+        "credentials",
+        "apikey",
     ];
+    const TWO: &[[&str; 2]] = &[["api", "key"], ["private", "key"], ["access", "key"]];
+    let p = name_parts(name);
+    p.iter().any(|x| ONE.contains(&x.as_str()))
+        || p.windows(2)
+            .any(|w| TWO.iter().any(|t| w[0] == t[0] && w[1] == t[1]))
+}
+
+/// Whether a value set in a config file looks like a credential: at least 12 characters, not
+/// a number, a boolean, `null`, or a placeholder (`${VAR}`, `$VAR`, `<…>`, `{{…}}`, one repeated
+/// character, `changeme`, `your_…`, `example`, `placeholder`).
+fn credential_value(v: &str) -> bool {
+    let v = v
+        .trim()
+        .trim_end_matches(',')
+        .trim_matches(|c| c == '"' || c == '\'');
+    let low = v.to_ascii_lowercase();
+    let placeholder = v.starts_with('$')
+        || (v.starts_with('<') && v.ends_with('>'))
+        || (v.starts_with("{{") && v.ends_with("}}"))
+        || v.chars().all(|c| v.starts_with(c))
+        || ["changeme", "your_", "your-", "example", "placeholder"]
+            .iter()
+            .any(|w| low.contains(w));
+    v.chars().count() >= 12
+        && v.parse::<f64>().is_err()
+        && !matches!(
+            low.as_str(),
+            "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "none"
+        )
+        && !placeholder
+}
+
+/// Whether the file `abs` has a line `NAME=value` or `NAME: value` (after an optional `export`)
+/// whose name names a credential ([`credential_name`]) and whose value looks like one
+/// ([`credential_value`]). A file too big or not text counts as not.
+fn sets_credential(abs: &Path) -> bool {
     let Ok(f) = std::fs::File::open(abs) else {
         return false;
     };
@@ -1096,11 +1161,7 @@ fn sets_credential(abs: &Path) -> bool {
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
-        let low = name.to_ascii_lowercase();
-        ident
-            && WORDS.iter().any(|w| low.contains(w))
-            && !value.is_empty()
-            && !matches!(value, "\"\"" | "''" | "~" | "null")
+        ident && credential_name(name) && credential_value(value)
     })
 }
 
@@ -1775,6 +1836,30 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_line_counts_only_with_a_credential_name_and_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("app.yml");
+        for (body, want) in [
+            ("max_tokens: 1024\n", false),
+            ("tokenizer: cl100k_base_tokenizer\n", false),
+            ("api_token: ghx_placeholder_fake_value\n", false),
+            ("api_token: ghx0FAKE0VALUE0abcdef\n", true),
+            ("storePassword=VALUE-S-FAKE-123456\n", true),
+            ("storePassword=${STORE_PASSWORD}\n", false),
+            ("db_password: \"\"\n", false),
+            ("secret_enabled: true\n", false),
+            ("aws_access_key_id = VALUE0FAKE0123456\n", true),
+            ("keyboard_layout = us-international-x\n", false),
+            ("password: short\n", false),
+        ] {
+            std::fs::write(&f, body).unwrap();
+            assert_eq!(sets_credential(&f), want, "{body}");
+        }
+        assert_eq!(name_parts("storePassword"), ["store", "password"]);
+        assert_eq!(name_parts("API_KEY"), ["api", "key"]);
+    }
     use serde_json::json;
 
     fn put(p: &Path, body: &[u8], mode: u32) {

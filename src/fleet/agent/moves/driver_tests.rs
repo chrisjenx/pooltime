@@ -1760,6 +1760,34 @@ async fn nested_checkout_keeps_the_worktree() {
     lock::clear_moving(&w.sid);
 }
 
+#[tokio::test]
+async fn a_whole_tree_move_keeps_a_worktree_with_a_checkout_in_its_build_output() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.whole_tree();
+    // A checkout in ignored build output: the move goes, but the worktree (and the checkout's
+    // unpushed work) stays.
+    let inner = w.folder.join("target/dep");
+    std::fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    write(&inner.join("wip.txt"), "not pushed anywhere\n");
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Done);
+    assert!(
+        rec.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("the session's worktree holds another checkout (1)")),
+        "{:?}",
+        rec.detail
+    );
+    assert!(rec.kept);
+    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
+    assert!(inner.join("wip.txt").is_file());
+    lock::clear_moving(&w.sid);
+}
+
 /// An assistant row calling tool `name` (use id `id`) with `input`.
 fn tool_use(name: &str, id: &str, input: serde_json::Value) -> serde_json::Value {
     json!({"type": "assistant", "message": {"role": "assistant", "content": [
@@ -2358,6 +2386,7 @@ async fn a_session_goes_home_to_the_checkout_it_left_and_an_abort_restores_it() 
                 head: head.clone(),
                 kept: head.clone(),
                 index_tree: None,
+                leave: Vec::new(),
             },
             carried: vec!["notes/plan.md".into(), "notes/written.md".into()],
             picked_at: Some(picked),
@@ -2805,6 +2834,7 @@ async fn a_changed_home_gets_a_new_worktree() {
                 head: head.clone(),
                 kept: head,
                 index_tree: None,
+                leave: Vec::new(),
             },
             carried: vec![],
             picked_at: None,
@@ -3753,7 +3783,7 @@ async fn tree_world_with_env(deploy: &[(&str, &str)]) -> World {
     );
     write(
         &w.folder.join("config/release.properties"),
-        "keyPassword=VALUE-K-FAKE\n",
+        "keyPassword=VALUE-K-FAKE-123456\n",
     );
     let keys: BTreeMap<String, Secret> = deploy
         .iter()

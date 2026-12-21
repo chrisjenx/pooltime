@@ -372,6 +372,12 @@ pub fn not_build(top: &Path) -> Vec<Found> {
 /// worktree) are inside the checkout `top`, below its top, outside build folders. Removing `top`
 /// would remove them, and nothing of them is carried or kept.
 pub fn nested_checkouts(top: &Path) -> usize {
+    nested_checkouts_in(top, true)
+}
+
+/// [`nested_checkouts`], looking into build folders too when not `skip_build` (a whole-tree
+/// move removes the worktree with everything in it).
+pub fn nested_checkouts_in(top: &Path, skip_build: bool) -> usize {
     let mut n = 0;
     let mut stack = vec![top.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -381,7 +387,10 @@ pub fn nested_checkouts(top: &Path) -> usize {
         for e in rd.flatten() {
             let name = e.file_name();
             // Only real folders (a symlink's target is not in the checkout).
-            if name == ".git" || is_skip_dir(&name) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            if name == ".git"
+                || (skip_build && is_skip_dir(&name))
+                || !e.file_type().is_ok_and(|t| t.is_dir())
+            {
                 continue;
             }
             let path = e.path();

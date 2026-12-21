@@ -1766,17 +1766,12 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     // The checkout stays here (a main checkout, or a worktree Claude Code did not make).
     let stays = worktree.is_none() && top.is_some();
     if let (Some(_), Some(top)) = (&worktree, &top) {
-        // Another clone or worktree inside it would go too, unpushed work and all (a
-        // whole-tree move refused one when it packed, but in build output).
+        // Another clone or worktree inside it would go too, unpushed work and all. A whole-tree
+        // move goes with `git worktree remove --force`, which takes build folders too (its
+        // gather passed over checkouts in them and in `.claude/worktrees/`): looked for there.
         let (t, whole) = (top.clone(), rec.tree);
-        let nested = tokio::task::spawn_blocking(move || {
-            if whole {
-                0
-            } else {
-                ignored::nested_checkouts(&t)
-            }
-        })
-        .await?;
+        let nested =
+            tokio::task::spawn_blocking(move || ignored::nested_checkouts_in(&t, !whole)).await?;
         if nested > 0 {
             return Ok(Cleaned::Kept(format!(
                 "the session's worktree holds another checkout ({nested})"
@@ -1904,8 +1899,15 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
-            let (t, s) = (top.clone(), sid.clone());
-            match tokio::task::spawn_blocking(move || git::home_snapshot(&t, &s)).await? {
+            // A whole-tree move's untracked secrets never go in a commit, the home's either: a
+            // return home leaves them as they are.
+            let leave: Vec<String> = carried
+                .unsent
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let (t, s, l) = (top.clone(), sid.clone(), leave.clone());
+            match tokio::task::spawn_blocking(move || git::home_snapshot(&t, &s, &l)).await? {
                 Ok((kept, index_tree)) => {
                     let record = home::HomeRecord {
                         profile: rec.profile.clone(),
@@ -1916,6 +1918,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                             head: code.head.clone(),
                             kept,
                             index_tree: Some(index_tree),
+                            leave,
                         },
                         carried: carried.files,
                         picked_at: carried.at,

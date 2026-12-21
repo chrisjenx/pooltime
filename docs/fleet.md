@@ -1459,16 +1459,20 @@ git-ignored files:
   (`*.md`, `*.txt`, `.env*`, keys) are kept on the source when it cleans up, and listed;
   dependency folders (`node_modules`, `Pods`, `vendor`, `.venv` and the like) are not looked
   into for them;
-- what a `-` line of `.pooltime/move` leaves (kept on the source when it cleans up). A `+` line
+- what a `-` line of `.pooltime/move` leaves, git-ignored or not (kept on the source when it
+  cleans up; an untracked file it leaves stays out of the WIP commit too). A `+` line
   that names a path from the top (`+node_modules/.patches/`) carries the files under it even in
   build output; only those paths are looked into;
 - `.DS_Store`;
 - secrets: any file git does not track (ignored or not) that is named like one (`.env*`,
-  `secrets.yml`, `*.pem`, a name with `token`, `secret`, `password` and the like, though source
-  code named so goes unless it holds a credential), holds key material or a credential anywhere
-  (`ghp_…`, `-----BEGIN`), or, in a config file, sets a password, secret, token or key
-  (`storePassword=…`). They are listed, kept on the source and never sent; an untracked one is
-  left out of the WIP commit too;
+  `secrets.yml`, `*.pem`, a name with `token`, `secret`, `password` and the like; untracked
+  source code that git does not ignore, such as a new `auth.ts`, goes unless it holds a
+  credential), holds key material or a credential anywhere (`ghp_…`, `-----BEGIN`), or, in a
+  config file, has a line whose key names a credential (`storePassword`, `api_token`, not
+  `max_tokens`) set to a credential-like value (12 characters or more, not a number, a boolean
+  or a placeholder such as `${VAR}`). They are listed, kept on the source and never sent; an
+  untracked one is left out of the WIP commit, and out of the commit kept for a move back, so a
+  return home leaves it where it is;
 - symlinks git ignores, listed and kept on the source.
 
 An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
@@ -1476,8 +1480,8 @@ file in the checkout. Deploy's keys are shared by name, so before the session is
 the source reads Deploy itself: every key of every such env file must be there with the same
 value as here. A key that is missing or different refuses the move up front, naming the files
 and keys (never a value): save them in Deploy as they are here (`pooltime secrets add Deploy
---env <file>:<keys>` in the session's checkout), or add a `-` line for the file to
-`.pooltime/move` to move without it. `--check` lists those env files and keys.
+--env <file>:<keys>` in the session's checkout), or add a line `-<file>` to `.pooltime/move`
+at the checkout's top to move without it (it stays on the source, listed). `--check` lists those env files and keys.
 
 The check measures what would go against the target's free disk and the transport's limit; when
 the files must go as a pack, a tree over the pack's limit is refused before the session is asked
@@ -1502,7 +1506,9 @@ file it overwrites is kept in the move's folder first, so an abort puts it back.
 source keeps what was left (above) in `moves/<move id>.left/`, with the sent files that changed
 since, checks the worktree against the captured tree again (its untracked secrets aside) and
 removes it with `git worktree remove --force` (a main checkout stays as it is), then the job with
-`claude rm`.
+`claude rm`. A worktree holding another checkout anywhere, build output and
+`.claude/worktrees/` included, is kept instead, with its job, and the move says so: that
+checkout may have work of its own.
 
 **Schedules.** Crons and loops made with `CronCreate` or `/loop` live in the session's transcript,
 so Claude Code arms them again by itself on the resume; slots missed while the session was moving

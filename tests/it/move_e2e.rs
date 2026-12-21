@@ -375,3 +375,34 @@ async fn e2e_whole_tree() {
     );
     assert!(!left.join("target/out.bin").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_whole_tree_round_trip_keeps_an_untracked_secret_home() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let repo = rig.laptop.repo().to_path_buf();
+    let s = rig.start_session(&repo).await;
+    rig.add_wip(&s);
+    // Untracked and not ignored, named like a secret: never sent, never in a commit.
+    let secret = "key: VALUE-S-FAKE-123456\n";
+    write(&repo.join("config/secrets.yml"), secret);
+
+    let id = move_done(&rig, &s, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    assert_eq!(there, rig.mini.repo());
+    assert!(!there.join("config/secrets.yml").exists());
+    assert_eq!(read(&repo.join("config/secrets.yml")), secret);
+    rig.records_closed(&id).await;
+
+    // And home again: the laptop's main checkout takes the session back, the secret as it was.
+    let back = move_done(&rig, &s, "laptop").await;
+    let home = rig.runs_on(&s.sid, &rig.laptop, &rig.mini).await;
+    assert_eq!(home, repo, "the session did not come back to its folder");
+    assert_eq!(read(&home.join("README.md")), "hello, moved\n");
+    assert_eq!(read(&home.join("config/secrets.yml")), secret);
+    rig.records_closed(&back).await;
+    for r in [&repo, &rig.mini.repo().to_path_buf()] {
+        let all = git(r, &["log", "--all", "--name-only", "--format="]);
+        assert!(!all.contains("secrets.yml"), "{all}");
+    }
+}

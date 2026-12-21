@@ -445,12 +445,16 @@ async fn unpack_steps(
     rec.detail = Some("checking the checkout against the session's".into());
     ctx.save(rec)?;
     // The schedules files the move writes below (an earlier try may have written them).
-    let own: Vec<PathBuf> = if manifest.durable_crons.is_empty() {
+    let mut own: Vec<PathBuf> = if manifest.durable_crons.is_empty() {
         Vec::new()
     } else {
         let sched = Path::new(".claude").join("scheduled_tasks.json");
         vec![code.rel_cwd.join(&sched), sched]
     };
+    // Back home: the untracked secrets it left there (never in a commit) are its own.
+    if let Some(a) = &rec.home_applied {
+        own.extend(a.leave.iter().map(PathBuf::from));
+    }
     let w = wt.clone();
     let found =
         tokio::task::spawn_blocking(move || super::verify::check(&w, &expected, &sent, &own))
@@ -664,6 +668,7 @@ async fn adopt_main(
         kept: head.clone(),
         head: head.clone(),
         index_tree: None,
+        leave: Vec::new(),
     };
     if let Some(w) = enter_checkout(ctx, rec, repo, dir, code, as_is, true).await? {
         return Ok(Main::In(w));

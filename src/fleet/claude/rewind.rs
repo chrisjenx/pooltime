@@ -704,9 +704,11 @@ pub fn snapshot_ref_leaving(
     }
     run(&["add", "-A", "--", "."])?;
     for chunk in leave.chunks(100) {
+        // Each a name, never a pattern (`creds[1].yml` is not `creds1.yml`).
+        let specs: Vec<String> = chunk.iter().map(|p| format!(":(literal){p}")).collect();
         let mut args = vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"];
-        args.extend(chunk.iter().map(String::as_str));
-        run_with(&args, true)?;
+        args.extend(specs.iter().map(String::as_str));
+        run(&args)?;
     }
     // Ignored files the restore will overwrite or delete (`.env.local`, say) go in too.
     for chunk in forced.chunks(100) {
