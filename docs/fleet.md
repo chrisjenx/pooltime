@@ -4033,6 +4033,11 @@ removing a helper once its pull request is merged.
   | `/pooltime:start [machine \| @remote \| @local] <task>` | starts a session in this project doing the task (`fleet_start`) |
 
   The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
+- `/pooltime:audit [report]` brings an older project in line with the fleet rule: it reads the
+  project's instruction files, `.claude/` files and memory, reports what assumes one machine,
+  relies on secrets on disk, keeps status in memory or is duplicated, and then (without
+  `report`) fixes it, asking first about anything that is yours to decide. Its checklist is
+  [`plugins/pooltime/skills/audit/SKILL.md`](../plugins/pooltime/skills/audit/SKILL.md).
 
 The entry is left out when the fleet server is pinned (Claude Code needs a publicly trusted URL
 for MCP, as for the broker). An entry of yours under the same name, or one you edited, stays
