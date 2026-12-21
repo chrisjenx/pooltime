@@ -3708,10 +3708,12 @@ removing a helper once its pull request is merged.
 
   The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
 - `/pooltime:audit [report]` brings an older project in line with the fleet rule (`rules/pooltime-fleet.md`):
-  it reads the project's `CLAUDE.md`, `AGENTS.md`, `.claude/` rules, agents and hooks and its
-  project memory, reports what assumes one machine (absolute home paths, "on the laptop", job tmp
+  it reads the project's `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.claude/` files (rules, agents,
+  skills, commands, hooks and the scripts they run) and its project memory, without opening key
+  files, reports what assumes one machine (absolute home paths, "on the laptop", job tmp
   dirs, a windowed emulator), keeps secrets on disk, uses memory as a status log or is duplicated,
-  and then (without `report`) fixes it: memory is archived before it is rewritten, follow-ups go
+  and then (without `report`) fixes it: memory is archived before it is rewritten (secret values
+  are removed, never archived), follow-ups go
   to the issue tracker, repo files change through a PR, and keys are left for you to add with
   `pooltime secrets add`. It asks before anything that is yours to decide.
 
