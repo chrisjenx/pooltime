@@ -419,6 +419,17 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
 /// unique within a profile, so a job id matches only an attach running in this profile (per
 /// its `CLAUDE_CONFIG_DIR`, `~/.claude` without one); a session id matches anywhere.
 async fn attached(config_dir: &Path, job_id: &str, session_id: &str) -> bool {
+    attached_known(config_dir, job_id, session_id)
+        .await
+        .unwrap_or(false)
+}
+
+/// [`attached`]; `None` when the processes can't be listed now.
+pub(super) async fn attached_known(
+    config_dir: &Path,
+    job_id: &str,
+    session_id: &str,
+) -> Option<bool> {
     // `e`: each command line followed by its environment (only this user's processes).
     let out = tokio::process::Command::new("ps")
         .args(["axeww", "-o", "command"])
@@ -430,14 +441,14 @@ async fn attached(config_dir: &Path, job_id: &str, session_id: &str) -> bool {
         .unwrap_or_default()
         .join(".claude");
     match tokio::time::timeout(std::time::Duration::from_secs(5), out).await {
-        Ok(Ok(o)) => attached_in(
+        Ok(Ok(o)) if o.status.success() => Some(attached_in(
             &String::from_utf8_lossy(&o.stdout),
             config_dir,
             &default,
             job_id,
             session_id,
-        ),
-        _ => false,
+        )),
+        _ => None,
     }
 }
 

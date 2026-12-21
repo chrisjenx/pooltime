@@ -13,7 +13,7 @@ use crate::fleet::server::moves::MoveRecord;
 use crate::fleet::setup::{self, SetupOptions};
 use crate::fleet::tls::Trust;
 use crate::fleet::view::client::{Client, ViewConfig};
-use crate::fleet::view::model::step_words;
+use crate::fleet::view::model::{respawn_words, step_words};
 
 #[derive(Debug, Subcommand)]
 pub enum FleetCmd {
@@ -32,6 +32,20 @@ pub enum FleetCmd {
     /// follow the move until it is done (or `--abort` one before it is committed). Any joined
     /// view may.
     Move(MoveArgs),
+    /// Restart a session on its machine's installed Claude Code (or, with `--all`, every session
+    /// still on an older one). A busy session is restarted when its work ends. Machines do this
+    /// for idle sessions by themselves; this is for sooner. Any joined view may.
+    Respawn(RespawnArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RespawnArgs {
+    /// The session: its id, the start of its id, or its name.
+    #[arg(required_unless_present = "all")]
+    pub session: Option<String>,
+    /// Every running session on an older Claude Code than its machine has installed.
+    #[arg(long, conflicts_with = "session")]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -192,6 +206,7 @@ pub async fn run(paths: &Paths, cmd: FleetCmd) -> anyhow::Result<i32> {
     match cmd {
         FleetCmd::Update(args) => update(paths, args).await,
         FleetCmd::Move(args) => move_session(paths, args).await,
+        FleetCmd::Respawn(args) => respawn(paths, args).await,
         FleetCmd::Onboard(args) => {
             let cfg = ViewConfig::load(&paths.fleet_dir())?;
             let system = cfg.trust == Trust::System;
@@ -480,6 +495,64 @@ fn pick_session<'a>(snap: &'a Snapshot, arg: &str) -> anyhow::Result<&'a FleetSe
             )
         }
     }
+}
+
+/// The sessions `--all` respawns: those that run an older Claude Code than their machine has.
+fn outdated(snap: &Snapshot) -> Vec<&FleetSession> {
+    let old = |s: &&FleetSession| {
+        s.offline_since.is_none() && s.info.claude.as_ref().is_some_and(|c| c.update.is_some())
+    };
+    snap.sessions.iter().filter(old).collect()
+}
+
+/// The machines whose sessions' versions `--all` can't tell: offline, on a pooltime that doesn't
+/// report them, or with a Claude Code whose version isn't known now.
+fn unchecked(snap: &Snapshot) -> Vec<&str> {
+    let known = |m: &&MachineInfo| {
+        let reports = |c: &String| c == crate::fleet::proto::capability::RESPAWN;
+        m.online && m.cc_version.is_some() && m.capabilities.iter().any(reports)
+    };
+    let unknown = snap.machines.iter().filter(|m| !known(m));
+    unknown.map(|m| m.name.as_str()).collect()
+}
+
+async fn respawn(paths: &Paths, args: RespawnArgs) -> anyhow::Result<i32> {
+    use crate::fleet::proto::server_capability;
+    let client = Client::new(&ViewConfig::load(&paths.fleet_dir())?)?;
+    let snap = client.snapshot().await?;
+    anyhow::ensure!(
+        snap.server_capabilities
+            .iter()
+            .any(|c| c == server_capability::RESPAWN),
+        "the fleet server can't respawn sessions: update pooltime there"
+    );
+    let targets = match &args.session {
+        Some(s) => vec![pick_session(&snap, s)?],
+        None => outdated(&snap),
+    };
+    let unknown = unchecked(&snap);
+    if args.all && !unknown.is_empty() {
+        println!(
+            "not checked (offline, an older pooltime, or its Claude Code version is unknown): {}",
+            unknown.join(", ")
+        );
+    }
+    if targets.is_empty() {
+        println!("no session is known to run an older Claude Code than its machine has");
+        return Ok(0);
+    }
+    let mut code = 0;
+    for s in targets {
+        let (name, on) = (&s.info.name, &s.machine);
+        match client.session_action(&s.info.session_id, "respawn").await {
+            Ok((_, r)) => println!("{name} on {on}: {}", respawn_words(&r)),
+            Err(e) => {
+                println!("{name} on {on}: can't respawn: {}", refusal(&e));
+                code = 1;
+            }
+        }
+    }
+    Ok(code)
 }
 
 /// A move's progress line: its step, then its detail and error when it has them.
@@ -1033,5 +1106,46 @@ mod tests {
         assert_eq!(default_name("me@mini-1.example.lan"), "mini-1");
         assert_eq!(default_name("mini-2"), "mini-2");
         assert_eq!(default_name("me@10.0.0.5"), "10.0.0.5");
+    }
+
+    #[test]
+    fn respawn_all_takes_outdated_sessions_and_names_the_machines_it_cannot_check() {
+        use crate::fleet::proto::{capability, ClaudeInfo, SessionInfo};
+        let machine = |name: &str, online, caps: &[&str]| MachineInfo {
+            name: name.into(),
+            online,
+            cc_version: Some("2.1.400".into()),
+            capabilities: caps.iter().map(|c| (*c).to_owned()).collect(),
+            ..Default::default()
+        };
+        let session = |id: &str, update: Option<&str>| FleetSession {
+            machine: "a".into(),
+            info: SessionInfo {
+                session_id: id.into(),
+                claude: Some(ClaudeInfo {
+                    version: "2.1.399".into(),
+                    update: update.map(str::to_owned),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            placement: Default::default(),
+            offline_since: Default::default(),
+        };
+        let snap = Snapshot {
+            machines: vec![
+                machine("a", true, &[capability::RESPAWN]),
+                machine("old", true, &[capability::STOP]),
+                machine("off", false, &[capability::RESPAWN]),
+            ],
+            sessions: vec![session("s1", Some("2.1.400")), session("s2", None)],
+            ..Default::default()
+        };
+        let ids: Vec<&str> = outdated(&snap)
+            .iter()
+            .map(|s| s.info.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["s1"]);
+        assert_eq!(unchecked(&snap), ["old", "off"]);
     }
 }

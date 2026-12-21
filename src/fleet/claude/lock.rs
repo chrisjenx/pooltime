@@ -135,16 +135,17 @@ fn moving_message(to: &str) -> String {
     format!("the session is being moved to {to}")
 }
 
-/// Restarts in flight that deliver a reply, by session lock key (how many).
+/// Restarts in flight (delivering a reply, for a model change, onto a new Claude Code), by session
+/// lock key (how many).
 static RESTARTING: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 
 fn restarts() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
     RESTARTING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// A reply's restart of a session in flight: marked until dropped (the restart ended, however
-/// it ended). Only a move's stop looks at it ([`wait_restarts`]); replies, stops and rewinds
-/// don't.
+/// A restart of a session in flight: marked until dropped (the restart ended, however it ended).
+/// A move's stop ([`wait_restarts`]) and a respawn ([`super::refresh`]) look at it; replies,
+/// stops and rewinds don't.
 pub struct Restarting(String);
 
 impl Drop for Restarting {
@@ -159,23 +160,23 @@ impl Drop for Restarting {
     }
 }
 
-/// Mark session `key` as being restarted to deliver a reply, until the guard is dropped.
+/// Mark session `key` as being restarted, until the guard is dropped.
 pub fn restarting(key: &str) -> Restarting {
     *restarts().entry(key.to_owned()).or_default() += 1;
     Restarting(key.to_owned())
 }
 
-/// Whether a reply's restart of session `key` is in flight.
+/// Whether a restart of session `key` is in flight.
 pub fn is_restarting(key: &str) -> bool {
     restarts().contains_key(key)
 }
 
-/// Wait (up to `max`) until no reply's restart of session `key` is in flight.
+/// Wait (up to `max`) until no restart of session `key` is in flight.
 pub async fn wait_restarts(key: &str, max: Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + max;
     while is_restarting(key) {
         if tokio::time::Instant::now() >= deadline {
-            bail!("a reply to the session is still restarting it; try again");
+            bail!("the session is still restarting; try again");
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -199,10 +200,9 @@ pub(super) async fn wait_for(session_id: &str, wait: Duration) -> Result<OwnedMu
         Ok(g) => Ok(g),
         Err(_) => match moving_to(session_id) {
             Some(to) => bail!("{}", moving_message(&to)),
-            None => bail!(
-                "the session is being rewound (or restarted after a rewind); try again when \
-                 that has finished"
-            ),
+            None => {
+                bail!("the session is being rewound or restarted; try again when that has finished")
+            }
         },
     }
 }

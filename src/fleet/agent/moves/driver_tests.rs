@@ -2415,7 +2415,7 @@ async fn a_move_waits_for_a_reply_restart_in_flight() {
     assert_eq!(rec.step, MoveStep::Failed);
     let err = rec.error.unwrap();
     assert!(
-        err.contains("a reply to the session is still restarting it; try again"),
+        err.contains("the session is still restarting; try again"),
         "{err}"
     );
     assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));

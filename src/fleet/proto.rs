@@ -115,6 +115,9 @@ pub mod capability {
     /// Changes a session's model and effort ([`super::Command::SetModel`]), reports
     /// [`super::SessionInfo::model_info`] and takes a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
+    /// Respawns sessions on the installed Claude Code ([`super::Command::Respawn`]) and reports
+    /// [`super::SessionInfo::claude`].
+    pub const RESPAWN: &str = "respawn";
     /// Runs an SSH server for shells another fleet machine or the admin view opens through the
     /// fleet server ([`super::Command::OpenShell`], `pooltime ssh`); listed unless the owner set
     /// `[shell] enabled = false`. A machine asking for a shell must list it too.
@@ -625,6 +628,9 @@ pub struct SessionInfo {
     /// [`capability::SESSION_MODEL`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_info: Option<ModelInfo>,
+    /// The Claude Code the running session is on (agents with [`capability::RESPAWN`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude: Option<ClaudeInfo>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -672,10 +678,28 @@ impl Default for SessionInfo {
             folder_bytes: None,
             cleaned: None,
             model_info: None,
+            claude: None,
             pid: None,
             extra: serde_json::Map::new(),
         }
     }
+}
+
+/// The Claude Code a running session is on ([`SessionInfo::claude`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeInfo {
+    /// The version its process runs.
+    pub version: String,
+    /// The newer version installed on its machine, which a respawn moves it to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
+    /// A respawn someone asked for waits for the session's work to end.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// Why its respawn failed, or why the machine stopped respawning sessions by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A session's model and effort ([`SessionInfo::model_info`]).
@@ -998,6 +1022,9 @@ pub mod server_capability {
     /// Changes a session's model and effort (`POST /fleet/v1/sessions/{id}/model`) and forwards
     /// a dispatch's `effort`.
     pub const SESSION_MODEL: &str = "session_model";
+    /// Respawns a session on its machine's installed Claude Code
+    /// (`POST /fleet/v1/sessions/{id}/respawn`).
+    pub const RESPAWN: &str = "respawn";
     /// Relays SSH connections to machines (`/fleet/v1/ssh`, `pooltime ssh`).
     pub const SSH: &str = "ssh";
     /// Checks a move before its session is told anything (the `checking` step), and runs only
@@ -2279,6 +2306,10 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
+    /// Restart the session on the installed Claude Code (now, or when its work ends).
+    Respawn {
+        session_id: String,
+    },
     /// Move a pinned session to position `to` of Claude Code's pin list.
     MovePin {
         session_id: String,
@@ -2593,6 +2624,7 @@ impl Command {
             Command::SetOrder { .. } => Some(capability::ORDER),
             Command::Reply { .. } => Some(capability::REPLY),
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
+            Command::Respawn { .. } => Some(capability::RESPAWN),
             Command::MovePin { .. } => Some(capability::PIN),
             Command::ReadFile { .. } => Some(capability::FILES),
             Command::Peek { .. } => Some(capability::PEEK),
@@ -2700,7 +2732,7 @@ pub struct CommandResult {
     /// it out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// [`Command::SetModel`]'s answer: a [`model_change`] value.
+    /// [`Command::SetModel`]'s and [`Command::Respawn`]'s answer: a [`model_change`] value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_change: Option<String>,
     /// [`Command::MoveSurvey`]'s answer.

@@ -707,8 +707,11 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         "ctrl+v to paste an image",
         "p to switch profiles",
     ];
-    if app.can_move() {
-        cells.extend(["ctrl+g to move", "", "", ""]);
+    match (app.can_move(), app.can_respawn()) {
+        (true, true) => cells.extend(["ctrl+g to move", "ctrl+l to respawn", "", ""]),
+        (true, false) => cells.extend(["ctrl+g to move", "", "", ""]),
+        (false, true) => cells.extend(["ctrl+l to respawn", "", "", ""]),
+        (false, false) => {}
     }
     if app.assistant_on() {
         cells.extend(["ctrl+n for the Assistant", "", "", ""]);
@@ -875,6 +878,9 @@ fn peek_body(s: &FleetSession, width: usize) -> Vec<Line<'static>> {
     }
     if let Some(c) = &s.info.cleaned {
         lines.push(Line::styled(truncate(c, width), grey()));
+    }
+    if let Some(c) = super::model::claude_line(&s.info) {
+        lines.push(Line::styled(truncate(&c, width), grey()));
     }
     lines
 }

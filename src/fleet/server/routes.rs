@@ -1126,6 +1126,9 @@ async fn session_action(
         "remove" => Command::Remove {
             session_id: session_id.clone(),
         },
+        "respawn" => Command::Respawn {
+            session_id: session_id.clone(),
+        },
         "pin" => {
             let req: PinRequest = json_body(&body, r#"{"pinned": true}"#)?;
             Command::Pin {

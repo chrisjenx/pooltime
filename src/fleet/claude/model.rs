@@ -235,7 +235,7 @@ pub fn check(model: Option<&str>, effort: Option<&str>) -> Result<()> {
 
 /// Why a restart now would cut something off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Busy {
+pub(super) enum Busy {
     /// Nothing runs: restart now.
     No,
     /// A turn runs, it waits for an answer, or one is about to start (a reply just went in, or
@@ -244,8 +244,9 @@ enum Busy {
     /// Its turn ended but subagents, background shells, MCP tasks or monitors it started still
     /// run (Claude Code says `done` meanwhile): wait for them.
     Work,
-    /// Only a scheduled wake-up (`/loop`, a session cron) is pending. A session-scoped cron dies
-    /// with the process and a restart does not bring it back, and it never stops on its own.
+    /// Only a scheduled wake-up (`/loop`, a session cron) is pending, which never stops on its
+    /// own. A `claude stop` loses a session-scoped cron; a plain `claude respawn` keeps it
+    /// ([`super::refresh`]).
     Wake,
 }
 
@@ -277,7 +278,7 @@ fn replied_lately(keys: &[&str], now: u64) -> bool {
 /// What a restart of the session in `row` (`running`: its process is alive) would cut off, from
 /// the agent's own reading of its activity rather than Claude Code's `working`, which it also
 /// says while the session only waits.
-fn busy(config_dir: &Path, row: &SessionInfo, running: bool, keys: &[&str]) -> Busy {
+pub(super) fn busy(config_dir: &Path, row: &SessionInfo, running: bool, keys: &[&str]) -> Busy {
     use crate::fleet::proto::ActivityKind;
     if !running {
         return Busy::No;

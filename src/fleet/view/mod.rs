@@ -577,6 +577,19 @@ fn ui_loop(
                     async move { c.pin(&id, pinned).await },
                 );
             }
+            Action::Respawn(s) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let name = s.info.name;
+                    let r = c.session_action(&s.info.session_id, "respawn").await;
+                    let (text, error) = match r {
+                        Ok((_, r)) => (format!("{name}: {}", model::respawn_words(&r)), false),
+                        Err(e) => (format!("can't respawn {name}: {}", refusal(&e)), true),
+                    };
+                    let open = None;
+                    let _ = tx.send(Msg::Done { text, error, open });
+                });
+            }
             Action::Rename(s, name) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
@@ -806,6 +819,7 @@ fn refuse_offline(action: Action) -> Result<Action, String> {
     let row = match &action {
         Action::Stop(s)
         | Action::Pin(s, _)
+        | Action::Respawn(s)
         | Action::Rename(s, _)
         | Action::MovePin(s, _)
         | Action::Reply(s, _, _) => Some(s).filter(offline),

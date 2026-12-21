@@ -244,6 +244,7 @@ impl ClaudeCli {
     }
 
     pub async fn stop(&self, job_id: &str) -> Result<()> {
+        super::refresh::stopping(&self.resolved_config_dir(), job_id);
         self.job_command("stop", job_id).await
     }
 
