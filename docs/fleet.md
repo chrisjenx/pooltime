@@ -2037,7 +2037,13 @@ autopilot?" when the figures argue for it, and "capped at off by the profile (se
 profile's `max_level` holds a stored level down). An item you always decide is tagged in red, in plain words, with the
 hard limit it was held for ("deletes data", "spends money", "goes public", "contacts someone",
 "physical step", "secrets", "risky deploy", "your call"); a permission prompt, or a kind the server
-doesn't name, reads "always asked" in bold. Projects are grouped by profile when more than one is shown, and `p` still
+doesn't name, reads "always asked" in bold. A row says what is open in plain words: a session that
+finished with work left reads `Left open: #412 open · checks passed` (or `2 checks failed`, `checks
+running`, `3 PRs · 1 with failed checks`, `Still running: 1 monitor`, `Left something open` when
+nothing open can be named), one waiting with nothing to wake it reads `Waiting, but nothing will wake
+it` (`Waiting on CI, but …`, `on the merge queue`, `on the checks` once the session's status line, or a
+card's look at it, names what it waits on), a question ends with its session's open PR in grey (`· #431 open`), and a question the
+session asked and then kept working past ends with "asked earlier, it kept working" in grey. Projects are grouped by profile when more than one is shown, and `p` still
 switches the profile. Letters are commands there, as ctrl-keys are in the session list, and `space`
 starts a reply, as it does there:
 
@@ -2045,11 +2051,12 @@ starts a reply, as it does there:
 |---|---|
 | `space` | reply to the item under the cursor: its card opens with the reply line already being written (`r` does the same) |
 | `enter` on an item | open its card for reading (below) |
+| `b` | open the session's first open PR (else its draft) in the browser; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
 | `o` | open the session |
 | `t` | take the session over, or hand it back |
-| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked |
+| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. A second footer line says what the level under the cursor does and what is set now ("shadow: I read each one and show what I'd say. Nothing is sent. Now: watch."; the care picker does the same). It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked. While it is being stored the project's row shows `watch → shadow…`, and once stored the footer says what changed until the next key: "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless one is busy or yours." when the level went up to one that judges (counting items filed below `safe`, in sessions that are online and have no level of their own), else "It applies to what comes next"; outside the mode the status line says it, and a newer status line replaces it. The items' own rows and cards keep the old level until the server stored the new one |
 | `c` | set the care of the project the same way: strict, normal, relaxed |
-| `x` | dismiss an item (on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
+| `x` | take an item off the list ("off the list · u to bring it back"; on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
 | `u` / `w` | undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
 | `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
 | `enter` on the Handled line | open or close the handled items |
@@ -2059,16 +2066,38 @@ starts a reply, as it does there:
 | `esc` | close the help, else leave the mode |
 
 The footer shows the keys of the row under the cursor, and the input line says what `space` and `enter`
-do there.
+do there. The keys come in one order and under one name, on the list and on the card: `space write ·
+1-2 pick · b open PR · o open · t take over · l level · x off the list · esc back`, leaving out those
+that don't apply; a permission card leads with `o` (`o open · space write · t take over · x off the
+list · esc back`), since it is allowed or denied in the session. On a loose end `enter` comes first, since the card says what was left open: `enter
+card · space write · b open PR · o open · t take over · x off the list` (`b` only when the session has
+a PR).
 
-The **item card** shows one item in full: project, session, level, care and how long it has waited (or
-was held, or since it was answered); **The session said**, the session's latest message in full (the
+The **item card** shows one item in full: project, session, level, care and how long it has waited
+("waiting 2h" when it needs you, "open 25m" when it is to check, "answered 3m ago" once answered). A
+card about a stall without options leads with what happened, under a plain heading (amber when it needs
+you): "Left open" with each open PR (number, title, state and checks, in the session list's colours),
+"Still running" with the work left running and the tool started last, "Waiting, but nothing will wake
+it" with the sentence the session said it is waiting in, "Stopped partway" with the tool that failed
+last. **What you can do** lists the keys that act on it (`space` with words to try, `b` with the PR,
+`o`, `x`: "leave it: take it off the list" when it needs you, "nothing to do: take it off the list" when
+it is to check; a permission prompt leads with `o`, since it is allowed or denied in the session), and
+**Ready-made replies** offers numbered replies where they fit ("Merge it once the checks pass", "Close
+it" for an open PR, none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Yes, go ahead", "No, leave it" for an offer; "Carry on"
+after an error). Then, in grey, what happens if you leave it ("If you leave it: nothing happens. It
+leaves this list by itself once #412 is merged or closed.", or "If you don't answer: ..." when it waits
+on you), why it is here ("Why it's here: the session stopped with a pull request still open. It asked
+you nothing."), the assistant's own reason when it judged the item ("Why I left it to you: …"), and at
+`watch` "At watch I only list things. Raise the project to shadow (l) and I'll suggest a reply." An
+item listed before a raise, with no suggestion yet, says "Listed at watch, before the level went up.
+I look again after a raise; a reply shows here if I have one." (not on a permission prompt) until the look again replaces or updates
+it. Then **The session said**, the session's latest message in full (the
 findings or the plan its question follows, wrapped, with bold marks dropped and lists and paragraphs
 kept), read from its machine when the card opens (or, when that can't be read, the line the item is
-about from its transcript); the question with its answers; "If you don't
-answer" and why it is here in grey, in plain words ("Why it came to you", "Why I'd say that" for a
-shadow reply; at `watch`, "Watch level: I only list this. Raise the project to shadow (l) and I'll
-suggest a reply."); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
+about from its transcript; left out when it is short and holds the sentence already quoted); the
+question with its answers (a question card keeps this layout while the session is read, so nothing
+moves when its options come in); "If you don't answer" and why it is here in grey, in plain words
+("Why I left it to you", "Why I'd say that" for a shadow reply); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
 the answer's number when it is one); and **Recent**, the last
 lines of the session's conversation (`you`, `session`, and `assistant` for what the assistant sent), the
 line it is about marked with an amber `▸`. When the session's transcript can't be read (its machine is
@@ -2091,9 +2120,11 @@ or an older agent), the card shows the question as the server has it.
 The card opens for **reading**: nothing you type goes to the session. Letters are commands (`o` opens the
 session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as the
 list (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe` or `autopilot`, `k` / `w` for a shadow
-reply), and any other letter only says "press space to write". `space`
-starts **writing**, and `1`-`9` fill the reply line with that answer (it stands out in the list) and start
-writing too; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
+reply, `b` opens the PR, `x` takes the item off the list and goes back to it with the cursor on the
+next row (`u` right after brings it back; not with words of yours on the line), `←` with nothing typed
+goes back to the list), and any other letter only says "press space to write". `space`
+starts **writing**, and `1`-`9` fill the reply line with that answer, or with that ready-made reply
+(it stands out in the list), and start writing too; nothing is sent before `enter`; a reply of your own on the line is never swapped for one ("esc again to clear first"), while
 an answer picked and left as it was is. While writing, every key is text and the footer names who it goes
 to (`writing to shop-app · checkout-v2 · enter send · esc stop writing`); `enter` sends what is on the
 line and closes the card, the cursor on the next item that needs you (if the session has moved on, or
@@ -2136,6 +2167,20 @@ pooltime view assistant level o/homelab safe --care relaxed
 pooltime view --profile claude-work assistant level o/shop-app safe --care strict
 pooltime view assistant level SESSION-ID off              # leave this one session alone
 ```
+
+Raising a level to `shadow` or above looks again at what is already listed for the sessions it
+covers: an item filed at a lower level (listed at `watch`, say) is judged at the new level on the
+next pass, within the budget, and what it comes to replaces the item (a would-reply at `shadow`;
+at `safe` or `autopilot` it may be sent). When the judge leaves it to you, an item held for you stays
+(what it is about is still there), now at the new level and with the judge's reason, and a "leave it"
+never pushes; a suggestion the new level leaves is closed. When the look again holds the item for
+you at `safe` or above, it pushes your phone only if this stall had no needs-input or held push yet
+(a finished session that only had its "finished" push gets its first). An item filed at `safe` or above is never looked at again: a reply may
+have gone for it. A session you are driving, or one the assistant is judging, is looked at once
+that ends. Lowering a level, or the pause being lifted, never does: those apply to what comes
+next. After a server restart (or a session back from offline) only items listed at `watch` under
+a level that judges are looked at again; a raise from `shadow` made while the server was down is
+not seen.
 
 A level above the profile's `max_level` is stored but has no effect beyond the cap. `pooltime view
 assistant pause` (or `P` in the view) is the global Pause: everything is capped at `shadow`, so the

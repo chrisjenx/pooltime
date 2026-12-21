@@ -105,6 +105,8 @@ enum Msg {
         scope: assistant::Scope,
         level: Option<Level>,
         care: Option<Care>,
+        /// The server's answer: the setting as stored and the level in effect.
+        answer: serde_json::Value,
     },
     /// A level or care change did not go through: nothing was stored, so what was sent is
     /// shown no longer.
@@ -655,23 +657,14 @@ fn ui_loop(
                             care.map_or(client::Field::Keep, client::Field::Set),
                         )
                         .await;
-                    let name = match &scope {
-                        assistant::Scope::Project { project, .. } => project.as_str(),
-                        assistant::Scope::Session(_) => "session",
-                    };
                     let msg = match set {
-                        Ok(v) => {
-                            let _ = tx.send(Msg::AssistantSettingStored {
-                                scope: scope.clone(),
-                                level,
-                                care,
-                            });
-                            Msg::Done {
-                                text: assistant::setting_words(name, &v),
-                                error: false,
-                                open: None,
-                            }
-                        }
+                        // The view says what it did and what it covers.
+                        Ok(answer) => Msg::AssistantSettingStored {
+                            scope,
+                            level,
+                            care,
+                            answer,
+                        },
                         Err(e) => {
                             // Nothing was stored: what was sent must not show, or be stepped
                             // from.
@@ -722,7 +715,7 @@ fn ui_loop(
                     let sent = c.assistant_dismiss(id).await;
                     drop(done);
                     sent?;
-                    Ok("dismissed · u to bring it back".to_owned())
+                    Ok("off the list · u to bring it back".to_owned())
                 });
             }
             Action::AssistantBringBack(id) => {
@@ -1195,7 +1188,13 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
             Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
-            Msg::AssistantSettingStored { scope, level, care } => {
+            Msg::AssistantSettingStored {
+                scope,
+                level,
+                care,
+                answer,
+            } => {
+                app.assistant_setting_said(&scope, level, care, &answer, now);
                 app.assistant_setting_stored(&scope, level, care);
             }
             Msg::AssistantSettingFailed { scope, level, care } => {

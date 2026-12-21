@@ -898,6 +898,8 @@ impl App {
     }
 
     pub fn set_status(&mut self, text: impl Into<String>, error: bool, now: Instant) {
+        // Newer than what the last Assistant setting did: that line steps aside.
+        self.assistant.said_yields();
         self.status = Some(Status {
             text: text.into(),
             error,
