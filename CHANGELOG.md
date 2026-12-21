@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.47.0](https://github.com/chrisjenx/pooltime/compare/v1.46.0...v1.47.0) (2026-12-21)
+
+
+### Features
+
+* **view:** the Assistant card leads with a brief and what I'd say (tab agrees) ([#283](https://github.com/chrisjenx/pooltime/issues/283)) ([d4f6ec2](https://github.com/chrisjenx/pooltime/commit/d4f6ec2c53bdcb8356f70b28e5b35b4fcbd10c31))
+
+
+### Bug Fixes
+
+* main's tests build again (a move test's SshHost gets its location) ([#282](https://github.com/chrisjenx/pooltime/issues/282)) ([4a9e697](https://github.com/chrisjenx/pooltime/commit/4a9e6978af371e8c8016afbecd06424f4b0b2de5))
+
 ## [1.46.0](https://github.com/chrisjenx/pooltime/compare/v1.45.0...v1.46.0) (2026-12-21)
 
 
