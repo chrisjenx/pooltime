@@ -341,6 +341,8 @@ struct Picker {
     cap: Option<Level>,
     /// Where it stands, in [`LEVELS`] or [`CARES`].
     at: usize,
+    /// Where it stood when opened: what the footer calls "Now".
+    was: usize,
 }
 
 impl Picker {
@@ -421,14 +423,24 @@ pub struct State {
     picker: Option<Picker>,
     /// The item `x` just dismissed: `u` as the next key brings it back.
     dismissed: Option<i64>,
+    /// What the last setting stored did, in the footer until the next key in the mode.
+    said: Option<String>,
 }
 
 /// One PUT of a level or care for a scope (see [`State::sent`]).
 #[derive(Clone, Debug, PartialEq)]
 struct Sent {
     scope: Scope,
+    /// What the picker named: the project, or "project · session".
+    label: String,
     level: Option<Level>,
     care: Option<Care>,
+    /// What the picker opened on, for "(was watch)".
+    was_level: Option<Level>,
+    was_care: Option<Care>,
+    /// The level in effect when it was sent: a level sent above it looks again at what is
+    /// listed (the server does, [`App::assistant_setting_said`]).
+    was_effective: Option<Level>,
     /// The server stored it: the first fetch with projects numbered this or later shows it.
     /// `None` while the PUT is out.
     shown_from: Option<u64>,
@@ -504,13 +516,8 @@ impl State {
     }
 
     /// Note a setting being sent, and show it in its project's row at once.
-    fn send(&mut self, scope: Scope, level: Option<Level>, care: Option<Care>) {
-        self.sent.push(Sent {
-            scope,
-            level,
-            care,
-            shown_from: None,
-        });
+    fn send(&mut self, sent: Sent) {
+        self.sent.push(sent);
         self.show_sent();
     }
 
@@ -554,6 +561,7 @@ impl State {
     /// Leaving the mode: nothing typed or asked carries over.
     pub fn leave(&mut self) {
         self.picker = None;
+        self.said = None;
         self.card = None;
         self.compose = None;
         self.confirm = None;
@@ -1167,6 +1175,28 @@ fn ready_made(i: &AItem, open: Option<&Open>) -> Vec<String> {
         _ => &[],
     };
     words.iter().map(|w| (*w).to_owned()).collect()
+}
+
+/// The level in one sentence, for the picker's second line.
+fn level_sentence(l: Level) -> &'static str {
+    match l {
+        Level::Off => "off: I don't look at this project.",
+        Level::Watch => "watch: I list what needs you. I don't judge it and I send nothing.",
+        Level::Shadow => "shadow: I read each one and show what I'd say. Nothing is sent.",
+        Level::Safe => "safe: I send low-risk replies myself and keep the rest for you.",
+        Level::Autopilot => "autopilot: I send what your rules allow and keep the rest for you.",
+    }
+}
+
+/// The care in one sentence, for the picker's second line.
+fn care_sentence(c: Care) -> &'static str {
+    match c {
+        Care::Strict => "strict: I only answer when I'm sure.",
+        Care::Normal => {
+            "normal: I may answer on a fair guess, if it stays private and can be undone."
+        }
+        Care::Relaxed => "relaxed: I may answer on a fair guess, if it can be undone.",
+    }
 }
 
 /// `text` broken into lines of at most `width` characters at spaces (a longer word is cut);
@@ -2018,6 +2048,8 @@ impl App {
     /// text while a card's reply or a "wrong" note is written.
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         let dismissed = self.assistant.dismissed.take();
+        // What the last setting did shows until the next key.
+        self.assistant.said = None;
         if let Some(c) = self.assistant.confirm.clone() {
             // Only `y` sends: an Enter meant for something else never does.
             return match key.code {
@@ -2581,11 +2613,13 @@ impl App {
             return Action::None;
         }
         let current = self.assistant.sent_level(&scope).unwrap_or(current);
+        let at = LEVELS.iter().position(|l| *l == current).unwrap_or(0);
         self.assistant.picker = Some(Picker {
             scope,
             label,
             cap: Some(cap),
-            at: LEVELS.iter().position(|l| *l == current).unwrap_or(0),
+            at,
+            was: at,
         });
         Action::None
     }
@@ -2615,11 +2649,13 @@ impl App {
             }
         };
         let current = self.assistant.sent_care(&scope).unwrap_or(current);
+        let at = CARES.iter().position(|c| *c == current).unwrap_or(0);
         self.assistant.picker = Some(Picker {
             scope,
             label,
             cap: None,
-            at: CARES.iter().position(|c| *c == current).unwrap_or(0),
+            at,
+            was: at,
         });
         Action::None
     }
@@ -2644,9 +2680,23 @@ impl App {
                 let Some(picker) = self.assistant.picker.take() else {
                     return Action::None;
                 };
+                let sent = Sent {
+                    scope: picker.scope.clone(),
+                    label: picker.label.clone(),
+                    level: None,
+                    care: None,
+                    was_level: None,
+                    was_care: None,
+                    was_effective: self.assistant_effective(&picker.scope),
+                    shown_from: None,
+                };
                 if picker.cap.is_none() {
                     let care = CARES[picker.at];
-                    self.assistant.send(picker.scope.clone(), None, Some(care));
+                    self.assistant.send(Sent {
+                        care: Some(care),
+                        was_care: Some(CARES[picker.was]),
+                        ..sent
+                    });
                     return Action::AssistantSetting {
                         scope: picker.scope,
                         level: None,
@@ -2658,7 +2708,11 @@ impl App {
                     return Action::None;
                 }
                 let level = LEVELS[picker.at];
-                self.assistant.send(picker.scope.clone(), Some(level), None);
+                self.assistant.send(Sent {
+                    level: Some(level),
+                    was_level: Some(LEVELS[picker.was]),
+                    ..sent
+                });
                 return Action::AssistantSetting {
                     scope: picker.scope,
                     level: Some(level),
@@ -2668,6 +2722,136 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// The level in effect for `scope` as last fetched: a project's, or a session's.
+    fn assistant_effective(&self, scope: &Scope) -> Option<Level> {
+        match scope {
+            Scope::Project { profile, project } => self
+                .assistant
+                .fetched_projects
+                .iter()
+                .find(|p| p.profile == *profile && p.project == *project)
+                .map(|p| p.level),
+            Scope::Session(sid) => self.assistant_session_levels(sid).map(|l| l.level),
+        }
+    }
+
+    /// The picker's second footer line: what the highlighted value does, and where it is now.
+    pub fn assistant_picker_detail(&self) -> Option<Line<'static>> {
+        let p = self.assistant.picker.as_ref()?;
+        let (said, now) = match p.cap {
+            Some(_) => (level_sentence(LEVELS[p.at]), LEVELS[p.was].as_str()),
+            None => (care_sentence(CARES[p.at]), CARES[p.was].as_str()),
+        };
+        Some(Line::styled(
+            format!("  {said} Now: {now}."),
+            Style::new().fg(GREY),
+        ))
+    }
+
+    /// What the last setting did, until the next key in the mode.
+    pub fn assistant_said(&self) -> Option<&str> {
+        self.assistant.said.as_deref()
+    }
+
+    /// The server stored the `level` or `care` sent for `scope` (`answer`: the setting as
+    /// stored and the level in effect): say what it did and what it covers of what is listed,
+    /// in the footer until the next key while in the mode, else in the status line. A level
+    /// raised to one that judges looks again at what was listed below it (the server does);
+    /// anything else applies to what comes next.
+    pub fn assistant_setting_said(
+        &mut self,
+        scope: &Scope,
+        level: Option<Level>,
+        care: Option<Care>,
+        answer: &serde_json::Value,
+        now: Instant,
+    ) {
+        let sent = self
+            .assistant
+            .sent
+            .iter()
+            .find(|s| s.is_out(scope, level, care))
+            .cloned();
+        let label = sent.as_ref().map_or_else(
+            || match scope {
+                Scope::Project { project, .. } => project.clone(),
+                Scope::Session(_) => "the session".to_owned(),
+            },
+            |s| s.label.clone(),
+        );
+        let word = |k: &str| answer[k].as_str().map(str::to_owned);
+        let mut text = if level.is_some() {
+            let at = match (word("level"), word("effective")) {
+                (Some(l), Some(e)) if l != e => format!("{l} (capped at {e})"),
+                (Some(l), _) => l,
+                (None, Some(e)) => format!("the default ({e})"),
+                (None, None) => "the default".to_owned(),
+            };
+            let was = sent
+                .as_ref()
+                .and_then(|s| s.was_level)
+                .filter(|w| Some(*w) != level);
+            match was {
+                Some(w) => format!("{label} is now at {at} (was {})", w.as_str()),
+                None => format!("{label} is now at {at}"),
+            }
+        } else {
+            let at = word("care").unwrap_or_else(|| "the default".to_owned());
+            let was = sent
+                .as_ref()
+                .and_then(|s| s.was_care)
+                .filter(|w| Some(*w) != care);
+            match was {
+                Some(w) => format!("{label} care is now {at} (was {})", w.as_str()),
+                None => format!("{label} care is now {at}"),
+            }
+        };
+        let listed: Vec<&AItem> = self
+            .assistant
+            .overview
+            .iter()
+            .flat_map(|ov| ov.needs_you.iter().chain(&ov.to_check))
+            .filter(|i| !SENT_KINDS.contains(&i.kind.as_str()))
+            .filter(|i| match scope {
+                Scope::Project { profile, project } => {
+                    i.profile == *profile && i.project == *project
+                }
+                Scope::Session(sid) => i.session_id == *sid,
+            })
+            .collect();
+        // As the server compares them: the levels in effect, under the pause.
+        let paused = self.assistant_paused();
+        let cap = |l: Level| if paused { l.min(Level::Shadow) } else { l };
+        let effective = serde_json::from_value::<Level>(answer["effective"].clone())
+            .ok()
+            .map(cap);
+        let before = sent.as_ref().and_then(|s| s.was_effective).map(cap);
+        let again = match (level, effective, before) {
+            (Some(_), Some(e), Some(b)) if e > b && e.judges() => {
+                listed.iter().filter(|i| i.level < e).count()
+            }
+            _ => 0,
+        };
+        let rest = match (again, listed.len()) {
+            (1, _) => "I'll look again at the one already listed.".to_owned(),
+            (n, _) if n > 1 => format!("I'll look again at the {n} already listed."),
+            (_, 0) => "It applies to what comes next.".to_owned(),
+            (_, 1) => {
+                "It applies to what comes next; the one already listed stays as it is.".to_owned()
+            }
+            (_, n) => {
+                format!("It applies to what comes next; the {n} already listed stay as they are.")
+            }
+        };
+        text.push_str(". ");
+        text.push_str(&rest);
+        if self.mode == ViewMode::Assistant {
+            self.assistant.said = Some(text);
+        } else {
+            self.set_status(text, false, now);
+        }
     }
 
     /// The footer while the level or care picker is open: the values, the one chosen in
@@ -3574,10 +3758,31 @@ impl App {
         // Paused: a level above shadow runs at shadow, and says so.
         let paused = self.assistant_paused();
         let level_word = |p: &ProjectRow| -> String {
-            if paused && p.level > Level::Shadow {
-                "shadow (paused)".into()
+            let word = if paused && p.level > Level::Shadow {
+                "shadow (paused)".to_owned()
             } else {
-                p.level.as_str().into()
+                p.level.as_str().to_owned()
+            };
+            // A level sent and not answered yet: from what it was, until the server answers.
+            let scope = Scope::Project {
+                profile: p.profile.clone(),
+                project: p.project.clone(),
+            };
+            let out = self
+                .assistant
+                .sent
+                .iter()
+                .any(|s| s.scope == scope && s.level.is_some() && s.shown_from.is_none());
+            let was = self
+                .assistant
+                .fetched_projects
+                .iter()
+                .find(|f| f.profile == p.profile && f.project == p.project)
+                .map(|f| f.level)
+                .filter(|w| out && *w != p.level);
+            match was {
+                Some(w) => format!("{} → {word}…", w.as_str()),
+                None => word,
             }
         };
         let level_w = projects
@@ -4456,6 +4661,7 @@ mod tests {
             label: "x".into(),
             cap: Some(Level::Safe),
             at: 2,
+            was: 2,
         };
         let mut seen = vec![];
         for _ in 0..4 {

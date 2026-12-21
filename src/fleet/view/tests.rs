@@ -2088,11 +2088,24 @@ mod assistant {
     fn l_opens_a_footer_picker_that_sends_nothing_until_enter() {
         let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "safe"));
         assert_eq!(ch(&mut a, 'l'), Action::None);
-        let foot = lines_of(&a, 140, 30).pop().unwrap();
+        // Two footer lines: the values, then what the highlighted one does and where it is now.
+        let mut lines = lines_of(&a, 140, 30);
+        let detail = lines.pop().unwrap();
+        let foot = lines.pop().unwrap();
         assert_eq!(
             foot.trim(),
             "shop-app level: off · watch · [shadow] · safe · autopilot (capped)  ←/→ choose · enter set · esc cancel"
         );
+        assert_eq!(
+            detail.trim(),
+            "shadow: I read each one and show what I'd say. Nothing is sent. Now: shadow."
+        );
+        press(&mut a, KeyCode::Right);
+        assert_eq!(
+            lines_of(&a, 140, 30).pop().unwrap().trim(),
+            "safe: I send low-risk replies myself and keep the rest for you. Now: shadow."
+        );
+        press(&mut a, KeyCode::Left);
         let buf = rendered(&a, 140, 30);
         let (x, y) = find(&buf, "autopilot (capped)");
         assert!(
@@ -2102,13 +2115,26 @@ mod assistant {
         // Right past the cap wraps to off; esc sends nothing.
         press(&mut a, KeyCode::Right);
         press(&mut a, KeyCode::Right);
-        assert!(lines_of(&a, 140, 30).pop().unwrap().contains("[off]"));
+        let mut lines = lines_of(&a, 140, 30);
+        assert!(lines
+            .pop()
+            .unwrap()
+            .starts_with("  off: I don't look at this project."));
+        assert!(lines.pop().unwrap().contains("[off]"));
         assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
-        assert!(!lines_of(&a, 140, 30).pop().unwrap().contains("level:"));
+        let lines = lines_of(&a, 140, 30);
+        assert!(!lines[lines.len() - 2..]
+            .iter()
+            .any(|l| l.contains("level:")));
         assert_eq!(a.mode, ViewMode::Assistant, "esc closed only the picker");
         // Care: the same, its three values.
         ch(&mut a, 'c');
-        let foot = lines_of(&a, 140, 30).pop().unwrap();
+        let mut lines = lines_of(&a, 140, 30);
+        assert_eq!(
+            lines.pop().unwrap().trim(),
+            "normal: I may answer on a fair guess, if it stays private and can be undone. Now: normal."
+        );
+        let foot = lines.pop().unwrap();
         assert!(
             foot.contains("shop-app care: strict · [normal] · relaxed"),
             "{foot}"
@@ -2261,7 +2287,32 @@ mod assistant {
             })
             .find(|w| w.first() == Some(&name))
             .unwrap_or_else(|| panic!("no row for {name}:\n{}", lines.join("\n")));
-        (row[1].to_owned(), row[2].to_owned())
+        // A level sent and not answered yet reads `shadow → safe…`: the level it goes to.
+        match row[2] {
+            "→" => (row[3].trim_end_matches('…').to_owned(), row[4].to_owned()),
+            _ => (row[1].to_owned(), row[2].to_owned()),
+        }
+    }
+
+    /// The level cell of `name`'s Projects row, as drawn.
+    fn level_cell(a: &App, name: &str) -> String {
+        let lines = lines_of(a, 140, 30);
+        let row = lines
+            .iter()
+            .skip_while(|l| !l.trim_start().starts_with("Projects"))
+            .find(|l| {
+                l.trim_start_matches(['❯', ' '])
+                    .starts_with(&format!("{name} "))
+            })
+            .unwrap_or_else(|| panic!("no row for {name}:\n{}", lines.join("\n")));
+        let rest = row
+            .trim_start_matches(['❯', ' '])
+            .trim_start_matches(name)
+            .trim_start();
+        match rest.split_once("…") {
+            Some((cell, _)) => format!("{cell}…"),
+            None => rest.split_whitespace().next().unwrap_or("").to_owned(),
+        }
     }
 
     fn shop_app() -> Scope {
@@ -2297,12 +2348,14 @@ mod assistant {
                 care: None
             }
         );
-        // At once, before the server answers.
+        // At once, before the server answers, from the level it was.
         assert_eq!(shown_setting(&a, "shop-app").0, "safe");
+        assert_eq!(level_cell(&a, "shop-app"), "shadow → safe…");
         // A fetch asked before the server stored it still has the old level: the row keeps the
-        // one sent.
+        // one sent, without the arrow once the server answered.
         let asked = a.assistant_wanted(Instant::now());
         a.assistant_setting_stored(&shop_app(), Some(Level::Safe), None);
+        assert_eq!(level_cell(&a, "shop-app"), "safe");
         let old = capped("shop-app", "shadow", Some("shadow"), "autopilot");
         fetched(&mut a, asked.map_or(0, |r| r.seq), vec![old.clone()]);
         assert_eq!(shown_setting(&a, "shop-app").0, "safe");
@@ -5813,6 +5866,92 @@ mod assistant {
             "❯ o to open the session and allow or deny · space to write"
         );
     }
+
+    #[test]
+    fn a_stored_level_says_what_it_did_and_what_it_covers() {
+        let answer = |level: &str| json!({"level": level, "care": null, "effective": level, "max_level": "autopilot"});
+        let homelab = || Scope::Project {
+            profile: "default".into(),
+            project: "homelab".into(),
+        };
+        let listed = || {
+            let mut one = stall_item(1, "s-a", "waiting");
+            one["project"] = json!("homelab");
+            let mut two = stall_item(2, "s-b", "loose_ends");
+            two["project"] = json!("homelab");
+            let mut a = open_app(vec![], vec![], vec![]);
+            load(
+                &mut a,
+                overview(vec![one], vec![two], vec![]),
+                vec![project(
+                    "default",
+                    "homelab",
+                    "watch",
+                    "relaxed",
+                    figures(json!({})),
+                )],
+            );
+            a.assistant_step(10);
+            a
+        };
+        // Raised to one that judges: the two listed are looked at again.
+        let mut a = listed();
+        ch(&mut a, 'l');
+        press(&mut a, KeyCode::Right);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_setting_said(
+            &homelab(),
+            Some(Level::Shadow),
+            None,
+            &answer("shadow"),
+            Instant::now(),
+        );
+        a.assistant_setting_stored(&homelab(), Some(Level::Shadow), None);
+        assert_eq!(
+            lines_of(&a, 140, 30).last().unwrap().trim(),
+            "homelab is now at shadow (was watch). I'll look again at the 2 already listed."
+        );
+        // Until the next key.
+        press(&mut a, KeyCode::Up);
+        assert!(a.assistant_said().is_none());
+        // Lowered: what comes next only.
+        let mut a = listed();
+        ch(&mut a, 'l');
+        press(&mut a, KeyCode::Left);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_setting_said(
+            &homelab(),
+            Some(Level::Off),
+            None,
+            &answer("off"),
+            Instant::now(),
+        );
+        assert_eq!(
+            a.assistant_said(),
+            Some(
+                "homelab is now at off (was watch). It applies to what comes next; the 2 already \
+                 listed stay as they are."
+            )
+        );
+        // Outside the mode it is the status line.
+        let mut a = listed();
+        ch(&mut a, 'l');
+        press(&mut a, KeyCode::Right);
+        press(&mut a, KeyCode::Enter);
+        ctrl_n(&mut a);
+        a.assistant_setting_said(
+            &homelab(),
+            Some(Level::Shadow),
+            None,
+            &answer("shadow"),
+            Instant::now(),
+        );
+        assert!(a
+            .status_now(Instant::now())
+            .unwrap()
+            .text
+            .starts_with("homelab is now at shadow (was watch)."));
+    }
 }
 
 #[test]
@@ -6545,7 +6684,11 @@ mod assistant_settings {
             )
             .await;
         match set {
-            Ok(_) => app.assistant_setting_stored(&scope, level, care),
+            // As the event loop does.
+            Ok(answer) => {
+                app.assistant_setting_said(&scope, level, care, &answer, Instant::now());
+                app.assistant_setting_stored(&scope, level, care);
+            }
             Err(e) => panic!("the PUT failed: {e:#}"),
         }
     }
@@ -6601,14 +6744,21 @@ mod assistant_settings {
         let mut app = on_project(&s, "o/homelab", ProfileFilter::All).await;
         assert_eq!(row(&app, "o/homelab"), ["o/homelab", "watch", "normal"]);
 
-        // watch → shadow: shown at once, and still after the server's snapshot and fetch.
+        // watch → shadow: shown at once as the change until the server answers, then what it
+        // did, and the level still after the server's snapshot and fetch.
         let set = pick(&mut app, 'l');
-        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "normal"]);
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "watch", "→"]);
+        assert!(screen(&app, 140, 40).contains("o/homelab  watch → shadow…  normal"));
         perform(&mut app, &s, set).await;
+        assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "normal"]);
+        assert_eq!(
+            app.assistant_said(),
+            Some("o/homelab is now at shadow (was watch). It applies to what comes next.")
+        );
         refresh(&mut app, &s).await;
         assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "normal"]);
 
-        // normal → relaxed, the same way.
+        // normal → relaxed, the same way (a care shows at once, with no arrow).
         let set = pick(&mut app, 'c');
         assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow", "relaxed"]);
         perform(&mut app, &s, set).await;

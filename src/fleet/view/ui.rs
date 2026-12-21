@@ -634,6 +634,16 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
             Style::new().fg(AMBER),
         );
     }
+    if let Some(said) = app
+        .assistant_said()
+        .filter(|_| app.mode == ViewMode::Assistant)
+    {
+        // What a level or care change did: until the next key.
+        return Line::styled(
+            format!("  {}", truncate(said, width.saturating_sub(2))),
+            grey(),
+        );
+    }
     if let Some(st) = app.status_now(now) {
         let style = if st.error {
             Style::new().fg(RED)
@@ -709,6 +719,21 @@ fn help_rows(app: &App) -> u16 {
         (help_cells(app).len() / 4) as u16
     } else {
         0
+    }
+}
+
+/// The Assistant picker's second footer line (what the highlighted value does), while open.
+fn picker_detail(app: &App) -> Option<Line<'static>> {
+    app.assistant_picker_detail()
+        .filter(|_| app.mode == ViewMode::Assistant && !app.help)
+}
+
+/// The footer's rows: the help table, else the hint row and, under the Assistant's picker, its
+/// second line.
+fn foot_rows(app: &App) -> u16 {
+    match help_rows(app) {
+        0 if picker_detail(app).is_some() => 2,
+        n => n,
     }
 }
 
@@ -1431,7 +1456,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(area, help_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(area, foot_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
@@ -1439,7 +1464,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
     let areas = layout(
         area,
-        help_rows(app),
+        foot_rows(app),
         wanted,
         input.0.len(),
         suggestions.len(),
@@ -1672,10 +1697,9 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     if app.help {
         frame.render_widget(Paragraph::new(help_lines(app, width)), a.foot);
     } else {
-        frame.render_widget(
-            Paragraph::new(hint_row(app, now, width, selected_head.as_ref())),
-            a.foot,
-        );
+        let mut lines = vec![hint_row(app, now, width, selected_head.as_ref())];
+        lines.extend(picker_detail(app));
+        frame.render_widget(Paragraph::new(lines), a.foot);
     }
     hit
 }
