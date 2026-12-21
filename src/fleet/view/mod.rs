@@ -715,7 +715,7 @@ fn ui_loop(
                     let sent = c.assistant_dismiss(id).await;
                     drop(done);
                     sent?;
-                    Ok("dismissed · u to bring it back".to_owned())
+                    Ok("off the list · u to bring it back".to_owned())
                 });
             }
             Action::AssistantBringBack(id) => {

@@ -1871,12 +1871,12 @@ mod assistant {
         let foot = |a: &App| lines_of(a, 120, 30).pop().unwrap().trim().to_owned();
         assert_eq!(
             foot(&a),
-            "space reply · enter card · o open · t take over · x dismiss · ? help"
+            "space reply · enter card · o open · t take over · x off the list · ? help"
         );
         press(&mut a, KeyCode::Down); // the would-reply to check
         assert_eq!(
             foot(&a),
-            "space reply · enter card · k would've been right · w wrong · o open · x dismiss · ? help"
+            "space reply · enter card · o open · k would've been right · w wrong · x off the list · ? help"
         );
         press(&mut a, KeyCode::Down); // the Handled line
         assert_eq!(foot(&a), "enter show / hide · ? help");
@@ -2418,6 +2418,10 @@ mod assistant {
         assert_eq!(shown_setting(&a, "shop-app").0, "safe");
         press(&mut a, KeyCode::Enter);
         assert!(a.assistant.card_open());
+        // The item keeps its level until the server stored the new one.
+        let card = screen(&a, 140, 30);
+        assert!(card.contains("shadow · normal ·"), "{card}");
+        a.assistant_setting_stored(&shop_app(), Some(Level::Safe), None);
         let card = screen(&a, 140, 30);
         assert!(card.contains("safe · normal ·"), "{card}");
     }
@@ -3492,7 +3496,7 @@ mod assistant {
             &lines,
             "Why it's here: the session stopped on a question for you.",
         );
-        let why = row_with(&lines, "Why it came to you: deletes data (always asked)");
+        let why = row_with(&lines, "Why I left it to you: deletes data (always asked)");
         assert!(waits < here && here < why);
         assert!(
             lines.join("\n").contains("❯"),
@@ -3527,7 +3531,8 @@ mod assistant {
             ),
             (
                 "waiting",
-                "If you don't answer: it stays stopped. Nothing will tell it that CI is done.",
+                // Without the session's words, what it waits on isn't guessed.
+                "If you don't answer: it stays stopped. Nothing will tell it to carry on.",
                 "the session is waiting for something and has no way to hear about it.",
             ),
             (
@@ -3595,7 +3600,7 @@ mod assistant {
         };
         let held = card("held", "shadow", Value::Null);
         assert!(held[row_with(&held, "shop-app · checkout-v2")].contains("waiting 12m"));
-        row_with(&held, "Why it came to you: deletes data (always asked).");
+        row_with(&held, "Why I left it to you: deletes data (always asked).");
         let would = card("would_reply", "shadow", json!("Run it now"));
         assert!(would[row_with(&would, "shop-app · checkout-v2")].contains("waiting 12m"));
         row_with(&would, "Why I'd say that: deletes data (always asked).");
@@ -3797,7 +3802,7 @@ mod assistant {
         );
         assert!(!text.contains("OK to run it?"));
         assert!(
-            !text.contains("Why it came to you"),
+            !text.contains("Why I left it to you"),
             "no reason to show when none is kept: {text}"
         );
         // GET items/{id} may bring the live question: it replaces the placeholder, and the
@@ -4234,7 +4239,7 @@ mod assistant {
         let foot = lines.last().unwrap();
         assert_eq!(
             foot.trim(),
-            "space write · 1-3 pick · o open · t take over · x dismiss · esc back"
+            "space write · 1-3 pick · o open · t take over · x off the list · esc back"
         );
         let hint = &lines[row_with(&lines, "❯")];
         assert_eq!(hint.trim(), "❯ space to write · 1-3 to pick an answer");
@@ -4634,7 +4639,7 @@ mod assistant {
         );
         assert_eq!(
             lines.last().unwrap().trim(),
-            "space reply · enter card · o open · t take over · x dismiss · ? help"
+            "space reply · enter card · o open · t take over · x off the list · ? help"
         );
     }
 
@@ -5081,7 +5086,7 @@ mod assistant {
             &lines,
             "Why it's here: the session stopped on a question for you.",
         );
-        assert!(!text.contains("Why it came to you"), "{text}");
+        assert!(!text.contains("Why I left it to you"), "{text}");
         let buf = rendered(&a, 120, 45);
         assert_eq!(
             fg_at(&buf, "All 4 PRs").0,
@@ -5542,18 +5547,42 @@ mod assistant {
         asks["question"] = json!("Which branch for the follow-up?");
         let mut buried = stall_item(2, "s-buried", "buried_ask");
         buried["question"] = json!("Export archived routes too?");
-        let a = open_app(
+        let mut wait = done_session("s-wait", vec![open_pr(88, "open", 9, 0, 0)], None);
+        wait.info.detail = Some("PR #88 is up. Waiting on CI to go green.".into());
+        let mut a = open_app(
             vec![
-                done_session("s-wait", vec![open_pr(88, "open", 9, 0, 0)], None),
+                wait,
+                done_session("s-queue", vec![], None),
                 done_session("s-ask", vec![open_pr(431, "open", 6, 0, 0)], None),
                 done_session("s-buried", vec![], None),
             ],
-            vec![stall_item(1, "s-wait", "waiting"), buried, asks],
+            vec![
+                stall_item(1, "s-wait", "waiting"),
+                stall_item(4, "s-queue", "waiting"),
+                buried,
+                asks,
+            ],
             vec![],
         );
         let lines = lines_of(&a, 160, 30);
         assert!(lines[row_with(&lines, "s-wait")]
             .contains("Waiting on CI, but nothing will wake it · #88 checks passed"));
+        // What it waits on isn't guessed: named once a card's look at the session finds it.
+        assert!(lines[row_with(&lines, "s-queue")].contains("Waiting, but nothing will wake it"));
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_card_peek(
+            4,
+            Some(pooltime_plugin::Peek {
+                said: vec!["Waiting on the merge queue, then I'll tag it.".into()],
+                transcript: true,
+                ..pooltime_plugin::Peek::default()
+            }),
+        );
+        press(&mut a, KeyCode::Esc);
+        let lines = lines_of(&a, 160, 30);
+        assert!(lines[row_with(&lines, "s-queue")]
+            .contains("Waiting on the merge queue, but nothing will wake it"));
         assert!(lines[row_with(&lines, "shop-app · s-ask")]
             .contains("Which branch for the follow-up? · #431 open"));
         assert!(lines[row_with(&lines, "s-buried")]
@@ -5628,7 +5657,7 @@ mod assistant {
         assert!(!text.contains("If you don't answer"), "{text}");
         assert_eq!(
             lines.last().unwrap().trim(),
-            "space write · 1-2 pick · b open PR · x off the list · o open · t take over · l level · esc back"
+            "space write · 1-2 pick · b open PR · o open · t take over · l level · x off the list · esc back"
         );
         assert_eq!(
             lines[row_with(&lines, "❯ ")].trim(),
@@ -5700,6 +5729,8 @@ mod assistant {
             &lines,
             "If you don't answer: it stays stopped. Nothing will tell it that the merge queue is done.",
         );
+        // Short, and all of it quoted: not said twice.
+        assert!(!lines.iter().any(|l| l.trim() == "The session said"));
         let buf = rendered(&a, 140, 45);
         assert_eq!(fg_at(&buf, "Waiting, but").0, AMBER);
     }
@@ -5798,6 +5829,170 @@ mod assistant {
         // A sent reply isn't dismissed from its card.
         let mut sent = sent_card("handled", "safe");
         assert_eq!(ch(&mut sent, 'x'), Action::None);
+        // On the last row the cursor goes to the row before it.
+        let mut a = open_app(
+            vec![
+                done_session("s-a", vec![open_pr(1, "open", 1, 0, 0)], None),
+                done_session("s-b", vec![open_pr(2, "open", 1, 0, 0)], None),
+            ],
+            vec![],
+            vec![
+                stall_item(1, "s-a", "loose_ends"),
+                stall_item(2, "s-b", "loose_ends"),
+            ],
+        );
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(2));
+        let lines = lines_of(&a, 140, 30);
+        assert!(
+            lines[row_with(&lines, "shop-app · s-a")].starts_with("❯"),
+            "on the row before"
+        );
+    }
+
+    #[test]
+    fn a_draft_pr_is_only_offered_closing() {
+        let mut a = open_app(
+            vec![done_session(
+                "s-d",
+                vec![open_pr(7, "draft", 0, 0, 0)],
+                None,
+            )],
+            vec![],
+            vec![stall_item(1, "s-d", "loose_ends")],
+        );
+        press(&mut a, KeyCode::Enter);
+        let lines = lines_of(&a, 140, 45);
+        let ready = row_with(&lines, "Ready-made replies");
+        assert_eq!(lines[ready + 1].trim(), "1  Close it");
+        assert!(!lines.join("\n").contains("Merge it"));
+        assert!(lines.last().unwrap().contains("space write · 1 pick ·"));
+        ch(&mut a, '1');
+        assert_eq!(a.assistant.draft.text, "Close it");
+    }
+
+    #[test]
+    fn a_card_says_what_x_does_by_where_the_item_is_listed() {
+        let mut a = open_app(
+            vec![done_session("s-o", vec![], None)],
+            vec![stall_item(1, "s-o", "offer")],
+            vec![],
+        );
+        press(&mut a, KeyCode::Enter);
+        let lines = lines_of(&a, 140, 45);
+        row_with(&lines, "x      leave it: take it off the list");
+    }
+
+    #[test]
+    fn a_permission_card_names_what_runs_once() {
+        use pooltime_plugin::{Peek, ToolCall, ToolStatus};
+        let card = |summary: &str| {
+            let mut v = stall_item(1, "s-p", "permission");
+            v["question"] = json!("Claude wants to run: npm publish");
+            let mut a = open_app(vec![done_session("s-p", vec![], None)], vec![v], vec![]);
+            press(&mut a, KeyCode::Enter);
+            a.assistant_card_peek(
+                1,
+                Some(Peek {
+                    tools: vec![ToolCall {
+                        name: "Bash".into(),
+                        summary: summary.into(),
+                        status: ToolStatus::Running,
+                    }],
+                    transcript: true,
+                    ..Peek::default()
+                }),
+            );
+            lines_of(&a, 140, 45).join("\n")
+        };
+        assert!(!card("npm publish").contains("running   "), "said already");
+        assert!(card("npm run build").contains("Bash · npm run build"));
+    }
+
+    #[test]
+    fn an_item_listed_before_a_raise_says_so_until_it_is_looked_at_again() {
+        let on_stall = |stall: &str, level: &str, reason: &str| {
+            let mut it = stall_item(1, "s-a", stall);
+            it["project"] = json!("homelab");
+            it["level"] = json!(level);
+            it["reason"] = json!(reason);
+            let mut a = open_app(vec![done_session("s-a", vec![], None)], vec![], vec![]);
+            load(
+                &mut a,
+                overview(vec![it], vec![], vec![]),
+                vec![project(
+                    "default",
+                    "homelab",
+                    "shadow",
+                    "normal",
+                    figures(json!({})),
+                )],
+            );
+            a.assistant_step(-10);
+            press(&mut a, KeyCode::Enter);
+            lines_of(&a, 160, 45).join("\n")
+        };
+        let at = |level: &str, reason: &str| on_stall("offer", level, reason);
+        let listed = "Listed while the project was at watch. I look again after a raise; a reply \
+                      shows here if I have one.";
+        let first = at("watch", "listed for you");
+        assert!(first.contains(listed), "{first}");
+        // Not on a prompt the assistant never answers.
+        assert!(!on_stall("permission", "watch", "listed for you").contains("Listed while"));
+        // Looked at again and left to the owner: at the new level, with the judge's reason.
+        let left = at("shadow", "the owner decides releases");
+        assert!(!left.contains("Listed while"), "{left}");
+        assert!(
+            left.contains("Why I left it to you: the owner decides releases."),
+            "{left}"
+        );
+    }
+
+    #[test]
+    fn left_with_the_picker_or_a_confirm_open_is_theirs() {
+        // The picker on a card: ← chooses, the card stays.
+        let mut a = card_app();
+        ch(&mut a, 'l');
+        assert!(a.assistant_picker_detail().is_some());
+        press(&mut a, KeyCode::Left);
+        assert!(a.assistant.card_open(), "the card stays");
+        assert!(a.assistant_picker_detail().is_some(), "the picker stays");
+        press(&mut a, KeyCode::Esc);
+        assert!(a.assistant.card_open());
+        // A confirm waiting for `y`: ← neither sends nor leaves.
+        let now = Instant::now();
+        let mut a = card_app();
+        ch(&mut a, ' ');
+        type_text(&mut a, "go ahead");
+        let Action::AssistantAnswer { id, text, .. } = press(&mut a, KeyCode::Enter) else {
+            panic!("a reply")
+        };
+        a.assistant_conflict(id, text, "the session has moved on".into(), now);
+        assert!(a.assistant.confirming());
+        assert_eq!(press(&mut a, KeyCode::Left), Action::None);
+        assert!(a.assistant.confirming());
+        assert_eq!(a.mode, ViewMode::Assistant);
+    }
+
+    #[test]
+    fn a_question_cards_numbers_pick_its_options_and_its_layout_holds_while_read() {
+        let mut a = card_app_with(vec![plan_item(1, "held", "shadow", |_| {})], vec![], vec![]);
+        press(&mut a, KeyCode::Enter);
+        // Before the peek: the question as the server has it, in the question layout.
+        let before = lines_of(&a, 120, 45);
+        let q = row_with(&before, "The review found 3 gaps");
+        assert!(!before.join("\n").contains("What you can do"));
+        assert!(!before.join("\n").contains("Ready-made"));
+        a.assistant_card_peek(1, Some(plan_peek()));
+        let after = lines_of(&a, 120, 45);
+        assert!(!after.join("\n").contains("What you can do"));
+        assert!(!after.join("\n").contains("Ready-made"));
+        // The question stays where it was, under what the session said.
+        assert!(row_with(&after, "The review found 3 gaps") >= q);
+        // The numbers pick the session's options, never ready-made words.
+        ch(&mut a, '1');
+        assert_eq!(a.assistant.draft.text, "All 4 PRs (Recommended)");
     }
 
     #[test]
@@ -5859,7 +6054,7 @@ mod assistant {
         assert!(lines[can + 1].contains("o      open the session to allow or deny"));
         assert_eq!(
             lines.last().unwrap().trim(),
-            "o open · space write · t take over · x dismiss · esc back"
+            "space write · o open · t take over · l level · x off the list · esc back"
         );
         assert_eq!(
             lines[row_with(&lines, "❯ ")].trim(),
@@ -5879,7 +6074,14 @@ mod assistant {
             one["project"] = json!("homelab");
             let mut two = stall_item(2, "s-b", "loose_ends");
             two["project"] = json!("homelab");
-            let mut a = open_app(vec![], vec![], vec![]);
+            let mut a = open_app(
+                vec![
+                    done_session("s-a", vec![], None),
+                    done_session("s-b", vec![], None),
+                ],
+                vec![],
+                vec![],
+            );
             load(
                 &mut a,
                 overview(vec![one], vec![two], vec![]),
@@ -5909,10 +6111,41 @@ mod assistant {
         a.assistant_setting_stored(&homelab(), Some(Level::Shadow), None);
         assert_eq!(
             lines_of(&a, 140, 30).last().unwrap().trim(),
-            "homelab is now at shadow (was watch). I'll look again at the 2 already listed."
+            "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless \
+             one is busy or yours."
         );
         // Until the next key.
         press(&mut a, KeyCode::Up);
+        assert!(a.assistant_said().is_none());
+        // A session with a level of its own isn't raised by its project's.
+        let mut a = listed();
+        a.assistant.overview.as_mut().unwrap().sessions.insert(
+            "s-a".into(),
+            crate::fleet::view::assistant::SessionLevels {
+                level: Level::Watch,
+                stored: Some(Level::Watch),
+                max_level: None,
+            },
+        );
+        ch(&mut a, 'l');
+        press(&mut a, KeyCode::Right);
+        press(&mut a, KeyCode::Enter);
+        a.assistant_setting_said(
+            &homelab(),
+            Some(Level::Shadow),
+            None,
+            &answer("shadow"),
+            Instant::now(),
+        );
+        assert_eq!(
+            a.assistant_said(),
+            Some(
+                "homelab is now at shadow (was watch). I'll look again at the one already listed, \
+                 unless it is busy or yours."
+            )
+        );
+        // A newer status line takes its place.
+        a.set_status("could not open the session", true, Instant::now());
         assert!(a.assistant_said().is_none());
         // Lowered: what comes next only.
         let mut a = listed();

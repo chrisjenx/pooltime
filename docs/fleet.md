@@ -1994,8 +1994,9 @@ hard limit it was held for ("deletes data", "spends money", "goes public", "cont
 doesn't name, reads "always asked" in bold. A row says what is open in plain words: a session that
 finished with work left reads `Left open: #412 open · checks passed` (or `2 checks failed`, `checks
 running`, `3 PRs · 1 with failed checks`, `Still running: 1 monitor`, `Left something open` when
-nothing open can be named), one waiting on CI with nothing to wake it reads `Waiting on CI, but nothing
-will wake it`, a question ends with its session's open PR in grey (`· #431 open`), and a question the
+nothing open can be named), one waiting with nothing to wake it reads `Waiting, but nothing will wake
+it` (`Waiting on CI, but …`, `on the merge queue`, `on the checks` once the session's status line, or a
+card's look at it, names what it waits on), a question ends with its session's open PR in grey (`· #431 open`), and a question the
 session asked and then kept working past ends with "asked earlier, it kept working" in grey. Projects are grouped by profile when more than one is shown, and `p` still
 switches the profile. Letters are commands there, as ctrl-keys are in the session list, and `space`
 starts a reply, as it does there:
@@ -2004,12 +2005,12 @@ starts a reply, as it does there:
 |---|---|
 | `space` | reply to the item under the cursor: its card opens with the reply line already being written (`r` does the same) |
 | `enter` on an item | open its card for reading (below) |
-| `b` | open the session's first open PR (else its draft) in the browser; only a plain `https` link is opened |
+| `b` | open the session's first open PR (else its draft) in the browser; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
 | `o` | open the session |
 | `t` | take the session over, or hand it back |
-| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. A second footer line says what the level under the cursor does and what is set now ("shadow: I read each one and show what I'd say. Nothing is sent. Now: watch."; the care picker does the same). It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked. While it is being stored the project's row shows `watch → shadow…`, and once stored the footer says what changed until the next key: "homelab is now at shadow (was watch). I'll look again at the 2 already listed." when the level went up to one that judges, else "It applies to what comes next"; outside the mode the status line says it |
+| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. A second footer line says what the level under the cursor does and what is set now ("shadow: I read each one and show what I'd say. Nothing is sent. Now: watch."; the care picker does the same). It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked. While it is being stored the project's row shows `watch → shadow…`, and once stored the footer says what changed until the next key: "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless one is busy or yours." when the level went up to one that judges (counting items filed below `safe`, in sessions that are online and have no level of their own), else "It applies to what comes next"; outside the mode the status line says it, and a newer status line replaces it. The items' own rows and cards keep the old level until the server stored the new one |
 | `c` | set the care of the project the same way: strict, normal, relaxed |
-| `x` | dismiss an item, "take it off the list" for a loose end (on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
+| `x` | take an item off the list ("off the list · u to bring it back"; on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
 | `u` / `w` | undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
 | `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
 | `enter` on the Handled line | open or close the handled items |
@@ -2019,8 +2020,11 @@ starts a reply, as it does there:
 | `esc` | close the help, else leave the mode |
 
 The footer shows the keys of the row under the cursor, and the input line says what `space` and `enter`
-do there. On a loose end `enter` comes first, since the card says what was left open: `enter card ·
-space write · b open PR · o open · t take over · x off the list` (`b` only when the session has a PR).
+do there. The keys come in one order and under one name, on the list and on the card: `space write ·
+1-2 pick · b open PR · o open · t take over · l level · x off the list · esc back`, leaving out those
+that don't apply. On a loose end `enter` comes first, since the card says what was left open: `enter
+card · space write · b open PR · o open · t take over · x off the list` (`b` only when the session has
+a PR).
 
 The **item card** shows one item in full: project, session, level, care and how long it has waited
 ("waiting 2h" when it needs you, "open 25m" when it is to check, "answered 3m ago" once answered). A
@@ -2029,19 +2033,24 @@ you): "Left open" with each open PR (number, title, state and checks, in the ses
 "Still running" with the work left running and the tool started last, "Waiting, but nothing will wake
 it" with the sentence the session said it is waiting in, "Stopped partway" with the tool that failed
 last. **What you can do** lists the keys that act on it (`space` with words to try, `b` with the PR,
-`o`, `x`; a permission prompt leads with `o`, since it is allowed or denied in the session), and
+`o`, `x`: "leave it: take it off the list" when it needs you, "nothing to do: take it off the list" when
+it is to check; a permission prompt leads with `o`, since it is allowed or denied in the session), and
 **Ready-made replies** offers numbered replies where they fit ("Merge it once the checks pass", "Close
-it" for an open PR; "CI is done, carry on"; "Yes, go ahead", "No, leave it" for an offer; "Carry on"
+it" for an open PR, only "Close it" for a draft; "CI is done, carry on"; "Yes, go ahead", "No, leave it" for an offer; "Carry on"
 after an error). Then, in grey, what happens if you leave it ("If you leave it: nothing happens. It
 leaves this list by itself once #412 is merged or closed.", or "If you don't answer: ..." when it waits
 on you), why it is here ("Why it's here: the session stopped with a pull request still open. It asked
-you nothing."), and at `watch` "At watch I only list things. Raise the project to shadow (l) and I'll
-suggest a reply." Then **The session said**, the session's latest message in full (the
+you nothing."), the assistant's own reason when it judged the item ("Why I left it to you: …"), and at
+`watch` "At watch I only list things. Raise the project to shadow (l) and I'll suggest a reply." An
+item listed before a raise, with no suggestion yet, says "Listed while the project was at watch. I
+look again after a raise; a reply shows here if I have one." until the look again replaces or updates
+it. Then **The session said**, the session's latest message in full (the
 findings or the plan its question follows, wrapped, with bold marks dropped and lists and paragraphs
 kept), read from its machine when the card opens (or, when that can't be read, the line the item is
-about from its transcript; left out when it is only the sentence already quoted); the question with
-its answers; "If you don't answer" and why it is here in grey, in plain words ("Why it came to you",
-"Why I'd say that" for a shadow reply); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
+about from its transcript; left out when it is short and holds the sentence already quoted); the
+question with its answers (a question card keeps this layout while the session is read, so nothing
+moves when its options come in); "If you don't answer" and why it is here in grey, in plain words
+("Why I left it to you", "Why I'd say that" for a shadow reply); "I'd say: 3, …" for a shadow reply that isn't one of the session's options (with
 the answer's number when it is one); and **Recent**, the last
 lines of the session's conversation (`you`, `session`, and `assistant` for what the assistant sent), the
 line it is about marked with an amber `▸`. When the session's transcript can't be read (its machine is
