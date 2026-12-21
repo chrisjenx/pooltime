@@ -637,8 +637,9 @@ pub fn gather(top: &Path) -> Result<Gathered> {
 /// How long [`holds_work`] gives each git command.
 const WORK_CHECK: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// `git -C dir args…`'s output, `None` on an error or past [`WORK_CHECK`].
-fn git_within(dir: &Path, args: &[&str]) -> Option<String> {
+/// How `git -C dir args…` ended within [`WORK_CHECK`]: its exit code and output, `None` when
+/// it could not run or outlived it.
+fn git_within(dir: &Path, args: &[&str]) -> Option<(i32, String)> {
     use std::io::Read as _;
     let mut cmd = crate::fleet::git::command();
     cmd.arg("-C")
@@ -661,29 +662,57 @@ fn git_within(dir: &Path, args: &[&str]) -> Option<String> {
     )
     .ok()??;
     let text = reader.join().ok()?.ok()?;
-    status.success().then_some(text)
+    Some((status.code()?, text))
 }
 
-/// Whether the checkout `dir` holds work of its own: changes or untracked files, or commits on
-/// no remote-tracking ref (with no remote, any commit). A check that fails counts as work.
+/// [`git_within`]'s output when it succeeded.
+fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
+    match git_within(dir, args)? {
+        (0, out) => Some(out),
+        _ => None,
+    }
+}
+
+/// Whether the checkout `dir` holds work of its own: changes or untracked files, a commit on
+/// no remote-tracking ref under any ref (other branches, tags, the stash), with no remote any
+/// commit at all, or linked worktrees of its repo elsewhere. A check that fails or outlives
+/// [`WORK_CHECK`] counts as work.
 fn holds_work(dir: &Path) -> bool {
-    let Some(status) = git_within(dir, &["status", "--porcelain"]) else {
+    let Some(status) = git_ok(dir, &["status", "--porcelain"]) else {
         return true;
     };
     if !status.trim().is_empty() {
         return true;
     }
-    let Some(remotes) = git_within(dir, &["remote"]) else {
+    let Some(worktrees) = git_ok(dir, &["worktree", "list", "--porcelain"]) else {
         return true;
     };
-    let has_commits = git_within(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some();
-    if !has_commits {
-        return false;
+    if worktrees
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count()
+        > 1
+    {
+        return true;
+    }
+    let Some(remotes) = git_ok(dir, &["remote"]) else {
+        return true;
+    };
+    // Any commit at all: `--all` lists every ref's (an unborn HEAD and no refs: none).
+    let Some(any) = git_ok(dir, &["rev-list", "-n1", "--all"]) else {
+        return true;
+    };
+    if any.trim().is_empty() {
+        // No commits: is HEAD unborn (exit 1), or did the check fail?
+        return !matches!(
+            git_within(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]),
+            Some((1, _))
+        );
     }
     if remotes.trim().is_empty() {
         return true;
     }
-    match git_within(dir, &["rev-list", "-n1", "HEAD", "--not", "--remotes"]) {
+    match git_ok(dir, &["rev-list", "-n1", "--all", "--not", "--remotes"]) {
         Some(o) => !o.trim().is_empty(),
         None => true,
     }
@@ -1080,7 +1109,7 @@ mod tests {
         put(
             &top,
             "keystore.properties",
-            "storeFile=app.jks\nstorePassword=VALUE-S-FAKE-123456\n",
+            "storeFile=app.jks\nstorePassword=android1\n",
         );
         put(&top, ".secrets", "A=placeholder\nB=placeholder\n");
         put(
@@ -1099,8 +1128,10 @@ mod tests {
         // Git-ignored code named like a secret: no exception for code there.
         put(&top, "src/secrets.ts", "export const a = 1;\n");
         put(&top, "auth.local.js", "module.exports = {};\n");
-        // A config line that only looks like it goes.
+        // A short password is still one; lines that only look like it go.
+        put(&top, "config/database.yml", "password: s3cret99\n");
         put(&top, "config/model.yml", "max_tokens: 1024\n");
+        put(&top, "config/db.yml", "password: ${DB_PASSWORD}\n");
         put(&top, "web/.env.local", "WEB_KEY=placeholder\n");
         // Code and config that only look like it go (untracked code with git).
         put(&top, "config/app.yml", "port: 8080\n");
@@ -1113,7 +1144,7 @@ mod tests {
         let g = gather(&top).unwrap();
         assert_eq!(
             paths(&g),
-            ["config/app.yml", "config/model.yml"],
+            ["config/app.yml", "config/db.yml", "config/model.yml"],
             "{:?}",
             left(&g)
         );
@@ -1122,6 +1153,7 @@ mod tests {
             (".secrets", "secret"),
             (".streamlit/secrets.toml", "secret"),
             ("config/secrets.yml", "secret"),
+            ("config/database.yml", "secret"),
             ("creds/release.properties", "secret"),
             ("deploy.local.sh", "secret"),
             ("keys/notes.txt", "secret"),
@@ -1227,6 +1259,67 @@ mod tests {
             cleanup_blockers(&top),
             [PathBuf::from(".build/checkouts/dep")]
         );
+        git(&dep, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert!(cleanup_blockers(&top).is_empty());
+        // Clean and on its remote, but with work elsewhere in the repo: kept. An unpushed side
+        // branch:
+        git(&dep, &["branch", "side"]);
+        git(&dep, &["checkout", "-q", "side"]);
+        put(&dep, "side.txt", "side");
+        git(&dep, &["add", "-A"]);
+        git(&dep, &["commit", "-qm", "side"]);
+        git(&dep, &["checkout", "-q", "-"]);
+        assert_eq!(
+            cleanup_blockers(&top),
+            [PathBuf::from(".build/checkouts/dep")]
+        );
+        git(&dep, &["branch", "-q", "-D", "side"]);
+        assert!(cleanup_blockers(&top).is_empty());
+        // A stash:
+        put(&dep, "Package.swift", "// stashed edit\n");
+        git(&dep, &["stash", "-q"]);
+        assert_eq!(git(&dep, &["status", "--porcelain"]), "");
+        assert_eq!(
+            cleanup_blockers(&top),
+            [PathBuf::from(".build/checkouts/dep")]
+        );
+        git(&dep, &["stash", "drop", "-q"]);
+        assert!(cleanup_blockers(&top).is_empty());
+        // A linked worktree elsewhere:
+        let linked = t.path().join("dep-linked");
+        git(
+            &dep,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            cleanup_blockers(&top),
+            [PathBuf::from(".build/checkouts/dep")]
+        );
+        git(&dep, &["worktree", "remove", linked.to_str().unwrap()]);
+        assert!(cleanup_blockers(&top).is_empty());
+        // An empty repo (HEAD unborn, nothing in it): removable.
+        let empty = top.join(".build/checkouts/empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        git(&empty, &["init", "-q"]);
+        assert!(cleanup_blockers(&top).is_empty());
+        std::fs::remove_dir_all(&empty).unwrap();
+        // One git can't read (its repo gone): kept, the check failing closed.
+        put(
+            &top,
+            ".build/checkouts/broken/.git",
+            "gitdir: /nonexistent/repo\n",
+        );
+        assert_eq!(
+            cleanup_blockers(&top),
+            [PathBuf::from(".build/checkouts/broken")]
+        );
+        std::fs::remove_dir_all(top.join(".build/checkouts/broken")).unwrap();
         // No remote at all, with a commit: kept.
         let lone = top.join(".build/checkouts/lone");
         std::fs::create_dir_all(&lone).unwrap();
@@ -1234,7 +1327,6 @@ mod tests {
         put(&lone, "a.txt", "a");
         git(&lone, &["add", "-A"]);
         git(&lone, &["commit", "-qm", "a"]);
-        git(&dep, &["reset", "-q", "--hard", "HEAD~1"]);
         assert_eq!(
             cleanup_blockers(&top),
             [PathBuf::from(".build/checkouts/lone")]

@@ -1093,31 +1093,38 @@ fn name_parts(name: &str) -> Vec<String> {
     parts
 }
 
-/// Whether a key name names a credential: a part `token`, `secret`, `password`, `passwd`,
-/// `pwd`, `credential(s)` or `apikey`, or the parts `api key`, `private key`, `access key` or
-/// `secret key` together (`max_tokens` and `keyboard_layout` do not).
-fn credential_name(name: &str) -> bool {
-    const ONE: &[&str] = &[
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "pwd",
-        "credential",
-        "credentials",
-        "apikey",
-    ];
-    const TWO: &[[&str; 2]] = &[["api", "key"], ["private", "key"], ["access", "key"]];
-    let p = name_parts(name);
-    p.iter().any(|x| ONE.contains(&x.as_str()))
-        || p.windows(2)
-            .any(|w| TWO.iter().any(|t| w[0] == t[0] && w[1] == t[1]))
+/// What a key name says its value is ([`credential_name`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialName {
+    /// A password or secret: any real value counts, however short.
+    Password,
+    /// A token or key: one that looks like one (long enough).
+    Token,
 }
 
-/// Whether a value set in a config file looks like a credential: at least 12 characters, not
-/// a number, a boolean, `null`, or a placeholder (`${VAR}`, `$VAR`, `<…>`, `{{…}}`, one repeated
-/// character, `changeme`, `your_…`, `example`, `placeholder`).
-fn credential_value(v: &str) -> bool {
+/// Whether a key name names a credential, and which kind: a part `password`, `passwd`, `pwd`,
+/// `pass` or `secret` (`storePassword`, `client_secret`) is a password; a part `token`,
+/// `apikey`, `credential(s)`, or the parts `api key`, `private key` or `access key` together, a
+/// token. `max_tokens` and `keyboard_layout` are neither.
+fn credential_name(name: &str) -> Option<CredentialName> {
+    const PASSWORD: &[&str] = &["password", "passwd", "pwd", "pass", "secret"];
+    const TOKEN: &[&str] = &["token", "apikey", "credential", "credentials"];
+    const TWO: &[[&str; 2]] = &[["api", "key"], ["private", "key"], ["access", "key"]];
+    let p = name_parts(name);
+    if p.iter().any(|x| PASSWORD.contains(&x.as_str())) {
+        return Some(CredentialName::Password);
+    }
+    let token = p.iter().any(|x| TOKEN.contains(&x.as_str()))
+        || p.windows(2)
+            .any(|w| TWO.iter().any(|t| w[0] == t[0] && w[1] == t[1]));
+    token.then_some(CredentialName::Token)
+}
+
+/// Whether a value set in a config file under a credential name of kind `kind` looks like a
+/// real one: not empty, a number, a boolean, `null`, or a placeholder (`${VAR}`, `$VAR`, `<…>`,
+/// `{{…}}`, `%(name)s`, one repeated character, `xxx`, `changeme`, `your_…`, `example`,
+/// `placeholder`); a token's at least 12 characters too (a password counts however short).
+fn credential_value(v: &str, kind: CredentialName) -> bool {
     let v = v
         .trim()
         .trim_end_matches(',')
@@ -1126,15 +1133,29 @@ fn credential_value(v: &str) -> bool {
     let placeholder = v.starts_with('$')
         || (v.starts_with('<') && v.ends_with('>'))
         || (v.starts_with("{{") && v.ends_with("}}"))
+        || (v.starts_with("%(") && v.ends_with(")s"))
         || v.chars().all(|c| v.starts_with(c))
-        || ["changeme", "your_", "your-", "example", "placeholder"]
-            .iter()
-            .any(|w| low.contains(w));
-    v.chars().count() >= 12
+        || [
+            "changeme",
+            "change_me",
+            "your_",
+            "your-",
+            "example",
+            "placeholder",
+            "xxx",
+        ]
+        .iter()
+        .any(|w| low.contains(w));
+    let long_enough = match kind {
+        CredentialName::Password => true,
+        CredentialName::Token => v.chars().count() >= 12,
+    };
+    !v.is_empty()
+        && long_enough
         && v.parse::<f64>().is_err()
         && !matches!(
             low.as_str(),
-            "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "none"
+            "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "none" | "~"
         )
         && !placeholder
 }
@@ -1161,7 +1182,7 @@ fn sets_credential(abs: &Path) -> bool {
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
-        ident && credential_name(name) && credential_value(value)
+        ident && credential_name(name).is_some_and(|k| credential_value(value, k))
     })
 }
 
@@ -1852,7 +1873,15 @@ mod tests {
             ("secret_enabled: true\n", false),
             ("aws_access_key_id = VALUE0FAKE0123456\n", true),
             ("keyboard_layout = us-international-x\n", false),
-            ("password: short\n", false),
+            ("password: short\n", true),
+            ("password: s3cret99\n", true),
+            ("storePassword=android1\n", true),
+            ("password: ${DB_PASSWORD}\n", false),
+            ("password: %(db_password)s\n", false),
+            ("password: your_password\n", false),
+            ("password: xxxxxx\n", false),
+            ("password: 1234\n", false),
+            ("api_key: short-key\n", false),
         ] {
             std::fs::write(&f, body).unwrap();
             assert_eq!(sets_credential(&f), want, "{body}");

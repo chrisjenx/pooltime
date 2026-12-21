@@ -1469,8 +1469,9 @@ git-ignored files:
   source code that git does not ignore, such as a new `auth.ts`, goes unless it holds a
   credential), holds key material or a credential anywhere (`ghp_…`, `-----BEGIN`), or, in a
   config file, has a line whose key names a credential (`storePassword`, `api_token`, not
-  `max_tokens`) set to a credential-like value (12 characters or more, not a number, a boolean
-  or a placeholder such as `${VAR}`). They are listed, kept on the source and never sent; an
+  `max_tokens`) set to a real value: for a password or secret any value but an empty one, a
+  number, a boolean or a placeholder such as `${VAR}`; for a token or key, one of 12 characters
+  or more. They are listed, kept on the source and never sent; an
   untracked one is left out of the WIP commit, and out of the commit kept for a move back, so a
   return home leaves it where it is;
 - symlinks git ignores, listed and kept on the source.
@@ -1509,7 +1510,8 @@ removes it with `git worktree remove --force` (a main checkout stays as it is), 
 `claude rm`. A worktree holding another checkout is kept instead, with its job, and the move
 says so: any checkout outside build output (another session's worktree under
 `.claude/worktrees/`, a nested clone), and one in build output that holds work (changes,
-untracked files, or commits on no remote; any commit when it has no remote). A clean
+untracked files, a commit on no remote under any branch, tag or the stash, any commit when it
+has no remote, or linked worktrees of its repo elsewhere). A clean
 dependency checkout on its remote (SwiftPM's `.build/checkouts/…`) goes with the worktree. When
 the check fails, the worktree stays.
 
