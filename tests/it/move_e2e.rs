@@ -13,7 +13,9 @@
 //! checkout, a detached HEAD, a branch with no upstream, a dirty main checkout on the target, a
 //! target main checkout ahead, a repo the target lacks, a round trip home, and a handover asking
 //! to wait for instructions. Both agents are this build, so every one moves the whole work
-//! tree (`move_tree`); `e2e_whole_tree` looks at what that carries, leaves and cleans up.
+//! tree (`move_tree`); `e2e_whole_tree` looks at what that carries, leaves and cleans up. The
+//! commits go with git (`move_git_ssh`): through the rig's bare remote, as neither agent takes
+//! shells (`e2e_commits_through_the_remote`).
 
 mod rig;
 
@@ -178,6 +180,34 @@ async fn e2e_no_upstream() {
     rig.has_wip(&there);
     assert_eq!(git(&there, &["branch", "--show-current"]), "feat");
     assert_eq!(git(&there, &["rev-parse", "HEAD"]), head);
+    laptop_worktree_gone(&rig, &s, &wt);
+    rig.records_closed(&id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_commits_through_the_remote() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    // Without `[shell]` the commits go through the git remote: an unpushed commit goes on a
+    // temporary branch the mini deletes once it has it; the work in progress never goes there.
+    let origin = PathBuf::from(git(rig.laptop.repo(), &["remote", "get-url", "origin"]));
+    let wt = worktree(&rig, "feat");
+    let head = commit(&wt, "local.txt");
+    let s = rig.start_session(&wt).await;
+    rig.add_wip(&s);
+
+    let id = move_done(&rig, &s, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    rig.has_wip(&there);
+    assert_eq!(git(&there, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(
+            &origin,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+        ),
+        "refs/heads/main",
+        "a temporary branch, or the session's own, is left on the remote"
+    );
     laptop_worktree_gone(&rig, &s, &wt);
     rig.records_closed(&id).await;
 }

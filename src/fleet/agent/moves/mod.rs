@@ -211,6 +211,7 @@ impl Moves {
     /// ([`inbox::tomb`]) and removed once it is let go: off the async runtime when called on one.
     pub fn prune(&self, keep: Duration, now: SystemTime) {
         let mut gone = Vec::new();
+        let pushed: std::collections::BTreeSet<String>;
         {
             let mut held = self.lock();
             let old: Vec<String> = held
@@ -234,6 +235,12 @@ impl Moves {
             if let Some(state) = self.dir.parent() {
                 gone.extend(inbox::orphans(state, &|id| held.contains_key(id), now));
             }
+            pushed = held.keys().cloned().collect();
+        }
+        // Commits a source pushed for a move this agent never heard of.
+        if let Some(state) = self.dir.parent() {
+            let held = |id: &str| pushed.contains(id);
+            gitssh::orphan_pushes(state, &held, inbox::ORPHAN_AFTER, now);
         }
         if !gone.is_empty() {
             remove_dirs(gone);
@@ -556,10 +563,19 @@ impl MoveCtx {
 }
 
 /// Carry on the unfinished moves after the agent started: the source's own steps and cleanups,
-/// a target's resume and aborts. A target cut off while unpacking can't carry on (the command
+/// a target's resume and aborts; and sweep the temporary branches of moves that are over
+/// ([`gitssh::sweep`]). A target cut off while unpacking can't carry on (the command
 /// with the pack's details is gone): it undoes what it made and fails, so the server aborts the
 /// move and the source runs the session again.
 pub fn resume(ctx: &Arc<MoveCtx>) {
+    // The temporary branches this agent pushed for moves that are over.
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let c = ctx.clone();
+        rt.spawn_blocking(move || {
+            let done = |id: &str| c.moves.get(id).is_none_or(|r| r.finished());
+            gitssh::sweep(&c.state_dir, &done)
+        });
+    }
     for rec in ctx.moves.unfinished() {
         match (rec.side, rec.step) {
             (MoveSide::Source, MoveStep::CleaningUp) => source::finish(ctx, &rec.id).map(drop),
@@ -598,8 +614,9 @@ pub fn abort_because(ctx: &Arc<MoveCtx>, id: &str, reason: Option<&str>) -> Resu
         None => {
             let mut rec = AgentMove::new(id, "", MoveSide::Unknown, "");
             rec.step = MoveStep::Aborted;
-            // Files a source sent with rsync before the move was given up.
+            // Files a source sent with rsync before the move was given up, and its commits.
             let _ = std::fs::remove_dir_all(ctx.file(id, inbox::EXT));
+            gitssh::forget_push(&ctx.state_dir, id, true);
             ctx.save(&mut rec)
         }
     }

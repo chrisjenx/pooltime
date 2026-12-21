@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use super::record::{HeldCron, Snapshot};
 use super::{
-    conversation, crons, deps, git, home, ignored, pack, ship, stale, transfer, tree, AgentMove,
-    MoveCtx, MoveProfile,
+    conversation, crons, deps, git, gitssh, home, ignored, pack, ship, stale, transfer, tree,
+    AgentMove, MoveCtx, MoveProfile,
 };
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
@@ -110,6 +110,9 @@ pub struct StartCmd {
     pub rsync: bool,
     /// Move the whole work tree ([`super::tree`]) and ask the session to clean first.
     pub tree: bool,
+    /// Send the commits with git ([`super::gitssh`]), the pack carrying only the uncommitted
+    /// work.
+    pub git: Option<crate::fleet::proto::GitPlan>,
 }
 
 /// The source's steps up to the upload.
@@ -150,6 +153,7 @@ pub fn start(ctx: &Arc<MoveCtx>, profile: &str, cmd: StartCmd) -> Result<()> {
             rec.carry_deps = cmd.deps;
             rec.rsync = cmd.rsync;
             rec.tree = cmd.tree;
+            rec.git = cmd.git;
             ctx.save(&mut rec)?;
             carry_on(ctx, &cmd.move_id)
         }
@@ -386,6 +390,47 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                     }
                     None => _ = std::fs::remove_file(&homes),
                 }
+                if let Some(plan) = rec.git.clone().filter(|_| !rec.git_bundle) {
+                    // The commits: pushed where they must go, or left for the target to fetch.
+                    rec.detail = Some("sending the commits".into());
+                    ctx.save(rec)?;
+                    let top = checkout_top(rec.workdir.as_deref().unwrap_or(Path::new("")))
+                        .ok()
+                        .flatten();
+                    let sent = match top {
+                        Some(top) => {
+                            gitssh::send(
+                                ctx.ship.as_deref(),
+                                &ctx.file(&rec.id, GIT_SSH_DIR),
+                                &ctx.state_dir,
+                                &rec.peer,
+                                &rec.id,
+                                &packed.code,
+                                &top,
+                                &plan,
+                            )
+                            .await
+                        }
+                        None => Err(anyhow::anyhow!("the session's checkout is gone")),
+                    };
+                    rec.detail = None;
+                    match sent {
+                        Ok(note) => rec.git_note = Some(note),
+                        Err(e) => {
+                            // No git way: the commits go in the pack's bundle, as for an older
+                            // agent.
+                            tracing::warn!(move_id = %rec.id, error = %format!("{e:#}"), "sending the commits in the pack instead");
+                            let _ = std::fs::remove_file(ctx.file(&rec.id, "pack"));
+                            let _ = std::fs::remove_dir_all(ctx.file(&rec.id, FARM));
+                            rec.git_bundle = true;
+                            rec.git_note = Some(super::server_note(&format!(
+                                "commits sent in the pack: {e:#}"
+                            )));
+                            ctx.save(rec)?;
+                            continue;
+                        }
+                    }
+                }
                 rec.sent = packed.sent;
                 rec.deps_summary = packed.deps_summary;
                 rec.ref_name = packed.code.wip_ref.clone();
@@ -448,10 +493,15 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                 }
                 rec.pack = Some(pack);
                 rec.step = MoveStep::Uploaded;
-                rec.detail = [rec.deps_summary.clone(), how_sent(rec), rec.warning.clone()]
-                    .into_iter()
-                    .flatten()
-                    .reduce(|a, b| format!("{a}; {b}"));
+                rec.detail = [
+                    rec.deps_summary.clone(),
+                    how_sent(rec),
+                    rec.git_note.clone(),
+                    rec.warning.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .reduce(|a, b| format!("{a}; {b}"));
                 ctx.save(rec)?;
                 let _ = std::fs::remove_file(&file);
                 return Ok(());
@@ -465,6 +515,8 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
 const FARM: &str = "out";
 /// The extension of the folder the move's SSH config is written into (`<id>.ssh`).
 const SSH_DIR: &str = "ssh";
+/// The same for git's push over ssh (`<id>.gitssh`).
+const GIT_SSH_DIR: &str = "gitssh";
 /// How often the detail of an rsync under way is written again (its time so far).
 const RSYNC_DETAIL_EVERY: Duration = if cfg!(test) {
     Duration::from_millis(50)
@@ -1097,7 +1149,13 @@ fn make_pack(
         .as_ref()
         .map(|g| g.unsent.clone())
         .unwrap_or_default();
-    let code = git::capture_leaving(&top, &cwd, &rec.id, sid, &unsent)?;
+    let mut code = git::capture_leaving(&top, &cwd, &rec.id, sid, &unsent)?;
+    // The commits go with git ([`super::gitssh`]): pinned for the target to fetch, and only
+    // the work in progress in the bundle.
+    let git_way = rec.git.as_ref().filter(|_| !rec.git_bundle).map(|g| g.way);
+    if git_way.is_some() {
+        git::pin(&mut code, &rec.id, sid)?;
+    }
     let transcript =
         conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
     let canon_top = top.canonicalize().unwrap_or_else(|_| top.clone());
@@ -1232,7 +1290,13 @@ fn make_pack(
         })?;
     }
     let bundle_at = farm.map_or_else(|| bundle.to_path_buf(), |f| f.join("code.bundle"));
-    git::bundle(&code, &bundle_at)?;
+    let bundled = match git_way {
+        Some(_) => git::bundle_wip(&code, &bundle_at)?,
+        None => {
+            git::bundle(&code, &bundle_at)?;
+            true
+        }
+    };
     let mut manifest = pack::Manifest {
         version: pack::VERSION,
         move_id: rec.id.clone(),
@@ -1274,6 +1338,7 @@ fn make_pack(
             deps: found.as_ref().map(|f| f.deps.clone()),
             sent: None,
             tree: whole,
+            git: git_way,
         },
     };
     if let Some(farm) = farm {
@@ -1307,7 +1372,7 @@ fn make_pack(
         let entries = found.as_ref().map(|f| f.entries.as_slice()).unwrap_or(&[]);
         let w = pack::write_files(
             &manifest,
-            Some(bundle),
+            bundled.then_some(bundle),
             &top,
             &sel.files,
             &conv,
@@ -1404,6 +1469,16 @@ fn step_word(s: MoveStep) -> &'static str {
     }
 }
 
+/// Delete the temporary branch move `id` pushed to the git remote, if it did
+/// ([`gitssh::sweep`]): one that can't go now stays for the agent's next start.
+async fn sweep_branches(ctx: &MoveCtx, id: &str) {
+    let (state, id) = (ctx.state_dir.clone(), id.to_owned());
+    let swept = tokio::task::spawn_blocking(move || gitssh::sweep(&state, &|m| m == id)).await;
+    if let Err(e) = swept {
+        tracing::warn!("sweeping a move's temporary branch: {e}");
+    }
+}
+
 /// Drop the move's WIP ref (`refs/pooltime/moving/<session>/<move>`) and the files it made here.
 fn drop_leftovers(ctx: &MoveCtx, rec: &AgentMove) {
     let _ = std::fs::remove_file(ctx.file(&rec.id, "pack"));
@@ -1412,6 +1487,7 @@ fn drop_leftovers(ctx: &MoveCtx, rec: &AgentMove) {
     let _ = std::fs::remove_file(ctx.file(&rec.id, stale::HOMES));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, FARM));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, SSH_DIR));
+    let _ = std::fs::remove_dir_all(ctx.file(&rec.id, GIT_SSH_DIR));
     let Some(cwd) = rec.workdir.as_deref().filter(|c| c.is_dir()) else {
         return;
     };
@@ -1450,6 +1526,7 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
     }
     restore_held_crons(rec);
     drop_leftovers(ctx, rec);
+    sweep_branches(ctx, &rec.id).await;
     let what = step_word(rec.step);
     tracing::warn!(move_id = %rec.id, step = what, error = %format!("{e:#}"), "a move failed");
     // The server sees this one (no paths); the session's own note below says it all.
@@ -1597,6 +1674,8 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             .await
             .map(|n| super::server_note(&n)),
     };
+    // The move's temporary branch on the git remote, if the target left it.
+    sweep_branches(ctx, id).await;
     // Its stand-in may be held off (since it moved, or for the job's removal): it runs elsewhere
     // now, so this machine stands in for it again at once, whether or not the cleanup finished
     // (a retry holds it off again before removing the job). Not when it came back here.
@@ -2189,6 +2268,7 @@ async fn abort_drive(ctx: &MoveCtx, id: &str, reason: Option<&str>) {
         let _packed = ctx.packing.lock().await;
         drop_leftovers(ctx, &rec);
     }
+    sweep_branches(ctx, id).await;
     restore_held_crons(&mut rec);
     if let (true, false, Some(job), Ok(p)) = (
         rec.was_running,

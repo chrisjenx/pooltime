@@ -323,6 +323,8 @@ struct World {
     tgt: Machine,
     /// The move takes the whole work tree (both ends advertise `move_tree`).
     tree: std::sync::atomic::AtomicBool,
+    /// The commits go with git (both ends advertise `move_git_ssh`), first this way.
+    git: Mutex<Option<crate::fleet::proto::GitPlan>>,
 }
 
 fn timing(wind_down: Duration) -> Timing {
@@ -578,12 +580,25 @@ impl World {
             src,
             tgt,
             tree: Default::default(),
+            git: Mutex::default(),
         }
     }
 
     /// Moves of this world take the whole work tree.
     fn whole_tree(&self) {
         self.tree.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Moves of this world send the commits with git, first `way`.
+    fn git_first(&self, way: crate::fleet::proto::GitWay) {
+        *self.git.lock().unwrap() = Some(crate::fleet::proto::GitPlan {
+            way,
+            repo: Some("app".into()),
+        });
+    }
+
+    fn git_plan(&self) -> Option<crate::fleet::proto::GitPlan> {
+        self.git.lock().unwrap().clone()
     }
 
     fn is_tree(&self) -> bool {
@@ -655,6 +670,7 @@ impl World {
                 deps: false,
                 rsync: false,
                 tree: self.is_tree(),
+                git: self.git_plan(),
             },
         )
         .unwrap();
@@ -801,6 +817,7 @@ async fn wind_down_timeout_fails_and_unlocks() {
             deps: false,
             rsync: false,
             tree: false,
+            git: None,
         },
     )
     .is_err());
@@ -2974,6 +2991,7 @@ async fn a_move_carries_what_the_session_uses_outside_its_checkout() {
             deps: true,
             rsync: false,
             tree: false,
+            git: None,
         },
     )
     .unwrap();
@@ -3125,6 +3143,7 @@ async fn an_abort_undoes_restored_dependencies() {
             deps: true,
             rsync: false,
             tree: false,
+            git: None,
         },
     )
     .unwrap();
@@ -3222,6 +3241,7 @@ async fn the_source_renames_or_marks_a_carried_home_folder_once_the_target_has_i
                 deps: true,
                 rsync: false,
                 tree: false,
+                git: None,
             },
         )
         .unwrap();
@@ -3328,6 +3348,7 @@ async fn a_session_back_on_the_source_keeps_its_home_folders() {
                 deps: true,
                 rsync: false,
                 tree: false,
+                git: None,
             },
         )
         .unwrap();
@@ -3457,6 +3478,7 @@ fn start_rsync(w: &World, src: &Arc<MoveCtx>, deps: bool) {
             deps,
             rsync: true,
             tree: false,
+            git: None,
         },
     )
     .unwrap();
@@ -3964,4 +3986,443 @@ async fn a_whole_tree_into_a_main_checkout_keeps_what_it_overwrites_for_an_abort
     assert_eq!(read("README.md").as_deref(), Some("hello\n"));
     assert_eq!(git(&w.tgt_repo, &["status", "--porcelain"]), "");
     lock::clear_moving(&w.sid);
+}
+
+// The commits with git (`move_git_ssh`): fetched over ssh, pushed over ssh, through the git
+// remote, and the bundle when nothing else works.
+
+use crate::fleet::proto::GitWay;
+
+/// A [`ship::Ship`] reaching `other` through the `ssh` stand-in, whose `pooltime` there is the
+/// script `pooltime` (one that runs what the agent would: [`gitssh::tests::served_by`]).
+fn git_ship(w: &World, other: &str, pooltime: &str) -> ship::Ship {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = w.root.join(format!("git-bin-{other}"));
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, body) in [("ssh", gitssh::tests::FAKE_SSH), ("pooltime", pooltime)] {
+        std::fs::write(bin.join(name), body).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ship::Ship {
+        hosts: ship::Hosts::Fixed(
+            vec![crate::fleet::proto::SshHost {
+                name: other.into(),
+                host_key: crate::fleet::ssh::hostkey::public_from_bytes([7; 32]),
+                online: true,
+            }],
+            "me".into(),
+        ),
+        exe: bin.join("pooltime"),
+        pooltime_home: w.root.join("pooltime-home"),
+        ssh: bin.join("ssh"),
+        rsync: "rsync".into(),
+        env: vec![
+            (
+                "POOLTIME_BIN".into(),
+                bin.join("pooltime").display().to_string(),
+            ),
+            ("SSH_LOG".into(), bin.join("ssh.log").display().to_string()),
+        ],
+        pause: Duration::from_millis(10),
+    }
+}
+
+/// What `other`'s `ssh` stand-in was asked.
+fn git_ssh_log(w: &World, other: &str) -> String {
+    std::fs::read_to_string(w.root.join(format!("git-bin-{other}/ssh.log"))).unwrap_or_default()
+}
+
+/// The target's context with its repo and `ship` set.
+fn target_with(w: &World, ship: Option<ship::Ship>) -> Arc<MoveCtx> {
+    let c = &w.tgt.ctx;
+    let repos = BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]);
+    let mut n = MoveCtx::new(
+        c.moves.clone(),
+        c.link.clone(),
+        c.machine.clone(),
+        c.state_dir.clone(),
+        c.home.clone(),
+        c.clone_root.clone(),
+        Box::new(move || repos.clone()),
+        c.profiles.clone(),
+        c.nudge.clone(),
+    );
+    n.timing = c.timing;
+    n.lsof = c.lsof.clone();
+    n.ship = ship.map(Arc::new);
+    Arc::new(n)
+}
+
+/// Unpack the move uploaded as `up` on `tgt`, to its end.
+async fn unpack_on(w: &World, tgt: &Arc<MoveCtx>, up: &AgentMove) -> AgentMove {
+    target::unpack(tgt, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+    settle_ctx(tgt, &w.move_id()).await
+}
+
+fn origin(w: &World) -> PathBuf {
+    w.root.join("origin.git")
+}
+
+fn temp_branches(w: &World) -> String {
+    git(
+        &origin(w),
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/pooltime/",
+        ],
+    )
+}
+
+/// The moved worktree holds the session's commit and its work in progress.
+fn moved_whole(rec: &AgentMove) {
+    let wt = rec.workdir.clone().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(wt.join("src/lib.rs")).unwrap(),
+        "fn a() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("README.md")).unwrap(),
+        "hello, moved\n"
+    );
+    assert!(wt.join("new.txt").is_file());
+}
+
+#[tokio::test]
+async fn git_the_target_fetches_the_commits_from_the_source_over_ssh() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    let code = up.code.clone().unwrap();
+    let pinned = format!("refs/pooltime/moving/{}/{id}", w.sid);
+    assert_eq!(code.wip_ref.as_deref(), Some(pinned.as_str()));
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("mini-1 fetches the commits from here over ssh"),
+        "{said}"
+    );
+    // Nothing on the remote; the pack carries only the work in progress.
+    assert_eq!(temp_branches(&w), "");
+    let (m, into) = uploaded_pack(&w, &up, "git-fetch-pack");
+    assert_eq!(m.extra.git, Some(GitWay::Fetch));
+    let heads = git(
+        &w.repo,
+        &[
+            "bundle",
+            "list-heads",
+            into.join("code.bundle").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(heads.lines().count(), 1, "{heads}");
+    assert!(heads.contains(&pinned), "{heads}");
+
+    let serve = gitssh::upload_pack(&w.src.ctx.state_dir, &id).unwrap();
+    let pooltime = gitssh::tests::served_by(&serve, gitssh::UPLOAD_PACK);
+    let tgt = target_with(&w, Some(git_ship(&w, "laptop", &pooltime)));
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    let log = git_ssh_log(&w, "laptop");
+    assert!(log.contains("laptop.pooltime"), "{log}");
+    assert!(log.contains("agent move-git upload-pack"), "{log}");
+    assert_eq!(
+        git(&w.tgt_repo, &["rev-parse", &gitssh::incoming_head(&id)]),
+        code.wip.clone().unwrap()
+    );
+    assert!(!tgt.file(&id, "gitssh").exists());
+
+    // The source's cleanup drops the pinned ref.
+    source::finish(&w.src.ctx, &id).unwrap();
+    let done = w.src.settle(&id).await;
+    assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+    assert_eq!(git(&w.repo, &["for-each-ref", "refs/pooltime/moving/"]), "");
+}
+
+#[tokio::test]
+async fn git_the_source_pushes_into_the_target_when_it_cannot_fetch() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Push);
+    let id = w.move_id();
+    let repos = BTreeMap::from([("app".to_owned(), w.tgt_repo.display().to_string())]);
+    let serve = gitssh::receive_pack(&w.tgt.ctx.state_dir, &repos, "app", &id).unwrap();
+    let pooltime = gitssh::tests::served_by(&serve, gitssh::RECEIVE_PACK);
+    let src = shipping(&w.src, Some(git_ship(&w, "mini-1", &pooltime)));
+    source::start(
+        &src,
+        "default",
+        StartCmd {
+            move_id: id.clone(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            force: true,
+            deps: false,
+            rsync: false,
+            tree: false,
+            git: w.git_plan(),
+        },
+    )
+    .unwrap();
+    let up = settle_ctx(&src, &id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(said.contains("commits pushed to mini-1 over ssh"), "{said}");
+    let log = git_ssh_log(&w, "mini-1");
+    assert!(
+        log.contains("agent move-git receive-pack --repo app"),
+        "{log}"
+    );
+    let code = up.code.clone().unwrap();
+    assert_eq!(
+        git(&w.tgt_repo, &["rev-parse", &gitssh::incoming_head(&id)]),
+        code.wip.clone().unwrap()
+    );
+    assert_eq!(temp_branches(&w), "");
+    assert!(!src.file(&id, "gitssh").exists());
+    // The target needs no ssh: the commits are there.
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    // The push's note and hook went with the unpack.
+    assert!(!tgt.file(&id, gitssh::MARK).exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_through_the_remote_on_a_temporary_branch_deleted_after_the_fetch() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    // No ssh either way: the source pushes the commits to the git remote.
+    w.git_first(GitWay::Push);
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    let code = up.code.clone().unwrap();
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("commits pushed to a temporary branch"),
+        "{said}"
+    );
+    assert!(said.contains("ssh is not set up here"), "{said}");
+    let branch = format!("refs/heads/pooltime/move/{id}");
+    assert_eq!(temp_branches(&w), branch);
+    assert_eq!(git(&origin(&w), &["rev-parse", &branch]), code.head);
+    // Commits only: the work in progress never goes to the remote.
+    let wip = code.wip.clone().unwrap();
+    assert!(
+        crate::fleet::git::git(&origin(&w), &["cat-file", "-e", &wip])
+            .is_ok_and(|o| !o.status.success())
+    );
+    // Nor did any branch of the session's.
+    assert_eq!(
+        git(
+            &origin(&w),
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+        ),
+        format!("refs/heads/main\n{branch}")
+    );
+
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    // Deleted once the target had it.
+    assert_eq!(temp_branches(&w), "");
+    source::finish(&w.src.ctx, &id).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Done);
+    assert!(!w
+        .src
+        .ctx
+        .state_dir
+        .join("moves/temp-branches.ledger")
+        .exists());
+}
+
+#[tokio::test]
+async fn git_no_push_when_the_commit_is_on_the_remote_already() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    git(&w.folder, &["push", "-q", "origin", "worktree-feat"]);
+    git(&w.folder, &["fetch", "-q", "origin"]);
+    w.git_first(GitWay::Remote);
+    let up = w.uploaded().await;
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(
+        said.contains("the commits are on the git remote already"),
+        "{said}"
+    );
+    assert_eq!(temp_branches(&w), "");
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_falls_back_to_the_bundle_when_no_way_works() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let gone = w.root.join("gone.git");
+    git(
+        &w.repo,
+        &["remote", "set-url", "origin", gone.to_str().unwrap()],
+    );
+    w.git_first(GitWay::Remote);
+    let up = w.uploaded().await;
+    assert!(up.git_bundle);
+    let said = up.detail.clone().unwrap_or_default();
+    assert!(said.contains("commits sent in the pack"), "{said}");
+    let (m, _) = uploaded_pack(&w, &up, "git-bundle-pack");
+    assert_eq!(m.extra.git, None);
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    moved_whole(&rec);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_a_failed_fetch_fails_the_unpack_and_leaves_nothing() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Fetch);
+    let up = w.uploaded().await;
+    // The target can't reach the source, and the commit is on no remote.
+    let tgt = target_with(&w, None);
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    let err = rec.error.clone().unwrap();
+    assert!(err.contains("the session's commits did not come"), "{err}");
+    assert_eq!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    assert_eq!(rec.incoming_repo, None);
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_an_abort_removes_the_temporary_branch_the_pinned_ref_and_the_incoming_refs() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    w.git_first(GitWay::Remote);
+    let up = w.uploaded().await;
+    let id = w.move_id();
+    assert_ne!(temp_branches(&w), "");
+    // The target gave up after it fetched: its refs go.
+    let tgt = target_with(&w, None);
+    // The branch is kept for this case (the target deletes it after its fetch).
+    let rec = unpack_on(&w, &tgt, &up).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert_ne!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    abort(&tgt, &id).unwrap();
+    assert_eq!(settle_ctx(&tgt, &id).await.step, MoveStep::Aborted);
+    assert_eq!(
+        git(&w.tgt_repo, &["for-each-ref", "refs/pooltime/incoming/"]),
+        ""
+    );
+    // The source's abort: the pinned ref goes, and the branch (pushed again here, as if the
+    // target had never fetched it).
+    git(
+        &w.folder,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("HEAD:refs/heads/pooltime/move/{id}"),
+        ],
+    );
+    abort(&w.src.ctx, &id).unwrap();
+    assert_eq!(w.src.settle(&id).await.step, MoveStep::Aborted);
+    assert_eq!(temp_branches(&w), "");
+    assert_eq!(git(&w.repo, &["for-each-ref", "refs/pooltime/moving/"]), "");
+    assert!(!w
+        .src
+        .ctx
+        .state_dir
+        .join("moves/temp-branches.ledger")
+        .exists());
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn git_the_check_says_which_way_the_commits_go() {
+    use crate::fleet::proto::{CheckKind, GitRoutes};
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let id = w.move_id();
+    let routes = GitRoutes {
+        fetch: true,
+        push: true,
+    };
+    // The source has no ssh: it can't push to the target, but the remote takes a push.
+    let survey = check::survey_once(
+        &w.src.ctx,
+        "default",
+        &id,
+        check::SurveyCmd {
+            move_id: id.clone(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            git: Some(routes),
+            ..Default::default()
+        },
+    )
+    .await;
+    let g = survey.git.clone().expect("the git ways surveyed");
+    assert_eq!(g.push_ssh, Some(false));
+    assert!(!g.on_remote);
+    assert_eq!(g.remote_push, Some(true), "{:?}", g.why);
+    // The dry run pushed nothing.
+    assert_eq!(temp_branches(&w), "");
+
+    let finding = |tgt: Arc<MoveCtx>, survey: crate::fleet::proto::MoveSurvey| {
+        let id = id.clone();
+        async move {
+            let found = check::check_once(
+                &tgt,
+                &id,
+                check::CheckCmd {
+                    move_id: id.clone(),
+                    session_id: "s".into(),
+                    from: "laptop".into(),
+                    repo: Some("app".into()),
+                    survey: Some(survey),
+                    git: Some(routes),
+                    ..Default::default()
+                },
+            )
+            .await;
+            found
+                .into_iter()
+                .find(|f| f.kind == CheckKind::GitPath)
+                .expect("a git finding")
+        }
+    };
+    // The target reaches the source: it fetches.
+    let answers = "#!/bin/sh\n[ \"$1 $2 $3\" = \"agent move-git probe\" ] || exit 2\necho 'pooltime move-git: ok (git)'\n";
+    let tgt = target_with(&w, Some(git_ship(&w, "laptop", answers)));
+    let f = finding(tgt, survey.clone()).await;
+    assert_eq!((f.way, f.blocking), (Some(GitWay::Fetch), false), "{f:?}");
+    assert!(git_ssh_log(&w, "laptop").contains("agent move-git probe"));
+    // It can't (an older pooltime there): through the remote, saying why.
+    let old = "#!/bin/sh\necho \"error: unrecognized subcommand 'move-git'\" >&2\nexit 2\n";
+    let tgt = target_with(&w, Some(git_ship(&w, "laptop", old)));
+    let f = finding(tgt, survey.clone()).await;
+    assert_eq!((f.way, f.blocking), (Some(GitWay::Remote), false), "{f:?}");
+    assert!(
+        f.text.contains("can't serve a move's commits"),
+        "{}",
+        f.text
+    );
+    // And no remote takes a push either: refused before the session is told anything.
+    let mut none = survey.clone();
+    let g = none.git.as_mut().unwrap();
+    g.remote_push = Some(false);
+    let tgt = target_with(&w, None);
+    let f = finding(tgt, none).await;
+    assert!(f.blocking, "{f:?}");
+    assert!(
+        f.text.contains("no way for the session's commits"),
+        "{}",
+        f.text
+    );
 }

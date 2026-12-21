@@ -2270,6 +2270,10 @@ pub enum Command {
         /// ends list [`capability::MOVE_TREE`].
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tree: bool,
+        /// Send the commits with git over fleet SSH or the git remote, the pack carrying only
+        /// the uncommitted work: both ends list [`capability::MOVE_GIT_SSH`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git: Option<GitPlan>,
     },
     /// Source: check, changing nothing, whether the session can move to `to`, and estimate
     /// its size; answered in the result's `move_survey`. Only sent to agents listing
@@ -2287,6 +2291,9 @@ pub enum Command {
         /// The whole work tree would go ([`capability::MOVE_TREE`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tree: bool,
+        /// The commits would go with git ([`capability::MOVE_GIT_SSH`]) over these routes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git: Option<GitRoutes>,
     },
     /// Target: check, changing nothing, whether the session of machine `from` can come here;
     /// answered in the result's `move_check`. Only sent to agents listing
@@ -2312,6 +2319,9 @@ pub enum Command {
         /// The whole work tree would go ([`capability::MOVE_TREE`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tree: bool,
+        /// The commits would go with git ([`capability::MOVE_GIT_SSH`]) over these routes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git: Option<GitRoutes>,
     },
     /// Target: fetch `pack` (from machine `from`), unpack it for `session_id` and get the
     /// session ready to resume, without starting it.
@@ -2629,6 +2639,10 @@ mod tests {
                 deps: true,
                 rsync: true,
                 tree: true,
+                git: Some(GitPlan {
+                    way: GitWay::Fetch,
+                    repo: Some("app".into()),
+                }),
             },
             Command::MoveUnpack {
                 move_id: "m0123456789abcdef".into(),
@@ -2803,6 +2817,34 @@ mod tests {
             serde_json::from_value(json!({"kind": "move_from_the_future", "move_id": "m1"}))
                 .unwrap();
         assert_eq!(old, Command::Unsupported);
+        // The git ways: a finding's way, a survey's and a command's routes, all optional.
+        let f: CheckFinding =
+            serde_json::from_value(json!({"kind": "git_path", "text": "git: x", "way": "fetch"}))
+                .unwrap();
+        assert_eq!((f.kind, f.way), (CheckKind::GitPath, Some(GitWay::Fetch)));
+        let f: CheckFinding = serde_json::from_value(
+            json!({"kind": "git_path", "text": "x", "way": "carrier_pigeon"}),
+        )
+        .unwrap();
+        assert_eq!(f.way, Some(GitWay::Unknown));
+        assert!(
+            serde_json::to_value(CheckFinding::note(CheckKind::Disk, "x"))
+                .unwrap()
+                .get("way")
+                .is_none()
+        );
+        let s: MoveSurvey = serde_json::from_value(json!({"git": {"on_remote": true}})).unwrap();
+        assert_eq!(
+            s.git,
+            Some(GitSurvey {
+                on_remote: true,
+                ..GitSurvey::default()
+            })
+        );
+        let Command::MoveCheck { git, .. } = &c else {
+            panic!()
+        };
+        assert_eq!(*git, None);
         // An older server's result has no answer: none, not an error.
         let r: CommandResult = serde_json::from_value(json!({"ok": true})).unwrap();
         assert_eq!((r.move_survey, r.move_check), (None, None));

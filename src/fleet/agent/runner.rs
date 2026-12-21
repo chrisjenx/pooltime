@@ -3073,17 +3073,22 @@ async fn run_move_step(
         Command::MoveSurvey {
             move_id,
             session_id,
+            to,
             deps,
             rsync,
             tree,
+            git,
             ..
         } => {
             let p = profiles.route(session_id).await?;
             let cmd = check::SurveyCmd {
+                move_id: move_id.clone(),
                 session_id: session_id.clone(),
+                to: to.clone(),
                 deps: *deps,
                 rsync: *rsync,
                 tree: *tree,
+                git: *git,
             };
             let survey = check::survey_once(ctx, &p.id, move_id, cmd).await;
             return Ok(CommandResult {
@@ -3103,9 +3108,11 @@ async fn run_move_step(
             survey,
             rsync,
             tree,
+            git,
             ..
         } => {
             let cmd = check::CheckCmd {
+                move_id: move_id.clone(),
                 session_id: session_id.clone(),
                 from: from.clone(),
                 profile: profile.clone(),
@@ -3114,6 +3121,7 @@ async fn run_move_step(
                 survey: survey.clone(),
                 rsync: *rsync,
                 tree: *tree,
+                git: *git,
             };
             return Ok(CommandResult {
                 ok: true,
@@ -3129,6 +3137,7 @@ async fn run_move_step(
             deps,
             rsync,
             tree,
+            git,
         } => {
             let p = profiles.route(session_id).await?;
             let cmd = source::StartCmd {
@@ -3139,6 +3148,7 @@ async fn run_move_step(
                 deps: *deps,
                 rsync: *rsync,
                 tree: *tree,
+                git: git.clone(),
             };
             source::start(ctx, &p.id, cmd)?;
             Some(session_id.clone())
@@ -4774,6 +4784,7 @@ esac
                 deps: false,
                 rsync: false,
                 tree: false,
+                git: None,
             };
             assert_eq!(session_of(&start), Some("s1"));
             assert_eq!((kind_of(&start), target_of(&start)), ("move_start", "s1"));
@@ -4846,6 +4857,7 @@ esac
                 deps: false,
                 rsync: false,
                 tree: false,
+                git: None,
             };
             assert!(run_move(&t.set, &ctx, &start).await.is_err());
             // An abort is kept, so a late start is refused.

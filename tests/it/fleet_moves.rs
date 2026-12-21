@@ -196,6 +196,7 @@ async fn move_returns_202_with_id() {
             deps: false,
             rsync: false,
             tree: false,
+            git: None,
         }]
     );
     let (code, rec) = get(&f, &view, &format!("/fleet/v1/moves/{id}")).await;
@@ -251,6 +252,7 @@ async fn with_no_target_placement_picks_and_dependencies_go_when_both_ends_carry
             deps: true,
             rsync: false,
             tree: false,
+            git: None,
         }]
     );
     // No `to` at all works the same.
@@ -335,6 +337,55 @@ async fn the_whole_tree_goes_only_when_both_ends_can() {
     f.report(&mini, &rsync_mover("mini-1", &[])).await;
     let start = start_of(&f, &laptop, &view).await;
     assert!(serde_json::to_value(&start).unwrap().get("tree").is_none());
+}
+
+#[tokio::test]
+async fn the_commits_go_with_git_only_when_both_ends_can_over_the_routes_trust_allows() {
+    use pooltime::fleet::proto::{GitPlan, GitWay};
+    let git_mover = |name: &str, allow_from: &[&str]| {
+        let mut r = rsync_mover(name, allow_from);
+        r.capabilities.push("move_git_ssh".into());
+        r
+    };
+    // Both take shells from each other: the target fetches from the source.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &git_mover("laptop", &[])).await;
+    f.report(&mini, &git_mover("mini-1", &[])).await;
+    let FleetCommand::MoveStart { git, .. } = start_of(&f, &laptop, &view).await else {
+        panic!("not a start");
+    };
+    assert_eq!(
+        git,
+        Some(GitPlan {
+            way: GitWay::Fetch,
+            repo: Some("app".into())
+        })
+    );
+
+    // The source takes shells only from another machine: the source pushes to the target.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &git_mover("laptop", &["mini-2"])).await;
+    f.report(&mini, &git_mover("mini-1", &[])).await;
+    let FleetCommand::MoveStart { git, .. } = start_of(&f, &laptop, &view).await else {
+        panic!("not a start");
+    };
+    assert_eq!(git.map(|g| g.way), Some(GitWay::Push));
+
+    // Neither takes shells from the other: the git remote.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &git_mover("laptop", &["mini-2"])).await;
+    f.report(&mini, &git_mover("mini-1", &["mini-2"])).await;
+    let FleetCommand::MoveStart { git, .. } = start_of(&f, &laptop, &view).await else {
+        panic!("not a start");
+    };
+    assert_eq!(git.map(|g| g.way), Some(GitWay::Remote));
+
+    // An older target (no move_git_ssh): the bundle, and the field is left out for older agents.
+    let (f, laptop, mini, view) = fleet(true).await;
+    f.report(&laptop, &git_mover("laptop", &[])).await;
+    f.report(&mini, &rsync_mover("mini-1", &[])).await;
+    let start = start_of(&f, &laptop, &view).await;
+    assert!(serde_json::to_value(&start).unwrap().get("git").is_none());
 }
 
 #[tokio::test]

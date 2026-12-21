@@ -273,6 +273,25 @@ async fn unpack_steps(
     };
 
     let repo = find_repo(ctx, rec, cmd, code.github.as_deref()).await?;
+    if let Some(way) = manifest.extra.git {
+        // The commits come with git ([`super::gitssh`]): here before anything uses them.
+        rec.step = MoveStep::Unpacking;
+        rec.detail = Some("bringing the session's commits".into());
+        rec.incoming_repo = Some(repo.clone());
+        ctx.save(rec)?;
+        let b = super::gitssh::Bring {
+            repo: &repo,
+            move_id: &id,
+            code: &code,
+            way,
+            from: &cmd.from,
+            ssh_dir: &ctx.file(&id, "gitssh"),
+        };
+        let how = super::gitssh::bring(&b, ctx.ship.as_deref()).await?;
+        tracing::info!(move_id = %id, "the session's commits: {how}");
+        rec.detail = None;
+        ctx.save(rec)?;
+    }
     let root = repo.join(".claude").join("worktrees");
     if let (Some(h), Some(a), false) = (rec.home.clone(), rec.home_applied.clone(), rec.applied) {
         // A return home cut off (an agent restart): undone, then tried again.
@@ -520,6 +539,8 @@ async fn unpack_steps(
         .await?;
     let _ = std::fs::remove_file(&pack_file);
     let _ = std::fs::remove_file(ctx.file(&id, "unpack.json"));
+    // A source's push for it is taken: its note and hooks go (the refs stay with the move's).
+    super::gitssh::forget_push(&ctx.state_dir, &id, false);
     rec.step = MoveStep::Prepared;
     rec.detail = None;
     ctx.save(rec)
@@ -1156,6 +1177,14 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
             tracing::warn!(move_id = %rec.id, "{e:#}");
         }
     }
+    // The commits the move brought ([`super::gitssh`]), and what a source pushed for it.
+    if let Some(repo) = rec.incoming_repo.take() {
+        drop_incoming(&repo, &rec.id);
+        if let Err(e) = ctx.save(rec) {
+            tracing::warn!(move_id = %rec.id, "{e:#}");
+        }
+    }
+    super::gitssh::forget_push(&ctx.state_dir, &rec.id, true);
     undo_deps(ctx, rec);
     if let Ok(p) = ctx.profile(rec.profile.as_deref()) {
         for f in rec.installed.drain(..) {

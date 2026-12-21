@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use super::registry::MoveOverlay;
 use super::FleetState;
 use crate::fleet::proto::{
-    CheckFinding, Command, CommandResult, MoveProgress, MoveSide, MoveStep, MoveSurvey, Moving,
-    PackRef, Skipped, UploadState,
+    CheckFinding, CheckKind, Command, CommandResult, GitPlan, GitRoutes, GitWay, MoveProgress,
+    MoveSide, MoveStep, MoveSurvey, Moving, PackRef, Skipped, UploadState,
 };
 
 /// How long each machine has to answer its part of a move's check, from when it was first
@@ -141,6 +141,11 @@ pub struct MoveRecord {
     /// the source is asked to (and the check measures the whole tree).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tree: bool,
+    /// Both machines send the commits with git
+    /// ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]), over these SSH routes (the git
+    /// remote is always the last way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitRoutes>,
     /// The target checks the move before the session is told anything
     /// ([`crate::fleet::proto::capability::MOVE_CHECK`]): the move starts at
     /// [`MoveStep::Checking`].
@@ -317,6 +322,7 @@ impl MoveRecord {
             deps: false,
             rsync: false,
             tree: false,
+            git: None,
             check: false,
             close_target: false,
             kept: false,
@@ -376,7 +382,29 @@ impl MoveRecord {
             deps: self.deps,
             rsync: self.rsync,
             tree: self.tree,
+            git: self.git.map(|routes| GitPlan {
+                way: self.git_way(routes),
+                repo: self.repo.clone(),
+            }),
         }
+    }
+
+    /// The way the commits go first: the one the check found, else the first `routes` allow
+    /// (fetching from the source, then pushing to the target), else the git remote.
+    pub fn git_way(&self, routes: GitRoutes) -> GitWay {
+        let found = self
+            .findings
+            .iter()
+            .filter(|f| f.kind == CheckKind::GitPath && !f.blocking)
+            .find_map(|f| f.way)
+            .filter(|w| *w != GitWay::Unknown);
+        found.unwrap_or(if routes.fetch {
+            GitWay::Fetch
+        } else if routes.push {
+            GitWay::Push
+        } else {
+            GitWay::Remote
+        })
     }
 
     /// The command the move starts with, and the side it goes to: the check's first question
@@ -407,6 +435,7 @@ impl MoveRecord {
             deps: self.deps,
             rsync: self.rsync,
             tree: self.tree,
+            git: self.git,
         }
     }
 
@@ -421,6 +450,7 @@ impl MoveRecord {
             survey: self.survey.clone(),
             rsync: self.rsync,
             tree: self.tree,
+            git: self.git,
         }
     }
 
@@ -2638,6 +2668,43 @@ mod tests {
 
     fn note(text: &str) -> CheckFinding {
         CheckFinding::note(crate::fleet::proto::CheckKind::Destination, text)
+    }
+
+    #[test]
+    fn the_commits_go_the_way_the_check_found_else_the_first_the_routes_allow() {
+        let git_of = |r: &MoveRecord| match r.start_command() {
+            Command::MoveStart { git, .. } => git,
+            c => panic!("{c:?}"),
+        };
+        // An older end: no git (the bundle).
+        let mut r = rec();
+        assert_eq!(git_of(&r), None);
+        let routes = |fetch, push| GitRoutes { fetch, push };
+        r.git = Some(routes(true, true));
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Fetch);
+        assert_eq!(git_of(&r).unwrap().repo, r.repo);
+        r.git = Some(routes(false, true));
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Push);
+        r.git = Some(routes(false, false));
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Remote);
+        // The check found the target can't fetch, the source can push: pushed.
+        r.git = Some(routes(true, true));
+        r.findings.push(note("a new worktree"));
+        r.findings
+            .push(CheckFinding::git_way(GitWay::Push, "git: laptop pushes"));
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Push);
+        // A way this build doesn't know is not taken.
+        r.findings = vec![CheckFinding::git_way(GitWay::Unknown, "git: ?")];
+        assert_eq!(git_of(&r).unwrap().way, GitWay::Fetch);
+        // The survey and the check are asked about the same routes.
+        let Command::MoveSurvey { git, .. } = r.survey_command() else {
+            panic!()
+        };
+        assert_eq!(git, Some(routes(true, true)));
+        let Command::MoveCheck { git, .. } = r.check_command() else {
+            panic!()
+        };
+        assert_eq!(git, Some(routes(true, true)));
     }
 
     #[test]
