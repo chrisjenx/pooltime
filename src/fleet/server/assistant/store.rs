@@ -1554,6 +1554,12 @@ impl AssistantStore {
         Ok(())
     }
 
+    /// Deliveries went unrecorded until `at`: only what is typed well after it is known to be.
+    pub fn deliveries_missed(&self, at: u64) -> anyhow::Result<()> {
+        let from = at.saturating_add(DELIVERY_NEAR_MS);
+        self.set_note(DELIVERIES, &from.to_string())
+    }
+
     /// The server runs without recording deliveries.
     pub fn deliveries_off(&self) -> anyhow::Result<()> {
         self.conn().execute(
@@ -2022,6 +2028,43 @@ pub(crate) mod tests {
         assert!(!typed(&s, "s1", 300 * MIN, "Use region B."));
         let kept = std::fs::read(d.path().join("fleet.db")).unwrap();
         assert!(!String::from_utf8_lossy(&kept).contains("region"));
+    }
+
+    /// The last step of a change, keeping its entry, can fail after the file was written.
+    #[test]
+    fn a_change_whose_entry_is_not_kept_is_taken_back() {
+        use crate::fleet::server::assistant::rules::Rules;
+        let (s, d) = store();
+        let rules = Rules::load_or_seed(d.path(), "default", true).unwrap();
+        let path = rules.path().to_path_buf();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let change = rules.add("Paint it blue.", None, false).unwrap();
+        // Checked only when the transaction ends.
+        s.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE known (kind TEXT PRIMARY KEY);
+                 CREATE TABLE logs (kind TEXT REFERENCES known (kind)
+                     DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER t AFTER INSERT ON assistant_activity
+                     BEGIN INSERT INTO logs VALUES (new.kind); END;",
+            )
+            .unwrap();
+        let rules = std::cell::RefCell::new(rules);
+        let mut written = String::new();
+        let done = s.log_with(
+            &entry(1, None),
+            || {
+                rules.borrow_mut().apply(&change)?;
+                written = std::fs::read_to_string(&path)?;
+                Ok(change)
+            },
+            |c| rules.borrow_mut().apply(&c.back()),
+        );
+        assert!(done.is_err());
+        assert!(written.contains("Paint it blue."));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(s.activity(10, None, None).unwrap().is_empty());
     }
 
     #[test]

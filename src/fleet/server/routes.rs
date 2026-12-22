@@ -1000,6 +1000,7 @@ pub(crate) async fn start_session(
         }
         .into());
     }
+    state.delivering("", &req.prompt).await;
     loop {
         // Place and queue under one lock, so the next dispatch counts this one.
         let (placed, id, rx, cloning) = {

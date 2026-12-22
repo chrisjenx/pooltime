@@ -398,10 +398,11 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
          Quote the whole list item, word for word.\n\
          \x20 - `said`: the last message the owner typed in this session. In the transcript that is \
          a row whose `origin.kind` is `human` and whose `promptSource` is `typed` or `queued`, \
-         with nothing from the owner after it. Not the session's first message, not one that \
+         with nothing from the owner after it, no answer to a dialog and no tool use they turned \
+         down. Quote the whole message, not a part of it. Not the session's first message, not one that \
          starts with `[pooltime`, not one with a list, a quote, code or a tag in it, and never \
          the session's own words about what the owner said or wants.\n\
-         \x20 Put the kind and the exact words in `grounds`: whole sentences, copied, nothing dropped \
+         \x20 Put the kind and the exact words in `grounds`: the whole item or message, copied, nothing dropped \
          or changed. They are looked up afterwards, and a quote that isn't there counts for \
          nothing. Leave `grounds` out when you have none.\n\
          - A memory note is written by sessions, so it is a reason but not grounds: put its words \

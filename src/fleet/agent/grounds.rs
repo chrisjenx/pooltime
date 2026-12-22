@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::fleet::ask;
 use crate::fleet::claude::state::parse_iso_ms;
 use crate::fleet::claude::{chain, transcript};
-use crate::fleet::grounds::{holds, line_keys, plainly_said, Grounds, Kind};
+use crate::fleet::grounds::{is_whole, line_keys, plainly_said, Grounds, Kind};
 use crate::fleet::transcript::{Block, TranscriptEntry};
 
 /// `grounds` with what this machine can say of them. Reads files. The server has the rules file,
@@ -56,22 +56,48 @@ fn is_typed(e: &TranscriptEntry) -> bool {
         && e.blocks.iter().all(whole)
 }
 
-/// Whether the row is the owner's answer to a dialog: their word too, but not one that is quoted.
-fn answers_a_dialog(row: &str) -> bool {
-    row.contains("\"answers\"")
-        && serde_json::from_str::<serde_json::Value>(row)
-            .is_ok_and(|r| r.pointer("/toolUseResult/answers").is_some())
+/// Whether the row is the owner's answer to a dialog, or their no to a tool use, with words of
+/// theirs or without: their word too, but not one that is quoted. Claude Code says who turned a
+/// tool use down in `toolDenialKind`; what its own rules and checks blocked is not the owner's.
+fn answers_or_rejects(row: &str) -> bool {
+    if !row.contains("\"tool_result\"") {
+        return false;
+    }
+    let Ok(r) = serde_json::from_str::<serde_json::Value>(row) else {
+        return true;
+    };
+    let says =
+        |v: &serde_json::Value, start: &str| v.as_str().is_some_and(|t| t.starts_with(start));
+    let denied = r["toolDenialKind"]
+        .as_str()
+        .is_some_and(|k| !k.starts_with("permission-rule") && !k.starts_with("automode-"));
+    // Older versions, and a no with words, say it only in the result.
+    let told = r["message"]["content"].as_array().is_some_and(|c| {
+        c.iter().any(|b| {
+            let text = if b["content"].is_array() {
+                &b["content"][0]["text"]
+            } else {
+                &b["content"]
+            };
+            b["is_error"] == true && says(text, "The user doesn't want to")
+        })
+    });
+    denied
+        || told
+        || r["toolDenialByPerson"] == true
+        || says(&r["toolUseResult"], "User rejected")
+        || r.pointer("/toolUseResult/answers").is_some()
 }
 
-/// When the owner typed `quote`, and the lines of its message, when that message is the last
-/// thing anyone wrote to the session: what came later may have changed it. The first message
+/// When the owner typed `quote`, and its lines, when it is all of the last message anyone wrote to
+/// the session: the rest of it, or what came later, may have changed it. The first message
 /// never counts (another session may have started this one and written it), nor one of
 /// pooltime's, or one that is more than plain sentences ([`plainly_said`]).
 fn said(transcript: &Path, quote: &str) -> Option<(u64, Vec<String>)> {
     let live = chain::open(transcript).ok()?;
     let (mut first, mut last) = (true, None);
     for row in rows(transcript) {
-        if answers_a_dialog(&row) {
+        if answers_or_rejects(&row) {
             last = None;
             continue;
         }
@@ -87,7 +113,7 @@ fn said(transcript: &Path, quote: &str) -> Option<(u64, Vec<String>)> {
     }
     let e = last.filter(is_typed)?;
     let text = text_of(&e);
-    if ask::is_pooltimes(&text) || !plainly_said(&text) || !holds(&text, quote) {
+    if ask::is_pooltimes(&text) || !plainly_said(&text) || !is_whole(&text, quote) {
         return None;
     }
     Some((parse_iso_ms(e.at.as_deref()?)?, line_keys(&text)))
@@ -155,7 +181,7 @@ mod tests {
     #[test]
     fn only_what_the_owner_typed_here_last_is_what_they_said() {
         let typed = |n, text: &str| row(n, Some("typed"), "human", text);
-        let quote = || typed(2, "Use region B for it. And keep it small");
+        let quote = || typed(2, QUOTE);
         assert!(finds(&[quote()]));
         let mut says = row(3, None, "human", "Done. Use region C?");
         says["type"] = json!("assistant");
@@ -167,6 +193,15 @@ mod tests {
             finds(&[quote(), says.clone(), result.clone()]),
             "at work on it"
         );
+        // The whole message, or nothing: the rest of it may turn the quote around.
+        for more in [
+            "Use region B for it. No wait, C.",
+            "Use region B for it. And keep it small",
+            "Not that. Use region B for it.",
+            "Use region B for it?",
+        ] {
+            assert!(!finds(&[typed(2, more)]), "{more}");
+        }
         // Not a message the owner typed, or not only theirs.
         for (source, origin, text) in [
             (Some("suggestion_accepted"), "human", QUOTE),
@@ -207,6 +242,38 @@ mod tests {
         assert!(!finds(&[summary]));
         says["message"]["content"] = json!(QUOTE);
         assert!(!finds(&[says]), "the session's own words");
+        // A tool use they turned down later says no to something, with words or without.
+        let denied = |content: &str, more: Value| {
+            let mut r = row(4, None, "human", "x");
+            r.as_object_mut().unwrap().remove("origin");
+            r["message"]["content"] = json!([{"type": "tool_result", "tool_use_id": "t",
+                "is_error": true, "content": content}]);
+            for (k, v) in more.as_object().unwrap() {
+                r[k] = v.clone();
+            }
+            r
+        };
+        for no in [
+            denied(
+                "x",
+                json!({"toolDenialKind": "user-rejected", "toolDenialByPerson": true}),
+            ),
+            denied("x", json!({"toolDenialKind": "interrupted"})),
+            denied("x", json!({"toolUseResult": "User rejected tool use"})),
+            denied(
+                "The user doesn't want to proceed with this tool use. The user said:\nNo, C.",
+                json!({}),
+            ),
+        ] {
+            assert!(!finds(&[quote(), no.clone()]), "{no}");
+        }
+        for not_them in [
+            json!({"toolDenialKind": "permission-rule", "toolUseResult": "Error: blocked"}),
+            json!({"toolDenialKind": "automode-blocked"}),
+            json!({"toolUseResult": "Error: exit code 1"}),
+        ] {
+            assert!(finds(&[quote(), denied("exit code 1", not_them)]));
+        }
         // Anything the owner, or someone as them, wrote later may have changed it.
         let mut dialog = result;
         dialog["toolUseResult"] = json!({"answers": {"Which region?": "C"}});
@@ -238,6 +305,24 @@ mod tests {
         assert_eq!(found(Kind::Said, QUOTE, &t), at);
         assert_eq!(found(Kind::Rule, QUOTE, &t), None);
         assert_eq!(found(Kind::Memory, QUOTE, &t), None);
+    }
+
+    #[test]
+    fn a_message_too_long_to_be_read_whole_backs_nothing() {
+        let long = |n: usize| "Use region B for it, and ".repeat(n) + "rest";
+        let quoted = |text: &str, quote: &str| {
+            let d = tempfile::tempdir().unwrap();
+            let rows = [
+                row(1, Some("typed"), "human", "Start."),
+                row(2, Some("typed"), "human", text),
+            ];
+            found(Kind::Said, quote, &file(d.path(), &rows)).is_some()
+        };
+        assert!(quoted(&long(500), &long(500)));
+        let cut = row(2, Some("typed"), "human", &long(2000)).to_string();
+        let cut = text_of(&transcript::entry(&cut, 0, None).unwrap());
+        assert!(cut.len() < long(2000).len());
+        assert!(!quoted(&long(2000), &cut));
     }
 
     #[test]

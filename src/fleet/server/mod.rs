@@ -996,6 +996,16 @@ impl FleetState {
         self.call_with(machine, command, wait, false).await
     }
 
+    /// `text` is about to go to a session (`session_id` empty: a new one). On record before it goes,
+    /// whether or not it arrives, so that it never counts as something the owner typed.
+    pub(crate) async fn delivering(&self, session_id: &str, text: &str) {
+        let Some(a) = self.assistant.clone() else {
+            return;
+        };
+        let (sid, text) = (session_id.to_owned(), text.to_owned());
+        let _ = tokio::task::spawn_blocking(move || a.note_delivery(&sid, &text)).await;
+    }
+
     async fn call_with(
         &self,
         machine: &str,
@@ -1020,16 +1030,11 @@ impl FleetState {
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }
         );
-        // Before it goes, and whether or not it arrives.
-        if let (
-            Command::Reply {
-                session_id, text, ..
-            },
-            Some(a),
-        ) = (&command, &self.assistant)
+        if let Command::Reply {
+            session_id, text, ..
+        } = &command
         {
-            let (a, sid, text) = (a.clone(), session_id.clone(), text.clone());
-            let _ = tokio::task::spawn_blocking(move || a.note_delivery(&sid, &text)).await;
+            self.delivering(session_id, text).await;
         }
         let (id, rx) = self
             .registry()

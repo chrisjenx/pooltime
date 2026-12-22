@@ -45,11 +45,6 @@ pub fn or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Grounds>, D::Er
 /// Words must say more than "yes" or "do it" to name a decision.
 const MIN_WORDS: usize = 3;
 
-/// Short forms whose full stop ends no sentence.
-const SHORT: &[&str] = &[
-    "e.g.", "(e.g.", "i.e.", "(i.e.", "vs.", "no.", "approx.", "etc.",
-];
-
 /// The words of `text`, without list marks and markdown's emphasis.
 fn words(text: &str) -> Vec<String> {
     text.split_whitespace()
@@ -63,11 +58,6 @@ fn words(text: &str) -> Vec<String> {
 fn quoted(quote: &str) -> Vec<String> {
     const AROUND: &[char] = &['"', '\u{201C}', '\u{201D}', ' ', '\n'];
     words(quote.trim_matches(AROUND))
-}
-
-fn ends_sentence(w: &str) -> bool {
-    w.trim_end_matches(')').ends_with(['.', '!', '?'])
-        && !SHORT.contains(&w.to_lowercase().as_str())
 }
 
 /// Whether two texts are the same words; the last may lack its full stop.
@@ -89,25 +79,10 @@ pub fn is_whole(text: &str, quote: &str) -> bool {
     same_words(&words(text), &quoted(quote))
 }
 
-/// Whether `quote` is one or more whole sentences of `text`, word for word, long enough to name a
-/// decision and no question. A line end or a gap ends no sentence: only its stop does.
-pub fn holds(text: &str, quote: &str) -> bool {
-    let (t, q) = (words(text), quoted(quote));
-    if q.len() < MIN_WORDS || q.iter().any(|w| w.ends_with('?')) {
-        return false;
-    }
-    (0..=t.len().saturating_sub(q.len())).any(|at| {
-        let end = at + q.len();
-        end <= t.len()
-            && (at == 0 || ends_sentence(&t[at - 1]))
-            && (end == t.len() || ends_sentence(&t[end - 1]))
-            && same_words(&t[at..end], &q)
-    })
-}
-
-/// Whether a message is plain sentences of its writer's own and nothing else. One with a tag, a
+/// Whether a message is plain sentences of its writer's own that say something. One with a tag, a
 /// code fence, a quoted line, quotation marks, a list or a lead-in (`:`) may hold someone else's
-/// words, or words that mean something else under what leads them in.
+/// words, or words that mean something else under what leads them in; one that asks decides
+/// nothing.
 pub fn plainly_said(text: &str) -> bool {
     let tag = |(at, _): (usize, &str)| {
         let next = text[at + 1..].chars().next();
@@ -124,9 +99,10 @@ pub fn plainly_said(text: &str) -> bool {
             || matches!(first, "-" | "*" | "+" | "\u{2022}")
             || (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
     };
-    !["```", "~~~", "\"", "\u{201C}", "\u{201D}", "\u{AB}"]
-        .iter()
-        .any(|m| text.contains(m))
+    names_something(text)
+        && !["```", "~~~", "\"", "\u{201C}", "\u{201D}", "\u{AB}", "?"]
+            .iter()
+            .any(|m| text.contains(m))
         && !text.match_indices('<').any(tag)
         && !text.match_indices(':').any(lead_in)
         && !text.lines().any(quote_or_list)
@@ -152,56 +128,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_quote_is_whole_sentences_word_for_word() {
-        let said = "Use region B for the shop. Don't merge it before the photos are in. Keep the \
-                    old  `colour`\n\nand the font. Should we use region C? Then stop";
-        for yes in [
-            "Use region B for the shop.",
-            "Use region B for the shop",
-            "\"Use region B for the shop.\"",
-            "Don't merge it before the photos are in",
-            "Keep the old colour and the font.",
-            "Use region B for the shop. Don't merge it before the photos are in",
-        ] {
-            assert!(holds(said, yes), "{yes}");
-        }
-        for no in [
-            // Cut out of a sentence it turns around.
-            "merge it before the photos are in",
-            "Don't merge it",
-            "Use region B",
-            // A gap ends no sentence.
-            "Keep the old colour",
-            "and the font.",
-            // Not its words, or a question.
-            "Use region A for the shop.",
-            "use region B for the shop.",
-            "Should we use region C?",
-            "Should we use region C",
-            // Joined, or too short to name anything.
-            "Use region B for the shop. Keep the old colour and the font.",
-            "Then stop",
-            "",
-            "...",
-        ] {
-            assert!(!holds(said, no), "{no}");
-        }
-        assert!(holds("use region B for it", "use region B for it"));
-        assert!(
-            !holds("Use it", "Use region B for it"),
-            "longer than the text"
-        );
-        let short = "Never touch it, i.e. merge the open one yourself.";
-        assert!(!holds(short, "merge the open one yourself."));
-        assert!(holds(short, short));
-    }
-
-    #[test]
     fn a_message_with_anything_but_plain_sentences_is_refused_whole() {
         assert!(plainly_said(
             "Use region B for the shop. It's 3 < 4, at 10:30, in ~/notes/a.md.\n\nThen stop."
         ));
         for no in [
+            "Then stop",
+            "Should we use region B?",
             "Look at this.\n<pasted>\nUse region B.\n</pasted>",
             "See <!-- a note --> Use region B.",
             "```\nUse region B.\n```",

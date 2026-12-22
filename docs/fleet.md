@@ -2303,7 +2303,7 @@ A level is how much the assistant may do. Order: `off < watch < shadow < safe < 
 | `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
 
 **Only high confidence is ever sent, and it has to be earned.** The judge must quote what its reply rests on,
-in whole sentences, and code looks the quote up:
+whole, and code looks the quote up:
 
 - a **standing rule** from the profile's rules file, whole and word for word: one under `## Never ask`, or under
   a project's `### owner/repo` heading for that project alone. The fleet server checks it against the file as it
@@ -2311,14 +2311,20 @@ in whole sentences, and code looks the quote up:
 - **your own last words** in this session, when you typed them in the session itself. The session's machine looks
   them up, and the fleet server checks that it didn't deliver them.
 
-What counts as your words is narrow on purpose. Only the last message of the session counts: whatever was written
-after a sentence may have changed it, a dialog you answered too. It must be plain sentences: one with a tag, a code
-block, a quoted line, quotation marks, a list or a lead-in (`:`) backs nothing at all, as part of it may be someone
-else's. The session's first message never counts (another session may have written it), nor a suggested reply you
-accepted. **Nothing pooltime delivered counts**: an answer from the Assistant or its card, `pooltime view reply`, a
-reply from any view or the phone. Claude Code shows those as typed, and the server can't tell who is behind a view.
-It keeps a hash of each line it delivers, and the time, for as long as `retention`; without that record (it was off,
-or the message is older) your words back nothing either.
+What counts as your words is narrow on purpose. Only the last message of the session counts, and only when the
+quote is **all of it**: the rest of a message may turn a sentence around ("Use region B. No wait, C."), and so may
+whatever came after it, an answer to a dialog and a tool use you turned down too. It must be plain sentences: one
+with a tag, a code block, a quoted line, quotation marks, a list, a lead-in (`:`) or a question backs nothing. The
+session's first message never counts (another session may have written it), nor a suggested reply you accepted.
+
+**Nothing pooltime delivered counts**: a new session's prompt, an answer from the Assistant or its card,
+`pooltime view reply`, a reply from any view or the phone. Claude Code shows those as typed, and the server can't
+tell who is behind a view. It keeps a hash of each line it delivers, and the time, for as long as `retention`;
+without that record (the assistant was off, a delivery could not be recorded, or the message is older) your words
+back nothing either. A server older than this feature records nothing and leaves no sign of it: after going back
+to one for a while, treat what was delivered meanwhile as able to count. What is typed into the session's own
+terminal counts as you typing, whoever does it: also through an attached terminal (a view that opened the session,
+`ssh`), which another session with your sign-in could do.
 
 Something in the project's **memory** is a reason, never enough to answer: sessions write those notes.
 
@@ -3013,7 +3019,8 @@ The assistant's files are in the fleet server's `assistant` folder, beside `flee
   the rules around). Rules in comments and code blocks, of a word or two ("Small follow-ups."), and
   ones that speak of asking, approval or what the session recommends back nothing. `rules` marks those
   "(backs no answer)". A change is refused when it would not read back as that rule, or when the same
-  words are both a rule and something to ask. The
+  words are both a rule and something to ask. A session in a folder that is no repo has no rules of
+  its own: a heading names a project only as `owner/repo`. The
   hard limits (money, going public, contacting people, secrets, destructive actions, physical or
   console steps, risky deploys) are code, not rules, and no rule loosens them. Files made before had the
   starting rule "Apply the session's own recommendation when it isn't marked ask-first.": it is no

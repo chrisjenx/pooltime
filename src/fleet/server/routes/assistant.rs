@@ -3491,6 +3491,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_sessions_prompt_is_on_record_too() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![]);
+        let view = token(&state, Role::View, "phone");
+        let lines = crate::fleet::grounds::line_keys("Use region D now.");
+        let typed = || {
+            let st = a(&state).store();
+            st.was_typed("s9", now_ms() + 60 * 60_000, &lines).unwrap()
+        };
+        assert!(typed());
+        // Whether or not a machine takes it.
+        let body = json!({"repo": "app", "name": "n", "machine": "m1",
+            "prompt": "Use region D now."});
+        send(&state, "POST", "/fleet/v1/dispatch", &view, Some(body)).await;
+        assert!(!typed());
+    }
+
+    #[tokio::test]
     async fn only_an_admin_view_gets_at_the_rules() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());

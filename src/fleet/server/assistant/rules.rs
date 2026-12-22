@@ -20,7 +20,6 @@ use crate::fsutil::{atomic_write, guarded_patch, Patch, WriteOutcome};
 /// Starting rules for the pooled profile.
 pub const SEED: &str = "\
 ## Never ask
-- Merge my own PRs on personal repos once CI is green.
 - pooltime releases.
 - Push commits that have been reviewed.
 - Re-arm CI and merge-queue watches.
@@ -247,8 +246,11 @@ fn defers(words: &str) -> bool {
         .any(|w| DEFER.iter().any(|d| w.starts_with(d)))
 }
 
+/// `owner/repo`; a folder (`~/notes`) names none.
 fn is_project(heading: &str) -> bool {
-    heading.contains('/') && !heading.contains(char::is_whitespace)
+    heading.split_once('/').is_some_and(|(owner, repo)| {
+        !owner.is_empty() && !repo.is_empty() && !repo.contains('/') && owner != "~"
+    }) && !heading.contains(char::is_whitespace)
 }
 
 /// A heading and what it says of the rules under it.
@@ -361,7 +363,7 @@ fn with_rule(text: &str, rule: &str, project: Option<&str>, always_ask: bool) ->
             |l| matches!(l, Line::Heading(n, h) if *n == level && h.eq_ignore_ascii_case(name)),
         )
     };
-    // The line after the last one with something on it, before the next heading of its level.
+    // The line after the last one with something on it, before the next heading of `level` or above.
     let end = |at: usize, level: usize| {
         let next = lines[at + 1..]
             .iter()
@@ -374,7 +376,7 @@ fn with_rule(text: &str, rule: &str, project: Option<&str>, always_ask: bool) ->
     };
     let (at, new) = match project {
         Some(p) => match (find(3, p), find(2, PER_PROJECT)) {
-            (Some(h), _) => (end(h, 3), format!("- {rule}\n")),
+            (Some(h), _) => (end(h, usize::MAX), format!("- {rule}\n")),
             (None, Some(h)) => (end(h, 2), format!("\n### {p}\n- {rule}\n")),
             (None, None) => (
                 lines.len(),
@@ -384,7 +386,7 @@ fn with_rule(text: &str, rule: &str, project: Option<&str>, always_ask: bool) ->
         None => {
             let name = if always_ask { ALWAYS_ASK } else { NEVER_ASK };
             match find(2, name) {
-                Some(h) => (end(h, 2), format!("- {rule}\n")),
+                Some(h) => (end(h, usize::MAX), format!("- {rule}\n")),
                 None => (lines.len(), format!("\n## {name}\n- {rule}\n")),
             }
         }
@@ -406,7 +408,7 @@ fn with_rule(text: &str, rule: &str, project: Option<&str>, always_ask: bool) ->
 }
 
 /// `rule` as it is written in the file, or why it can't be.
-fn checked(rule: &str) -> Result<String, String> {
+fn checked(rule: &str, always_ask: bool) -> Result<String, String> {
     let rule = rule.trim();
     let rule = rule.strip_prefix("- ").unwrap_or(rule).trim();
     if !rule.chars().any(char::is_alphanumeric) {
@@ -421,7 +423,7 @@ fn checked(rule: &str) -> Result<String, String> {
     if rule.starts_with('#') || rule.starts_with("```") {
         return Err("a rule can't start with # or ```: it would be read as something else".into());
     }
-    if rule.to_lowercase().contains("recommend") {
+    if !always_ask && rule.to_lowercase().contains("recommend") {
         return Err(
             "a session's own recommendation is never a reason to answer: \
                     say which decision the rule settles"
@@ -600,7 +602,7 @@ impl Rules {
         project: Option<&str>,
         always_ask: bool,
     ) -> Result<Change, String> {
-        let rule = checked(rule)?;
+        let rule = checked(rule, always_ask)?;
         if project.is_some() && always_ask {
             return Err("a project's rules are never-ask rules".into());
         }
@@ -769,6 +771,7 @@ mod tests {
             "## Per project\n### shop\nX",
             "## Per project\nX",
             "## Never ask\n## Per project\nX",
+            "## Per project\n### ~/notes\nX",
         ] {
             assert!(!backs(&no.replace('X', RULE), "o/shop"), "{no}");
         }
@@ -786,6 +789,11 @@ mod tests {
                 "{vague}"
             );
         }
+        let folder = format!("## Per project\n### ~/notes\n{RULE}");
+        assert!(
+            !backs(&folder, "~/notes"),
+            "a folder has no rules of its own"
+        );
         assert!(backs(SEED, "o/shop"));
         assert!(!backs(TENANT_SEED, "o/shop"));
     }
@@ -929,6 +937,42 @@ mod tests {
         r.apply(&c).unwrap();
         r.apply(&c.back()).unwrap();
         assert_eq!(now(), "## Never ask\n- Mine.\n");
+    }
+
+    #[test]
+    fn a_general_rule_goes_above_the_sections_deeper_headings() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("rules")).unwrap();
+        let file = "## Never ask\n- One rule here.\n\n### Colours\n- Other.\n\n## Always ask\n\
+                    ### Fonts\n- A serif.\n## Per project\n### o/a\n- Use region B.\n#### More\n- x\n";
+        std::fs::write(d.path().join("rules/default.md"), file).unwrap();
+        let mut r = Rules::load_or_seed(d.path(), "default", true).unwrap();
+        for (rule, project, always) in [
+            ("Paint it blue.", None, false),
+            ("Take the recommended vendor.", None, true),
+            ("Keep it small.", Some("o/a"), false),
+        ] {
+            let c = r.add(rule, project, always).unwrap();
+            assert_eq!(c.rule.standing, !always, "{rule}");
+            r.apply(&c).unwrap();
+        }
+        let want = file
+            .replace("- One rule here.\n", "- One rule here.\n- Paint it blue.\n")
+            .replace(
+                "## Always ask\n",
+                "## Always ask\n- Take the recommended vendor.\n",
+            )
+            .replace("- Use region B.\n", "- Use region B.\n- Keep it small.\n");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("rules/default.md")).unwrap(),
+            want
+        );
+    }
+
+    #[test]
+    fn the_starting_files_say_nothing_of_merging_by_itself() {
+        let merges = |r: &Rule| r.standing && r.text.starts_with("Merge");
+        assert!(!parse(SEED).iter().any(merges));
     }
 
     #[test]

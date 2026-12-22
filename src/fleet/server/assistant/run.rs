@@ -5424,6 +5424,41 @@ mod tests {
         }
     }
 
+    /// A delivery that can't be recorded makes nothing count as the owner's, after a restart too;
+    /// once the store works again, only what is typed well after that counts.
+    #[tokio::test]
+    async fn a_delivery_that_was_not_recorded_is_not_forgotten() {
+        for restart in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let mut state = fleet_in(d.path(), on());
+            let s = || vec![blocked("s1", "default", "o/shop", "Which region?")];
+            report_default(&state, s());
+            let backed = |state: &Arc<FleetState>, at| {
+                let mut v = verdict(Verdict::Reply, Confidence::High, Some("B"));
+                v.grounds = Some(owner_said(at));
+                let policy = on().policy(Some("default"), true);
+                a(state).earned(&policy, &fleet_session(state, "s1"), &v).1
+            };
+            let db = rusqlite::Connection::open(d.path().join("fleet.db")).unwrap();
+            let sql = |q: &str| db.execute_batch(q).unwrap();
+            assert_eq!(backed(&state, earlier()), Proof::Owner);
+            sql("ALTER TABLE assistant_delivered RENAME TO away");
+            a(&state).note_delivery("s1", "Use region B for the shop.");
+            sql("ALTER TABLE away RENAME TO assistant_delivered");
+            if restart {
+                // The store works again only once the server is back.
+                let auth = FleetAuth::open(&d.path().join("fleet.db")).unwrap();
+                state = FleetState::new(auth, state.settings.clone());
+                report_default(&state, s());
+            }
+            for at in [earlier(), now_ms(), now_ms() + 5 * 60_000] {
+                assert_eq!(backed(&state, at), Proof::None, "{restart}");
+            }
+            assert_eq!(backed(&state, now_ms() + 20 * 60_000), Proof::Owner);
+            assert_eq!(backed(&state, earlier()), Proof::None);
+        }
+    }
+
     #[tokio::test]
     async fn the_level_read_again_before_the_ask_stops_it() {
         let mut t = Asking::new(Level::Autopilot);
@@ -6380,11 +6415,11 @@ mod tests {
             judges.insert(session_id, (rules, care, model));
         }
         let (rules, care, model) = &judges["s1"];
-        assert!(rules.contains("Merge my own PRs"));
+        assert!(rules.contains("Push commits that have been reviewed"));
         assert_eq!((*care, model.as_deref()), (Care::Normal, Some("sonnet")));
         let (rules, care, model) = &judges["s2"];
         assert!(
-            !rules.contains("Merge my own PRs"),
+            !rules.contains("Push commits that have been reviewed"),
             "no personal rules at work"
         );
         assert!(rules.contains("Hard limits"));

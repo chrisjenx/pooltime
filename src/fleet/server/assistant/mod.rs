@@ -103,6 +103,7 @@ const CLAIM_SLACK_MS: u64 = 60_000;
 /// The supervising assistant's handle: its store, per-profile rules and budgets, and the summary
 /// the loop keeps for snapshots and agents.
 pub struct Assistant {
+    dir: PathBuf,
     cfg: AssistantCfg,
     store: AssistantStore,
     rules: Mutex<RulesSet>,
@@ -111,11 +112,15 @@ pub struct Assistant {
     /// Only its `owner_quiet` is used (the loop keeps the grace clocks).
     quiet: Gate,
     shared: Mutex<Shared>,
-    /// A delivery could not be recorded: until a restart no message counts as typed by the owner.
+    /// A delivery could not be recorded ([`Assistant::recovered`]). [`LOST`] in the folder says so
+    /// across a restart.
     deliveries_lost: AtomicBool,
     /// Wakes the loop ([`Assistant::bump`]).
     wake: tokio::sync::Notify,
 }
+
+/// The file that says a delivery was not recorded.
+const LOST: &str = "deliveries-lost";
 
 /// Why a project gets no summary now.
 pub(crate) enum NoSummary {
@@ -243,6 +248,7 @@ impl Assistant {
         });
         let standings = standings.collect();
         Ok(Assistant {
+            dir: dir.to_path_buf(),
             cfg: cfg.clone(),
             store,
             rules: Mutex::new(RulesSet::new(dir)),
@@ -253,7 +259,7 @@ impl Assistant {
                 standings,
                 ..Shared::default()
             }),
-            deliveries_lost: AtomicBool::new(false),
+            deliveries_lost: AtomicBool::new(dir.join(LOST).exists()),
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -843,7 +849,7 @@ impl Assistant {
         let look = || -> anyhow::Result<Proof> {
             let rules = self.with_rules(policy, |r| Ok(r.list()))?;
             let typed = match v.grounds.as_ref().map(|g| (g.found_at, &g.lines)) {
-                Some((Some(at), lines)) if !self.deliveries_lost.load(Ordering::SeqCst) => {
+                Some((Some(at), lines)) if self.recovered() => {
                     self.store.was_typed(&s.info.session_id, at, lines)?
                 }
                 _ => false,
@@ -858,13 +864,31 @@ impl Assistant {
         (grounds::earned(v, proof), proof)
     }
 
+    /// Whether every delivery is on record from the time the store says. After one that was not,
+    /// that starts anew, as soon as the store can say so; until then nothing is known. Blocking.
+    fn recovered(&self) -> bool {
+        if !self.deliveries_lost.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        if let Err(e) = self.store.deliveries_missed(now_ms()) {
+            tracing::warn!(error = %e, "assistant: deliveries still not recorded");
+            self.deliveries_lost.store(true, Ordering::SeqCst);
+            return false;
+        }
+        let _ = std::fs::remove_file(self.dir.join(LOST));
+        true
+    }
+
     /// `text` is about to go to the session, whoever wrote it: a message pooltime delivers looks
     /// typed there, and is never the owner's word. One that can't be recorded makes nothing count
-    /// as theirs. Blocking.
+    /// as theirs until [`Assistant::recovered`]. Blocking.
     pub(crate) fn note_delivery(&self, session_id: &str, text: &str) {
         if let Err(e) = self.store.note_delivery(session_id, text, now_ms()) {
             tracing::warn!(error = %e, "assistant: delivery not recorded");
             self.deliveries_lost.store(true, Ordering::SeqCst);
+            if let Err(e) = crate::fsutil::atomic_write(&self.dir.join(LOST), b"", 0o600) {
+                tracing::warn!(error = %e, "assistant: a restart will not know of it");
+            }
         }
     }
 
