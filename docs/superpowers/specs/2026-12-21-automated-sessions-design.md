@@ -50,7 +50,9 @@ under "need you".
 
 **Removal.** The server sends the existing Remove command when a tagged session is done or stopped, has
 been finished for 30 minutes, and has no open PR, pending background work, schedule, pin, move or hold.
-Failed sessions stay, so a failure is not hidden. `claude rm` refuses when commits are on no remote; the
+A session that has had a repeating schedule while tagged (the watcher) is never removed, even once the
+schedule is gone: a dead watcher should be seen, not vanish. Failed sessions stay too, so a failure is
+not hidden. `claude rm` refuses when commits are on no remote; the
 session then stays, with the reason on its row. Each removal is logged.
 
 **Hold.** Claude Code can report a session `done` when it ended its turn to wait for an outside answer.

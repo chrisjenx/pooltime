@@ -631,6 +631,10 @@ pub struct SessionInfo {
     /// The Claude Code the running session is on (agents with [`capability::RESPAWN`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeInfo>,
+    /// Set on a session tagged automated (started by a schedule or another session, not by the
+    /// owner). The server's to say: what an agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automated: Option<Automated>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -679,10 +683,27 @@ impl Default for SessionInfo {
             cleaned: None,
             model_info: None,
             claude: None,
+            automated: None,
             pid: None,
             extra: serde_json::Map::new(),
         }
     }
+}
+
+/// An automated session's tag ([`SessionInfo::automated`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Automated {
+    /// Where the answer it ended its turn to wait for comes from (`chat`): not removed until
+    /// the session clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    /// Why Claude Code refused to remove it once it had finished; it stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+    /// It has had a repeating schedule: never removed, even once the schedule is gone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub repeats: bool,
 }
 
 /// The Claude Code a running session is on ([`SessionInfo::claude`]).

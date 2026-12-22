@@ -37,13 +37,13 @@
 - Test: in the modules above
 
 **Interfaces:**
-- Produces: `proto::Automated { waiting_on: Option<String>, kept: Option<String> }` (serde default, `None`s omitted); `SessionInfo.automated: Option<Automated>` (omitted when `None`).
+- Produces: `proto::Automated { waiting_on: Option<String>, kept: Option<String>, repeats: bool }` (serde default, `None`s and false omitted); `SessionInfo.automated: Option<Automated>` (omitted when `None`).
 - Produces: `AutomatedStore::open(db: &Path) -> Result<Self>`, `.all() -> Result<HashMap<String, Automated>>`, `.put(&self, id: &str, a: &Automated) -> Result<()>`, `.delete(&self, id: &str) -> Result<()>`.
 - Produces: `Registry::set_automated(&mut self, id: &str, a: Option<Automated>)`, `Registry::automated(&self, id: &str) -> Option<&Automated>`; `FleetState::tag(&self, id: &str, a: Option<Automated>) -> Result<()>` (store, then registry, then `bump`).
 
 - [ ] **Step 1: Failing tests.** `store_keeps_tags_across_a_reopen` (put with `waiting_on: Some("chat")`, reopen, `all()` equals it; delete, reopen, empty). `the_servers_tag_is_the_one_listed`: a report with its own `automated` and no server tag lists `None`; after `set_automated` the tag is on the row in `snapshot().sessions`, and in `offline_sessions` once the machine is offline. `tagging_changes_the_snapshot_json`: the `snapshot_json` text differs after `set_automated`. `an_untagged_session_serializes_without_the_field`.
 - [ ] **Step 2:** `cargo test automated` fails to compile.
-- [ ] **Step 3: Implement.** Table `automated_sessions (session_id TEXT PRIMARY KEY, waiting_on TEXT, kept TEXT, at INTEGER NOT NULL)`, opened as `WeightStore::open` does. `Registry::sessions` and `offline_sessions` overwrite `info.automated`. Load `all()` at start-up. `open` deletes rows older than 90 days; `put` refreshes `at`.
+- [ ] **Step 3: Implement.** Table `automated_sessions (session_id TEXT PRIMARY KEY, waiting_on TEXT, kept TEXT, repeats INTEGER NOT NULL, at INTEGER NOT NULL)`, opened as `WeightStore::open` does. `Registry::sessions` and `offline_sessions` overwrite `info.automated`. Load `all()` at start-up. `open` deletes rows not listed for 90 days (`set_seen`, called by Task 3's sweep, refreshes `at`).
 - [ ] **Step 4:** `cargo test automated` passes; run the gates.
 - [ ] **Step 5:** Commit `feat(fleet): the server keeps an automated tag on sessions`.
 
@@ -82,10 +82,10 @@ started or talks to.
 **Interfaces:**
 - Produces: `automated::due(s: &FleetSession, now_ms: u64) -> bool`; `automated::sweep(state: &FleetState, now_ms: u64)`; `Command::Remove { session_id: String, only_finished: bool }` (serde default false, omitted when false); agent capability `REMOVE_FINISHED = "remove_finished"`.
 
-- [ ] **Step 1: Failing tests for `due`.** True for tagged + `Done` + `finished_at` 30 min ago, and for `Stopped`. False, one test each: untagged; 29 min; `finished_at` `None`; `Failed`; `Blocked`; `Working`; activity `Background`; activity `Scheduled`; pinned; `moving` set; offline; `waiting_on` set; `kept` set; a PR in state `open`, `draft` or `""` (unknown). A `merged` or `closed` PR does not block.
-- [ ] **Step 2: Failing tests for the sweep and agent.** `sweep_removes_a_due_session_and_its_tag`; `a_refused_removal_keeps_the_session_and_says_why` (`kept` holds the first line of the error; a second sweep sends nothing); `kept_clears_when_the_session_works_again`; `no_answer_is_tried_again_next_sweep`; `an_agent_without_remove_finished_is_never_asked`; agent side: `remove_only_finished_refuses_a_session_working_again`.
+- [ ] **Step 1: Failing tests for `due`.** True for tagged + `Done` + `finished_at` 30 min ago, and for `Stopped`. False, one test each: untagged; 29 min; `finished_at` `None`; `Failed`; `Blocked`; `Working`; activity `Background`; activity `Scheduled`; pinned; `moving` set; offline; `waiting_on` set; `kept` set; `repeats` set; a PR in state `open`, `draft` or `""` (unknown). A `merged` or `closed` PR does not block.
+- [ ] **Step 2: Failing tests for the sweep and agent.** `sweep_removes_a_due_session_and_its_tag`; `a_refused_removal_keeps_the_session_and_says_why` (`kept` holds the first line of the error; a second sweep sends nothing); `kept_clears_when_the_session_works_again`; `no_answer_is_tried_again_next_sweep`; `a_session_seen_on_a_repeating_schedule_is_never_removed`, even once the schedule is gone and across a restart (`7-59/10 * * * *` and `0 9 * * 1-5` repeat; `30 14 21 12 *` does not); `an_agent_without_remove_finished_is_never_asked`; agent side: `remove_only_finished_refuses_a_session_working_again`.
 - [ ] **Step 3:** `cargo test automated` fails.
-- [ ] **Step 4: Implement.** The loop runs every 60 s, one removal at a time. The agent re-reads the session's row under its session lock and answers the error `not finished any more` unless it is done or stopped with nothing in flight; the sweep does not store that one as `kept`. Log each removal with the session id and machine, never the name.
+- [ ] **Step 4: Implement.** The loop runs every 60 s, one removal at a time. It first sets `repeats` on tagged sessions whose `activity.wake` is a cron with a day-of-month or month that is not a plain number, and calls `set_seen` for listed tagged sessions once a day. The agent re-reads the session's row under its session lock and answers the error `not finished any more` unless it is done or stopped with nothing in flight; the sweep does not store that one as `kept`. Log each removal with the session id and machine, never the name.
 - [ ] **Step 5:** Tests pass; run the gates. In `docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`, decision 3, add: "Automated sessions are the exception: see `2026-12-21-automated-sessions-design.md`."
 - [ ] **Step 6:** Commit `feat(fleet): finished automated sessions are removed after 30 minutes`.
 

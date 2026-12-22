@@ -262,6 +262,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .filter(|p| !crate::fleet::peers::entry::is_standin(&config_dir.join("sessions"), *p));
     let info = SessionInfo {
         claude: super::refresh::info(config_dir, pid, &job_id),
+        automated: None,
         session_id,
         pinned: pin_order.is_some(),
         pin_order: pin_order.map(|i| i as u32),

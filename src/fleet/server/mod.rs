@@ -3,6 +3,7 @@
 
 pub mod assistant;
 pub mod auth;
+pub mod automated;
 pub mod local_pool;
 pub mod mcp;
 pub mod moves;
@@ -367,6 +368,8 @@ pub struct FleetState {
     weights_file: Mutex<weights::WeightsFile>,
     /// What projects cost, for weight suggestions; `None` without a `fleet.db`.
     pub weight_store: Option<weights::WeightStore>,
+    /// The tags of automated sessions; `None` without a `fleet.db` (kept in memory only).
+    automated: Option<automated::AutomatedStore>,
     /// When each machine was last sampled for it.
     sampled: Mutex<std::collections::HashMap<String, Instant>>,
     /// Machine join codes each admin made lately ([`JOIN_CODE_LIMIT`]).
@@ -466,6 +469,19 @@ impl FleetState {
                 })
                 .ok()
         });
+        let automated = settings.fleet_db.as_deref().and_then(|db| {
+            automated::AutomatedStore::open(db)
+                .and_then(|store| {
+                    for (id, tag) in store.all()? {
+                        registry.set_automated(&id, Some(tag));
+                    }
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "automated tags won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
         let weights_file = weights::WeightsFile::new(
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
@@ -527,6 +543,7 @@ impl FleetState {
             tunnels: Default::default(),
             weights_file: Mutex::new(weights_file),
             weight_store,
+            automated,
             sampled: Default::default(),
             sync,
             mcp,
@@ -844,6 +861,23 @@ impl FleetState {
 
     fn bump(&self) {
         self.changed.send_modify(|v| *v += 1);
+    }
+
+    /// Tag `session_id` automated, or (`None`) untag it, and show it to every view.
+    pub fn tag(
+        &self,
+        session_id: &str,
+        tag: Option<crate::fleet::proto::Automated>,
+    ) -> anyhow::Result<()> {
+        if let Some(store) = &self.automated {
+            match &tag {
+                Some(t) => store.put(session_id, t)?,
+                None => store.delete(session_id)?,
+            }
+        }
+        self.registry().set_automated(session_id, tag);
+        self.bump();
+        Ok(())
     }
 
     /// Queue `command` for `machine` and wait up to `wait` for the agent's answer. The command is
@@ -1502,6 +1536,40 @@ mod tests {
         assert_eq!(snap.offline_sessions[0].machine, "m1");
         assert_eq!(snap.offline_sessions[0].info.name, "worker");
         assert!(snap.offline_sessions[0].offline_since.is_some());
+    }
+
+    #[test]
+    fn a_tag_is_listed_and_survives_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            let db = d.path().join("fleet.db");
+            let state = FleetState::new(
+                FleetAuth::open(&db).unwrap(),
+                Settings {
+                    fleet_db: Some(db),
+                    ..Settings::default()
+                },
+            );
+            let mut report = crate::fleet::proto::MachineReport::default();
+            report.sessions.push(crate::fleet::proto::SessionInfo {
+                session_id: "s1".into(),
+                ..Default::default()
+            });
+            state.registry().report("m1", report, Instant::now());
+            state
+        };
+        let tagged = |s: &FleetState| s.snapshot().sessions[0].info.automated.is_some();
+        let first = open();
+        assert!(!tagged(&first));
+        first.tag("s1", Some(Default::default())).unwrap();
+        assert!(tagged(&first));
+        drop(first);
+        let second = open();
+        assert!(tagged(&second));
+        second.tag("s1", None).unwrap();
+        assert!(!tagged(&second));
+        drop(second);
+        assert!(!tagged(&open()));
     }
 
     fn state_in(d: &Path) -> Arc<FleetState> {
