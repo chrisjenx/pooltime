@@ -232,6 +232,42 @@ pub fn owner_questions(said: &[String]) -> Vec<String> {
     found
 }
 
+/// What a look at a stopped session says it still asks the owner, from the judge's own words
+/// (`text`): the question in them, else the sentence that speaks of one. `None` when it says
+/// there is none.
+pub fn still_asks(text: &str) -> Option<String> {
+    const SPEAKS_OF: &[&str] = &[
+        "a question",
+        "one question",
+        "open question",
+        "question about",
+        "question for",
+        "question whether",
+        "asks whether",
+        "asks if",
+        "asks you",
+        "asks the owner",
+    ];
+    const NONE: &[&str] = &[
+        "no question",
+        "no questions",
+        "no open question",
+        "no open questions",
+        "not a question",
+        "without a question",
+        "isn't a question",
+        "nothing",
+        "never asked",
+        "answered",
+        "asked no",
+    ];
+    paragraphs(text).into_iter().flatten().find_map(|s| {
+        let w = words(s);
+        let asks = is_question(s) || (has_cue(&w, SPEAKS_OF) && !has_cue(&w, NONE));
+        asks.then(|| s.to_owned())
+    })
+}
+
 /// A hex digest of what makes this stall this stall: it changes when the session says more, asks
 /// something else, or the owner types. Stored in the db and compared across restarts, so the
 /// encoding is fixed: every field is length-prefixed and optional fields carry a presence byte.
@@ -491,6 +527,27 @@ mod tests {
     };
     use pooltime_plugin::{ToolCall, ToolStatus};
     use SessionState::{Blocked, Done, Working};
+
+    #[test]
+    fn a_reason_that_speaks_of_a_question_still_asks() {
+        for (text, asks) in [
+            (
+                "Photos uploaded. It asks whether captions go under or beside them.",
+                true,
+            ),
+            ("All merged. Should the banner stay?", true),
+            ("The page is up. It asked no question.", false),
+            ("It has no open questions. PR #4 waits for review.", false),
+            ("The question was answered.", false),
+            ("The page is up and PR #4 waits for review.", false),
+        ] {
+            assert_eq!(still_asks(text).is_some(), asks, "{text}");
+        }
+        assert_eq!(
+            still_asks("All merged. Should the banner stay?").as_deref(),
+            Some("Should the banner stay?")
+        );
+    }
 
     fn sess(state: SessionState, needs: Option<&str>) -> FleetSession {
         FleetSession {

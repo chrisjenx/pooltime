@@ -20,11 +20,13 @@ use tokio::task::{Id, JoinError, JoinSet};
 use super::act::{self, Action};
 use super::levels::{self, Suggestion};
 use super::stall::{self, Gate};
-use super::store::{ActivityEntry, AssistantStore, Item, ItemKind, Resolution};
+use super::store::{ActivityEntry, AssistantStore, Item, ItemKind, Resolution, AGREED_GUESS};
 use super::{db_path, Assistant, ItemText, Lookup};
 use crate::config::{Care, Level, ProfilePolicy};
+use crate::fleet::guess;
 use crate::fleet::proto::{
-    capability, ActivityKind, Command, FleetSession, JudgeVerdict, SessionState, StallKind,
+    capability, ActivityKind, AskType, BriefOf, BriefPart, Command, FleetSession, ItemBrief,
+    JudgeVerdict, SessionState, StallKind, Verdict,
 };
 use crate::fleet::server::push::{self, watch::display_name};
 use crate::fleet::server::registry::EnqueueError;
@@ -217,6 +219,9 @@ pub(crate) struct Supervisor {
     /// Each session's level at the last pass and whether everything was paused then: a level
     /// that went up since has its open items looked at again ([`Supervisor::look_again`]).
     levels: HashMap<String, (Level, bool)>,
+    /// When this loop started (Unix ms), and the stalls it looked at again for a brief.
+    started_at: u64,
+    rebriefed: HashSet<String>,
     last_daily: Option<Instant>,
 }
 
@@ -232,6 +237,8 @@ impl Supervisor {
             scanned: HashMap::new(),
             tracked: HashSet::new(),
             levels: HashMap::new(),
+            started_at: now_ms(),
+            rebriefed: HashSet::new(),
             last_daily: None,
         }
     }
@@ -400,6 +407,9 @@ impl Supervisor {
     /// offline) has no level to compare with: only what was listed at `watch` is looked at
     /// again then, since only a raise puts a judging level over it (the pause holds nothing
     /// below `shadow`). A raise from `shadow` made while the loop was down is not seen.
+    ///
+    /// Once after a start, an item judged before the judge wrote briefs is looked at again too
+    /// ([`Supervisor::without_brief`]).
     async fn look_again(&mut self, survey: &Survey) {
         let paused = survey.lookup.paused();
         let mut fps = Vec::new();
@@ -411,6 +421,14 @@ impl Supervisor {
             let before = self.levels.insert(sid.clone(), (row.level, paused));
             if !row.level.judges() {
                 continue;
+            }
+            let bare = self.without_brief(survey, row);
+            let bare = self.not_reread(bare).await;
+            if !bare.is_empty() {
+                tracing::info!(session = %sid, items = bare.len(), "assistant: no brief; looking again");
+                fps.extend(bare);
+                self.done.remove(sid);
+                self.scanned.remove(sid);
             }
             let below = match before {
                 Some((was, was_paused)) if was_paused == paused && row.level > was => row.level,
@@ -438,6 +456,8 @@ impl Supervisor {
                 items = again.len(),
                 "assistant: level raised; looking again"
             );
+            // Read anew now: not once more for a brief, though it keeps the time it was first seen.
+            self.rebriefed.extend(again.iter().cloned());
             fps.extend(again);
             self.done.remove(sid);
             self.scanned.remove(sid);
@@ -455,6 +475,56 @@ impl Supervisor {
         if let Err(e) = forgot {
             tracing::warn!(error = %e, "assistant: fingerprint store failed");
         }
+    }
+
+    /// Those of `fps` not looked at again for a brief before, in this run or an earlier one; they
+    /// are marked now. One the judge then leaves as it is keeps no brief, and is not read again
+    /// at every start.
+    async fn not_reread(&self, fps: Vec<String>) -> Vec<String> {
+        if fps.is_empty() {
+            return fps;
+        }
+        let now = now_ms();
+        let left = db(&self.a, move |st| {
+            let mut left = Vec::new();
+            for fp in fps {
+                let mark = format!("brief:{fp}");
+                if !st.seen(&mark)? {
+                    st.mark_seen(&mark, now)?;
+                    left.push(fp);
+                }
+            }
+            Ok(left)
+        })
+        .await;
+        left.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "assistant: fingerprint store failed");
+            Vec::new()
+        })
+    }
+
+    /// The open items of `row`'s session that were judged before this start and have no brief
+    /// (older than briefs, or from an older agent), each named once. Never at a level that
+    /// sends: a look for the brief's sake must not end in a reply.
+    fn without_brief(&mut self, survey: &Survey, row: &Row) -> Vec<String> {
+        if row.level.sends() || !row.judges {
+            return Vec::new();
+        }
+        let sid = &row.session.info.session_id;
+        let mut out = Vec::new();
+        for i in survey.open.iter().filter(|i| i.session_id == *sid) {
+            let bare = about_a_stall(i.kind)
+                && i.text_stored
+                && !i.level.sends()
+                && i.level.judges()
+                && i.decision_key.is_some()
+                && i.judged() < self.started_at
+                && i.brief.as_ref().is_none_or(ItemBrief::unread);
+            if bare && self.rebriefed.insert(i.fingerprint.clone()) {
+                out.push(i.fingerprint.clone());
+            }
+        }
+        out
     }
 
     /// Claim the generic needs-input push of every session at `safe` or above, from the first
@@ -859,8 +929,12 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         stall: StallKind::Question,
         fp: String::new(),
         own: None,
+        shown: None,
+        answers: Vec::new(),
+        parts: Vec::new(),
         standing: false,
         examples: false,
+        own_words: false,
     };
     let Some(stall) = stall::confirm(&job.session, &peek) else {
         rec.sweep().await;
@@ -897,6 +971,9 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         stall,
         fp: fp.clone(),
         own: own_question(&job.session, &peek, stall),
+        shown: shown_question(&job.session, &peek, stall),
+        answers: dialog_answers(&peek, stall),
+        parts: dialog_parts(&peek, stall),
         ..rec
     };
     tracing::info!(
@@ -939,7 +1016,8 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     verdict.stall = acting_stall(stall, verdict.stall);
     let rec = Recorder {
         standing,
-        examples,
+        examples: examples.shown,
+        own_words: examples.own_words,
         ..rec
     };
     // The owner may have changed the level (or taken the session) while the judge ran.
@@ -1043,6 +1121,15 @@ impl Drop for Judging<'_> {
     }
 }
 
+/// What the judge was shown of the owner's past answers.
+#[derive(Clone, Copy)]
+struct Examples {
+    /// Any at all.
+    shown: bool,
+    /// Any but guesses they agreed with.
+    own_words: bool,
+}
+
 /// How far back the judge's examples look.
 const EXAMPLES_DAYS_MS: u64 = 60 * 24 * 3600 * 1000;
 
@@ -1052,7 +1139,7 @@ async fn judge<'a>(
     a: &'a Arc<Assistant>,
     job: &'a Job,
     stall: StallKind,
-) -> Result<(JudgeVerdict, bool, bool, Judging<'a>), Fail> {
+) -> Result<(JudgeVerdict, bool, Examples, Judging<'a>), Fail> {
     if !job.judges {
         return Err(Fail::Why("the agent cannot judge".into()));
     }
@@ -1088,7 +1175,10 @@ async fn judge<'a>(
         .await
         .unwrap_or_default()
     };
-    let examples_sent = !examples.is_empty();
+    let sent = Examples {
+        shown: !examples.is_empty(),
+        own_words: examples.iter().any(|e| e.owner != AGREED_GUESS),
+    };
     let timeout = a.cfg.judge_timeout;
     let command = Command::Judge {
         session_id: job.sid().to_string(),
@@ -1130,7 +1220,7 @@ async fn judge<'a>(
             .judge
             .ok_or_else(|| Fail::Why("the judge gave no verdict".into())),
     }?;
-    Ok((verdict, standing, examples_sent, judging))
+    Ok((verdict, standing, sent, judging))
 }
 
 /// The session's own question: its `needs`, else its open question prompt, else the last
@@ -1155,6 +1245,114 @@ pub(crate) fn own_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> O
         .or_else(buried)
 }
 
+/// The questions of the session's open dialog (none for a question it only wrote).
+fn dialog(peek: &Peek, stall: StallKind) -> &[pooltime_plugin::Question] {
+    match &peek.question {
+        Some(q) if stall != StallKind::BuriedAsk => &q.questions,
+        _ => &[],
+    }
+}
+
+/// The question as the owner reads it: the open dialog's own words where there is one (Claude
+/// Code's one-line `needs` puts `answer: ` before them and the options after), else
+/// [`own_question`]. Only for reading: the keyword screen goes by [`own_question`], options and
+/// all.
+pub(crate) fn shown_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<String> {
+    let asked: Vec<&str> = dialog(peek, stall)
+        .iter()
+        .map(|q| q.question.trim())
+        .filter(|q| !q.is_empty())
+        .collect();
+    let text = if asked.is_empty() {
+        let own = own_question(s, peek, stall)?;
+        match own.trim_start().strip_prefix("answer: ") {
+            Some(q) => q.to_owned(),
+            None => own,
+        }
+    } else {
+        asked.join(" ")
+    };
+    Some(guess::no_home_paths(&guess::plain(&text)))
+}
+
+/// The answers the open dialog offers, when it asks one thing and takes one of them.
+fn dialog_answers(peek: &Peek, stall: StallKind) -> Vec<String> {
+    match dialog(peek, stall) {
+        [q] if !q.multi_select => q
+            .options
+            .iter()
+            .map(|o| guess::plain(&o.label))
+            .filter(|l| !l.is_empty())
+            .take(9)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A dialog that asks several things, as the brief's parts: none has a pick, and none is there
+/// when one of them takes several answers.
+fn dialog_parts(peek: &Peek, stall: StallKind) -> Vec<BriefPart> {
+    let asked = dialog(peek, stall);
+    if asked.len() < 2 || asked.iter().any(|q| q.multi_select) {
+        return Vec::new();
+    }
+    asked
+        .iter()
+        .map(|q| BriefPart {
+            label: q.header.clone().unwrap_or_default(),
+            ask: q.question.clone(),
+            options: q.options.iter().map(|o| o.label.clone()).collect(),
+            ..BriefPart::default()
+        })
+        .collect()
+}
+
+/// A verdict's texts as they are filed, shown and picked: no "(Recommended)" of Claude Code's,
+/// no label of the assistant's, no home folder in the question, and on a decision that is always
+/// the owner's no standing instruction for the next one. Never what is decided on: `decide` and
+/// the keyword screen read the verdict as the judge wrote it.
+fn cleaned(v: &JudgeVerdict, detected: StallKind) -> JudgeVerdict {
+    let mut v = v.clone();
+    let always = v.ask_type.always_ask() || detected == StallKind::Permission;
+    let clean = |t: &str| {
+        let t = guess::plain(t);
+        if always {
+            guess::one_time(&t)
+        } else {
+            t
+        }
+    };
+    // What was, or would be, sent keeps every character of it but the mark.
+    v.reply = v
+        .reply
+        .as_deref()
+        .map(|t| if always { clean(t) } else { guess::unmarked(t) });
+    v.reply = v.reply.filter(|t| !t.is_empty());
+    let recommended = v.brief.recommend_reply.as_deref().map(clean);
+    v.brief.recommend_reply = recommended.filter(|t| !t.is_empty());
+    for t in &mut v.suggested_answers {
+        *t = clean(t);
+    }
+    v.suggested_answers.retain(|t| !t.is_empty());
+    for p in &mut v.brief.parts {
+        // One left empty is dropped when the brief is tidied; the pick's place stays right.
+        for o in &mut p.options {
+            *o = clean(o);
+        }
+    }
+    v.owner_question = v
+        .owner_question
+        .as_deref()
+        .map(|q| guess::no_home_paths(&guess::plain(q)))
+        .filter(|q| !q.trim().is_empty());
+    v
+}
+
+/// Whether two texts are the same but for their spacing.
+fn same_words(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
 /// Files a job's outcome as items and activity, in the session's own profile.
 struct Recorder<'a> {
     state: &'a Arc<FleetState>,
@@ -1162,13 +1360,22 @@ struct Recorder<'a> {
     job: &'a Job,
     stall: StallKind,
     fp: String,
+    /// The session's own question, for the keyword screen.
     own: Option<String>,
+    /// The same as the owner reads it ([`shown_question`]).
+    shown: Option<String>,
+    /// What the session's open dialog offers: its answers, or its questions when several.
+    answers: Vec<String>,
+    parts: Vec<BriefPart>,
     /// Whether the profile's rules file has a standing rule to cite: only then may a cited rule
     /// let a reply past the keyword screen.
     standing: bool,
     /// The judge was shown the owner's past answers: its verdict may lean on them, so it is
     /// never acted on at a level that sends.
     examples: bool,
+    /// Some of those are answers in the owner's own words, not guesses they agreed with: only
+    /// then does "habit" rest on anything.
+    own_words: bool,
 }
 
 /// An item's parts that differ by outcome.
@@ -1188,7 +1395,7 @@ struct Draft {
     /// A would-reply: whether `safe` would have sent it too.
     safe_would_send: Option<bool>,
     /// The judge's brief for the owner, tidied.
-    brief: Option<crate::fleet::proto::ItemBrief>,
+    brief: Option<ItemBrief>,
 }
 
 impl Recorder<'_> {
@@ -1197,9 +1404,9 @@ impl Recorder<'_> {
             kind: ItemKind::Held,
             level,
             care,
-            question: self.own.clone(),
+            question: self.shown.clone(),
             steps: Vec::new(),
-            suggested_answers: Vec::new(),
+            suggested_answers: self.answers.clone(),
             reply: None,
             reason: reason.to_string(),
             precedent: None,
@@ -1207,8 +1414,39 @@ impl Recorder<'_> {
             always_ask: self.stall == StallKind::Permission,
             decision_key: None,
             safe_would_send: None,
-            brief: None,
+            brief: self.brief_of(ItemBrief::default(), true, None, &[], None),
         }
+    }
+
+    /// `brief` tidied for an item of this stall that is held (`held`) or not, by the verdict `v`
+    /// it came with (none: nothing judged); the questions of its own dialog stand in for parts
+    /// the judge didn't write.
+    fn brief_of(
+        &self,
+        mut brief: ItemBrief,
+        held: bool,
+        v: Option<&JudgeVerdict>,
+        suggested: &[String],
+        reply: Option<&str>,
+    ) -> Option<ItemBrief> {
+        if brief.parts.is_empty() {
+            brief.parts.clone_from(&self.parts);
+        }
+        let judges = v.and_then(|v| v.owner_question.as_deref());
+        let asked: Vec<&str> = [self.shown.as_deref(), judges]
+            .into_iter()
+            .flatten()
+            .collect();
+        brief.tidy(&BriefOf {
+            held,
+            suggested,
+            asked: &asked,
+            ask_type: v.map_or(AskType::None, |v| v.ask_type),
+            stall: self.stall,
+            reply,
+            reason: v.map_or("", |v| v.reason.as_str()),
+            reversible: v.is_none_or(|v| v.reversible),
+        })
     }
 
     /// `watch` (or lowered to it): listed with the session's own question, nothing judged.
@@ -1232,46 +1470,121 @@ impl Recorder<'_> {
         }
     }
 
+    /// File what the verdict `raw` came to. `reply`: the words that go with it (sent, would have
+    /// been sent, or held).
     async fn judged(
         &self,
         kind: ItemKind,
         level: Level,
         care: Care,
-        v: &JudgeVerdict,
+        raw: &JudgeVerdict,
         reason: String,
         reply: Option<String>,
     ) {
+        self.file_judged(kind, level, care, raw, reason, reply, false)
+            .await;
+    }
+
+    /// Held although the reply `text` was let through: it may have gone, or could not.
+    async fn tried(&self, level: Level, care: Care, raw: &JudgeVerdict, why: &str, text: String) {
+        let kind = ItemKind::Held;
+        self.file_judged(kind, level, care, raw, why.to_owned(), Some(text), true)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn file_judged(
+        &self,
+        kind: ItemKind,
+        level: Level,
+        care: Care,
+        raw: &JudgeVerdict,
+        reason: String,
+        reply: Option<String>,
+        tried: bool,
+    ) {
+        let v = &cleaned(raw, self.stall);
+        let reply = reply.and(v.reply.clone());
+        let held = matches!(kind, ItemKind::Held | ItemKind::WouldHold);
+        // The dialog's own answers, where the judge gave none and nothing to say either.
+        let mut suggested = v.suggested_answers.clone();
+        if held && suggested.is_empty() && v.brief.parts.is_empty() {
+            suggested.clone_from(&self.answers);
+        }
+        let mut judged = v.brief.clone();
+        // It was to reply, and is held all the same: its words are what it would say.
+        let own = reply.clone().filter(|_| v.verdict == Verdict::Reply);
+        if held && judged.parts.is_empty() && judged.recommend_reply.is_none() {
+            let none = judged.recommend_action.as_deref();
+            if own.is_some() && matches!(none, None | Some("reply" | ItemBrief::GUESS)) {
+                judged.recommend_action = Some("reply".into());
+                judged.recommend_reply.clone_from(&own);
+                if v.rule_cited && self.standing {
+                    judged.recommend_basis = Some("rule".into());
+                }
+            }
+        }
+        if held && !self.own_words {
+            // Nothing they said themselves was shown to it: that is no habit of theirs.
+            let bases = judged.parts.iter_mut().map(|p| &mut p.basis);
+            for basis in bases.chain([&mut judged.recommend_basis]) {
+                if basis
+                    .as_deref()
+                    .is_some_and(|b| b.trim().eq_ignore_ascii_case("habit"))
+                {
+                    *basis = Some("guess".into());
+                }
+            }
+        }
+        let mut brief = self.brief_of(judged, held, Some(v), &suggested, own.as_deref());
+        if let Some(b) = brief.as_mut().filter(|_| kind == ItemKind::WouldReply) {
+            // A would-reply recommends the reply it would have sent, word for word: the one
+            // that passed the screen.
+            b.recommend_reply.clone_from(&reply);
+        }
+        // Filed as the assistant's reply only when it is one: sent, let through, or held with
+        // something of the owner's under it. A guess is the brief's alone, or nowhere.
+        let reply = reply.filter(|r| {
+            let backed = brief.as_ref().is_some_and(|b| {
+                b.recommend_action.as_deref() == Some("reply")
+                    && ItemBrief::grounded(b.recommend_basis.as_deref())
+                    && b.recommend_reply
+                        .as_deref()
+                        .is_some_and(|w| same_words(w, r))
+            });
+            !held || tried || backed
+        });
+        let question = v.owner_question.clone().or_else(|| self.shown.clone());
         self.record(Draft {
             kind,
-            question: v.owner_question.clone().or_else(|| self.own.clone()),
+            question: question.or_else(|| self.loose_ask(v)),
             steps: v.steps.clone(),
-            suggested_answers: v.suggested_answers.clone(),
+            suggested_answers: suggested,
             reason,
             precedent: v.precedent.clone(),
             confidence: Some(v.confidence),
             always_ask: v.ask_type.always_ask() || self.stall == StallKind::Permission,
             decision_key: Some(v.decision_key.clone()),
             safe_would_send: (kind == ItemKind::WouldReply)
-                .then(|| act::safe_would_send(v, care, self.own.as_deref())),
-            brief: v
-                .brief
-                .clone()
-                .tidy(
-                    matches!(kind, ItemKind::Held | ItemKind::WouldHold),
-                    &v.suggested_answers,
-                )
-                .map(|mut b| {
-                    // A would-reply recommends the reply it would have sent, word for word:
-                    // the one that passed the screen.
-                    if kind == ItemKind::WouldReply {
-                        b.recommend_reply.clone_from(&reply);
-                    }
-                    b
-                }),
+                .then(|| act::safe_would_send(raw, care, self.own.as_deref())),
+            brief,
             reply,
             ..self.plain(level, care, "")
         })
         .await;
+    }
+
+    /// What loose ends still ask the owner, when the judge wrote it anywhere but in
+    /// `owner_question`: they then need the owner, and are not only to check.
+    fn loose_ask(&self, v: &JudgeVerdict) -> Option<String> {
+        if self.stall != StallKind::LooseEnds {
+            return None;
+        }
+        let ask = [v.brief.needs.as_deref(), Some(v.reason.as_str())]
+            .into_iter()
+            .flatten()
+            .find_map(stall::still_asks)?;
+        Some(guess::no_home_paths(&ask))
     }
 
     /// Resolve the level again and decide at it. Anything but a send is filed here: listed at
@@ -1301,12 +1614,20 @@ impl Recorder<'_> {
         let (action, kind) = act::decide_with(v, level, care, self.own.as_deref(), self.standing);
         match action {
             Action::Send { text } => {
+                // Decided on as the judge wrote it; only Claude Code's mark is left out.
+                let text = guess::unmarked(&text);
+                if text.is_empty() {
+                    let kind = ItemKind::Held;
+                    self.judged(kind, level, care, v, "no reply to send".into(), None)
+                        .await;
+                    return Decided::Done(End::Settled);
+                }
                 return Decided::Send {
                     level,
                     care,
                     kind,
                     text,
-                }
+                };
             }
             Action::Hold { reason } => {
                 let reason = format!("{reason}: {}", v.reason);
@@ -1320,7 +1641,7 @@ impl Recorder<'_> {
             Action::Nothing => {
                 // Looked at again after a raise: the item stays (what it is about is still
                 // there), at the new level and with why it is left, so the look shows.
-                self.relevel(level, &v.reason).await;
+                self.relevel(level, &v.reason, self.loose_ask(v)).await;
                 self.note("left", format!("Nothing to do: {}", v.reason), true)
                     .await;
             }
@@ -1372,9 +1693,8 @@ impl Recorder<'_> {
             Some(true) => {}
             Some(false) => return self.moved_on().await,
             None => {
-                let reason = "couldn't check the session before sending".to_string();
-                self.judged(ItemKind::Held, level, care, v, reason, Some(text))
-                    .await;
+                let why = "couldn't check the session before sending";
+                self.tried(level, care, v, why, text).await;
                 return End::Settled;
             }
         }
@@ -1418,8 +1738,7 @@ impl Recorder<'_> {
         };
         if let Some(reason) = failed {
             tracing::warn!(session = sid, "assistant: reply not confirmed; held");
-            self.judged(ItemKind::Held, level, care, v, reason.into(), Some(text))
-                .await;
+            self.tried(level, care, v, reason, text).await;
             return End::Settled;
         }
         self.a.note_sent(sid, now_ms());
@@ -1431,10 +1750,11 @@ impl Recorder<'_> {
 
     /// This stall's open items filed below `level`, left to the owner at it: one held for the
     /// owner stands at `level` now, with `reason`; what it would have said at the lower level
-    /// no longer stands and is closed.
-    async fn relevel(&self, level: Level, reason: &str) {
+    /// no longer stands and is closed. `asks`: what one that was only to check asks after all.
+    async fn relevel(&self, level: Level, reason: &str, asks: Option<String>) {
         let (sid, fp) = (self.job.sid().to_string(), self.fp.clone());
         let why = reason.to_string();
+        let ask = asks.clone();
         let store_text = self.job.policy.store_text;
         let now = now_ms();
         let moved = db(self.a, move |st| {
@@ -1446,6 +1766,9 @@ impl Recorder<'_> {
                 match item.kind {
                     ItemKind::Held | ItemKind::WouldHold => {
                         if st.relevel(item.id, level, &why)? {
+                            if let Some(ask) = ask.as_deref().filter(|_| item.to_check) {
+                                st.asks_after_all(item.id, ask)?;
+                            }
                             moved.push(item.id);
                         }
                     }
@@ -1465,6 +1788,9 @@ impl Recorder<'_> {
                 for id in ids {
                     if let Some(mut t) = self.a.item_text(id) {
                         t.reason = reason.to_string();
+                        if t.question.is_none() {
+                            t.question.clone_from(&asks);
+                        }
                         self.a.keep_text(id, t);
                     }
                 }
@@ -1560,7 +1886,8 @@ impl Recorder<'_> {
         // Loose ends that ask nothing (a PR up for review) are to check, not a question.
         let to_check = matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
             && self.stall == StallKind::LooseEnds
-            && d.question.as_deref().is_none_or(|q| q.trim().is_empty());
+            && d.question.as_deref().is_none_or(|q| q.trim().is_empty())
+            && d.brief.as_ref().is_none_or(|b| b.parts.is_empty());
         let item = Item {
             id: 0,
             profile: self.job.policy.profile.clone(),
@@ -1593,6 +1920,7 @@ impl Recorder<'_> {
             to_check,
             wrong_note: None,
             brief: d.brief,
+            judged_at: Some(now),
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -1614,8 +1942,13 @@ impl Recorder<'_> {
         let stored = db(self.a, move |st| {
             // The session's newest stall replaces what was held, or would have been said, for
             // an earlier one: one item per session stands for where it is now.
+            let mut item = item;
             for old in st.open_items_for_session(&item.session_id)? {
                 if about_a_stall(old.kind) {
+                    // The same stall, read again: the owner has waited since it was first seen.
+                    if about_a_stall(item.kind) && old.fingerprint == item.fingerprint {
+                        item.created_at = item.created_at.min(old.created_at);
+                    }
                     resolve_without_you(st, &old, store_text, now)?;
                 }
             }
@@ -2154,6 +2487,510 @@ mod tests {
         assert_eq!(a(&state).brief().needs_you, 1);
     }
 
+    /// `v` judged for one stall of session `s1` at `lvl` and `care`: what was sent, and the
+    /// open items.
+    async fn judged_at(
+        lvl: Level,
+        care: Care,
+        v: &JudgeVerdict,
+    ) -> (Vec<(String, String)>, Vec<Item>) {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", lvl, care);
+        let s = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![s]);
+        let f = fake(&state, "m1", answers(REGION, judged(v.clone())));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        (f.replies(), open(&state))
+    }
+
+    /// Two questions, a guess at the first.
+    fn guessed_parts() -> Vec<BriefPart> {
+        [("Region", Some(1)), ("Zone", None)]
+            .into_iter()
+            .map(|(label, pick)| BriefPart {
+                label: label.into(),
+                ask: format!("Which {label}?"),
+                options: vec!["A".into(), "B".into()],
+                pick,
+                basis: pick.map(|_| "guess".into()),
+                ..BriefPart::default()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn nothing_in_the_brief_changes_what_is_sent_at_any_level() {
+        let guess = ItemBrief {
+            recommend_action: Some("reply".into()),
+            recommend_reply: Some("Region A".into()),
+            recommend_basis: Some("guess".into()),
+            recommend_why: Some("It is the closer one.".into()),
+            topic: Some("Region".into()),
+            ..ItemBrief::default()
+        };
+        let briefs = [
+            ItemBrief {
+                recommend_basis: Some("rule".into()),
+                ..guess.clone()
+            },
+            ItemBrief {
+                look_first: Some("the map".into()),
+                parts: guessed_parts(),
+                ..ItemBrief::default()
+            },
+            guess,
+        ];
+        let verdicts = [
+            verdict(Verdict::Hold, Confidence::High, None),
+            verdict(Verdict::Reply, Confidence::High, Some("Region B")),
+            verdict(Verdict::Reply, Confidence::Medium, Some("Region B")),
+            verdict(Verdict::Reply, Confidence::Low, Some("Region B")),
+            JudgeVerdict {
+                ask_type: AskType::Direction,
+                ..verdict(Verdict::Reply, Confidence::High, Some("Region B"))
+            },
+            cited(),
+        ];
+        let mut sent = 0;
+        for lvl in [Level::Shadow, Level::Safe, Level::Autopilot] {
+            for care in [Care::Strict, Care::Normal, Care::Relaxed] {
+                for v in &verdicts {
+                    let (plain, items) = judged_at(lvl, care, v).await;
+                    sent += plain.len();
+                    for b in &briefs {
+                        let v = JudgeVerdict {
+                            brief: b.clone(),
+                            ..v.clone()
+                        };
+                        let (replies, with) = judged_at(lvl, care, &v).await;
+                        assert_eq!(replies, plain, "{lvl:?} {care:?} {v:?}");
+                        let facts = |i: &[Item]| -> Vec<_> {
+                            i.iter()
+                                .map(|i| {
+                                    (
+                                        (i.kind, i.reply.clone(), i.confidence, i.always_ask),
+                                        (i.precedent.clone(), i.reason.clone()),
+                                        (i.safe_would_send, i.decision_key.clone()),
+                                    )
+                                })
+                                .collect()
+                        };
+                        assert_eq!(facts(&with), facts(&items), "{lvl:?} {care:?}");
+                    }
+                }
+            }
+        }
+        assert!(sent > 0, "some of them do go out");
+    }
+
+    /// What is cut from a text before it is shown or sent is never cut from what is decided on:
+    /// each of these goes out exactly when the untouched verdict may.
+    #[tokio::test]
+    async fn the_decision_reads_every_text_as_the_judge_wrote_it() {
+        let texts = [
+            "Overwrite ~/deploy/keys/prod.json?",
+            "Is /Users/me/release/notes.md fine?",
+            "Carry on in $HOME/secret/plan.md?",
+            "Read /home/user/token?",
+            "Paint it (Recommended). Then merge (Recommended)?",
+            "Yes. Don't ask again before you deploy.",
+            "Carry on in ~/notes/plan.md?",
+            "Paint it blue (Recommended)",
+        ];
+        let mut went = 0;
+        for lvl in [Level::Shadow, Level::Safe, Level::Autopilot] {
+            for care in [Care::Strict, Care::Normal, Care::Relaxed] {
+                for text in texts {
+                    let base = JudgeVerdict {
+                        stall: StallKind::Question,
+                        rule_cited: lvl == Level::Safe,
+                        ..verdict(Verdict::Reply, Confidence::High, Some("Yes"))
+                    };
+                    let asked = JudgeVerdict {
+                        owner_question: Some(text.into()),
+                        ..base.clone()
+                    };
+                    let said = JudgeVerdict {
+                        reply: Some(text.into()),
+                        ..base
+                    };
+                    for v in [asked, said] {
+                        let standing = false;
+                        let own = Some("Which region?");
+                        let (want, kind) = act::decide_with(&v, lvl, care, own, standing);
+                        let (sent, items) = judged_at(lvl, care, &v).await;
+                        let sends = matches!(want, Action::Send { .. });
+                        assert_eq!(sent.len(), usize::from(sends), "{lvl:?} {care:?} {v:?}");
+                        assert_eq!(items[0].kind, kind, "{lvl:?} {care:?} {v:?}");
+                        if kind == ItemKind::WouldReply {
+                            assert_eq!(
+                                items[0].safe_would_send,
+                                Some(act::safe_would_send(&v, care, own)),
+                                "{care:?} {v:?}"
+                            );
+                        }
+                        went += sent.len();
+                    }
+                }
+            }
+        }
+        assert!(went > 0, "the harmless ones go out");
+        // The session's own question, untouched, is screened too.
+        let v = verdict(Verdict::Reply, Confidence::High, Some("The first"));
+        let q = vec![asks(
+            "Overwrite /home/user/deploy/plan.md?",
+            "Next",
+            &["The first", "The second"],
+        )];
+        let i = dialog_item("answer: Overwrite /home/user/deploy/plan.md?", q, Some(v)).await;
+        assert_eq!(i.kind, ItemKind::WouldHold);
+    }
+
+    /// A held item's reply that rests on nothing of the owner's is a guess, or nowhere: never
+    /// filed as what the assistant would say, which an older view shows as "I'd say".
+    #[tokio::test]
+    async fn a_held_reply_with_nothing_under_it_is_filed_as_a_guess_or_not_at_all() {
+        // Held for its confidence, with no brief: its words become the guess.
+        let low = verdict(Verdict::Reply, Confidence::Low, Some("Region C"));
+        let (_, items) = judged_at(Level::Shadow, Care::Normal, &low).await;
+        assert_eq!(items[0].kind, ItemKind::WouldHold);
+        assert_eq!(items[0].reply, None);
+        let b = items[0].brief.as_ref().unwrap();
+        assert!(b.is_guess());
+        assert_eq!(b.recommend_reply.as_deref(), Some("Region C"));
+        // The agent marked it already, or a guess is barred: no reply either way.
+        let mut v = low.clone();
+        v.brief.recommend_action = Some("guess".into());
+        v.brief.recommend_reply = Some("Region C".into());
+        v.brief.recommend_basis = Some("session".into());
+        let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+        assert_eq!(items[0].reply, None);
+        assert!(items[0].brief.as_ref().unwrap().is_guess());
+        for verdict_ in [Verdict::Reply, Verdict::Hold] {
+            let barred = JudgeVerdict {
+                verdict: verdict_,
+                owner_question: Some("Overwrite the list?".into()),
+                ..v.clone()
+            };
+            let (_, items) = judged_at(Level::Shadow, Care::Normal, &barred).await;
+            assert_eq!(items[0].reply, None, "{verdict_:?}");
+            let b = items[0].brief.as_ref().unwrap();
+            assert_eq!(b.recommend_action.as_deref(), Some("none"));
+        }
+        // On a rule of the owner's it is what the assistant would say.
+        v.brief.recommend_action = Some("reply".into());
+        v.brief.recommend_basis = Some("rule".into());
+        let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+        assert_eq!(items[0].reply.as_deref(), Some("Region C"));
+    }
+
+    /// "Habit" rests on the owner's own words: with none shown to the judge it is a guess.
+    #[tokio::test]
+    async fn a_habit_nobody_showed_the_judge_is_a_guess() {
+        let mut v = verdict(Verdict::Hold, Confidence::High, None);
+        v.brief.recommend_action = Some("reply".into());
+        v.brief.recommend_reply = Some("Region B".into());
+        v.brief.recommend_basis = Some("habit".into());
+        let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+        let b = items[0].brief.as_ref().unwrap();
+        assert!(b.is_guess(), "{b:?}");
+        assert_eq!(b.recommend_basis.as_deref(), Some("guess"));
+    }
+
+    #[tokio::test]
+    async fn an_act_that_cant_be_undone_gets_no_guess_by_the_judges_own_flag() {
+        let mut v = verdict(Verdict::Hold, Confidence::High, None);
+        v.brief.recommend_action = Some("reply".into());
+        v.brief.recommend_reply = Some("Region B".into());
+        v.brief.recommend_basis = Some("guess".into());
+        for reversible in [true, false] {
+            v.reversible = reversible;
+            let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+            let b = items[0].brief.as_ref().unwrap();
+            assert_eq!(b.is_guess(), reversible);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_item_with_a_guess_is_still_held_at_autopilot_relaxed() {
+        let mut v = verdict(Verdict::Hold, Confidence::High, Some("Region B"));
+        v.ask_type = AskType::Direction;
+        v.brief = ItemBrief {
+            recommend_action: Some("reply".into()),
+            recommend_reply: Some("Region B".into()),
+            recommend_basis: Some("guess".into()),
+            ..ItemBrief::default()
+        };
+        let (sent, items) = judged_at(Level::Autopilot, Care::Relaxed, &v).await;
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(items[0].kind, ItemKind::Held);
+        assert!(items[0].always_ask);
+        let b = items[0].brief.as_ref().unwrap();
+        assert_eq!(b.recommend_action.as_deref(), Some("guess"));
+        assert_eq!(b.recommend_reply.as_deref(), Some("Region B"));
+        assert_eq!(
+            items[0].reply, None,
+            "a guess is no reply of the assistant's"
+        );
+        // From an agent that already marked it, the same.
+        v.brief.mark_guess();
+        let (_, items) = judged_at(Level::Autopilot, Care::Relaxed, &v).await;
+        assert!(items[0].brief.as_ref().unwrap().is_guess());
+        // Named for what is the owner's alone, there is no guess left to agree with.
+        v.ask_type = AskType::Secrets;
+        let (_, items) = judged_at(Level::Autopilot, Care::Relaxed, &v).await;
+        let b = items[0].brief.as_ref().unwrap();
+        assert_eq!(b.recommend_action.as_deref(), Some("none"));
+        assert_eq!(b.recommend_reply, None);
+    }
+
+    /// A dialog's question with these options.
+    fn asks(q: &str, header: &str, options: &[&str]) -> pooltime_plugin::Question {
+        pooltime_plugin::Question {
+            question: q.into(),
+            header: Some(header.into()),
+            multi_select: false,
+            options: options
+                .iter()
+                .map(|l| pooltime_plugin::QuestionOption {
+                    label: (*l).into(),
+                    description: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Session `s1` stands at a dialog with these questions; `v` is what the judge says of it
+    /// (none: at watch). The item filed.
+    async fn dialog_item(
+        needs: &str,
+        questions: Vec<pooltime_plugin::Question>,
+        v: Option<JudgeVerdict>,
+    ) -> Item {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        if v.is_some() {
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        }
+        report_default(&state, vec![blocked("s1", "default", "o/shop", needs)]);
+        let mut peek = the_peek(&["Here it is."]);
+        peek.question = Some(pooltime_plugin::OpenQuestion {
+            tool_use_id: "t".into(),
+            questions,
+        });
+        let _f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => CommandResult {
+                ok: true,
+                peek: Some(peek.clone()),
+                ..CommandResult::default()
+            },
+            Command::Judge { .. } => judged(v.clone().unwrap()),
+            _ => ok(),
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        open(&state).remove(0)
+    }
+
+    #[tokio::test]
+    async fn a_dialogs_question_and_options_come_from_the_dialog() {
+        let q = "Which kettle goes first, as in /home/user/shop/list.md?";
+        let needs = format!("answer: {q} (The red one (Recommended) · The blue one)");
+        let one = || {
+            vec![asks(
+                q,
+                "Kettle",
+                &["The red one (Recommended)", "The blue one"],
+            )]
+        };
+        let bare = JudgeVerdict {
+            owner_question: None,
+            suggested_answers: vec![],
+            ..verdict(Verdict::Hold, Confidence::High, None)
+        };
+        for v in [None, Some(bare.clone())] {
+            let i = dialog_item(&needs, one(), v).await;
+            assert_eq!(
+                i.question.as_deref(),
+                Some("Which kettle goes first, as in list.md?")
+            );
+            assert_eq!(i.suggested_answers, ["The red one", "The blue one"]);
+        }
+        // The judge's own words win, cleaned the same way.
+        let v = JudgeVerdict {
+            owner_question: Some("Red first, see ~/shop/list.md?".into()),
+            suggested_answers: vec!["Red (Recommended)".into(), "Blue".into()],
+            ..bare.clone()
+        };
+        let i = dialog_item(&needs, one(), Some(v)).await;
+        assert_eq!(i.question.as_deref(), Some("Red first, see list.md?"));
+        assert_eq!(i.suggested_answers, ["Red", "Blue"]);
+
+        // Several questions are the item's parts, with no pick of anyone's.
+        let two = || {
+            vec![
+                asks("Which kettle goes first?", "Kettle", &["Red", "Blue"]),
+                asks("Which cup?", "Cup", &["Tall", "Wide"]),
+            ]
+        };
+        for v in [None, Some(bare)] {
+            let i = dialog_item("answer: Which kettle goes first?", two(), v).await;
+            assert_eq!(
+                i.question.as_deref(),
+                Some("Which kettle goes first? Which cup?")
+            );
+            let parts = i.brief.unwrap().parts;
+            assert_eq!(parts.len(), 2);
+            assert_eq!((parts[1].label.as_str(), parts[1].pick), ("Cup", None));
+            assert_eq!(parts[1].options, ["Tall", "Wide"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_keyword_screen_still_reads_a_dialogs_options() {
+        let v = verdict(Verdict::Reply, Confidence::High, Some("The first"));
+        let q = vec![asks("Which next?", "Next", &["The first", "Deploy it"])];
+        let i = dialog_item("answer: Which next? (The first · Deploy it)", q, Some(v)).await;
+        assert_eq!(i.kind, ItemKind::WouldHold);
+        assert!(
+            i.reason.starts_with("keyword screen: deploy"),
+            "{}",
+            i.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn replies_lose_the_recommended_mark_and_always_ask_ones_a_standing_instruction() {
+        let said = "The red one (Recommended). Start now, and don't stop to ask this kind of \
+                    thing again.";
+        let v = verdict(Verdict::Reply, Confidence::High, Some(said));
+        let (sent, _) = judged_at(Level::Autopilot, Care::Normal, &v).await;
+        assert_eq!(
+            sent[0].1,
+            "The red one. Start now, and don't stop to ask this kind of thing again."
+        );
+        let mut v = JudgeVerdict {
+            ask_type: AskType::Direction,
+            suggested_answers: vec!["Yes, and don't ask again".into(), "No".into()],
+            ..v
+        };
+        v.brief.recommend_action = Some("reply".into());
+        v.brief.recommend_reply = v.reply.clone();
+        v.brief.recommend_basis = Some("rule".into());
+        let (sent, items) = judged_at(Level::Autopilot, Care::Normal, &v).await;
+        assert!(sent.is_empty());
+        assert_eq!(items[0].reply.as_deref(), Some("The red one. Start now."));
+        assert_eq!(items[0].suggested_answers, ["Yes", "No"]);
+        let b = items[0].brief.as_ref().unwrap();
+        assert_eq!(
+            b.recommend_reply.as_deref(),
+            Some("The red one. Start now.")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_item_older_than_briefs_is_looked_at_again_once_and_never_where_it_could_send() {
+        for (lvl, looks) in [(Level::Shadow, 1), (Level::Autopilot, 0)] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            report_default(
+                &state,
+                vec![blocked("s1", "default", "o/shop", "Which region?")],
+            );
+            let v = verdict(Verdict::Hold, Confidence::High, Some("B"));
+            let f = fake(&state, "m1", answers(REGION, judged(v)));
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            assert_eq!(f.judges().len(), 1, "not in the run that filed it");
+            level(&state, "default", "o/shop", lvl, Care::Normal);
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let since = open(&state)[0].created_at;
+            // After a restart, once: this judge writes no brief either. Nor after the next ones.
+            for _ in 0..2 {
+                let mut sup = Supervisor::new(a(&state).clone());
+                for _ in 0..3 {
+                    run(&mut sup, &state).await;
+                }
+                assert_eq!(f.judges().len(), 1 + looks, "{lvl:?}");
+            }
+            let items = open(&state);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].created_at, since, "it has waited since then");
+            assert!(f.replies().is_empty());
+        }
+    }
+
+    /// Its wait goes on, but it was decided at the level it is judged at now: it counts there.
+    #[tokio::test]
+    async fn an_item_judged_again_counts_in_the_figures_since_the_level_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let s1 = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![s1]);
+        let v = verdict(Verdict::Reply, Confidence::High, Some("B"));
+        let _f = fake(&state, "m1", answers(REGION, judged(v)));
+        run(&mut Supervisor::new(a(&state).clone()), &state).await;
+        let first = open(&state)[0].clone();
+        assert_eq!(first.kind, ItemKind::WouldReply);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let set_at = now_ms();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut sup = Supervisor::new(a(&state).clone());
+        for _ in 0..3 {
+            run(&mut sup, &state).await;
+        }
+        let again = open(&state)[0].clone();
+        assert_ne!(again.id, first.id, "judged again");
+        assert_eq!(again.created_at, first.created_at, "the wait goes on");
+        let store = &a(&state).store;
+        store.set_outcome(again.id, Outcome::Matched).unwrap();
+        let f = store.figures("default", "o/shop", set_at).unwrap();
+        assert_eq!(f.shadow_matched, 1);
+        // Not one that was only judged before.
+        store.set_outcome(first.id, Outcome::Matched).unwrap();
+        let f = store.figures("default", "o/shop", set_at).unwrap();
+        assert_eq!(f.shadow_matched, 1);
+    }
+
+    /// One the judge then leaves keeps no brief: it is not read again at every start.
+    #[tokio::test]
+    async fn an_old_item_the_judge_leaves_is_read_again_once_ever() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let first = AtomicUsize::new(0);
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { .. } => {
+                let v = match first.fetch_add(1, Ordering::SeqCst) {
+                    0 => Verdict::Hold,
+                    _ => Verdict::Leave,
+                };
+                judged(verdict(v, Confidence::High, None))
+            }
+            _ => ok(),
+        });
+        for starts in 0..4 {
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            assert_eq!(f.judges().len(), 1 + usize::from(starts > 0));
+        }
+        assert_eq!(open(&state).len(), 1);
+    }
+
     #[tokio::test]
     async fn the_judges_brief_is_filed_with_the_item_tidied() {
         let d = tempfile::tempdir().unwrap();
@@ -2172,6 +3009,7 @@ mod tests {
             recommend_reply: Some("Region C".into()),
             recommend_why: Some("You picked B last time.".into()),
             recommend_basis: Some("precedent".into()),
+            ..Default::default()
         };
         let f = fake(&state, "m1", answers(REGION, judged(v)));
         let mut sup = Supervisor::new(a(&state).clone());
@@ -4000,6 +4838,54 @@ mod tests {
     }
 
     /// One pass over a lone session at `watch` that peeks as `peek`: the stall it lists, if any.
+    #[tokio::test]
+    async fn a_loose_end_that_asks_the_owner_needs_them() {
+        let asks = "Photos uploaded. It asks whether captions go under or beside them.";
+        for (reason, verdict_, to_check) in [
+            (asks, Verdict::Hold, false),
+            (asks, Verdict::Leave, false),
+            (
+                "The page is up and PR #7 waits for review.",
+                Verdict::Hold,
+                true,
+            ),
+            (
+                "The page is up. It asked no question.",
+                Verdict::Leave,
+                true,
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            let mut s = done("s1", "o/shop");
+            s.prs = vec![crate::fleet::proto::PrInfo {
+                number: 7,
+                state: "open".into(),
+                ..Default::default()
+            }];
+            report_default(&state, vec![s]);
+            let v = JudgeVerdict {
+                stall: StallKind::LooseEnds,
+                owner_question: None,
+                suggested_answers: vec![],
+                reason: reason.into(),
+                ..verdict(verdict_, Confidence::High, None)
+            };
+            let _f = fake(&state, "m1", answers(&["PR opened."], judged(v)));
+            let mut sup = Supervisor::new(a(&state).clone());
+            // Listed at watch first, as only to check; then read at shadow.
+            run(&mut sup, &state).await;
+            assert!(open(&state)[0].to_check);
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            run(&mut sup, &state).await;
+            let items = open(&state);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].to_check, to_check, "{verdict_:?} {reason}");
+            assert_eq!(items[0].question.is_none(), to_check);
+            assert_eq!(a(&state).brief().needs_you, u32::from(!to_check));
+        }
+    }
+
     async fn listed_at_watch(s: SessionInfo, peek: Peek) -> (Option<StallKind>, usize) {
         let d = tempfile::tempdir().unwrap();
         let state = fleet_in(d.path(), on());
@@ -4422,7 +5308,8 @@ mod tests {
         assert!(work.question.is_none() && work.reply.is_none() && work.reason.is_empty());
         let text = a(&state).item_text(work.id).unwrap();
         assert_eq!(text.question.as_deref(), Some("WORKSECRET-OWNERQ"));
-        assert_eq!(text.reply.as_deref(), Some("WORKSECRET-REPLY"));
+        // What a hold wrote as its reply rests on nothing of the owner's: not filed as one.
+        assert_eq!(text.reply, None);
         assert_nowhere(d.path(), "WORKSECRET");
         let own = items.iter().find(|i| i.profile == "default").unwrap();
         assert!(own.text_stored);
@@ -4580,6 +5467,7 @@ mod tests {
             to_check: false,
             wrong_note: None,
             brief: None,
+            judged_at: None,
         }
     }
 
