@@ -238,11 +238,19 @@ impl Reply {
 
     /// Untick everything; the owner's own words stay.
     pub fn untick(&mut self) {
+        self.drop_picks();
+        self.restart();
+    }
+
+    /// The same, with the marked question where it is: words may be typed there.
+    pub fn drop_picks(&mut self) {
         for g in &mut self.of {
             g.pick = None;
         }
         self.asks = None;
-        self.restart();
+        if self.at.is_none() {
+            self.go_on();
+        }
     }
 
     /// What of it is sent, and what is not: the words of questions that are gone.

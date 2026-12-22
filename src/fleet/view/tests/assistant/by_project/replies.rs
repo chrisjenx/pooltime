@@ -1651,6 +1651,30 @@ fn a_tick_beside_kept_words_goes_when_its_decision_closes() {
     row_with(&lines_of(&a, 120, 40), "after lunch");
 }
 
+/// The decision closes while its last question is written at, a tick before it: the line stays
+/// open on the same words.
+#[test]
+fn typing_goes_on_when_its_decision_closes() {
+    for last in [false, true] {
+        let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+        later(&mut a, KeyCode::Char('1'));
+        if last {
+            later(&mut a, KeyCode::Char('1'));
+        }
+        say(&mut a, "teal");
+        reread(&mut a, vec![ask(2, "two", "B?")]);
+        type_text(&mut a, " and wide");
+        assert!(a.assistant.writing());
+        let words = a.assistant.every_word();
+        assert!(words.contains("teal and wide"), "{last}: {words}");
+        assert!(!text_of(&a).contains("red kettle"), "{}", text_of(&a));
+        // Listed again, it is asked as before.
+        press(&mut a, KeyCode::Esc);
+        reread(&mut a, vec![calm(1, "one"), ask(2, "two", "B?")]);
+        assert!(a.assistant.every_word().contains("teal and wide"));
+    }
+}
+
 /// The answer the y/n was about is the session's now; words kept beside it must not make `y` send
 /// an empty one.
 #[test]

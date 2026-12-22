@@ -550,9 +550,7 @@ impl App {
             if *id < 0 || !here || listed.contains(id) {
                 return true;
             }
-            if r.has_picks() {
-                r.untick();
-            }
+            r.drop_picks();
             r.has_words()
         });
         let ask: Vec<(i64, String)> = st
