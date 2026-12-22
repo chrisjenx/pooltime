@@ -6349,10 +6349,10 @@ mod assistant {
                 let lines = lines_of(a, 120, 40);
                 lines.into_iter().find(|l| l.contains("blog"))
             };
-            assert!(line(&a).unwrap().contains("2 sessions"), "{:?}", line(&a));
+            assert!(line(&a).unwrap().contains("2 working"), "{:?}", line(&a));
             snap.sessions[0].info.automated = Some(Default::default());
             a.set_snapshot(snap.clone());
-            assert!(line(&a).unwrap().contains("1 session"), "{:?}", line(&a));
+            assert!(line(&a).unwrap().contains("1 working"), "{:?}", line(&a));
             snap.sessions[1].info.automated = Some(Default::default());
             a.set_snapshot(snap);
             assert_eq!(line(&a), None);
