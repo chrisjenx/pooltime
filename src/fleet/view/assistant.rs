@@ -524,8 +524,6 @@ struct Confirm {
     force: bool,
     /// What sending it does, for an agreed reply.
     asks: Option<Asks>,
-    /// The item's stop as it was when this was asked: `y` never sends to a later one.
-    fingerprint: String,
 }
 
 #[derive(Default)]
@@ -2273,14 +2271,14 @@ impl App {
             .assistant
             .listed(c.id)
             .filter(|i| i.resolution.is_none())
-            .filter(|i| c.force || i.fingerprint == c.fingerprint)
             .cloned();
         let Some(item) = item else {
             self.set_status("no longer open: nothing sent", true, now);
             return;
         };
         if self.assistant.reply_text() != c.text {
-            // `y` sends what stands above it, and nothing else.
+            // `y` sends what stands above it, and nothing else. (A later stop of the session
+            // called the question off: [`App::reply_fit`].)
             self.set_status("the answers changed: enter to send them", false, now);
             return;
         }

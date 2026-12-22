@@ -1235,7 +1235,6 @@ impl App {
             }),
             reason,
             force,
-            fingerprint: item.fingerprint,
         };
         let st = &mut self.assistant;
         st.stop_writing();

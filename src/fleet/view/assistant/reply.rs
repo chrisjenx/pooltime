@@ -363,15 +363,12 @@ impl State {
         (!up && !self.says_at(id)).then_some(&r.words.reply)
     }
 
-    /// Forget the answers for `id`, those that came back too, but no word of the owner's.
+    /// The decision `id` is off the list with nothing given: words that came back stay, unsent.
     pub(super) fn forget(&mut self, id: i64) {
+        self.replies.remove(&id);
         let back = self.returned.remove(&id).map(|r| r.words.reply);
-        if !self.has_words(id) {
-            self.replies.remove(&id);
-            if let Some(r) = back.filter(Reply::has_typed) {
-                self.replies.insert(id, r);
-            }
-        }
+        self.replies
+            .extend(back.filter(Reply::has_typed).map(|r| (id, r)));
     }
 
     /// Answers that were on their way are at their questions again, before the words kept there.

@@ -2587,7 +2587,7 @@ the project under the cursor).
 | `t` | take the session over, or hand it back |
 | `k` / `w` | a reply it sent, or would have sent, was right / was wrong (with an optional note). Only kept replies count toward `autopilot` |
 | `l` / `L` / `c` | the project's level / this session's own level / the project's care |
-| `ctrl+c` | clear the words being typed, else what is given here; with nothing given, press twice to quit |
+| `ctrl+c` | clear the answer to one question: the words being typed, else the marked question's, else the last one given (`ctrl+y` while writing puts the words back); with nothing given, press twice to quit |
 | `←`, `esc` | back to the projects (`esc` first stops writing, then takes the ticks off) |
 
 **Answering in place.** What you give shows at its question, and only there. A tick (`✓`) takes the place of the
@@ -2601,8 +2601,14 @@ number of the answer you picked. `space` opens a line under the question, and wh
 
 While you write, every key is text: the arrows, `shift+enter` for a new line, a paste with its lines, and the
 completions of the session list's reply (`@file`, a leading `/command`). `esc` stops writing and keeps the words as the
-answer, `ctrl+c` clears them. Your words go out as you typed them, and while a question has them none of its answers is
+answer, `ctrl+c` clears them. `enter` on an empty line only closes it, and the footer says so. Your words go out as you
+typed them, and while a question has them none of its answers is
 ticked. More than 8 rows of them scroll (`↑ 3 lines`).
+
+The line you write on is yours: nothing that arrives closes it, moves the cursor off it or makes a key mean something
+else. When its question goes, it stays open on the same words, marked `that question is gone, not sent`, and `enter`
+sends nothing. When what is asked changes while you answer, the decision's title says `what it asks changed`, and
+`enter` does nothing for 400 ms.
 
 What you gave and did not send stays with its decision when you move on, leave the page or the mode, or when the
 lists change (`2 answers, not sent`, `your words, not sent`). Ticks go when the decision closes, your words never do;
@@ -2614,12 +2620,13 @@ the words are held like an answer.
 **New work.** The line at the bottom of a project's page (and of its cards) belongs to that project. `/` writes on it, and
 `enter` starts a new session there with the words as its task, in the page's profile, on the machine an
 `@machine` names, `ctrl+o` chose or the fleet picks. The footer says so before (`enter start a new session in
-acme/shop-app, on any machine`), and `started in acme/shop-app, on mini-1 · o opens it` after. Any other `@word` is part of
+acme/shop-app, on any machine`), and `started in acme/shop-app, on mini-1 · under Working` after; with several profiles
+on screen both name the page's (`acme/shop-app (Personal)`). Any other `@word` is part of
 the task, so the line never starts work in another project, and where the profile can't be honoured it starts nothing. The words
 stay on their project's line until they are started, and come back to it when the start fails. A page of sessions with no
 project has no line.
 
-**Sending from a page.** `enter` closes the decision to one line and moves on to the next, and the
+**Sending.** `enter`, on the page or on the card, closes the decision to one line and moves on to the next, and the
 answer is held for 5 seconds: `you said "Keep the short one" · sends in 4s · u take it back`. `u` in that time
 sends nothing and puts every answer back at its question. Then the line reads `sending…`, and `sent 13:53`
 only once the server has confirmed it.
@@ -2636,7 +2643,9 @@ An answer that declines asks as well: "No" lets it happen where the question was
 yourself never ask.
 
 The y/n is the last line of the decision, right under the answers as they go out, and no other key acts while it
-asks; `↑` `↓` scroll where they don't fit. `n` or `esc` goes back to the answers as they were.
+asks. Answers longer than the screen show from their first line, `↑` `↓` scroll them, and the y/n stays in sight under
+how much is left (`↓ 6 more lines`). It is asked on the page, also when `enter` was pressed on the card. `n` or `esc`
+goes back to the answers as they were.
 
 **No key sends more than one answer**, and none agrees to more than one. After the cursor moved on by
 itself, a key meant for the decision before never acts on the next. After your own answer or `x`,
@@ -2658,7 +2667,7 @@ An answer is never dropped quietly:
 - An answer that did not go through opens its decision again with your words and why, in amber: `not
   sent: checkout-copy has moved on`, `not sent: can't reach the fleet server`, `not sent: already
   answered`. Its answers are at their questions again when you move to it; when the cursor lands there by itself they
-  show in grey (`You said`) and wait for `tab` (`tab your answers again`). On a row the cursor is not on they read `2 answers, not sent`:
+  show in grey (`You said`) and wait for `tab` (`tab your answers again`). On a row the cursor is not on they read `2 answers kept`:
   `enter` acts on the open decision only, and what asked y/n before asks again. The project's line on the first screen
   counts them (`1 not sent`). When the session has
   moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
@@ -2826,7 +2835,8 @@ next question without an answer (the footer says `enter next question`) and send
 In the reply they follow the question's label word for word (`Size: as wide as the text`).
 When the questions change while you answer (a new look at the item), an answer stays only where the question and its
 answers are the same. Words to one that is no longer asked are kept beside it (`Kept "…" for "Size", no longer
-asked · not sent`, and `ctrl+y` puts them in what you write), and a y/n that was open is called off.
+asked · not sent`), also after the rest was sent (`your words kept`): they go only when you put them in what you write
+(`ctrl+y`), clear them, or it is asked again. A y/n that was open is called off.
 The same key counts again after 250 ms. After a press that came too fast, every key that answers is
 ignored until you pause for as long, and the footer says so: what you typed on was meant for a later
 question. A key held down answers two at most and never sends. `backspace` goes back one and keeps the
@@ -2908,8 +2918,7 @@ short and the brief quoted all of it); **Recent**, the last lines of the session
 amber `▸` (when the transcript can't be read, the assistant's activity for the session instead,
 titled "Assistant activity"); and **Notes** in grey, a sentence to a line under a label each: `Here`,
 why it is listed ("The session stopped with a pull request still open. It asked you nothing."); the
-assistant's own reason when the why-line didn't say it, as `Yours` for something you always decide and
-`Left to you` otherwise; `How sure` it was and what that rests on; and at `watch`, `Level`: "At watch I
+assistant's own reason when the why-line didn't say it, as `Yours`; `How sure` it was and what that rests on; and at `watch`, `Level`: "At watch I
 only list things. Raise the project to shadow (l) and I read the session before I suggest." An item
 listed before a raise, with no suggestion yet, says "Listed at watch, before the level went up." and
 that it looks again (not on a permission prompt) until the look again replaces or updates it. A card
@@ -2943,8 +2952,8 @@ the first screen (the footer offers it at `watch`), `k` / `u` / `w` for a reply 
 or `autopilot`, `k` / `w` for a shadow reply, `b` opens the PR, `x` takes the item off the list and
 goes back to the page with the cursor on the next decision (`u` there brings it back; not with an answer
 of yours here), `←` goes back to the page), and any other letter only says
-"press space to write". `enter` sends what is given at once (there is no
-hold here) and goes back to the page, the cursor on the next decision; what comes of it shows on its line there, as for any answer.
+"press space to write". `enter` does what it does on the page: the answer is held for 5 seconds, back on the page with
+the cursor on the next decision, and `u` there takes it back.
 `w` opens a line for its note (`Note`), which `enter` sends with the verdict and `esc` drops. The wheel, `PageUp`/`PageDown` and the arrows scroll the card when it is taller than the
 screen, and a dim `↑ more` / `↓ more` on a row of its own above and below
 says there is more (at the card's right edge, however wide the terminal). A profile that

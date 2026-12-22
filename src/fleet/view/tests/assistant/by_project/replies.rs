@@ -1226,3 +1226,185 @@ fn a_note_is_still_there_when_its_item_goes() {
     type_text(&mut a, "ion");
     row_with(&lines_of(&a, 120, 40), "Note       wrong region");
 }
+
+#[test]
+fn y_sends_only_what_it_was_asked_about() {
+    let on = || {
+        let mut a = paged(home(vec![two_things(1, "one"), ask(2, "two", "B?")]));
+        later(&mut a, KeyCode::Tab);
+        later(&mut a, KeyCode::Char('1'));
+        later(&mut a, KeyCode::Enter);
+        assert!(a.assistant.confirming());
+        a
+    };
+    // Its session stopped anew: the question is called off.
+    let mut a = on();
+    let mut v = two_things(1, "one");
+    v["fingerprint"] = json!("another stop");
+    reread(&mut a, vec![v, ask(2, "two", "B?")]);
+    assert!(!a.assistant.confirming());
+    ch(&mut a, 'y');
+    assert!(held_out(&mut a).is_empty());
+    // It was answered elsewhere.
+    let mut a = on();
+    reread(&mut a, vec![ask(2, "two", "B?")]);
+    ch(&mut a, 'y');
+    assert!(held_out(&mut a).is_empty());
+    // The answer nobody confirmed did arrive, while it was asked whether to send it again.
+    let mut a = on();
+    ch(&mut a, 'y');
+    let text = sent_text(&held_out(&mut a));
+    a.assistant_restore(1, text, "no answer".into(), true, Instant::now());
+    // (It asks the server what became of it.)
+    assert_eq!(held_out(&mut a).len(), 1);
+    press(&mut a, KeyCode::Up);
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.confirming());
+    a.assistant_settled(1, Some(true), Instant::now());
+    ch(&mut a, 'y');
+    assert!(held_out(&mut a).is_empty());
+}
+
+/// Words from before are no part of an answer that is out, and none hides it when it comes back.
+#[test]
+fn kept_words_never_stand_in_for_an_answer_that_came_back() {
+    let one = || ask(1, "one", "Which kettle?");
+    let mut a = paged(home(vec![one(), ask(2, "two", "B?")]));
+    say(&mut a, "the green one");
+    reread(&mut a, vec![calm(1, "one"), ask(2, "two", "B?")]);
+    press(&mut a, KeyCode::Esc);
+    for c in ['1', '1', '1'] {
+        later(&mut a, KeyCode::Char(c));
+    }
+    later(&mut a, KeyCode::Enter);
+    press(&mut a, KeyCode::Up);
+    reread(&mut a, vec![one(), ask(2, "two", "B?")]);
+    press(&mut a, KeyCode::Up);
+    let text = sent_text(&held_out(&mut a));
+    not_reached(&mut a, 1, &text);
+    press(&mut a, KeyCode::Down);
+    reread(&mut a, vec![calm(1, "one"), ask(2, "two", "B?")]);
+    press(&mut a, KeyCode::Up);
+    let shown = screen(&a, 120, 40);
+    assert!(shown.contains("the red kettle"), "{shown}");
+    assert!(shown.contains("the green one"), "{shown}");
+}
+
+/// An answer that is offered asks the same whether it is picked or typed out.
+#[test]
+fn an_offered_answer_typed_out_asks_like_its_number() {
+    let mut one = ask(1, "one", "Merge #12?");
+    one["suggested_answers"] = json!(["Yes, merge it", "No"]);
+    for v in [one, two_things(1, "one")] {
+        let mut a = paged(home(vec![v, ask(2, "two", "B?")]));
+        say(&mut a, "yes, merge it");
+        later(&mut a, KeyCode::Enter);
+        if !a.assistant.confirming() {
+            later(&mut a, KeyCode::Enter);
+        }
+        assert!(a.assistant.confirming());
+        assert!(footer(&a).contains("merges #12"), "{}", footer(&a));
+        ch(&mut a, 'n');
+        // A word more, and it is the owner's own.
+        ch(&mut a, ' ');
+        if text_of(&a).starts_with("Merge") {
+            press(&mut a, KeyCode::Esc);
+            press(&mut a, KeyCode::Backspace);
+            ch(&mut a, ' ');
+        }
+        type_text(&mut a, " after lunch");
+        for _ in 0..2 {
+            later(&mut a, KeyCode::Enter);
+        }
+        assert!(!a.assistant.confirming());
+        assert!(sent_text(&held_out(&mut a)).ends_with("yes, merge it after lunch"));
+    }
+}
+
+#[test]
+fn ctrl_y_where_nothing_is_asked_leaves_the_words() {
+    let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+    say(&mut a, "the green one");
+    reread(&mut a, vec![calm_less(1, "one"), ask(2, "two", "B?")]);
+    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    a.handle_key(y, Instant::now());
+    type_text(&mut a, "!");
+    row_with(&lines_of(&a, 120, 40), "You say    the green one!");
+}
+
+/// The row the cursor is on goes while the owner writes: every key is still text, where it was.
+#[test]
+fn a_session_that_leaves_the_fleet_takes_no_line_with_it() {
+    let mut s = done_session("s-x", vec![], None);
+    s.info.name = "Search index".into();
+    s.info.project = SHOP.into();
+    s.info.state = crate::fleet::proto::SessionState::Working;
+    s.info.status = Some(crate::fleet::proto::SessionStatus::Busy);
+    for key in ['/', ' '] {
+        let mut a = paged(open_app(vec![s.clone()], vec![ask(1, "one", "A?")], vec![]));
+        for k in [KeyCode::Down, KeyCode::Right, KeyCode::Down] {
+            press(&mut a, k);
+        }
+        ch(&mut a, key);
+        let mut snap = a.snap.clone();
+        snap.sessions.clear();
+        a.set_snapshot(snap);
+        reread(&mut a, vec![ask(1, "one", "A?")]);
+        assert!(a.assistant.writing(), "{key}");
+        type_text(&mut a, "x 1 kettles");
+        let text = screen(&a, 120, 40);
+        assert!(text.contains("x 1 kettles"), "{key}: {text}");
+        assert!(held_out(&mut a).is_empty());
+    }
+}
+
+/// What was ticked when it could not be undone still asks, whatever the next look says.
+#[test]
+fn a_tick_that_asked_still_asks_after_the_next_look() {
+    let mut was = calm_less(1, "one");
+    was["brief"]["irreversible"] = json!(true);
+    // The same questions, and one more that goes without an answer.
+    for now in [calm_less(1, "one"), calm(1, "one")] {
+        let mut a = paged(home(vec![was.clone(), ask(2, "two", "B?")]));
+        later(&mut a, KeyCode::Char('1'));
+        say(&mut a, "only on phones");
+        press(&mut a, KeyCode::Esc);
+        reread(&mut a, vec![now, ask(2, "two", "B?")]);
+        for _ in 0..2 {
+            later(&mut a, KeyCode::Enter);
+        }
+        assert!(a.assistant.confirming(), "{}", screen(&a, 120, 40));
+    }
+}
+
+#[test]
+fn taking_a_decision_off_the_list_keeps_the_words_that_came_back() {
+    let mut a = paged(home(vec![ask(1, "one", "A?")]));
+    say(&mut a, "after lunch");
+    later(&mut a, KeyCode::Enter);
+    let text = sent_text(&held_out(&mut a));
+    not_reached(&mut a, 1, &text);
+    assert_eq!(
+        later(&mut a, KeyCode::Char('x')),
+        Action::AssistantDismiss(1)
+    );
+    let said = a.assistant_unsent();
+    assert!(said.iter().any(|l| l.contains("after lunch")), "{said:?}");
+}
+
+#[test]
+fn a_tick_whose_question_went_asks_no_more() {
+    let mut a = paged(home(vec![two_things(1, "one"), ask(2, "two", "B?")]));
+    later(&mut a, KeyCode::Tab);
+    say(&mut a, "teal");
+    press(&mut a, KeyCode::Esc);
+    let mut v = calm(1, "one");
+    let lid = two_things(1, "one")["brief"]["parts"][1].clone();
+    v["brief"]["parts"][1] = lid;
+    reread(&mut a, vec![v, ask(2, "two", "B?")]);
+    for _ in 0..2 {
+        later(&mut a, KeyCode::Enter);
+    }
+    assert!(!a.assistant.confirming());
+    assert_eq!(held_out(&mut a), [answer(1, "Lid colour: teal")]);
+}
