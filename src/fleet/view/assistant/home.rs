@@ -11,8 +11,8 @@ use super::brief::Rec;
 use super::rich::CardLines;
 use super::sends::Way;
 use super::{
-    budget_text, clock, one_line, option_label, risk_tag, suggestion_text, AItem, App, Budget,
-    ProjectRow, Scope, Sel,
+    budget_text, clock, is_draft, one_line, option_label, risk_tag, suggestion_text, AItem, App,
+    Budget, Open, ProjectRow, Scope, Sel,
 };
 use crate::config::{Care, Level};
 use crate::fleet::proto::FleetSession;
@@ -112,6 +112,24 @@ impl Has<'_> {
             }
         }
         t
+    }
+
+    /// `1 PR failing`, in red: its open pull requests with a failed check. A draft's are its
+    /// session's to mend.
+    pub fn failing(&self) -> Option<String> {
+        let mut urls = HashSet::new();
+        for s in &self.sessions {
+            for p in Open::of(s).prs {
+                if p.checks_failed > 0 && !is_draft(&p) {
+                    urls.insert(p.url);
+                }
+            }
+        }
+        match urls.len() {
+            0 => None,
+            1 => Some("1 PR failing".into()),
+            n => Some(format!("{n} PRs failing")),
+        }
     }
 
     pub fn oldest(&self) -> Option<u64> {
@@ -366,15 +384,20 @@ impl App {
 
     /// What needs the owner in a project, after its name: the count in amber, then what is
     /// ready to agree with, or why the only one is always the owner's.
-    fn home_counts(&self, h: &Has, wide: bool, now_ms: u64) -> Vec<Span<'static>> {
+    /// In at most `room` columns where it can: what is to check goes first, then the answers.
+    fn home_counts(&self, h: &Has, wide: bool, room: usize, now_ms: u64) -> Vec<Span<'static>> {
         let grey = Style::new().fg(GREY);
         let amber = Style::new().fg(AMBER);
+        let used = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
+        let failing = h.failing();
+        let failing = failing.map(|t| Span::styled(t, Style::new().fg(RED)));
         let mut out = vec![Span::styled(decisions(h.decisions.len()), amber)];
         let (ready, guesses) = self.assistant_answers(h.decisions.iter().copied(), now_ms);
         let tag = match h.decisions.as_slice() {
             [one] => real_risk(one),
             _ => None,
         };
+        let risk = tag.is_some();
         if let Some(t) = tag {
             out.push(Span::styled(" · ", grey));
             out.push(Span::styled(t, Style::new().fg(RED)));
@@ -395,11 +418,18 @@ impl App {
                 out.push(Span::styled(format!(" · {guesses} {s}"), grey));
             }
         }
+        if let Some(f) = failing {
+            if used(&out) + 3 + f.width() > room && !risk {
+                out.truncate(1);
+            }
+            out.push(Span::styled(" · ", grey));
+            out.push(f);
+        }
         if !h.to_check.is_empty() {
-            out.push(Span::styled(
-                format!(" · {} to check", h.to_check.len()),
-                grey,
-            ));
+            let t = format!(" · {} to check", h.to_check.len());
+            if h.failing().is_none() || used(&out) + t.chars().count() <= room {
+                out.push(Span::styled(t, grey));
+            }
         }
         out
     }
@@ -632,12 +662,15 @@ impl App {
             /// A blank line that goes first when the rows are short.
             blank: bool,
             lines: Vec<Line<'static>>,
+            /// Under its first line, only where nothing scrolls off for it.
+            if_room: Option<Line<'static>>,
         }
         let plain = |line: Line<'static>| Unit {
             sel: None,
             needs: false,
             blank: false,
             lines: vec![line],
+            if_room: None,
         };
         let mut units: Vec<Unit> = Vec::new();
         for profile in &profiles {
@@ -707,14 +740,34 @@ impl App {
                         name_style,
                     ),
                 ];
-                if needs {
-                    left.extend(self.home_counts(h, wide, now_ms));
+                let not_sent = (h.not_sent > 0).then(|| format!("{} not sent", h.not_sent));
+                let wait = age(now_ms, h.oldest());
+                let end = if wide {
+                    sessions_at
                 } else {
-                    left.push(Span::styled(self.home_quiet(k, h), grey));
+                    edge.saturating_sub(wait.chars().count())
+                };
+                let after = 1 + not_sent.as_ref().map_or(0, |t| t.len() + 3);
+                let room = end.saturating_sub(name_w + 2 + after);
+                if needs {
+                    left.extend(self.home_counts(h, wide, room, now_ms));
+                } else {
+                    let quiet = self.home_quiet(k, h);
+                    let failing = h.failing();
+                    let alone = failing
+                        .as_ref()
+                        .is_some_and(|f| f.chars().count() + 3 + quiet.chars().count() > room);
+                    if let Some(f) = failing {
+                        left.push(Span::styled(f, Style::new().fg(RED)));
+                    }
+                    if !alone {
+                        let sep = if h.failing().is_some() { " · " } else { "" };
+                        left.push(Span::styled(format!("{sep}{quiet}"), grey));
+                    }
                 }
-                if h.not_sent > 0 {
+                if let Some(t) = not_sent {
                     left.push(Span::styled(" · ", grey));
-                    left.push(Span::styled(format!("{} not sent", h.not_sent), amber));
+                    left.push(Span::styled(t, amber));
                 }
                 let t = h.tally();
                 let sessions = match (t.total, t.working) {
@@ -730,21 +783,35 @@ impl App {
                     level.push(Span::styled(" · ", grey));
                     level.push(Span::raw(s));
                 }
-                let wait = age(now_ms, h.oldest());
                 let mut lines = vec![columns(left, sessions, level, wait)];
-                // One that needs nothing keeps to its line, unless the cursor is on it.
-                if wide && (needs || selected) {
-                    let standing = self.standing_of(k, h, now_ms);
-                    lines.extend(standing.map(|s| s.home_line(edge)));
+                let preview = if selected {
+                    self.home_preview(h, edge, now_ms)
+                } else {
+                    None
+                };
+                // One that needs nothing keeps to its line, unless the cursor is on it. Under the
+                // cursor an old sentence gives way to the topics, which are current.
+                let standing = if needs || selected {
+                    self.standing_of(k, h, now_ms)
+                        .filter(|s| s.dated.is_none() || preview.is_none())
+                } else {
+                    None
+                };
+                let mut if_room = None;
+                match standing {
+                    Some(s) if wide => lines.push(s.home_line(edge)),
+                    Some(s) if selected && s.dated.is_none() => {
+                        if_room = Some(s.short_line(edge));
+                    }
+                    _ => {}
                 }
-                if selected {
-                    lines.extend(self.home_preview(h, edge, now_ms));
-                }
+                lines.extend(preview);
                 units.push(Unit {
                     sel: Some(sel),
                     needs,
                     blank: false,
                     lines,
+                    if_room,
                 });
             }
             let handled: usize = mine.iter().map(|k| has[*k].handled.len()).sum();
@@ -765,6 +832,14 @@ impl App {
         let tall = |u: &[Unit]| u.iter().map(|u| u.lines.len()).sum::<usize>();
         if tall(&units) > room {
             units.retain(|u| !u.blank);
+        }
+        if tall(&units) < room {
+            if let Some((u, l)) = units
+                .iter_mut()
+                .find_map(|u| u.if_room.take().map(|l| (u, l)))
+            {
+                u.lines.insert(1, l);
+            }
         }
         let (mut from, mut to) = (0, units.len());
         if tall(&units) > room {

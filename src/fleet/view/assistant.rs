@@ -1572,6 +1572,26 @@ pub fn clock(ms: u64) -> String {
     format!("{:02}:{:02}", at.hour(), at.minute())
 }
 
+/// `as of 13:40`, with the day where that is not today.
+pub fn as_of(ms: u64, now_ms: u64) -> String {
+    let day = |ms: u64| {
+        let at = time::OffsetDateTime::from_unix_timestamp((ms / 1000) as i64)
+            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        at.to_offset(crate::analytics::local_offset(at)).date()
+    };
+    let (then, today) = (day(ms), day(now_ms));
+    let when = clock(ms);
+    if then == today {
+        format!("as of {when}")
+    } else if Some(then) == today.previous_day() {
+        format!("as of yesterday {when}")
+    } else {
+        let month = then.month().to_string();
+        let month: String = month.chars().take(3).collect();
+        format!("as of {} {month} {when}", then.day())
+    }
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

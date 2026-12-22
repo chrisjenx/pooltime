@@ -1422,13 +1422,22 @@ impl App {
         let least = if !wide || height < SHORT { 2 } else { 1 };
         let mut blocks = Vec::new();
         // The two lines of each without the room between them come before one line each.
-        let forms = [(0, true), (0, false), (1, true), (2, true)];
-        for (form, airy) in forms {
+        // Of the two lines on where the project stands, what moves goes before the decisions lose
+        // theirs, and where it stands before one is out of sight.
+        let forms = [
+            (0, true, 2),
+            (0, false, 2),
+            (0, false, 1),
+            (1, true, 1),
+            (1, true, 0),
+            (2, true, 0),
+        ];
+        for (form, airy, lines) in forms {
             if form > least || (form == 0 && !wide) {
                 continue;
             }
             d = Drawn::default();
-            self.page_head(&mut d, h, width, form, now_ms);
+            self.page_head(&mut d, h, width, (form, lines), now_ms);
             blocks = self.page_blocks(width, form, now_ms, now);
             if !airy {
                 let decision = |b: &Block| matches!(b.sel, Some(Sel::Item(_)));
@@ -1514,8 +1523,16 @@ impl App {
         d
     }
 
-    /// The title, the facts and the heading of the decisions.
-    fn page_head(&self, d: &mut Drawn, h: &Has, width: usize, form: u8, now_ms: u64) {
+    /// The title, the facts (or the first `lines` of where the project stands) and the heading of
+    /// the decisions.
+    fn page_head(
+        &self,
+        d: &mut Drawn,
+        h: &Has,
+        width: usize,
+        (form, lines): (u8, usize),
+        now_ms: u64,
+    ) {
         let Some(p) = &self.assistant.page else {
             return;
         };
@@ -1628,19 +1645,22 @@ impl App {
         );
         let settled = open.is_empty();
         let key = (p.profile.clone(), p.project.clone());
-        // With nothing left to decide, what is old says less than the facts.
-        let standing = self
-            .standing_of(&key, h, now_ms)
-            .filter(|s| !settled || s.old.is_none());
+        // A narrow page has the facts: the sentence is on the first screen.
+        let standing = self.standing_of(&key, h, now_ms).filter(|_| wide);
         match standing {
+            // The rule above is room enough.
+            Some(_) if lines == 0 => {}
             Some(s) => {
-                for l in s.page_lines(edge) {
+                for l in s.page_lines(edge, lines) {
                     d.line(l, None);
                 }
+                d.line(Line::raw(""), None);
             }
-            None => page_facts(d, h, edge),
+            None => {
+                page_facts(d, h, edge);
+                d.line(Line::raw(""), None);
+            }
         }
-        d.line(Line::raw(""), None);
         if p.order.is_empty() {
             return;
         }
@@ -2425,10 +2445,7 @@ fn page_facts(d: &mut Drawn, h: &Has, edge: usize) {
                 _ => format!("#{} {}", p.number, pr_state(p)),
             })
             .collect();
-        d.line(
-            fact("Open", fit_parts(&text, edge.saturating_sub(11))),
-            None,
-        );
+        d.line(fact("PRs", fit_parts(&text, edge.saturating_sub(11))), None);
     }
 }
 
