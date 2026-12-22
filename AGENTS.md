@@ -37,6 +37,10 @@ harness against bro (needs `bun` and a bro-cli checkout; not part of CI), see `h
 cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
+When you change the Assistant's judge (its prompt, schema, seeded rules, stall detector or send
+rules), measure it with `scripts/assistant-backtest/` (see its README; needs the owner's transcripts
+and uses the subscription, so not part of CI).
+
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on macOS and Linux
 (arm64 and x86_64).
 
