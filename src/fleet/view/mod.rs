@@ -635,6 +635,13 @@ fn ui_turns(
                     async move { c.pin(&id, pinned).await },
                 );
             }
+            Action::Automated(s, on) => {
+                let c = client.clone();
+                let id = s.info.session_id.clone();
+                spawn_change(rt, tx, s, "tag", None, async move {
+                    c.set_automated(&id, on).await
+                });
+            }
             Action::Respawn(s) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
@@ -885,6 +892,7 @@ fn refuse_offline(action: Action) -> Result<Action, String> {
         | Action::Pin(s, _)
         | Action::Respawn(s)
         | Action::Rename(s, _)
+        | Action::Automated(s, _)
         | Action::MovePin(s, _)
         | Action::Reply(s, _, _) => Some(s).filter(offline),
         Action::Move { session, .. } | Action::AbortMove { session, .. } => {

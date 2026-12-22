@@ -401,7 +401,8 @@ real `$HOME`, `~/.claude*` or a real process other than its own children.
    sessions started the same day with the same name apart), visible to a person at the machine,
    not in `~/.pooltime`.
 3. **A Completed (not removed) session whose PR merged loses its worktree** after 30 min quiet,
-   unless pinned. The session stays listed (never an automatic `claude rm`).
+   unless pinned. The session stays listed (never an automatic `claude rm`). Automated sessions are the exception:
+   see `2026-12-21-automated-sessions-design.md`.
 4. **Folder limits:** deleted 7 days after the session finishes (shorter by tier later), then 2 days
    in `<sessions_root>/.trash/` before the final delete.
 5. **Unmerged removal tiers:** yes. Pushed branch (on a remote) 30 d, local-only branch 30 d,

@@ -1232,6 +1232,9 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
     {
         return;
     }
+    if state.registry().automated(session_id).is_some() {
+        return;
+    }
     let snap = state.snapshot();
     let profile_label = snap
         .sessions
@@ -1365,6 +1368,9 @@ pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
     let Some(sender) = state.push.sender.as_ref() else {
         return;
     };
+    if state.registry().automated(&rec.session_id).is_some() {
+        return;
+    }
     let notice = move_notice(rec, state.push.cfg.include_names);
     let mut sender = sender.lock().await;
     let Sender {
@@ -2270,6 +2276,40 @@ mod tests {
             ..Settings::default()
         };
         FleetState::new(auth, settings)
+    }
+
+    #[tokio::test]
+    async fn an_automated_session_sends_no_held_or_moved_push() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), &fake, true, |_| {});
+        report(
+            &state,
+            vec![
+                info("s1", SessionState::Blocked, "claude-work", "Work"),
+                info("s2", SessionState::Blocked, "claude-work", "Work"),
+            ],
+        );
+        state.tag("s1", Some(Default::default())).unwrap();
+        let rec = |id: &str| -> crate::fleet::server::moves::MoveRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "session_id": id, "from": "mini-1", "to": "mini-2", "state": "done",
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        held(&state, "s1", "worker").await;
+        moved(&state, &rec("s1")).await;
+        // Sent in order: anything for s1 would be here before these.
+        held(&state, "s2", "mine").await;
+        moved(&state, &rec("s2")).await;
+        fake.wait_for(2).await;
+        let sessions: Vec<_> = fake
+            .messages()
+            .iter()
+            .map(|m| m["data"]["session"].clone())
+            .collect();
+        assert_eq!(sessions, ["s2", "s2"]);
     }
 
     #[tokio::test]

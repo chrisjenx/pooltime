@@ -72,19 +72,23 @@ interface Notifier {
  * Turns the stream of snapshots into "started waiting" alerts: a session that is blocked now and
  * was not blocked (or not there) in the previous snapshot. The first snapshot after a (re)connect
  * only sets the baseline, so reconnecting never re-alerts sessions that were already waiting, and
- * a session that stops waiting clears its notification.
+ * a session that stops waiting clears its notification. An automated session never alerts (its
+ * answer comes from elsewhere), and untagging one that waits is no news.
  */
 class WaitingWatcher {
-    private var known: Map<String, SessionState>? = null
+    /** Each session's wait: whether it is blocked, and whether that is the owner's to hear of. */
+    private class Wait(val blocked: Boolean, val alerts: Boolean)
+
+    private var known: Map<String, Wait>? = null
 
     /** Alerts for [snap], and the ids whose waiting ended. */
     fun next(snap: Snapshot): Pair<List<WaitingAlert>, List<String>> {
-        val now = snap.sessions.associate { it.sessionId to it.state }
+        val now = snap.sessions.associate { it.sessionId to (it.state == SessionState.Blocked).let { b -> Wait(b, b && it.automated == null) } }
         val before = known
         known = now
         if (before == null) return emptyList<WaitingAlert>() to emptyList()
-        val started = snap.sessions.filter { it.state == SessionState.Blocked && before[it.sessionId] != SessionState.Blocked }
-        val ended = before.filter { (id, st) -> st == SessionState.Blocked && now[id] != SessionState.Blocked }.keys.toList()
+        val started = snap.sessions.filter { now.getValue(it.sessionId).alerts && before[it.sessionId]?.blocked != true }
+        val ended = before.filter { (id, w) -> w.alerts && now[id]?.alerts != true }.keys.toList()
         return started.map { alertOf(it, snap) } to ended
     }
 
@@ -193,7 +197,7 @@ class WaitingNotifications(
                         val shown = foreground.value
                         if (shown && sweep) {
                             sweep = false
-                            notifier.clearAllBut(snap.sessions.filter { it.state == SessionState.Blocked }.map { it.sessionId }.toSet())
+                            notifier.clearAllBut(snap.sessions.filter { it.state == SessionState.Blocked && it.automated == null }.map { it.sessionId }.toSet())
                         }
                         if (!notificationsOn()) return@collect
                         val fresh = started.filter { it.sessionId != viewing }

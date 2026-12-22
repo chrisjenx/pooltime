@@ -405,6 +405,13 @@ fn snapshot() -> Snapshot {
         ..Activity::default()
     });
 
+    let mut automated = session("mini-1", 14, "feedback item", app, SessionState::Done);
+    automated.info.finished_at = Some(T - MIN);
+    automated.info.detail = Some("asked in the thread".into());
+    automated.info.automated = Some(pooltime::fleet::proto::Automated {
+        waiting_on: Some("chat".into()),
+        ..Default::default()
+    });
     let mut offline = session(
         "mini-2",
         40,
@@ -417,7 +424,7 @@ fn snapshot() -> Snapshot {
         machines: vec![mini1, mini2],
         sessions: vec![
             working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
-            scheduled, background, idle,
+            scheduled, background, idle, automated,
         ],
         // As an older server sends it: the fixture predates server capabilities.
         server_capabilities: vec![],

@@ -161,6 +161,15 @@ data class PrInfo(
     @SerialName("checks_pending") val checksPending: Int = 0,
 )
 
+/** An automated session's tag ([FleetSession.automated]). */
+@Serializable
+data class Automated(
+    /** Where the answer it waits for comes from (`Slack`): kept until the session clears it. */
+    @SerialName("waiting_on") val waitingOn: String? = null,
+    /** Why it couldn't be removed once finished. */
+    val kept: String? = null,
+)
+
 /** A session as the server lists it: the machine holding it plus `SessionInfo` (flattened). */
 @Serializable
 data class FleetSession(
@@ -208,6 +217,8 @@ data class FleetSession(
      * Null for live sessions and from older servers.
      */
     @SerialName("offline_since") val offlineSince: Long? = null,
+    /** Set on a session tagged automated: started by a schedule or another session, not by the owner. */
+    val automated: Automated? = null,
     /**
      * Bytes on disk of the folder of its own a session with no project runs in, once measured;
      * null for sessions in a repo and from older agents.
@@ -484,6 +495,9 @@ data class Snapshot(
 
 /** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */
 object ServerCapability {
+    /** Keeps sessions' automated tags (`/fleet/v1/sessions/{id}/automated`). */
+    const val AUTOMATED = "automated"
+
     /** Pairs port tunnels (`/fleet/v1/tunnels`). */
     const val TUNNEL = "tunnel"
 

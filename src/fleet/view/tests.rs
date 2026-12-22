@@ -6339,6 +6339,33 @@ mod assistant {
         }
 
         #[test]
+        fn home_leaves_automated_sessions_out_of_a_projects_counts() {
+            let mut a = home(vec![]);
+            let mut snap = a.snap.clone();
+            for s in &mut snap.sessions[..2] {
+                s.info.project = "o/blog".into();
+                s.info.state = SessionState::Working;
+            }
+            a.set_snapshot(snap.clone());
+            let line = |a: &App| {
+                let lines = lines_of(a, 120, 40);
+                lines.into_iter().find(|l| l.contains("blog"))
+            };
+            assert!(line(&a).unwrap().contains("2 working"), "{:?}", line(&a));
+            snap.sessions[0].info.automated = Some(Default::default());
+            a.set_snapshot(snap.clone());
+            assert!(line(&a).unwrap().contains("1 working"), "{:?}", line(&a));
+            // Its page says the same.
+            press(&mut a, KeyCode::Enter);
+            let page = screen(&a, 120, 40);
+            assert!(page.contains("Sessions  1: 1 working"), "{page}");
+            press(&mut a, KeyCode::Esc);
+            snap.sessions[1].info.automated = Some(Default::default());
+            a.set_snapshot(snap);
+            assert_eq!(line(&a), None);
+        }
+
+        #[test]
         fn home_groups_items_by_profile_and_project() {
             let mut a = on_app();
             let mut other = ask(2, "two", "B?");
@@ -10485,4 +10512,38 @@ mod assistant_settings {
         }
         follower.abort();
     }
+}
+
+#[test]
+fn the_automated_group_shows_folded_with_what_is_inside() {
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.server_capabilities = vec!["automated".into()];
+    let auto = |name: &str, state, text: &str| {
+        let mut s = sess("mini-1", name, state, 600, text);
+        s.info.automated = Some(Default::default());
+        s
+    };
+    snap.sessions.extend([
+        auto("item 1", SessionState::Blocked, "asked in the thread"),
+        auto("item 2", SessionState::Working, "fixing"),
+        auto("item 3", SessionState::Done, "fixed"),
+    ]);
+    a.set_snapshot(snap);
+    let text = screen(&a, 120, 40);
+    assert!(
+        text.contains("Automated 3 · 1 waiting · 1 working · 1 completed"),
+        "{text}"
+    );
+    assert!(text.contains(" · 3 automated"), "{text}");
+    assert!(!text.contains("item 1"), "{text}");
+    a.help = true;
+    assert!(screen(&a, 120, 40).contains("opt+a to mark automated"));
+    a.help = false;
+    a.collapsed.clear();
+    let open = screen(&a, 120, 40);
+    assert!(
+        open.contains("item 1") && open.contains("asked in the thread"),
+        "{open}"
+    );
 }

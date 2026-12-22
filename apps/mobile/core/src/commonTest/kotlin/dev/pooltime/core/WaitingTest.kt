@@ -34,6 +34,32 @@ class WaitingTest {
     }
 }
 
+class WaitingAutomatedTest {
+    private fun s(state: SessionState, automated: Boolean) = Snapshot(
+        sessions = listOf(
+            FleetSession(
+                machine = "mini-1",
+                sessionId = "a",
+                name = "worker",
+                state = state,
+                automated = if (automated) dev.pooltime.core.proto.Automated() else null,
+            ),
+        ),
+    )
+
+    @Test
+    fun an_automated_session_never_alerts_and_tagging_one_clears_its_alert() {
+        val w = WaitingWatcher()
+        w.next(s(SessionState.Working, true))
+        assertEquals(0, w.next(s(SessionState.Blocked, true)).first.size)
+        // Untagged while it waits: no news.
+        assertEquals(0, w.next(s(SessionState.Blocked, false)).first.size)
+        w.next(s(SessionState.Working, false))
+        assertEquals(1, w.next(s(SessionState.Blocked, false)).first.size)
+        assertEquals(listOf("a"), w.next(s(SessionState.Blocked, true)).second)
+    }
+}
+
 class WaitingGroupTest {
     private fun s(id: String, label: String?) =
         FleetSession(machine = "mini-1", sessionId = id, name = "fix $id", state = SessionState.Blocked, profileLabel = label)

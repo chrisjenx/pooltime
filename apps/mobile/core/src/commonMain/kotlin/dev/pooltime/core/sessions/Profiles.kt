@@ -60,8 +60,8 @@ fun profileCounts(snap: Snapshot): List<ProfileCount> {
         ProfileCount(
             p.id,
             p.label ?: p.id,
-            needYou = shown.count { stateGroup(it) == Group.NeedsInput },
-            working = shown.count { stateGroup(it) == Group.Working },
+            needYou = shown.count { groupOf(it) != Group.Automated && stateGroup(it) == Group.NeedsInput },
+            working = shown.count { groupOf(it) != Group.Automated && stateGroup(it) == Group.Working },
         )
     }
 }

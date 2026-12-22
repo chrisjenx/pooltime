@@ -629,13 +629,20 @@ all profiles, then each profile the fleet knows, then all again.
 `Ctrl+S` cycles through three screens:
 
 - **State**: Pinned, Needs input, Working, Completed, Idle, Scheduled (see
-  [What a session is doing](#what-a-session-is-doing)).
+  [What a session is doing](#what-a-session-is-doing)), then Automated.
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
 - **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
   in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
   the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
+
+Sessions tagged [automated](#automated-sessions-fleet_tag) list in one Automated group, after the
+others and folded at first, in the State and Folder screens. They stay there while they wait for an
+answer, since it comes from elsewhere. The folded header says what is inside (`Automated 9 · 2 waiting ·
+5 working · 2 completed`), the counts at the top leave them out (`9 automated`), and a search shows
+matches inside it. `Alt+A` tags the selected session, or makes a tagged one yours again. Pinned ones
+stay under Pinned, and those on an offline machine under Offline. The header offers no "remove all".
 
 ### What a session is doing
 
@@ -688,6 +695,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
 | `Ctrl+R` | rename |
 | `Ctrl+T` | pin or unpin |
+| `Alt+A` | mark the session automated, or yours again |
 | `Ctrl+L` | respawn the session on its machine's installed Claude Code ([Sessions on an older Claude Code](#sessions-on-an-older-claude-code)) |
 | `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it |
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
@@ -4501,7 +4509,7 @@ including ones that run without prompts. See the trust note below.
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, and `fleet_move` (below). Files and apps go between machines over SSH
+tools, and `fleet_move` and `fleet_tag` (below). Files and apps go between machines over SSH
 ([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
 a call to one answers with that pointer.
@@ -4511,7 +4519,8 @@ a call to one answers with that pointer.
 - `fleet_start`: starts a session. The tool and the fleet rule tell sessions that when you say a
   new, different or separate session you mean this, and that a subagent, subworker or background
   agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
-  `machine` and `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's
+  `machine`, `model`, `automated` and `started_by` are optional (the last two:
+  [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
@@ -4527,6 +4536,41 @@ a call to one answers with that pointer.
 Both take `session`: the session id `fleet_start` answered, its job id, or its exact name (when
 only one session has it). This lets a session clean up after the ones it started, for example
 removing a helper once its pull request is merged.
+
+### Automated sessions: `fleet_tag`
+
+A session that runs on a schedule and the sessions it starts can be tagged automated, so they list
+apart from yours. Nothing is guessed: a session nobody tagged is yours. A session is tagged by:
+
+- `fleet_tag { session, automated, waiting_on }`: tags any session in the same profile, the caller
+  included (`automated: false` untags it). `session` is its id, job id or exact name; one just
+  started with `claude --bg` is waited for, up to 15 seconds, until its machine lists it.
+  `waiting_on` alone tags nothing: it only changes a session that is tagged already.
+- `fleet_start` with `automated: true`, or with `started_by` naming a session that is tagged.
+- a view: `POST /fleet/v1/sessions/{id}/automated` with `{"automated": true}`.
+
+A session you untag from a view stays yours: `fleet_tag` can't tag it again, only a view can.
+
+`waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
+session sets it before it waits and clears it (`""`) once answered.
+
+The server removes a tagged session (`claude rm`) once it has been done or stopped for 30 minutes
+with nothing keeping it. The 30 minutes start again when something did (a hold cleared, a pin taken
+off, a pull request merged, a tag set long after it finished) and when the fleet server restarts.
+It stays while it is pinned, moving, asking something, waiting on something, running or scheduled
+work, or has a pull request that is open or can't be looked up. A failed session stays, and so does
+one that has had a repeating schedule (the one that starts the others), even once that schedule is
+gone. A loop that sets its own next wake-up counts as one. The machine looks again right before it
+removes one, so a session just woken up, sent a message or finished again since stays. When Claude
+Code refuses (commits on no remote), the session stays and says why; it is tried again only after it
+has worked again. A removal that fails any other way (no answer, a timeout) is tried again an hour
+later. Only machines on this version or later are asked.
+
+Tagged sessions send no phone pushes, and the Assistant leaves them alone: it doesn't look at them,
+answer them or count them under "need you".
+
+The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
+tag of a session no machine has listed for 90 days is forgotten.
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 

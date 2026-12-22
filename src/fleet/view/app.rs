@@ -15,7 +15,7 @@ use super::model::{
 };
 use crate::config::{Care, Level};
 use crate::fleet::proto::{
-    capability, server_capability, FleetSession, SessionInfo, SessionState, Snapshot,
+    capability, server_capability, Automated, FleetSession, SessionInfo, SessionState, Snapshot,
 };
 use crate::util::now_ms;
 
@@ -110,6 +110,8 @@ pub enum Action {
     /// Restart it on its machine's installed Claude Code.
     Respawn(FleetSession),
     Rename(FleetSession, String),
+    /// Tag the session automated (`true`) or untag it.
+    Automated(FleetSession, bool),
     /// New `stateOrder` stamps, one per session.
     Reorder(Vec<(FleetSession, u64)>),
     /// Move a pinned session to this place in its machine's pin list.
@@ -369,6 +371,9 @@ struct FileLookups {
 #[derive(Default)]
 struct Pending {
     pins: HashMap<String, (bool, Instant)>,
+    /// The tag wanted, and the one it replaces (put back when the fleet refuses).
+    automated: HashMap<String, (Option<Automated>, Instant)>,
+    untagged: HashMap<String, Option<Automated>>,
     names: HashMap<String, (String, Instant)>,
     orders: HashMap<String, (u64, Instant)>,
     pin_orders: HashMap<String, (u32, Instant)>,
@@ -502,7 +507,7 @@ impl App {
             mode: ViewMode::default(),
             before_assistant: ViewMode::default(),
             assistant: assistant::State::default(),
-            collapsed: HashSet::new(),
+            collapsed: HashSet::from([GroupKey::State(super::model::Group::Automated)]),
             status: None,
             tick: 0,
             page: 10,
@@ -803,6 +808,8 @@ impl App {
         let all = &mut self.snap.sessions;
         let p = &mut self.pending;
         keep_pending(&mut p.pins, all, now, |i| &mut i.pinned);
+        keep_pending(&mut p.automated, all, now, |i| &mut i.automated);
+        p.untagged.retain(|id, _| p.automated.contains_key(id));
         keep_pending(&mut p.names, all, now, |i| &mut i.name);
         keep_pending(&mut p.orders, all, now, |i| &mut i.order);
         keep_pending(&mut p.pin_orders, all, now, |i| &mut i.pin_order);
@@ -1515,6 +1522,26 @@ impl App {
         Action::Pin(s, want)
     }
 
+    /// Alt+A: tag the selected session automated, or untag it.
+    fn toggle_automated(&mut self, now: Instant) -> Action {
+        let Some(s) = self.selected_session().cloned() else {
+            return Action::None;
+        };
+        if !self.can_automate() {
+            let why = "the fleet server can't mark sessions automated: update pooltime there";
+            self.set_status(why, true, now);
+            return Action::None;
+        }
+        let (id, had) = (s.info.session_id.clone(), s.info.automated.clone());
+        let want = had.is_none();
+        let tag = want.then(Automated::default);
+        self.pending.untagged.insert(id.clone(), had);
+        self.pending.automated.insert(id, (tag, now));
+        self.apply_pending(now);
+        self.fix_selection();
+        Action::Automated(s, want)
+    }
+
     /// A change to the session's place is being sent only now (reorders wait for the keys to
     /// stop): show it until the fleet reports it, for a full grace from here.
     pub fn hold_place(&mut self, session_id: &str, now: Instant) {
@@ -1534,6 +1561,8 @@ impl App {
     pub fn change_failed(&mut self, session_id: &str) {
         let p = &mut self.pending;
         let pin = p.pins.remove(session_id);
+        p.automated.remove(session_id);
+        let tag = p.untagged.remove(session_id);
         p.names.remove(session_id);
         p.orders.remove(session_id);
         p.pin_orders.remove(session_id);
@@ -1547,6 +1576,12 @@ impl App {
                 .find(|s| s.info.session_id == session_id)
             {
                 s.info.pinned = !want;
+            }
+        }
+        if let Some(had) = tag {
+            let all = self.snap.sessions.iter_mut();
+            for s in all.filter(|s| s.info.session_id == session_id) {
+                s.info.automated = had.clone();
             }
         }
         self.fix_selection();
@@ -2058,6 +2093,7 @@ impl App {
                 Action::None
             }
             KeyCode::Char('t') if ctrl => self.toggle_pin(now),
+            KeyCode::Char('a') if alt => self.toggle_automated(now),
             KeyCode::Char('l') if ctrl => match self.selected_session().cloned() {
                 Some(s) if self.can_respawn() => Action::Respawn(s),
                 Some(_) => {
@@ -2829,6 +2865,14 @@ impl App {
             .server_capabilities
             .iter()
             .any(|c| c == server_capability::MOVE)
+    }
+
+    /// The fleet server keeps automated tags: with an older one alt+a is hidden.
+    pub fn can_automate(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::AUTOMATED)
     }
 
     /// The fleet server respawns sessions: with an older one ctrl+l is hidden.
@@ -3663,7 +3707,7 @@ mod tests {
             now,
         );
         assert!(matches!(act, Action::Attach(s) if s.info.session_id == odd));
-        assert!(a.collapsed.is_empty());
+        assert!(!a.collapsed.contains(&GroupKey::State(Group::Working)));
     }
 
     #[test]
@@ -5292,6 +5336,48 @@ mod tests {
         assert!(matches!(act, Action::Pin(_, true)));
         a.handle_key(ctrl('t'), now);
         assert!(!a.snap.sessions[1].info.pinned);
+    }
+
+    #[test]
+    fn alt_a_tags_and_untags_and_automated_starts_folded() {
+        let (mut a, now) = (app(), Instant::now());
+        a.snap.server_capabilities = vec!["automated".into()];
+        a.select(&RowId::session("2"));
+        let act = a.handle_key(alt(KeyCode::Char('a')), now);
+        assert!(matches!(&act, Action::Automated(s, true) if s.info.session_id == "2"));
+        assert!(!a.session_ids().contains(&"2".to_owned()), "folded away");
+        assert_ne!(a.selected, sid("2"));
+        // A snapshot from before the server saw the tag does not undo it; a refusal does.
+        let mut stale = a.snap.clone();
+        stale.sessions[1].info.automated = None;
+        a.set_snapshot(stale);
+        assert!(a.snap.sessions[1].info.automated.is_some());
+        a.change_failed("2");
+        assert!(a.session_ids().contains(&"2".to_owned()));
+        // Unfolded, the same key untags it, and a refusal then keeps its hold.
+        let held = crate::fleet::proto::Automated {
+            waiting_on: Some("chat".into()),
+            ..Default::default()
+        };
+        a.snap.sessions[1].info.automated = Some(held.clone());
+        a.select(&RowId::Header(GroupKey::State(Group::Automated)));
+        a.handle_key(key(KeyCode::Enter), now);
+        a.select(&RowId::session("2"));
+        let act = a.handle_key(alt(KeyCode::Char('a')), now);
+        assert!(matches!(&act, Action::Automated(_, false)));
+        assert_eq!(a.snap.sessions[1].info.automated, None);
+        a.change_failed("2");
+        assert_eq!(a.snap.sessions[1].info.automated, Some(held));
+    }
+
+    #[test]
+    fn alt_a_on_an_older_server_says_it_needs_a_newer_one() {
+        let (mut a, now) = (app(), Instant::now());
+        a.select(&RowId::session("2"));
+        assert_eq!(a.handle_key(alt(KeyCode::Char('a')), now), Action::None);
+        assert!(a.snap.sessions[1].info.automated.is_none());
+        let said = a.status.as_ref().unwrap();
+        assert!(said.error && said.text.contains("update pooltime there"));
     }
 
     #[test]
