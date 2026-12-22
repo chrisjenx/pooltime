@@ -4615,6 +4615,12 @@ apart from yours. Nothing is guessed: a session nobody tagged is yours. A sessio
 - `fleet_start` with `automated: true`, or with `started_by` naming a session that is tagged.
 - a view: `POST /fleet/v1/sessions/{id}/automated` with `{"automated": true}`.
 
+An automated session runs only on machines whose `--location` is
+`remote`, since the one you work at may go offline: `fleet_start` places it among those and refuses a
+`local` machine, and so does a move that a session asks for or that names no machine. With no remote
+machine to take it, it doesn't start. You can still move one to a local machine from the view. A
+session tagged only after it started stays where it is.
+
 A session you untag from a view stays yours: `fleet_tag` can't tag it again, only a view can.
 
 `waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
