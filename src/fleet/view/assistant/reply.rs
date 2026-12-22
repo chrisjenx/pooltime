@@ -187,6 +187,11 @@ impl Reply {
         self.of.iter().any(|g| g.pick.is_some())
     }
 
+    /// Whether some answer goes out as it was ticked.
+    pub fn sends_pick(&self) -> bool {
+        (self.asked().iter()).any(|g| g.pick.is_some() && g.typed().is_none())
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.has_words() && !self.has_picks()
     }
@@ -734,10 +739,14 @@ impl App {
         } else {
             g.pick = None;
         }
+        let kept = g.gone;
         // A kept one is gone with its words; what is written at closes.
         st.field = Some(Field::Say(id));
         st.stop_writing();
-        self.reply_less(id);
+        // Kept words are no part of an answer that came back: that still waits.
+        if !kept {
+            self.reply_less(id);
+        }
         true
     }
 

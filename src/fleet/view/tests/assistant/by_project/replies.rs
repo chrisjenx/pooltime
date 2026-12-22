@@ -1551,3 +1551,194 @@ fn a_change_where_nothing_is_given_says_nothing() {
     reread(&mut a, vec![calm_less(1, "one"), ask(2, "two", "B?")]);
     assert!(!screen(&a, 120, 40).contains("what it asks changed"));
 }
+
+/// Words kept here from a question that went, and an answer that came back and waits for `tab`.
+fn kept_and_back() -> App {
+    let mut a = paged(home(vec![calm(1, "one")]));
+    say(&mut a, "wait for the audit");
+    later(&mut a, KeyCode::Enter);
+    say(&mut a, "teal and wide");
+    reread(&mut a, vec![calm_less(1, "one")]);
+    press(&mut a, KeyCode::Esc);
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Enter);
+    let text = sent_text(&held_out(&mut a));
+    not_reached(&mut a, 1, &text);
+    assert!(text_of(&a).is_empty());
+    row_with(&lines_of(&a, 120, 40), "tab your answers again");
+    a
+}
+
+#[test]
+fn ctrl_c_on_kept_words_leaves_the_answer_that_came_back() {
+    let mut a = kept_and_back();
+    assert!(a.assistant_interrupt(Instant::now()));
+    assert!(!a.assistant.every_word().contains("audit"));
+    row_with(&lines_of(&a, 120, 40), "tab your answers again");
+    later(&mut a, KeyCode::Tab);
+    assert!(text_of(&a).contains("teal and wide"), "{}", text_of(&a));
+    // Taken up, it goes one question at a time, and then it is given up.
+    for _ in 0..2 {
+        assert!(a.assistant_interrupt(Instant::now()));
+    }
+    assert!(!a.assistant.every_word().contains("teal"));
+    assert_eq!(a.assistant.returned_count(), 0);
+}
+
+/// The answer nobody confirmed did arrive after the owner ticked another: that one still asks.
+#[test]
+fn a_tick_asks_also_when_it_goes_as_further_words() {
+    for card in [false, true] {
+        let mut one = ask(1, "one", "Merge #12 now?");
+        one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
+        let mut a = paged(home(vec![one, ask(2, "two", "B?")]));
+        later(&mut a, KeyCode::Char('2'));
+        later(&mut a, KeyCode::Enter);
+        if a.assistant.confirming() {
+            ch(&mut a, 'y');
+        }
+        let text = sent_text(&held_out(&mut a));
+        a.assistant_restore(1, text, "no answer".into(), true, Instant::now());
+        held_out(&mut a);
+        press(&mut a, KeyCode::Up);
+        if card {
+            press(&mut a, KeyCode::Right);
+        }
+        later(&mut a, KeyCode::Char('1'));
+        assert_eq!(text_of(&a), "Yes, merge it");
+        a.assistant_settled(1, Some(true), Instant::now());
+        later(&mut a, KeyCode::Enter);
+        let at = format!("card {card}: {}", screen(&a, 120, 40));
+        assert!(a.assistant.confirming(), "{at}");
+        assert!(a.assistant.held_text().is_none(), "{at}");
+        row_with(&lines_of(&a, 120, 40), "y merge and send · n cancel");
+        ch(&mut a, 'y');
+        let sent = held_out(&mut a);
+        assert!(
+            matches!(&sent[..], [Action::AssistantSay { text, .. }] if text == "Yes, merge it"),
+            "{at} {sent:?}"
+        );
+    }
+}
+
+/// A tick goes with its decision also where words are kept beside it: it can't go unasked.
+#[test]
+fn a_tick_beside_kept_words_goes_when_its_decision_closes() {
+    let mut a = paged(home(vec![two_things(1, "one"), ask(2, "two", "B?")]));
+    say(&mut a, "after lunch");
+    let mut one = ask(1, "one", "Merge #12 now?");
+    one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
+    reread(&mut a, vec![one, ask(2, "two", "B?")]);
+    press(&mut a, KeyCode::Esc);
+    later(&mut a, KeyCode::Char('2'));
+    later(&mut a, KeyCode::Enter);
+    if a.assistant.confirming() {
+        ch(&mut a, 'y');
+    }
+    let text = sent_text(&held_out(&mut a));
+    a.assistant_restore(1, text, "no answer".into(), true, Instant::now());
+    held_out(&mut a);
+    press(&mut a, KeyCode::Up);
+    later(&mut a, KeyCode::Char('1'));
+    assert_eq!(text_of(&a), "Yes, merge it");
+    a.assistant_settled(1, Some(true), Instant::now());
+    reread(&mut a, vec![ask(2, "two", "B?")]);
+    for _ in 0..2 {
+        later(&mut a, KeyCode::Enter);
+    }
+    assert!(held_out(&mut a).is_empty());
+    row_with(&lines_of(&a, 120, 40), "after lunch");
+}
+
+/// The answer the y/n was about is the session's now; words kept beside it must not make `y` send
+/// an empty one.
+#[test]
+fn y_sends_nothing_once_the_answer_above_it_went() {
+    let mut a = paged(home(vec![two_things(1, "one"), ask(2, "two", "B?")]));
+    later(&mut a, KeyCode::Tab);
+    say(&mut a, "teal");
+    let mut v = two_things(1, "one");
+    v["brief"]["parts"][1] = json!({"label": "Box", "ask": "Which box?", "options": ["A", "B"]});
+    reread(&mut a, vec![v, ask(2, "two", "B?")]);
+    press(&mut a, KeyCode::Esc);
+    later(&mut a, KeyCode::Char('1'));
+    for _ in 0..2 {
+        later(&mut a, KeyCode::Enter);
+    }
+    ch(&mut a, 'y');
+    let text = sent_text(&held_out(&mut a));
+    a.assistant_restore(1, text, "no answer".into(), true, Instant::now());
+    held_out(&mut a);
+    press(&mut a, KeyCode::Up);
+    later(&mut a, KeyCode::Tab);
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.confirming());
+    a.assistant_settled(1, Some(true), Instant::now());
+    ch(&mut a, 'y');
+    assert!(a.assistant.held_text().is_none());
+    assert!(held_out(&mut a).is_empty());
+    assert!(a.assistant.every_word().contains("teal"));
+}
+
+/// A number on an answer that came back lands at the questions of now.
+#[test]
+fn a_number_takes_up_what_came_back_at_the_questions_of_now() {
+    let mut a = paged(home(vec![calm_less(1, "one")]));
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Char('1'));
+    let was = text_of(&a);
+    later(&mut a, KeyCode::Enter);
+    let text = sent_text(&held_out(&mut a));
+    assert_eq!(text, was);
+    // One more is asked now, before the others.
+    reread(&mut a, vec![calm(1, "one")]);
+    not_reached(&mut a, 1, &text);
+    later(&mut a, KeyCode::Char('2'));
+    let now = text_of(&a);
+    assert_eq!(now.lines().count(), 3, "{now}");
+    for l in was.lines() {
+        assert!(now.contains(l), "{now}");
+    }
+}
+
+/// `n` lines of the owner's own.
+fn long_text(n: usize) -> String {
+    (1..=n).map(|n| format!("line {n}.\n")).collect()
+}
+
+/// A merge that is ticked and a colour in `n` lines, with the y/n under them.
+fn long_yn(n: usize) -> App {
+    let mut a = paged(home(vec![
+        ask(1, "one", "A?"),
+        two_things(2, "two"),
+        ask(3, "three", "C?"),
+    ]));
+    a.width = 80;
+    a.page = 15;
+    while a.assistant.card_id() != Some(2) {
+        press(&mut a, KeyCode::Down);
+    }
+    later(&mut a, KeyCode::Tab);
+    ch(&mut a, ' ');
+    a.paste(&long_text(n), Instant::now());
+    a
+}
+
+/// Wherever the page was scrolled to, the y/n comes with the first line of what goes out.
+#[test]
+fn the_yn_shows_the_answers_from_their_first_line() {
+    let mut a = long_yn(24);
+    press(&mut a, KeyCode::Esc);
+    // So small that the decision scrolls before it asks.
+    a.page = 7;
+    let was = screen(&a, 80, 16);
+    press(&mut a, KeyCode::PageUp);
+    assert_eq!(a.assistant.card_id(), Some(2));
+    assert_ne!(screen(&a, 80, 16), was);
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.confirming());
+    let text = screen(&a, 80, 16);
+    let first = text.contains("✓ 1 of 2   Merge #12") && text.contains("line 1.");
+    assert!(first, "{text}");
+}

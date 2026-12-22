@@ -547,7 +547,13 @@ impl App {
         // What is ticked for a decision that closed is done with; the owner's own words never are.
         st.replies.retain(|id, r| {
             let here = profile.as_ref().is_none_or(|p| *p == r.item.profile);
-            r.has_words() || *id < 0 || !here || listed.contains(id)
+            if *id < 0 || !here || listed.contains(id) {
+                return true;
+            }
+            if r.has_picks() {
+                r.untick();
+            }
+            r.has_words()
         });
         let ask: Vec<(i64, String)> = st
             .returned

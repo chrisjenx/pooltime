@@ -1208,8 +1208,10 @@ impl App {
             return;
         };
         let returned = st.returned.get(&id);
-        // To a session, or more words for one already answered: the owner's own, never screened.
+        // To a session, or more words for one already answered: typed ones are never screened, a
+        // tick always is.
         let more = id < 0 || st.answer_of(id).is_some() || returned.is_some_and(|r| r.more);
+        let typed = more && !st.reply().is_some_and(Reply::sends_pick);
         let item = match st.card_item().filter(|_| !more) {
             Some(i) => Some(i),
             None => self.say_item_of(id).cloned(),
@@ -1218,7 +1220,7 @@ impl App {
             return;
         };
         let force = returned.is_some_and(|r| r.force);
-        let asks = self.send_asks().filter(|_| !more);
+        let asks = self.send_asks().filter(|_| !typed);
         if !force && asks.is_none() {
             self.page_hold(item, false, now);
             return;
@@ -2196,6 +2198,7 @@ impl App {
     fn words_under(&self, out: &mut CardLines, id: i64, edge: usize) {
         let st = &self.assistant;
         let writing = st.says_at(id);
+        let asked = st.confirm.as_ref().is_some_and(|c| c.id == id);
         let place = Place::on_page(edge + 1);
         let from = out.len();
         let kept = st.replies.get(&id);
@@ -2207,6 +2210,11 @@ impl App {
         }
         if let Some(c) = st.compose.as_ref().filter(|c| c.id == id) {
             parts::note_lines(out, &c.text, &place);
+        }
+        if asked {
+            let yn = out.len();
+            self.asked_lines(out, INDENT, edge);
+            out.pinned = out.len() - yn;
         }
         if out.len() > from {
             out.keep = Some((from, out.len()));
