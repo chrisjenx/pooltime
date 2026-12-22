@@ -1198,6 +1198,11 @@ async fn session_action(
     body: Bytes,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    // Named by another of its ids: the one it is reported under, which all of this goes by.
+    let session_id = state
+        .registry()
+        .session_named(&session_id, Instant::now())
+        .map_or(session_id, |s| s.info.session_id);
     if action == "automated" {
         return tag_session(&state, &session_id, &body).map(Json);
     }

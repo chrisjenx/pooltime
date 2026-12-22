@@ -76,8 +76,8 @@ pub(super) fn read_state(config_dir: &Path, job_id: &str) -> Option<Value> {
 }
 
 /// The job whose `state.json` names `session_id`, from the job files alone (no `claude` run):
-/// as its stable `sessionId` or as the transcript it runs now (`resumeSessionId`), so either id
-/// of a resumed session finds it.
+/// as its stable `sessionId`, as the transcript it runs now (`resumeSessionId`) or as one it ran
+/// before a move, so any id of a resumed session finds it.
 pub(super) fn job_for_session(config_dir: &Path, session_id: &str) -> Option<String> {
     session_job(config_dir, session_id).map(|(job, _)| job)
 }
@@ -119,9 +119,11 @@ fn session_job(config_dir: &Path, session_id: &str) -> Option<(String, String)> 
     if let Some(job) = owner_of(session_id) {
         return Some((job, session_id.to_owned()));
     }
+    // Then one that runs it now, then one that ran it before it moved here.
     let (job, state) = jobs
         .iter()
-        .find(|(_, j)| j.resume_session_id.as_deref() == Some(session_id))?;
+        .find(|(_, j)| j.resume_session_id.as_deref() == Some(session_id))
+        .or_else(|| jobs.iter().find(|(_, j)| j.names(session_id)))?;
     let reported = match &state.session_id {
         Some(stable) if owner_of(stable).as_deref() == Some(job.as_str()) => stable.clone(),
         _ => session_id.to_owned(),

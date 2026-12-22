@@ -32,7 +32,10 @@ case "$1" in
   respawn)
     rm -f "$FAKE_DIR/stopped"
     if [ -f "$FAKE_DIR/answer" ]; then
-      cat "$FAKE_DIR/answer" >> "$FAKE_TRANSCRIPT"
+      t="$FAKE_TRANSCRIPT"
+      [ -f "$FAKE_DIR/transcript-now" ] && t="$(cat "$FAKE_DIR/transcript-now")"
+      if [ -f "$FAKE_DIR/clear-first" ]; then sh "$FAKE_DIR/clear-first"; t="$(cat "$FAKE_DIR/transcript-now")"; fi
+      cat "$FAKE_DIR/answer" >> "$t"
       cp "$FAKE_DIR/agents-idle.json" "$FAKE_DIR/agents.json"
     fi
     echo "restarted $2" ;;
@@ -69,9 +72,9 @@ case "$1" in
     job="${FAKE_JOB:-$(echo "$3" | cut -c1-8)}"
     mkdir -p "$FAKE_CFG/jobs/$job"
     if [ -n "$FAKE_CRON" ]; then
-      printf '{"sessionId":"%s","cwd":"%s","inFlight":{"tasks":1,"kinds":["session_cron"]}}' "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
+      printf '{"sessionId":"%s","resumeSessionId":"%s","cwd":"%s","inFlight":{"tasks":1,"kinds":["session_cron"]}}' "$3" "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
     else
-      printf '{"sessionId":"%s","cwd":"%s"}' "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
+      printf '{"sessionId":"%s","resumeSessionId":"%s","cwd":"%s"}' "$3" "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
     fi
     [ -n "$FAKE_BG_FAIL" ] && { echo "Error: timed out waiting for the session" >&2; exit 1; }
     echo "backgrounded · $job · placed-by-server" ;;
@@ -529,7 +532,7 @@ impl World {
             &link,
             &transcript,
             &repo,
-            BTreeMap::new(),
+            BTreeMap::from([("app".to_owned(), repo.display().to_string())]),
             wind_down,
         );
         let tgt = machine(
@@ -4030,6 +4033,7 @@ async fn a_plus_line_in_the_move_file_is_ignored_and_never_fails_the_move() {
     let s = check::survey_checkout(
         &check::SurveyPlaces {
             cfg: &w.src.cfg,
+            job: None,
             deploy: None,
         },
         &check::SurveyCmd {
@@ -4255,6 +4259,7 @@ async fn a_staged_secret_refuses_before_the_wind_down_and_the_check_says_so() {
         check::survey_checkout(
             &check::SurveyPlaces {
                 cfg: &w.src.cfg,
+                job: None,
                 deploy: None,
             },
             &check::SurveyCmd {
@@ -5014,4 +5019,406 @@ async fn git_the_check_says_which_way_the_commits_go() {
         "{}",
         f.text
     );
+}
+
+// A session whose conversation runs under another id than its first (`/clear`, a resume or a
+// compaction gave its job a new `resumeSessionId`): #342.
+
+/// The session on `m` in `folder` now runs the conversation `now`, a new one holding `said`
+/// (its first transcript, if there is one, stays as it was): the job file, the listing and the
+/// transcript as Claude Code leaves them after `/clear`.
+fn runs_now(w: &World, m: &Machine, folder: &Path, now: &str, said: &str) -> PathBuf {
+    let t = m
+        .cfg
+        .join("projects")
+        .join(conversation::slug(folder))
+        .join(format!("{now}.jsonl"));
+    let row = json!({"type": "user", "uuid": format!("u-{now}"), "sessionId": now, "cwd": folder,
+        "timestamp": "2026-12-21T10:00:00.000Z", "message": {"role": "user", "content": said}});
+    write(&t, &format!("{row}\n"));
+    let state = m.cfg.join("jobs").join(&w.job).join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    v["resumeSessionId"] = json!(now);
+    v["linkScanPath"] = json!(t);
+    write(&state, &v.to_string());
+    std::fs::write(m.fake.join("transcript-now"), t.display().to_string()).unwrap();
+    // Listed under the conversation it runs while it runs, under its first id once stopped.
+    let row = |id: &str, pid: Option<u32>| {
+        json!([{"id": w.job, "sessionId": id, "name": "feat work", "cwd": folder,
+            "kind": "background", "state": "done", "pid": pid,
+            "status": pid.map(|_| "idle")}])
+        .to_string()
+    };
+    std::fs::write(m.fake.join("agents.json"), row(now, Some(4242))).unwrap();
+    std::fs::write(m.fake.join("agents-idle.json"), row(now, Some(4242))).unwrap();
+    std::fs::write(m.fake.join("agents-stopped.json"), row(&w.sid, None)).unwrap();
+    let _ = std::fs::remove_file(m.fake.join("stopped"));
+    t
+}
+
+/// Move the session all the way from `from` to `to`: the target's record.
+async fn move_all(w: &World, id: &str, from: &Machine, to: &Machine) -> AgentMove {
+    let (f, t) = (from.ctx.machine.clone(), to.ctx.machine.clone());
+    source::start(
+        &from.ctx,
+        "default",
+        StartCmd {
+            move_id: id.into(),
+            session_id: w.sid.clone(),
+            to: t,
+            force: true,
+            rsync: false,
+            tree: true,
+            git: w.git_plan(),
+        },
+    )
+    .unwrap();
+    let up = from.settle(id).await;
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    target::unpack(
+        &to.ctx,
+        UnpackCmd {
+            move_id: id.into(),
+            from: f,
+            profile: Some("default".into()),
+            ..w.unpack_cmd(up.pack.unwrap())
+        },
+    )
+    .unwrap();
+    let rec = to.settle(id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    target::go(&to.ctx, id).unwrap();
+    let rec = to.settle(id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    source::finish(&from.ctx, id).unwrap();
+    let done = from.settle(id).await;
+    assert_eq!(done.step, MoveStep::Done, "{:?}", done.error);
+    assert!(!done.kept, "{:?}", done.detail);
+    assert_eq!(lock::moving_to(&w.sid), None);
+    rec
+}
+
+/// The session's transcript under its first id in `m`'s profile, for the folder `folder`.
+fn transcript_in(w: &World, m: &Machine, folder: &Path) -> PathBuf {
+    m.cfg
+        .join("projects")
+        .join(conversation::slug(folder))
+        .join(format!("{}.jsonl", w.sid))
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+#[tokio::test]
+async fn a_session_running_a_later_conversation_moves_on_and_back_home_with_it() {
+    let w = World::new(false, false, Duration::from_secs(20)).await;
+    let now = format!(
+        "{}-aaaa-4222-8333-444455556666",
+        w.sid[..8].replace("d71e", "beef")
+    );
+    let first = read(&w.transcript());
+    let t = runs_now(&w, &w.src, &w.folder, &now, "after the clear");
+    let slug_dir = t.parent().unwrap();
+    // What Claude Code keeps beside each conversation.
+    write(&slug_dir.join(&now).join("tool-results/n.txt"), "now's\n");
+    write(
+        &slug_dir.join(&w.sid).join("tool-results/f.txt"),
+        "first's\n",
+    );
+    let hist = w.src.cfg.join("file-history");
+    write(&hist.join(&now).join("aa@v1"), "now's copy\n");
+    write(&hist.join(&w.sid).join("aa@v1"), "first's copy\n");
+    write(&hist.join(&w.sid).join("bb@v1"), "first's other\n");
+    write(
+        &w.src.cfg.join("tasks").join(&now).join("1.json"),
+        "{\"now\":1}",
+    );
+    write(&w.src.cfg.join("tasks").join(&w.sid).join("2.json"), "{}");
+    // A durable schedule made by each.
+    write(
+        &w.folder.join(".claude/scheduled_tasks.json"),
+        &json!({"tasks": [
+            {"id": "c1", "cron": "0 9 * * *", "prompt": "a", "createdBySessionId": w.sid, "recurring": true},
+            {"id": "c2", "cron": "0 10 * * *", "prompt": "other's", "createdBySessionId": "someone-else"},
+            {"id": "c3", "cron": "0 11 * * *", "prompt": "b", "createdBySessionId": now, "recurring": true}
+        ]})
+        .to_string(),
+    );
+
+    let rec = move_all(&w, "m00000000000000a1", &w.src, &w.tgt).await;
+    // The same job and session id there, running the conversation it ran here.
+    assert_eq!(rec.job_id.as_deref(), Some(w.job.as_str()));
+    let there = rec.workdir.clone().unwrap();
+    let moved = transcript_in(&w, &w.tgt, &there);
+    assert!(read(&moved).contains("after the clear"));
+    assert!(
+        !read(&moved).contains("work on it"),
+        "the first conversation"
+    );
+    let calls = w.tgt.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with(&format!("--bg --resume {}", w.sid))),
+        "{calls:?}"
+    );
+    // With what belongs to it, and what the first one had besides.
+    let side = moved.with_extension("").join("tool-results");
+    assert_eq!(read(&side.join("n.txt")), "now's\n");
+    assert_eq!(read(&side.join("f.txt")), "first's\n");
+    let hist = w.tgt.cfg.join("file-history").join(&w.sid);
+    assert_eq!(read(&hist.join("aa@v1")), "now's copy\n");
+    assert_eq!(read(&hist.join("bb@v1")), "first's other\n");
+    // One list of tasks: the current one.
+    let tasks = w.tgt.cfg.join("tasks").join(&w.sid);
+    assert!(tasks.join("1.json").is_file());
+    assert!(!tasks.join("2.json").exists());
+    let crons = read(&there.join(".claude/scheduled_tasks.json"));
+    let crons: serde_json::Value = serde_json::from_str(&crons).unwrap();
+    let mine: Vec<(&str, &str)> = crons["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["id"] != "c2")
+        .map(|t| {
+            (
+                t["id"].as_str().unwrap(),
+                t["createdBySessionId"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(mine, [("c1", w.sid.as_str()), ("c3", w.sid.as_str())]);
+    let left = read(&w.folder.join(".claude/scheduled_tasks.json"));
+    assert!(
+        left.contains("c2") && !left.contains("c1") && !left.contains("c3"),
+        "{left}"
+    );
+    // Either id finds it there.
+    use crate::fleet::claude::peek::canonical_session;
+    assert_eq!(
+        canonical_session(&w.tgt.cfg, &w.sid).as_deref(),
+        Some(w.sid.as_str())
+    );
+    assert_eq!(
+        canonical_session(&w.tgt.cfg, &now).as_deref(),
+        Some(w.sid.as_str())
+    );
+    // The first conversation, which the session had left, stays here as it was.
+    assert_eq!(read(&w.transcript()), first);
+
+    // Cleared again there, then moved back: into the checkout it left.
+    let again = now.replace("beef", "cafe");
+    runs_now(&w, &w.tgt, &there, &again, "after the second clear");
+    let back = move_all(&w, "m00000000000000a2", &w.tgt, &w.src).await;
+    assert!(back.home.is_some(), "not back home: {:?}", back.detail);
+    assert_eq!(back.workdir.as_deref(), Some(w.folder.as_path()));
+    let home = transcript_in(&w, &w.src, &w.folder);
+    assert!(read(&home).contains("after the second clear"));
+    for id in [&w.sid, &now, &again] {
+        assert_eq!(
+            canonical_session(&w.src.cfg, id).as_deref(),
+            Some(w.sid.as_str()),
+            "{id}"
+        );
+    }
+    // The first conversation was under that name: kept, never written over.
+    let kept = std::fs::read_dir(home.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && *p != home)
+        .any(|p| read(&p) == first);
+    assert!(kept, "the first conversation is lost");
+    // With its own tasks and rewind copies, none of them mixed into the session's.
+    let cfg = &w.src.cfg;
+    let tasks = |id: &str| cfg.join("tasks").join(id);
+    assert!(tasks(&w.sid).join("1.json").is_file());
+    assert!(!tasks(&w.sid).join("2.json").exists());
+    let id = back.aside.clone().unwrap().id;
+    assert!(tasks(&id).join("2.json").is_file());
+    let hist = cfg.join("file-history");
+    assert_eq!(read(&hist.join(&w.sid).join("aa@v1")), "now's copy\n");
+    assert_eq!(read(&hist.join(&id).join("aa@v1")), "first's copy\n");
+
+    // And away once more, with nothing cleared since.
+    let run = json!([{"id": w.job, "sessionId": w.sid, "name": "feat work", "cwd": w.folder,
+        "kind": "background", "state": "done", "pid": 4242, "status": "idle"}]);
+    std::fs::write(w.src.fake.join("agents.json"), run.to_string()).unwrap();
+    let _ = std::fs::remove_file(w.src.fake.join("stopped"));
+    let rec = move_all(&w, "m00000000000000a3", &w.src, &w.tgt).await;
+    let moved = transcript_in(&w, &w.tgt, &rec.workdir.unwrap());
+    assert!(read(&moved).contains("after the second clear"));
+    assert_eq!(
+        canonical_session(&w.tgt.cfg, &now).as_deref(),
+        Some(w.sid.as_str())
+    );
+}
+
+/// The conversation it runs now has no transcript here: refused before it is told anything, by
+/// the check and by the start, though its first one is here.
+#[tokio::test]
+async fn a_conversation_without_its_transcript_is_refused_and_never_swapped_for_the_first() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    let now = w.sid.replace("d71e", "beef");
+    let t = runs_now(&w, &w.src, &w.folder, &now, "x");
+    std::fs::remove_file(&t).unwrap();
+    let survey = check::survey_once(
+        &w.src.ctx,
+        "default",
+        "m0123456789abcdef",
+        check::SurveyCmd {
+            move_id: "m0123456789abcdef".into(),
+            session_id: w.sid.clone(),
+            to: "mini-1".into(),
+            tree: true,
+            git: Some(crate::fleet::proto::GitRoutes {
+                fetch: false,
+                push: false,
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    let why = "the transcript of the conversation the session runs now (beef";
+    assert!(
+        survey
+            .findings
+            .iter()
+            .any(|f| f.blocking && f.text.starts_with(why)),
+        "{:?}",
+        survey.findings
+    );
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(rec.error.clone().unwrap().contains(why), "{:?}", rec.error);
+    assert!(!rec.wind_down_sent);
+    assert!(w.src.calls().is_empty(), "{:?}", w.src.calls());
+
+    // A job file that can't be read says nothing of which one it runs: refused as well.
+    let state = w.src.cfg.join("jobs").join(&w.job).join("state.json");
+    std::fs::write(&state, r#"{"sessionId": "d7"#).unwrap();
+    let e = conversation::Ids::of(&w.src.cfg, Some(&w.job), &w.sid).unwrap_err();
+    assert!(e.to_string().contains("can't be read"), "{e:#}");
+}
+
+/// The session goes on to another conversation while it winds down: its handover is read there,
+/// not taken from an older one copied into it, and that conversation is the one that moves.
+#[tokio::test]
+async fn a_conversation_that_changes_while_it_winds_down_is_followed() {
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    let next = w.sid.replace("d71e", "beef");
+    let t = w.transcript().with_file_name(format!("{next}.jsonl"));
+    let row = |kind: &str, at: &str, content: serde_json::Value| {
+        json!({"type": kind, "uuid": format!("{kind}-{at}"), "timestamp": at,
+            "message": {"role": kind, "content": content}})
+    };
+    let old = "2020-01-01T00:00:00.000Z";
+    let new = "2099-01-01T00:00:00.000Z";
+    let text = |s: &str| json!([{"type": "text", "text": s}]);
+    let ready = w.src.fake.join("next.jsonl");
+    let rows = [
+        row("user", old, json!(source::WIND_DOWN)),
+        row("assistant", old, text("Handover: an earlier move's")),
+    ];
+    write(
+        &ready,
+        &rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    );
+    let answer = [
+        row("user", new, json!(source::WIND_DOWN)),
+        row("assistant", new, text("Handover: this one")),
+    ];
+    std::fs::write(
+        w.src.fake.join("answer"),
+        answer.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+    // What the restart that delivers the message does first.
+    let state = w.src.cfg.join("jobs").join(&w.job).join("state.json");
+    std::fs::write(
+        w.src.fake.join("clear-first"),
+        format!(
+            "cp '{0}' '{1}'; printf %s '{1}' > '{2}'\n\
+             sed 's/\"sessionId\"/\"resumeSessionId\":\"{3}\",\"sessionId\"/' '{4}' > '{4}.t' && mv '{4}.t' '{4}'\n",
+            ready.display(),
+            t.display(),
+            w.src.fake.join("transcript-now").display(),
+            next,
+            state.display(),
+        ),
+    )
+    .unwrap();
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    assert_eq!(rec.handover.as_deref(), Some("Handover: this one"));
+    let (m, dir) = uploaded_pack(&w, &rec, "seen");
+    assert_eq!(m.extra.conversation_id.as_deref(), Some(next.as_str()));
+    assert_eq!(m.extra.other_ids, [next]);
+    let packed = read(&dir.join(format!("conversation/projects/{}.jsonl", w.sid)));
+    assert!(packed.contains("Handover: this one"));
+    lock::clear_moving(&w.sid);
+}
+
+/// A source that doesn't say which conversation it packed may have packed an old one: refused
+/// before the commit. And an abort gives a conversation kept aside its name back.
+#[tokio::test]
+async fn a_source_that_cannot_tell_the_conversation_is_refused_and_an_abort_puts_one_kept_back() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let up = w.uploaded().await;
+    let (_, dir) = uploaded_pack(&w, &up, "older");
+    let mut m: serde_json::Value = serde_json::from_str(&read(&dir.join("manifest.json"))).unwrap();
+    m.as_object_mut()
+        .unwrap()
+        .remove("conversation_id")
+        .unwrap();
+    std::fs::write(dir.join("manifest.json"), m.to_string()).unwrap();
+    let out = w.root.join("older.tar.zst");
+    let enc = zstd::Encoder::new(std::fs::File::create(&out).unwrap(), 3).unwrap();
+    let mut tar = tar::Builder::new(enc);
+    tar.append_path_with_name(dir.join("manifest.json"), "manifest.json")
+        .unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+    let pack = upload(&w, &out).await;
+    let mut cmd = w.unpack_cmd(pack);
+    cmd.move_id = up.id.clone();
+    target::unpack(&w.tgt.ctx, cmd).unwrap();
+    let rec = w.tgt.settle(&up.id).await;
+    assert_eq!(rec.step, MoveStep::Failed);
+    assert!(
+        rec.error
+            .clone()
+            .unwrap()
+            .contains("laptop needs a newer pooltime"),
+        "{:?}",
+        rec.error
+    );
+    assert!(w.tgt.calls().is_empty());
+    lock::clear_moving(&w.sid);
+
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let there = transcript_in(&w, &w.tgt, &w.tgt_repo.join(".claude/worktrees/feat"));
+    let other = "{\"type\":\"user\",\"uuid\":\"another\"}\n";
+    write(&there, other);
+    let rec = w.prepared().await;
+    let aside = rec.aside.clone().expect("kept aside");
+    let kept = there.with_file_name(format!("{}.jsonl", aside.id));
+    assert_eq!(read(&kept), other);
+    assert!(read(&there).contains("work on it"));
+    abort(&w.tgt.ctx, &w.move_id()).unwrap();
+    assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Aborted);
+    assert_eq!(read(&there), other);
+    assert!(!kept.exists());
+    // Cut off by a restart after it was put back, before the end: the record as the undo saved
+    // it (the installed files forgotten) does it again, and takes nothing.
+    let mut cut = rec.clone();
+    cut.step = MoveStep::Aborting;
+    cut.installed = Vec::new();
+    w.tgt.ctx.moves.put(&cut).unwrap();
+    abort(&w.tgt.ctx, &w.move_id()).unwrap();
+    assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Aborted);
+    assert_eq!(read(&there), other);
+    lock::clear_moving(&w.sid);
 }
