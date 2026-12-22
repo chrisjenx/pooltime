@@ -638,7 +638,7 @@ fn ui_turns(
             Action::Automated(s, on) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
-                spawn_change(&rt, &tx, s, "tag", None, async move {
+                spawn_change(rt, tx, s, "tag", None, async move {
                     c.set_automated(&id, on).await
                 });
             }
