@@ -38,7 +38,7 @@ listed whenever the watcher misses them.
 
 **Telling agents.** The fleet rules pooltime writes for every session, and the tools' descriptions, say: a
 session that runs on a schedule and starts sessions nobody asked for by hand tags itself and them. Nothing
-is guessed: an untagged session is the owner's.
+is guessed: an untagged session is the owner's. One the owner untagged can't be tagged again by a session.
 
 **Group.** Automated is the last group before Offline, folded at first, in the state and folder views and
 the app. Its header counts what is inside: `Automated 9 · 2 waiting · 5 working · 2 completed`. The
@@ -50,6 +50,8 @@ under "need you".
 
 **Removal.** The server sends the existing Remove command when a tagged session is done or stopped, has
 been finished for 30 minutes, and has no open PR, pending background work, schedule, pin, move or hold.
+The 30 minutes count from when nothing kept it any more, so a late tag or a cleared hold never removes a
+session at once. The machine checks again first: a message or restart on its way keeps it.
 A session that has had a repeating schedule while tagged (the watcher) is never removed, even once the
 schedule is gone: a dead watcher should be seen, not vanish. Failed sessions stay too, so a failure is
 not hidden. `claude rm` refuses when commits are on no remote; the

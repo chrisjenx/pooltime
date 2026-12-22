@@ -4344,19 +4344,26 @@ apart from yours. Nothing is guessed: a session nobody tagged is yours. A sessio
 - `fleet_tag { session, automated, waiting_on }`: tags any session in the same profile, the caller
   included (`automated: false` untags it). `session` is its id, job id or exact name; one just
   started with `claude --bg` is waited for, up to 15 seconds, until its machine lists it.
+  `waiting_on` alone tags nothing: it only changes a session that is tagged already.
 - `fleet_start` with `automated: true`, or with `started_by` naming a session that is tagged.
 - a view: `POST /fleet/v1/sessions/{id}/automated` with `{"automated": true}`.
+
+A session you untag from a view stays yours: `fleet_tag` can't tag it again, only a view can.
 
 `waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
 session sets it before it waits and clears it (`""`) once answered.
 
-The server removes a tagged session (`claude rm`) once it has been done or stopped for 30 minutes.
+The server removes a tagged session (`claude rm`) once it has been done or stopped for 30 minutes
+with nothing keeping it. The 30 minutes start again when something did (a hold cleared, a pin taken
+off, a pull request merged, a tag set long after it finished) and when the fleet server restarts.
 It stays while it is pinned, moving, asking something, waiting on something, running or scheduled
 work, or has a pull request that is open or can't be looked up. A failed session stays, and so does
 one that has had a repeating schedule (the one that starts the others), even once that schedule is
-gone. The machine looks again right before it removes one, so a session just woken up stays. When
-Claude Code refuses (commits on no remote), the session stays and says why; it is tried again only
-after it has worked again. Only machines on this version or later are asked.
+gone. A loop that sets its own next wake-up counts as one. The machine looks again right before it
+removes one, so a session just woken up, sent a message or finished again since stays. When Claude
+Code refuses (commits on no remote), the session stays and says why; it is tried again only after it
+has worked again. A removal that fails any other way (no answer, a timeout) is tried again an hour
+later. Only machines on this version or later are asked.
 
 Tagged sessions send no phone pushes, and the Assistant leaves them alone: it doesn't look at them,
 answer them or count them under "need you".

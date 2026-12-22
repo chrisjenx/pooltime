@@ -1165,16 +1165,13 @@ fn tag_session(
     body: &[u8],
 ) -> Result<CommandOutcome, ApiError> {
     let req: AutomatedRequest = json_body(body, r#"{"automated": true}"#)?;
-    let (machine, had) = {
+    let machine = {
         let reg = state.registry();
         let now = Instant::now();
-        let machine = reg
-            .holder(session_id, now)
-            .ok_or_else(|| no_holder(&reg, session_id, now))?;
-        (machine, reg.automated(session_id).cloned())
+        reg.holder(session_id, now)
+            .ok_or_else(|| no_holder(&reg, session_id, now))?
     };
-    let tag = req.automated.then(|| had.unwrap_or_default());
-    state.tag(session_id, tag).map_err(|e| {
+    state.tag_by_owner(session_id, req.automated).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("the tag couldn't be saved: {e:#}"),

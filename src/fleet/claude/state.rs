@@ -37,6 +37,8 @@ pub struct JobState {
     pub respawn_flags: Vec<String>,
     /// `providerEnv.CLAUDE_CODE_EFFORT_LEVEL`: an effort the environment fixes.
     pub effort_env: Option<String>,
+    /// `queuedPrompt` is set: a message the session gets when it next starts.
+    pub queued_prompt: bool,
 }
 
 /// `inFlight` of `state.json`: background work and wake-ups a session has pending.
@@ -127,6 +129,7 @@ pub fn parse(text: &str) -> Option<JobState> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        queued_prompt: s("queuedPrompt").is_some(),
     })
 }
 

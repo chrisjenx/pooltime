@@ -1159,7 +1159,7 @@ impl Registry {
         let ends = match &command {
             Command::Stop { session_id }
             | Command::Remove { session_id }
-            | Command::RemoveFinished { session_id } => Some(session_id.clone()),
+            | Command::RemoveFinished { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
         e.queue.push_back(QueuedCommand {

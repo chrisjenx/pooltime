@@ -3504,9 +3504,17 @@ async fn handle(
             cli.stop_session(session_id).await?;
             Ok(done(session_id))
         }
-        Command::Remove { session_id } | Command::RemoveFinished { session_id } => {
-            if matches!(command, Command::RemoveFinished { .. }) {
-                cli.remove_finished_session(session_id).await?;
+        Command::Remove { session_id } | Command::RemoveFinished { session_id, .. } => {
+            if let Command::RemoveFinished { finished_at, .. } = command {
+                let refused = cli
+                    .remove_finished_session(session_id, *finished_at)
+                    .await?;
+                if let Some(why) = refused {
+                    return Ok(CommandResult {
+                        refused: true,
+                        ..CommandResult::err(why)
+                    });
+                }
             } else {
                 cli.remove_session(session_id).await?;
             }
@@ -3846,7 +3854,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
     match command {
         Command::Stop { session_id }
         | Command::Remove { session_id }
-        | Command::RemoveFinished { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
@@ -3891,7 +3899,7 @@ fn session_of(command: &Command) -> Option<&str> {
     match command {
         Command::Stop { session_id }
         | Command::Remove { session_id }
-        | Command::RemoveFinished { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
@@ -4032,7 +4040,7 @@ fn target_of(command: &Command) -> &str {
         | Command::MoveAbort { move_id, .. } => move_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
-        | Command::RemoveFinished { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }

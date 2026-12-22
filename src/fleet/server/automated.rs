@@ -2,7 +2,7 @@
 //! tag is the server's, keyed by session id (which a move keeps), and the registry lists it on
 //! the session ([`crate::fleet::proto::SessionInfo::automated`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,10 +12,14 @@ use anyhow::Context;
 use rusqlite::{params, Connection};
 
 use super::{CallError, FleetState};
-use crate::fleet::proto::{Automated, Command, FleetSession, NOT_FINISHED};
+use crate::fleet::proto::{
+    ActivityKind, Automated, Command, CommandResult, FleetSession, NOT_FINISHED,
+};
 
 /// How long a finished automated session stays listed.
 const SETTLE: Duration = Duration::from_secs(30 * 60);
+/// How long after a removal that couldn't be tried it is tried again.
+const RETRY: Duration = Duration::from_secs(3600);
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// Sweeps between two refreshes of the listed tags' [`KEEP`].
 const SEEN_EVERY: u64 = 60;
@@ -53,13 +57,19 @@ impl AutomatedStore {
                  kept TEXT,
                  repeats INTEGER NOT NULL,
                  at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS automated_owned (
+                 session_id TEXT PRIMARY KEY,
+                 at INTEGER NOT NULL
              );",
         )?;
         let cutoff = crate::util::now_ms().saturating_sub(KEEP.as_millis() as u64);
-        conn.execute(
-            "DELETE FROM automated_sessions WHERE at < ?1",
-            [cutoff as i64],
-        )?;
+        for table in ["automated_sessions", "automated_owned"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE at < ?1"),
+                [cutoff as i64],
+            )?;
+        }
         Ok(AutomatedStore {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -106,29 +116,50 @@ impl AutomatedStore {
         Ok(())
     }
 
-    /// A machine listed `ids` at `now_ms`: their tags are kept [`KEEP`] from then.
+    /// The sessions the owner untagged, which no session may tag again.
+    pub fn owned(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT session_id FROM automated_owned")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_owned(&self, id: &str, owned: bool) -> anyhow::Result<()> {
+        let conn = self.conn();
+        if owned {
+            conn.execute(
+                "INSERT OR REPLACE INTO automated_owned (session_id, at) VALUES (?1, ?2)",
+                params![id, crate::util::now_ms() as i64],
+            )?;
+        } else {
+            conn.execute("DELETE FROM automated_owned WHERE session_id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    /// A machine listed `ids` at `now_ms`: what is known of them is kept [`KEEP`] from then.
     pub fn set_seen(&self, ids: &[&str], now_ms: u64) -> anyhow::Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         for id in ids {
-            tx.execute(
-                "UPDATE automated_sessions SET at = ?2 WHERE session_id = ?1",
-                params![id, now_ms as i64],
-            )?;
+            for table in ["automated_sessions", "automated_owned"] {
+                tx.execute(
+                    &format!("UPDATE {table} SET at = ?2 WHERE session_id = ?1"),
+                    params![id, now_ms as i64],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
     }
 }
 
-/// Whether `s` is an automated session to remove now: finished for [`SETTLE`], with nothing that
-/// speaks for keeping it. An unknown (a finish time, a pull request's state) keeps it.
-pub fn due(s: &FleetSession, now_ms: u64) -> bool {
+/// When `s` finished, if it is an automated session with nothing that speaks for keeping it. An
+/// unknown (a finish time, a pull request's state) keeps it.
+fn ready(s: &FleetSession) -> Option<u64> {
     let i = &s.info;
-    let Some(tag) = &i.automated else {
-        return false;
-    };
-    tag.waiting_on.is_none()
+    let tag = i.automated.as_ref()?;
+    let goes = tag.waiting_on.is_none()
         && tag.kept.is_none()
         && !tag.repeats
         && i.finished()
@@ -137,9 +168,8 @@ pub fn due(s: &FleetSession, now_ms: u64) -> bool {
         && s.offline_since.is_none()
         && i.prs
             .iter()
-            .all(|p| matches!(p.state.as_str(), "merged" | "closed"))
-        && i.finished_at
-            .is_some_and(|at| now_ms.saturating_sub(at) >= SETTLE.as_millis() as u64)
+            .all(|p| matches!(p.state.as_str(), "merged" | "closed"));
+    i.finished_at.filter(|_| goes)
 }
 
 /// Whether a cron expression fires more than once: all but one pinned to a day and a month.
@@ -149,90 +179,154 @@ fn repeats(cron: &str) -> bool {
     !(pinned(2) && pinned(3))
 }
 
-/// Bring the tags up to date with what their sessions do: one on a repeating schedule is marked
-/// as such, and one at work again may be removed the next time it finishes.
-fn refresh(state: &FleetState) {
-    for s in state.snapshot().sessions {
-        let Some(tag) = &s.info.automated else {
-            continue;
-        };
-        let mut new = tag.clone();
-        let wake = s.info.activity.as_ref().and_then(|a| a.wake.as_deref());
-        new.repeats |= wake.is_some_and(repeats);
-        if !s.info.finished() {
-            new.kept = None;
+/// Removes the automated sessions that have been [`ready`] for [`SETTLE`], as it saw them: one
+/// tagged, unpinned or let go of long after it finished stays that long too. What it saw is
+/// kept in memory, so a restart of the server only makes them wait again.
+pub struct Sweeper {
+    /// How long an agent may take to answer.
+    wait: Duration,
+    /// The ready sessions: when each finished, and since when it was seen ready.
+    ready: HashMap<String, (u64, u64)>,
+    /// When a removal that couldn't be tried is tried again.
+    retry: HashMap<String, u64>,
+    /// The sessions last seen on a schedule nobody could name.
+    unnamed: HashSet<String>,
+}
+
+impl Sweeper {
+    pub fn new(wait: Duration) -> Sweeper {
+        Sweeper {
+            wait,
+            ready: HashMap::new(),
+            retry: HashMap::new(),
+            unnamed: HashSet::new(),
         }
-        if new != *tag {
-            if let Err(e) = state.tag(&s.info.session_id, Some(new)) {
-                tracing::warn!("automated session tag: {e:#}");
+    }
+
+    /// Look at the sessions as they are at `now_ms`.
+    fn observe(&mut self, state: &FleetState, now_ms: u64) {
+        self.refresh(state);
+        let seen = std::mem::take(&mut self.ready);
+        for s in state.snapshot().sessions {
+            let Some(at) = ready(&s) else { continue };
+            let id = s.info.session_id;
+            let since = match seen.get(&id) {
+                Some((was, since)) if *was == at => *since,
+                _ => now_ms,
+            };
+            self.ready.insert(id, (at, since));
+        }
+        self.retry.retain(|id, _| self.ready.contains_key(id));
+    }
+
+    /// Bring the tags up to date with what their sessions do: one on a repeating schedule is
+    /// marked as such, and one at work again may be removed the next time it finishes.
+    fn refresh(&mut self, state: &FleetState) {
+        let was_unnamed = std::mem::take(&mut self.unnamed);
+        for s in state.snapshot().sessions {
+            if s.info.automated.is_none() {
+                continue;
+            }
+            let id = &s.info.session_id;
+            let activity = s.info.activity.as_ref();
+            let repeating = match activity.and_then(|a| a.wake.as_deref()) {
+                Some(cron) => repeats(cron),
+                // A loop that sets its own next wake-up has no cron to read. Once may be a cron
+                // not read yet.
+                None if activity.is_some_and(|a| a.kind == ActivityKind::Scheduled) => {
+                    self.unnamed.insert(id.clone());
+                    was_unnamed.contains(id)
+                }
+                None => false,
+            };
+            let working = !s.info.finished();
+            save(state, id, |mut t| {
+                t.repeats |= repeating;
+                if working {
+                    t.kept = None;
+                }
+                Some(t)
+            });
+        }
+    }
+
+    /// Whether `s` has been [`ready`] for [`SETTLE`]; when it finished.
+    fn due(&self, s: &FleetSession, now_ms: u64) -> Option<u64> {
+        let settled = |t: u64| now_ms.saturating_sub(t) >= SETTLE.as_millis() as u64;
+        let id = &s.info.session_id;
+        let at = ready(s)?;
+        let (was, since) = self.ready.get(id)?;
+        let waits = self.retry.get(id).is_some_and(|t| now_ms < *t);
+        (*was == at && settled(at) && settled(*since) && !waits).then_some(at)
+    }
+
+    /// Remove the sessions that are [`Sweeper::due`], one at a time.
+    pub async fn sweep(&mut self, state: &FleetState, now_ms: u64) {
+        self.observe(state, now_ms);
+        let ids: Vec<String> = self.ready.keys().cloned().collect();
+        for id in ids {
+            // As it is now: the removals before it took a while.
+            let row = state.snapshot().sessions.into_iter().find_map(|s| {
+                let at = (s.info.session_id == id).then(|| self.due(&s, now_ms))??;
+                Some((s.machine, at))
+            });
+            let Some((machine, finished_at)) = row else {
+                continue;
+            };
+            let command = Command::RemoveFinished {
+                session_id: id.clone(),
+                finished_at,
+            };
+            let r = match state.call(&machine, command, self.wait).await {
+                Ok(r) => r,
+                Err(CallError::Enqueue(e)) => {
+                    tracing::debug!(session = %id, "an automated session can't be removed now: {e}");
+                    continue;
+                }
+                Err(CallError::Timeout) => CommandResult::err("its machine didn't answer"),
+            };
+            if r.ok {
+                tracing::info!(session = %id, machine = %machine, "removed a finished automated session");
+                save(state, &id, |_| None);
+                continue;
+            }
+            let why = r.error.unwrap_or_default();
+            if why == NOT_FINISHED {
+                self.ready.insert(id, (finished_at, now_ms));
+                continue;
+            }
+            let why = why.lines().map(str::trim).find(|l| !l.is_empty());
+            let why: String = why
+                .unwrap_or("no reason given")
+                .chars()
+                .take(KEPT_MAX)
+                .collect();
+            tracing::info!(session = %id, machine = %machine, "an automated session couldn't be removed: {why}");
+            if r.refused {
+                save(state, &id, |t| {
+                    Some(Automated {
+                        kept: Some(why),
+                        ..t
+                    })
+                });
+            } else {
+                self.retry.insert(id, now_ms + RETRY.as_millis() as u64);
             }
         }
     }
 }
 
-/// Remove the automated sessions that are [`due`], one at a time.
-pub async fn sweep(state: &FleetState, now_ms: u64) {
-    refresh(state);
-    let ids: Vec<String> = state
-        .snapshot()
-        .sessions
-        .iter()
-        .filter(|s| due(s, now_ms))
-        .map(|s| s.info.session_id.clone())
-        .collect();
-    for id in ids {
-        // As it is now: the removals before it took a while.
-        let row = state
-            .snapshot()
-            .sessions
-            .into_iter()
-            .find(|s| s.info.session_id == id && due(s, now_ms));
-        let Some(row) = row else { continue };
-        let command = Command::RemoveFinished {
-            session_id: id.clone(),
-        };
-        let wait = state.settings.command_wait;
-        let new = match state.call(&row.machine, command, wait).await {
-            Ok(r) if r.ok => {
-                tracing::info!(session = %id, machine = %row.machine, "removed a finished automated session");
-                None
-            }
-            Ok(r) => {
-                let why = r.error.unwrap_or_default();
-                if why == NOT_FINISHED {
-                    continue;
-                }
-                let why = why.lines().map(str::trim).find(|l| !l.is_empty());
-                let why: String = why
-                    .unwrap_or("no reason given")
-                    .chars()
-                    .take(KEPT_MAX)
-                    .collect();
-                tracing::info!(session = %id, machine = %row.machine, "an automated session couldn't be removed: {why}");
-                // Untagged meanwhile: it stays so.
-                let Some(tag) = state.registry().automated(&id).cloned() else {
-                    continue;
-                };
-                Some(Automated {
-                    kept: Some(why),
-                    ..tag
-                })
-            }
-            Err(CallError::Enqueue(e)) => {
-                tracing::debug!(session = %id, "an automated session can't be removed now: {e}");
-                continue;
-            }
-            Err(CallError::Timeout) => continue,
-        };
-        if let Err(e) = state.tag(&id, new) {
-            tracing::warn!("automated session tag: {e:#}");
-        }
+/// Change the tag of `id`, unless it was untagged meanwhile.
+fn save(state: &FleetState, id: &str, f: impl FnOnce(Automated) -> Option<Automated>) {
+    if let Err(e) = state.update_tag(id, |tag, _| tag.and_then(f)) {
+        tracing::warn!("automated session tag: {e:#}");
     }
 }
 
 /// Sweep every [`SWEEP_EVERY`] until the server goes. Needs a tokio runtime.
 pub fn spawn(state: &Arc<FleetState>) {
     let weak = Arc::downgrade(state);
+    let mut sweeper = Sweeper::new(state.settings.command_wait);
     tokio::spawn(async move {
         for n in 0u64.. {
             tokio::time::sleep(SWEEP_EVERY).await;
@@ -243,14 +337,13 @@ pub fn spawn(state: &Arc<FleetState>) {
                 let ids: Vec<&str> = snap
                     .sessions
                     .iter()
-                    .filter(|s| s.info.automated.is_some())
                     .map(|s| s.info.session_id.as_str())
                     .collect();
                 if let Err(e) = store.set_seen(&ids, now_ms) {
                     tracing::warn!("automated session tags: {e:#}");
                 }
             }
-            sweep(&state, now_ms).await;
+            sweeper.sweep(&state, now_ms).await;
         }
     });
 }
@@ -319,16 +412,15 @@ mod tests {
     }
 
     #[test]
-    fn automated_is_due_once_finished_for_half_an_hour() {
-        assert!(due(&finished_ago(30 * MIN), NOW));
-        assert!(!due(&finished_ago(29 * MIN), NOW));
-        let mut stopped = finished_ago(30 * MIN);
+    fn automated_is_ready_to_go_once_done_or_stopped() {
+        assert_eq!(ready(&finished_ago(MIN)), Some(NOW - MIN));
+        let mut stopped = finished_ago(MIN);
         stopped.info.state = SessionState::Stopped;
-        assert!(due(&stopped, NOW));
+        assert!(ready(&stopped).is_some());
     }
 
     #[test]
-    fn automated_is_not_due_while_anything_speaks_for_keeping_it() {
+    fn automated_is_not_ready_while_anything_speaks_for_keeping_it() {
         let pr = |state: &str| {
             vec![PrInfo {
                 number: 1,
@@ -406,12 +498,12 @@ mod tests {
         for (why, change) in kept {
             let mut s = finished_ago(60 * MIN);
             change(&mut s);
-            assert!(!due(&s, NOW), "{why}");
+            assert_eq!(ready(&s), None, "{why}");
         }
         for state in ["merged", "closed"] {
             let mut s = finished_ago(60 * MIN);
             s.info.prs = pr(state);
-            assert!(due(&s, NOW), "{state}");
+            assert!(ready(&s).is_some(), "{state}");
         }
     }
 
@@ -449,8 +541,21 @@ mod tests {
         state.registry().report("m1", r, Instant::now());
     }
 
-    /// Sweep while `m1` answers each command with `answer` (`None`: silence); the commands.
-    async fn sweep_with(state: &Arc<FleetState>, answer: Option<CommandResult>) -> Vec<Command> {
+    /// A sweeper that saw the fleet as it is half an hour before [`NOW`].
+    fn watched(state: &FleetState) -> Sweeper {
+        let mut w = Sweeper::new(Duration::from_millis(200));
+        w.observe(state, NOW - 30 * MIN);
+        w
+    }
+
+    /// Sweep at `now` while `m1` answers each command with `answer` (`None`: silence); the
+    /// commands.
+    async fn sweep_at(
+        w: &mut Sweeper,
+        state: &Arc<FleetState>,
+        now: u64,
+        answer: Option<CommandResult>,
+    ) -> Vec<Command> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (st, out) = (state.clone(), seen.clone());
         let task = tokio::spawn(async move {
@@ -465,7 +570,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         });
-        sweep(state, NOW).await;
+        w.sweep(state, now).await;
         task.abort();
         let seen = seen.lock().unwrap().clone();
         seen
@@ -483,66 +588,176 @@ mod tests {
     fn remove() -> Command {
         Command::RemoveFinished {
             session_id: "s1".into(),
+            finished_at: NOW - 60 * MIN,
         }
+    }
+
+    fn done() -> SessionInfo {
+        finished_ago(60 * MIN).info
+    }
+
+    fn tag_of(st: &FleetState) -> Option<Automated> {
+        st.registry().automated("s1").cloned()
     }
 
     #[tokio::test]
     async fn automated_sweep_removes_a_due_session_and_its_tag() {
         let other = SessionInfo {
             session_id: "mine".into(),
-            ..finished_ago(60 * MIN).info
+            ..done()
         };
-        let (_d, st) = state(CAPS, vec![finished_ago(60 * MIN).info, other]);
-        assert_eq!(sweep_with(&st, ok()).await, [remove()]);
-        assert_eq!(st.registry().automated("s1"), None);
+        let (_d, st) = state(CAPS, vec![done(), other]);
+        let mut w = watched(&st);
+        assert_eq!(sweep_at(&mut w, &st, NOW, ok()).await, [remove()]);
+        assert_eq!(tag_of(&st), None);
+    }
+
+    #[tokio::test]
+    async fn automated_waits_half_an_hour_from_when_nothing_kept_it() {
+        // Tagged long after it finished: not gone at the next sweep.
+        let (_d, st) = state(CAPS, vec![done()]);
+        let mut w = Sweeper::new(Duration::from_millis(200));
+        assert!(sweep_at(&mut w, &st, NOW, ok()).await.is_empty());
+        let later = NOW + 29 * MIN;
+        assert!(sweep_at(&mut w, &st, later, ok()).await.is_empty());
+        // A hold set and cleared starts it again, and so does being pinned.
+        let hold = |on: Option<&str>| {
+            let tag = Automated {
+                waiting_on: on.map(Into::into),
+                ..Default::default()
+            };
+            st.tag("s1", Some(tag)).unwrap();
+        };
+        hold(Some("chat"));
+        assert!(sweep_at(&mut w, &st, NOW + 31 * MIN, ok()).await.is_empty());
+        hold(None);
+        assert!(sweep_at(&mut w, &st, NOW + 32 * MIN, ok()).await.is_empty());
+        let mut pinned = done();
+        pinned.pinned = true;
+        report(&st, CAPS, vec![pinned]);
+        assert!(sweep_at(&mut w, &st, NOW + 40 * MIN, ok()).await.is_empty());
+        report(&st, CAPS, vec![done()]);
+        assert!(sweep_at(&mut w, &st, NOW + 41 * MIN, ok()).await.is_empty());
+        assert!(sweep_at(&mut w, &st, NOW + 70 * MIN, ok()).await.is_empty());
+        let at = NOW + 71 * MIN;
+        assert_eq!(sweep_at(&mut w, &st, at, ok()).await, [remove()]);
+    }
+
+    #[tokio::test]
+    async fn automated_that_worked_and_finished_again_starts_its_half_hour_again() {
+        let (_d, st) = state(CAPS, vec![done()]);
+        let mut w = watched(&st);
+        let mut again = done();
+        again.finished_at = Some(NOW - 40 * MIN);
+        report(&st, CAPS, vec![again]);
+        assert!(sweep_at(&mut w, &st, NOW, ok()).await.is_empty());
     }
 
     #[tokio::test]
     async fn automated_refused_removal_keeps_the_session_and_says_why_until_it_works_again() {
-        let (_d, st) = state(CAPS, vec![finished_ago(60 * MIN).info]);
-        let refused = CommandResult::err("commits on no remote\nmore");
-        assert_eq!(sweep_with(&st, Some(refused)).await, [remove()]);
-        let kept = |st: &FleetState| st.registry().automated("s1").unwrap().kept.clone();
+        let (_d, st) = state(CAPS, vec![done()]);
+        let mut w = watched(&st);
+        let refused = CommandResult {
+            refused: true,
+            ..CommandResult::err("commits on no remote\nmore")
+        };
+        assert_eq!(sweep_at(&mut w, &st, NOW, Some(refused)).await, [remove()]);
+        let kept = |st: &FleetState| tag_of(st).unwrap().kept;
         assert_eq!(kept(&st).as_deref(), Some("commits on no remote"));
-        assert!(sweep_with(&st, ok()).await.is_empty(), "not asked again");
-        let mut working = finished_ago(60 * MIN).info;
+        let day = NOW + 24 * 60 * MIN;
+        assert!(
+            sweep_at(&mut w, &st, day, ok()).await.is_empty(),
+            "not asked again"
+        );
+        let mut working = done();
         working.state = SessionState::Working;
         report(&st, CAPS, vec![working]);
-        assert!(sweep_with(&st, ok()).await.is_empty());
+        assert!(sweep_at(&mut w, &st, day, ok()).await.is_empty());
         assert_eq!(kept(&st), None);
     }
 
     #[tokio::test]
-    async fn automated_no_answer_or_woken_up_is_tried_again() {
-        let (_d, st) = state(CAPS, vec![finished_ago(60 * MIN).info]);
-        assert_eq!(sweep_with(&st, None).await, [remove()]);
-        let woke = CommandResult::err(NOT_FINISHED);
-        assert_eq!(sweep_with(&st, Some(woke)).await, [remove()]);
-        assert_eq!(st.registry().automated("s1"), Some(&Automated::default()));
-        assert_eq!(sweep_with(&st, ok()).await, [remove()]);
+    async fn automated_other_failures_are_tried_again_an_hour_later() {
+        for answer in [None, Some(CommandResult::err("claude agents timed out"))] {
+            let (_d, st) = state(CAPS, vec![done()]);
+            let mut w = watched(&st);
+            assert_eq!(sweep_at(&mut w, &st, NOW, answer).await, [remove()]);
+            assert_eq!(tag_of(&st), Some(Automated::default()), "no refusal shown");
+            let soon = NOW + 59 * MIN;
+            assert!(sweep_at(&mut w, &st, soon, ok()).await.is_empty());
+            let later = NOW + 60 * MIN;
+            assert_eq!(sweep_at(&mut w, &st, later, ok()).await, [remove()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn automated_found_awake_by_its_machine_starts_its_half_hour_again() {
+        let (_d, st) = state(CAPS, vec![done()]);
+        let mut w = watched(&st);
+        let woke = Some(CommandResult::err(NOT_FINISHED));
+        assert_eq!(sweep_at(&mut w, &st, NOW, woke).await, [remove()]);
+        assert_eq!(tag_of(&st), Some(Automated::default()));
+        assert!(sweep_at(&mut w, &st, NOW + 29 * MIN, ok()).await.is_empty());
     }
 
     #[tokio::test]
     async fn automated_agent_without_remove_finished_is_never_asked() {
-        let (_d, st) = state(&["remove"], vec![finished_ago(60 * MIN).info]);
-        assert!(sweep_with(&st, ok()).await.is_empty());
-        assert_eq!(st.registry().automated("s1"), Some(&Automated::default()));
+        let (_d, st) = state(&["remove"], vec![done()]);
+        let mut w = watched(&st);
+        assert!(sweep_at(&mut w, &st, NOW, ok()).await.is_empty());
+        assert_eq!(tag_of(&st), Some(Automated::default()));
+    }
+
+    fn scheduled(wake: Option<&str>) -> SessionInfo {
+        let mut s = done();
+        s.activity = Some(Activity {
+            kind: ActivityKind::Scheduled,
+            wake: wake.map(Into::into),
+            ..Default::default()
+        });
+        s
     }
 
     #[tokio::test]
     async fn automated_with_a_repeating_schedule_is_never_removed_even_once_it_is_gone() {
-        let mut watcher = finished_ago(60 * MIN).info;
-        watcher.activity = Some(Activity {
-            kind: ActivityKind::Scheduled,
-            wake: Some("7-59/10 * * * *".into()),
-            ..Default::default()
-        });
-        let (_d, st) = state(CAPS, vec![watcher]);
-        assert!(sweep_with(&st, ok()).await.is_empty());
-        assert!(st.registry().automated("s1").unwrap().repeats);
-        report(&st, CAPS, vec![finished_ago(60 * MIN).info]);
-        assert!(sweep_with(&st, ok()).await.is_empty());
+        let (_d, st) = state(CAPS, vec![scheduled(Some("7-59/10 * * * *"))]);
+        let mut w = watched(&st);
+        assert!(tag_of(&st).unwrap().repeats);
+        report(&st, CAPS, vec![done()]);
+        let later = NOW + 60 * MIN;
+        assert!(sweep_at(&mut w, &st, NOW, ok()).await.is_empty());
+        assert!(sweep_at(&mut w, &st, later, ok()).await.is_empty());
         let stored = st.automated.as_ref().unwrap().all().unwrap();
         assert!(stored["s1"].repeats);
+    }
+
+    #[test]
+    fn automated_on_a_schedule_nobody_can_name_counts_as_repeating_once_seen_twice() {
+        // A self-paced loop: no cron to read. Once may be a cron not read yet.
+        let (_d, st) = state(CAPS, vec![scheduled(None)]);
+        let mut w = Sweeper::new(Duration::from_millis(200));
+        w.observe(&st, NOW);
+        assert!(!tag_of(&st).unwrap().repeats);
+        w.observe(&st, NOW + MIN);
+        assert!(tag_of(&st).unwrap().repeats);
+        // One known to fire once doesn't.
+        let (_d, st) = state(CAPS, vec![scheduled(Some("30 14 21 12 *"))]);
+        w.observe(&st, NOW);
+        w.observe(&st, NOW + MIN);
+        assert!(!tag_of(&st).unwrap().repeats);
+    }
+
+    #[test]
+    fn store_keeps_which_sessions_the_owner_made_theirs() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fleet.db");
+        AutomatedStore::open(&db)
+            .unwrap()
+            .set_owned("s1", true)
+            .unwrap();
+        let again = AutomatedStore::open(&db).unwrap();
+        assert_eq!(again.owned().unwrap(), ["s1"]);
+        again.set_owned("s1", false).unwrap();
+        assert!(again.owned().unwrap().is_empty());
     }
 }

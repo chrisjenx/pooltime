@@ -192,7 +192,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_tag",
-            "description": "Tag a Claude Code session in this profile automated, or untag it. Automated sessions list in a folded group apart from the user's, send no notifications, and are removed 30 minutes after they finish (not while a pull request is open, work or a schedule is pending, or they are pinned; never one that has had a repeating schedule). If you run on a schedule or a loop and start sessions nobody asked for by hand, tag yourself and each one you start (fleet_start with `automated: true`, or this after `claude --bg`, with the job id it printed). Before an automated session ends its turn to wait for an answer from elsewhere (a chat, an inbox), it sets `waiting_on`, and clears it once answered, or it may be removed while it waits. Never tag a session the user started or talks to.",
+            "description": "Tag a Claude Code session in this profile automated, or untag it. Automated sessions list in a folded group apart from the user's, send no notifications, and are removed once they have been finished for 30 minutes with nothing keeping them (not while a pull request is open, work or a schedule is pending, or they are pinned; never one that has had a repeating schedule). If you run on a schedule or a loop and start sessions nobody asked for by hand, tag yourself and each one you start (fleet_start with `automated: true`, or this after `claude --bg`, with the job id it printed). Before an automated session ends its turn to wait for an answer from elsewhere (a chat, an inbox), it sets `waiting_on`, and clears it once answered, or it may be removed while it waits. Never tag a session the user started or talks to; one they untagged can't be tagged again from here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -634,33 +634,52 @@ async fn fleet_tag(state: &FleetState, caller: &str, profile: &str, args: &Value
         }
     };
     let id = &row.info.session_id;
-    let on = args
-        .get("automated")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let tag = on.then(|| {
-        let mut t = state.registry().automated(id).cloned().unwrap_or_default();
-        if let Some(w) = args.get("waiting_on").and_then(Value::as_str) {
-            let w: String = w.trim().chars().take(WAITING_ON_MAX).collect();
-            t.waiting_on = (!w.is_empty()).then_some(w);
-        }
-        t
+    let on = args.get("automated").and_then(Value::as_bool);
+    let hold = args.get("waiting_on").and_then(Value::as_str).map(|w| {
+        let w: String = w.trim().chars().take(WAITING_ON_MAX).collect();
+        (!w.is_empty()).then_some(w)
     });
-    let said = match &tag {
-        None => "no longer tagged automated".to_owned(),
+    let mut refused = false;
+    let tag = state.update_tag(id, |tag, owned| {
+        if on == Some(false) {
+            return None;
+        }
+        let mut t = match tag {
+            Some(t) => t,
+            // A hold alone tags nothing.
+            None if on.is_none() && hold.is_some() => return None,
+            None if owned => {
+                refused = true;
+                return None;
+            }
+            None => Automated::default(),
+        };
+        if let Some(w) = hold {
+            t.waiting_on = w;
+        }
+        Some(t)
+    });
+    let tag = match tag {
+        Ok(t) => t,
+        Err(e) => return tool_error(format!("the tag couldn't be saved: {e:#}")),
+    };
+    let name = &row.info.name;
+    if refused {
+        return tool_error(format!(
+            "\"{name}\" (session {id}) is a session the user made theirs: only they can tag it \
+             automated again. Leave it untagged."
+        ));
+    }
+    let said = match tag {
+        None if on == Some(false) => "no longer tagged automated".to_owned(),
+        None => "not tagged automated, so there is nothing to hold".to_owned(),
         Some(Automated {
             waiting_on: Some(w),
             ..
         }) => format!("tagged automated, waiting on {w}: it is kept until that is cleared"),
         Some(_) => "tagged automated".to_owned(),
     };
-    match state.tag(id, tag) {
-        Ok(()) => text(
-            format!("\"{}\" (session {id}) is {said}.", row.info.name),
-            false,
-        ),
-        Err(e) => tool_error(format!("the tag couldn't be saved: {e:#}")),
-    }
+    text(format!("\"{name}\" (session {id}) is {said}."), false)
 }
 
 /// `fleet_stop` / `fleet_remove`: end a session in `profile`, on whichever machine holds it.
@@ -1175,6 +1194,32 @@ mod tests {
         assert_eq!(tag_of(&state, "s-1111"), None);
     }
 
+    #[tokio::test]
+    async fn a_session_the_owner_made_theirs_is_not_tagged_again_by_a_session() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let tag = |args: Value| call_tool(&state, &laptop, "fleet_tag", args);
+        // A hold alone never tags one that isn't.
+        for on in ["", "chat"] {
+            let r = tag(json!({"session": "s-1111", "waiting_on": on})).await;
+            assert_eq!(r["isError"], false, "{r}");
+            assert!(result_text(&r).contains("not tagged automated"), "{r}");
+            assert_eq!(tag_of(&state, "s-1111"), None);
+        }
+        state.tag_by_owner("s-1111", true).unwrap();
+        state.tag_by_owner("s-1111", false).unwrap();
+        let r = tag(json!({"session": "s-1111", "automated": true})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(result_text(&r).contains("the user made"), "{r}");
+        assert_eq!(tag_of(&state, "s-1111"), None);
+        // The owner can.
+        state.tag_by_owner("s-1111", true).unwrap();
+        let r = tag(json!({"session": "s-1111", "waiting_on": "chat"})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(tag_of(&state, "s-1111").unwrap().waiting_on.is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn fleet_tag_waits_for_a_session_not_listed_yet() {
         let d = tempfile::tempdir().unwrap();
@@ -1249,6 +1294,9 @@ mod tests {
         let off = r#"{"automated": false}"#;
         assert_eq!(post(&view, "s-1111", off).await, StatusCode::OK);
         assert_eq!(tag_of(&state, "s-1111"), None);
+        // Theirs now: a session can't tag it back.
+        let r = call_tool(&state, &laptop, "fleet_tag", json!({"session": "s-1111"})).await;
+        assert_eq!(r["isError"], true, "{r}");
         assert_eq!(post(&view, "s-1111", "{}").await, StatusCode::BAD_REQUEST);
         assert_ne!(post(&view, "gone", on).await, StatusCode::OK);
         // Nothing was sent to the machine.

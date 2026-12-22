@@ -2336,9 +2336,11 @@ pub enum Command {
         session_id: String,
     },
     /// Remove the session only if it is still finished ([`SessionInfo::finished`]) when the agent
-    /// looks, else answer [`NOT_FINISHED`]: the server's own removal of automated sessions.
+    /// looks, and finished when the server saw it finish ([`SessionInfo::finished_at`]), else
+    /// answer [`NOT_FINISHED`]: the server's own removal of automated sessions.
     RemoveFinished {
         session_id: String,
+        finished_at: u64,
     },
     Pin {
         session_id: String,
@@ -2810,6 +2812,10 @@ pub struct CommandResult {
     /// server may start the session on another machine. Older agents leave it out.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub clone_failed: bool,
+    /// A [`Command::RemoveFinished`] that `claude rm` itself refused (commits on no remote), not
+    /// one that couldn't be tried.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.
