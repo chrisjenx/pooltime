@@ -47,7 +47,8 @@ const REFUSED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,mcp
 /// (see [`run_settings`]): which model answers and how, how the profile signs in, and how long
 /// its transcripts are kept (so a run can never clear them out sooner than the owner said).
 /// Anything not named here is left out, so a setting that widens reads stays out until someone
-/// adds it.
+/// adds it. Not `effortLevel`: Claude Code applies it to a `-p` run from `--settings` but not from
+/// the profile's own file, so keeping it would change the effort of every run.
 const KEPT_SETTINGS: &[&str] = &[
     "model",
     "modelSettings",
@@ -55,7 +56,7 @@ const KEPT_SETTINGS: &[&str] = &[
     "availableModels",
     "enforceAvailableModels",
     "fallbackModel",
-    "effortLevel",
+    "maxEffortLevel",
     "alwaysThinkingEnabled",
     "fastMode",
     "language",
@@ -645,14 +646,18 @@ struct RunSettings {
 fn run_settings(config_dir: &Path) -> Result<RunSettings> {
     let config_dir = std::path::absolute(config_dir).context("finding the profile's folder")?;
     let text = match std::fs::read_to_string(config_dir.join("settings.json")) {
-        Ok(t) if t.trim().is_empty() => "{}".to_owned(),
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => bail!("reading the profile's settings.json: {}", e.kind()),
+    };
+    // Some editors start a file with a byte order mark.
+    let text = match text.trim_start_matches('\u{feff}').trim() {
+        "" => "{}",
+        t => t,
     };
     let odd = |what: &str| anyhow!("the profile's settings.json has {what}");
     let all: serde_json::Map<String, Value> =
-        serde_json::from_str(&text).map_err(|_| odd("no JSON object"))?;
+        serde_json::from_str(text).map_err(|_| odd("no JSON object"))?;
 
     let mut kept = serde_json::Map::new();
     kept.insert("disableAllHooks".into(), true.into());
@@ -674,7 +679,7 @@ fn run_settings(config_dir: &Path) -> Result<RunSettings> {
             .as_array()
             .and_then(|l| {
                 l.iter()
-                    .map(|r| Some(rooted(r.as_str()?, &config_dir).into()))
+                    .map(|r| Some(rooted(r.as_str()?, &config_dir)?.into()))
                     .collect()
             })
             .ok_or_else(|| odd("odd permission rules"))?;
@@ -709,18 +714,58 @@ fn run_settings(config_dir: &Path) -> Result<RunSettings> {
 
 /// A permission rule of the settings file in `config_dir`, for `--settings`: `Read(/x)` means `x`
 /// beside the file it is written in, so it is spelled out as `Read(//<config_dir>/x)`. Every other
-/// spelling means the same from both.
-fn rooted(rule: &str, config_dir: &Path) -> String {
+/// spelling means the same from both. `None` when the folder's own path would not read as itself in
+/// a rule (a `..`, or a character patterns give a meaning), as the rule would then refuse nothing.
+fn rooted(rule: &str, config_dir: &Path) -> Option<String> {
     match rule.split_once('(') {
         Some((tool, path))
             if PATH_RULE_TOOLS.contains(&tool.trim())
                 && path.starts_with('/')
                 && !path.starts_with("//") =>
         {
-            format!("{tool}(/{}{path}", config_dir.display())
+            let dir = config_dir.to_str()?;
+            let plain = !dir.contains(['[', '\\'])
+                && !config_dir
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir);
+            plain.then(|| format!("{tool}(/{dir}{path}"))
         }
-        _ => rule.to_owned(),
+        _ => Some(rule.to_owned()),
     }
+}
+
+/// `cli`'s command with its bare program names (`claude`, and an `env` before it) spelled out as
+/// paths, found on the agent's own `PATH`: the profile's `env` may set another, which would then
+/// pick the program. An error when one isn't there.
+fn pinned_argv(cli: &ClaudeCli) -> Result<Vec<String>> {
+    let mut argv = cli.argv.clone();
+    let program = super::doctor::program(&argv).map(str::to_owned);
+    // An `env PATH=… claude` looks on that one, whatever the profile says.
+    let own_path = argv.iter().any(|w| w.starts_with("PATH="));
+    let path = match cli.env.get("PATH") {
+        Some(p) => Some(p.into()),
+        None => std::env::var_os("PATH"),
+    }
+    .unwrap_or_default();
+    let mut pin = |at: usize| -> Result<()> {
+        if !argv[at].contains('/') {
+            argv[at] = std::env::split_paths(&path)
+                .map(|d| d.join(&argv[at]))
+                .find(|f| super::doctor::executable(f))
+                .and_then(|f| f.to_str().map(str::to_owned))
+                .ok_or_else(|| anyhow!("{} is not on the agent's PATH", argv[at]))?;
+        }
+        Ok(())
+    };
+    if !cli.argv.is_empty() {
+        pin(0)?;
+    }
+    if let Some(at) = cli.argv.iter().position(|w| Some(w) == program.as_ref()) {
+        if !own_path {
+            pin(at)?;
+        }
+    }
+    Ok(argv)
 }
 
 /// Run `claude -p` with `args` in `work_dir`, with what [`run_settings`] keeps of the profile's
@@ -734,6 +779,7 @@ pub(super) async fn run_claude<T: DeserializeOwned>(
     std::fs::create_dir_all(work_dir).context("creating the assistant's work folder")?;
     let settings = run_settings(&cli.resolved_config_dir())?;
     let mut cli = cli.clone();
+    cli.argv = pinned_argv(&cli)?;
     cli.env.extend(settings.env);
     let mut args = args.to_vec();
     // Right after `-p`, before the prompt.
@@ -1035,7 +1081,7 @@ mod tests {
     #[test]
     fn a_run_keeps_the_model_sign_in_and_refusals_and_nothing_that_widens() {
         let (v, env) = settings_of(
-            r#"{"model":"opus","effortLevel":"high","apiKeyHelper":"print-key",
+            r#"{"model":"opus","maxEffortLevel":"low","effortLevel":"high","apiKeyHelper":"print-key",
                 "cleanupPeriodDays":3650,"disableAllHooks":false,
                 "hooks":{"PreToolUse":[]},"enabledPlugins":{"p@m":true},"sandbox":{},
                 "someNewSetting":true,
@@ -1046,7 +1092,7 @@ mod tests {
         );
         assert_eq!(
             v,
-            json!({"disableAllHooks": true, "model": "opus", "effortLevel": "high",
+            json!({"disableAllHooks": true, "model": "opus", "maxEffortLevel": "low",
                 "apiKeyHelper": "print-key", "cleanupPeriodDays": 3650,
                 "permissions": {"deny": ["Read(.env)"], "ask": ["Read(k)"]}})
         );
@@ -1067,8 +1113,8 @@ mod tests {
     fn a_rule_beside_the_settings_file_still_names_the_same_path() {
         let dir = Path::new("/p/.claude-work");
         assert_eq!(
-            rooted("Read(/projects/**)", dir),
-            "Read(//p/.claude-work/projects/**)"
+            rooted("Read(/projects/**)", dir).as_deref(),
+            Some("Read(//p/.claude-work/projects/**)")
         );
         for same in [
             "Read",
@@ -1079,7 +1125,7 @@ mod tests {
             "Bash(/bin/rm:*)",
             "mcp__x",
         ] {
-            assert_eq!(rooted(same, dir), same);
+            assert_eq!(rooted(same, dir).as_deref(), Some(same));
         }
     }
 
@@ -1102,6 +1148,99 @@ mod tests {
             let e = run_settings(dir.path()).err().expect(bad);
             let e = format!("{e:#}");
             assert!(e.contains("settings.json") && !e.contains("SECRET"), "{e}");
+        }
+    }
+
+    #[test]
+    fn settings_that_cant_be_read_fail_the_run_and_a_byte_order_mark_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, "\u{feff}{\"model\":\"opus\"}").unwrap();
+        let s = run_settings(dir.path()).unwrap();
+        assert!(s.json.contains(r#""model":"opus""#), "{}", s.json);
+        std::fs::write(&file, "\u{feff}").unwrap();
+        assert!(run_settings(dir.path()).is_ok());
+
+        std::fs::write(&file, b"{\"model\":\"\xff\"}").unwrap();
+        assert!(run_settings(dir.path()).is_err(), "not UTF-8");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(run_settings(dir.path()).is_err(), "there, but unreadable");
+    }
+
+    #[test]
+    fn rules_beside_the_settings_file_are_spelled_out_or_the_run_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = |name: &str, rules: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("settings.json"),
+                format!(r#"{{"permissions":{rules}}}"#),
+            )
+            .unwrap();
+            dir
+        };
+        let both = r#"{"deny":["Read(/projects/**)"],"ask":["Read(/k)"]}"#;
+        let dir = profile("plain", both);
+        let v: Value = serde_json::from_str(&run_settings(&dir).unwrap().json).unwrap();
+        let at = dir.display();
+        assert_eq!(
+            v["permissions"],
+            json!({"deny": [format!("Read(/{at}/projects/**)")], "ask": [format!("Read(/{at}/k)")]})
+        );
+        // A folder that would not read as itself in a rule: such a rule would match nothing.
+        let elsewhere = r#"{"deny":["Read(.env)"]}"#;
+        for odd in ["a[b]", "a\\b", "plain/../dots"] {
+            let e = run_settings(&profile(odd, both)).err().expect(odd);
+            assert!(e.to_string().contains("settings.json"), "{e}");
+            assert!(run_settings(&profile(odd, elsewhere)).is_ok(), "{odd}");
+        }
+    }
+
+    /// The profile's `PATH` is the run's, but the agent's own finds `claude`.
+    #[tokio::test]
+    async fn a_path_in_the_profiles_env_does_not_pick_another_claude() {
+        let answer = r#"{"structured_output":{"matched":true,"reason":"same"}}"#;
+        let state = tempfile::tempdir().unwrap();
+        let work = work_dir(state.path());
+        let wait = Duration::from_secs(20);
+        let named = || {
+            let f = Fake::new(answer);
+            std::fs::rename(f.dir.path().join("claude.sh"), f.dir.path().join("claude")).unwrap();
+            f
+        };
+        for argv in [&["claude"][..], &["env", "X=1", "claude"]] {
+            let (ours, other) = (named(), named());
+            let mut cli = ours.cli();
+            cli.argv = argv.iter().map(|w| w.to_string()).collect();
+            let path = |d: &Path| format!("{}:/usr/bin:/bin", d.display());
+            cli.env.insert("PATH".into(), path(ours.dir.path()));
+            let profile = cli.resolved_config_dir();
+            std::fs::create_dir_all(&profile).unwrap();
+            let theirs = path(other.dir.path());
+            std::fs::write(
+                profile.join("settings.json"),
+                json!({"env": {"PATH": theirs, "FAKE_DIR": ours.dir.path()}}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(other.dir.path().join("claude"), "#!/bin/sh\nexit 9\n").unwrap();
+            compare(&cli, &work, "q", "a", "b", None, wait)
+                .await
+                .unwrap();
+            assert_eq!(ours.read("path").trim(), theirs, "{argv:?}");
+
+            // Not on the agent's own: none runs, rather than the other one.
+            std::fs::write(
+                other.dir.path().join("claude"),
+                "#!/bin/sh\ntouch \"$FAKE_DIR/other\"\n",
+            )
+            .unwrap();
+            cli.env.insert("PATH".into(), "/usr/bin:/bin".into());
+            assert!(compare(&cli, &work, "q", "a", "b", None, wait)
+                .await
+                .is_err());
+            assert!(!ours.dir.path().join("other").exists(), "{argv:?}");
         }
     }
 
@@ -1609,6 +1748,7 @@ mod tests {
                 "#!/bin/sh\npwd -P > \"$FAKE_DIR/cwd\"\n\
                  for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$FAKE_DIR/args\"\n\
                  echo \"$ANTHROPIC_BASE_URL $ANTHROPIC_AUTH_TOKEN\" > \"$FAKE_DIR/env\"\n\
+                 echo \"$PATH\" > \"$FAKE_DIR/path\"\n\
                  [ -f \"$FAKE_DIR/fail\" ] && { echo \"$*\" >&2; exit 3; }\n\
                  cat \"$FAKE_DIR/answer.json\"\n",
             )

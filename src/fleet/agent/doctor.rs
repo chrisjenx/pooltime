@@ -363,7 +363,7 @@ pub(crate) fn program(argv: &[String]) -> Option<&str> {
     words.find(|w| !w.contains('=') && !w.starts_with('-'))
 }
 
-fn executable(p: &Path) -> bool {
+pub(crate) fn executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }

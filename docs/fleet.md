@@ -2418,6 +2418,9 @@ settings files, and not your own `CLAUDE.md`. No hook runs. From the profile's `
 the sign-in, `cleanupPeriodDays`, and your `permissions.deny` and `permissions.ask` rules, so what you deny
 stays denied inside those folders too. With a `settings.json` it can't make sense of, or a Claude Code too old
 for `--restricted` (tested with 2.1.355), the run fails and the stall is held for you with "couldn't judge".
+What is passed on, other than `env`, is in the run's arguments, which other users of the machine can see in its
+process list: the rules, and commands such as `apiKeyHelper`, so keep keys out of those commands themselves.
+An organization's managed settings are not yours to leave out: they, their hooks included, may still apply.
 
 ### What the config does not hold
 
