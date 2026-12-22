@@ -782,7 +782,8 @@ fn apply(top: &mut Map<String, Value>, fleet: &Fleet, after: Option<u32>) -> Res
         if after.is_some() && !add && !there.iter().any(|e| ours(r, e)) {
             continue;
         }
-        let new_list = there.is_empty();
+        // Not one the owner emptied.
+        let new_list = top.get("autoMode").is_none_or(|a| a.get(r.list).is_none());
         let l = list(object(top, "autoMode", "autoMode")?, r.list, r.list)?;
         if !holds(l, DEFAULTS) && (after.is_none() || new_list) {
             l.insert(0, Value::from(DEFAULTS));
@@ -896,7 +897,18 @@ pub fn history(top: &Map<String, Value>) -> Vec<&str> {
 fn offered(top: &Map<String, Value>) -> Option<u32> {
     let newest = held(top).iter().filter(|r| r.2).map(|r| r.0).max()?;
     let noted = strings(top.get(RECORD)).into_iter().map(noted).max();
-    Some(newest.max(noted.unwrap_or(0)))
+    // An entry of the owner's own can name what a rule names ([`has_rule`]): the guard is here
+    // only if pooltime wrote something.
+    let deny = strings(top.get("permissions").and_then(|p| p.get("deny")));
+    let auto = top.get("autoMode");
+    let wrote = noted.is_some()
+        || DENY.iter().any(|d| deny.contains(d))
+        || self::auto(&Fleet::default()).iter().any(|r| {
+            strings(auto.and_then(|a| a.get(r.list)))
+                .iter()
+                .any(|e| ours(r, e))
+        });
+    wrote.then(|| newest.max(noted.unwrap_or(0)))
 }
 
 /// The rules `top` lacks although they were offered: its owner removed them. None without the
@@ -1129,6 +1141,17 @@ pub fn install_with(settings: &Path, machines: &[String]) -> Result<Installed> {
 pub fn install_fleet(settings: &Path, fleet: &Fleet) -> Result<Installed> {
     patch(settings, |top| {
         let changed = add_fleet(top, fleet)?;
+        // Noted at once: a rule removed before the agent's next pass stays removed.
+        if changed && top.get(RECORD).is_none_or(Value::is_array) {
+            let l = list(top, RECORD, RECORD)?;
+            if !l
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|e| noted(e) >= GENERATION)
+            {
+                l.push(Value::from(GENERATION.to_string()));
+            }
+        }
         Ok((changed, ()))
     })
     .map(|(done, ())| done)
@@ -2338,5 +2361,37 @@ pub(crate) mod tests {
         let p = d.path().join("settings.json");
         assert_eq!(go(&p).unwrap(), Refreshed::default());
         assert!(!p.exists());
+    }
+
+    /// Naming what the rules guard is not having the guard: only something pooltime wrote is.
+    #[test]
+    fn a_rule_of_the_owners_own_is_not_the_guard() {
+        let mine = json!({"autoMode": {"hard_deny": [DEFAULTS, "Never read ~/.pooltime/secrets"]}});
+        let mut top = obj(mine.clone());
+        assert_eq!(update(&mut top, &Fleet::default()), Refreshed::default());
+        assert_eq!(Value::Object(top.clone()), mine);
+        assert!(removed(&top).is_empty());
+        // One text of ours beside it, an earlier one too, is.
+        let l = top["autoMode"]["hard_deny"].as_array_mut().unwrap();
+        l.push(json!(OLD_HARD_DENY[0]));
+        assert!(!update(&mut top, &Fleet::default()).added.is_empty());
+    }
+
+    #[test]
+    fn a_rule_removed_right_after_an_install_by_hand_stays_removed() {
+        let (_d, p) = file("{}");
+        install(&p).unwrap();
+        let mut top = read(&p).unwrap().unwrap();
+        assert_eq!(top[RECORD], json!([GENERATION.to_string()]));
+        remove(&mut top, "allow", "Piping a key's value");
+        assert!(update(&mut top, &Fleet::default()).added.is_empty());
+    }
+
+    #[test]
+    fn a_list_the_owner_emptied_doesnt_get_the_defaults_back() {
+        let mut top = guarded_at(4);
+        top["autoMode"]["allow"] = json!([]);
+        update(&mut top, &Fleet::default());
+        assert_eq!(top["autoMode"]["allow"], json!([rule(13)]));
     }
 }

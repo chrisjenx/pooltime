@@ -540,18 +540,19 @@ date by itself: after an update it adds every rule that is new, the ones that al
 included, and replaces earlier texts of pooltime's own. You don't need to run
 `pooltime secrets guard` again.
 
-- **Only where the guard is.** A profile without any of the rules gets none: the first install is
+- **Only where the guard is.** A profile without any of pooltime's rules gets none: the first install is
   always yours (`pooltime secrets guard`, `pooltime ssh setup` or `pooltime agent doctor --fix`).
 - **Only profiles used with pooltime:** the agent's default profile, and any other it serves that
   uses the pool. A profile the agent only shows (a work profile on its own account, say) is left
   alone, whatever rules it holds. `pooltime secrets guard`, `pooltime ssh setup` and
-  `pooltime agent doctor` leave it out too, unless you name it (`--profile`).
+  `pooltime agent doctor --fix` leave it out too, unless you name it (`secrets guard --profile`);
+  doctor says that it is.
 - **What you removed stays removed.** The rules are numbered by the version that brought them, and
   pooltime notes the newest number offered to a profile in its `settings.json`, under
   `pooltimeGuard`. A rule up to that number that isn't there counts as taken out by you, and no
-  update adds it again; `pooltime secrets guard` puts it back. Without the note (the first update
-  that writes it), a rule there of the same version or a later one says the same. A rule you
-  reworded, or a list you took `"$defaults"` out of, stays as you left it.
+  update adds it again; `pooltime secrets guard` puts it back (and writes the note too). Without the
+  note (the first update that writes it), a rule there of the same version or a later one says the
+  same. A rule you reworded, or a list you took `"$defaults"` out of, stays as you left it.
 - **One answer for the fleet.** Config sync carries the note with the rules, in the same file, and
   the agent looks only right after a sync pass, so a rule removed on one machine isn't added back
   by another. A machine on an older pooltime leaves a newer one's rules and texts alone, and the

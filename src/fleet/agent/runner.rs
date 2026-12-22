@@ -1565,7 +1565,7 @@ async fn keep_guard_rules(
         .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
     let (cfg, all) = (cfg.clone(), profiles.to_vec());
     let done = tokio::task::spawn_blocking(move || {
-        let endpoints = super::profiles::pool_endpoints(&cfg, &home);
+        let endpoints = super::guard_rules::endpoints(&cfg, &home);
         let paths = crate::config::Paths::under(&home);
         let machines = crate::cli::ssh::known_machines(&paths);
         let locals = crate::cli::ssh::known_locals(&paths);

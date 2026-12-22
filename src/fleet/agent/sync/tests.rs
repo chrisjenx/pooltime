@@ -2769,11 +2769,16 @@ fn guard_pass(f: &Fx, i: usize, locals: Option<&[String]>) {
     guard::refresh_file(&settings_at(f, i), &fleet, &guard::tests::BY).unwrap();
 }
 
-/// Two machines in step, with all the guard but its newest rule.
+/// Two machines in step, with all the guard but its newest rule, as an older pooltime left it.
 fn guarded_pair(f: &Fx) -> (Engine, Engine) {
     write(&settings_at(f, 0), "{}");
     crate::secrets::guard::install(&settings_at(f, 0)).unwrap();
     drop_newest_rule(f, 0);
+    edit_settings(f, 0, |v| {
+        v.as_object_mut()
+            .unwrap()
+            .remove(crate::secrets::guard::RECORD);
+    });
     let (mut a, mut b) = (engine(f, 0, true), engine(f, 1, false));
     pass(f, &mut a);
     pass(f, &mut b);
