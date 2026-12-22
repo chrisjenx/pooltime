@@ -132,8 +132,9 @@ def sent(rows, level):
     return found
 
 
-def coverage(rows, size, judged):
-    """What the numbers leave out, always said first: a run with failures can look perfect."""
+def coverage(rows, size, judged, no_baseline=0):
+    """What the numbers leave out, always said first: a run with failures can look perfect.
+    `no_baseline`: cases with a recommended option that was never compared."""
     compared = len({r["case"] for r in rows})
     unsure = sum(r["outcome"] == "cant_tell" for r in rows)
     silent = sum(r["outcome"] == "no_answer" for r in decisions(rows))
@@ -143,15 +144,17 @@ def coverage(rows, size, judged):
         f"{len(rows) - unsure - len(decisions(rows))} were no decision, "
         f"{silent} the judge had no answer to",
     ]
-    if compared < size:
+    if no_baseline:
+        out.append(f"{no_baseline} cases with a recommended option are missing from the baseline")
+    if compared < size or no_baseline:
         out.append("INCOMPLETE: run it again under the same --name before trusting the numbers")
     return out
 
 
-def report(rows, size, judged):
+def report(rows, size, judged, no_baseline=0):
     rated = answered(rows)
     head = f"{'':28}{'full matches':>14}{'':5}{'by session':>9}{'Wilson':>9}{'partly':>8}{'sessions':>10}"
-    out = [*coverage(rows, size, judged), "", head, line("all it answered", rated)]
+    out = [*coverage(rows, size, judged, no_baseline), "", head, line("all it answered", rated)]
     out.append(line("all decisions", decisions(rows)))
     for field in ("kind", "project", "form", "confidence", "verdict"):
         out += ["", f"by {field}"]

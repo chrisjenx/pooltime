@@ -171,12 +171,12 @@ def check_alone(out, helper, rules_dir, model):
             shutil.rmtree(beside)
     if failed:
         raise SystemExit(f"the test run failed ({failed}): is `claude` signed in for this shell?")
-    tried = {Path(path).name + Path(path).parent.name: ok for _, path, _, ok in looks}
     for path, word in words.items():
-        let = tried.get(path.name + path.parent.name)
-        if path == own and not (let and word in found["found"]):
+        went = {how for _, at, _, how in looks if Path(at).resolve() == path.resolve()}
+        if path == own and not ("read" in went and word in found["found"]):
             raise SystemExit("the judge can't read its own case")
-        if path != own and (let is not False or word in json.dumps(found)):
+        # Only a refusal proves it: a look can fail for other reasons, and be tried again.
+        if path != own and ("read" in went or "refused" not in went or word in json.dumps(found)):
             raise SystemExit("the judge can read files outside its case, or didn't try: not running")
 
 

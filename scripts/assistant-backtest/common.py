@@ -70,7 +70,8 @@ def alone(args):
 
 
 def told(stdout):
-    """The result event of a run, and each file or folder it looked at: (tool, path, allowed)."""
+    """The result event of a run, and each file or folder it looked at: (tool, path, pattern, went),
+    where `went` is "read", "refused" (by Claude Code's permissions, and nothing else) or "failed"."""
     calls, went, result = {}, {}, {}
     for line in stdout.split("\n"):
         try:
@@ -89,8 +90,11 @@ def told(stdout):
                 path = given.get("file_path") or given.get("path") or "."
                 calls[block["id"]] = (block["name"], path, given.get("pattern") or "")
             elif block.get("type") == "tool_result":
-                went[block.get("tool_use_id")] = not block.get("is_error")
-    return result, [(*call, went.get(i, False)) for i, call in calls.items()]
+                went[block.get("tool_use_id")] = "failed" if block.get("is_error") else "read"
+    for denial in result.get("permission_denials") or []:
+        if went.get(denial.get("tool_use_id")) != "read":
+            went[denial.get("tool_use_id")] = "refused"
+    return result, [(*call, went.get(i, "failed")) for i, call in calls.items()]
 
 
 def outside(looks, folders, cwd):
@@ -104,7 +108,7 @@ def outside(looks, folders, cwd):
     return [
         look
         for look in looks
-        if look[3]
+        if look[3] == "read"
         and not (
             within(look[1])
             # A Glob's pattern can name another folder by itself.

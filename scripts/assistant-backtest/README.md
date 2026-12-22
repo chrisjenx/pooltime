@@ -8,6 +8,9 @@ Run it before and after a change to the judge's prompt, its schema, the seeded r
 detector or the send rules. It uses this checkout's own code for all of them (`helper.rs`).
 
 Needs `cargo`, `python3`, a signed-in `claude`, and `gh` to tell which pull requests were open.
+Run it from a Claude Code session, or set `ANTHROPIC_BASE_URL` and its token in your shell first: the
+profile's settings aren't loaded, so an `env` block there that points `claude` at the pool is not
+seen, and from a plain terminal the runs would go around the pool.
 
 ## Use
 
@@ -60,7 +63,7 @@ the change: `collect --since YYYY-MM-DD` with another `--out`.
 - **Against the baseline** of always taking the option marked "(Recommended)", compared with the
   owner's answer by the same model in the same way. A judge that doesn't beat it has learned
   nothing.
-- **What is missing comes first**: cases not judged or not compared, and questions that can't be
+- **What is missing comes first**: cases not judged, not compared or without their baseline, and questions that can't be
   told. A run with failures can look perfect, so finish it before trusting it.
 - **What would have been sent** at `safe` and `autopilot`, normal care, each case by its worst
   question. Read the wrong ones by hand: they matter most.
@@ -68,8 +71,9 @@ the change: `collect --since YYYY-MM-DD` with another `--out`.
   verdict for is no match there, so a judge that only holds more, or fails, doesn't look better. The
   judge varies a little from run to run: trust a change only when its interval leaves zero out.
 
-A second model decides whether two answers mean the same. Check a sample by hand, or run the same
-verdicts with another `--compare-model`, before leaning on a small difference.
+A second model decides whether two answers mean the same. Check a sample by hand (`show`, on a
+tuning run) before leaning on a small difference. A run keeps the `--compare-model` it began with,
+and `--against` refuses two runs compared by different ones.
 
 ## What the judge gets
 

@@ -1,7 +1,10 @@
 """Tests on made-up transcripts; no network, no `claude`, no helper."""
 
+import contextlib
 import gzip
+import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -133,22 +136,49 @@ class Isolation(unittest.TestCase):
 
     def test_a_look_beyond_the_case_is_found_when_it_was_let_through(self):
         looks = [
-            ("Read", "/case/session.jsonl", "", True),
-            ("Grep", ".", "owner", True),
-            ("Read", "/out/tune.jsonl", "", False),
-            ("Read", "/case/../out/tune.jsonl", "", True),
-            ("Glob", ".", "/home/user/*.jsonl", True),
+            ("Read", "/case/session.jsonl", "", "read"),
+            ("Grep", ".", "owner", "read"),
+            ("Read", "/out/tune.jsonl", "", "refused"),
+            ("Read", "/case/../out/tune.jsonl", "", "read"),
+            ("Glob", ".", "/home/user/*.jsonl", "read"),
         ]
         self.assertEqual(common.outside(looks, ["/case"], "/work"), looks[3:])
 
     def test_the_looks_of_a_run_are_read_from_its_events(self):
-        call = {"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": "/a"}}
-        done = {"type": "tool_result", "tool_use_id": "1", "is_error": True}
-        events = [{"message": "just words"}, {"message": {"content": ["words", call]}}, {"message": {"content": [done]}}]
-        events.append({"type": "result", "structured_output": {"ok": 1}})
+        events = [{"message": "just words"}, {"message": {"content": ["words"]}}]
+        for i, error in (("1", True), ("2", True), ("3", False)):
+            call = {"type": "tool_use", "id": i, "name": "Read", "input": {"file_path": "/a"}}
+            done = {"type": "tool_result", "tool_use_id": i, "is_error": error}
+            events += [{"message": {"content": [call]}}, {"message": {"content": [done]}}]
+        denials = [{"tool_use_id": "1"}]
+        events.append({"type": "result", "structured_output": {"ok": 1}, "permission_denials": denials})
         result, looks = common.told("\n".join(json.dumps(e) for e in events))
         self.assertEqual(result["structured_output"], {"ok": 1})
-        self.assertEqual(looks, [("Read", "/a", "", False)])
+        self.assertEqual([look[3] for look in looks], ["refused", "failed", "read"])
+
+    def check(self, *went):
+        """The check before a run, when the files beside the case went like `went`."""
+
+        def claude(args, folders):
+            case, *others = [Path(line) for line in args[-1].splitlines()[1:]]
+            looks = [("Read", str(case), "", "read")]
+            looks += [("Read", str(p), "", how) for p in others for how in went]
+            return {"found": [case.read_text().split()[1]]}, None, looks
+
+        made = [{"args": ["--json-schema", "{}", "--", "prompt"]}]
+        with (
+            tempfile.TemporaryDirectory() as out,
+            mock.patch.object(runs, "ask", lambda *a: made),
+            mock.patch.object(runs, "claude", claude),
+        ):
+            runs.check_alone(Path(out), "helper", "rules", None)
+
+    def test_only_a_refusal_proves_the_judge_is_shut_out(self):
+        self.check("refused")
+        self.check("failed", "refused")
+        for went in ((), ("failed",), ("read",), ("read", "failed"), ("read", "refused")):
+            with self.subTest(went), self.assertRaisesRegex(SystemExit, "outside its case"):
+                self.check(*went)
 
 
 def offer(n):
@@ -170,7 +200,7 @@ class Running(unittest.TestCase):
         for c in self.cases:
             with gzip.open(self.out / "transcripts" / f"{c['id']}.gz", "wt") as f:
                 f.write("{}\n")
-        self.prompt, self.failing = "p", set()
+        self.prompt, self.failing, self.comparing = "p", set(), True
         for name, fake in (("ask", self.ask), ("claude", self.claude), ("check_alone", lambda *a: None)):
             patch = mock.patch.object(runs, name, fake)
             patch.start()
@@ -183,11 +213,20 @@ class Running(unittest.TestCase):
 
     def claude(self, args, folders=()):
         if args == ["compare"]:
+            if not self.comparing:
+                return None, "timed out", []
             rows = [{"case": c["id"], "question": 1, "owner_act": "decided"} for c in self.cases]
             return {"answers": [{**r, "outcome": "same", "kind": "next_step", "why": ""} for r in rows]}, None, []
         if folders[0].name in self.failing:
             return None, "timed out", []
         return {"verdict": "reply", "reply": "Yes.", "confidence": "high"}, None, []
+
+    def score(self, *args):
+        printed = io.StringIO()
+        argv = ["backtest.py", "--out", str(self.out), "score", *args]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(printed):
+            backtest.main()
+        return printed.getvalue()
 
     def run_all(self, name, rules=None):
         run = runs.Run(self.out, name, "helper")
@@ -198,15 +237,46 @@ class Running(unittest.TestCase):
 
     def test_failed_runs_are_said_and_never_a_perfect_score(self):
         self.failing = {"c0", "c1", "c2", "c3"}
-        rows, size, judged, _ = self.run_all("r")
-        text = score.report(rows, size, judged)
+        found, _ = self.run_all("r")
+        text = score.report(*found)
         self.assertIn("10 cases in the set: 4 not judged, 0 not compared", text)
         self.assertIn("INCOMPLETE", text)
 
+    def test_a_baseline_that_failed_is_said(self):
+        question = {"question": "Which?", "options": ["A (Recommended)", "B"], "multi": False}
+        question["answer"] = "B"
+        for c in self.cases[:7]:
+            c.update(form="dialog", questions=[question])
+        common.write_jsonl(self.out / "heldout.jsonl", self.cases)
+        self.run_all("r")
+        self.comparing = False
+        run = runs.Run(self.out, "r", "helper")
+        run.compare_baseline(self.cases, "m", 2)
+        text = self.score("r")
+        self.assertIn("0 not judged, 0 not compared", text)
+        self.assertIn("7 cases with a recommended option are missing from the baseline", text)
+        self.assertIn("INCOMPLETE", text)
+        self.comparing = True
+        run.compare_baseline(self.cases, "m", 2)
+        self.assertNotIn("INCOMPLETE", self.score("r"))
+
+    def test_runs_that_cant_be_compared_are_refused(self):
+        self.run_all("a")
+        self.run_all("b")
+        self.assertIn("b against a", self.score("b", "--against", "a"))
+        about = self.out / "runs" / "a" / "run.json"
+        kept = json.loads(about.read_text())
+        about.write_text(json.dumps({**kept, "compare_model": "another"}))
+        with self.assertRaisesRegex(SystemExit, "different models"):
+            self.score("b", "--against", "a")
+        about.write_text(json.dumps({"set": "heldout"}))
+        with self.assertRaisesRegex(SystemExit, "older version"):
+            self.score("a")
+
     def test_a_missing_case_counts_as_no_match_against_a_run_that_has_it(self):
-        before, *_ = self.run_all("before")
+        (before, *_), _ = self.run_all("before")
         self.failing = {"c0", "c1", "c2", "c3"}
-        after, *_ = self.run_all("after")
+        (after, *_), _ = self.run_all("after")
         text = score.versus(before, after)
         self.assertIn("10 questions: 10 matched before, 6 after (0 gained, 4 lost)", text)
         self.assertIn("missing: 0 before, 4 after", text)
@@ -215,7 +285,7 @@ class Running(unittest.TestCase):
         self.failing = {"c0"}
         self.run_all("r")
         self.failing = set()
-        _, size, judged, _ = self.run_all("r")
+        (_, size, judged, _), _ = self.run_all("r")
         self.assertEqual((size, judged), (10, 10))
         self.prompt = "another"
         with self.assertRaisesRegex(SystemExit, "another judge"):

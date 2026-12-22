@@ -9,20 +9,25 @@ from pathlib import Path
 import cases
 import score
 from common import HERE, build_helper, read_jsonl
-from runs import Run, asked, judge_says, owner_says
+from runs import Run, asked, judge_says, owner_says, recommended_says
 
 
 def scored(out, name):
-    """A run's rows, how many cases its set has, how many were judged, and what it ran on."""
+    """What `score.report` needs of a run (its rows, how many cases its set has, how many were
+    judged, how many lack a baseline), and what it ran on."""
     run = out / "runs" / name
     if not (run / "run.json").exists():
         raise SystemExit(f"no run {name}")
     about = json.loads((run / "run.json").read_text())
+    if not {"set", "cases", "judge", "code", "compare_model"} <= set(about):
+        raise SystemExit(f"{name} was made by an older version of this script: run it again")
     ids = set(about["cases"])
     by_id = {c["id"]: c for c in read_jsonl(out / f"{about['set']}.jsonl") if c["id"] in ids}
     verdicts = {v["id"]: v for v in read_jsonl(run / "verdicts.jsonl")}
     compared, baseline = (read_jsonl(run / f"{f}.jsonl") for f in ("compared", "baseline"))
-    return score.rows_of(by_id, verdicts, compared, baseline), len(ids), len(verdicts), about
+    rows = score.rows_of(by_id, verdicts, compared, baseline)
+    marked = {i for i, c in by_id.items() if recommended_says(c)}
+    return (rows, len(ids), len(verdicts), len(marked - {a["case"] for a in baseline})), about
 
 
 def show(out, name, only):
@@ -101,15 +106,17 @@ def main():
         run.compare_judge(picked, a.compare_model, a.workers)
         run.compare_baseline(picked, a.compare_model, a.workers)
     elif a.do == "score":
-        rows, size, judged, about = scored(out, a.name)
+        found, about = scored(out, a.name)
         print(f"{a.name}: {about['set']} set, judge {about['judge']}, code {about['code']}")
-        print(score.report(rows, size, judged))
+        print(score.report(*found))
         if a.against:
-            before, _, _, other = scored(out, a.against)
+            before, other = scored(out, a.against)
             if [other[k] for k in ("set", "cases")] != [about[k] for k in ("set", "cases")]:
                 raise SystemExit("the two runs are not on the same cases")
+            if other["compare_model"] != about["compare_model"]:
+                raise SystemExit("the two runs were compared by different models")
             print(f"\n{a.name} against {a.against}")
-            print(score.versus(before, rows))
+            print(score.versus(before[0], found[0]))
     elif a.do == "show":
         show(out, a.name, a.only)
 
