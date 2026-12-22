@@ -112,6 +112,12 @@ pub const DEPLOY: &str = "Deploy";
 /// `pooltime secrets run` never gives it to a command. Nothing restores one: it is only kept.
 pub const FILE_PREFIX: &str = "file:";
 
+/// The custom field, a ticked checkbox, that makes a Secure Note a key: its name is the variable
+/// and its notes the value. `add` keeps a value too long for a Login's password this way. Any
+/// other note stays a note. A checkbox, because a pooltime from before these notes reads only
+/// text and hidden fields as variables: to it the key is missing, never wrong.
+pub const KEY_NOTE_FIELD: &str = "pooltime key";
+
 /// The largest file kept as an item: Bitwarden caps an encrypted note at about 10,000
 /// characters, and base64 (a third more) and encryption (base64 again, plus its header) must
 /// fit in that.

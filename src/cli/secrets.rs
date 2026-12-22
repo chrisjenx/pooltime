@@ -59,7 +59,8 @@ pub enum SecretsCmd {
     /// desktop app, never a password. The session is never stored. What a move that found
     /// keys of the checkout's env files missing from Deploy asks you to run (--env), and what a session runs on your laptop
     /// through the tunnel once you said yes. Values reach bw only on its stdin; an item already
-    /// there is left as it is.
+    /// there is left as it is. A value may be up to 7439 bytes long: up to 3695 it is a Login's
+    /// password, above that a Secure Note marked as a key.
     Add(AddArgs),
     /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
     /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
@@ -99,6 +100,7 @@ pub struct AddArgs {
     #[arg(value_name = "NAME")]
     pub names: Vec<String>,
     /// An env file and the keys of it to add (repeatable), e.g. '~/.infra.env:API_TOKEN,DB_URL'.
+    /// The file may be a pipe: --env <(printf 'STORE=%s' "$(base64 < upload.jks | tr -d '\n')"):STORE.
     #[arg(long = "env", value_name = "FILE:NAME,...")]
     pub env: Vec<String>,
     /// A small file in your home folder to keep whole in the collection (repeatable), as the item

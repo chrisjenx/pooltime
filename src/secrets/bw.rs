@@ -278,40 +278,56 @@ struct Collection {
 }
 
 #[derive(Deserialize)]
-struct Item {
-    name: String,
+pub(super) struct Item {
+    pub(super) name: String,
     #[serde(rename = "type")]
-    kind: u8,
+    pub(super) kind: u8,
     #[serde(default, rename = "collectionIds")]
     collection_ids: Option<Vec<String>>,
     #[serde(default)]
-    login: Option<Login>,
+    pub(super) login: Option<Login>,
     #[serde(default)]
-    fields: Option<Vec<Field>>,
+    pub(super) fields: Option<Vec<Field>>,
     #[serde(default)]
-    notes: Option<Secret>,
+    pub(super) notes: Option<Secret>,
+}
+
+impl Item {
+    /// A Secure Note marked as a key ([`super::KEY_NOTE_FIELD`]).
+    pub(super) fn is_key_note(&self) -> bool {
+        self.kind == SECURE_NOTE
+            && self.fields.iter().flatten().any(|f| {
+                f.kind == CHECKBOX_FIELD
+                    && f.name.as_deref() == Some(super::KEY_NOTE_FIELD)
+                    && f.value.as_ref().is_some_and(|v| v.expose() == "true")
+            })
+    }
 }
 
 #[derive(Deserialize)]
-struct Login {
+pub(super) struct Login {
     #[serde(default)]
-    password: Option<Secret>,
+    pub(super) password: Option<Secret>,
 }
 
 #[derive(Deserialize)]
-struct Field {
+pub(super) struct Field {
     #[serde(default)]
-    name: Option<String>,
+    pub(super) name: Option<String>,
     #[serde(default)]
-    value: Option<Secret>,
+    pub(super) value: Option<Secret>,
     #[serde(rename = "type")]
     kind: u8,
 }
 
 /// Bitwarden's item type for a Login.
-const LOGIN: u8 = 1;
+pub(super) const LOGIN: u8 = 1;
+/// Bitwarden's item type for a Secure Note.
+pub(super) const SECURE_NOTE: u8 = 2;
 /// Custom field types that hold a value: text and hidden (not boolean or linked).
 const VALUE_FIELDS: [u8; 2] = [0, 1];
+/// The custom field type of a checkbox (its value is `true` or `false`).
+pub(super) const CHECKBOX_FIELD: u8 = 2;
 
 impl BwSource {
     /// `bw` as found on `PATH` (or where Homebrew puts it), with its state in `dir`.
@@ -585,12 +601,15 @@ fn to_keys(items: Vec<Item>, id: &str, collection: &str) -> Result<(Keys, Vec<St
         if !in_collection(&item, id) || item.name.starts_with(super::FILE_PREFIX) {
             continue;
         }
-        if item.kind == LOGIN {
-            if let Some(p) = item.login.and_then(|l| l.password) {
-                if !p.expose().is_empty() {
-                    add(item.name, p)?;
-                }
-            }
+        let value = if item.is_key_note() {
+            item.notes
+        } else if item.kind == LOGIN {
+            item.login.and_then(|l| l.password)
+        } else {
+            None
+        };
+        if let Some(v) = value.filter(|v| !v.expose().is_empty()) {
+            add(item.name, v)?;
         }
         for f in item.fields.unwrap_or_default() {
             if let (true, Some(name), Some(value)) =
@@ -1049,6 +1068,50 @@ esac
             "{:?}",
             s.steps()
         );
+    }
+
+    #[test]
+    fn a_note_is_a_key_only_when_marked() {
+        let long = crate::secrets::add::tests::fake_value(7000);
+        let mark = |name: &str, value: serde_json::Value, kind: u8| serde_json::json!([{"name": name, "value": value, "type": kind}]);
+        let note = |name: &str, fields: serde_json::Value| {
+            serde_json::json!({"name": name, "type": 2, "collectionIds": ["c-deploy"],
+                "notes": long, "fields": fields})
+        };
+        let all = serde_json::json!([
+            note("LONG_KEY", mark("pooltime key", "true".into(), 2)),
+            note("PLAIN_NOTE", serde_json::json!(null)),
+            note("UNTICKED", mark("pooltime key", "false".into(), 2)),
+            note("NO_VALUE", mark("pooltime key", serde_json::json!(null), 2)),
+            note("OTHER_BOX", mark("something else", "true".into(), 2)),
+            note("file:~/.st/signing", mark("pooltime key", "true".into(), 2)),
+            note("not a name", mark("pooltime key", "true".into(), 2)),
+            {"name": "EMPTY", "type": 2, "notes": null,
+             "fields": mark("pooltime key", "true".into(), 2)},
+        ]);
+        let s = items(&all.to_string());
+        let (keys, skipped) = s.source().keys("Deploy").unwrap();
+        assert_eq!(names(&keys), ["LONG_KEY"]);
+        assert!(keys.get("LONG_KEY").unwrap().expose() == long);
+        assert_eq!(skipped, ["not a name"]);
+        // What a move compares and restores.
+        let e = s.source().entries("Deploy").unwrap();
+        assert!(e.keys.get("LONG_KEY").unwrap().expose() == long);
+        assert_eq!(e.files.len(), 1);
+        // Twice in the collection: refused by name.
+        let twice = serde_json::json!([
+            note("LONG_KEY", mark("pooltime key", "true".into(), 2)),
+            {"name": "LONG_KEY", "type": 1, "login": {"password": "x-FAKE"}},
+        ]);
+        let e = format!(
+            "{:#}",
+            items(&twice.to_string())
+                .source()
+                .keys("Deploy")
+                .unwrap_err()
+        );
+        assert!(e.contains("LONG_KEY appears more than once"), "{e}");
+        assert!(!e.contains(&long[..12]), "the value is shown");
     }
 
     #[test]

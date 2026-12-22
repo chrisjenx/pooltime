@@ -234,7 +234,8 @@ pooltime secrets run Deploy --only PLAY_STORE_KEY,FLY_API_TOKEN -- make release
   | 127 | the command was not found |
   | other | the command's own exit code, or 128 plus the signal when a signal ended it |
 - The command's stdout and stderr pass through a masker: each value, and its base64 and
-  URL-encoded forms, shows as `<redacted:NAME>`. Values shorter than 4 characters are not masked
+  URL-encoded forms, shows as `<redacted:NAME>`. A long value is masked whole, but not when
+  the command itself breaks it over several lines. Values shorter than 4 characters are not masked
   (they would mangle the output); `run` names them on stderr first.
 
 How items become keys:
@@ -243,6 +244,11 @@ How items become keys:
   (`[A-Za-z_][A-Za-z0-9_]*`) and the password isn't empty.
 - Each custom field of type text or hidden gives `<field name>=<value>`. Boolean and linked
   fields are ignored.
+- A Secure Note gives `<item name>=<notes>` only when it is marked as a key: a custom field of
+  type checkbox (boolean) named `pooltime key`, ticked. `add` makes one for a value too long for a
+  password ([what fits](#what-fits)). Any other note is never a variable. An older pooltime
+  doesn't know these notes: to it the key is missing (`--only` says so, and a move refuses), never
+  a wrong value, so update a machine before it needs one.
 - A name that is not a valid variable is skipped, and `list` and `run` name it on stderr.
 - A name that appears twice in the collection is an error naming it. Nothing runs.
 
@@ -273,9 +279,10 @@ pooltime secrets add Deploy --env '.env:API_TOKEN,DB_URL'
 ```
 
 - `add <collection> [NAME…] [--env FILE:NAME,…]… [--file PATH]…` reads every value first (a
-  name the env file lacks, an env value that goes on past its line, a file over 2 KiB, or an
-  empty value adds nothing), then makes one
-  Login item per key (named as the key, the value as its password) and one Secure Note per file
+  name the env file lacks, an env value that goes on past its line, a file over 2 KiB, a value
+  over 7,439 bytes, or an empty value adds nothing, and Bitwarden isn't unlocked), then makes one
+  Login item per key (named as the key, the value as its password; a value over 3,695 bytes goes
+  into a [marked Secure Note](#what-fits) instead) and one Secure Note per file
   (`file:~/<path>`), in the collection's organization. An item already there under the same name
   is left as it is; when its value differs from yours, that is said by name (the two are
   compared by hash, in memory). To change one, edit it in Bitwarden. When one fails partway,
@@ -330,6 +337,28 @@ and the [guard rules](#guard-rules) let exactly this command through once you sa
 **Several projects.** Give each project its own collection (`Deploy-app`, `Deploy-site`) when
 their keys share names, such as two different `PLAY_STORE_KEY`s, and grant the fleet account
 read access to each. Within one collection, use `--only` so a command gets just the keys it needs.
+
+### What fits
+
+Bitwarden limits a field's length after encryption, which makes a value about a third longer:
+5,000 characters for a Login's password (and for a custom field's value), 10,000 for an item's
+notes. In bytes of the value (one per character, for base64 and most tokens):
+
+| Value | Kept as |
+|---|---|
+| up to 3,695 bytes | a Login item, the value as its password |
+| 3,696 to 7,439 bytes | a Secure Note named as the key, the value as its notes, with a ticked checkbox field `pooltime key` |
+| over 7,439 bytes | refused before Bitwarden is unlocked, with its length and the limit |
+
+So a file kept as a base64 key can be up to 5,577 bytes, such as an Android upload keystore:
+
+```sh
+base64 < upload.jks | tr -d '\n' | pooltime secrets add Deploy UPLOAD_KEYSTORE
+pooltime secrets add Deploy --env <(printf 'UPLOAD_KEYSTORE=%s\n' "$(base64 < upload.jks | tr -d '\n')"):UPLOAD_KEYSTORE
+```
+
+To make a long key by hand, create the note in the collection and give it that checkbox field. A
+note named as the key but without it is left alone: `add` says that it is there and isn't a key.
 
 ## Checking a machine
 
