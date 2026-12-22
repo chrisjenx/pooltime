@@ -213,22 +213,33 @@ It reads one profile's briefs, session states, pull requests and handled replies
 transcript, repo, memory or tools. It returns those two lines and nothing else, so it can neither
 suggest nor send anything.
 
-- **When**: 60 seconds after something the lines would say changed; at most once in 10 minutes. Never on
-  a timer and never because a view opened. The server keeps what each was written from (the open items,
-  which sessions are finished, the pull requests' states and how their checks ended) and compares: a
-  session's own changing line, checks that start again, a failed lookup and a machine that goes offline
-  are no change. A failure doubles the wait, and after three over the same state only a change is tried.
+- **When**: 60 seconds after something the lines would say changed; at most once in 10 minutes, after 6
+  runs in a day once in 30, after 12 once in 60. Never on a timer, never because a view opened, and not
+  while the assistant is paused. The server keeps what each was written from (the open items, which
+  sessions work and which are finished, the pull requests' states and how their checks ended) and
+  compares: a session's own changing line, checks that start again, a failed lookup and a machine that
+  goes offline are no change. A failure doubles the wait, and after three over the same state only a
+  change is tried. The waits outlive a restart.
 - **Where**: on an agent with the `summarise` capability that serves the profile. Not at `watch` or
-  below, nor for a profile capped there. Sessions below `shadow` or taken over by the owner are left out.
+  below, nor for a profile capped there. Sessions below `shadow` or taken over by the owner are left out,
+  also when their machine is offline. Two accounts under one profile name are never merged: the lines are
+  about one of them, the one that may be written about, and of two the pooled one.
 - **Cost**: its own cap, `daily_summary_cap` (60 per profile per day), apart from the judge's, inside
-  the assistant's allowance.
+  the assistant's allowance. Its last quarter is kept for projects with fewer than 3 runs that day.
 - **Kept** like a brief: stored where the profile stores text, else in memory.
 - **Without it** a project is one line, and the page shows its sessions and open pull requests, as in
-  step 1. Once something changed, or the owner answered, both lines are grey and dated; after a day, or
-  with nothing left to decide, the facts show instead.
+  step 1. Once something changed, or the owner answered, both lines are grey and carry `as of 13:40`; after
+  a day, or with nothing left to decide, the facts show instead. Lines that still hold are dated after 3
+  hours. On the first screen, under the cursor, a dated sentence gives way to the topics.
+- **Many decisions** are summed up by what they need from the owner; the topics are listed under the line.
+- **Room**: one line each. On a short page `Moving` goes after the blank lines, and `Overall` once the
+  closed decisions are on one line each. Under 100 columns the first sentence shows under the cursor where
+  nothing scrolls off for it, and never on the page.
+- **A failing pull request** is a red `1 PR failing` on the project's row, from the check states, no model.
 - **A project that needs nothing** keeps to its one line on the first screen; its sentence shows under the
   cursor and on its page.
-- **Never "nothing needs you" over an open decision**: the server takes that sentence out.
+- **Never "nothing needs you" over an open decision**: the server takes that sentence out, in whatever words
+  and wherever it stands. With nothing left, the facts show until something changes.
 
 ## Left for later
 
