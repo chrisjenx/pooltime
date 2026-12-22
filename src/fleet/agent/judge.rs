@@ -770,7 +770,7 @@ pub async fn compare(
 }
 
 /// What a peek says the session has open, as text.
-fn question_text(peek: &Peek) -> Option<String> {
+pub fn question_text(peek: &Peek) -> Option<String> {
     let q = peek.question.as_ref()?;
     let text: Vec<String> = q
         .questions

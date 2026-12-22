@@ -1,0 +1,159 @@
+//! What `backtest.py` asks of pooltime itself, so a backtest uses the code that runs live: the
+//! transcript peek, the stall detector, the judge's prompt and flags, and the send rules.
+//!
+//! One JSON request per line on stdin, one JSON answer per line on stdout.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Result};
+use pooltime::config::{AssistantCfg, Care, Level};
+use pooltime::fleet::agent::judge::{self, JudgeInput};
+use pooltime::fleet::claude::peek;
+use pooltime::fleet::proto::{
+    FleetSession, JudgeVerdict, PrInfo, SessionInfo, SessionState, StallKind,
+};
+use pooltime::fleet::server::assistant::rules::Rules;
+use pooltime::fleet::server::assistant::{act, run, stall};
+use serde_json::{json, Map, Value};
+
+fn text(r: &Value, key: &str) -> String {
+    r[key].as_str().unwrap_or_default().to_owned()
+}
+
+/// The session as it stood at the end of the transcript at `path`: its stall, and what the judge
+/// is told of it. Claude Code's own state is not in a transcript, so it is inferred: blocked at
+/// an open dialog or on a question to the owner, else done, with its open pull requests.
+fn look(r: &Value) -> Result<Value> {
+    let mut p = peek::parse(&std::fs::read_to_string(text(r, "path"))?, 12);
+    p.transcript = true;
+    let needs = p
+        .question
+        .as_ref()
+        .and_then(|q| q.questions.first())
+        .map(|q| {
+            let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
+            format!("answer: {} ({})", q.question, labels.join(" / "))
+        });
+    let mut s = FleetSession {
+        machine: String::new(),
+        info: SessionInfo {
+            state: if needs.is_some() {
+                SessionState::Blocked
+            } else {
+                SessionState::Done
+            },
+            needs,
+            prs: (r["open_pr"] == true)
+                .then(|| PrInfo {
+                    state: "open".into(),
+                    ..PrInfo::default()
+                })
+                .into_iter()
+                .collect(),
+            ..SessionInfo::default()
+        },
+        placement: None,
+        offline_since: None,
+    };
+    let mut kind = stall::confirm(&s, &p);
+    let asks = p
+        .said
+        .last()
+        .is_some_and(|last| !stall::owner_questions(std::slice::from_ref(last)).is_empty());
+    if p.question.is_none() && asks && kind != Some(StallKind::Offer) {
+        s.info.state = SessionState::Blocked;
+        kind = Some(StallKind::Question);
+    }
+    Ok(json!({
+        "stall": kind,
+        "state": s.info.state,
+        "needs": s.info.needs,
+        "said": p.said,
+        "question": judge::question_text(&p),
+        "own_question": kind.and_then(|k| run::own_question(&s, &p, k)),
+    }))
+}
+
+/// The profile's rules as the server gives them to the judge; seeded when `dir` has none.
+fn rules(dir: &str) -> Result<Rules> {
+    Rules::load_or_seed(Path::new(dir), "backtest", true)
+}
+
+/// The arguments of the `claude -p` run that judges the case, with no past answers shown (the
+/// form a level that sends uses).
+fn judge_args(r: &Value) -> Result<Value> {
+    let transcript = PathBuf::from(text(r, "transcript"));
+    let dirs: Vec<PathBuf> = transcript
+        .parent()
+        .map(Path::to_path_buf)
+        .into_iter()
+        .collect();
+    let input = JudgeInput {
+        name: text(r, "name"),
+        project: text(r, "project"),
+        state: text(r, "state"),
+        needs: r["needs"].as_str().map(str::to_owned),
+        stall: serde_json::from_value(r["stall"].clone())?,
+        care: Care::Normal,
+        rules: rules(&text(r, "rules_dir"))?.for_judge(),
+        said: serde_json::from_value(r["said"].clone())?,
+        question: r["question"].as_str().map(str::to_owned),
+        transcript_path: Some(transcript),
+        ..JudgeInput::default()
+    };
+    let policy = AssistantCfg::default().policy(None, true);
+    let model = r["model"].as_str().or(policy.model_for(Care::Normal));
+    let schema = serde_json::to_string(&judge::verdict_schema())?;
+    Ok(json!({
+        "args": judge::judge_args(&schema, model, &dirs, &judge::judge_prompt(&input)),
+    }))
+}
+
+/// The arguments of a run that compares: no tools and no folders, with the prompt and schema given.
+fn compare_args(r: &Value) -> Value {
+    json!({
+        "args": judge::compare_args(&text(r, "schema"), r["model"].as_str(), &text(r, "prompt")),
+    })
+}
+
+/// What the send rules do with a verdict at each level that sends, at normal care.
+fn decide(r: &Value) -> Result<Value> {
+    let mut v: JudgeVerdict = serde_json::from_value(r["verdict"].clone())?;
+    v.stall = run::acting_stall(serde_json::from_value(r["stall"].clone())?, v.stall);
+    let standing = rules(&text(r, "rules_dir"))?.has_standing();
+    let mut out = Map::new();
+    for (name, level) in [("safe", Level::Safe), ("autopilot", Level::Autopilot)] {
+        let asked = r["asked"].as_str();
+        let (action, _) = act::decide_with(&v, level, Care::Normal, asked, standing);
+        let answer = match action {
+            act::Action::Send { .. } => json!({"sent": true}),
+            act::Action::Hold { reason } => json!({"sent": false, "held": reason}),
+            act::Action::Nothing => json!({"sent": false}),
+        };
+        out.insert(name.to_owned(), answer);
+    }
+    Ok(Value::Object(out))
+}
+
+fn answer(line: &str) -> Result<Value> {
+    let r: Value = serde_json::from_str(line)?;
+    match r["op"].as_str() {
+        Some("look") => look(&r),
+        Some("judge_args") => judge_args(&r),
+        Some("compare_args") => Ok(compare_args(&r)),
+        Some("decide") => decide(&r),
+        Some("redact") => Ok(json!({"text": peek::redact(&text(&r, "text"))})),
+        _ => bail!("unknown op"),
+    }
+}
+
+fn main() -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines() {
+        let a = answer(&line?).unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+        writeln!(out, "{a}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
