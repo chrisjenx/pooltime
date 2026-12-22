@@ -795,3 +795,242 @@ fn a_worker_that_cannot_start_stops_the_supervisor() {
     assert_eq!(sup.wait_exit().code(), Some(1));
     assert!(!Path::new(&pt.join("run/supervisor.json")).exists());
 }
+
+// ---- The pool's fleet server: connections it relays outlast a restart ----
+
+type Ws = pooltime::fleet::tunnel::client::Ws;
+
+/// A supervised pool that runs a fleet server too.
+struct FleetHome {
+    h: Home,
+    base: String,
+}
+
+impl FleetHome {
+    fn new(upstream: &str) -> FleetHome {
+        let h = Home::new(upstream);
+        let port = free_port();
+        let config = h.pt().join("config.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "\n[fleet]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\n"
+        ));
+        std::fs::write(&config, text).unwrap();
+        FleetHome {
+            h,
+            base: format!("https://127.0.0.1:{port}"),
+        }
+    }
+
+    fn fleet_dir(&self) -> PathBuf {
+        self.h.pt().join("fleet")
+    }
+
+    fn cert(&self) -> PathBuf {
+        self.fleet_dir().join("tls/cert.pem")
+    }
+
+    fn tls(&self) -> pooltime::fleet::tls::TlsMaterial {
+        pooltime::fleet::tls::load_or_create(&self.fleet_dir().join("tls"), None).unwrap()
+    }
+
+    fn auth(&self) -> pooltime::fleet::server::auth::FleetAuth {
+        pooltime::fleet::server::auth::FleetAuth::open(&self.fleet_dir().join("fleet.db")).unwrap()
+    }
+
+    /// One call to the fleet server, tried again while it can't be reached (a restart's gap).
+    async fn call(&self, method: &str, path: &str, token: Option<&str>, body: Value) -> Value {
+        use pooltime::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+        // A client per call: never a kept connection to a generation that handed off.
+        let http = pooltime::fleet::tls::pinned_client(&self.tls().cert_pem).unwrap();
+        let start = Instant::now();
+        loop {
+            let mut r = http
+                .request(method.parse().unwrap(), format!("{}{path}", self.base))
+                .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+                .json(&body);
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            match r.send().await {
+                Ok(r) => {
+                    let status = r.status();
+                    let v = r.json().await.unwrap_or(Value::Null);
+                    assert!(status.is_success(), "{method} {path}: {status} {v}");
+                    return v;
+                }
+                Err(e) => assert!(start.elapsed() < BUDGET, "{method} {path}: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Join machine `name` and report it as one that takes shells. Its token.
+    async fn machine(&self, name: &str) -> String {
+        use pooltime::fleet::server::auth::{CodeTrust, JoinCode, Role};
+        let fp = self.tls().fingerprint;
+        let code = self
+            .auth()
+            .create_join_code(
+                Role::Machine,
+                name,
+                Duration::from_secs(60),
+                &self.base,
+                CodeTrust::Pinned(&fp),
+            )
+            .unwrap();
+        let code = JoinCode::decode(&code).unwrap().code;
+        let v = self
+            .call("POST", "/fleet/v1/join", None, json!({ "code": code }))
+            .await;
+        let token = v["token"].as_str().unwrap().to_owned();
+        self.report(&token, name).await;
+        token
+    }
+
+    async fn report(&self, token: &str, name: &str) {
+        let mut m = crate::fleet_server::machine(name, &[], 0);
+        m.capabilities.push("ssh".into());
+        m.ssh_host_key = Some(pooltime::fleet::ssh::hostkey::public_from_bytes([1; 32]));
+        self.call(
+            "POST",
+            "/fleet/v1/report",
+            Some(token),
+            serde_json::to_value(m).unwrap(),
+        )
+        .await;
+    }
+
+    /// An open SSH connection from `laptop` to `mini` through the server: the two ends' sockets.
+    async fn ssh(&self, laptop: &str, mini: &str) -> (Ws, Ws) {
+        use pooltime::fleet::tls::Trust;
+        use pooltime::fleet::tunnel::client::Dialer;
+        // A server that just started knows a machine once it reports.
+        self.report(laptop, "laptop").await;
+        self.report(mini, "mini").await;
+        let grant = self
+            .call(
+                "POST",
+                "/fleet/v1/ssh",
+                Some(laptop),
+                json!({ "machine": "mini" }),
+            )
+            .await;
+        let id = grant["id"].as_str().unwrap().to_owned();
+        let dialer =
+            |token: &str| Dialer::new(&self.base, Trust::Pinned, &self.cert(), token).unwrap();
+        let client = dialer(laptop)
+            .dial(&format!("/fleet/v1/ssh/{id}/client"))
+            .await
+            .unwrap();
+        let agent = dialer(mini)
+            .dial(&format!("/fleet/v1/ssh/{id}/agent"))
+            .await
+            .unwrap();
+        (client, agent)
+    }
+}
+
+/// The next message with bytes in it; `None` once the socket ended.
+async fn received(ws: &mut Ws) -> Option<Vec<u8>> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let next = async {
+        loop {
+            match ws.next().await? {
+                Ok(Message::Binary(b)) => return Some(b.to_vec()),
+                Ok(Message::Close(_)) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(BUDGET, next)
+        .await
+        .expect("neither bytes nor an end")
+}
+
+async fn sends(from: &mut Ws, to: &mut Ws, what: &str) {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let sent = from
+        .send(Message::Binary(what.as_bytes().to_vec().into()))
+        .await;
+    assert!(sent.is_ok(), "{what}: {sent:?}");
+    let got = received(to).await;
+    assert_eq!(got.as_deref(), Some(what.as_bytes()), "{what}");
+}
+
+/// Bytes sent into `a` come out of `b`, and the other way.
+async fn carries(a: &mut Ws, b: &mut Ws, what: &str) {
+    sends(a, b, what).await;
+    sends(b, a, what).await;
+}
+
+/// Restart the service with `signal` and wait until it is done; the generation that served.
+fn restarted(h: &Home, sup: &Supervised, signal: &str, count: u64) -> u64 {
+    let old = h.health_pid();
+    kill(signal, sup.pid());
+    wait_for("the restart", || {
+        h.state()
+            .is_some_and(|s| s["restarts"] == count && s["restarting"] == false)
+    });
+    assert_ne!(h.health_pid(), old);
+    old
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ssh_connection_through_the_fleet_server_outlasts_restarts() {
+    let fake = upstream(Duration::from_millis(100)).await;
+    let f = FleetHome::new(&fake.url());
+    let sup = tokio::task::block_in_place(|| f.h.supervise());
+    let (laptop, mini) = (f.machine("laptop").await, f.machine("mini").await);
+    let (mut a, mut b) = f.ssh(&laptop, &mini).await;
+    carries(&mut a, &mut b, "before").await;
+
+    let gen1 = tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
+    // Past the handoff's grace, when generation 1 has nothing else left to do.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    carries(&mut a, &mut b, "after the restart").await;
+    let st = f.h.state().unwrap();
+    assert_eq!(st["lingering"], json!([gen1]), "{st}");
+
+    // The fleet server itself is the new generation's: new connections go there.
+    let (mut c, mut d) = f.ssh(&laptop, &mini).await;
+    carries(&mut c, &mut d, "new").await;
+
+    // The supervisor replaced in place (`pooltime update`) keeps both generations' connections.
+    let gen2 = tokio::task::block_in_place(|| restarted(&f.h, &sup, "-USR2", 2));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    carries(&mut a, &mut b, "after the upgrade").await;
+    carries(&mut c, &mut d, "after the upgrade").await;
+    let st = f.h.state().unwrap();
+    assert_eq!(st["lingering"], json!([gen1, gen2]), "{st}");
+
+    // Its connection over, a generation exits; the other's goes on.
+    drop((a, b));
+    tokio::task::block_in_place(|| wait_gone(gen1));
+    carries(&mut c, &mut d, "still").await;
+
+    // A token revoked meanwhile still ends what a lingering generation carries.
+    f.auth().revoke("laptop").unwrap();
+    assert_eq!(received(&mut d).await, None);
+    tokio::task::block_in_place(|| wait_gone(gen2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_service_doesnt_wait_for_ssh_connections() {
+    let fake = upstream(Duration::from_millis(100)).await;
+    let f = FleetHome::new(&fake.url());
+    let mut sup = tokio::task::block_in_place(|| f.h.supervise());
+    let (laptop, mini) = (f.machine("laptop").await, f.machine("mini").await);
+    let (mut a, mut b) = f.ssh(&laptop, &mini).await;
+    tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    carries(&mut a, &mut b, "after the restart").await;
+    let code = tokio::task::block_in_place(|| {
+        kill("-TERM", sup.pid());
+        sup.wait_exit()
+    });
+    assert_eq!(code.code(), Some(0), "{}", f.h.stderr());
+    assert_eq!(received(&mut b).await, None);
+}

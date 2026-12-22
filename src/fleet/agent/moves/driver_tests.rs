@@ -3787,6 +3787,38 @@ async fn files_go_with_rsync_over_ssh_and_only_the_manifest_through_the_server()
     lock::clear_moving(&w.sid);
 }
 
+/// A fleet server or agent restarting under a move cuts its rsync (ssh exits 255): the move
+/// tries again and its files all arrive, still over ssh.
+#[tokio::test]
+async fn a_move_whose_ssh_connection_is_cut_copies_again() {
+    if !have_rsync() {
+        eprintln!("rsync is not installed: skipped");
+        return;
+    }
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let cut_once = FAKE_SSH.replace(
+        "exec sh -c",
+        "case \"$*\" in *--server*)\n  if [ ! -e \"$SSH_LOG.cut\" ]; then\n    \
+         : > \"$SSH_LOG.cut\"\n    head -c 700 | sh -c \"$*\"\n    exit 255\n  fi ;;\nesac\n\
+         exec sh -c",
+    );
+    let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, &cut_once)));
+    start_rsync(&w, &src);
+    let id = w.move_id();
+    let up = settle_ctx(&src, &id).await;
+    assert!(w.root.join("fake-bin/ssh.log.cut").exists(), "it was cut");
+    assert_eq!(up.step, MoveStep::Uploaded, "{:?}", up.error);
+    assert!(up.rsync_done, "{:?}", up.rsync_skipped);
+    target::unpack(&w.tgt.ctx, w.unpack_cmd(up.pack.clone().unwrap())).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Prepared, "{:?}", rec.error);
+    assert_eq!(
+        std::fs::read_to_string(rec.workdir.unwrap().join("notes/plan.md")).unwrap(),
+        "the plan\n"
+    );
+    lock::clear_moving(&w.sid);
+}
+
 #[tokio::test]
 async fn a_failed_rsync_sends_the_whole_pack_instead() {
     let w = World::new(true, false, Duration::from_secs(20)).await;

@@ -301,13 +301,8 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
     let client = Client::new(&cfg)?;
     // The machines to follow: those listed now (the list is empty for a while after the
     // server restarts).
-    let mut names: Vec<String> = client
-        .snapshot()
-        .await?
-        .machines
-        .into_iter()
-        .map(|m| m.name)
-        .collect();
+    let before = client.snapshot().await?;
+    let mut names: Vec<String> = before.machines.iter().map(|m| m.name.clone()).collect();
     names.sort();
     let answer = match client.update_fleet(args.check).await {
         Ok(a) => a,
@@ -347,6 +342,11 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             indented(answer.reason.as_deref().unwrap_or(""))
         ),
     };
+    let server_moves = matches!(action, "updating" | "restarting");
+    let asked = args.check || answer.nudge_ms.is_some();
+    let cut = Watch::new(Vec::new(), answer.nudge_ms.unwrap_or(0), server_moves)
+        .ssh_cut(&answer, &before)
+        .filter(|_| asked);
     if args.check {
         println!(
             "{said}{}",
@@ -357,14 +357,19 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             }
         );
         println!("machines: {}", names.join(", "));
+        if let Some(cut) = cut {
+            println!("{cut} (would)");
+        }
         return Ok(0);
     }
     println!("{said}");
-    let server_moves = matches!(action, "updating" | "restarting");
     let Some(since) = answer.nudge_ms else {
         return Ok(1);
     };
     println!("every machine's agent was asked to update now");
+    if let Some(cut) = cut {
+        println!("{cut}");
+    }
     if args.no_wait {
         return Ok(0);
     }

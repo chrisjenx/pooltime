@@ -92,7 +92,7 @@ The background service runs `pooltime serve --supervise` instead
 ([design](specs/2026-11-13-seamless-restart.md)). The supervisor binds the port once and runs
 `pooltime serve --listen-fd N --control-fd M` workers that inherit the listening socket and an
 anonymous `socketpair` (no filesystem path, nothing another user can connect to). Protocol, one
-line each: worker `ready <version>` / `released`, supervisor `active` / `handoff` / `stop` /
+line each: worker `ready <version>` / `released` / `lingering`, supervisor `active` / `handoff` / `stop` /
 `force`. Workers ignore OS signals while the socket is open.
 
 1. `service restart` sends the supervisor `SIGHUP` (`launchctl kill SIGHUP`; `systemctl reload`,
@@ -105,6 +105,12 @@ line each: worker `ready <version>` / `released`, supervisor `active` / `handoff
    their blocking work (not a request's), flushes its database queue, stops persisting account
    state (rows still queued then are dropped, never committed later), answers
    `released`, serves its open connections for a 2 s grace and drains.
+   Drained, with every write on disk, it stays (`lingering`, for up to 12 hours) while its fleet
+   server still carries ssh connections or port tunnels: spliced sockets of that process, which
+   its exit would cut. It holds no fleet state by then (`Hosted::linger`), so none of the fleet's
+   background loops run twice. The supervisor kills a draining worker after 12 minutes, a
+   lingering one after 12 hours more; a supervisor older than `lingering` ignores the line and
+   keeps to the 12 minutes. `stop` ends it at once.
 4. On `released` (or after 10 s) the new worker gets `active`: it reloads account state from the
    database and starts the background tasks.
 

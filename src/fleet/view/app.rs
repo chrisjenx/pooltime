@@ -3492,6 +3492,7 @@ mod tests {
     fn machine(name: &str, host: &str, repos: &[&str]) -> MachineInfo {
         MachineInfo {
             update: None,
+            ssh_open: None,
             name: name.into(),
             host: host.into(),
             user: String::new(),

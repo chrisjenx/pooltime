@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 
 use super::handoff::{until, Control, Inherited};
-use super::shutdown::install_signals_supervised;
+use super::shutdown::{install_signals_supervised, LINGER_MAX};
 use super::{
     health, mgmt, serve_until, serve_until_signal, AppState, Outcome, ServeOpts, StopKind,
 };
@@ -211,15 +211,18 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
         let app = app.clone();
         move || spawn_background(app, anthropic, openai, sessions)
     };
-    let outcome = match inherited {
+    let (outcome, handed_off) = match inherited {
         None => {
             let bg = spawn();
             let outcome = serve_until_signal(app.clone()).await;
             // Status lines say `pool down` right away instead of once the cache goes stale.
             bg.stop().await;
-            outcome
+            (outcome, None)
         }
-        Some(inherited) => serve_supervised(app.clone(), inherited, spawn).await,
+        Some(inherited) => match serve_supervised(app.clone(), inherited, spawn).await {
+            Ok((outcome, handed_off)) => (Ok(outcome), handed_off),
+            Err(e) => (Err(e), None),
+        },
     };
     // A refresh that already spent a rotating refresh token must get the new one to disk.
     let refreshes = app.providers.values().map(|p| {
@@ -234,6 +237,10 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
     if !flush_store(&app.store, flush_bound).await {
         tracing::warn!("database writes still queued at exit");
     }
+    // Last, with nothing left to lose: killed from here on, only those connections end.
+    if let Some(ctl) = handed_off {
+        linger(&app, &ctl).await;
+    }
     match outcome? {
         Outcome::Drained => tracing::info!("pooltime stopped"),
         Outcome::TimedOut | Outcome::Forced => {
@@ -241,6 +248,45 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// How often a lingering worker tells the supervisor so ([`FromWorker::Lingering`]).
+const LINGER_SAY: Duration = Duration::from_secs(60);
+
+/// Handed off and drained: carry the SSH connections and port tunnels this generation's fleet
+/// server joined until they end, for at most [`LINGER_MAX`]. They are spliced sockets of this
+/// process, so its exit would cut them (a copy stops halfway), while the generation that serves
+/// now can't take them over. Ends at once when the service stops or the supervisor is gone.
+async fn linger(app: &AppState, ctl: &Control) {
+    let Some(fleet) = app.fleet.as_ref() else {
+        return;
+    };
+    let open = fleet.pairings().carried();
+    if open == 0 {
+        return;
+    }
+    tracing::info!(
+        open,
+        "staying for the fleet server's open ssh connections and tunnels"
+    );
+    let say = async {
+        loop {
+            ctl.send(&FromWorker::Lingering);
+            tokio::time::sleep(LINGER_SAY).await;
+        }
+    };
+    let mut rx = ctl.orders();
+    tokio::select! {
+        biased;
+        _ = until(&mut rx, |o| o.stop || o.force || o.orphaned) => {
+            tracing::info!(cut = fleet.pairings().carried(), "stopping: connections still open end");
+        }
+        cut = fleet.linger(LINGER_MAX) => match cut {
+            0 => tracing::info!("the last ssh connections and tunnels ended"),
+            _ => tracing::warn!(cut, "connections still open after {} h are cut", LINGER_MAX.as_secs() / 3600),
+        },
+        () = say => {}
+    }
 }
 
 /// The daemon's background work: pollers, profile sync, health and alerts, sampler, pruning and
@@ -431,14 +477,18 @@ async fn stop_plugins(plugins: Option<crate::plugins::HostHandle>) {
 ///
 /// OS signals are ignored while the supervisor is there (it receives the service manager's
 /// signals and passes them on as orders), so a `SIGTERM` sent to the whole process group is
-/// never counted twice. If the control socket closes (the supervisor died), the worker hands
+/// never counted twice. After a handoff that wasn't forced, the control socket is returned for
+/// [`linger`]. If the control socket closes (the supervisor died), the worker hands
 /// off on its own, and from then on its second `SIGTERM` forces exit.
 async fn serve_supervised(
     app: Arc<AppState>,
     inherited: Inherited,
     spawn: impl FnOnce() -> Background + Send + 'static,
-) -> anyhow::Result<Outcome> {
+) -> anyhow::Result<(Outcome, Option<Arc<Control>>)> {
     let signals = install_signals_supervised().context("installing signal handlers")?;
+    if let Some(f) = &app.fleet {
+        f.pairings().outlast_restarts();
+    }
     let ctl = Arc::new(Control::start(inherited.control)?);
     let listener = tokio::net::TcpListener::from_std(inherited.listener)?;
     let slot: Arc<std::sync::Mutex<Option<Background>>> = Arc::default();
@@ -513,7 +563,10 @@ async fn serve_supervised(
             bg.stop().await;
         }
     }
-    served.map(|(outcome, _)| outcome)
+    served.map(|(outcome, kind)| {
+        let stays = kind == StopKind::Handoff && outcome != Outcome::Forced;
+        (outcome, stays.then_some(ctl))
+    })
 }
 
 /// The account state book, with the configured counter window and access-denied cooldown.

@@ -32,6 +32,11 @@ use crate::providers::anthropic::anthropic_error;
 /// Long by design: a slow restart beats killing a generation mid-stream.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// The longest a generation that handed off and drained stays for the SSH connections and port
+/// tunnels its fleet server still carries (a copy can run for hours). It serves nothing else, so
+/// it costs only memory meanwhile.
+pub const LINGER_MAX: Duration = Duration::from_secs(12 * 60 * 60);
+
 /// How long a handing-off generation keeps serving its open connections before draining them:
 /// a client that connected just before the handoff still gets its request answered.
 pub const HANDOFF_GRACE: Duration = Duration::from_secs(2);

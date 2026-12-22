@@ -191,7 +191,7 @@ fn report_handover(
         sup.worker_pid.map_or("?".into(), |p| p.to_string()),
         sup.worker_version.as_deref().unwrap_or("?"),
     )?;
-    if !sup.draining.is_empty() {
+    if !sup.draining.iter().all(|p| sup.lingering.contains(p)) {
         writeln!(
             out,
             "the previous generation finishes its in-flight requests, then exits"
@@ -470,10 +470,14 @@ pub fn supervisor_line(s: &SupervisorState) -> String {
             s.worker_version.as_deref().unwrap_or("?")
         ));
     }
-    if !s.draining.is_empty() {
+    let draining = s.draining.len().saturating_sub(s.lingering.len());
+    if draining > 0 {
+        line.push_str(&format!(", {draining} older generation(s) draining"));
+    }
+    if !s.lingering.is_empty() {
         line.push_str(&format!(
-            ", {} older generation(s) draining",
-            s.draining.len()
+            ", {} older generation(s) kept for open ssh connections or port tunnels",
+            s.lingering.len()
         ));
     }
     line

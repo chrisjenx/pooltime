@@ -3303,10 +3303,13 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   wait for session turns (sessions keep running; only a command changing sessions still holds it
   for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
   Before it restarts, an agent lets the answers its inference relay carries finish (up to 5
-  minutes; new requests wait meanwhile). Restarting an agent does cut its open port tunnels,
-  `pooltime ssh` connections (an `rsync` or `scp` over one stops: use `rsync --partial`
-  for large files, so running it again carries on), uploads in flight and transcript watches; the fleet server's restart cuts every
-  tunnel and ssh connection and briefly breaks brokered MCP calls.
+  minutes; new requests wait meanwhile). Restarting an agent does cut the port tunnels and
+  `pooltime ssh` connections to its machine (an `rsync` or `scp` over one stops), uploads in
+  flight and transcript watches. The command says how many ssh connections it ends and to which
+  machines, `--check` too: to spare a long copy, wait for it, or leave the update to the agents,
+  which [wait for it themselves](#how-an-agent-updates). The fleet server's restart briefly
+  breaks brokered MCP calls; whether it cuts connections depends on how it runs
+  ([below](#ssh-connections-and-restarts)).
 - **Progress:** one line per machine listed when the command started, as it changes; it ends
   when the server and every machine are there. Machines that are offline, have auto-update off or
   run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
@@ -3367,6 +3370,11 @@ whenever the server's target changes, and every hour:
   minutes. It looks again just before the restart too: a turn that started during the install
   holds the restart (the new binary stays installed). After 6 hours of waiting it goes ahead
   anyway: restarting the agent never stops a session.
+- **Not mid-copy.** An ssh connection to this machine that is in use holds the update the same
+  way, within the same 6 hours: one running a command without a terminal (`rsync`, `scp`,
+  `sftp`, a build), or a terminal with something typed or shown in the last 10 minutes. A
+  terminal left open doesn't hold it, and neither does a port tunnel. `pooltime fleet update`
+  doesn't wait for any of them.
 - **Not mid-answer.** Last, it lets the answers its inference relay still carries finish (a
   subagent's, or any session's after `pooltime fleet update`), for up to 5 minutes. New requests
   wait in the relay until the agent has restarted. A command or a move that starts meanwhile puts
@@ -5022,6 +5030,27 @@ agent starts. The server logs open and close as for tunnels. `pooltime view`'s m
 **Revoking.** `pooltime server revoke NAME` also closes NAME's open shells, port tunnels and
 attach streams within 15 seconds, both those it opened and those to it. The commands they ran are
 hung up.
+
+<a id="ssh-connections-and-restarts"></a>**Restarts.** What an update or a restart does to open
+connections:
+
+- **The fleet server in the pool's daemon** (`[fleet] enabled`, run as the service) keeps them:
+  the generation that hands off stays until its last ssh connection or port tunnel ends, for up
+  to 12 hours, while the new one serves everything else. `pooltime service status` counts such
+  generations. They cost only memory; tokens you revoke still close their connections; the
+  machines screen lists only connections the new generation opened. Stopping the service (or
+  its supervisor crashing) ends them.
+- **A standalone fleet server** cuts them all when it restarts: nothing takes over from it.
+- **An agent** ends the connections to its machine when it restarts, so its update
+  [waits for those in use](#how-an-agent-updates). Restarting it by hand
+  (`pooltime agent service`) doesn't wait. The machine a connection comes from may restart its
+  agent freely.
+- **A session move** tries its `rsync` three times, then sends the files through the server.
+- The fleet server and each agent need this version: the first update to it still cuts connections, as the versions
+  before did.
+
+For a copy that must get through, run `rsync --partial` again until it succeeds: it skips the files
+that arrived.
 
 **Large copies.** SSH's own flow control, the agent's pipe (which waits for a slow reader instead
 of dropping it) and the server's splice (one frame of at most 1 MiB held each way) keep memory

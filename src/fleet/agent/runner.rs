@@ -172,6 +172,12 @@ impl Link {
         })
     }
 
+    /// Count the SSH connections served in `shells`.
+    fn with_shells(mut self, shells: crate::fleet::ssh::host::Shells) -> Link {
+        self.shells = shells;
+        self
+    }
+
     /// A server with plain HTTP and no tunnels (tests).
     #[cfg(test)]
     pub(crate) fn plain(server: &str, token: &str) -> Link {
@@ -433,7 +439,9 @@ pub async fn run(
     cli: ClaudeCli,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    let link = Arc::new(Link::new(&cfg)?);
+    let updates = Arc::new(super::update::Shared::default());
+    // An update waits for the SSH connections in use.
+    let link = Arc::new(Link::new(&cfg)?.with_shells(updates.shells().clone()));
     let home = crate::config::home_dir().unwrap_or_default();
     let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
     // Refuse to mix profiles up: each must list from its own folder.
@@ -446,7 +454,6 @@ pub async fn run(
     // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
     // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
     // tried again, and profiles move to the relay once it listens.
-    let updates = Arc::new(super::update::Shared::default());
     // An update lets the answers it relays finish before the agent restarts.
     let relay = start_relay(&cfg, updates.relayed().clone()).await;
     let relay_listening = match &relay {
@@ -899,6 +906,7 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
                 moves.sweep_kept();
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {

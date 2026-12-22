@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
@@ -94,19 +94,60 @@ impl Drop for Slot {
     }
 }
 
+/// A connection whose terminals nothing went through for this long isn't in use.
+const IN_USE: Duration = Duration::from_secs(10 * 60);
+
 /// The SSH connections this agent serves: at most `[shell] max_sessions` at once, read on
 /// every open.
 #[derive(Clone, Default)]
-pub struct Shells(Arc<AtomicUsize>);
+pub struct Shells {
+    count: Arc<AtomicUsize>,
+    live: Arc<Mutex<Vec<Weak<Activity>>>>,
+}
+
+/// One connection's place among [`Shells`], given back when dropped.
+pub struct Place {
+    _slot: Slot,
+    activity: Arc<Activity>,
+}
 
 impl Shells {
     /// Connections open now.
     pub fn open_count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Connections in use now, which the agent's own restart should wait for: running a command
+    /// without a terminal (`rsync`, `scp`, `sftp`, a build), however quiet, or with something
+    /// typed or shown in the last [`IN_USE`]. A terminal left open is not.
+    pub fn in_use(&self) -> usize {
+        self.in_use_within(IN_USE)
+    }
+
+    fn in_use_within(&self, quiet: Duration) -> usize {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|a| a.strong_count() > 0);
+        live.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|a| a.commands.load(Ordering::SeqCst) > 0 || a.idle_for() < quiet)
+            .count()
+    }
+
+    /// A place when fewer than `max` are taken.
+    pub(crate) fn place(&self, max: usize) -> Option<Place> {
+        let slot = Slot::take(&self.count, max)?;
+        let activity = Activity::new();
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|a| a.strong_count() > 0);
+        live.push(Arc::downgrade(&activity));
+        Some(Place {
+            _slot: slot,
+            activity,
+        })
     }
 
     /// Whether `cfg` takes connection `id` from `from`, and a place for it.
-    pub fn admit(&self, cfg: &AgentConfig, id: &str, from: &str) -> anyhow::Result<Slot> {
+    pub fn admit(&self, cfg: &AgentConfig, id: &str, from: &str) -> anyhow::Result<Place> {
         if !cfg.shell.enabled {
             bail!(
                 "shells through the server are off on {} ([shell] enabled = false)",
@@ -124,7 +165,7 @@ impl Shells {
             );
         }
         let max = cfg.shell.max_sessions.max(1);
-        Slot::take(&self.0, max as usize).ok_or_else(|| {
+        self.place(max as usize).ok_or_else(|| {
             anyhow::anyhow!(
                 "{} already has {max} shells open through the server; close one and try again",
                 cfg.machine
@@ -269,8 +310,10 @@ pub(crate) fn passwd_entry() -> (Option<String>, Option<PathBuf>, Option<PathBuf
     )
 }
 
-/// When anything last went through a channel (ms since the connection started), and how much.
+/// When anything last went through a channel (ms since the connection started), and how much;
+/// and the commands running without a terminal.
 struct Activity {
+    commands: Arc<AtomicUsize>,
     start: Instant,
     last: AtomicU64,
     up: AtomicU64,
@@ -280,6 +323,7 @@ struct Activity {
 impl Activity {
     fn new() -> Arc<Activity> {
         Arc::new(Activity {
+            commands: Arc::default(),
             start: Instant::now(),
             last: AtomicU64::new(0),
             up: AtomicU64::new(0),
@@ -307,13 +351,13 @@ pub async fn serve<S>(
     key: PrivateKey,
     opts: Options,
     from: &str,
-    place: Slot,
+    place: Place,
     gone: watch::Receiver<()>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let activity = place.activity.clone();
     let _place = place;
-    let activity = Activity::new();
     let config = Arc::new(russh::server::Config {
         server_id: russh::SshId::Standard(
             concat!("SSH-2.0-pooltime_", env!("CARGO_PKG_VERSION")).into(),
@@ -539,7 +583,9 @@ impl Handler {
         match job.spawn() {
             Ok(child) => {
                 session.channel_success(id)?;
+                let command = (!pty).then(|| Slot::take(&self.activity.commands, usize::MAX));
                 tokio::spawn(async move {
+                    let _command = command;
                     let code = child.relay(channel, gone).await;
                     drop(slot);
                     tracing::info!(target: AUDIT, ?from, n, code, "ssh channel ended");
@@ -1254,11 +1300,22 @@ mod tests {
         watch::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
+        let place = Shells::default().place(1).unwrap();
+        connected_in(place, o).await
+    }
+
+    async fn connected_in(
+        place: Place,
+        o: Options,
+    ) -> (
+        russh::client::Handle<Client>,
+        watch::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use russh::keys::ssh_key::private::Ed25519Keypair;
         let (theirs, ours) = tokio::io::duplex(DUPLEX);
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let (gone_tx, gone) = watch::channel(());
-        let place = Slot::take(&Arc::new(AtomicUsize::new(0)), 1).unwrap();
         let server = tokio::spawn(async move {
             serve(ours, key, o, "machine laptop", place, gone).await;
         });
@@ -1445,7 +1502,7 @@ mod tests {
         use russh::keys::ssh_key::private::Ed25519Keypair;
         use tokio::io::AsyncWriteExt;
         let d = tempfile::tempdir().unwrap();
-        let places = Arc::new(AtomicUsize::new(0));
+        let places = Shells::default();
         // Silent from the start, and silent after its SSH id (in the key exchange).
         for hello in [&b""[..], b"SSH-2.0-OpenSSH_9.9\r\n"] {
             let (mut theirs, ours) = tokio::io::duplex(DUPLEX);
@@ -1455,7 +1512,7 @@ mod tests {
                 handshake: Duration::from_millis(300),
                 ..opts(d.path())
             };
-            let place = Slot::take(&places, 1).unwrap();
+            let place = places.place(1).unwrap();
             let (_gone_tx, gone) = watch::channel(());
             let server = tokio::spawn(async move {
                 serve(ours, key, o, "machine laptop", place, gone).await;
@@ -1464,9 +1521,50 @@ mod tests {
                 .await
                 .expect("the connection ends though the transport stays open")
                 .unwrap();
-            assert_eq!(places.load(Ordering::SeqCst), 0, "its place is free");
+            assert_eq!(places.open_count(), 0, "its place is free");
             drop(theirs);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_running_command_or_a_shell_just_used_counts_as_in_use() {
+        let d = tempfile::tempdir().unwrap();
+        let shells = Shells::default();
+        let (h, gone, server) = connected_in(shells.place(2).unwrap(), opts(d.path())).await;
+        let quiet = Duration::from_millis(200);
+        assert_eq!(shells.in_use_within(quiet), 1, "just opened");
+        // A terminal left alone is not in use; typing in it is.
+        let mut tty = h.channel_open_session().await.unwrap();
+        tty.request_pty(true, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        tty.exec(true, "echo up; read x; echo got; sleep 1000")
+            .await
+            .unwrap();
+        assert!(first_line(&mut tty).await.contains("up"));
+        tokio::time::sleep(quiet * 3).await;
+        assert_eq!(shells.in_use_within(quiet), 0, "idle");
+        assert_eq!(shells.open_count(), 1);
+        tty.data(&b"x\n"[..]).await.unwrap();
+        tokio::time::sleep(quiet / 4).await;
+        assert_eq!(shells.in_use_within(quiet), 1, "typed in");
+        // A command without a terminal (rsync, scp, a build) is, however quiet, until it ends.
+        let mut c = h.channel_open_session().await.unwrap();
+        c.exec(true, "echo on; read x").await.unwrap();
+        assert_eq!(first_line(&mut c).await.trim(), "on");
+        tokio::time::sleep(quiet * 3).await;
+        assert_eq!(shells.in_use_within(quiet), 1, "a command runs");
+        c.data(&b"x\n"[..]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while shells.in_use_within(quiet) > 0 {
+                tokio::time::sleep(quiet / 4).await;
+            }
+        })
+        .await
+        .expect("the command ended");
+        drop(gone);
+        server.await.unwrap();
+        assert_eq!(shells.open_count(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
